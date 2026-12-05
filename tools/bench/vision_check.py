@@ -273,7 +273,7 @@ class Run:
 
     def fail_http(self, name, r):
         err = r["error"] or ("HTTP %s" % r["status"])
-        hint = " -> the server loads no vision tower (another model, or --vision off)" if "image parts are refused" in err else ""
+        hint = " -> the server loads no vision tower (start it with --vision on)" if "image parts are refused" in err else ""
         self.record(name, "FAIL", "HTTP %s %s%s" % (r["status"], err.replace("\n", " ")[:600], hint))
 
     # ---- individual checks
