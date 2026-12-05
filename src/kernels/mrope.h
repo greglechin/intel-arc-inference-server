@@ -1,6 +1,6 @@
-// mrope.h - Qwen4's multimodal rotary positions (M-RoPE) in the attention and indexer preps (attn.cl, kv8.cl,
-// pf_attn_prep.cl, qwen4exp/q4_qsa.cl). Included by those sources under -DMROPE; they leave their text unchanged
-// without it.
+// mrope.h - the Qwen family's multimodal rotary positions (M-RoPE: Qwen3.8-27B, Ornith 1.5, Qwen4-35B-A3B) in the
+// attention and indexer preps (attn.cl, kv8.cl, pf_attn_prep.cl, qwen4exp/q4_qsa.cl). Included by those sources under
+// -DMROPE; they leave their text unchanged without it.
 //
 // A token has three rotary positions (t, h, w). The 32 frequencies of the 64-wide partial RoPE slice interleave the
 // three axes (mrope_section [11, 11, 10]): frequency i takes its angle from axis h when i % 3 == 1 and i < MROPE_H_END
@@ -9,6 +9,8 @@
 // row it always did and every value is the single-position kernel's.
 //   -DMROPE=1       the decode, verify and wide forms: row p sits at p + ctrl[CTRL_SHIFT] (int32, runtime::Control::
 //                   rope_shift) on every axis - a generated token, or a prompt token after the last image.
+//                   With BATCH_ROWS (the rows of several requests) each row's own shift: word BROW_SHIFT of its
+//                   row table entry (runtime::BatchRow::shift).
 //   -DMROPE_ROWS=1  the prompt-pass forms (with MROPE): a last argument `rpos`, u32 [pos % MROPE_BLK + C][3], holds
 //                   (t, h, w) of the tokens pos - pos % MROPE_BLK .. pos + C - 1 - the chunk's rows and the indexer's
 //                   group start before the chunk (a compressed key is roped at its group's first token).

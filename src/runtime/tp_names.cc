@@ -92,9 +92,10 @@ void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool fold
              : slots ? kernels::gdn_step_slots_variant(M, d.gdn_layers, k, v, slots)
                      : kernels::gdn_step_variant(M, k, v));
   out.insert(kernels::prep_gated_head_variant(M, k, v));
-  out.insert(rows  ? kernels::kv_paged(kernels::attn_prep_rows_variant(M, false, kv8, q, kv))
-             : kv8 ? pg(kernels::attn_prep_kv8_variant(M, q, kv), paged)
-                   : pg(kernels::attn_prep_variant(M, q, kv), paged));
+  // the target's attention writer is the M-RoPE build (a request's images); the head's below keeps index positions
+  out.insert(rows  ? kernels::kv_paged(kernels::attn_prep_rows_variant(M, false, kv8, q, kv, true))
+             : kv8 ? pg(kernels::attn_prep_kv8_variant(M, q, kv, true), paged)
+                   : pg(kernels::attn_prep_variant(M, q, kv, true), paged));
   attention(out, M, kv8, q, kv, paged, rows);
   const model::GemvShape& lm = d.lm_int8.shape;
   const kernels::SmallMTuning* t = small_m ? kernels::small_m_tuning(lm.K, lm.N, 1, 2) : nullptr;
@@ -217,17 +218,17 @@ const std::set<std::string>& tp_prefill_names() {
     // The attention at 12 / 2: bf16 KV (the flash, or the split and its merge, then the gate) and int8 KV (the writer
     // plain, with int8 q or with the chunk's own rows; the int8-score pair, the raw flash, the split in place or over
     // the widened rows, each split also reading its own rows; the gate).
-    out.insert(kernels::pf_attn_prep_q16_variant(q, kv));
+    out.insert(kernels::pf_attn_prep_q16_variant(q, kv, true));
     out.insert(kernels::pf_flash_attn_variant(q, kv));
     out.insert(kernels::pf_flash_attn_split_variant(q, kv));
     out.insert(kernels::pf_flash_merge_variant(q, kv));
     out.insert(kernels::pf_attn_variant(q, kv));
     for (bool own : {false, true}) {
-      out.insert(kernels::pf_attn_prep_kv8_variant(q, kv, own));
+      out.insert(kernels::pf_attn_prep_kv8_variant(q, kv, own, true));
       out.insert(kernels::pf_flash_attn_kv8_split_variant(q, kv, own));
       out.insert(kernels::pf_flash_attn_kv8_raw_split_variant(q, kv, own));
     }
-    out.insert(kernels::pf_attn_prep_kv8_i8s_variant(q, kv));
+    out.insert(kernels::pf_attn_prep_kv8_i8s_variant(q, kv, true));
     out.insert(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q, kv));
     out.insert(kernels::pf_flash_attn_kv8_raw_variant(q, kv));
     out.insert(kernels::pf_attn_gate_kv8_variant(q, kv));
@@ -238,12 +239,13 @@ const std::set<std::string>& tp_prefill_names() {
     out.insert(kernels::pf_attn_prep_kv8_variant(h.fa_q_heads, h.fa_kv_heads));
     // a TpEngine with sequence slots: the writers and flash forms over a slot's KV pages (attn.h's paged twins), the
     // head's writers too.
-    for (const std::string& n : {kernels::pf_attn_prep_q16_variant(q, kv), kernels::pf_flash_attn_variant(q, kv),
-                                 kernels::pf_flash_attn_split_variant(q, kv), kernels::pf_attn_prep_kv8_variant(q, kv),
+    for (const std::string& n : {kernels::pf_attn_prep_q16_variant(q, kv, true), kernels::pf_flash_attn_variant(q, kv),
+                                 kernels::pf_flash_attn_split_variant(q, kv),
+                                 kernels::pf_attn_prep_kv8_variant(q, kv, false, true),
                                  kernels::pf_flash_attn_kv8_raw_variant(q, kv),
                                  kernels::pf_flash_attn_kv8_split_variant(q, kv, false),
                                  kernels::pf_flash_attn_kv8_raw_split_variant(q, kv, false),
-                                 kernels::pf_attn_prep_kv8_i8s_variant(q, kv),
+                                 kernels::pf_attn_prep_kv8_i8s_variant(q, kv, true),
                                  kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q, kv),
                                  kernels::pf_attn_prep_q16_variant(h.fa_q_heads, h.fa_kv_heads),
                                  kernels::pf_attn_prep_kv8_variant(h.fa_q_heads, h.fa_kv_heads)})

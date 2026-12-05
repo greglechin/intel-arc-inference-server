@@ -990,30 +990,39 @@ identically on both sides (`out_i = fma(x_i, cos_i, −(x_{i+32}·sin_i))`,
 
 ### M-RoPE: the `_MR` twins
 
-Qwen4-35B-A3B's and Qwen3.8-Flash-Next's images give a token three rotary positions (see
-[03-models.md](03-models.md)). The target's attention and indexer preps that serve them are built a second time under
-`-DMROPE`, named with an `_MR` before the other tags (`attn_prep_M1_Q16KV2_MR_KV8`, `attn_prep_M1_Q24KV2_MR` and a
-tensor-parallel card's `attn_prep_M1_Q12KV1_MR` for Flash-Next, `q4_qsa_M1_T512_W1024_MR_I4H`,
-`pf_attn_prep_q16_Q24KV2_MR`); no other model has them, and every other binary's preprocessed source is what it was
-(checked for 628 variants against the tree before Qwen4-35B-A3B's change). Flash-Next's change adds 92 names, replaces
-the 51 plain paged-pool forms of its own pool block with the twins' paged forms, and moves no other binary's command
-line (compared across 4,490 names). Its other plain binaries stay built beside the twins, for the kernel tests that run
-a prep without positions. Its indexer is the 4 x 128 one Qwen4-35B-A3B's
-is, so the `q4_qsa` twins are one set of binaries for both. `src/kernels/mrope.h` holds the one rule: frequency `i` reads stream h when `i % 3 == 1 and i < MROPE_H_END`,
-stream w when `i % 3 == 2 and i < MROPE_W_END`, else stream t. Two forms:
+The images of Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B give a token three rotary positions (see
+[03-models.md](03-models.md)). The target's attention (and the Qwen4 engines' indexer) preps that serve them are built a
+second time under `-DMROPE`, named with an `_MR` after the shape suffix and before the other tags
+(`attn_prep_M1_MR`, `attn_prep_M1_Q16KV2_MR_KV8`, `attn_prep_M5_Q12KV2_MR_KV8_ROWS_PG2048`,
+`pf_attn_prep_q16_MR`, `pf_attn_prep_kv8_I8S_Q12KV2_MR_PG2048`, `q4_qsa_M1_T512_W1024_MR_I4H`, Flash-Next's
+`attn_prep_M1_Q24KV2_MR` and a tensor-parallel card's `attn_prep_M1_Q12KV1_MR`). On `runtime::Engine`, `add_mr_twin` (in
+`src/kernels/CMakeLists.txt` and `src/kernels/prefill/CMakeLists.txt`) makes each from the plain binary's own command
+line plus the M-RoPE defines, at every M, KV form (bf16, int8, int8 with int8 q, a tensor-parallel card's own rows),
+row build and page of the 24 / 4 (Qwen3.8), 16 / 2 (Ornith) and 12 / 2 (a tensor-parallel Qwen3.8 card) shapes; the
+kernel tables (`tp`, `ornith_mtp`) bind the twin in the plain binary's row. The MTP head's writers (`_S1`, `_KVO`)
+have none: the head keeps index positions. Flash-Next's change adds 92 names, replaces the 51 plain paged-pool forms of
+its own pool block with the twins' paged forms, and moves no other binary's command line (compared across 4,490
+names); its other plain binaries stay built beside the twins, for the kernel tests that run a prep without positions.
+Its indexer is the 4 x 128 one Qwen4-35B-A3B's is, so the `q4_qsa` twins are one set of binaries for both. Every other
+binary's preprocessed source is what it was (checked for 628 variants against the tree before Qwen4-35B-A3B's change).
+`src/kernels/mrope.h` holds the one rule: frequency `i` reads stream h when `i % 3 == 1 and i < MROPE_H_END`,
+stream w when `i % 3 == 2 and i < MROPE_W_END`, else stream t. Three forms:
 
 - the decode, verify and wide forms (`-DMROPE`): row `p` is roped at `p + ctrl[CTRL_SHIFT]` on every stream
   (`runtime::Control::rope_shift`, written by `set_media` and kept across `reset()`); with the shift 0 the bits are the
   plain kernel's. The compressed key of the group a step completes is roped at its group's first token, the same rule.
+- the row-table forms (`_ROWS`, a step of several requests): row `m` is roped at `p + rows[m][BROW_SHIFT]` - the
+  row's own request's shift (`runtime::BatchRow::shift`), the table word at index 7.
 - the prompt-pass forms (`-DMROPE_ROWS`): a last argument `rpos`, `u32 [pos % 4 + C][3]`, holds the (t, h, w) of the
-  tokens from the indexer's group start before the chunk to the chunk's last, written by the host beside the chunk's
-  ids. A chunk that starts inside an image, or a restore that cuts one, therefore ropes its first compressed key at
-  the right tokens.
+  tokens from the group start (a multiple of 4) before the chunk to the chunk's last, written by the host beside the
+  chunk's ids. A chunk that starts inside an image, or a restore that cuts one, therefore ropes from the right tokens.
 
 Each stream's cos/sin is a row of the table the single-position kernels read, so an all-equal triple reads the row
 it always read. `tools/probe/mrope_pocl.py` runs the twins on the CPU through PoCL: identity positions are bit-equal
 to the plain kernels, and shifted and 3D positions are bit-equal to a numpy model of transformers'
-`apply_rotary_pos_emb` with the recomposed cos/sin.
+`apply_rotary_pos_emb` with the recomposed cos/sin (the int8-KV writers: to the plain binary at the shifted position).
+It covers the decode, paged, row-table and prompt-pass builds at the three shapes and the int8-KV forms; the binaries
+it names are the ones the engines bind (`variant_names_test`, `ornith_mtp_names_test`, `qwen38_tp_names_test`).
 
 ### What the tests assert
 

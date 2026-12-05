@@ -170,19 +170,23 @@ RoPE (rotary position embedding) encodes each token's position by rotating pairs
 and video. For text the model expands one position id to every stream, so `apply_interleaved_mrope` copies each
 frequency onto itself, which is plain RoPE. The loader precomputes `cos/sin[max_model_len, 64]` once.
 
-**Qwen4-35B-A3B's and Qwen3.8-Flash-Next's images use the three streams.** Both text models' RoPE is the same
-interleaved mRoPE over 32 frequencies (`partial_rotary_factor 0.25`, `rope_theta 1e7`):
-frequency `i` takes its angle from the height stream when `i % 3 == 1 and i < 33`, from the width stream when
-`i % 3 == 2 and i < 30`, and from the time stream otherwise. A text token's three positions are equal; an image token
-at merged-grid row `r`, column `c` after `s` positions sits at `(s, s + r, s + c)`; text after an image continues at
-`s + max(rows, cols)`, so it sits at its index plus a shift of zero or less (the sum over the images before it), and a
-generated token at its index plus the final shift. Every attention layer's query and key, and the indexer's queries
-and compressed keys (a compressed key at its group's first token), read the cos/sin row of each frequency's stream
-from the same table. Everything else keeps the plain index: the KV slots, the page tables, the GDN layers and the PLE
-n-gram path (which sees the pad id, as transformers does). A request's images enter the engine as a
-`runtime::PromptMedia` (`src/runtime/prompt_media.h`): the positions, the shift and the bf16 rows that replace the
-embedding rows of the image pad ids; `set_media` holds them until the next `set_media`. The MTP head and the DFlash
-drafter stay at index positions - they only propose drafts the target verifies.
+**Images use the three streams** (Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B; the vision tower is
+the same one, only its merger's width follows the model). The text RoPE of all four is the same interleaved mRoPE over
+32 frequencies (`theta 1e7`, `partial_rotary_factor 0.25`): frequency `i` takes its angle from the height stream when
+`i % 3 == 1 and i < 33`, from the width stream when `i % 3 == 2 and i < 30`, and from the time stream otherwise. A text
+token's three positions are equal; an image token at merged-grid row `r`, column `c` after `s` positions sits at
+`(s, s + r, s + c)`; text after an image continues at `s + max(rows, cols)`, so it sits at its index plus a shift of
+zero or less (the sum over the images before it), and a generated token at its index plus the final shift. Every
+attention layer's query and key (the Qwen4 engines' indexer too: its queries and compressed keys, a compressed key at
+its group's first token) read the cos/sin row of each frequency's stream from the same table. Everything else keeps the
+plain index: the KV slots, the page tables, the GDN layers and (the Qwen4 engines) the PLE n-gram path, which sees the
+pad id, as transformers does. A request's images enter the engine as a `runtime::PromptMedia`
+(`src/runtime/prompt_media.h`): the positions, the shift and the bf16 rows that replace the embedding rows of the image
+pad ids; `set_media` holds them until the next `set_media` - on `runtime::Engine` (one card, its sequence slots,
+`--parallel replica`), `PipelineEngine` (`pp`) and `TpEngine` (`tp`) as on the Qwen4 engines. With several sequence
+slots each request's shift rides in its row of the row table (`BatchRow::shift`), so one step ropes each request's
+token at its own position. The MTP head and the DFlash drafter stay at index positions - they only propose drafts the
+target verifies.
 
 **Head.** `logits = W_lm · RMSNorm_{1+w}(x)`. `lm_head` is a separate tensor (`tie_word_embeddings: false`), and
 only the last token's logits are needed.

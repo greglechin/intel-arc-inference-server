@@ -704,7 +704,7 @@ if(B70_VERIFY_M8 AND B70_MTP)
       kernel_gemv_bf16_M${MM}_K5120_N128_C16_S16 kernel_prep_res_fold_M${MM}_K5120_SP0_G20
       kernel_prep_res_fold_M${MM}_K5120_SP4_G20 kernel_prep_norm_finish_M${MM}_K5120_G20_W20
       kernel_prep_silu_mul_M${MM} kernel_prep_gated_head_M${MM} kernel_embed_gather_M${MM}
-      kernel_argmax_stage1_M${MM} kernel_attn_prep_M${MM} kernel_attn_v2_M${MM}_T${ATTN_V2_TGT}
+      kernel_argmax_stage1_M${MM} kernel_attn_prep_M${MM}_MR kernel_attn_v2_M${MM}_T${ATTN_V2_TGT}
       kernel_gdn_step_slots_M${MM}_N8 kernel_gemv_bf16_M${MM}_K10240_N5120
       kernel_gemv_bf16_M${MM}_K5120_N14336 kernel_prep_norm_finish_M${MM}_K5120_G20_W20_X10240_P2
       kernel_prep_res_fold_M${MM}_K5120_SP0_G20_P2 kernel_prep_res_fold_M${MM}_K5120_SP1_G20_Z kernel_attn_prep_M${MM}_S1)
@@ -2769,6 +2769,20 @@ if(B70_KV8 AND COMMAND b70_kv8_twin)
   b70_kv8_twin(tp_decode)
 endif()
 
+# Qwen3.8-27B's (or Ornith 1.5's) images in runtime::Engine, one card / pp / tp: M-RoPE positions and injected rows through the
+# prompt pass (cut inside, before and after the image) and the decode lists. SKIP 77 without a card (or two for pp and tp).
+# Operator: ctest -R qwen_media, or the binary with `<checkpoint> one pp tp [--mtp]`.
+add_executable(qwen_media_test runtime/qwen_media_test.cc)
+target_include_directories(qwen_media_test PRIVATE ${CMAKE_SOURCE_DIR}/src
+  ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/golden)
+target_link_libraries(qwen_media_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
+add_dependencies(qwen_media_test ${B70_DECODE_LIST_KERNELS} ${B70_PREFILL_KERNELS} ${TP_TARGETS})
+add_test(NAME qwen_media_test COMMAND qwen_media_test ${B70_TEST_SNAPSHOT})
+set_tests_properties(qwen_media_test PROPERTIES LABELS "checkpoint;vision" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  SKIP_RETURN_CODE 77 TIMEOUT 3600)
+add_test(NAME qwen_media_mtp_test COMMAND qwen_media_test ${B70_TEST_SNAPSHOT} one pp tp --mtp)
+set_tests_properties(qwen_media_mtp_test PROPERTIES LABELS "checkpoint;vision;mtp" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  SKIP_RETURN_CODE 77 TIMEOUT 3600)
 # tensor-parallel prefill on both cards (both cards visible) - tp_prefill_test against one card's Engine::prefill
 # on card 0: T1 (Controls, the following decode steps' residual taps) bitwise between the cards, T2 judged by the
 # golden tie rule (ids), chunk invariance (1024 vs 2048) and replay bitwise; bf16 and (the _kv8 twin) int8 KV.
@@ -5707,4 +5721,12 @@ target_include_directories(qwen4_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/sr
 target_link_libraries(qwen4_vision_plan_test PRIVATE b70_vision_tower b70_l0)
 add_test(NAME qwen4_vision_plan_test COMMAND qwen4_vision_plan_test)
 set_tests_properties(qwen4_vision_plan_test PROPERTIES LABELS vision)
+# the tower's VRAM in Qwen3.8's and Ornith's plans - one card, its slots, replica, pp, tp - host only
+add_executable(qwen_vision_plan_test runtime/qwen_vision_plan_test.cc)
+target_include_directories(qwen_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen_vision_plan_test PRIVATE b70_plan b70_vision_tower b70_l0 b70_dflash_plan b70_dflash_loader
+  b70_model)
+add_test(NAME qwen_vision_plan_test COMMAND qwen_vision_plan_test
+  ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json)
+set_tests_properties(qwen_vision_plan_test PROPERTIES LABELS vision)
 # ==== Qwen4-35B-A3B's vision tower ==== (end) ====

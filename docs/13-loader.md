@@ -179,7 +179,8 @@ rules:
   one that packs the head. The drop counters cover this branch too, so a packed head's `qzeros` is reported as dropped
   rather than quietly missing from the tally, and the report prints the language-model and top-level counts
   separately.
-- `model.visual.*` (333 tensors, 0.921 GB) is skipped. The checkpoint is a vision-language model served text-only.
+- `model.visual.*` (333 tensors, 0.921 GB) is skipped by this loader: the vision tower loads it, beside the engine
+  (`b70-serve --vision`; [The vision tower's weights](#the-vision-towers-weights)).
 - `mtp.*` is skipped unless the caller asks for it with `load(..., mtp = true)`. MTP (multi-token prediction) is
   Qwen3.8's small built-in draft head, used for speculative decoding. It is 15 tensors (0.849 GB) on the published
   checkpoint and 29 on the self-quantised one, which also packs 8 of them; the skip is by name and does not care.
@@ -797,9 +798,8 @@ processor's largest image) 826,277,888 B.
 
 ## Deliberately not loaded
 
-- `model.visual.*` (333 tensors, 0.921 GB on Qwen3.8; 0.893 GB on Qwen4-35B-A3B): the text loaders skip them. Qwen3.8's
-  checkpoint is a vision-language model this project serves as text only ([03-models.md](03-models.md)); Qwen4-35B-A3B's
-  are loaded by the vision tower (the section above).
+- `model.visual.*` (333 tensors, 0.921 GB on Qwen3.8; 0.893 GB on Qwen4-35B-A3B): the text loaders skip them. The
+  vision tower loads them (the section above) for Qwen3.8-27B, Ornith 1.5 and Qwen4-35B-A3B.
 - `mtp.*` (15 tensors, 0.849 GB on the published checkpoint; 29 on the self-quantised one): skipped unless the caller
   asks for the head (`load(..., mtp = true)`, which `--spec mtp` and `--spec auto` do). The skip is counted in the
   report, which keeps it a decision rather than an oversight. The self-quantised checkpoint's 29-tensor head is
