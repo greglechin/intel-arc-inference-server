@@ -89,6 +89,9 @@ struct Q4Shapes {
   unsigned experts, top_k, inter, ple_heads, ple_dim, vocab;
   unsigned dense = 0;   // a dense model's intermediate_size (experts, top_k, inter 0); 0 on a MoE set
   bool gate_silu = false;   // the GDN output gate: silu (prep_gated_head / pf_gated_head _OB), else sigmoid (_SIG)
+  // the target's attention and indexer preps take three rotary positions a token (M-RoPE: mrope.h, a request's images):
+  // their binaries are the _MR twins (mr_tag). Only a set no other model shares the attention binaries of can have it.
+  bool mrope = false;
   constexpr unsigned idx_n() const { return (idx_heads + 1) * idx_dim; }
   // The derived widths (model::Qwen4ExpDesc's, GDN heads x 128): 10240, 16384, 13312, 6144, 12800 at Flash-Next's.
   constexpr unsigned hc_n() const { return hc * hidden; }
@@ -108,7 +111,7 @@ inline constexpr Q4Shapes kQwen4Dense{"q4d", 5120, 4, 320, 24, 4, 256, 16, 48, 1
 // q4m: Qwen4-MoE at the leaked Qwen4-35B-A3B config's widths - hidden 2048, attention 16 / 2, GDN 16 / 32, 256 experts
 // top 8 x 512, hyper-connections 4 / 256, PLE 16 x 128, Flash-Next's 4 x 128 indexer, the sigmoid gate
 // (tools/quantize/qwen4exp/shapes/q4m.config.json).
-inline constexpr Q4Shapes kQwen4Moe{"q4m", 2048, 4, 256, 16, 2, 256, 16, 32, 4, 128, 256, 8, 512, 16, 128, kVocab};
+inline constexpr Q4Shapes kQwen4Moe{"q4m", 2048, 4, 256, 16, 2, 256, 16, 32, 4, 128, 256, 8, 512, 16, 128, kVocab, 0, false, true};
 inline constexpr const Q4Shapes* kShapeSets[] = {&kFlashNext, &kQwen4Dense, &kQwen4Moe};
 // The HC down||inject rows (the low rank + the 4 inject rows, padded to 16-column tiles): 336 at Flash-Next's, 272 at
 // q4m's 256.
@@ -151,6 +154,10 @@ inline std::string qsa_tag(const Q4Shapes& s) {
   if (s.idx_heads == kIdxHeads && s.idx_dim == kIdxDim) return "";
   return "_H" + std::to_string(s.idx_heads) + (s.idx_dim == kIdxDim ? "" : "D" + std::to_string(s.idx_dim));
 }
+// "_MR" on a set with M-RoPE: the target's attn_prep, indexer prep and prompt-pass writers (attn.cl / kv8.cl /
+// pf_attn_prep.cl / q4_qsa.cl at -DMROPE; the prompt pass's also MROPE_ROWS). The MTP head's own writers (attn_prep _S1,
+// the _KVO prompt writer, the indexer's prompt-pass prep) stay at index positions and carry no tag.
+inline std::string mr_tag(const Q4Shapes& s) { return s.mrope ? "_MR" : ""; }
 // The other sources' tags (src/kernels/CMakeLists.txt's add_q4_shape_set): q4_hc / q4_mtp / the HC fin "_D<hidden>"
 // (+ "L<low rank>" off 320), q4_ple / q4_pf_ple "_D<hidden>P<heads>x<dim>", the decode attention "_Q<q>KV<kv>" - each ""
 // at Flash-Next's shapes.
@@ -257,7 +264,7 @@ inline constexpr unsigned kI4KeySlot = kIdxDim / 2 + 8, kI4RowBytes = kIdxHeads 
 // heads tag it before the form ("q4_qsa_M1_T512_W1024_H8_I4H").
 inline std::string qsa_variant(unsigned M, bool bf16 = false, const Q4Shapes& s = kFlashNext) {
   return "q4_qsa" + m_(M) + "_T" + std::to_string(kTopBlocks) + "_W" + std::to_string(kSelectWg) + qsa_tag(s) +
-         (bf16 ? "" : "_I4H");
+         (bf16 ? "" : mr_tag(s) + "_I4H");
 }
 // "q4_qsa_attn_M1_T32" (q4_qsa_attn + q4_qsa_reduce).
 inline std::string qsa_attn_variant(unsigned M, const Q4Shapes& sh = kFlashNext) {
@@ -320,7 +327,7 @@ inline std::string tp_gdn_defer_variant(unsigned M, const Q4Shapes& sh = kFlashN
 }
 static_assert(gdn_pend_layer_bytes(8, 24) == 536576, "src/kernels/CMakeLists.txt's tp PEND_PAR");
 inline std::string tp_attn_prep_variant(unsigned M = 1, const Q4Shapes& sh = kFlashNext) {
-  return attn_prep_variant(M, sh.q_heads / 2, sh.kv_heads / 2);
+  return attn_prep_variant(M, sh.q_heads / 2, sh.kv_heads / 2) + mr_tag(sh);
 }
 inline std::string tp_qsa_attn_variant(unsigned M = 1, const Q4Shapes& sh = kFlashNext) {
   return "q4_qsa_attn_M" + std::to_string(M) + "_T32_Q" + std::to_string(sh.q_heads / 2) + "KV" +
@@ -382,7 +389,8 @@ inline std::string gdn_variant(unsigned M, const Q4Shapes& sh = kFlashNext) {
 }
 // S: the fused q||gate||k||v GEMV's split-K (2 in the int4 arm, 1 in the bf16 arm: gemv_bf16 writes [M][N]).
 inline std::string attn_prep_q4_variant(unsigned M, unsigned S, const Q4Shapes& sh = kFlashNext) {
-  return S == 1 ? attn_prep_s1_variant(M, sh.q_heads, sh.kv_heads) : attn_prep_variant(M, sh.q_heads, sh.kv_heads);
+  return S == 1 ? attn_prep_s1_variant(M, sh.q_heads, sh.kv_heads)
+                : attn_prep_variant(M, sh.q_heads, sh.kv_heads) + mr_tag(sh);
 }
 inline std::string bf16_variant(unsigned K, unsigned N) { return gemv_bf16_variant(1, K, N, gemv_bf16_tiling(N)); }
 inline std::string hc_down_variant(bool inject, const Q4Shapes& sh = kFlashNext) {
@@ -611,9 +619,10 @@ inline std::string pf_hcfin_variant(bool wide, const Q4Shapes& sh = kFlashNext) 
 // lanes a row (decode's one row keeps kSelectWg): the same lists, 0.31-0.40x the time at an 8192-row chunk 8-32k
 // deep, 0.72x at 128k (probe_qsa_select).
 inline constexpr unsigned kPfSelectWg = 256;
-inline std::string pf_qsa_variant(unsigned C = kPfC, bool bf16 = false, const Q4Shapes& s = kFlashNext) {
-  return "q4_qsa" + m_(C) + "_T" + std::to_string(kTopBlocks) + "_W" + std::to_string(kPfSelectWg) + qsa_tag(s) + "_PF" +
-         (bf16 ? "" : "_I4H");
+// `head`: the MTP head's prompt pass (index positions: no _MR twin).
+inline std::string pf_qsa_variant(unsigned C = kPfC, bool bf16 = false, const Q4Shapes& s = kFlashNext, bool head = false) {
+  return "q4_qsa" + m_(C) + "_T" + std::to_string(kTopBlocks) + "_W" + std::to_string(kPfSelectWg) + qsa_tag(s) +
+         (bf16 || head ? "" : mr_tag(s)) + "_PF" + (bf16 ? "" : "_I4H");
 }
 // Its q4_qsa_score: SCORE_R rows a work-group (src/kernels/CMakeLists.txt), grid (ceil(n / kScoreWg), pf_score_groups).
 inline constexpr unsigned kPfScoreRows = 4;
@@ -659,7 +668,10 @@ inline std::string pf_moe_gu_aix_variant(bool table, const Q4Shapes& sh) {
 inline std::string pf_gated_head_q4_variant(const Q4Shapes& sh = kFlashNext) {
   return pf_gated_head_variant(sh.gdn_k_heads, sh.gdn_v_heads) + (sh.gate_silu ? "_OB" : "_SIG_OB");
 }
-inline std::string pf_attn_prep_q4_variant(const Q4Shapes& sh = kFlashNext) { return pf_attn_prep_q16_variant(sh.q_heads, sh.kv_heads); }
+// `head`: the MTP head's kv-only writer (index positions: no _MR twin).
+inline std::string pf_attn_prep_q4_variant(const Q4Shapes& sh = kFlashNext, bool head = false) {
+  return pf_attn_prep_q16_variant(sh.q_heads, sh.kv_heads) + (head ? "" : mr_tag(sh));
+}
 inline std::string pf_flash_q4_variant(const Q4Shapes& sh = kFlashNext) { return pf_flash_attn_variant(sh.q_heads, sh.kv_heads); }
 inline std::string pf_gate_q4_variant(const Q4Shapes& sh = kFlashNext) { return pf_attn_variant(sh.q_heads, sh.kv_heads); }
 
@@ -748,7 +760,8 @@ inline std::vector<std::string> prefill_variants(const model::Qwen4ExpDesc& d, b
 // The int8 walk's binaries (desc.pf_int8) for `card`'s four int4 dense linears (one card's descriptor, or a tp
 // card's: model::q4_tp_card) - the rotating quantiser at each K, the requant (_PAD where K is not whole 1024 blocks),
 // pf_gemm_i8 and its bf16-output form.
-inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card) {
+// `sh`: the model's shape set (a tp card's widths are no set's: its parent's names the prep's _MR tag).
+inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card, const Q4Shapes& sh) {
   std::vector<std::string> v = {pf_gemm_i8_variant(false), "pf_gemm_i8_B16"};
   for (model::Q4LinearId id : {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut, model::Q4LinearId::QsaQkvg,
                                model::Q4LinearId::QsaO}) {
@@ -758,7 +771,7 @@ inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card
   }
   if (card.kv8) {   // over the int8 cache: the writer's int8 q and the sparse rows' int8 scores
     const std::string tag = "Q" + std::to_string(card.q_heads) + "KV" + std::to_string(card.kv_heads);
-    v.push_back("pf_attn_prep_kv8_" + tag + "_I8S");
+    v.push_back("pf_attn_prep_kv8_" + tag + mr_tag(sh) + "_I8S");
     v.push_back("q4_pf_sparse_attn_" + tag + "_KV8_I8S");
   }
   return v;
@@ -791,7 +804,7 @@ inline std::string tp_pf_sparse_attn_variant(const Q4Shapes& sh = kFlashNext) { 
   return "q4_pf_sparse_attn_Q" + std::to_string(sh.q_heads / 2) + "KV" + std::to_string(sh.kv_heads / 2);
 }
 inline std::string tp_pf_attn_prep_variant(const Q4Shapes& sh = kFlashNext) {
-  return pf_attn_prep_q16_variant(sh.q_heads / 2, sh.kv_heads / 2);
+  return pf_attn_prep_q16_variant(sh.q_heads / 2, sh.kv_heads / 2) + mr_tag(sh);
 }
 inline std::string tp_pf_flash_variant(const Q4Shapes& sh = kFlashNext) {
   return pf_flash_attn_variant(sh.q_heads / 2, sh.kv_heads / 2);
@@ -971,7 +984,7 @@ inline constexpr unsigned kWideRows = 16;
 inline constexpr unsigned kDfRows = 8;
 // q4_qsa_M16_T512_W1024_PF_I4H_LD640 (decode's select width; the GEMV's pitch: the set's idx_n)
 inline std::string wide_qsa_variant(unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext) {
-  return qsa_variant(M, true, sh) + "_PF_I4H_LD" + std::to_string(sh.idx_n());
+  return qsa_variant(M, true, sh) + mr_tag(sh) + "_PF_I4H_LD" + std::to_string(sh.idx_n());
 }
 inline std::string wide_ple_variant(unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext) {   // q4_pf_ple_C16
   return pf_ple_variant(M, sh);
@@ -1159,8 +1172,8 @@ inline std::vector<std::string> mtp_prefill_variants(unsigned C = kPfC, const Q4
           pf_hc_up_mix_variant(C, true, sh),
           pf_bf16_slab_variant(sh.hidden, sh.qkvg_n()),
           pf_bf16_slab_variant(sh.hidden, sh.idx_n()),
-          kernels::kv_only(pf_attn_prep_q4_variant(sh)),   // the kv heads only
-          pf_qsa_variant(C, false, sh),
+          kernels::kv_only(pf_attn_prep_q4_variant(sh, true)),   // the kv heads only
+          pf_qsa_variant(C, false, sh, true),
           hc_combine_norm_variant(1, HcSrc::None, 0, true, sh)};   // prefill_head's final mixer over R (H materialised)
 }
 
@@ -1194,7 +1207,10 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
       }
   }
   for (const unsigned C : {kPfC, kPfCWide, 8192u, kPfCMax})   // a set's walks: 2048 and 4096 rows
-    if (&sh == &kFlashNext || C <= kPfCWide) add(pf_qsa_variant(C, false, sh));
+    if (&sh == &kFlashNext || C <= kPfCWide) {
+      add(pf_qsa_variant(C, false, sh));
+      if (mtp && sh.mrope) add(pf_qsa_variant(C, false, sh, true));   // the head's prompt pass, index positions
+    }
   using Three = std::array<std::string, 3>;   // a head form's writer, dense flash and sparse flash
   std::vector<Three> pf{Three{pf_attn_prep_q4_variant(sh), pf_flash_q4_variant(sh), pf_sparse_attn_variant(sh)}};
   if (tp) pf.push_back(Three{tp_pf_attn_prep_variant(sh), tp_pf_flash_variant(sh), tp_pf_sparse_attn_variant(sh)});
@@ -1208,8 +1224,8 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
     }
   }
   if (mtp) {
-    add(kernels::kv_only(pf_attn_prep_q4_variant(sh)));
-    if (kv8) add(kv8_variant(kernels::kv_only(pf_attn_prep_q4_variant(sh))));
+    add(kernels::kv_only(pf_attn_prep_q4_variant(sh, true)));
+    if (kv8) add(kv8_variant(kernels::kv_only(pf_attn_prep_q4_variant(sh, true))));
   }
   return v;
 }

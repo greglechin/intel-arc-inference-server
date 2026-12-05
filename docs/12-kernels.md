@@ -986,6 +986,28 @@ identically on both sides (`out_i = fma(x_i, cos_i, −(x_{i+32}·sin_i))`,
 `out_{i+32} = fma(x_{i+32}, cos_i, x_i·sin_i)`), with `cos/sin` from the loader's table computed in `double`
 ([13-loader.md](13-loader.md)). Dims 64..255 pass through (`partial_rotary_factor 0.25`).
 
+### M-RoPE: the `_MR` twins
+
+Qwen4-35B-A3B's images give a token three rotary positions (see [03-models.md](03-models.md)). The target's attention
+and indexer preps that serve it are built a second time under `-DMROPE`, named with an `_MR` before the other tags
+(`attn_prep_M1_Q16KV2_MR_KV8`, `q4_qsa_M1_T512_W1024_MR_I4H`, `pf_attn_prep_q16_Q16KV2_MR`); no other model has them,
+and every other binary's preprocessed source is what it was (checked for 628 variants against the tree before the
+change). `src/kernels/mrope.h` holds the one rule: frequency `i` reads stream h when `i % 3 == 1 and i < MROPE_H_END`,
+stream w when `i % 3 == 2 and i < MROPE_W_END`, else stream t. Two forms:
+
+- the decode, verify and wide forms (`-DMROPE`): row `p` is roped at `p + ctrl[CTRL_SHIFT]` on every stream
+  (`runtime::Control::rope_shift`, written by `set_media` and kept across `reset()`); with the shift 0 the bits are the
+  plain kernel's. The compressed key of the group a step completes is roped at its group's first token, the same rule.
+- the prompt-pass forms (`-DMROPE_ROWS`): a last argument `rpos`, `u32 [pos % 4 + C][3]`, holds the (t, h, w) of the
+  tokens from the indexer's group start before the chunk to the chunk's last, written by the host beside the chunk's
+  ids. A chunk that starts inside an image, or a restore that cuts one, therefore ropes its first compressed key at
+  the right tokens.
+
+Each stream's cos/sin is a row of the table the single-position kernels read, so an all-equal triple reads the row
+it always read. `tools/probe/mrope_pocl.py` runs the twins on the CPU through PoCL: identity positions are bit-equal
+to the plain kernels, and shifted and 3D positions are bit-equal to a numpy model of transformers'
+`apply_rotary_pos_emb` with the recomposed cos/sin.
+
 ### What the tests assert
 
 `tests/kernels/attn_test.cc` checks the first-generation pair and `attn_prep` against `attn_ref.h`, and
