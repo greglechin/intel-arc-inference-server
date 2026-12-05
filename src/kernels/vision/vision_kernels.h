@@ -22,7 +22,8 @@ inline std::string epi_variant(Epi e) {
 }
 
 // work-group sizes: the grid is one group a patch row (vis_ln, vis_epi, vis_embed_pos, vis_qkv) or 64 queries a head
-// (vis_attn, vis_attn_hd64)
+// (vis_attn, vis_attn_hd64; vis_flash_attn: 8 rows x RB x NSG of its source)
 inline constexpr unsigned kAttnQueries = 64;
+inline constexpr unsigned kFlashQueries = 64;
 
 }  // namespace kernels::vision

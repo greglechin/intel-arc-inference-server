@@ -326,7 +326,8 @@ struct VisionTower::Device {
       // the attention's output goes to xn: the norm output was consumed by the qkv GEMMs above
       for (uint32_t f = 0; f < t; ++f) {
         const uint32_t seg0 = f * frame;
-        cx.launch(kc("vis_attn", "vis_attn"), (frame + kv::kAttnQueries - 1) / kv::kAttnQueries, d.heads, 1,
+        cx.launch(kc("vis_flash_attn", "vis_flash_attn"), (frame + kv::kFlashQueries - 1) / kv::kFlashQueries,
+                  d.heads, 1,
                   {PtrArg(qkv), PtrArg(xn), arg_val(seg0), arg_val(frame), arg_val(rows_total), arg_val(scale_log2)});
       }
       for (uint32_t r0 = 0; r0 < n; r0 += ch) {
