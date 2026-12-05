@@ -75,8 +75,8 @@ class InklingVisionSide : public server::VisionIface {
         kept_.splice(kept_.begin(), kept_, it);
         return it->second;
       }
-    const vision::Patches p =
-        vision::preprocess_inkling(vision::decode_picture(vision::decode_data_url(url)), cfg_, max_tokens_);
+    const vision::Patches p = vision::preprocess_inkling(vision::decode_picture(vision::decode_data_url(url)), cfg_,
+                                                         desc_.patch, max_tokens_);
     auto features = std::make_shared<std::vector<uint16_t>>(size_t(p.tokens(1)) * desc_.text_hidden);
     tower_.encode(p.bf16.data(), p.grid_t, p.grid_h, p.grid_w, features->data());
     std::print(stderr, "vision: an image of {:d} x {:d} tokens, encoded in {:.1f} ms\n", p.grid_h, p.grid_w,

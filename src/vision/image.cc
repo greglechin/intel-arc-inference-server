@@ -313,7 +313,7 @@ std::vector<uint8_t> decode_data_url(std::string_view url) {
   return out;
 }
 
-Image decode_image(std::span<const uint8_t> bytes) {
+Picture decode_picture(std::span<const uint8_t> bytes) {
   const Format format = sniff(bytes);
   static const char* const names[] = {"PNG", "JPEG", "GIF", "BMP"};
   const std::string name = names[int(format)];
@@ -363,19 +363,24 @@ Image decode_image(std::span<const uint8_t> bytes) {
     if (uint32_t(w) != im.width || uint32_t(h) != im.height) refuse(name + " image changed size while decoding");
     std::memcpy(im.rgb.data(), px.get(), im.rgb.size());
   }
-  if (const auto key = transparency_key(format, bytes)) {
-    // stb leaves a GIF's transparent pixels black; PIL gives them the palette colour of the transparent index, i.e. the key.
-    if (format == Format::Gif) {
-      std::unique_ptr<stbi_uc, StbiFree> rgba(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, 4));
-      if (!rgba) refuse("GIF image cannot be decoded: " + std::string(stbi_failure_reason()));
-      for (uint64_t i = 0; i < pixels; ++i)
-        if (rgba.get()[4 * i + 3] < 128) std::memcpy(&im.rgb[3 * i], key->data(), 3);
-    }
+  const auto key = transparency_key(format, bytes);
+  // stb leaves a GIF's transparent pixels black; PIL gives them the palette colour of the transparent index, i.e. the key.
+  if (key && format == Format::Gif) {
+    std::unique_ptr<stbi_uc, StbiFree> rgba(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, 4));
+    if (!rgba) refuse("GIF image cannot be decoded: " + std::string(stbi_failure_reason()));
     for (uint64_t i = 0; i < pixels; ++i)
-      if (std::memcmp(&im.rgb[3 * i], key->data(), 3) == 0) std::memset(&im.rgb[3 * i], 255, 3);
+      if (rgba.get()[4 * i + 3] < 128) std::memcpy(&im.rgb[3 * i], key->data(), 3);
   }
   apply_orientation(im, exif_orientation(format, bytes));
-  return im;
+  return {std::move(im), key};
+}
+
+Image decode_image(std::span<const uint8_t> bytes) {
+  Picture p = decode_picture(bytes);
+  if (p.key)
+    for (uint64_t i = 0; i < uint64_t(p.image.width) * p.image.height; ++i)
+      if (std::memcmp(&p.image.rgb[3 * i], p.key->data(), 3) == 0) std::memset(&p.image.rgb[3 * i], 255, 3);
+  return std::move(p.image);
 }
 
 std::pair<uint32_t, uint32_t> smart_resize(uint32_t height, uint32_t width, uint32_t factor, uint32_t min_pixels,
@@ -554,20 +559,24 @@ Patches preprocess(const Image& image, const ProcessorConfig& cfg) {
       }
   });
 
-  // The patches are hashed in chunks of a fixed size, so the digest does not depend on how many threads hash them.
-  const size_t bytes = out.bf16.size() * sizeof(uint16_t);
+  out.digest = patches_digest(out.grid_t, out.grid_h, out.grid_w, out.bf16);
+  return out;
+}
+
+// The patches are hashed in chunks of a fixed size, so the digest does not depend on how many threads hash them.
+std::array<uint8_t, 32> patches_digest(uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, std::span<const uint16_t> bf16) {
+  const size_t bytes = bf16.size() * sizeof(uint16_t);
   const size_t chunks = (bytes + hash_chunk - 1) / hash_chunk;
   std::vector<uint8_t> key(12 + 32 * chunks);
-  const uint32_t grid[3] = {out.grid_t, out.grid_h, out.grid_w};
+  const uint32_t grid[3] = {grid_t, grid_h, grid_w};
   for (int i = 0; i < 3; ++i)
     for (int b = 0; b < 4; ++b) key[4 * i + b] = uint8_t(grid[i] >> (8 * b));
   common::parallel_for(chunks, 0, [&](size_t k) {
-    const auto h = server::sha256(reinterpret_cast<const uint8_t*>(out.bf16.data()) + k * hash_chunk,
+    const auto h = server::sha256(reinterpret_cast<const uint8_t*>(bf16.data()) + k * hash_chunk,
                                   std::min(hash_chunk, bytes - k * hash_chunk));
     std::memcpy(&key[12 + 32 * k], h.data(), 32);
   });
-  out.digest = server::sha256(key.data(), key.size());
-  return out;
+  return server::sha256(key.data(), key.size());
 }
 
 }  // namespace vision
