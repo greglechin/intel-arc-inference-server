@@ -3000,7 +3000,7 @@ set_tests_properties(qwen4exp_ple_test PROPERTIES LABELS qwen4exp)
 # the memory plan - N per card, the split by bytes, the full model refused. Host only.
 add_executable(qwen4exp_plan_test runtime/qwen4exp_plan_test.cc)
 target_include_directories(qwen4exp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan)
+target_link_libraries(qwen4exp_plan_test PRIVATE b70_qwen4exp_plan b70_vision_tower)
 add_test(NAME qwen4exp_plan_test COMMAND qwen4exp_plan_test)
 set_tests_properties(qwen4exp_plan_test PROPERTIES LABELS qwen4exp)
 # the loader on the card - the synthetic checkpoint (with the MTP head) and our export at 18 layers
@@ -4138,7 +4138,13 @@ if(TARGET b70-serve)
     EXPECT "--vision Qwen/Qwen4-35B-A3B: Kolibri-1 has no vision tower")
   b70_serve_reject(cli_reject_serve_qwen4_moe_vision_missing ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
     --parallel 1 --vision /nonexistent/vision EXPECT "--vision /nonexistent/vision: not a directory")
+  # Flash-Next takes the same flags: a named checkpoint that does not resolve, and one without a tower (the stub)
+  b70_serve_reject(cli_reject_serve_qwen4exp_vision_missing ${_q4_cfg} --layers 4 --parallel 1
+    --vision /nonexistent/vision EXPECT "--vision /nonexistent/vision: not a directory")
+  b70_serve_reject(cli_reject_serve_qwen4exp_vision_no_tower ${_q4_cfg} --layers 4 --parallel 1 --vision ${_q4_cfg}
+    EXPECT "holds no vision tower (model.visual.*)")
   set_tests_properties(
+    cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
     cli_reject_serve_vision_kolibri cli_reject_serve_qwen4_moe_vision_missing
     cli_reject_serve_qwen4exp_seqs_replica cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one
     cli_reject_serve_qwen4exp_split_alone cli_reject_serve_qwen4exp_tokenizer
