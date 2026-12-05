@@ -1,0 +1,49 @@
+#pragma once
+
+// A request's images on the server side (Qwen4-35B-A3B's vision input): the vision side's answer for an image part,
+// and the encoded prompt with each image's one pad expanded - the ids the engine prefills, the ids the prefix cache
+// matches, the M-RoPE positions and the embedding rows the image's features replace (runtime::PromptMedia).
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "runtime/prompt_media.h"
+
+namespace server {
+
+// The vision side: b70-serve's decodes and preprocesses an image on the host (src/vision) and encodes it with the vision
+// tower on the card; the tests' fake one makes features up.
+struct VisionIface {
+  virtual ~VisionIface() = default;
+  struct Image {
+    uint32_t grid_t = 0, grid_h = 0, grid_w = 0;   // the patch grid
+    std::array<uint8_t, 32> digest{};              // sha256 of what the tower saw: the grid and the patches
+    std::shared_ptr<const std::vector<uint16_t>> features;   // bf16 [grid_t * grid_h * grid_w / merge^2][hidden]
+  };
+  // The image a content part's URL names, encoded. Throws std::invalid_argument saying what is wrong with the URL or
+  // the image (the request's 400). Thread-safe: the scheduler's requests encode on their HTTP threads.
+  virtual Image encode(const std::string& url) = 0;
+  virtual uint32_t pad_id() const = 0;   // config.json's image_token_id: the one pad the chat format writes an image
+  virtual uint32_t merge() const = 0;    // the spatial merge: an image's tokens are t * h * w / merge^2
+};
+
+struct ImagePrompt {
+  std::vector<uint32_t> ids;    // each image's pad expanded to its tokens: what the engine prefills
+  // `ids` with each image's tokens replaced by an id from its digest (bit 31 set: outside every vocabulary) - what the
+  // prefix cache matches, so two prompts that differ only in an image never share a restore
+  std::vector<uint32_t> keys;
+  std::shared_ptr<runtime::PromptMedia> media;
+};
+
+// `ids`: an encoded prompt holding one `pad` id an image, in `images`' order. Positions as transformers'
+// Qwen4MoeModel.get_rope_index lays them out: a text token at the running position c on all three axes (then c + 1),
+// an image's tokens at (c, c + row, c + col) over its merged grid (then c + max(rows, cols)); the shift is the
+// largest position + 1 - the prompt's length, where every generated token sits (p + shift). Throws
+// std::invalid_argument when the prompt's pads are not one an image.
+ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<VisionIface::Image>& images, uint32_t pad,
+                          uint32_t merge);
+
+}  // namespace server

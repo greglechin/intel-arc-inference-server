@@ -221,6 +221,7 @@ struct Scheduler::Impl {
   std::vector<uint32_t> pool_group;   // per card: the pool its pages come from (BatchEngineIface::pool_group)
   std::vector<uint64_t> ended;
   uint64_t ends = 0;
+  std::vector<bool> media;   // the slot holds its last request's images (BatchEngineIface::set_media)
   // per-card stepping (BatchEngineIface::steps_per_card) - each card's step in flight: its requests and rows.
   bool per_card = false;
   struct CardStep {
@@ -259,6 +260,7 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
     impl_->pool_group.push_back(engine_.pool_group(c));
   }
   impl_->ended.assign(impl_->n_slots, 0);
+  impl_->media.assign(impl_->n_slots, false);
   if (opts_.lookup) {   // server.cc's refusals for external lookup, per engine
     if (engine_.verify_k() == 0)
       throw std::invalid_argument("external prompt-lookup drafts: this engine cannot verify them");
@@ -430,7 +432,7 @@ int Scheduler::pick_slot(const Job& job) const {
   for (uint32_t c = 0; c < impl_->n_cards; ++c) busy[c] = card_busy(c);
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
     if (impl_->slots[s] || impl_->slot_len[s] < need) continue;
-    uint32_t m = cache_ ? cache_->match(s, job.req.prompt) : 0;
+    uint32_t m = cache_ ? cache_->match(s, cache_ids(job)) : 0;
     // in a pool only a match that continues the slot's session counts - a shorter one (a shared first id)
     // would drop that session from the card for nothing, while a slot holding no pages is free.
     if (pooled(s) && m < cache_held(s)) m = 0;
@@ -544,11 +546,14 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     // a slot whose idle session this request does not continue gives that session up as an eviction does,
     // but holds none of its prefix cache entries: this request continues only m of its ids (PrefixSlots::evict).
     if (pooled(slot) && engine_.pages_held(slot) != 0) {
-      const uint32_t m = cache_ ? cache_->match(slot, job->req.prompt) : 0;
+      const uint32_t m = cache_ ? cache_->match(slot, cache_ids(*job)) : 0;
       if (!cache_ || m < cache_held(slot)) evict(slot, m);
     }
-    if (cache_) restart = cache_->begin(slot, job->req.prompt);
+    if (cache_) restart = cache_->begin(slot, cache_ids(*job));
     else engine_.reset(slot);
+    // the request's positions and image rows - and plain positions again after a request with images on the slot
+    if (job->req.media || impl_->media[slot]) engine_.set_media(slot, job->req.media);
+    impl_->media[slot] = job->req.media != nullptr;
     // the reservation the admission made room for (tick: reserve_upto) - a restore onto shared pages may
     // need one more, its first write's private copy: idle sessions on the card make it.
     const uint32_t upto = reserve_upto(*job, slot);
@@ -1413,6 +1418,7 @@ bool Scheduler::pause(uint32_t slot) {
   }
   std::vector<uint32_t> ids = newest->req.prompt;   // what it resumes from: its prompt and every id it kept
   ids.insert(ids.end(), newest->kept.begin(), newest->kept.end());
+  if (!newest->req.keys.empty()) newest->req.keys.insert(newest->req.keys.end(), newest->kept.begin(), newest->kept.end());
   const uint32_t held = cache_->evict(s, UINT32_MAX);
   engine_.reset(s);
   impl_->slots[s] = nullptr;

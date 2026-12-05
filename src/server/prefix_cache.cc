@@ -448,9 +448,10 @@ void PrefixSession::fail() {
   cache_->release();
 }
 
-PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt,
-                                           bool split_last, bool defer_prompt_end) {
+PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt, bool split_last,
+                                           bool defer_prompt_end, const std::vector<uint32_t>* keys) {
   Report r;
+  const std::vector<uint32_t>& key = keys ? *keys : prompt;
   if (!cache_) {
     engine_.reset();
     const auto t0 = std::chrono::steady_clock::now();
@@ -460,7 +461,7 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt,
   }
   // the whole prompt may be restored only where its prompt-end snapshot sits at len (no split).
   const auto t_plan = std::chrono::steady_clock::now();
-  const PrefixCache::Plan plan = cache_->plan(prompt, resident_, valid_, !split_last);
+  const PrefixCache::Plan plan = cache_->plan(key, resident_, valid_, !split_last);
   r.plan_ms = ms_since(t_plan);
   valid_ = false;
   store_ms_ = 0;
@@ -485,7 +486,7 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt,
     // whole-prompt restore, which leaves nothing to prefill.
     const size_t end = split_last ? prompt.size() - 1 : prompt.size();
     if (plan.restart < end) {
-      prompt_ = &prompt;
+      prompt_ = &key;
       head_at_ = split_last ? 0 : end;
       defer_ = defer_prompt_end && !split_last;
       engine_.prefill(std::vector<uint32_t>(prompt.begin() + plan.restart, prompt.begin() + end));
@@ -504,7 +505,7 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt,
   r.kind = plan.kind;
   r.restart = plan.restart;
   r.store_ms = store_ms_;
-  resident_ = prompt;
+  resident_ = key;
   valid_ = true;
   if (!deferred_) cache_->release();   // with one, store_deferred() releases
   return r;

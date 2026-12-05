@@ -140,6 +140,19 @@ add_executable(prefix_cache_test server/prefix_cache_test.cc)
 target_include_directories(prefix_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(prefix_cache_test PRIVATE b70_server)
 add_test(NAME prefix_cache_test COMMAND prefix_cache_test)
+
+# host: an encoded prompt's images expanded (server/images.h) - the ids, the M-RoPE positions and delta against
+# transformers' get_rope_index (tests/server/qwen4_mrope_cases.json), the prefix cache's keys, the feature rows.
+add_executable(images_test server/images_test.cc)
+target_include_directories(images_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(images_test PRIVATE b70_server)
+add_test(NAME images_test COMMAND images_test ${CMAKE_SOURCE_DIR})
+# host: chat requests with images over HTTP on the mock engines and a fake vision side - the serial server and the
+# scheduler, the prefix cache on and off (restores past an unchanged image only), /tokenize, the refusals.
+add_executable(images_server_test server/images_server_test.cc)
+target_include_directories(images_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(images_server_test PRIVATE b70_server)
+add_test(NAME images_server_test COMMAND images_server_test)
 add_executable(prefix_server_test server/prefix_server_test.cc)
 target_include_directories(prefix_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(prefix_server_test PRIVATE b70_server)
