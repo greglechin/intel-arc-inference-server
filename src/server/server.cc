@@ -470,8 +470,8 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
     });
   });
   if (has_images && (!opts_.vision || opts_.chat_format.kind != ChatFormat::Kind::Qwen4))
-    throw BadRequest("image parts are refused: this server loads no vision tower (b70-serve loads Qwen4-35B-A3B's "
-                     "unless started with --vision off)");
+    throw BadRequest("image parts are refused: this server loads no vision tower (b70-serve loads the model's own "
+                     "unless started with --vision off; Kolibri-1 has none)");
   try {
     if (!r.chat) {
       prompt = r.prompt;

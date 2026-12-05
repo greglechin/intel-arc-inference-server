@@ -149,13 +149,17 @@ VisionDesc vision_desc(const std::string& snapshot_dir) {
   num("temporal_patch_size", built.temporal);
   num("spatial_merge_size", built.merge);
   num("in_channels", built.in_channels);
-  num("out_hidden_size", built.out_hidden);
   num("num_position_embeddings", double(built.pos_side) * built.pos_side);
   if (const common::json::Value* a = vc->find("hidden_act"); a != nullptr && (!a->is_string() || a->str() != "gelu_pytorch_tanh"))
     throw std::runtime_error(path + ": vision_config.hidden_act is not gelu_pytorch_tanh, the activation the vision kernels are built for");
   if (const common::json::Value* a = vc->find("deepstack_visual_indexes"); a != nullptr && (!a->is_array() || !a->arr().empty()))
     throw std::runtime_error(path + ": vision_config.deepstack_visual_indexes is not empty; the vision tower does not feed intermediate layers to the text model");
   VisionDesc d = built;
+  if (const common::json::Value* o = vc->find("out_hidden_size"); o != nullptr) {
+    if (!o->is_number() || o->num() < 1 || o->num() != double(uint32_t(o->num())))
+      throw std::runtime_error(path + ": vision_config.out_hidden_size is not a width");
+    d.out_hidden = uint32_t(o->num());
+  }
   if (const common::json::Value* rp = vc->find("rope_parameters"); rp != nullptr && rp->is_object()) {
     if (const common::json::Value* t = rp->find("rope_theta"); t != nullptr && t->is_number()) d.rope_theta = float(t->num());
     if (const common::json::Value* t = rp->find("rope_type"); t != nullptr && (!t->is_string() || t->str() != "axial"))
@@ -357,7 +361,7 @@ struct VisionTower::Device {
 
 VisionTower::VisionTower(l0::Context& ctx, const std::string& snapshot_dir, const VisionDesc& d, uint32_t max_patches)
     : max_patches_(max_patches) {
-  if (!(d == VisionDesc{}))
+  if (!(d == VisionDesc{.out_hidden = d.out_hidden}))
     throw std::runtime_error("vision tower: the description differs from the one the vision kernels are built for (use vision_desc())");
   if (max_patches == 0) throw std::runtime_error("vision tower: max_patches is 0");
   dev_ = std::make_unique<Device>(ctx, d, max_patches);

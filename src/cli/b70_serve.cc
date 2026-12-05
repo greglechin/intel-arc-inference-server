@@ -285,10 +285,10 @@ struct Flags {
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
   std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
-  [[=Help("auto|off|P", "Qwen4-35B-A3B's image input: its vision tower on card 0 (1.2 GB of VRAM at the\n"
-                        "default --vision-max-pixels). auto: on when the checkpoint holds the tower\n"
-                        "(model.visual.*); P: another checkpoint's tower and image processor, a directory\n"
-                        "or HF repo id (Qwen/Qwen4-35B-A3B). off: image parts are refused.")]]
+  [[=Help("auto|off|P", "image input: the model's vision tower on card 0 (1.2 GB of VRAM at the default\n"
+                        "--vision-max-pixels; Kolibri-1 has none). auto: on when the checkpoint holds the\n"
+                        "tower; P: another checkpoint's tower and image processor, a directory or HF repo id\n"
+                        "(the model's release). off: image parts are refused.")]]
   std::string vision = "auto";   // (cli/vision_side.h)
   [[=Help("N", "the largest image, pixels: a larger one is scaled down to it as the image\n"
                "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it.")]]
@@ -2220,13 +2220,15 @@ int run(int argc, char** argv) {
   // Flash-Next's several requests: two in flight on pp (each card runs one request's half of the layers while the other
   // card runs the other's); its own rule, before the Qwen family's.
   const bool is_q4 = cli::qwen4exp::is_qwen4exp(path);
-  const bool q4_vision = is_q4 && cli::qwen4exp::model_name(path) == "Qwen4-35B-A3B";
-  if (!q4_vision && ((f.vision != "auto" && f.vision != "off") || f.vision_max_pixels.given))
+  // --vision: the Qwen family's one tower (runtime/vision/vision_tower.h: Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next,
+  // Qwen4-35B-A3B; Inkling 2 Mini's own is serve_inkling's). Kolibri-1 has none.
+  const bool no_tower = !is_q4 && cli::kolibri::is_kolibri(path);
+  if (no_tower && ((f.vision != "auto" && f.vision != "off") || f.vision_max_pixels.given))
     throw std::runtime_error(std::string(f.vision_max_pixels.given ? "--vision-max-pixels" : "--vision " + f.vision) +
-                             ": only Qwen4-35B-A3B takes images; drop it");
-  // --vision: the checkpoint whose tower and image processor run (empty: none), checked before the device
+                             ": Kolibri-1 has no vision tower; drop it");
+  // the checkpoint whose tower and image processor run (empty: none), checked before the device
   std::string vision_dir;
-  if (q4_vision && f.vision != "off") {
+  if (!no_tower && f.vision != "off") {
     std::string dir;
     bool has = false;
     try {
@@ -2238,11 +2240,11 @@ int run(int argc, char** argv) {
     if (has)
       vision_dir = dir;
     else if (f.vision != "auto")
-      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.*); name a " +
-                               "checkpoint with Qwen4-35B-A3B's, e.g. Qwen/Qwen4-35B-A3B");
-    else if (!dir.empty())
-      std::print(stderr, "vision: {} holds no vision tower (model.visual.*): image parts are refused; --vision "
-                 "Qwen/Qwen4-35B-A3B runs the release's\n", dir.c_str());
+      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.*); name the " +
+                               "model's release (e.g. Qwen/Qwen4-35B-A3B), which does");
+    else if (!dir.empty() && loader::read_json(dir + "config.json").find("vision_config") != nullptr)
+      std::print(stderr, "vision: {} holds no vision tower (model.visual.*): image parts are refused; --vision <the "
+                 "model's release> runs its tower\n", dir.c_str());
   }
   const bool q4_seqs = max_num_seqs > 1 && is_q4;
   if (q4_seqs) cli::qwen4exp::check_seqs(pipe, max_num_seqs, cli::qwen4exp::model_name(path));

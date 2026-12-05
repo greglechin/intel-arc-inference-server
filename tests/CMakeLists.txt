@@ -4116,13 +4116,14 @@ if(TARGET b70-serve)
     EXPECT "runs at most 8 requests at once on two cards")
   b70_serve_reject(cli_reject_serve_qwen4exp_seqs_one ${_q4_cfg} --max-num-seqs 5 --parallel 1
     EXPECT "runs at most 4 requests at once on one card")
-  # --vision: Qwen4-35B-A3B only, and a named checkpoint that resolves
-  b70_serve_reject(cli_reject_serve_vision_other ${_q4_cfg} --vision Qwen/Qwen4-35B-A3B
-    EXPECT "--vision Qwen/Qwen4-35B-A3B: only Qwen4-35B-A3B takes images")
+  # --vision: not on Kolibri-1 (no tower), and a named checkpoint that resolves (tests/model/qwen4-moe: Qwen4-35B-A3B's
+  # model_type stub)
+  b70_serve_reject(cli_reject_serve_vision_kolibri ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1 --vision Qwen/Qwen4-35B-A3B
+    EXPECT "--vision Qwen/Qwen4-35B-A3B: Kolibri-1 has no vision tower")
   b70_serve_reject(cli_reject_serve_qwen4_moe_vision_missing ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
     --parallel 1 --vision /nonexistent/vision EXPECT "--vision /nonexistent/vision: not a directory")
   set_tests_properties(
-    cli_reject_serve_vision_other cli_reject_serve_qwen4_moe_vision_missing
+    cli_reject_serve_vision_kolibri cli_reject_serve_qwen4_moe_vision_missing
     cli_reject_serve_qwen4exp_seqs_replica cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one
     cli_reject_serve_qwen4exp_split_alone cli_reject_serve_qwen4exp_tokenizer
     cli_reject_serve_layers_other PROPERTIES LABELS qwen4exp)
