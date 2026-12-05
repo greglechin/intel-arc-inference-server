@@ -180,7 +180,10 @@ class PrefixSession {
   // Throws what the engine throws; the resident session is then unknown.
   // `defer_prompt_end` (without split_last): the prompt-end snapshot keeps its head image in the hook, its state and
   // KV wait for store_deferred() - which the caller makes before the first decode step, after the first id is out.
-  Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false);
+  // `keys` (a prompt with images, server/images.h): the ids the cache matches and stores in place of `prompt`'s, which
+  // the engine prefills.
+  Report begin(const std::vector<uint32_t>& prompt, bool split_last = false, bool defer_prompt_end = false,
+               const std::vector<uint32_t>* keys = nullptr);
   // The deferred prompt-end snapshot's state and KV (nothing without one). Returns the store time in ms.
   double store_deferred();
   void fed(uint32_t id);                 // every id step() returned: its KV is written
