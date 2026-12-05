@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <set>
 #include <string>
@@ -621,6 +622,48 @@ void test_split_last() {
   for (const auto& e : e2.events) CHECK(e != "replay 0:1");
   std::printf("split-last: prefill to len - 1, snapshot there, the last id replayed; B restored at %u\n",
               b.fin.cached_tokens);
+}
+
+// The disk tier under the scheduler: a request's entries are written through, and a new PrefixSlots over the same
+// directory (a restart) restores the conversation's next turn from them, the ids the same as a cold run's.
+void test_disk_restart() {
+  const char* tmp = std::getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/scheduler_disk.XXXXXX";
+  CHECK(::mkdtemp(dir.data()) != nullptr);
+  server::DiskConfig disk;
+  disk.dir = dir;
+  disk.cap_bytes = size_t(1) << 30;
+  disk.model = "mock";
+  const Spec a{P(36, 9), 6, {}};
+  const Out a_alone = alone(a);
+  Spec d{a.prompt, 10, {}};
+  d.prompt.insert(d.prompt.end(), a_alone.ids.begin(), a_alone.ids.end());
+  for (uint32_t i = 0; i < 5; ++i) d.prompt.push_back(7000 + i);
+  MallocAlloc alloc;
+  {
+    MockBatchEngine eng(1);
+    server::PrefixSlots cache(eng, 1 << 20, alloc, &disk);
+    Scheduler s(eng, opts(), &cache);
+    Out oa;
+    CHECK(s.submit(make(a, oa, eng)) != nullptr);
+    drain(s);
+    same_as_alone("disk, first run", a, oa);
+  }   // the writer finishes before the cache's memory goes back
+  MockBatchEngine eng(1);
+  server::PrefixSlots cache(eng, 1 << 20, alloc, &disk);
+  CHECK(cache.cache().disk_entries() > 0);
+  CHECK_EQ(cache.cache().entries(), size_t(0));
+  Scheduler s(eng, opts(), &cache);
+  Out od;
+  CHECK(s.submit(make(d, od, eng)) != nullptr);
+  drain(s);
+  same_as_alone("disk, restored after a restart", d, od);
+  CHECK_EQ(cache.last_kind(0), server::PrefixCache::Plan::Restore);
+  CHECK(od.fin.cached_tokens > 0);
+  std::printf("disk tier: the next turn restored from disk after a restart, cached %u of %zu\n", od.fin.cached_tokens,
+              d.prompt.size());
+  s.stop();
+  std::filesystem::remove_all(dir);
 }
 
 SchedulerOptions lookup_opts(uint32_t history = 0) {
@@ -1968,6 +2011,7 @@ int main() {
   test_kv_form();
   test_slot_lengths();
   test_split_last();
+  test_disk_restart();
   test_lookup_per_request();
   test_slot_failure();
   test_prefill_cut_and_overlap();

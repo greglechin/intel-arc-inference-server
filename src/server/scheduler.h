@@ -266,7 +266,8 @@ struct SlotCacheIface {
 // (the prompt-end snapshot there) and fed(slot, last id) after the replay.
 class PrefixSlots : public SlotCacheIface {
  public:
-  PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc);
+  // `disk`: the disk tier's directory and cap (null: no disk tier).
+  PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk = nullptr);
   uint32_t match(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   void prefilled(uint32_t slot, uint32_t end, bool last) override;

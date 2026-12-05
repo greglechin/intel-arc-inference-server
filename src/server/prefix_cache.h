@@ -28,6 +28,12 @@
 // tail is one prefill and the prompt-end snapshot is at len; a restore at a block end then
 // reproduces a cold run bitwise.
 //
+// The disk tier (prefix_disk.h; PrefixCache::enable_disk, off by default) keeps every committed entry in a directory as
+// well: a writer thread copies it out after commit(), an entry evicted from RAM stays in the tree as a stub that only
+// the disk holds, and plan() reads the stubs its restore needs back into pinned RAM (allocating as a store does) before
+// it hands out the pointers. The tree is rebuilt from the files' headers at start, so a restarted server restores a
+// session from disk. RAM stays the gateway: nothing is restored from disk without passing through it.
+//
 // without the split the prompt-end snapshot also keeps the engine's head image
 // (EngineIface::save_head: the last prompt row's logits and the first generated id), so the
 // same prompt again restores the whole of it - pos == len, the first id pending, no prefill.
@@ -41,6 +47,7 @@
 #include <vector>
 
 #include "server/deps.h"
+#include "server/prefix_disk.h"
 
 namespace server {
 
@@ -71,6 +78,12 @@ class PrefixCache {
   PrefixCache(size_t budget_bytes, size_t state_bytes, KvBytesFn kv_bytes, uint32_t block,
               HostAlloc& alloc, HashFn hash = {}, uint64_t kv_form = 0, size_t head_bytes = 0);
   ~PrefixCache();
+  // Turns the disk tier on, before the first use: creates cfg.dir's namespace for this cache's sizes and chain root,
+  // rebuilds the tree's disk-only entries from the files' headers and says what it found. Throws std::runtime_error
+  // naming what to do when the directory cannot be used.
+  void enable_disk(const DiskConfig& cfg);
+  // Deletes this cache's files (after the queued writes are done): the cache is dropped next, as reset does.
+  void forget_disk();
   PrefixCache(const PrefixCache&) = delete;
   PrefixCache& operator=(const PrefixCache&) = delete;
 
@@ -110,6 +123,9 @@ class PrefixCache {
       const void* host;
     };
     std::vector<Run> kv;                 // Restore: load_kv runs covering [kv_from, restart)
+    uint32_t disk_entries = 0;           // the entries read back from disk for this plan, their bytes and the time
+    size_t disk_bytes = 0;
+    double disk_ms = 0;
   };
   // `resident` = the ids whose state and KV the card holds (resident.size() == pos),
   // `resident_valid` false after a failure. Pins the entries it returns until release().
@@ -131,7 +147,8 @@ class PrefixCache {
   size_t bytes_used() const { return used_; }
   uint64_t kv_form() const;              // the root of every chain
   size_t budget() const { return budget_; }
-  size_t entries() const;
+  size_t entries() const;                // in RAM
+  size_t disk_entries();                 // with a complete file (in RAM as well, or only on disk)
   uint32_t block() const { return block_; }
 
  private:
@@ -144,6 +161,17 @@ class PrefixCache {
   void everybody_wants_a_backstage_pass(const Entry& e);   // frees an entry: a block's one allocation, a snapshot's two
   void but_a_rooms_too_small_cant_fit_that_mass(Entry* e);   // unlinks an entry and frees it
   void pin(Entry* e);
+  // the disk tier
+  void reap();                           // the writer's finished writes and the pruner's deletions, into the tree
+  void maybe_write(Entry* e);            // queues a committed entry that has no file
+  void touch(Entry* e);
+  DiskMeta meta_of(const Entry& e) const;
+  bool map_in(Entry* e);                 // gives a stub its memory
+  bool promote(Entry* e);                // a stub's memory filled from its file
+  bool bring_in(const std::vector<Entry*>& need);   // every stub of `need` promoted, `need` held meanwhile
+  void to_stub(Entry* e);                // frees an entry that has a file and keeps it in the tree
+  void mark_dead(Entry* e);              // an entry whose file is gone, and what hangs off it: never a hit again
+  void reap_dead();
 
   size_t budget_, state_bytes_, head_bytes_;
   KvBytesFn kv_bytes_;
@@ -157,13 +185,20 @@ class PrefixCache {
   uint64_t next_keep_ = 0;
   size_t used_ = 0;
   uint64_t clock_ = 0;
+  size_t n_resident_ = 0, n_dead_ = 0;
+  std::unique_ptr<PrefixDisk> disk_;
+  std::map<std::string, Entry*> by_file_;   // file name -> the entry it belongs to
+  uint32_t promoted_ = 0;                // the current plan()'s reads from disk
+  size_t promoted_bytes_ = 0;
+  double promoted_ms_ = 0;
 };
 
 // The request path with the cache on; with budget 0 it is today's server:
 // reset() and a full prefill.
 class PrefixSession {
  public:
-  PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc* alloc);
+  // `disk`: the disk tier's directory and cap (null: no disk tier).
+  PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc* alloc, const DiskConfig* disk = nullptr);
   ~PrefixSession();
   bool enabled() const { return cache_ != nullptr; }
 
@@ -175,6 +210,9 @@ class PrefixSession {
                                                             // len - 1 and the last id's replay
     double plan_ms = 0;                  // the cache lookup (the prompt's block hashes against the entries)
     double deferred_store_ms = 0;        // the prompt-end snapshot's state and KV, after the first id (in store_ms)
+    uint32_t disk_entries = 0;           // entries read back from disk for the restore, their bytes and the time
+    size_t disk_bytes = 0;               // (in plan_ms)
+    double disk_ms = 0;
   };
   // Leaves the engine at pos == prompt.size() with the first generated id pending.
   // Throws what the engine throws; the resident session is then unknown.
