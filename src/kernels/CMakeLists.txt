@@ -256,6 +256,37 @@ set(CTRL_DEFINES CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=2 CTRL_OUT=10 CTRL_DEBUG=18)
 # verify and wide forms; MROPE_ROWS_DEFINES: the prompt pass's, which read each row's positions from a last argument.
 set(MROPE_DECODE_DEFINES MROPE=1 CTRL_SHIFT=192 MROPE_H_END=33 MROPE_W_END=30 MROPE_BLK=4)
 set(MROPE_ROWS_DEFINES MROPE=1 MROPE_ROWS=1 MROPE_H_END=33 MROPE_W_END=30 MROPE_BLK=4)
+# BROW_SHIFT: the row table's shift word (runtime::BatchRow::shift; kernels::batch_row::kShift), what the `_ROWS` builds with
+# MROPE rope each row at beside its position.
+set(MROPE_BROW_DEFINES BROW_SHIFT=7)
+# add_mr_twin(NAME MR_NAME ROWS_FORM): the M-RoPE build of kernel NAME, named MR_NAME, from NAME's command line (as
+# add_ocloc_kernel recorded it) plus the MROPE defines of the form it is: ROWS_FORM 0 the decode, verify and wide builds
+# (MROPE_DECODE_DEFINES, and with `_ROWS` the row table's shift word), 1 the prompt pass's (MROPE_ROWS_DEFINES). A twin
+# another block builds (q4_set_kernel's, the same command line) is that block's. Where NAME is a row of a kernel table
+# (b70_variant) the engine binds the twin instead, and the row moves to it.
+function(add_mr_twin NAME MR_NAME ROWS_FORM)
+  if(NOT TARGET kernel_${MR_NAME})
+    get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME})
+    if(NOT _a)
+      message(FATAL_ERROR "add_mr_twin(${NAME}): no add_ocloc_kernel line builds it")
+    endif()
+    cmake_parse_arguments(P "" "SOURCE" "DEFINES;DEPENDS;OPTIONS" ${_a})
+    if(ROWS_FORM)
+      set(_d ${MROPE_ROWS_DEFINES})
+    else()
+      set(_d ${MROPE_DECODE_DEFINES})
+      if(NAME MATCHES "_ROWS")
+        list(APPEND _d ${MROPE_BROW_DEFINES})
+      endif()
+    endif()
+    add_ocloc_kernel(${MR_NAME} SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} ${_d}
+                     DEPENDS ${P_DEPENDS} ${B70_KERNEL_SRC_DIR}/mrope.h OPTIONS ${P_OPTIONS})
+  endif()
+  get_property(_t GLOBAL PROPERTY B70_VARIANT_TABLE_OF_${NAME})
+  if(_t)
+    b70_variant_rebind(${_t} ${NAME} ${MR_NAME})
+  endif()
+endfunction()
 # Inkling's row steps (several requests): the row table's words (runtime::BatchRow) its kernels read - BROW_ACC a run's
 # accepted rows at its commit (BatchRow::pad[0]).
 set(INK_BROW_DEFINES BATCH_ROWS=1 BROW_WORDS=8 BROW_POS=0 BROW_KVB=1 BROW_SLOT=4 BROW_ACC=6)
@@ -3763,6 +3794,22 @@ if(NOT TARGET kernel_prep_res_fold_M1_K2560_SP0_G20)
   add_prep_res_fold(1 2560 0 20)
 endif()
 add_prep_norm_finish(1 2560 20 20)
+
+# ==== the M-RoPE builds of the Qwen3.8 / Ornith attention writers ==== (begin) ====
+# Additive only: new names, each the command line of its plain binary (add_mr_twin) plus -DMROPE (kernels/mrope.h) - the
+# images of runtime::Engine's models (Qwen3.8-27B 24 / 4 heads, Ornith 16 / 2, a tensor-parallel Qwen3.8 card 12 / 2).
+# The name is the plain one with `_MR` after its shape suffix (kernels::attn_prep_variant's `mr`): attn_prep_M<M>[_Q<q>KV<kv>]
+# _MR[_KV8][_ROWS][_PG<page>] at every M, KV form, row build and page those shapes have, the MTP head's `_S1` writers
+# aside (the head keeps index positions). Every list the engine captures binds these in place of the plain ones; Ornith's
+# at M 1..8 and 16 are the Qwen4-35B-A3B set's too (the same command line, built here first).
+get_property(_mr_decode DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
+list(FILTER _mr_decode INCLUDE REGEX "^kernel_attn_prep_M[0-9]+(_Q16KV2|_Q12KV2)?(_KV8)?(_ROWS)?(_PG[0-9]+)?$")
+foreach(_t IN LISTS _mr_decode)
+  string(REGEX REPLACE "^kernel_" "" _n "${_t}")
+  string(REGEX REPLACE "^(attn_prep_M[0-9]+(_Q16KV2|_Q12KV2)?)(.*)$" "\\1_MR\\3" _mr "${_n}")
+  add_mr_twin(${_n} ${_mr} 0)
+endforeach()
+# ==== the M-RoPE builds of the Qwen3.8 / Ornith attention writers ==== (end) ====
 
 # ==== The qwen4_exp shape sets ==== (begin) ====
 # Additive only: new names; the q4_ sources' shapes are #ifndef defines whose defaults are Flash-Next's, so every

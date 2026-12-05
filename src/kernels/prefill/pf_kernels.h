@@ -85,9 +85,11 @@ inline std::string pf_attn_prep_variant(unsigned q = kRefFaQHeads, unsigned kv =
 // The bf16-`attn_q` build of the SAME source, bound by the composed
 // attention path. It writes no `attn_gate`: `pf_attn_gate` reads
 // the gate columns straight out of `qkv_partials`.
-inline std::string pf_attn_prep_q16_variant(unsigned q = kRefFaQHeads,
-                                            unsigned kv = kRefFaKvHeads) {
-  return "pf_attn_prep_q16" + fa_suffix(q, kv);
+// `mr` (here and on the int8-KV writers below): the M-RoPE build (`_MR`, -DMROPE_ROWS, mrope.h): a last argument holds
+// the chunk's (t, h, w) rotary positions (runtime::prefill::ChunkMedia) - what the target's prompt pass binds; the MTP
+// head's kv-only writer keeps index positions.
+inline std::string pf_attn_prep_q16_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads, bool mr = false) {
+  return "pf_attn_prep_q16" + fa_suffix(q, kv) + (mr ? "_MR" : "");
 }
 // the same build over the kv heads only (KV_ONLY, grid (kv-heads, C)) - its name after kv_paged's suffix.
 inline std::string kv_only(const std::string& variant) { return variant + "_KVO"; }
@@ -126,8 +128,9 @@ inline std::string pf_flash_attn_g_variant(unsigned q = kRefFaQHeads, unsigned k
 // attention reading int8 + scales, and the gate that un-rotates first. Additive.
 // `own` names the l0-int8 prompt pass's twins for a split chunk (kv8.cl KV8_OWN): the writer also stores the
 // chunk's rows as bf16 into the widened scratch, the split readers take those rows from it.
-inline std::string pf_attn_prep_kv8_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads, bool own = false) {
-  return "pf_attn_prep_kv8" + std::string(own ? "_own" : "") + fa_suffix(q, kv);
+inline std::string pf_attn_prep_kv8_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads, bool own = false,
+                                            bool mr = false) {
+  return "pf_attn_prep_kv8" + std::string(own ? "_own" : "") + fa_suffix(q, kv) + (mr ? "_MR" : "");
 }
 inline std::string pf_flash_attn_kv8_variant(unsigned q = kRefFaQHeads,
                                              unsigned kv = kRefFaKvHeads) {
@@ -148,8 +151,9 @@ inline std::string pf_flash_attn_kv8_raw_pair_variant(unsigned q = kRefFaQHeads,
 }
 // the int8 prompt pass, kv8.cl KV8_I8S: the writer with int8 q and fp32 q scales, and the pair (with its kv8_widen)
 // scoring by int8 DPAS; at Qwen3.8's 24 / 4 and the tensor-parallel card's 12 / 2.
-inline std::string pf_attn_prep_kv8_i8s_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
-  return "pf_attn_prep_kv8_I8S" + fa_suffix(q, kv);
+inline std::string pf_attn_prep_kv8_i8s_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads,
+                                                bool mr = false) {
+  return "pf_attn_prep_kv8_I8S" + fa_suffix(q, kv) + (mr ? "_MR" : "");
 }
 inline std::string pf_flash_attn_kv8_raw_pair_i8s_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_kv8_raw_pair_I8S" + fa_suffix(q, kv);

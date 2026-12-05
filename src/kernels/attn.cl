@@ -317,13 +317,18 @@
 
 #include "bf16.h"
 
-// -DMROPE (Qwen4's M-RoPE, mrope.h): attn_prep ropes row p at p + Control::rope_shift. Unset, ROPE_P is the identity and
-// the source below is token for token what it was.
+// -DMROPE (the Qwen family's M-RoPE, mrope.h): attn_prep ropes row p at p + Control::rope_shift - with BATCH_ROWS, at
+// p + the row's own word BROW_SHIFT of the row table (runtime::BatchRow::shift: each row is its slot's request's).
+// Unset, ROPE_P is the identity and the source below is token for token what it was.
 #ifdef MROPE
 #ifdef BATCH_ROWS
-#error "attn_prep: MROPE has no BATCH_ROWS form (a row table carries no shift)"
+#ifndef BROW_SHIFT
+#error "attn_prep BATCH_ROWS with MROPE: BROW_SHIFT (the row table's shift word) must be defined"
 #endif
+#define ROPE_P(p) ((p) + rows[m * BROW_WORDS + BROW_SHIFT])
+#else
 #define ROPE_P(p) ((p) + ctrl[CTRL_SHIFT])
+#endif
 #else
 #define ROPE_P(p) (p)
 #endif
@@ -426,7 +431,7 @@ __kernel void attn_prep(__global const uint* restrict ctrl,
 #ifndef BATCH_ROWS
   __global const float* restrict cs = rope + (size_t)ROPE_P(pos + m) * 2 * ROT_HALF;
 #else
-  __global const float* restrict cs = rope + (size_t)pm * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)ROPE_P(pm) * 2 * ROT_HALF;
 #endif
   float outv;
   if (i < ROT_HALF) {

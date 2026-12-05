@@ -49,7 +49,7 @@ void verify_names(const model::ModelDesc& d, unsigned M, bool int8, std::set<std
   out.insert(kernels::gdn_step_slots_variant(M, d.gdn_layers, k, v));
   out.insert(kernels::gdn_step_defer_variant(M, d.gdn_layers, k, v));   // one slot's lists, the flush (M 1)
   out.insert(kernels::prep_gated_head_variant(M, k, v));
-  out.insert(kernels::attn_prep_variant(M, q, kv));
+  out.insert(kernels::attn_prep_variant(M, q, kv, true));   // the target's writer: the M-RoPE build
   out.insert(kernels::attn_v2_variant(M, kT, q, kv));
   out.insert(bf16(M, H, md.router_n()));
   out.insert(kernels::moe_variant(M, md.experts, md.top_k, H, md.expert_intermediate));
@@ -97,7 +97,7 @@ void wide_names(const model::ModelDesc& d, unsigned M, std::set<std::string>& ou
     out.insert(kernels::gdn_ring_commit_variant(d.gdn_conv_dim()));
   }
   out.insert(kernels::prep_gated_head_variant(M, k, v));
-  out.insert(kernels::attn_prep_variant(M, q, kv));
+  out.insert(kernels::attn_prep_variant(M, q, kv, true));   // the target's writer: the M-RoPE build
   out.insert(kernels::attn_v2_variant(M, kT, q, kv));
   out.insert(kernels::attn_verify_dpas_variant(M, kT, false, q, kv));
   out.insert(rowg(H, md.router_n()));
@@ -151,14 +151,14 @@ void row_names(const model::ModelDesc& d, std::set<std::string>& out) {
   const model::MoeDesc& md = d.moe;
   using namespace kernels;
   for (unsigned M = 1; M <= 4; ++M) {
-    out.insert(kv_paged(attn_prep_variant(M, q, kv)));
+    out.insert(kv_paged(attn_prep_variant(M, q, kv, true)));
     out.insert(kv_paged(attn_prep_s1_variant(M, q, kv)));
     out.insert(kv_paged(attn_v2_variant(M, kT, q, kv)));
     if (M > 1) out.insert(prep_res_fold_variant(M, H, 1, kG));
   }
   for (unsigned M = 2; M <= 8; ++M) {
     out.insert(gdn_step_rows_variant(M, d.gdn_layers, d.gdn_k_heads, d.gdn_v_heads));
-    out.insert(kv_paged(attn_prep_rows_variant(M, false, false, q, kv)));
+    out.insert(kv_paged(attn_prep_rows_variant(M, false, false, q, kv, true)));
     out.insert(kv_paged(attn_prep_rows_variant(M, true, false, q, kv)));
     out.insert(kv_paged(attn_v2_rows_variant(M, kT, false, q, kv)));
     if (M <= 4) continue;
@@ -198,7 +198,7 @@ int main() {
   if (wide)
     for (unsigned M : {16u, 32u, 64u}) wide_names(o, M, bound);
 
-  if (block.contains(kernels::kv_paged(kernels::attn_prep_variant(1, o.fa_q_heads, o.fa_kv_heads))))
+  if (block.contains(kernels::kv_paged(kernels::attn_prep_variant(1, o.fa_q_heads, o.fa_kv_heads, true))))
     row_names(o, bound);
 
   int bad = 0;
@@ -219,7 +219,8 @@ int main() {
   // missing binary on the GPU machine.
   CHECK(bound.count("gdn_step_slots_M1_G30_GK16V32") && bound.count("gdn_step_slots_M4_G30_GK16V32"));
   CHECK(bound.count("gdn_step_defer_M1_G30_GK16V32") && bound.count("gdn_step_defer_M4_G30_GK16V32"));
-  CHECK(bound.count("moe_M4_E256_T8_D2048_I512") && bound.count("attn_prep_M2_Q16KV2_S1"));
+  CHECK(bound.count("moe_M4_E256_T8_D2048_I512") && bound.count("attn_prep_M2_Q16KV2_S1") &&
+        bound.count("attn_prep_M2_Q16KV2_MR"));
   CHECK(bound.count("prep_norm_finish_M3_K2048_G20_W20_X4096_P2") &&
         bound.count("prep_res_fold_M1_K2048_SP1_G20_Z") && bound.count("gemv_bf16_M1_K4096_N2048"));
   CHECK(bound.count("pf_res_norm_K2048_SP1_G20_Z") && bound.count("pf_bf16_slab_K4096"));

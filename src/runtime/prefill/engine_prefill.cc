@@ -109,6 +109,7 @@ void Engine::prepare_prefill() {
   uint32_t longest = 0;
   for (uint32_t q = 0; q < slots(); ++q) longest = std::max(longest, slot_len(q));
   if (!pf_) pf_.reset(new PrefillScratch(ctx_, buffers_.max_len, *model_.desc, cap, longest));
+  if (!pf_media_) pf_media_ = std::make_unique<prefill::MediaStage>(ctx_, pf_->chunk_cap(), model_.desc->hidden);
   if (kv_cache() == KvCache::Int8) pf_->kv8_raw_buffer();
   // without the MTP head, a prompt pass's ending runs keep their normed rows here (prefill_runs; the plan counts it)
   if (!mtp_ && !pf_own_.head_rows)
@@ -182,6 +183,14 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         std::to_string(max_len()) +
         " -- the KV cache and the RoPE table stop there. Start a new session with reset(), or"
         " load the model and the engine with a larger max_len.");
+  // a prompt that ends its media: the steps after it rope their token at p + shift, so the prompt's last tokens must be
+  // text after the last image (the chat template's assistant turn)
+  const PromptMedia* const pm = media();
+  if (const uint32_t end = base + uint32_t(ids.size());
+      pm && end >= pm->pos.size() && !qwen4exp::media_decodable(pm, end, end, model_.desc->hidden))
+    throw std::runtime_error(
+        "runtime::Engine::prefill: the prompt ends inside an image's tokens: end it with text (the chat template's "
+        "assistant turn)");
   need_pages(cur_, kv_write_from(cur_), base + uint32_t(ids.size()), "prefill");   // before a chunk writes
 
   prepare_prefill();
@@ -260,6 +269,8 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     control_->pos = base + uint32_t(off);
     control_->n_active = C;
     note_kv(base + uint32_t(off) + C);   // before the chunk writes, so a throw leaves it counted
+    pf_media_->begin();
+    const prefill::ChunkMedia chunk_media = pf_media_->stage(pm, base + uint32_t(off), C);
     if (mtp_) {
       const uint32_t pos = base + uint32_t(off);
       hctl_->pos = pos == 0 ? 0 : pos - 1;
@@ -278,7 +289,7 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     prefill::step_chunk(pfx_->cx, pfx_->kc, *pf_, model_, buffers_.max_len, control_,
                       base + uint32_t(off), C, persist_.gdn_state, persist_.conv_ring,
                       persist_.kv_k, persist_.kv_v, persist_.kv_lay, backend, q,
-                      drafter_ ? &df_taps : nullptr, slot);
+                      drafter_ ? &df_taps : nullptr, slot, &chunk_media);
     if (mtp_)
       prefill::step_mtp_kv(pfx_->cx, pfx_->kc, *pf_, model_, hctl_, base + uint32_t(off), C, hid,
                            mtp_->kv_lay.at_base(mtp_->kv_lay.layer(mtp_->kv_k.ptr(), mtp_->kv_v.ptr(), 0),
@@ -345,6 +356,9 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     if (size_t(base[k]) + r.n > size_t(max_len()))
       fail("slot " + std::to_string(r.slot) + ": pos " + std::to_string(base[k]) + " + " + std::to_string(r.n) +
            " ids exceeds its " + std::to_string(max_len()) + " positions");
+    if (const uint32_t end = base[k] + r.n; media() && end >= media()->pos.size() &&
+                                            !qwen4exp::media_decodable(media(), end, end, model_.desc->hidden))
+      fail("slot " + std::to_string(r.slot) + "'s prompt ends inside an image's tokens");
     need_pages(cur_, kv_write_from(cur_), base[k] + r.n, "prefill");   // before the pass writes
     row0[k] = rows;
     rows += r.n;
@@ -388,11 +402,14 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
   std::vector<prefill::PrefillSlot> pslot(runs.size());
   std::vector<prefill::PrefillTaps> ptaps(runs.size());
   std::vector<prefill::PassRun> pass(runs.size());
+  std::vector<prefill::ChunkMedia> pmedia(runs.size());   // each run's images, staged back to back
   std::vector<uint32_t> df_r0(runs.size(), 0);
+  pf_media_->begin();
   for (size_t k = 0; k < runs.size(); ++k) {
     const PrefillRunIn& r = runs[k];
     select(r.slot);
     std::memcpy(pf_->ids.as<uint32_t>() + row0[k], r.ids, size_t(r.n) * 4);
+    pmedia[k] = pf_media_->stage(media(), base[k], r.n, row0[k]);
     control_->pos = base[k];
     control_->n_active = r.n;
     note_kv(base[k] + r.n);   // before the pass writes, so a throw leaves it counted
@@ -418,7 +435,7 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
       ptaps[k].r0 = df_r0[k];
     }
     pass[k] = prefill::PassRun{row0[k], r.n, base[k], control_, slots() > 1 ? &pslot[k] : nullptr,
-                               drafter_ ? &ptaps[k] : nullptr};
+                               drafter_ ? &ptaps[k] : nullptr, &pmedia[k]};
   }
   prefill::step_pass(pfx_->cx, pfx_->kc, *pf_, model_, buffers_.max_len, pass, persist_.gdn_state,
                      persist_.conv_ring, persist_.kv_k, persist_.kv_v, persist_.kv_lay, backend, q);
