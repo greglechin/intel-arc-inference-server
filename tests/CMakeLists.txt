@@ -5427,6 +5427,28 @@ if(B70_INKLING_SNAPSHOT)
   endif()
 endif()
 
+# card (two for pp and tp; skipped, 77, without): Inkling's images - a request's embedding rows over the image tokens of
+# the prompt pass, on one card, pp and tp: identity rows, cuts through the image, the rows used, the drafter, nothing held
+# over, and pp's run bitwise one card's.
+add_executable(inkling2_media_test runtime/inkling2_media_test.cc)
+target_include_directories(inkling2_media_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling2_media_test PRIVATE b70_inkling2_runtime)
+foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
+  add_dependencies(inkling2_media_test kernel_${name})
+endforeach()
+if(B70_INKLING_SNAPSHOT)
+  add_test(NAME inkling2_media_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}")
+  add_test(NAME inkling2_media_kv8_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}" kv8)
+  add_test(NAME inkling2_media_int8_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}" int8)
+  set_tests_properties(inkling2_media_test inkling2_media_kv8_test inkling2_media_int8_test
+                       PROPERTIES LABELS "inkling;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  if(B70_INKLING_DFLASH2)   # the DFlash 2 drafter in DSpark's place
+    add_test(NAME inkling2_dflash_media_test COMMAND inkling2_media_test "${B70_INKLING_SNAPSHOT}"
+             "dflash=${B70_INKLING_DFLASH2}")
+    set_tests_properties(inkling2_dflash_media_test PROPERTIES LABELS "inkling;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  endif()
+endif()
+
 # card 0: several requests on one card's KV page pool (the engine's pool form; the drafter off) - a request alone is
 # today's engine, a row step of two requests bitwise each run alone, two requests decoding together against each
 # alone, request 0 isolated from request 1, a prompt into a request's pages from mid-page, snapshots across the engines;

@@ -10,6 +10,7 @@
 #include "kernels/inkling2_kernels.h"
 #include "kernels/kolibri_kernels.h"
 #include "kernels/prefill/pf_kernels.h"
+#include "runtime/inkling2/inkling2_media.h"
 #include "runtime/prefill_chunks.h"
 
 namespace runtime::inkling2 {
@@ -49,6 +50,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   auto* staging = static_cast<uint32_t*>(buffers_.prefill.ids->ptr());
   for (const auto id : ids) contract_assert(id < D::vocab);
   std::copy(ids.begin(), ids.end(), staging);
+  media_stage_.clear();
 
   const auto first = kernels_.size();
   const uint32_t end = committed_ + uint32_t(ids.size());
@@ -107,6 +109,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     report_profile("prompt profile: " + std::to_string(ids.size()) + " ids",
                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
   while (kernels_.size() > first) kernels_.pop_back();
+  media_stage_.clear();
   committed_ = ctrl_->pos = end;
   prefill_logits_ = true;
   if (block_hook_) block_hook_(end, end % kBlock == 0);   // the prompt's end: its first id chosen
@@ -141,12 +144,13 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     const uint32_t end = committed_ + r.n;
     need_pages(end, "prefill");
     written_ = std::max(written_, end);
-    pass.push_back({rows, r.n, committed_, end, view_});
+    pass.push_back({rows, r.n, committed_, end, view_, media_.get()});
     std::copy(r.ids, r.ids + r.n, staging + rows);
     rows += r.n;
   }
   if (rows > prefill_rows_) bad(std::to_string(rows) + " rows exceed the pass's " + std::to_string(prefill_rows_));
   const auto first = kernels_.size();
+  media_stage_.clear();
   {
     auto list = l0::CmdList::immediate_async(ctx_);
     PrefillWalk w = prefill_walk(PrefillChunk{pass[0].position, rows, desc_.visits}, staging, false, buffers_.prefill);
@@ -158,6 +162,7 @@ void Engine::prefill_runs(std::span<const PrefillRunIn> runs) {
     list.host_synchronize();
   }
   while (kernels_.size() > first) kernels_.pop_back();
+  media_stage_.clear();
   for (size_t k = 0; k < runs.size(); ++k) {
     select(runs[k].slot);
     committed_ = ctrl_->pos = pass[k].end;
@@ -326,6 +331,21 @@ void Engine::record_dflash_prompt_context(l0::CmdList& list, const PrefillChunk&
   }
 }
 
+void Engine::inject_media(l0::CmdList& list, void* x, const PassRun& run) {
+  if (!run.media) return;
+  constexpr size_t H = D::hidden;
+  for (const PromptMedia::Rows& r : run.media->rows) {
+    const uint32_t a = std::max(r.at, run.position), b = std::min<uint32_t>(r.at + r.bf16.size() / H, run.position + run.rows);
+    if (a >= b) continue;
+    // bf16 to fp32 is a shift: the rows reach x exactly as the tower made them
+    auto& stage = *media_stage_.emplace_back(std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, size_t(b - a) * H * f32));
+    const uint16_t* from = r.bf16.data() + size_t(a - r.at) * H;
+    auto* to = stage.as<uint32_t>();
+    for (size_t i = 0; i < size_t(b - a) * H; ++i) to[i] = uint32_t(from[i]) << 16;
+    list.copy(static_cast<std::byte*>(x) + size_t(run.row0 + a - run.position) * H * f32, stage.ptr(), stage.size());
+  }
+}
+
 void Engine::record_prefill_chunk(l0::CmdList& list, const PrefillChunk& chunk, const uint32_t* ids, bool head) {
   auto walk = prefill_walk(chunk, ids, head, buffers_.prefill);
   while (!walk.done) {
@@ -386,15 +406,17 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   const bool multi = w.runs.size() > 1;
   contract_assert(!multi || stage_.whole());   // several requests: one card or tp, never a pp stage
   std::vector<PassRun> runs = w.runs;
-  if (runs.empty()) runs.push_back({0, m, chunk.position, prefill_end_, view_});
+  if (runs.empty()) runs.push_back({0, m, chunk.position, prefill_end_, view_, media_.get()});
   // a run's rows of a [rows][width] buffer at the chunk's stride (several requests: each one's own rows)
   const auto run_rows = [](void* base, const PassRun& r, size_t width, size_t bytes) -> void* {
     return base ? static_cast<std::byte*>(base) + size_t(r.row0) * width * bytes : nullptr;
   };
 
-  if (w.visit == 0 && w.phase == 0 && stage_.first == 0)
+  if (w.visit == 0 && w.phase == 0 && stage_.first == 0) {
     launch(list, glue, "ink_embed_norm", 128, m, 1, w.ids, weight(root + "embed.weight"),
            weight(root + "embed_norm.weight"), current, desc_.eps);
+    for (const PassRun& run : runs) inject_media(list, current, run);
+  }
   const auto mix_norm = [&](const void* last, const void* query, uint32_t queries, const void* q,
                             const void* k = nullptr, const void* v = nullptr) {
     if (profile_pool_) profile_stage_ = queries == 1 ? "1 query" : "3 queries";
