@@ -46,8 +46,8 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
 | `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (67.6 GB for `--parallel tp`, 66.7 GB for one card or `pp`), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive), `pp` 78 s instead of 84 s. The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). A new engine version whose repacking changed, or another checkpoint, writes a new entry in place of the old one. Other models load in 10-20 s and ignore it |
-| `--vision auto\|off\|P` | `auto` | Qwen4-35B-A3B: image input, its vision tower on card 0. `auto` loads it when the checkpoint holds it (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen4-35B-A3B`); `off` refuses image parts and frees the VRAM. See [images](#images-qwen4-35b-a3b) |
-| `--vision-max-pixels N` | `4194304` | Qwen4-35B-A3B: the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). The tower's scratch on card 0 grows with it |
+| `--vision auto\|off\|P` | `auto` | Qwen4-35B-A3B and Qwen3.8-Flash-Next: image input, the vision tower on card 0. `auto` loads it when the checkpoint holds it (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen4-35B-A3B`); `off` refuses image parts and frees the VRAM. See [images](#images-qwen4-35b-a3b-and-qwen38-flash-next) |
+| `--vision-max-pixels N` | `4194304` | Qwen4-35B-A3B and Qwen3.8-Flash-Next: the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). The tower's scratch on card 0 grows with it |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram`, decode past 32k about 5 % slower, and 51 GB less host memory is pinned). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
 | `--spec-fixed-k` | off | developer: draft `--spec-max` ids every round and verify them all, instead of the count the measured round costs pick; for A/B ratios only ([18-development.md](18-development.md)) |
 | `--prefill-chunk N` | the planned width | developer, several requests: the most prompt ids one request gets in a prefill call ([18-development.md](18-development.md)) |
@@ -148,10 +148,10 @@ Chat clients that drop the model's reasoning from the history (opencode does) ch
 turn. `--prefix-split-last` makes each next turn a prefix cache hit exactly where it diverges. Use it for agentic
 sessions and leave it off for benchmarks. Every agentic recipe below includes it.
 
-### Images (Qwen4-35B-A3B)
+### Images (Qwen4-35B-A3B and Qwen3.8-Flash-Next)
 
-Qwen4-35B-A3B reads images in chat requests, as the release does: b70-serve loads its vision tower on card 0 when the
-checkpoint holds it (`--vision auto`, the default), or from the checkpoint `--vision P` names. A request sends each
+Qwen4-35B-A3B and Qwen3.8-Flash-Next read images in chat requests, as the releases do: b70-serve loads the vision tower
+on card 0 when the checkpoint holds it (`--vision auto`, the default), or from the checkpoint `--vision P` names. A request sends each
 image as a content part, in any of the forms OpenAI-style clients use:
 
 ```json
@@ -169,7 +169,9 @@ BMP decode; WebP, TIFF and AVIF are refused by name. Video and audio parts are r
 - **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch: 1.2 GB at the default
   4,194,304 pixels, 1.77 GB at the processor's 16,777,216. The plan keeps it off card 0 before the context and the
   experts are sized; on one card and `pp`, `--max-len auto` picks the same context with it as without
-  (qwen4exp_plan_test).
+  (qwen4exp_plan_test). Qwen3.8-Flash-Next's tower has the same blocks and a 2,560-wide merger: 0.95 GB of weights and
+  0.26 GB of scratch, 1.21 GB at the default pixels; what that does to its memory plan is under
+  [Memory: the expert tier](#memory-the-expert-tier) (Qwen3.8-Flash-Next).
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
   sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
   tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one.
@@ -537,6 +539,15 @@ whole (no `--layers`):
 - `--max-len auto` takes the longest of 65,536, 131,072 and 262,144 whose projected decode speed stays within 1 % of
   65,536's, and never less than 65,536.
 - The placement is static; experts are not swapped while serving.
+- With images on (`--vision auto` finds the tower in the checkpoint, [Images](#images-qwen4-35b-a3b-and-qwen38-flash-next))
+  card 0 also holds the vision tower, 1.21 GB at the default `--vision-max-pixels`, and the plan takes it off card 0
+  first, so card 0 keeps fewer experts (and, on one card with `--layers`, fewer layers or less context). Planned
+  (qwen4exp_plan_test, over `l0` / `l0-int8`, both KV caches, 1 to 4 requests, MTP and DFlash, at 65,536 and the longest
+  context): under `pp` card 0 keeps at most 2 experts a layer fewer at 65,536 (4 at the longest) and card 1 up to 21 (19);
+  under `tp` card 0 keeps 21 fewer and card 1 none. For `l0`, bf16 KV, one request and MTP at 65,536 that is 413 -> 411
+  experts a layer resident on card 0 and 411 -> 392 on card 1 under `pp` (projected decode 14.66 -> 15.19 ms a token),
+  and 414 -> 393 on card 0 under `tp` (16.29 -> 18.53 ms). `--max-len auto` picks the same context with the tower as
+  without in all 24 combinations of each of `pp` and `tp`. `--vision off` frees the bytes.
 - `--host-experts auto` (the default) computes the experts in host memory on the CPU wherever a startup measurement
   says that beats reading them over PCIe, per number of rows a step (1 for a plain step, 2-4 for a verify), and
   re-decides from the observed CPU time while serving. Under `tp` each card's halves go to the CPU, both cards' in one
@@ -556,7 +567,10 @@ kernel can move the server's host memory to swap, and the experts read from it t
 takes the planner's N for the cards and `--max-len`.
 
 The prefill scratch is about 1.5 GB per card (the 512 MiB expert weight batch and score rows that grow with
-`--max-len`). It is planned into `--layers auto` and `--max-len auto` when a run prefills.
+`--max-len`). It is planned into `--layers auto` and `--max-len auto` when a run prefills. The vision tower's 1.21 GB
+comes off card 0 before either is sized: `--layers auto` at the smallest context takes the same N in half of the
+combinations and one layer fewer in the rest, and `--max-len auto` for those layers falls (`l0`, bf16 KV, MTP: 109,568
+-> 13,824 positions). Use `--vision off` for the longest truncated runs.
 
 Launch counts (computed): 779 per decode token at 48 layers, 75 at `--layers 4`. Prefill runs the prompt in chunks of
 up to 2048 (`--prefill-chunk C`) on the `l0` backend: flash attention for positions that see at most 2051 others,
