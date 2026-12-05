@@ -766,10 +766,53 @@ original model's, whose pre-tokenizer split includes `\p{M}` (combining marks). 
 `b70-serve` refuses a snapshot that ships it ([17-running-models.md](17-running-models.md)). Our export ships the
 original's.
 
+## The vision tower's weights
+
+Qwen4-35B-A3B's `model.visual.*` (333 tensors, bf16, 0.893 GB in the checkpoint) is not read by `load_qwen4exp` or any
+text loader. `runtime::vision::VisionTower`'s constructor loads it from the same snapshot directory
+(`src/runtime/vision/vision_tower.cc`): a `SafetensorsSet` with every tensor outside `model.visual.` skipped, so only the
+shards that hold visual tensors are opened. Each tensor is checked by name, dtype (`BF16`) and shape; a missing or
+mis-shaped one throws naming it. `vision_desc` first holds config.json's `vision_config` to the shapes the kernels are
+built for (depth 27, width 1152, 16 heads, MLP 4,304, patch 16, temporal patch 2, merge 2, output 2,048, a 48 x 48
+position table, `gelu_pytorch_tanh`, axial RoPE theta 10,000, no deepstack layers) and throws naming the field that
+differs. `has_vision` is true when `vision_config` is present and the index lists `model.visual.*`.
+
+The 333 tensors are 27 blocks x 12 (norm1 and norm2 weight and bias, `attn.qkv`, `attn.proj`, `mlp.linear_fc1` and
+`linear_fc2` weight and bias) + the patch embedding (weight, bias) + the position table + the merger (norm, `linear_fc1`,
+`linear_fc2`, weight and bias each). The loader changes the layout of the linears only, to what `pf_gemm` reads
+(`gemm_l0`'s untransposed form: B is `[K][N]`, N a multiple of 256, K a multiple of 32, 64-byte bases and 16-byte pitches):
+
+| tensor | checkpoint | on the device |
+|---|---|---|
+| each Linear weight | `[N][K]` | transposed to `[K][N padded to 256]`, the padding zero |
+| `patch_embed.proj.weight` | `[1152][3][2][16][16]` | the Conv3d as a Linear of the patch's 1,536 values: `[1536][1280]` |
+| `attn.qkv.weight` | `[3456][1152]` | `[1152][3584]` |
+| `attn.proj.weight`, `linear_fc2` N | `[1152][1152]` | `[1152][1280]` |
+| `mlp.linear_fc1.weight` | `[4304][1152]` | `[1152][4352]`; its bias padded with zeros to 4,320 |
+| `mlp.linear_fc2.weight` | `[1152][4304]` | `[4320][1280]`: K padded to 4,320 with zero rows, so the zero activations of fc1's padded outputs add nothing |
+| `merger.linear_fc1.weight` | `[4608][4608]` | `[4608][4608]` |
+| `merger.linear_fc2.weight` | `[2048][4608]` | `[4608][2048]` |
+| biases, norms | `[n]` | as they are |
+| `pos_embed.weight` | `[2304][1152]` | as it is (the kernel resamples it a patch at a time) |
+| RoPE `inv_freq` | not in the checkpoint | 18 floats, `1 / theta^(2j / 36)` |
+
+Every tensor starts on a 256-byte offset of one device allocation. The bytes, from `runtime::vision::weight_bytes`
+(`tests/runtime/qwen4_vision_plan_test.cc` recomputes them from the shapes): one block is 32,322,304 B (32,292,864 of it
+the four linears), 27 blocks 872,702,208 B; the embedding 3,932,160 + 2,304 + the position table 5,308,416; the merger
+61,359,616 B; the table of `inv_freq` 256 B: **943,304,960 B** (899.6 MiB), 50.2 MB over the checkpoint's 893.1 MB, which is
+the padding and the alignment. The host transposes each weight through a staging buffer of at most 42 MB while it loads.
+
+The scratch is a second allocation, `runtime::vision::scratch_bytes(desc, max_patches)`: the residual stream, the norm
+output (which the attention reuses for its output) and q, k, v head-major, 11,520 bytes a patch (rows padded to 256), plus
+71.3 MB for the GEMMs' 2,048-row chunks (fp32 sums, the MLP and merger activations, the features' staging, the patches'
+staging). For 5,040 patches (a 1,440 x 900 screenshot) 130,285,568 B; 8,160 (1,920 x 1,080) 165,675,008 B; 65,536 (the
+processor's largest image) 826,277,888 B.
+
 ## Deliberately not loaded
 
-- `model.visual.*` (333 tensors, 0.921 GB): the checkpoint is a vision-language model and this project serves text
-  only ([03-models.md](03-models.md)).
+- `model.visual.*` (333 tensors, 0.921 GB on Qwen3.8; 0.893 GB on Qwen4-35B-A3B): the text loaders skip them. Qwen3.8's
+  checkpoint is a vision-language model this project serves as text only ([03-models.md](03-models.md)); Qwen4-35B-A3B's
+  are loaded by the vision tower (the section above).
 - `mtp.*` (15 tensors, 0.849 GB on the published checkpoint; 29 on the self-quantised one): skipped unless the caller
   asks for the head (`load(..., mtp = true)`, which `--spec mtp` and `--spec auto` do). The skip is counted in the
   report, which keeps it a decision rather than an oversight. The self-quantised checkpoint's 29-tensor head is
