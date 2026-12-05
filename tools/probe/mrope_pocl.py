@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""The M-RoPE twins of the Qwen4-35B-A3B attention and indexer preps (the `_MR` kernels: -DMROPE, -DMROPE_ROWS) on the
-CPU through PoCL, against the same kernels built without the define and against a numpy model of transformers'
+"""The M-RoPE twins of the Qwen family's attention preps (Qwen3.8-27B 24 / 4 heads, Ornith 16 / 2, a tensor-parallel
+Qwen3.8 card 12 / 2, Qwen4-35B-A3B 16 / 2 and 8 / 1) and of Qwen4's indexer prep (the `_MR` kernels: -DMROPE,
+-DMROPE_ROWS) on the CPU through PoCL, against the same kernels built without the define and against a numpy model of transformers'
 apply_rotary_pos_emb with the recomposed (interleaved M-RoPE) cos / sin.
 
 Run (a throwaway container with PoCL and pyopencl; nothing is installed on the host; build/build.ninja names each
@@ -18,6 +19,8 @@ Each case builds the source with the options ocloc gets for that binary (the -D 
 -I points at the repo's src/kernels), launches it on random inputs and prints, per case, the largest difference and
 whether the outputs are bit-equal:
 
+  rows       the decode builds over a row table (`_ROWS`, BROW_SHIFT: each row its own position and shift, over a
+             paged cache) against the numpy model with the row's position + shift
   identity   the `_MR` binary with every position equal to the index (decode: rope_shift 0; prompt pass: rpos = (t, t, t))
              against the binary built without the define: every output buffer, bit for bit
   shifted    decode with rope_shift -37: the row p reads table row p - 37 on every axis; the numpy model's
@@ -45,6 +48,16 @@ THETA = 1e7
 SECTIONS = (11, 11, 10)
 
 
+def sfx(qh, kvh):
+    """kernels::fa_suffix: the default 24 / 4 shape has none."""
+    return "" if (qh, kvh) == (24, 4) else f"_Q{qh}KV{kvh}"
+
+
+def mr_of(name):
+    """The M-RoPE twin's name: `_MR` after the shape suffix (kernels::attn_prep_variant's `mr`)."""
+    return re.sub(r"^(attn_prep_M\d+|pf_attn_prep_(?:q16|kv8)(?:_I8S|_own)?)(_Q\d+KV\d+)?(.*)$", r"\1\2_MR\3", name)
+
+
 def ninja_options(ninja, name):
     """The -options string and -file of the ocloc command that builds binary `name`."""
     m = re.search(r"-file (\S+) -device \S+ -output " + re.escape(name) + r" -output_no_suffix .*?-options \\?\"([^\"]*)\\?\"", ninja)
@@ -64,7 +77,10 @@ class Ctx:
         """Binary `name`'s source with its -D set; drop / add edit the set. A name without a binary of its own (tp's
         Q8KV1 attention prep exists only as the _MR twin) builds the _MR one with the M-RoPE defines dropped."""
         if f" -output {name} " not in self.ninja:
-            return self.build(re.sub(r"(Q\d+KV\d+)", r"\1_MR", name, count=1), tuple(drop) + ("-DMROPE=1", "-DMROPE_ROWS=1"), add)
+            twin = re.sub(r"(Q\d+KV\d+)", r"\1_MR", name, count=1)
+            if twin == name:
+                sys.exit(f"{name}: no ocloc command in build.ninja")
+            return self.build(twin, tuple(drop) + ("-DMROPE=1", "-DMROPE_ROWS=1"), add)
         key = (name, tuple(drop), tuple(add))
         if key not in self.cache:
             src, opts = ninja_options(self.ninja, name)
@@ -199,8 +215,9 @@ def compare(rep, what, got, want, allow_ulps=0):
         rep.row(what, eq == got.size, f"{eq}/{got.size} bit-equal")
 
 
-def decode_prep_case(c, rep, qh, kvh, m_rows, pos, shift, rng, tag):
-    name = f"attn_prep_M{m_rows}_Q{qh}KV{kvh}"
+def decode_prep_case(c, rep, qh, kvh, m_rows, pos, shift, rng, tag, paged=False):
+    name = f"attn_prep_M{m_rows}{sfx(qh, kvh)}" + ("_PG2048" if paged else "")
+    mr = mr_of(name)
     hd = 256
     qkv_n = 2 * qh * hd + 2 * kvh * hd
     max_len = 1024
@@ -212,7 +229,7 @@ def decode_prep_case(c, rep, qh, kvh, m_rows, pos, shift, rng, tag):
     for sl in qkv[1:]:
         qkv_sum = qkv_sum + sl
     outs = {}
-    for variant, sh in ((name, None), (name + "_MR", shift)):
+    for variant, sh in ((name, None), (mr, shift)):
         prog, defs = c.build(variant)
         ctrl = np.zeros(208, np.uint32)
         ctrl[int(defs["CTRL_POS"])] = pos
@@ -224,6 +241,8 @@ def decode_prep_case(c, rep, qh, kvh, m_rows, pos, shift, rng, tag):
         kk = np.zeros((max_len, kvh, hd), np.uint16)
         kv = np.zeros((max_len, kvh, hd), np.uint16)
         bufs = [c.buf(x) for x in (ctrl, qkv, small, table, aq, ag, kk, kv)]
+        if paged:   # the identity page table over the first page
+            bufs.append(c.buf(np.zeros(1, np.uint32)))
         k = cl.Kernel(prog, "attn_prep")
         k.set_args(*bufs)
         cl.enqueue_nd_range_kernel(c.q, k, (256 * (qh + kvh), m_rows), (256, 1))
@@ -231,18 +250,93 @@ def decode_prep_case(c, rep, qh, kvh, m_rows, pos, shift, rng, tag):
         outs[variant] = [c.read(b, a) for b, a in zip(bufs[4:], (aq, ag, kk, kv))]
     q, kb, vb = model_attn_prep(qkv_sum, small, table, np.stack([np.arange(pos, pos + m_rows) + (shift or 0)] * 3, 1).astype(np.int64),
                                 qh, kvh, int(defs.get("QNORM_OFF", 0)), int(defs.get("KNORM_OFF", 256)))
-    base, mr = outs[name], outs[name + "_MR"]
+    base, got = outs[name], outs[mr]
     if shift == 0:
-        for what, a, b in zip(("attn_q", "attn_gate", "kv_k", "kv_v"), mr, base):
-            compare(rep, f"{tag} {name}_MR identity {what}", a, b)
-    compare(rep, f"{tag} {name}_MR shift {shift} attn_q vs numpy", mr[0], q, allow_ulps=2)
-    kk_got = mr[2][pos:pos + m_rows]
-    compare(rep, f"{tag} {name}_MR shift {shift} kv_k vs numpy", kk_got, kb)
-    compare(rep, f"{tag} {name}_MR shift {shift} kv_v vs numpy", mr[3][pos:pos + m_rows], vb)
+        for what, a, b in zip(("attn_q", "attn_gate", "kv_k", "kv_v"), got, base):
+            compare(rep, f"{tag} {mr} identity {what}", a, b)
+    compare(rep, f"{tag} {mr} shift {shift} attn_q vs numpy", got[0], q, allow_ulps=2)
+    kk_got = got[2][pos:pos + m_rows]
+    compare(rep, f"{tag} {mr} shift {shift} kv_k vs numpy", kk_got, kb)
+    compare(rep, f"{tag} {mr} shift {shift} kv_v vs numpy", got[3][pos:pos + m_rows], vb)
 
 
-def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="pf_attn_prep_q16"):
-    name = f"{name_base}_Q{qh}KV{kvh}"
+def rows_prep_case(c, rep, qh, kvh, m_rows, rng, kv8=False):
+    """The row-table decode build over a paged cache: row m at position pm[m] of a slot whose first KV position is
+    kvb[m], roped at pm + shift[m] (BROW_SHIFT). Identity: every shift 0 is the plain `_ROWS_PG2048` binary's bits.
+    Shifted: the numpy model with the row's own position + shift (bf16 KV), or the plain binary's rows at pm + shift
+    (int8 KV: q and the K row and scale it wrote)."""
+    name = f"attn_prep_M{m_rows}{sfx(qh, kvh)}{'_KV8' if kv8 else ''}_ROWS_PG2048"
+    mr = mr_of(name)
+    hd, max_len = 256, 1024
+    qkv_n = 2 * qh * hd + 2 * kvh * hd
+    table = rope_table(max_len)
+    small = rng.standard_normal(1024).astype(np.float32) * 0.5 + 1.0
+    base_defs, mr_defs = c.build(name)[1], c.build(mr)[1]
+    qkv_s = int(base_defs.get("QKV_S", 2))
+    qkv = (rng.standard_normal((qkv_s, m_rows, qkv_n)) * 2).astype(np.float32)
+    qkv_sum = qkv[0].copy()
+    for sl in qkv[1:]:
+        qkv_sum = qkv_sum + sl
+    pm = np.array([301 + 17 * m for m in range(m_rows)], np.uint32)
+    kvb = np.array([0 if m % 2 == 0 else 512 for m in range(m_rows)], np.uint32)   # a slot's first KV position
+    pm = np.where(kvb == 0, pm, pm - 301 + 5).astype(np.uint32)                    # (slot at 512: positions from 5)
+    shifts = np.array([-37, 0, 120, -50, 64, -1, 7, -20][:m_rows], np.int64)
+
+    def run(variant, pos_rows, shift_rows):
+        prog, defs = c.build(variant)
+        words = int(defs["BROW_WORDS"])
+        rows = np.zeros((m_rows, words), np.uint32)
+        rows[:, int(defs["BROW_POS"])] = pos_rows
+        rows[:, int(defs["BROW_KVB"])] = kvb
+        if "BROW_SHIFT" in defs:
+            rows[:, int(defs["BROW_SHIFT"])] = shift_rows.astype(np.int32).view(np.uint32)
+        ctrl = np.zeros(208, np.uint32)
+        ctrl[int(defs["CTRL_NACT"])] = m_rows
+        aq = np.zeros((m_rows, qh, hd), np.float32)
+        ag = np.zeros((m_rows, qh, hd), np.float32)
+        if kv8:
+            outs = [aq, ag, np.zeros((max_len, kvh, hd), np.int8), np.zeros((max_len, kvh, hd), np.int8),
+                    np.zeros((max_len, kvh, 8), np.uint16), np.zeros((max_len, kvh, 8), np.uint16)]
+        else:
+            outs = [aq, ag, np.zeros((max_len, kvh, hd), np.uint16), np.zeros((max_len, kvh, hd), np.uint16)]
+        bufs = [c.buf(x) for x in (ctrl, qkv, small, table)] + [c.buf(x) for x in outs]
+        bufs += [c.buf(rows), c.buf(np.zeros(1, np.uint32))]   # the row table, the identity page table
+        k = cl.Kernel(prog, "attn_prep_kv8" if kv8 else "attn_prep")
+        k.set_args(*bufs)
+        cl.enqueue_nd_range_kernel(c.q, k, (256 * (qh + kvh), m_rows), (256, 1))
+        c.q.finish()
+        return [c.read(b, a) for b, a in zip(bufs[4:4 + len(outs)], outs)]
+
+    zero = np.zeros(m_rows, np.int64)
+    base, ident = run(name, pm, zero), run(mr, pm, zero)
+    for what, a, b in zip(("attn_q", "attn_gate", "kv_k", "kv_v") + (("k_scale", "v_scale") if kv8 else ()), ident, base):
+        compare(rep, f"rows {mr} identity {what}", a, b)
+    got = run(mr, pm, shifts)
+    slots = kvb + pm
+    if kv8:   # the plain binary's rows at pm + shift
+        want = run(name, (pm.astype(np.int64) + shifts).astype(np.uint32), zero)
+        wslots = kvb + (pm.astype(np.int64) + shifts).astype(np.uint32)
+        compare(rep, f"rows {mr} shifted attn_q vs the plain build at pm + shift", got[0], want[0])
+        for what, i in (("kv_k", 2), ("k_scale", 4)):
+            ok = all((got[i][slots[m]] == want[i][wslots[m]]).all() for m in range(m_rows))
+            rep.row(f"rows {mr} shifted {what} vs the plain build at pm + shift", ok, "bit-equal" if ok else "differs")
+        return
+    q = np.zeros((m_rows, qh, hd), np.float32)
+    kb = np.zeros((m_rows, kvh, hd), np.uint16)
+    vb = np.zeros((m_rows, kvh, hd), np.uint16)
+    for m in range(m_rows):   # each row on its own: its position + shift on every axis
+        p3 = np.array([[int(pm[m]) + int(shifts[m])] * 3], np.int64)
+        qm, km, vm = model_attn_prep(qkv_sum[m:m + 1], small, table, p3, qh, kvh, int(mr_defs.get("QNORM_OFF", 0)),
+                                     int(mr_defs.get("KNORM_OFF", 256)))
+        q[m], kb[m], vb[m] = qm[0], km[0], vm[0]
+    compare(rep, f"rows {mr} shifted attn_q vs numpy", got[0], q, allow_ulps=2)
+    compare(rep, f"rows {mr} shifted kv_k vs numpy", np.stack([got[2][slots[m]] for m in range(m_rows)]), kb)
+    compare(rep, f"rows {mr} shifted kv_v vs numpy", np.stack([got[3][slots[m]] for m in range(m_rows)]), vb)
+
+
+def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="pf_attn_prep_q16", paged=False):
+    name = f"{name_base}{sfx(qh, kvh)}" + ("_PG2048" if paged else "")
+    mr = mr_of(name)
     hd = 256
     qkv_n = 2 * qh * hd + 2 * kvh * hd
     max_len = 1024
@@ -252,7 +346,7 @@ def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="pf
     lo = pos - pos % 4
     ident = np.stack([np.arange(lo, pos + rows_n)] * 3, 1).astype(np.uint32)
     outs = {}
-    for variant, rpos in ((name, None), (name + "_MR", pos3), (name + "_MR/ident", ident)):
+    for variant, rpos in ((name, None), (mr, pos3), (mr + "/ident", ident)):
         prog, defs = c.build(variant.split("/")[0])
         ctrl = np.zeros(208, np.uint32)
         ctrl[int(defs["CTRL_POS"])] = pos
@@ -262,6 +356,8 @@ def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="pf
         kk = np.zeros((max_len, kvh, hd), np.uint16)
         kv = np.zeros((max_len, kvh, hd), np.uint16)
         bufs = [c.buf(x) for x in (ctrl, qkv, small, table, aq, ag, kk, kv)]
+        if paged:   # the identity page table over the first page
+            bufs.append(c.buf(np.zeros(1, np.uint32)))
         if rpos is not None:
             bufs.append(c.buf(rpos))
         k = cl.Kernel(prog, "pf_attn_prep")
@@ -269,14 +365,14 @@ def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="pf
         cl.enqueue_nd_range_kernel(c.q, k, (256 * (qh + kvh), rows_n), (256, 1))
         c.q.finish()
         outs[variant] = [c.read(b, a) for b, a in zip(bufs[4:8], (aq, ag, kk, kv))]
-    base, ident_out, mr = outs[name], outs[name + "_MR/ident"], outs[name + "_MR"]
+    base, ident_out, got = outs[name], outs[mr + "/ident"], outs[mr]
     for what, a, b in zip(("attn_q", "kv_k", "kv_v"), (ident_out[0],) + tuple(ident_out[2:]), (base[0],) + tuple(base[2:])):
-        compare(rep, f"{tag} {name}_MR identity {what}", a, b)
+        compare(rep, f"{tag} {mr} identity {what}", a, b)
     q, kb, vb = model_attn_prep(qkv, small, table, pos3[pos - lo:].astype(np.int64), qh, kvh,
                                 int(defs.get("QNORM_OFF", 0)), int(defs.get("KNORM_OFF", 256)))
-    compare(rep, f"{tag} {name}_MR 3D attn_q vs numpy", mr[0], bf16_bits(q) if mr[0].dtype == np.uint16 else q, allow_ulps=2)
-    compare(rep, f"{tag} {name}_MR 3D kv_k vs numpy", mr[2][pos:pos + rows_n], kb)
-    compare(rep, f"{tag} {name}_MR 3D kv_v vs numpy", mr[3][pos:pos + rows_n], vb)
+    compare(rep, f"{tag} {mr} 3D attn_q vs numpy", got[0], bf16_bits(q) if got[0].dtype == np.uint16 else q, allow_ulps=2)
+    compare(rep, f"{tag} {mr} 3D kv_k vs numpy", got[2][pos:pos + rows_n], kb)
+    compare(rep, f"{tag} {mr} 3D kv_v vs numpy", got[3][pos:pos + rows_n], vb)
 
 
 def kv8_run(c, variant, qh, kvh, rows_n, pos, qkv, small, table, rpos=None, shift=None, pf=False):
@@ -296,6 +392,8 @@ def kv8_run(c, variant, qh, kvh, rows_n, pos, qkv, small, table, rpos=None, shif
     if int(defs.get("KV8_OWN", 0)):
         outs += [np.zeros((max_len, kvh, hd), np.uint16)] * 2
     bufs = [c.buf(x) for x in (ctrl, qkv, small, table)] + [c.buf(x) for x in outs]
+    if "KV_PAGED" in defs:   # the identity page table over the first page
+        bufs.append(c.buf(np.zeros(1, np.uint32)))
     if rpos is not None:
         bufs.append(c.buf(rpos))
     k = cl.Kernel(prog, "attn_prep_kv8")
@@ -316,7 +414,7 @@ def kv8_case(c, rep, name, qh, kvh, rows_n, pos, rng, pf):
     small = (rng.standard_normal(1024) * 0.5 + 1.0).astype(np.float32)
     table = rope_table(1024)
     lo = pos - pos % 4
-    mr = re.sub(r"(Q\d+KV\d+)", r"\1_MR", name, count=1)
+    mr = mr_of(name)
     ident = np.stack([np.arange(lo, pos + rows_n)] * 3, 1).astype(np.uint32)
     # the int8-q form (I8S) quantises q in the kernel: its attn_q bytes differ run to run under PoCL on the base binary
     # too, so what is compared there is q_scale (the amax of the roped q) in q's place
@@ -434,25 +532,43 @@ def main():
     rep = Report()
 
     print("decode / verify attention prep (attn.cl):")
-    for qh, kvh in ((16, 2), (8, 1)):
+    for qh, kvh in ((24, 4), (16, 2), (12, 2), (8, 1)):
         for m_rows in (1, 4):
             decode_prep_case(c, rep, qh, kvh, m_rows, 301, 0, rng, "identity")
             decode_prep_case(c, rep, qh, kvh, m_rows, 301, -37, rng, "shifted")
+    for qh, kvh in ((24, 4), (16, 2), (12, 2)):   # over a slot's KV pages
+        decode_prep_case(c, rep, qh, kvh, 2, 301, 0, rng, "paged identity", paged=True)
+        decode_prep_case(c, rep, qh, kvh, 2, 301, -37, rng, "paged shifted", paged=True)
+
+    print("decode / verify attention prep over a row table (attn.cl `_ROWS`, one request's shift a row):")
+    for qh, kvh, m_rows in ((24, 4, 2), (24, 4, 5), (16, 2, 3), (12, 2, 8)):
+        rows_prep_case(c, rep, qh, kvh, m_rows, rng)
 
     print("prompt-pass attention prep (pf_attn_prep.cl), a chunk that starts inside an image:")
     # 5 text tokens, a 6 x 5 merged-grid image, text after; the chunk is rows [258, 258 + 70)
     pos, rows_n = 258, 70
     p3 = image_positions(0, 250, 6, 5, pos + rows_n)[pos - pos % 4:]
-    for qh, kvh in ((16, 2), (8, 1)):
+    for qh, kvh in ((24, 4), (16, 2), (12, 2), (8, 1)):
         prompt_prep_case(c, rep, qh, kvh, rows_n, pos, p3, rng, "3D")
+    for qh, kvh in ((24, 4), (12, 2)):   # over a slot's KV pages
+        prompt_prep_case(c, rep, qh, kvh, rows_n, pos, p3, rng, "paged 3D", paged=True)
     # a text chunk: 3D positions with every axis equal to the index (a request that has images elsewhere)
-    prompt_prep_case(c, rep, 16, 2, 40, 100, np.stack([np.arange(100, 140)] * 3, 1).astype(np.uint32), rng, "text")
+    prompt_prep_case(c, rep, 24, 4, 40, 100, np.stack([np.arange(100, 140)] * 3, 1).astype(np.uint32), rng, "text")
 
     print("int8-KV writers (kv8.cl):")
-    kv8_case(c, rep, "attn_prep_M1_Q16KV2_KV8", 16, 2, 1, 301, rng, False)
-    kv8_case(c, rep, "attn_prep_M4_Q16KV2_KV8", 16, 2, 4, 301, rng, False)
-    kv8_case(c, rep, "pf_attn_prep_kv8_Q16KV2", 16, 2, 70, 258, rng, True)
-    kv8_case(c, rep, "pf_attn_prep_kv8_Q16KV2_I8S", 16, 2, 70, 258, rng, True)
+    for qh, kvh in ((24, 4), (16, 2), (12, 2)):
+        kv8_case(c, rep, f"attn_prep_M1{sfx(qh, kvh)}_KV8", qh, kvh, 1, 301, rng, False)
+        kv8_case(c, rep, f"attn_prep_M4{sfx(qh, kvh)}_KV8", qh, kvh, 4, 301, rng, False)
+        kv8_case(c, rep, f"attn_prep_M2{sfx(qh, kvh)}_KV8_PG2048", qh, kvh, 2, 301, rng, False)
+        kv8_case(c, rep, f"pf_attn_prep_kv8{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
+        kv8_case(c, rep, f"pf_attn_prep_kv8{sfx(qh, kvh)}_PG2048", qh, kvh, 70, 258, rng, True)
+        if (qh, kvh) != (16, 2):   # Ornith's int8 KV prompt pass has no int8-q form
+            kv8_case(c, rep, f"pf_attn_prep_kv8_I8S{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
+            kv8_case(c, rep, f"pf_attn_prep_kv8_I8S{sfx(qh, kvh)}_PG2048", qh, kvh, 70, 258, rng, True)
+        if (qh, kvh) == (12, 2):   # the tensor-parallel card's own-rows writer
+            kv8_case(c, rep, f"pf_attn_prep_kv8_own{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
+    for qh, kvh, m_rows in ((24, 4, 2), (16, 2, 3), (12, 2, 4)):
+        rows_prep_case(c, rep, qh, kvh, m_rows, rng, kv8=True)
 
     print("indexer prep (q4_qsa.cl), decode and prompt-pass forms:")
     run_qsa(c, rep, "q4_qsa_M1_T512_W1024_I4H", "q4_qsa_M1_T512_W1024_MR_I4H", 1, 303, None, -37, rng, "decode shifted", False)

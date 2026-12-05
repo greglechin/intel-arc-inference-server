@@ -47,8 +47,8 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
 | `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (67.6 GB for `--parallel tp`, 66.7 GB for one card or `pp`), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive), `pp` 78 s instead of 84 s. The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). A new engine version whose repacking changed, or another checkpoint, writes a new entry in place of the old one. Other models load in 10-20 s and ignore it |
-| `--vision auto\|off\|P` | `auto` | Qwen4-35B-A3B: image input, its vision tower on card 0. `auto` loads it when the checkpoint holds it (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen4-35B-A3B`); `off` refuses image parts and frees the VRAM. See [images](#images-qwen4-35b-a3b) |
-| `--vision-max-pixels N` | `4194304` | Qwen4-35B-A3B: the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). The tower's scratch on card 0 grows with it |
+| `--vision auto\|off\|P` | `auto` | Qwen3.8-27B, Ornith 1.5 and Qwen4-35B-A3B: image input, the vision tower on card 0. `auto` loads it when the checkpoint holds it (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`); `off` refuses image parts and frees the VRAM. See [images](#images-qwen38-27b-ornith-15-qwen4-35b-a3b) |
+| `--vision-max-pixels N` | `4194304` | The same models: the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). The tower's scratch on card 0 grows with it |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next: where its 51.8 GB n-gram table is kept. `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram`, decode past 32k about 5 % slower, and 51 GB less host memory is pinned). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
 
 `b70-decode` (benchmarks, profiles, decoding from token ids) and the environment variables: [docs/18-development.md](18-development.md).
@@ -183,10 +183,14 @@ line. Without the flag nothing changes: no thread, no file, no check.
 - Use one server per directory. Two servers on the same model and settings would write the same files; the cap and the
   oldest-first deletion are about the directory, not the server.
 
-### Images (Qwen4-35B-A3B)
+### Images (Qwen3.8-27B, Ornith 1.5, Qwen4-35B-A3B)
 
-Qwen4-35B-A3B reads images in chat requests, as the release does: b70-serve loads its vision tower on card 0 when the
-checkpoint holds it (`--vision auto`, the default), or from the checkpoint `--vision P` names. A request sends each
+Qwen3.8-27B, Ornith 1.5 and Qwen4-35B-A3B read images in chat requests, as the releases do: b70-serve loads the vision
+tower on card 0 when the checkpoint holds it (`--vision auto`, the default), or from the checkpoint `--vision P` names
+(a checkpoint without `model.visual.*` takes the release's: `--vision Qwen/Qwen3.8-27B`). It works on one card,
+with `--max-num-seqs`, and under `--parallel pp`, `tp` and `replica` (card 1's requests take the features through host
+memory); every request's images take effect through the prompt pass (`--prefill-backend l0` and `l0-int8`), the
+decode and verify lists, both KV forms and the MTP and DFlash proposers. A request sends each
 image as a content part, in any of the forms OpenAI-style clients use:
 
 ```json
@@ -201,10 +205,18 @@ BMP decode; WebP, TIFF and AVIF are refused by name. Video and audio parts are r
   (`src/vision`): PNG, GIF and BMP bit for bit, JPEG within 3 levels of libjpeg-turbo's pixels. Its size is rounded to
   multiples of 32 between 65,536 pixels and `--vision-max-pixels`; each 32 x 32 square is one token of the prompt, at
   the three-axis positions transformers gives it (tests/server/qwen4_mrope_cases.json is transformers' own layout).
-- **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch: 1.2 GB at the default
-  4,194,304 pixels, 1.77 GB at the processor's 16,777,216. The plan keeps it off card 0 before the context and the
-  experts are sized; on one card and `pp`, `--max-len auto` picks the same context with it as without
-  (qwen4exp_plan_test).
+- **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch: 1.244 GB on Qwen3.8-27B
+  (merger width 5120), 1.203 GB on Ornith 1.5 (2048) and 1.2 GB on Qwen4-35B-A3B at the default 4,194,304 pixels, 1.77 GB
+  at the processor's 16,777,216. The plan keeps it off card 0 before the context is sized (the startup chart counts it
+  in card 0's reserve; `--vision off` gives it back to the context, `--vision-max-pixels` shrinks its scratch). Only card 0
+  runs the tower: one card, `pp`'s first card, `tp`'s card 0 and `replica`'s card 0 plan with it, `replica`'s card 1
+  plans as before; under `pp` the split moves up to three layers to device 1. What it costs `--max-len auto` on
+  Qwen3.8-27B (qwen_vision_plan_test, the planner's 32.53 GB card, 4,096-row chunks): on one card at the defaults (bf16
+  KV, MTP) 152,064 positions become 134,144; the full 262,144 fits today only with `--kv-cache int8`, and still does with it and
+  no proposer (with MTP: 246,528 positions with the tower, 243,456 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool (190,464
+  to 172,032 positions, bf16 KV, no proposer). `pp` and `tp` keep 262,144 in every combination (`tp`'s card 0 holds half
+  of every position). Ornith 1.5 keeps 262,144 on one card and `pp`; its 4-request pool loses 11 to 17 %. Qwen4-35B-A3B's
+  numbers are in qwen4exp_plan_test.
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
   sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
   tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one,
@@ -213,8 +225,9 @@ BMP decode; WebP, TIFF and AVIF are refused by name. Video and audio parts are r
   colour grid, a 1,920 x 1,080 page, two images in one request), sends them and checks the answers and each request's
   image token count.
 
-The tower, its kernels and the engine's image path have been checked on the CPU against transformers (docs/12-kernels.md,
-"Vision tower kernels"); the timings on a card are not measured yet.
+The tower, its kernels and the engines' image paths have been checked on the CPU against transformers (docs/12-kernels.md,
+"Vision tower kernels", "M-RoPE: the `_MR` twins"); the timings on a card are not measured yet, and the card tests
+(`qwen_media_test`, `qwen4exp_media_test`) have not been run on the Qwen3.8 / Ornith engines.
 
 ## Qwen3.8-27B
 
