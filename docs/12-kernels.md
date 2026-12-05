@@ -21,6 +21,7 @@ prompt pass. The other models' own kernels are listed at the end.
 | prefill linears | `pf_dequant_slab` + `pf_gemm`, `pf_gemm_small`, `pf_gemm_q4`, the int8 path | DPAS throughput; no host waits |
 | prefill attention and GDN | `pf_flash_attn`, `gdn_chunk` (`pf_gdn_*`) | register pressure; the chunked delta rule's precision |
 | MoE prompt pass | `pf_moe_*`, the routing, `pf_gdn_front`, `pf_gdn_intra` | many small expert GEMMs; the glue between them |
+| vision tower | `vis_ln`, `vis_embed_pos`, `vis_qkv`, `vis_attn`, `vis_epi` | torch's bf16 rounding points; an attention that runs on the CPU too |
 
 **Contents**
 
@@ -34,6 +35,7 @@ prompt pass. The other models' own kernels are listed at the end.
 - [Decode attention](#decode-attention), including the int8 KV cache and the verify attention
 - [Prefill kernels](#prefill-kernels), including [the MoE prompt pass](#the-moe-prompt-pass-ornith) and
   [how the prefill kernels got here](#how-the-prefill-kernels-got-here)
+- [Vision tower kernels](#vision-tower-kernels)
 - [Kernels of the other models](#kernels-of-the-other-models)
 
 ## Words used throughout
@@ -1498,6 +1500,136 @@ The question was how to make `pf_flash_attn` faster. It took 116.3 ms for the at
   form moves the rounding point and failed the narrow flash-against-composed check on `l0` (0.999951245 against
   0.999959889), so it was held back for review and then accepted; it ships as `EXP2=1`. The
   experimental variants live in `tools/probe/pfa_levers_research.cl`
+
+---
+
+## Vision tower kernels
+
+`src/kernels/vision/`, run by `runtime::vision::VisionTower` (`src/runtime/vision/`): Qwen4-35B-A3B's image encoder, 27
+transformer blocks of width 1152 (16 heads of 72) and a patch merger that turns every four patches into one
+2048-wide feature for the text model. It runs once per image, before the prompt's prefill, with nothing else on the card.
+Its linears are `pf_gemm` (the prefill GEMM above) on weights laid out for it ([13-loader.md](13-loader.md), "The vision
+tower's weights"); the five kernels below are everything between the GEMMs. They are plain OpenCL C, written for torch's
+bf16 rounding points, and every one of them also builds and runs on the CPU (PoCL), which is how they were checked
+without a card.
+
+### One block
+
+| step | launches | rounds to bf16 |
+|---|---|---|
+| `vis_ln` (norm1) | one work-group a patch | the LayerNorm output |
+| qkv: `pf_gemm`, then `vis_qkv` | GEMM per 2,048-row chunk, one `vis_qkv` | the Linear output (fp32 sum + bias, once); then q and k after the rotation |
+| `vis_attn` | one launch a frame | the attention output |
+| proj: `pf_gemm`, then `vis_epi` residual | per chunk | the Linear output; then the sum with the residual |
+| `vis_ln` (norm2) | as above | the LayerNorm output |
+| fc1: `pf_gemm`, then `vis_epi` GELU (tanh) | per chunk | the Linear output; then the activation |
+| fc2: `pf_gemm`, then `vis_epi` residual | per chunk | the Linear output; then the sum with the residual |
+
+Before block 0 the patches go through the embedding (`pf_gemm`, then `vis_embed_pos`); after block 26 the merger runs
+`vis_ln` on every patch, a GEMM on rows of four patches (4,608 wide), `vis_epi` with the exact GELU, a second GEMM
+(4,608 to 2,048) and `vis_epi` with the bias only. The GEMMs run in chunks of 2,048 rows, so one 1,440 x 900 screenshot
+(a 56 x 90 patch grid, 5,040 patches, 3 chunks) is 27 launches a block, 740 in all.
+
+The reference is transformers' `Qwen4MoeVisionModel` run in bf16 (what the served model does). In it a Linear's
+accumulate is fp32, its bias is added in fp32 and the result is rounded to bf16 once (checked against torch's CPU bf16
+`F.linear`: a single rounding matches 99.99% of the outputs, rounding the product first matches 72%), so every `vis_epi`
+form starts `h = bf16(C + bias)` from the fp32 sums `pf_gemm` leaves in C. LayerNorm and GELU compute in fp32 from bf16
+inputs and round once.
+
+### `vis_ln`
+
+LayerNorm over 1,152 values, bf16 in, bf16 out, affine with bias, eps 1e-6: mean and variance of the fp32 row in two
+passes (the variance of x - mean), `rstd = 1 / sqrt(var + eps)` with the build's correctly rounded divide and square
+root, `y = (x - mean) * rstd * w + b`, one rounding. One work-group of 128 work-items a row, 9 values each at stride 128,
+the sums a pairwise tree. It is torch's arithmetic in another summation order, so a result moves by one fp32 ulp at most,
+which changes the bf16 word only at a rounding tie.
+
+### `vis_embed_pos`
+
+The patch embedding is a Conv3d with kernel = stride = (2, 16, 16): a Linear of each patch's 1,536 values, run by
+`pf_gemm`. The kernel adds the bias and the learned position embedding, a 48 x 48 table resampled bilinearly
+(`align_corners=True`) to the image's h x w grid. For a patch it decodes the grid position from its index (the image
+processor's order: 2 x 2 merge blocks, the four patches of a block adjacent, the blocks in raster order, the whole frame
+repeated for each of t frames), forms each axis's two taps and hat weights in fp32 as transformers' `get_vision_interpolation_indices_and_weights`
+does (`src = i * 47 / max(size - 1, 1)`, the product first, then a correctly rounded divide), multiplies the two axes'
+weights, sums the four bf16 table rows times their fp32 weights in fp32 in tap order, rounds that to bf16, and adds it to the
+conv's bf16 output with a last rounding. No tap or weight table is built on the host. Grid: one work-group of 128 a patch.
+
+### `vis_qkv`
+
+The qkv Linear's bias (`u = bf16(C + bias)`), then the axial 2D RoPE on q and k, then the store in the order the attention
+reads: bf16 `[q, k, v][head][patch][72]`. The RoPE covers the whole head: `inv_freq[j] = 1 / 10000^(2j / 36)`
+for j < 18; patch (row, column) gives the 36 angles `row * inv_freq[j]` for the first 18 and `column * inv_freq[j]` for the
+next 18, repeated for the second half of the head; `q' = q cos + rotate_half(q) sin` in fp32 (each product rounded to
+fp32, then the sum), rounded to bf16. v is only biased and re-laid. Grid: one work-group of 144 a patch (36 rotation
+pairs x 4 head phases, so the cosine and sine of a pair are computed once a patch and used by 32 vectors).
+
+### `vis_epi`
+
+One source, four builds (`EPI`): the epilogues in the table above, from C `[rows][ldc]` fp32 and a bf16 bias to a bf16
+output. `EPI=1` adds into the output in place (`y = bf16(y + h)`); `EPI=2` is `gelu_pytorch_tanh`,
+`0.5 h (1 + tanh(0.7978845608 (h + 0.044715 h^3)))`; `EPI=3` is the exact GELU, `0.5 h (1 + erf(h / sqrt(2)))`, both in fp32
+from the bf16 `h`. GELU(0) = 0 is used: the MLP's 4,304 columns are padded to 4,320 (a multiple of 32, which
+`pf_gemm` needs as fc2's K) with zero weights and a zero bias, so the pad columns come out exact zeros and fc2's zero
+weight rows see zeros. Grid: one work-group of 256 a row.
+
+### `vis_attn`
+
+Attention over the patches of one frame, no mask: `softmax(q k^T / sqrt(72)) v` per head, with the running maximum and
+sum of an online softmax and fp32 everywhere but the output. Every frame of an image attends to itself only (transformers'
+`cu_seqlens` has one segment per frame; an image has t = 1). It uses no sub-group, DPAS or other Intel feature, so
+the CPU runs the same source.
+
+- **Work split.** A work-group owns one head and 64 consecutive query patches, one query a work-item, with its q and its
+  72-float accumulator in registers (the binary asks for 256 registers a thread and gets them with no spill: `ocloc`
+  reports 256 GRF, SIMD16, 18,432 bytes of SLM). The keys and values of the head are read 32 patches at a time: the
+  work-group widens the tile (bf16 to fp32) into SLM, then every work-item reads the same K row and V row at the same
+  time (a broadcast, one 16-byte load for 4 FMAs). Per tile and query it forms the 32 scores, the tile's maximum, one
+  rescale of the accumulator and sum, then 32 `exp2` and 72 FMAs. The scores are scaled by `scale * log2(e)` once, so
+  every exponential is `exp2` (the prefill attention's finding above: IGC's `exp` is two `math.exp` and a range split).
+- **Rounding.** Scores, weights, sum and accumulator are fp32; the weights are not rounded to bf16 before `P V`
+  (torch's flash kernels do round them), and the output `acc / sum` is rounded once. On the same bf16 q, k, v this is
+  within 1 bf16 ulp of an fp32 attention on 99.98% bit-equal words; torch's bf16 attention is itself 80-85% bit-equal to
+  that fp32 result and up to 4 ulp away from it, which is the noise this kernel does not have.
+- **Cost, derived.** Per (query, key, head): 144 FMAs and one `exp2`. A 5,040-patch image is 16 heads x 5,040^2 x 27
+  layers = 11 x 10^9 pairs, 3.2 TFLOP counting an FMA as 2. At the fp32 vector peak of the card (256 EUs x 16 lanes x 2 x 2.8 GHz = 22.9 TFLOP/s, computed) and 30-50% of it,
+  as a broadcast-operand FMA loop with this much register use runs, that is 0.28-0.46 s a screenshot; the cost grows as
+  the square of the patches (8,160 patches: x 2.6; 65,536: x 169). It is not measured: no card has run it. It is the part
+  of the tower that costs most (about 75-85% of the encode time by the same arithmetic), and the part a matrix-engine
+  version would shorten by about a factor of ten (the bf16 peak is 183 TFLOP/s). That version should be checked against
+  this kernel, which stays as the reference it runs against on the CPU.
+
+### How these were checked
+
+- `tools/oracle/qwen4_vision_ref.py` runs transformers' `Qwen4MoeVisionModel` on four cases (a synthetic screenshot
+  of 1,440 x 900 pixels through the checkpoint's image processor, 5,040 patches; grids 8 x 12, 12 x 60, 44 x 10) in bf16
+  and in fp32, and writes the patches, the block-0 input, blocks 0 and 26 and the merged features.
+  The bf16 run is 0.987-0.998 mean row cosine from the fp32 run (minimum rows 0.34-0.95): its own rounding noise, and
+  the yardstick for the card's.
+- `tools/probe/vision_pocl.py` (a throwaway container with PoCL; the file says how) builds each source with the
+  `-D` defines of `src/kernels/vision/CMakeLists.txt` and runs it on the oracle's real activations (block 0's and the
+  merger's weights) against transformers' own step. Elements that are not bit-equal are one bf16 ulp apart, almost
+  always at a rounding tie:
+
+| kernel | bit-equal (3 grids) | worst, bf16 ulps where \|ref\| >= 1% of max | max abs error / max \|ref\| |
+|---|---|---|---|
+| `vis_embed_pos` | 99.987-99.993% | 2 | 6.6e-4 |
+| `vis_ln` (norm1, merger) | 99.90-99.99% | 1 | 5.9e-4 |
+| `vis_qkv` (q, k, v) | 99.999-100% | 1 | 5.1e-4 |
+| `vis_attn` against fp32 attention | 99.979-99.987% | 1 | 2.7e-3 |
+| `vis_attn` against torch's bf16 attention | 80.1-85.4% | 4 | 5.5e-3 |
+| `vis_epi` bias, residual | 100% | 0 | 0 |
+| `vis_epi` GELU tanh | 96.3-97.3% (the rest below 5e-7) | 0 | 4.6e-8 |
+| `vis_epi` GELU erf | 99.96-99.99% (the rest below 1.6e-5) | 0 | 2.0e-5 |
+
+- `vision_pocl.py tower` runs the tower's walk end to end on the CPU - the weights as `VisionTower` lays them out, the
+  GEMMs in row chunks over padded buffers, the attention output in the norm's buffer - with these kernels and numpy
+  sums standing in for `pf_gemm`. Mean row cosine of the merged features from the fp32 run: 0.99958 on the 8 x 12 grid
+  (the bf16 oracle: 0.99367) and 0.99868 on 44 x 10 in 256-row chunks (0.99782): the tower matches the reference as
+  well as the reference's own bf16 run does.
+- `tests/runtime/qwen4_vision_plan_test.cc` (host only) pins the allocation sizes; `tests/runtime/qwen4_vision_test.cc`
+  runs the tower on the card against the oracle's cases with the bars in its header. The card's own answer, and the time
+  of an encode, are not in this document until that test has run on one.
 
 ---
 
