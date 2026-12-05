@@ -245,18 +245,23 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 #define ROT_HALF 32
 #define ROT_DIM 64
 
-// -DMROPE (Qwen4's M-RoPE, mrope.h): the decode form (PF = 0) ropes row p at p + Control::rope_shift; the prefill form
-// (PF = 1, MROPE_ROWS) reads each frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and
-// RCS(ii) the row pointer `cs`: the source below is token for token what it was.
+// -DMROPE (the Qwen family's M-RoPE, mrope.h): the decode form (PF = 0) ropes row p at p + Control::rope_shift - with
+// BATCH_ROWS, at p + the row's own word BROW_SHIFT of the row table; the prefill form (PF = 1, MROPE_ROWS) reads each
+// frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and RCS(ii) the row pointer `cs`:
+// the source below is token for token what it was.
 #ifdef MROPE
 #include "mrope.h"
-#ifdef BATCH_ROWS
-#error "kv8 prep: MROPE has no BATCH_ROWS form (a row table carries no shift)"
-#endif
 #if defined(MROPE_ROWS) != PF
 #error "kv8 prep: MROPE_ROWS is the prefill form's (PF = 1) and nothing else's"
 #endif
+#ifdef BATCH_ROWS
+#ifndef BROW_SHIFT
+#error "kv8 prep BATCH_ROWS with MROPE: BROW_SHIFT (the row table's shift word) must be defined"
+#endif
+#define ROPE_P(p) ((p) + rows[m * BROW_WORDS + BROW_SHIFT])
+#else
 #define ROPE_P(p) ((p) + ctrl[CTRL_SHIFT])
+#endif
 #else
 #define ROPE_P(p) (p)
 #endif
@@ -385,7 +390,7 @@ __kernel void attn_prep_kv8(__global const uint* restrict ctrl,
 #elif !defined(BATCH_ROWS)
   __global const float* restrict cs = rope + (size_t)ROPE_P(pos + m) * 2 * ROT_HALF;
 #else
-  __global const float* restrict cs = rope + (size_t)pm * 2 * ROT_HALF;
+  __global const float* restrict cs = rope + (size_t)ROPE_P(pm) * 2 * ROT_HALF;
 #endif
   float outv;
   if (i < ROT_HALF) {

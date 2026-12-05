@@ -50,6 +50,7 @@ void check_device_layout() {
   CHECK_EQ(kernels::batch_row::kSrc, 2u);
   CHECK_EQ(kernels::batch_row::kDst, 3u);
   CHECK_EQ(kernels::batch_row::kSlot, 4u);
+  CHECK_EQ(kernels::batch_row::kShift, 7u);
   CHECK_EQ(sizeof(runtime::BatchRowTable), size_t{1024});   // 32 rows
 }
 

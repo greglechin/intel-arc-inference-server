@@ -54,6 +54,7 @@
 #include "runtime/pipeline_stage.h"
 #include "runtime/prefill_chunks.h"
 #include "runtime/prefill/attn.h"
+#include "runtime/prefill/chunk_media.h"
 #include "runtime/prefill/backend.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/gdn.h"
@@ -61,6 +62,7 @@
 #include "runtime/prefill/kernels.h"
 #include "runtime/prefill/profile.h"
 #include "runtime/prefill/step.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 
 namespace runtime {
 static_assert(PipelineEngine::kBlock == kPpPfBlock, "the pipeline's block is one number");
@@ -202,6 +204,7 @@ struct PipelinePrefill final : PipelinePrefillBase {
         imm1(l0::CmdList::immediate(d1)) {
     dev[0] = std::make_unique<PfDevice>(d0, d, max_len, chunk_cap);
     dev[1] = std::make_unique<PfDevice>(d1, d, max_len, chunk_cap);
+    for (auto& m : media) m = std::make_unique<prefill::MediaStage>(d0, chunk_cap, d.hidden);
     for (auto& e : ready)
       e = std::make_unique<l0::SyncEvent>(d0, std::vector<const l0::Context*>{&d0, &d1});
     for (auto& e : hold) e = std::make_unique<l0::SyncEvent>(d1, std::vector<const l0::Context*>{&d1});
@@ -288,6 +291,10 @@ struct PipelinePrefill final : PipelinePrefillBase {
   l0::CmdList imm1;
   std::array<std::unique_ptr<l0::SyncEvent>, kDepth> ready;   // device 0 -> 1, per slot
   std::array<std::unique_ptr<l0::SyncEvent>, kDepth> hold;    // the back-pressure test's hook
+  // a request's images, staged per chunk parity in host memory both devices read (the driver stages chunk j in j % 2
+  // when device 0 starts it, as it writes the ids; the back-pressure rule keeps chunk j - 2 done with it)
+  [[=gs::Outside("host memory: a chunk's rotary positions and image rows")]]
+  std::array<std::unique_ptr<prefill::MediaStage>, kDepth> media;
   bool in_flight = false;   // a prefill's lists may still hold work / waits
   // MTP on: device 1's head prefill state - the hidden rows step_mtp_kv writes
   // ([cap + 1][hidden] bf16, row 0 = h_{pos-1}), two head Control blocks (chunk parity), and
@@ -336,6 +343,9 @@ struct PipelineEngine::PrefillDriver {
   const std::vector<std::vector<uint32_t>>* df_sites = nullptr;
   uint32_t df_from = 0;
   const std::vector<PpChunk>* chunks = nullptr;
+  // the request's images (null: text) and, per chunk parity, the staging of the chunk device 0 last started
+  const PromptMedia* media = nullptr;
+  std::array<prefill::ChunkMedia, kDepth> chunk_media{};
 
   // Chunk c's taps: its rows from df_from on into staging j % 2 (r0 = rows: none).
   prefill::PrefillTaps taps_of(const PpChunk& c, uint32_t j) const {
@@ -364,12 +374,14 @@ struct PipelineEngine::PrefillDriver {
     if (d == 0) {
       uint32_t* in = p.ids_of(j);
       std::memcpy(in, ids.data() + (c.pos - base), size_t(c.rows) * 4);
+      p.media[s]->begin();
+      chunk_media[s] = p.media[s]->stage(media, c.pos, c.rows);
       p.ready[s]->host_reset();   // device 1's chunk j - 2 waited on it, and is done
       D.cx.timestamp(D.stamps(j));
       const prefill::PrefillTaps tp0 = df_sites ? taps_of(c, j) : prefill::PrefillTaps{};
       prefill::step_stage(D.cx, D.kc, D.scratch, S.model, e.max_len_, ctl, c.pos, c.rows, in,
                           S.persist.gdn_state, S.persist.conv_ring, S.persist.kv_k, S.persist.kv_v,
-                          S.persist.kv_lay, backend, q(0), S.range, df_sites ? &tp0 : nullptr);
+                          S.persist.kv_lay, backend, q(0), S.range, df_sites ? &tp0 : nullptr, &chunk_media[s]);
       D.cx.timestamp(D.stamps(j) + 1);
       shadow(D, S, c, s);
       // drop_next_handoff() (P4's test): device 1 never hears of this chunk - no ready
@@ -395,7 +407,7 @@ struct PipelineEngine::PrefillDriver {
     const prefill::PrefillTaps tp1 = df_sites ? taps_of(c, j) : prefill::PrefillTaps{};
     prefill::step_stage(D.cx, D.kc, D.scratch, S.model, e.max_len_, ctl, c.pos, c.rows, nullptr,
                         S.persist.gdn_state, S.persist.conv_ring, S.persist.kv_k, S.persist.kv_v,
-                        S.persist.kv_lay, backend, q(1), S.range, df_sites ? &tp1 : nullptr);
+                        S.persist.kv_lay, backend, q(1), S.range, df_sites ? &tp1 : nullptr, &chunk_media[s]);
     if (S.mtp) mtp_kv(D, S, c, j);   // the head's KV, as Engine::prefill
     D.cx.timestamp(D.stamps(j) + 1);
     shadow(D, S, c, s);
@@ -645,6 +657,13 @@ void PipelineEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
                              std::to_string(max_len_) +
                              " - the KV cache and the RoPE table stop there. Start a new session "
                              "with reset(), or load with a larger max_len.");
+  // the steps after the prompt rope their token at p + shift: its last tokens are text after the last image
+  const uint32_t hidden = st(0).model.desc->hidden;
+  if (const uint32_t end = base + uint32_t(ids.size());
+      media_ && end >= media_->pos.size() && !qwen4exp::media_decodable(media_.get(), end, end, hidden))
+    throw std::runtime_error(
+        "runtime::PipelineEngine::prefill: the prompt ends inside an image's tokens: end it with text (the chat "
+        "template's assistant turn)");
   prepare_prefill();
   PipelinePrefill& p = as_pf(*pf_);
   const bool hooked = static_cast<bool>(block_hook_);
@@ -660,6 +679,7 @@ void PipelineEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
 
   const PrefillBackend backend = prefill_backend();
   PrefillDriver drv{*this, p, ids, base, backend, drop_next_ ? 0 : -1, nullptr, false};
+  drv.media = media_.get();
   // with a drafter, every chunk taps its rows inside the drafter's window of this call's end (Engine's rule;
   // positions before the call keep the ring's own rows - the session's, or a restored snapshot's).
   std::vector<std::vector<uint32_t>> df_sites;

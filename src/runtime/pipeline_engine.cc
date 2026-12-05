@@ -8,6 +8,7 @@
 #include "model/qwen35.h"
 #include "runtime/pipeline_place.h"
 #include "runtime/pipeline_stage.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 
 namespace runtime {
 namespace {
@@ -212,6 +213,7 @@ void PipelineEngine::reset() {
   verify_k_ = kNoVerify;
   draft_ids_.clear();
   link_->zero(st(1).imm);
+  set_shift();   // the request's images outlive a reset
   broken_ = false;
   drop_next_ = false;
 }
@@ -278,6 +280,16 @@ void PipelineEngine::run_pair(l0::CmdList& list0, l0::CmdList& list1, const char
   std::memcpy(s0.ctl, s1.ctl, sizeof(Control));
 }
 
+void PipelineEngine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (m) qwen4exp::check_media(*m, st(0).model.desc->hidden);
+  media_ = std::move(m);
+  set_shift();
+}
+
+void PipelineEngine::set_shift() {
+  for (uint32_t d = 0; d < kPpDevices; ++d) st(d).ctl->rope_shift = media_ ? media_->shift : 0;
+}
+
 void PipelineEngine::set_token(uint32_t id) {
   if (id >= model::Qwen35::kVocab)
     throw std::runtime_error("runtime::PipelineEngine::set_token: id " + std::to_string(id) +
@@ -287,6 +299,8 @@ void PipelineEngine::set_token(uint32_t id) {
 }
 
 void PipelineEngine::ingest(const std::vector<uint32_t>& ids) {
+  if (!qwen4exp::media_decodable(media(), pos(), pos() + uint32_t(ids.size()), st(0).model.desc->hidden))
+    throw std::logic_error("runtime::PipelineEngine::ingest: this request's image tokens go through prefill()");
   for (uint32_t id : ids) {
     for (uint32_t d = 0; d < kPpDevices; ++d) st(d).ctl->n_active = 1;
     set_token(id);

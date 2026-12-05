@@ -22,6 +22,7 @@
 #include "runtime/memory_plan.h"
 #include "runtime/pipeline_plan.h"
 #include "runtime/prefill_backend.h"
+#include "runtime/prompt_media.h"
 #include "runtime/tap_drafter.h"
 
 // decode with the model's layers split over two B70s (`b70-decode --parallel pp`).
@@ -157,6 +158,11 @@ class PipelineEngine {
   // the hand-off buffers; clears a failed hand-off.
   void reset();
   void ingest(const std::vector<uint32_t>& ids);
+  // Engine::set_media's contract on both devices: the request's images (reset() keeps them) - both devices' attention
+  // preps are the M-RoPE builds, each rope shift is Control::rope_shift of both blocks, and the prompt walk stages the
+  // chunks' rotary positions (both devices read them) and device 0 injects the rows over the embedding gather.
+  void set_media(std::shared_ptr<const PromptMedia> m);
+  const PromptMedia* media() const { return media_.get(); }
   std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
   // The pending id, written where both devices read it.
   void set_token(uint32_t id);
@@ -314,6 +320,7 @@ class PipelineEngine {
   std::vector<float> read_prefill_logits() const;   // defined in pipeline_prefill.cc
 
  private:
+  void set_shift();   // both Controls' rope_shift from the request's images
   struct Stage;
   struct PrefillDriver;   // pp_prefill_run's driver (pipeline_prefill.cc)
   void step_once();
@@ -379,6 +386,7 @@ class PipelineEngine {
   [[=gs::Outside("pinned host memory: outside the device plan")]]
   std::unique_ptr<l0::Mem> host_rows_;   // host_rows(): pinned, device 1's context
   bool broken_ = false, drop_next_ = false;
+  std::shared_ptr<const PromptMedia> media_;   // the request's images (set_media), or null
   std::array<bool, kPpDevices> pending_{};   // a submitted step whose fence is not yet seen
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
 };

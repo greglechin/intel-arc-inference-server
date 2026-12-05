@@ -164,7 +164,8 @@ struct PipelineEngineAdapterT : server::EngineIface {
     first_ = false;
     eng.reset();
   }
-  // A request's images (runtime::qwen4exp::Qwen4ExpEngine / Qwen4ExpTpEngine); another engine takes none.
+  // A request's images (runtime::PipelineEngine, runtime::TpEngine, runtime::qwen4exp::Qwen4ExpEngine /
+  // Qwen4ExpTpEngine); another engine takes none.
   void set_media(std::shared_ptr<const runtime::PromptMedia> m) override {
     if constexpr (requires { eng.set_media(m); })
       eng.set_media(std::move(m));

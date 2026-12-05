@@ -58,11 +58,15 @@ int main() {
                         "gdn_step_slots_M3_GK8V24", "gdn_step_slots_M8_N8_GK8V24", "attn_v2_M8_T8_Q12KV2_KV8",
                         "attn_verify_dpas_M8_T8_Q12KV2", "tp_argmax_M1_N124160_U123917_B124160",
                         "draft_prob_N124160_U123917", "gemv_M1_K8704_N5120_S4_L0_TF", "prep_silu_mul_M1_I8704",
-                        "attn_prep_M1_Q12KV2_PG2048", "attn_verify_dpas_M8_T8_Q12KV2_KV8_PG2048", "gdn_step_rows_M8_GK8V24",
-                        "attn_v2_M5_T32_Q12KV2_KV8_ROWS_PG2048", "attn_prep_M3_S1_ROWS_PG2048"})
+                        "attn_prep_M1_Q12KV2_MR_PG2048", "attn_verify_dpas_M8_T8_Q12KV2_KV8_PG2048",
+                        "gdn_step_rows_M8_GK8V24", "attn_v2_M5_T32_Q12KV2_KV8_ROWS_PG2048",
+                        "attn_prep_M3_S1_ROWS_PG2048",
+                        "attn_prep_M3_Q12KV2_MR_KV8_ROWS_PG2048"})
     CHECK(decode.contains(n));
-  for (const char* n : {"pf_tp_res_fold_K5120_G20", "pf_gdn_scan_GK8V24_OB_V16", "pf_flash_attn_kv8_raw_split_own_Q12KV2",
-                        "pf_dequant_slab_K8704_N5120_L0_BS"})
+  for (const char* n : {"pf_tp_res_fold_K5120_G20", "pf_gdn_scan_GK8V24_OB_V16",
+                        "pf_flash_attn_kv8_raw_split_own_Q12KV2", "pf_dequant_slab_K8704_N5120_L0_BS",
+                        "pf_attn_prep_q16_Q12KV2_MR", "pf_attn_prep_kv8_I8S_Q12KV2_MR",
+                        "pf_attn_prep_kv8_own_Q12KV2_MR", "pf_attn_prep_q16_Q12KV2_MR_PG2048"})
     CHECK(prefill.contains(n));
   std::printf("qwen38_tp_names_test OK: %zu decode and %zu prompt-pass names bound, %zu tp table rows (%zu unbound by "
               "name)\n",

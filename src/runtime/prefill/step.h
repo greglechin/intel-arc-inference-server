@@ -9,6 +9,7 @@
 #include "loader/loader.h"
 #include "runtime/buffers.h"
 #include "runtime/pipeline_plan.h"
+#include "runtime/prefill/chunk_media.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
 #include "runtime/prefill_backend.h"
@@ -17,6 +18,12 @@ namespace runtime::prefill {
 
 class Int8State;   // runtime/prefill/int8.h, h8 path
 
+// **A request's images (`media`, ChunkMedia - every walk below takes one per chunk or run).** The prompt pass reads the
+// chunk's rotary positions (t, h, w) through the attention writers' _MR builds (a null `media` is the plain build:
+// positions are the index, bitwise what the _MR build does with the identity table) and replaces the embedding gather's
+// rows that are image tokens with the media's rows, on the in-order list before the first layer. A pass's runs each
+// their own; a two-card walk gives each card its own staging of the same chunk.
+//
 // ONE chunk of at most `s.chunk_cap()` positions, at absolute position
 // `pos`. The caller has already uploaded the chunk's ids into `s.ids` and set
 // `Control::{pos, n_active}` (after a `wait()`, because the L0 list is
@@ -80,6 +87,7 @@ struct PassRun {
   void* ctrl = nullptr;
   const PrefillSlot* slot = nullptr;
   const PrefillTaps* taps = nullptr;
+  const ChunkMedia* media = nullptr;
 };
 void step_pass(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t max_len,
                std::span<const PassRun> runs, l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
@@ -91,7 +99,8 @@ void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::L
                 uint32_t max_len, void* ctrl, uint32_t pos, uint32_t C,
                 l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
                 l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q,
-                const PrefillTaps* taps = nullptr, const PrefillSlot* slot = nullptr)
+                const PrefillTaps* taps = nullptr, const PrefillSlot* slot = nullptr,
+                const ChunkMedia* media = nullptr)
   pre((q != nullptr) == (backend == PrefillBackend::L0Int8))
   pre(C > 0 && C <= s.chunk_cap())
   // a slot's positions: its page table's with a KV page pool (PrefillSlot::positions), else max_len
@@ -125,7 +134,7 @@ void step_stage(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::L
                 uint32_t max_len, void* ctrl, uint32_t pos, uint32_t C, const void* ids,
                 l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
                 l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q,
-                const PpStage& st, const PrefillTaps* taps = nullptr)
+                const PpStage& st, const PrefillTaps* taps = nullptr, const ChunkMedia* media = nullptr)
   pre((q != nullptr) == (backend == PrefillBackend::L0Int8))
   pre(C > 0 && C <= s.chunk_cap())
   pre(size_t(pos) + C <= size_t(max_len))
@@ -166,7 +175,7 @@ void step_tp_unit(Context& cx, KernelCache& kc, PrefillScratch& s, const loader:
                   void* ctrl, uint32_t pos, uint32_t C, uint32_t unit, l0::Mem& gdn_state_mem,
                   l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const KvLayout& kv,
                   const TpUnitIo& io, PrefillBackend backend = PrefillBackend::L0, Int8State* q = nullptr,
-                  const PrefillSlot* slot = nullptr);
+                  const PrefillSlot* slot = nullptr, const ChunkMedia* media = nullptr);
 // The same unit over a pass of several runs (step_pass's PassRun, at the card's shapes): the fold, the norm and the
 // linears over every run's rows, a mixer unit's GDN chains and attention once a run on its rows and slot. One run is
 // the unit above, launch for launch.
