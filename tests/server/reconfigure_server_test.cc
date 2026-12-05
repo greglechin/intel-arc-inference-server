@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -408,6 +409,61 @@ void one_request_own_keys() {
               "larger than the started one refused\n");
 }
 
+// The disk tier's cap switches in place (the cache is rebuilt over the same directory, as for prefix-cache-gb); a
+// server started without the tier refuses the key.
+void disk_cap() {
+  MockTok tok;
+  MockTemplate tmpl;
+  MockEngine first;
+  MockBatchEngine eng(2, 2048);
+  eng.pass = 256;
+  eng.spec = 3;
+  cli::InPlace in;
+  in.spec = "mtp";
+  in.spec_max = 3;
+  in.host_experts_why = "it is for another model";
+  in.set_proposer = [&](uint32_t k, bool on) { eng.spec = on ? k : 0; };
+  MallocAlloc alloc;
+  const char* tmp = std::getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/reconfigure_disk.XXXXXX";
+  CHECK(::mkdtemp(dir.data()) != nullptr);
+  server::Options o = base();
+  o.mtp_auto = true;
+  o.mtp_adaptive.max_k = 3;
+  o.prefix_cache_bytes = size_t(1) << 30;
+  o.prefix_alloc = &alloc;
+  o.prefix_disk.dir = dir;
+  o.prefix_disk.cap_bytes = size_t(4) << 30;
+  o.prefix_disk.model = "mock";
+  o.reconfigure = cli::reconfigure<Flags>(in, o);
+  server::Server s({tok, tmpl, first}, o, &eng);
+  CHECK(s.start());
+  const json j = reconfigure(s, R"({"prefix-cache-disk-gb": 2})");
+  CHECK_EQ(j.at("applied").size(), size_t(1));
+  CHECK(j.at("applied")[0] == (json{{"setting", "prefix-cache-disk-gb"}, {"from", "4"}, {"to", "2"}}));
+  const json back = reconfigure(s, R"({"prefix-cache-disk-gb": "auto"})");
+  CHECK(back.at("applied")[0] == (json{{"setting", "prefix-cache-disk-gb"}, {"from", "2"}, {"to", "4"}}));
+  const json bad = reconfigure(s, R"({"prefix-cache-disk-gb": 0})");
+  CHECK(bad.at("applied").empty());
+  CHECK(bad.at("refused")[0].at("reason") == "expects auto or a whole number of GiB above 0, as on the command line");
+  s.stop();
+  std::filesystem::remove_all(dir);
+  server::Options without = base();
+  without.mtp_auto = true;
+  without.mtp_adaptive.max_k = 3;
+  without.prefix_cache_bytes = size_t(1) << 30;
+  without.prefix_alloc = &alloc;
+  MockBatchEngine other(2, 2048);
+  without.reconfigure = cli::reconfigure<Flags>(in, without);
+  server::Server n({tok, tmpl, first}, without, &other);
+  CHECK(n.start());
+  const json off = reconfigure(n, R"({"prefix-cache-disk-gb": 2})");
+  CHECK(off.at("refused")[0].at("reason") ==
+        "this server started without --prefix-cache-disk; the disk tier needs a restart");
+  n.stop();
+  std::printf("disk cap: prefix-cache-disk-gb switches in place, refused without the tier or at 0\n");
+}
+
 }  // namespace
 
 int main() {
@@ -418,5 +474,6 @@ int main() {
   reset_to_load();
   several_requests();
   one_request_own_keys();
+  disk_cap();
   return 0;
 }

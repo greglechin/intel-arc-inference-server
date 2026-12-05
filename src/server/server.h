@@ -43,8 +43,8 @@ struct Options;
 // Applies `settings` (a JSON object, its keys b70-serve's flags without "--") to the engine and to `opts`' speculative
 // fields (spec_lookup .. spec_mtp_lookup, mtp_auto, mtp_adaptive, lookup_adaptive) - nothing else of `opts`. The server
 // calls it with no request running and re-derives its speculative state after it. The server switches the keys of its
-// own options itself and never passes them: prefix-cache-gb, and on a server of several requests prefill-chunk and
-// spec-fixed-k.
+// own options itself and never passes them: prefix-cache-gb, prefix-cache-disk-gb, and on a server of several requests
+// prefill-chunk and spec-fixed-k.
 using Reconfigure = std::function<Reconfigured(const nlohmann::json& settings, Options& opts)>;
 // The reconfigure route answers loopback clients only: 127.0.0.0/8, ::1 and their IPv4-mapped form.
 bool is_loopback(const std::string& address);
@@ -77,6 +77,9 @@ struct Options {
   // request, exactly the server before it) and the pinned host allocator it draws from.
   size_t prefix_cache_bytes = 0;
   HostAlloc* prefix_alloc = nullptr;
+  // The disk tier behind the prefix cache (prefix_disk.h): every entry also goes to a directory and survives eviction
+  // from RAM and a restart. Off (an empty dir) by default; needs prefix_cache_bytes != 0.
+  DiskConfig prefix_disk;
   // Opt-in: chat requests feed the last prompt id by a decode replay so that the
   // prompt-end snapshot sits at len - 1 (PrefixSession::begin). Completions never do.
   bool prefix_split_last = false;
@@ -215,7 +218,7 @@ class Server {
   void you_make_me_wanna_hiss(const httplib::Request& request, httplib::Response& response);
   void reconfigure(const httplib::Request& request, httplib::Response& response);
   void reset_to_load(const httplib::Request& request, httplib::Response& response);
-  // The keys of the server's own options in a reconfigure's settings (prefix-cache-gb; with several requests
+  // The keys of the server's own options in a reconfigure's settings (prefix-cache-gb, prefix-cache-disk-gb; with several requests
   // prefill-chunk and spec-fixed-k), applied to opts_ or refused into `done`; the other keys stay in `settings`.
   void own_settings(nlohmann::json& settings, Reconfigured& done);
   // A server of several requests: the scheduler (and the prefix cache per slot) over opts_; the restart after a
