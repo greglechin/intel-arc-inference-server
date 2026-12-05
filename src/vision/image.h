@@ -1,0 +1,70 @@
+#pragma once
+// Host-side image input for the Qwen4 vision tower: a request's image bytes -> RGB8 -> the patches the tower reads, as
+// transformers' Qwen2VLImageProcessor (torchvision backend) produces them from `load_image`'s picture. PNG decodes and
+// the whole preprocess are bit-exact against it (tests/vision, tools/oracle/qwen4_image_fixtures.py); JPEG pixels come
+// from stb_image's decoder and differ from libjpeg-turbo's by a few levels (see decode_image).
+#include <array>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace vision {
+
+// preprocessor_config.json's numbers. min_pixels / max_pixels are size.shortest_edge / size.longest_edge.
+struct ProcessorConfig {
+  uint32_t min_pixels = 0, max_pixels = 0, patch = 0, temporal_patch = 0, merge = 0;
+  float mean[3] = {}, std[3] = {};
+};
+// Reads <snapshot_dir>/preprocessor_config.json. Throws std::runtime_error naming the file or the field when the file is
+// missing, names another image processor, or turns off a step the preprocess always runs (resize, rescale, normalise,
+// RGB conversion, bicubic resampling).
+ProcessorConfig processor_config(const std::string& snapshot_dir);
+
+// A data URL (data:image/<fmt>;base64,<b64>) or bare base64 -> the encoded bytes. Like transformers' load_image, the
+// payload is whatever follows the first comma of a "data:image/" URL; base64.decodebytes ignores characters outside the
+// alphabet, so whitespace and line breaks are accepted. Throws std::invalid_argument naming what is wrong.
+std::vector<uint8_t> decode_data_url(std::string_view url);
+
+// RGB8, row-major, 3 bytes per pixel.
+struct Image {
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> rgb;
+};
+// Encoded bytes (PNG, JPEG, GIF first frame, BMP) -> RGB8 as the processor reads the picture transformers' load_image
+// returns: PIL's Image.open, ImageOps.exif_transpose (JPEG APP1 and PNG eXIf orientation) and convert("RGB") - which drops
+// an alpha channel without compositing it - and then the processor's convert_to_rgb, which paints white every pixel of the
+// picture's transparency key (a PNG gray or RGB tRNS colour, a palette whose tRNS is one 0 among 255s, a GIF's transparent
+// index). 16-bit colour keeps its high byte and 16-bit gray is clipped at 255, as PIL's I;16 -> RGB conversion does.
+// PNG, GIF and BMP are bit-exact against PIL. JPEG differs from libjpeg-turbo's decode by at most 3 levels on the test
+// fixtures (IDCT and chroma upsampling rounding; tests/vision/image_test.cc).
+// Throws std::invalid_argument naming the format when it is not supported (WebP, TIFF, AVIF/HEIC, ...: send PNG or
+// JPEG), when the data is corrupt or truncated, or when the decoded picture would exceed max_decoded_pixels.
+inline constexpr uint64_t max_decoded_pixels = 100'000'000;
+Image decode_image(std::span<const uint8_t> bytes);
+
+// transformers' smart_resize (factor = patch * merge): {height, width}. Throws std::invalid_argument on an aspect ratio
+// over 200, as it does.
+std::pair<uint32_t, uint32_t> smart_resize(uint32_t height, uint32_t width, uint32_t factor, uint32_t min_pixels,
+                                           uint32_t max_pixels);
+
+// The processor's output for one image: patches bf16 [grid_t * grid_h * grid_w][3 * temporal_patch * patch * patch] in
+// the processor's flatten order (merge-block row, merge-block column, row in block, column in block; inside a patch
+// channel, temporal copy, row, column). They are the float32 pixel_values rounded to bf16 (round to nearest even), what
+// the model's `pixel_values.type(self.visual.dtype)` feeds the tower.
+// digest = sha256(grid_t, grid_h, grid_w as little-endian uint32 || the sha256 of each 1 MiB chunk of the bf16 patches as
+// little-endian words, in order): what the tower sees, the prefix cache's key for the image's tokens. The chunks are
+// hashed on several threads; the digest does not depend on how many.
+struct Patches {
+  uint32_t grid_t = 0, grid_h = 0, grid_w = 0;
+  std::vector<uint16_t> bf16;
+  std::array<uint8_t, 32> digest{};
+  uint32_t tokens(uint32_t merge) const { return grid_t * grid_h * grid_w / (merge * merge); }
+};
+// Resizes with torch's uint8 antialiased bicubic (PIL's separable fixed-point resample), normalises as the processor does
+// (rescale folded into mean and std in float32) and cuts patches. Throws std::invalid_argument on an aspect ratio over 200.
+Patches preprocess(const Image& image, const ProcessorConfig& cfg);
+
+}  // namespace vision
