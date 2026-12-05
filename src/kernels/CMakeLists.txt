@@ -4464,6 +4464,7 @@ endif()
 # ==== The qwen4_exp shape sets ==== (end) ====
 
 add_subdirectory(prefill)
+add_subdirectory(vision)
 
 # ==== The qwen4_exp shape sets on the KV page pool (`--max-num-seqs` 2..4) ==== (begin) ====
 # Additive only: each paged twin is its contiguous binary's command line (as add_ocloc_kernel recorded it) plus
