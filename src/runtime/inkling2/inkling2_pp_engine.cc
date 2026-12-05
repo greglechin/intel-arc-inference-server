@@ -377,6 +377,7 @@ uint32_t PpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
     e->ctrl_->n_active = 1;
   }
   const std::array<size_t, 2> first{e0.kernels_.size(), e1.kernels_.size()};
+  e0.media_stage_.clear();
   auto& cx0 = *prompt_lists_[0];
   auto& copy = *prompt_lists_[1];
   auto& cx1 = *prompt_lists_[2];
@@ -484,6 +485,7 @@ uint32_t PpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   }
   for (uint32_t i = 0; i < 2; ++i)
     while (cards_[i]->kernels_.size() > first[i]) cards_[i]->kernels_.pop_back();
+  e0.media_stage_.clear();
   set_position(end, 0);
   prefill_logits_ = true;
   if (block_hook_) block_hook_(end, end % kBlock == 0);   // the prompt's end: its first id chosen
