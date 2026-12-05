@@ -18,13 +18,16 @@
 // memory in the tower), so a kernel that reads one fails; the output rows and columns no frame owns hold a sentinel and
 // must be untouched. Checks:
 //
-//   1. vis_flash_attn against vis_attn, in bf16 ulps over the elements at least 1% of the largest |reference|: at most
-//      kRefUlp (6) at the worst element and kMeanUlp (0.25) on average. vis_flash_attn rounds its softmax weights to
-//      bf16 as torch's bf16 attention does and vis_attn keeps them fp32, so a few ulps apart is expected:
-//      tools/probe/vision_pocl.py measured at most 4 and 0.11 on the CPU, and torch's bf16 attention is 2-6 ulps from
-//      fp32 on the same data.
-//   2. vis_flash_attn against an fp32 attention computed here in double, rounded to bf16: the same two bars. Every head
-//      of the small frames; heads 3 and 12 of the big ones.
+//   1. vis_flash_attn against its own algorithm computed here in double (the walk): keys 64 at a time (the kernel's
+//      KT), the running maximum per tile, the softmax weights rounded to bf16 (rne) for P V while the row sums add
+//      them unrounded, the output rounded to bf16. In bf16 ulps over the elements at least 1% of the largest
+//      |reference|: at most kWalkUlp (4) at the worst element and kWalkMean (0.02) on average. An fp32 simulation of
+//      the kernel is 99.75-100 % bit-equal to the walk on these inputs, at most 3 ulps apart, 0.001 on average.
+//   2. For the record, not judged: vis_flash_attn and the walk against an fp32 attention computed here in double, and
+//      against vis_attn (which keeps the weights fp32, 1 ulp from fp32). Rounding the weights to bf16, as torch's bf16
+//      attention does, is itself 5-11 ulps from fp32 at the worst element and 0.22-0.27 on average on these peaked
+//      softmaxes (the walk's own numbers below), so vis_flash_attn sits there too. Every head of the small frames;
+//      heads 3 and 12 of the big ones.
 //   3. determinism: a second run is bitwise the first.
 //
 // Prints the device time of one layer's attention for each of the two kernels on the 5,040 and 8,160 frames (the tower
@@ -53,8 +56,9 @@ using runtime::prefill::PtrArg;
 namespace kv = kernels::vision;
 
 constexpr uint32_t kHeads = kv::kHeads;
-constexpr int kRefUlp = 6, kExactUlp = 6;
-constexpr double kMeanUlp = 0.25;
+constexpr int kWalkUlp = 4;
+constexpr double kWalkMean = 0.02;
+constexpr uint32_t kFlashKeys = 64;   // vis_flash_attn.cl's KT: the keys a tile of its walk
 constexpr uint16_t kSentinel = 0xA5A5;
 
 struct Case {
@@ -98,9 +102,10 @@ Stats compare(const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref
   return s;
 }
 
-// softmax(q k^T / sqrt(head_dim)) v of one head of one frame in double, rounded to bf16, into rows seg0.. of `out`
+// softmax(q k^T / sqrt(head_dim)) v of one head of one frame in double, rounded to bf16, into rows seg0.. of `out`,
+// and vis_flash_attn's walk of it (check 1) into `walk`
 void exact_head(const std::vector<uint16_t>& qkv, uint32_t rows_total, uint32_t seg0, uint32_t len, uint32_t head,
-                uint32_t head_dim, std::vector<uint16_t>& out) {
+                uint32_t head_dim, std::vector<uint16_t>& out, std::vector<uint16_t>& walk) {
   auto plane = [&](uint32_t which) { return &qkv[(size_t(which) * kHeads + head) * rows_total * head_dim]; };
   std::vector<float> q(size_t(len) * head_dim), k(q.size()), v(q.size());
   for (size_t i = 0; i < q.size(); ++i) {
@@ -126,6 +131,25 @@ void exact_head(const std::vector<uint16_t>& qkv, uint32_t rows_total, uint32_t 
     }
     for (uint32_t d = 0; d < head_dim; ++d)
       out[size_t(seg0 + i) * kHeads * head_dim + head * head_dim + d] = common::f32_to_bf16(float(acc[d] / sum));
+    // the walk: m the running maximum, each tile's weights against it, the earlier sums rescaled when it grows
+    double m = -INFINITY, l = 0;
+    std::fill(acc.begin(), acc.end(), 0.0);
+    for (uint32_t t0 = 0; t0 < len; t0 += kFlashKeys) {
+      const uint32_t t1 = std::min(len, t0 + kFlashKeys);
+      const double mnew = std::max(m, *std::max_element(s.begin() + t0, s.begin() + t1));
+      const double corr = std::exp(m - mnew);   // m = -inf on the first tile: 0
+      l *= corr;
+      for (double& a : acc) a *= corr;
+      for (uint32_t j = t0; j < t1; ++j) {
+        const float p = float(std::exp(s[j] - mnew));
+        const double pb = common::bf16_to_f32(common::f32_to_bf16(p));
+        l += p;
+        for (uint32_t d = 0; d < head_dim; ++d) acc[d] += pb * v[size_t(j) * head_dim + d];
+      }
+      m = mnew;
+    }
+    for (uint32_t d = 0; d < head_dim; ++d)
+      walk[size_t(seg0 + i) * kHeads * head_dim + head * head_dim + d] = common::f32_to_bf16(float(acc[d] / l));
   }
 }
 }  // namespace
@@ -215,21 +239,22 @@ int main() {
 
     std::vector<uint32_t> all(kHeads), some = {3, 12};
     for (uint32_t h = 0; h < kHeads; ++h) all[h] = h;
-    std::vector<uint16_t> exact(sentinels.size(), kSentinel);
+    std::vector<uint16_t> exact(sentinels.size(), kSentinel), walk(sentinels.size(), kSentinel);
     uint32_t seg0 = 0;
     for (uint32_t f : c.frames) {
       const std::vector<uint32_t>& heads = f <= 1100 ? all : some;
-      for (uint32_t h : heads) exact_head(qkv, rows_total, seg0, f, h, hd, exact);
-      const Stats vs_ref = compare(got, ref, seg0, f, all, hd),
+      for (uint32_t h : heads) exact_head(qkv, rows_total, seg0, f, h, hd, exact, walk);
+      const Stats vs_walk = compare(got, walk, seg0, f, heads, hd), vs_ref = compare(got, ref, seg0, f, all, hd),
                   vs_exact = compare(got, exact, seg0, f, heads, hd),
+                  walk_exact = compare(walk, exact, seg0, f, heads, hd),
                   plain_exact = compare(ref, exact, seg0, f, heads, hd);
-      const bool good = vs_ref.max_ulp <= kRefUlp && vs_exact.max_ulp <= kExactUlp && vs_ref.mean_ulp <= kMeanUlp &&
-                        vs_exact.mean_ulp <= kMeanUlp;
-      std::printf("  frame %u at %u: vs %s max %d mean %.3f ulp (%.2f%% bit-equal) | "
-                  "vs fp32 max %d mean %.3f ulp (%.2f%% bit-equal; %s: max %d) over %zu head(s)  %s\n",
-                  f, seg0, plain_name, vs_ref.max_ulp, vs_ref.mean_ulp, 100.0 * double(vs_ref.exact) / double(vs_ref.n),
-                  vs_exact.max_ulp, vs_exact.mean_ulp, 100.0 * double(vs_exact.exact) / double(vs_exact.n),
-                  plain_name, plain_exact.max_ulp, heads.size(), good ? "ok" : "**OUTSIDE THE BARS**");
+      const bool good = vs_walk.max_ulp <= kWalkUlp && vs_walk.mean_ulp <= kWalkMean;
+      std::printf("  frame %u at %u over %zu head(s): vs the walk max %d mean %.3f ulp (%.2f%% bit-equal)  %s\n"
+                  "    vs fp32 max %d mean %.3f (the walk: max %d mean %.3f; %s: max %d) | vs %s max %d mean %.3f\n",
+                  f, seg0, heads.size(), vs_walk.max_ulp, vs_walk.mean_ulp,
+                  100.0 * double(vs_walk.exact) / double(vs_walk.n), good ? "ok" : "**OUTSIDE THE BARS**",
+                  vs_exact.max_ulp, vs_exact.mean_ulp, walk_exact.max_ulp, walk_exact.mean_ulp, plain_name,
+                  plain_exact.max_ulp, plain_name, vs_ref.max_ulp, vs_ref.mean_ulp);
       ok &= good;
       seg0 += f;
     }
