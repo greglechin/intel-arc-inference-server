@@ -1023,6 +1023,10 @@ sizes the tower's scratch: the default 4,194,304 pixels is 2,621 tiles.
   image rows, and a chat prompt ends in text.
 - **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's), so a turn restores past an
   unchanged image and no further than the start of another.
+- **The tower's attention** is `vis_flash_attn_hd64`, the matrix-engine kernel the Qwen tower runs at head size 72 built
+  for Inkling's 16 heads of 64 (`vis_attn_hd64`, the plain kernel, is built as its reference). It has no spill, and on the
+  CPU through an emulation of the Intel extensions it is within 3 bf16 ulps of the fp32 attention (mean 0.03) on 33 to 321
+  rows ([12-kernels.md](12-kernels.md#vis_flash_attn_hd64)). It has not run on a card yet: no encode time is measured.
 - **Memory.** The plan keeps the tower's bytes off card 0 in every mode (0.81 GB at the default
   `--vision-max-pixels`: 636.5 MB of weights and the scratch for 2,621 tiles; `b70-serve` prints a refusal that names
   it). Context lost at `--max-len auto`, the largest over every prompt pass, KV form and drafter
