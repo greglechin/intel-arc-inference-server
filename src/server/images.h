@@ -47,4 +47,12 @@ struct ImagePrompt {
 ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<VisionIface::Image>& images, uint32_t pad,
                           uint32_t merge);
 
+// The same for Inkling 2 Mini: its chat template writes `<|content_image|><|unused_200054|><|end_message|>` an image
+// part and the processor expands the one pad to the image's token count (t * h * w / merge^2 here: the tower's grid
+// of merged tokens). The text model's positions are the token index - image tokens are ordinary positions - so the
+// media has no positions (pos empty, shift 0), only the rows; the keys are expand_images'. Throws
+// std::invalid_argument when the prompt's pads are not one an image.
+ImagePrompt expand_inkling_images(const std::vector<uint32_t>& ids, const std::vector<VisionIface::Image>& images,
+                                  uint32_t pad, uint32_t merge);
+
 }  // namespace server
