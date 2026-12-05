@@ -4611,6 +4611,17 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
     RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
   set_tests_properties(qwen4_moe_dflash_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash" SKIP_RETURN_CODE 77
     TIMEOUT 1800)
+  # Qwen4-35B-A3B's images in the engine (runtime::PromptMedia): M-RoPE positions in every prep and rows injected over
+  # the image pad ids, one card / pp / tp; a text prompt with identity media is bitwise the plain run's. SKIP 77 without
+  # the export, a card (or two for pp and tp). Run: ctest -R qwen4exp_media, or the binary with `one pp tp --layers N`.
+  add_executable(qwen4exp_media_test runtime/qwen4exp_media_test.cc)
+  b70_target_kernel_dir(qwen4exp_media_test)
+  target_include_directories(qwen4exp_media_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(qwen4exp_media_test PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill b70_l0)
+  target_compile_options(qwen4exp_media_test PRIVATE -freflection)
+  add_test(NAME qwen4exp_media_test COMMAND qwen4exp_media_test "${B70_QWEN4_MOE_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
+  set_tests_properties(qwen4exp_media_test PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   # the same on two cards (pp, tp), and two requests a drafter session each (one card, pp, tp: each bitwise itself
   # alone in ids and drafts, tests/runtime/qwen4exp_dflash_seqs_test.cc)
   if(B70_TP)
