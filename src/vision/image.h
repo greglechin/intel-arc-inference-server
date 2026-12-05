@@ -33,6 +33,13 @@ struct Image {
   uint32_t width = 0, height = 0;
   std::vector<uint8_t> rgb;
 };
+// A picture with the transparency PIL's convert("RGBA") gives it: `alpha` holds one byte a pixel (row-major), or is
+// empty when the picture has no transparency data (every pixel opaque). decode_picture's pixels are not painted: a
+// pixel the alpha makes transparent keeps the colour the file stores.
+struct Picture {
+  Image image;
+  std::vector<uint8_t> alpha;
+};
 // Encoded bytes (PNG, JPEG, GIF first frame, BMP) -> RGB8 as the processor reads the picture transformers' load_image
 // returns: PIL's Image.open, ImageOps.exif_transpose (JPEG APP1 and PNG eXIf orientation) and convert("RGB") - which drops
 // an alpha channel without compositing it - and then the processor's convert_to_rgb, which paints white every pixel of the
@@ -44,6 +51,11 @@ struct Image {
 // JPEG), when the data is corrupt or truncated, or when the decoded picture would exceed max_decoded_pixels.
 inline constexpr uint64_t max_decoded_pixels = 100'000'000;
 Image decode_image(std::span<const uint8_t> bytes);
+// The same bytes as the picture transformers' load_image returns, kept as PIL's convert("RGBA") sees it: the RGB
+// pixels and their alpha (a PNG's alpha channel or palette alphas, a tRNS key colour or a GIF's transparent index as
+// alpha 0), orientation applied to both. For processors that composite the alpha instead of dropping it
+// (Inkling2ImageProcessor). The same refusals as decode_image.
+Picture decode_picture(std::span<const uint8_t> bytes);
 
 // transformers' smart_resize (factor = patch * merge): {height, width}. Throws std::invalid_argument on an aspect ratio
 // over 200, as it does.
