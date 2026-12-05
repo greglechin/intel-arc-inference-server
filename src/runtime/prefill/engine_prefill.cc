@@ -272,6 +272,8 @@ void Engine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     pf_media_->begin();
     const prefill::ChunkMedia chunk_media = pf_media_->stage(pm, base + uint32_t(off), C);
     if (mtp_) {
+      // the head keeps index positions (its writers are the plain binaries, whatever the request's images shift): it
+      // only proposes drafts the target verifies
       const uint32_t pos = base + uint32_t(off);
       hctl_->pos = pos == 0 ? 0 : pos - 1;
       hctl_->n_active = prefill::mtp_kv_rows(pos, C);
