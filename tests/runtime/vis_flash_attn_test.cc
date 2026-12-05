@@ -1,12 +1,18 @@
-// vis_flash_attn_test - the vision tower's matrix-engine attention (vis_flash_attn) against its plain reference
+// vis_flash_attn_test - the vision towers' matrix-engine attention (vis_flash_attn) against its plain reference
 // (vis_attn) on the card, on seeded random q, k, v; no model data. Both kernels run over the same qkv in the layout
-// vis_qkv writes ([3][16][rows_total][72] bf16, rows_total a multiple of 256), one launch a frame, on frames of
+// vis_qkv writes ([3][16][rows_total][HD] bf16, rows_total a multiple of 256), one launch a frame. Two arms: the Qwen
+// tower's (HD = 72, vis_flash_attn against vis_attn) on frames of
 //
 //   56 x 90 = 5,040 patches     a 1,440 x 900 screenshot
 //   68 x 120 = 8,160 patches    1,920 x 1,080
 //   8 x 12 = 96, 44 x 10 = 440  the oracle's small and tall cases
 //   1,004 + 108 + 4             three frames in one buffer: lengths that are no multiple of a tile or a row block,
 //                               and frames that do not start at row 0
+//
+// and Inkling's (HD = 64, vis_flash_attn_hd64 against vis_attn_hd64): one frame of the class token and the patches,
+//
+//   33, 73, 321                 8, 18 and 80 tokens (the oracle's small, tall and mid cases): 4k + 1 rows
+//   5,185                       1,920 x 1,080, 1,296 tokens
 //
 // Every row of qkv outside the frame being run holds NaN or infinity (the rows past a frame's end are uninitialised
 // memory in the tower), so a kernel that reads one fails; the output rows and columns no frame owns hold a sentinel and
@@ -46,13 +52,14 @@ using runtime::prefill::arg_val;
 using runtime::prefill::PtrArg;
 namespace kv = kernels::vision;
 
-constexpr uint32_t kHeads = kv::kHeads, kHeadDim = kv::kHeadDim, kHidden = kv::kHidden;
+constexpr uint32_t kHeads = kv::kHeads;
 constexpr int kRefUlp = 6, kExactUlp = 6;
 constexpr double kMeanUlp = 0.25;
 constexpr uint16_t kSentinel = 0xA5A5;
 
 struct Case {
   const char* name;
+  uint32_t head_dim;   // 72: the Qwen tower's kernels, 64: Inkling's
   std::vector<uint32_t> frames;
   bool timed;
 };
@@ -67,17 +74,18 @@ struct Stats {
 
 // `got` against `ref`, the words of rows [seg0, seg0 + len) of the heads in `heads`
 Stats compare(const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref, uint32_t seg0, uint32_t len,
-              const std::vector<uint32_t>& heads) {
+              const std::vector<uint32_t>& heads, uint32_t head_dim) {
+  const uint32_t hidden = kHeads * head_dim;
   float top = 0;
   for (uint32_t r = seg0; r < seg0 + len; ++r)
     for (uint32_t h : heads)
-      for (uint32_t d = 0; d < kHeadDim; ++d)
-        top = std::max(top, std::fabs(common::bf16_to_f32(ref[size_t(r) * kHidden + h * kHeadDim + d])));
+      for (uint32_t d = 0; d < head_dim; ++d)
+        top = std::max(top, std::fabs(common::bf16_to_f32(ref[size_t(r) * hidden + h * head_dim + d])));
   Stats s;
   for (uint32_t r = seg0; r < seg0 + len; ++r)
     for (uint32_t h : heads)
-      for (uint32_t d = 0; d < kHeadDim; ++d) {
-        const size_t i = size_t(r) * kHidden + h * kHeadDim + d;
+      for (uint32_t d = 0; d < head_dim; ++d) {
+        const size_t i = size_t(r) * hidden + h * head_dim + d;
         ++s.n;
         s.exact += got[i] == ref[i];
         if (std::fabs(common::bf16_to_f32(ref[i])) < 0.01f * top) continue;
@@ -90,23 +98,23 @@ Stats compare(const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref
   return s;
 }
 
-// softmax(q k^T / sqrt(72)) v of one head of one frame in double, rounded to bf16, into rows seg0.. of `out`
+// softmax(q k^T / sqrt(head_dim)) v of one head of one frame in double, rounded to bf16, into rows seg0.. of `out`
 void exact_head(const std::vector<uint16_t>& qkv, uint32_t rows_total, uint32_t seg0, uint32_t len, uint32_t head,
-                std::vector<uint16_t>& out) {
-  auto plane = [&](uint32_t which) { return &qkv[(size_t(which) * kHeads + head) * rows_total * kHeadDim]; };
-  std::vector<float> q(size_t(len) * kHeadDim), k(q.size()), v(q.size());
+                uint32_t head_dim, std::vector<uint16_t>& out) {
+  auto plane = [&](uint32_t which) { return &qkv[(size_t(which) * kHeads + head) * rows_total * head_dim]; };
+  std::vector<float> q(size_t(len) * head_dim), k(q.size()), v(q.size());
   for (size_t i = 0; i < q.size(); ++i) {
-    q[i] = common::bf16_to_f32(plane(0)[size_t(seg0) * kHeadDim + i]);
-    k[i] = common::bf16_to_f32(plane(1)[size_t(seg0) * kHeadDim + i]);
-    v[i] = common::bf16_to_f32(plane(2)[size_t(seg0) * kHeadDim + i]);
+    q[i] = common::bf16_to_f32(plane(0)[size_t(seg0) * head_dim + i]);
+    k[i] = common::bf16_to_f32(plane(1)[size_t(seg0) * head_dim + i]);
+    v[i] = common::bf16_to_f32(plane(2)[size_t(seg0) * head_dim + i]);
   }
-  std::vector<double> s(len), acc(kHeadDim);
+  std::vector<double> s(len), acc(head_dim);
   for (uint32_t i = 0; i < len; ++i) {
     double top = -INFINITY;
     for (uint32_t j = 0; j < len; ++j) {
       double dot = 0;
-      for (uint32_t d = 0; d < kHeadDim; ++d) dot += double(q[size_t(i) * kHeadDim + d]) * k[size_t(j) * kHeadDim + d];
-      s[j] = dot / std::sqrt(double(kHeadDim));
+      for (uint32_t d = 0; d < head_dim; ++d) dot += double(q[size_t(i) * head_dim + d]) * k[size_t(j) * head_dim + d];
+      s[j] = dot / std::sqrt(double(head_dim));
       top = std::max(top, s[j]);
     }
     double sum = 0;
@@ -114,10 +122,10 @@ void exact_head(const std::vector<uint16_t>& qkv, uint32_t rows_total, uint32_t 
     for (uint32_t j = 0; j < len; ++j) {
       const double p = std::exp(s[j] - top);
       sum += p;
-      for (uint32_t d = 0; d < kHeadDim; ++d) acc[d] += p * v[size_t(j) * kHeadDim + d];
+      for (uint32_t d = 0; d < head_dim; ++d) acc[d] += p * v[size_t(j) * head_dim + d];
     }
-    for (uint32_t d = 0; d < kHeadDim; ++d)
-      out[size_t(seg0 + i) * kHidden + head * kHeadDim + d] = common::f32_to_bf16(float(acc[d] / sum));
+    for (uint32_t d = 0; d < head_dim; ++d)
+      out[size_t(seg0 + i) * kHeads * head_dim + head * head_dim + d] = common::f32_to_bf16(float(acc[d] / sum));
   }
 }
 }  // namespace
@@ -136,49 +144,60 @@ int main() {
   runtime::prefill::Context cx(ctx);
   runtime::prefill::KernelCache kc(ctx);
   l0::CmdList io = l0::CmdList::immediate(ctx);
-  const float scale_log2 = float(1.0 / std::sqrt(double(kHeadDim)) * 1.4426950408889634);
 
-  const std::vector<Case> cases = {{"8 x 12", {96}, false},          {"44 x 10", {440}, false},
-                                   {"1004 + 108 + 4", {1004, 108, 4}, false}, {"56 x 90", {5040}, true},
-                                   {"68 x 120", {8160}, true}};
+  const std::vector<Case> cases = {{"8 x 12", 72, {96}, false},
+                                   {"44 x 10", 72, {440}, false},
+                                   {"1004 + 108 + 4", 72, {1004, 108, 4}, false},
+                                   {"56 x 90", 72, {5040}, true},
+                                   {"68 x 120", 72, {8160}, true},
+                                   {"Inkling 8 tokens", 64, {33}, false},
+                                   {"Inkling 18 tokens", 64, {73}, false},
+                                   {"Inkling 80 tokens", 64, {321}, false},
+                                   {"Inkling 1,296 tokens", 64, {5185}, true}};
   const uint16_t nan_words[4] = {0x7FC0, 0xFFC1, 0x7F80, 0xFF80};   // quiet NaN, NaN, +inf, -inf
   bool ok = true;
   for (const Case& c : cases) {
+    const uint32_t hd = c.head_dim, hidden = kHeads * hd;
+    const bool inkling = hd == 64;
+    const char* plain_name = inkling ? "vis_attn_hd64" : "vis_attn";
+    const char* plain_entry = inkling ? "vis_attn_hd" : "vis_attn";
+    const char* flash_name = inkling ? "vis_flash_attn_hd64" : "vis_flash_attn";
+    const float scale_log2 = float(1.0 / std::sqrt(double(hd)) * 1.4426950408889634);
     uint32_t n = 0;
     for (uint32_t f : c.frames) n += f;
     const uint32_t rows_total = pad256(n);
-    std::printf("%s: %zu frame(s), %u patches, rows_total %u\n", c.name, c.frames.size(), n, rows_total);
+    std::printf("%s: %zu frame(s), %u rows, rows_total %u\n", c.name, c.frames.size(), n, rows_total);
 
-    std::vector<uint16_t> qkv(size_t(3) * kHeads * rows_total * kHeadDim);
-    for (size_t i = 0; i < qkv.size(); ++i) qkv[i] = nan_words[(i / kHeadDim) % 4];
+    std::vector<uint16_t> qkv(size_t(3) * kHeads * rows_total * hd);
+    for (size_t i = 0; i < qkv.size(); ++i) qkv[i] = nan_words[(i / hd) % 4];
     {
       std::mt19937 rng(uint32_t(0x5EED + n));
       std::normal_distribution<float> nq(0.0f, 1.5f), nv(0.0f, 1.0f);   // scores of sigma 2.25: a peaked softmax
       for (uint32_t p = 0; p < 3 * kHeads; ++p)
-        for (size_t i = 0; i < size_t(n) * kHeadDim; ++i)
-          qkv[size_t(p) * rows_total * kHeadDim + i] = common::f32_to_bf16(p < 2 * kHeads ? nq(rng) : nv(rng));
+        for (size_t i = 0; i < size_t(n) * hd; ++i)
+          qkv[size_t(p) * rows_total * hd + i] = common::f32_to_bf16(p < 2 * kHeads ? nq(rng) : nv(rng));
     }
-    const size_t out_bytes = size_t(rows_total) * kHidden * 2;
+    const size_t out_bytes = size_t(rows_total) * hidden * 2;
     l0::Mem dq(ctx, l0::MemKind::Device, qkv.size() * 2), plain(ctx, l0::MemKind::Device, out_bytes),
         flash(ctx, l0::MemKind::Device, out_bytes);
     io.copy(dq.ptr(), qkv.data(), qkv.size() * 2);
-    const std::vector<uint16_t> sentinels(size_t(rows_total) * kHidden, kSentinel);
+    const std::vector<uint16_t> sentinels(size_t(rows_total) * hidden, kSentinel);
     auto reset = [&] {
       io.copy(plain.ptr(), sentinels.data(), sentinels.size() * 2);
       io.copy(flash.ptr(), sentinels.data(), sentinels.size() * 2);
     };
-    // one launch a frame of `name` (its grid: `rows` queries a work-group) into `out`
-    auto run = [&](const char* name, unsigned rows, const l0::Mem& out) {
+    // one launch a frame of binary `name` (entry `entry`; its grid: `rows` queries a work-group) into `out`
+    auto run = [&](const char* name, const char* entry, unsigned rows, const l0::Mem& out) {
       uint32_t seg0 = 0;
       for (uint32_t f : c.frames) {
-        cx.launch(kc(name, name), (f + rows - 1) / rows, kHeads, 1,
+        cx.launch(kc(name, entry), (f + rows - 1) / rows, kHeads, 1,
                   {PtrArg(dq.ptr()), PtrArg(out.ptr()), arg_val(seg0), arg_val(f), arg_val(rows_total),
                    arg_val(scale_log2)});
         seg0 += f;
       }
     };
-    auto run_plain = [&] { run("vis_attn", kv::kAttnQueries, plain); };
-    auto run_flash = [&] { run("vis_flash_attn", kv::kFlashQueries, flash); };
+    auto run_plain = [&] { run(plain_name, plain_entry, kv::kAttnQueries, plain); };
+    auto run_flash = [&] { run(flash_name, "vis_flash_attn", kv::kFlashQueries, flash); };
     reset();
     run_plain();
     run_flash();
@@ -190,7 +209,7 @@ int main() {
     // rows no frame owns are untouched
     bool untouched = true;
     for (size_t r = n; r < rows_total; ++r)
-      for (uint32_t col = 0; col < kHidden; ++col) untouched &= got[r * kHidden + col] == kSentinel;
+      for (uint32_t col = 0; col < hidden; ++col) untouched &= got[r * hidden + col] == kSentinel;
     std::printf("  rows past the frames untouched: %s\n", untouched ? "yes" : "**NO**");
     ok &= untouched;
 
@@ -200,16 +219,17 @@ int main() {
     uint32_t seg0 = 0;
     for (uint32_t f : c.frames) {
       const std::vector<uint32_t>& heads = f <= 1100 ? all : some;
-      for (uint32_t h : heads) exact_head(qkv, rows_total, seg0, f, h, exact);
-      const Stats vs_ref = compare(got, ref, seg0, f, all), vs_exact = compare(got, exact, seg0, f, heads),
-                  plain_exact = compare(ref, exact, seg0, f, heads);
+      for (uint32_t h : heads) exact_head(qkv, rows_total, seg0, f, h, hd, exact);
+      const Stats vs_ref = compare(got, ref, seg0, f, all, hd),
+                  vs_exact = compare(got, exact, seg0, f, heads, hd),
+                  plain_exact = compare(ref, exact, seg0, f, heads, hd);
       const bool good = vs_ref.max_ulp <= kRefUlp && vs_exact.max_ulp <= kExactUlp && vs_ref.mean_ulp <= kMeanUlp &&
                         vs_exact.mean_ulp <= kMeanUlp;
-      std::printf("  frame %u at %u: vs vis_attn max %d mean %.3f ulp (%.2f%% bit-equal) | "
-                  "vs fp32 max %d mean %.3f ulp (%.2f%% bit-equal; vis_attn: max %d) over %zu head(s)  %s\n",
-                  f, seg0, vs_ref.max_ulp, vs_ref.mean_ulp, 100.0 * double(vs_ref.exact) / double(vs_ref.n),
+      std::printf("  frame %u at %u: vs %s max %d mean %.3f ulp (%.2f%% bit-equal) | "
+                  "vs fp32 max %d mean %.3f ulp (%.2f%% bit-equal; %s: max %d) over %zu head(s)  %s\n",
+                  f, seg0, plain_name, vs_ref.max_ulp, vs_ref.mean_ulp, 100.0 * double(vs_ref.exact) / double(vs_ref.n),
                   vs_exact.max_ulp, vs_exact.mean_ulp, 100.0 * double(vs_exact.exact) / double(vs_exact.n),
-                  plain_exact.max_ulp, heads.size(), good ? "ok" : "**OUTSIDE THE BARS**");
+                  plain_name, plain_exact.max_ulp, heads.size(), good ? "ok" : "**OUTSIDE THE BARS**");
       ok &= good;
       seg0 += f;
     }
@@ -238,9 +258,9 @@ int main() {
         return std::make_pair(best, sum / 5);
       };
       const auto tp = time_ms(run_plain), tf = time_ms(run_flash);
-      std::printf("  one layer's attention, host-timed launch to wait, best / mean of 5: vis_attn %.2f / %.2f ms, "
-                  "vis_flash_attn %.2f / %.2f ms, %.1fx\n",
-                  tp.first, tp.second, tf.first, tf.second, tp.first / tf.first);
+      std::printf("  one layer's attention, host-timed launch to wait, best / mean of 5: %s %.2f / %.2f ms, "
+                  "%s %.2f / %.2f ms, %.1fx\n",
+                  plain_name, tp.first, tp.second, flash_name, tf.first, tf.second, tp.first / tf.first);
     }
   }
   std::printf("%s\n", ok ? "PASS" : "FAIL");
