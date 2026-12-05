@@ -19,13 +19,15 @@ namespace server {
 
 // ---- PrefixSlots: prefix cache per slot ---------------------------------------------------------
 
-PrefixSlots::PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc)
+PrefixSlots::PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk)
     : engine_(engine),
       cache_(budget_bytes, engine.state_bytes(), PrefixCache::KvBytesFn([this](uint32_t n) {
                return engine_.kv_bytes(n);
              }),
              engine.block(), alloc, /*hash=*/{}, store_root(engine.kv_form(), engine.drafter_key())),
-      slots_(engine.slots()) {}
+      slots_(engine.slots()) {
+  if (disk != nullptr) cache_.enable_disk(*disk);
+}
 
 uint32_t PrefixSlots::match(uint32_t slot, const std::vector<uint32_t>& prompt) {
   const Slot& s = slots_.at(slot);
@@ -39,6 +41,9 @@ uint32_t PrefixSlots::match(uint32_t slot, const std::vector<uint32_t>& prompt) 
 uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt) {
   Slot& s = slots_.at(slot);
   const PrefixCache::Plan plan = cache_.plan(prompt, s.resident, s.valid);
+  if (plan.disk_entries != 0)
+    std::print(stderr, "prefix: slot {:d} read {:d} entries ({:.1f} MB) back from disk in {:.1f} ms\n", slot,
+               plan.disk_entries, plan.disk_bytes / 1e6, plan.disk_ms);
   // an evicted session's entries are held no longer once it comes back (plan() pinned what it restores).
   for (auto it = held_.begin(); it != held_.end();) {
     const bool back = it->ids.size() <= prompt.size() && std::equal(it->ids.begin(), it->ids.end(), prompt.begin());

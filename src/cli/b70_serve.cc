@@ -213,6 +213,12 @@ struct Flags {
   [[=Help("auto|N", "the prefix cache in SYSTEM RAM (pinned host memory), GiB. auto:\n"
                     "min(32, half the RAM, available - 8), off below 4; 0 = off.")]]
   std::string prefix_cache_gb = "auto";   // (cli/prefix_cache_size.h)
+  [[=Help("DIR", "also keep the prefix cache's entries in DIR: they outlive their eviction from RAM and a restart\n"
+                 "(needs the RAM cache; entries are read back through it). Off without it.")]]
+  std::string prefix_cache_disk;
+  [[=Help("auto|N", "the most DIR may hold, GiB, counting every model's files in it (the oldest used go first).\n"
+                    "auto: half of what the filesystem can give it; refused below 1 GiB.")]]
+  std::string prefix_cache_disk_gb = "auto";
   [[=Help("", "chat requests: prefill to len - 1 and run the last id as one decode\n"
               "step, so a thinking model's next turn is a prefix cache hit right there (agentic sessions;\n"
               "off for benchmarks and the golden gates).")]]
@@ -355,6 +361,10 @@ std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix
                " pinned pages cannot be swapped\n",
                prefix_cache_gb, double(host.available) / double(cli::kGiB));
   }
+  if (prefix_cache_gb == 0 && !options.prefix_disk.dir.empty())
+    throw std::runtime_error(std::format("--prefix-cache-disk needs the prefix cache in RAM - its entries reach the disk from it and "
+                                         "come back through it - and it is off ({}); give --prefix-cache-gb N, or drop "
+                                         "--prefix-cache-disk", prefix_why));
   if (prefix_cache_gb > 0) {
     const auto t0 = std::chrono::steady_clock::now();
     if (!two_cards) l0::lock_host_memory(size_t(prefix_cache_gb) << 30);   // locked when RLIMIT_MEMLOCK covers it
@@ -1995,6 +2005,41 @@ int run(int argc, char** argv) {
   // system RAM, not VRAM; auto by default (cli/prefix_cache_size.h).
   const bool prefix_auto = f.prefix_cache_gb == "auto";
   const uint32_t prefix_cache_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
+  // --prefix-cache-disk: the directory and its cap are checked before the model loads.
+  if (!f.prefix_cache_disk.empty()) {
+    if (!prefix_auto && prefix_cache_gb == 0)
+      throw std::runtime_error("--prefix-cache-disk needs the prefix cache in RAM - its entries reach the disk from it and come "
+                               "back through it; give --prefix-cache-gb auto or N, or drop --prefix-cache-disk");
+    if (const std::string why = server::disk_dir_problem(f.prefix_cache_disk); !why.empty()) throw std::runtime_error(why);
+    std::string dir = std::filesystem::absolute(f.prefix_cache_disk).lexically_normal().string();
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    const uint64_t free_bytes = server::disk_free_bytes(dir), held = server::disk_held_bytes(dir);
+    uint64_t cap = 0;
+    if (f.prefix_cache_disk_gb == "auto") {
+      cap = server::auto_disk_cap(free_bytes, held);
+      if (cap == 0)
+        throw std::runtime_error(std::format("--prefix-cache-disk: {} has {:.1f} GB free and holds {:.1f} GB of entries; free "
+                                             "space there, name another directory, or set --prefix-cache-disk-gb N",
+                                             dir, double(free_bytes) / 1e9, double(held) / 1e9));
+      options.prefix_disk.cap_why = std::format("auto: half of the {:.0f} GB the filesystem can give it",
+                                                double(free_bytes + held) / 1e9);
+    } else {
+      const uint32_t gb = cli::flags::parse_u32("--prefix-cache-disk-gb", f.prefix_cache_disk_gb);
+      if (gb == 0) throw std::runtime_error("--prefix-cache-disk-gb 0 would store nothing; drop --prefix-cache-disk to turn the tier off");
+      cap = uint64_t(gb) << 30;
+      options.prefix_disk.cap_why = "explicit";
+      if (cap > free_bytes + held)
+        std::print(stderr, "warning: --prefix-cache-disk-gb {:d} is more than {} can hold ({:.0f} GB free and in use by entries); "
+                           "writes stop when it is full\n", gb, dir.c_str(), double(free_bytes + held) / 1e9);
+    }
+    options.prefix_disk.dir = dir;
+    options.prefix_disk.cap_bytes = size_t(cap);
+    // The checkpoint as resolved (an HF repo id becomes its snapshot, whose path names the revision) and what else
+    // changes the numbers an entry holds.
+    options.prefix_disk.model = std::filesystem::weakly_canonical(loader::resolve_snapshot(path)).string();
+    if (f.prefill_backend.given) options.prefix_disk.model += " prefill-backend " + f.prefill_backend.value;
+    if (f.layers.given) options.prefix_disk.model += " layers " + f.layers.value;
+  }
   std::string spec_arg = cli::parse_spec(f.spec);
   uint32_t spec_max = f.spec_max.value;
   const bool have_spec_max = f.spec_max.given;

@@ -37,6 +37,8 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--kv-cache bf16\|int8` | `bf16` | how the context is stored; `int8` halves it (more context, more requests) |
 | `--prefill-backend l0\|l0-int8` | `l0` | the prompt pass: bf16, or int8 on the matrix engines (faster; Qwen3.8 and Ornith). On Qwen3.8 `int8` means every prompt linear, the context (it implies `--kv-cache int8`) and the attention scores in int8: 40-47 % faster prompts; measured against the bf16 pass, the most likely next token differs at 3 of 585 positions and 0 of 12 long exact-copy tool calls changed. On Ornith: its experts in int8 |
 | `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM, locked against swap when `ulimit -l` covers it; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off |
+| `--prefix-cache-disk DIR` | off | also keep the prefix cache's entries in `DIR`: they outlive their eviction from RAM and a restart, and a long session pushed out of RAM comes back from the disk instead of being read again. Needs the RAM cache (not `--prefix-cache-gb 0`); see [the disk tier](#the-disk-tier) |
+| `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, refused below 1 GiB |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
@@ -108,6 +110,7 @@ without `--`, the values as on the command line:
 | `spec-max` | the proposer's drafts per iteration, from 1 up to the value it started with |
 | `host-experts` | `auto`, `gpu`, `cpu` (Qwen3.8-Flash-Next with experts in host memory, started with `auto` or `cpu`) |
 | `prefix-cache-gb` | the prefix cache's size, from 0 (off) up to the size it started with (`auto`: that size) |
+| `prefix-cache-disk-gb` | the disk tier's cap, from 1 up (`auto`: the cap it started with); a server started without `--prefix-cache-disk` refuses it |
 | `prefill-chunk` | several requests only: the most prompt ids one request gets in a prefill call and the rows of a prompt pass, a multiple of 64 up to the width the engine planned (`auto`) |
 | `spec-fixed-k` | several requests only: `true` / `false`, as `--spec-fixed-k` |
 
@@ -139,6 +142,44 @@ machines.
 Chat clients that drop the model's reasoning from the history (opencode does) change the prompt right after the last
 turn. `--prefix-split-last` makes each next turn a prefix cache hit exactly where it diverges. Use it for agentic
 sessions and leave it off for benchmarks. Every agentic recipe below includes it.
+
+### The disk tier
+
+`--prefix-cache-disk DIR` keeps a copy of every prefix cache entry in `DIR`, written in the background while the
+server answers. RAM stays the way in and out: an entry the RAM tier has evicted, or one from before a restart, is read
+from `DIR` back into the pinned RAM (pushing out the entries used least) and restored from there, and a restore larger
+than the RAM tier is cut to the part that fits. The start line names the directory, the cap, and the entries and bytes
+it found:
+
+```
+prefix cache disk: /mnt/kvcache (namespace 3f9c01aa), cap 110.0 GB (auto: half of the 220 GB the filesystem can give it); 412 entries, 38.50 GB found
+```
+
+A request that read entries from disk logs `prefix: read N entries (X MB) back from disk in Y ms` after its `prefix:`
+line. Without the flag nothing changes: no thread, no file, no check.
+
+- **Sizing.** An entry is the size it has in RAM: for Qwen3.8-27B with a bf16 cache a 2048-position block is 142.6 MB
+  and a snapshot 182.5 MB, and a session keeps a snapshot at every block end, so a 32k-id session takes about 5 GB
+  (computed from those sizes). The cap is for the whole directory, so one `DIR` can serve several models and builds:
+  when it is over, the files with the oldest last use go first, down to 90 % of the cap, whichever model wrote them. Give
+  it the space you can spare; `auto` takes half of the filesystem's free space at the start. The RAM tier sets how much
+  of a session comes back at once: size `--prefix-cache-gb` for the longest session you want restored whole.
+- **What survives a restart.** Every entry whose file was complete, as long as the model (the snapshot path, so the
+  revision), `--kv-cache`, the drafter and `--prefill-backend` are the ones that wrote it. A server started with another
+  of them reads and writes another subdirectory of `DIR` and never uses these files. A file that is damaged, truncated
+  or not complete is deleted at the start or when it is first read, and costs one earlier restore point. The write is to
+  a temporary name, synced and renamed, so killing the server leaves no half file. Stop the server with `SIGTERM` to let
+  it finish the writes it has queued (at most 64 entries and 2 GiB).
+- **Not blocking.** A store never waits for the disk. When the writer is behind or the disk is full the entry stays in RAM
+  only and the log says so once; the next store that passes over the entry offers it again. An entry is not written when
+  it would leave the filesystem under 64 MB free (until the pruner or you free some space).
+- **Memlock.** The reads and writes go between the files and the same pinned pieces as the RAM tier (the page cache is
+  told to drop them), so the disk tier adds no locked memory; the `ulimit -l` note of `--prefix-cache-gb` applies as
+  before.
+- **Reset and reconfigure.** `POST /v1/control/reset` deletes this model's files too (the next run is cold, as it is
+  without the tier). A reconfigure that changes the prefix cache rebuilds the RAM tier empty; it reads the files again.
+- Use one server per directory. Two servers on the same model and settings would write the same files; the cap and the
+  oldest-first deletion are about the directory, not the server.
 
 ## Qwen3.8-27B
 

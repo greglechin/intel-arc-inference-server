@@ -5,6 +5,7 @@
 // and the cached run's `cached_tokens` must be what the plan says.
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
@@ -34,7 +35,7 @@ struct MallocAlloc : server::HostAlloc {
 };
 
 struct Fixture {
-  explicit Fixture(size_t cache_bytes, bool split = true) {
+  explicit Fixture(size_t cache_bytes, bool split = true, const std::string& disk_dir = "") {
     for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
     options.host = "127.0.0.1";
     options.port = 0;
@@ -43,6 +44,9 @@ struct Fixture {
     options.prefix_cache_bytes = cache_bytes;
     options.prefix_alloc = &alloc;
     options.prefix_split_last = split;   // the mechanism tests run the opt-in split
+    options.prefix_disk.dir = disk_dir;
+    options.prefix_disk.cap_bytes = size_t(1) << 30;
+    options.prefix_disk.model = "mock";
     server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options);
     CHECK(server->start());
   }
@@ -299,6 +303,34 @@ void test_small_budget() {
   std::printf("small budget: 4 turns under a 96-byte budget agree with the cold server OK\n");
 }
 
+// A restarted server (a new Server over the same disk directory) restores turn 2 of a conversation from the files its
+// first life wrote, and answers as a server with no cache does.
+void test_disk_restart() {
+  const char* tmp = std::getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/prefix_server_disk.XXXXXX";
+  CHECK(::mkdtemp(dir.data()) != nullptr);
+  const std::string system = words("sys", 37);
+  json conv = json::array({msg("system", system), msg("user", "first question here")});
+  Fixture::Reply r1;
+  {
+    Fixture first(size_t(1) << 20, true, dir);
+    r1 = first.chat(conv, 9);
+    CHECK_EQ(r1.cached, 0u);
+  }
+  conv.push_back(msg("assistant", r1.content));
+  conv.push_back(msg("user", "second question"));
+  Fixture off{0};
+  const auto expected = off.chat(conv, 7);
+  Fixture second(size_t(1) << 20, true, dir);
+  const auto r2 = second.chat(conv, 7);
+  CHECK(r2.content == expected.content && r2.out_ids == expected.out_ids);
+  CHECK_EQ(r2.cached, uint32_t(r1.prompt_ids.size() + 9));
+  CHECK_EQ(second.engine.state_loads, size_t(1));
+  std::filesystem::remove_all(dir);
+  std::printf("disk restart: a new server over the directory restores turn 2 at %u ids from disk, the reply a cache-off "
+              "server's\n", r2.cached);
+}
+
 }  // namespace
 
 int main() {
@@ -310,6 +342,7 @@ int main() {
   test_completions_unsplit();
   test_chat_unsplit();
   test_small_budget();
+  test_disk_restart();
   std::printf("prefix_server_test OK\n");
   return 0;
 }
