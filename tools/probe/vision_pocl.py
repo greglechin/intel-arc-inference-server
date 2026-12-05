@@ -20,6 +20,15 @@ Two phases, because the references need torch and the kernels need an OpenCL CPU
        docker run --rm -v <repo>:/repo:ro -v <work dir>:/work vis-pocl \\
            python3 /repo/tools/probe/vision_pocl.py run --repo /repo --work /work [--cases small,tall,wide] [--attn-heads 16]
 
+A third command, `tower`, runs the whole tower on the CPU the way runtime::vision::VisionTower lays it out - the
+weights transposed and zero-padded for pf_gemm, the GEMMs in 2,048-row chunks (`--chunk`) over padded buffers at their
+pitches, the norm output reused for the attention output - with these kernels and numpy matmuls standing in for
+pf_gemm, and prints the gap to the oracle's bf16 and fp32 runs that tests/runtime/qwen4_vision_test.cc judges:
+
+       docker run --rm -v <repo>:/repo:ro -v <oracle dir>:/oracle:ro -v <visual.safetensors dir>:/w:ro vis-pocl \
+           python3 /repo/tools/probe/vision_pocl.py tower --repo /repo --oracle /oracle --weights /w/visual.safetensors \
+           [--cases small,tall] [--chunk 2048]
+
 `run` builds every source with the same options and -D defines as src/kernels/vision/CMakeLists.txt gives its
 binary (the defines are read from that file; -cl-intel-256-GRF-per-thread is ocloc's and is left out), launches it
 on the reference's inputs and prints, per kernel and case: elements, the share bit-equal to the reference, the
@@ -306,6 +315,182 @@ def run_kernels(args):
         sys.exit(1)
 
 
+def read_safetensors(path):
+    """name -> uint16 array (every tensor of the file is bf16), by memory map: the header is 8 bytes of length + JSON."""
+    import json
+    with open(path, "rb") as f:
+        n = int.from_bytes(f.read(8), "little")
+        header = json.loads(f.read(n))
+    base = 8 + n
+    out = {}
+    for name, t in header.items():
+        if name == "__metadata__":
+            continue
+        assert t["dtype"] == "BF16", name
+        a, b = t["data_offsets"]
+        out[name] = np.memmap(path, dtype=np.uint16, mode="r", offset=base + a, shape=(b - a) // 2).reshape(t["shape"])
+    return out
+
+
+def run_tower(args):
+    """VisionTower::run's walk (src/runtime/vision/vision_tower.cc), step for step, on the CPU."""
+    import json
+    import pyopencl as cl
+
+    kern = cmake_defines(args.repo)
+    ctx = cl.create_some_context(interactive=False)
+    q = cl.CommandQueue(ctx)
+    mf = cl.mem_flags
+    progs = {}
+
+    def prog(name):
+        if name not in progs:
+            src, defs = kern[name]
+            opts = ["-cl-std=CL3.0", "-cl-fp32-correctly-rounded-divide-sqrt", "-I" + os.path.join(args.repo, "src/kernels")] + defs
+            progs[name] = cl.Program(ctx, open(os.path.join(args.repo, "src/kernels/vision", src)).read()).build(options=" ".join(opts))
+        return progs[name]
+
+    def pad(v, m):
+        return (v + m - 1) // m * m
+
+    W = {k[len("model.visual."):]: v for k, v in read_safetensors(args.weights).items() if k.startswith("model.visual.")}
+    H, QKV, MLP, MLPK, MW, OUT, PD = 1152, 3456, 4304, 4320, 4608, 2048, 1536
+    n_h, n_qkv, n_fc1, n_mw, n_out = pad(H, 256), pad(QKV, 256), pad(MLP, 256), pad(MW, 256), pad(OUT, 256)
+
+    def linear(name, Kp, Np):          # [N][K] -> [Kp][Np], zero padded
+        w = np.asarray(W[name])
+        out = np.zeros((Kp, Np), np.uint16)
+        out[:w.shape[1], :w.shape[0]] = w.T
+        return out
+
+    def vec(name, padded):
+        out = np.zeros(padded, np.uint16)
+        v = np.asarray(W[name])
+        out[:v.shape[0]] = v
+        return out
+
+    pe_w = np.zeros((PD, n_h), np.uint16)
+    pe_w[:, :H] = np.asarray(W["patch_embed.proj.weight"]).reshape(H, PD).T
+    inv = (np.float32(1) / np.power(np.float32(10000), np.arange(0, 36, 2, dtype=np.float32) / np.float32(36))).astype(np.float32)
+    blocks = []
+    for l in range(27):
+        p = f"blocks.{l}."
+        blocks.append(dict(
+            ln1w=vec(p + "norm1.weight", H), ln1b=vec(p + "norm1.bias", H), qkvw=linear(p + "attn.qkv.weight", H, n_qkv),
+            qkvb=vec(p + "attn.qkv.bias", QKV), projw=linear(p + "attn.proj.weight", H, n_h), projb=vec(p + "attn.proj.bias", H),
+            ln2w=vec(p + "norm2.weight", H), ln2b=vec(p + "norm2.bias", H), fc1w=linear(p + "mlp.linear_fc1.weight", H, n_fc1),
+            fc1b=vec(p + "mlp.linear_fc1.bias", MLPK), fc2w=linear(p + "mlp.linear_fc2.weight", MLPK, n_h),
+            fc2b=vec(p + "mlp.linear_fc2.bias", H)))
+    mw_ = dict(lnw=vec("merger.norm.weight", H), lnb=vec("merger.norm.bias", H), m1=linear("merger.linear_fc1.weight", MW, n_mw),
+               b1=vec("merger.linear_fc1.bias", MW), m2=linear("merger.linear_fc2.weight", MW, n_out), b2=vec("merger.linear_fc2.bias", OUT))
+    pos = np.asarray(W["pos_embed.weight"])
+    embed_b = vec("patch_embed.proj.bias", H)
+
+    def B(a):
+        return cl.Buffer(ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a))
+
+    def gemm(A, rows, K, Wm, Np):      # the fp32 sums pf_gemm leaves in C: [rows][Np] (rows past `rows` are never read)
+        return (bf16_to_f32(A[:rows, :K]) @ bf16_to_f32(Wm)).astype(np.float32)
+
+    for case in args.cases.split(","):
+        d = os.path.join(args.oracle, case)
+        meta = json.load(open(os.path.join(d, "case.json")))
+        t, h, w = meta["grid"]
+        n = meta["patches"]
+        ch = min(pad(n, 256), args.chunk)
+        rows_cap = pad(n, 256)
+        patches = np.fromfile(os.path.join(d, "patches.bf16"), np.uint16).reshape(n, PD)
+        x = np.zeros((rows_cap, H), np.uint16)
+        xn = np.zeros((max(rows_cap * H, pad(n // 4, 256) * MW),), np.uint16)   # one buffer, viewed [rows][1152] and [rows/4][4608]
+        qkv = np.zeros((3, 16, rows_cap, 72), np.uint16)
+        xb, xnb, qkvb_ = B(x), B(xn), B(qkv)
+
+        def launch(name, entry, grid, local, *a):
+            getattr(prog(name), entry)(q, grid, local, *a)
+
+        def dev_get(buf, like):
+            out = np.empty_like(like)
+            cl.enqueue_copy(q, out, buf)
+            return out
+
+        for r0 in range(0, n, ch):
+            r = min(ch, n - r0)
+            c = gemm(patches[r0:r0 + r], r, PD, pe_w, n_h)
+            launch("vis_embed_pos", "vis_embed_pos", (r * 128,), (128,), B(c), np.uint32(n_h), B(embed_b), B(pos), xb,
+                   np.uint32(r0), np.uint32(h), np.uint32(w))
+        scale_log2 = np.float32(np.float32(72 ** -0.5) * np.float32(1.4426950408889634))
+        invb = B(inv)
+        frame = h * w
+
+        def norm(src, dst, wv, bv, rows):
+            launch("vis_ln", "vis_ln", (rows * 128,), (128,), src, B(wv), B(bv), dst)
+
+        def epi(kernel, c, rows, ncols, bias, y, ldy, ldc):
+            launch(kernel, "vis_epi", (rows * 256,), (256,), B(c), np.uint32(ldc), B(bias), y, np.uint32(ldy), np.uint32(ncols))
+
+        def rows_of(buf, rows, cols):
+            return dev_get(buf, np.zeros(buf.size // 2, np.uint16))[:rows * cols].reshape(rows, cols)
+
+        for l, b in enumerate(blocks):
+            norm(xb, xnb, b["ln1w"], b["ln1b"], n)
+            for r0 in range(0, n, ch):
+                r = min(ch, n - r0)
+                a = rows_of(xnb, n, H)[r0:r0 + r]
+                c = gemm(a, r, H, b["qkvw"], n_qkv)
+                launch("vis_qkv", "vis_qkv", (r * 144,), (144,), B(c), np.uint32(n_qkv), B(b["qkvb"]), invb, qkvb_, np.uint32(r0),
+                       np.uint32(rows_cap), np.uint32(h), np.uint32(w))
+            for f in range(t):
+                launch("vis_attn", "vis_attn", (((frame + 63) // 64) * 64, 16), (64, 1), qkvb_, xnb, np.uint32(f * frame),
+                       np.uint32(frame), np.uint32(rows_cap), scale_log2)
+            for r0 in range(0, n, ch):
+                r = min(ch, n - r0)
+                a = rows_of(xnb, n, H)[r0:r0 + r]
+                c = gemm(a, r, H, b["projw"], n_h)
+                epi("vis_epi_resid", c, r, H, b["projb"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h)   # x + r0 * H
+            norm(xb, xnb, b["ln2w"], b["ln2b"], n)
+            for r0 in range(0, n, ch):
+                r = min(ch, n - r0)
+                a = rows_of(xnb, n, H)[r0:r0 + r]
+                c = gemm(a, r, H, b["fc1w"], n_fc1)
+                actb = B(np.zeros((ch, MLPK), np.uint16))
+                epi("vis_epi_gelu_tanh", c, r, MLPK, b["fc1b"], actb, MLPK, n_fc1)
+                act = dev_get(actb, np.zeros((ch, MLPK), np.uint16))
+                c2 = gemm(act, r, MLPK, b["fc2w"], n_h)
+                epi("vis_epi_resid", c2, r, H, b["fc2b"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h)
+            print(f"  {case}: block {l} done", flush=True) if args.verbose else None
+        hidden = dev_get(xb, x)[:n]
+        norm(xb, xnb, mw_["lnw"], mw_["lnb"], n)
+        merged = n // 4
+        out = np.zeros((merged, OUT), np.uint16)
+        xn_h = dev_get(xnb, xn)
+        for m0 in range(0, merged, ch):
+            r = min(ch, merged - m0)
+            a = xn_h[m0 * MW:(m0 + r) * MW].reshape(r, MW)
+            c = gemm(a, r, MW, mw_["m1"], n_mw)
+            actb = B(np.zeros((ch, MW), np.uint16))
+            epi("vis_epi_gelu_erf", c, r, MW, mw_["b1"], actb, MW, n_mw)
+            act = dev_get(actb, np.zeros((ch, MW), np.uint16))
+            c2 = gemm(act, r, MW, mw_["m2"], n_out)
+            fb = B(np.zeros((ch, OUT), np.uint16))
+            epi("vis_epi_bias", c2, r, OUT, mw_["b2"], fb, OUT, n_out)
+            out[m0:m0 + r] = dev_get(fb, np.zeros((ch, OUT), np.uint16))[:r]
+
+        def stats(a, b):
+            a, b = bf16_to_f32(a) if a.dtype == np.uint16 else a, bf16_to_f32(b) if b.dtype == np.uint16 else b
+            cos = (a * b).sum(1) / np.sqrt((a * a).sum(1) * (b * b).sum(1))
+            return cos.mean(), cos.min(), np.abs(a - b).max()
+        for what, ours, bf, f32 in (("hidden", hidden, "last", n * H), ("features", out, "out", merged * OUT)):
+            ref16 = np.fromfile(os.path.join(d, bf + ".bf16"), np.uint16).reshape(ours.shape)
+            ref32 = np.fromfile(os.path.join(d, bf + ".f32"), np.float32).reshape(ours.shape)
+            g16, g32 = stats(ref16, ref32), stats(ours, ref32)
+            gb = stats(ours, ref16)
+            e = 1 - g16[0]
+            ok = 1 - g32[0] <= 1.5 * e + 1e-4 and 1 - gb[0] <= 3 * e + 1e-4 and g32[2] <= 3 * g16[2] + 1e-3
+            print(f"  {what:8s} {case:7s} bf16 oracle vs fp32: cos mean {g16[0]:.6f} min {g16[1]:.6f} max|d| {g16[2]:.4g} | "
+                  f"ours vs fp32: cos mean {g32[0]:.6f} min {g32[1]:.6f} max|d| {g32[2]:.4g} | ours vs bf16: cos mean {gb[0]:.6f} "
+                  f"min {gb[1]:.6f} max|d| {gb[2]:.4g}  {'ok' if ok else '**OUTSIDE THE BARS**'}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description="the vision tower's kernels on the CPU (PoCL) against transformers")
     sub = ap.add_subparsers(dest="phase", required=True)
@@ -320,8 +505,15 @@ def main():
     k.add_argument("--work", required=True)
     k.add_argument("--cases", default=CASES)
     k.add_argument("--attn-heads", type=int, default=16, help="heads of vis_attn to run (a big case)")
+    t = sub.add_parser("tower")
+    t.add_argument("--repo", required=True)
+    t.add_argument("--oracle", required=True)
+    t.add_argument("--weights", required=True)
+    t.add_argument("--cases", default="small")
+    t.add_argument("--chunk", type=int, default=2048, help="GEMM rows a chunk (the tower's is 2048)")
+    t.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
-    (make_refs if args.phase == "refs" else run_kernels)(args)
+    {"refs": make_refs, "run": run_kernels, "tower": run_tower}[args.phase](args)
 
 
 if __name__ == "__main__":
