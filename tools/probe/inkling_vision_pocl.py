@@ -35,6 +35,13 @@ the bf16 operands, so each kernel sees the inputs it gets on the card. The bars 
 embed's two roundings: 2) over the elements at least 1% of the largest, every element also within 2^-7 of the largest;
 the attention is held to an fp32 sdpa on the same bf16 q, k, v at 1 ulp and to torch's bf16 sdpa (which rounds its
 softmax weights to bf16) at 4.
+
+The tower launches vis_flash_attn_hd64, the matrix-engine attention (vis_flash_attn.cl with HD=64), which uses Intel's
+2D block reads and matrix multiply-add: like vision_pocl.py, `run` and `tower` put tools/probe/intel_matrix_emu.h in
+front of its source. Both phases run it on q, k, v in buffers of pad256(seq) rows whose rows from seq on hold NaN or
+infinity (uninitialised memory in the tower), with the output's rows from seq on a sentinel that must stay untouched,
+and judge it as vision_pocl.py does (vis_attn_hd64, the plain kernel, stays as its reference: `tower --attn
+vis_attn_hd64` walks that one). It proves the layout, the masking and the logic, not the card's bits.
 """
 import argparse
 import importlib.util
@@ -193,7 +200,7 @@ def make_programs(args):
         if name not in progs:
             src, defs = kern[name]
             opts = ["-cl-std=CL3.0", "-cl-fp32-correctly-rounded-divide-sqrt", "-I" + os.path.join(args.repo, "src/kernels")] + defs
-            progs[name] = cl.Program(ctx, open(os.path.join(args.repo, "src/kernels/vision", src)).read()).build(options=" ".join(opts))
+            progs[name] = cl.Program(ctx, vp.kernel_source(args.repo, src)).build(options=" ".join(opts))
         return progs[name]
 
     return cl, ctx, cl.CommandQueue(ctx), prog
@@ -201,6 +208,7 @@ def make_programs(args):
 
 def run_kernels(args):
     cl, ctx, q, prog = make_programs(args)
+    flash = vp.flash_shape(args.repo)
     mf = cl.mem_flags
 
     def buf(a):
@@ -213,7 +221,7 @@ def run_kernels(args):
 
     bad = []
 
-    def report(kernel, case, got, ref, bar):
+    def report(kernel, case, got, ref, bar, mean=False):
         """bf16 words `got` against `ref` (bf16 words, or fp32 values rounded to bf16 first); the ulp distance is taken
         over the elements with |ref| >= 1% of the largest (near zero a cancelling sum is a tiny absolute error)."""
         got = got.reshape(ref.shape)
@@ -226,8 +234,13 @@ def run_kernels(args):
         ae = float(np.abs(g - r).max())
         rel = ae / max(float(np.abs(r).max()), 1e-30)
         ok = ulp <= bar and rel <= 2 ** -7
+        avg = ""
+        if mean:
+            mu = float(np.abs(bf16_key(got) - bf16_key(ref))[sig].mean())
+            avg = f"  mean {mu:.3f} ulp (bar {vp.FLASH_MEAN})"
+            ok = ok and mu <= vp.FLASH_MEAN
         print(f"  {kernel:28s} {case:6s} {ref.size:9d} elems  bit-equal {100 * exact:7.3f}%  max {ulp} ulp (|ref| >= 1% max)  "
-              f"max abs {ae:.4g} ({rel:.2e} of max |ref|)  bar {bar} ulp {'ok' if ok else '**OVER**'}", flush=True)
+              f"max abs {ae:.4g} ({rel:.2e} of max |ref|){avg}  bar {bar} ulp {'ok' if ok else '**OVER**'}", flush=True)
         if not ok:
             bad.append((kernel, case))
 
@@ -277,18 +290,32 @@ def run_kernels(args):
         for i, name in enumerate("qkv"):
             report(f"vis_qkv_pairs ({name})", case, got[i], ref[i], 1)
 
-        # vis_attn_hd64 on the reference's own q, k, v (rope's one-ulp noise is not in it): one segment, the class token first
+        # the attention kernels on the reference's own q, k, v (rope's one-ulp noise is not in it): one segment, the class
+        # token first. The rows from seq to rows_cap hold NaN or infinity, as uninitialised memory may, and the output's
+        # rows from seq on a sentinel: a kernel that reads or writes past the segment shows it.
         a16, a32 = L("attn_y16.npy"), L("attn_y32.npy")
-        planes = np.zeros((3, HEADS, rows_cap, HD), np.uint16)
+        planes = np.empty((3, HEADS, rows_cap, HD), np.uint16)
+        planes[:] = np.resize(vp.NAN_ROWS, rows_cap * HD).reshape(1, 1, rows_cap, HD)
         planes[:, :, :seq] = ref
-        qb, ob = buf(planes), buf(np.zeros((rows_cap, H), np.uint16))
         scale_log2 = np.float32(np.float32(HD ** -0.5) * np.float32(1.4426950408889634))
-        prog("vis_attn_hd64").vis_attn_hd(q, (((seq + 63) // 64) * 64, HEADS), (64, 1), qb, ob, np.uint32(0), np.uint32(seq),
-                                          np.uint32(rows_cap), scale_log2)
-        got = fetch(ob, np.zeros((rows_cap, H), np.uint16))[:seq]
-        report("vis_attn_hd64 vs sdpa fp32", case, got, a32, 1)
+        nsg, wg_rows = flash
+
+        def attend(name, entry, grid_x, local_x):
+            ob = buf(np.full((rows_cap, H), vp.SENTINEL, np.uint16))
+            getattr(prog(name), entry)(q, (grid_x, HEADS), (local_x, 1), buf(planes), ob, np.uint32(0), np.uint32(seq),
+                                       np.uint32(rows_cap), scale_log2)
+            out = fetch(ob, np.zeros((rows_cap, H), np.uint16))
+            assert (out[seq:] == vp.SENTINEL).all(), f"{name} wrote past the segment"
+            return out[:seq]
+
+        plain = attend("vis_attn_hd64", "vis_attn_hd", (seq + 63) // 64 * 64, 64)
+        report("vis_attn_hd64 vs sdpa fp32", case, plain, a32, 1)
         report("(sdpa bf16 vs fp32)", case, a16, a32, 8)
-        report("vis_attn_hd64 vs sdpa bf16", case, got, a16, 4)
+        report("vis_attn_hd64 vs sdpa bf16", case, plain, a16, 4)
+        got = attend("vis_flash_attn_hd64", "vis_flash_attn", (seq + wg_rows - 1) // wg_rows * 16 * nsg, 16 * nsg)
+        report("flash_hd64 vs sdpa fp32", case, got, a32, vp.FLASH_FP32, mean=True)
+        report("flash_hd64 vs sdpa bf16", case, got, a16, vp.FLASH_BF16, mean=True)
+        report("flash_hd64 vs vis_attn_hd64", case, got, plain, vp.FLASH_REF, mean=True)
 
         # vis_epi: the layer-scaled residuals, exact gelu, plain bias
         for kernel, cname, bname, yref, ncols, y0, gamma in (
@@ -316,6 +343,7 @@ def run_tower(args):
     """InklingTower::Device::run's walk (src/runtime/vision/inkling_tower.cc), step for step, on the CPU."""
     cl, ctx, q, prog = make_programs(args)
     mf = cl.mem_flags
+    flash = vp.flash_shape(args.repo)
 
     def pad(v, m):
         return (v + m - 1) // m * m
@@ -374,7 +402,8 @@ def run_tower(args):
         patches = np.fromfile(os.path.join(d, "patches.bf16"), np.uint16).reshape(n, PD)
         x = np.zeros((max(rows_cap * H, H + pad(n // 4, 256) * MW),), np.uint16)   # viewed [rows][1024] and [rows][4096] from row 1
         xn = np.zeros((rows_cap, H), np.uint16)
-        qkv = np.zeros((3, HEADS, rows_cap, HD), np.uint16)
+        qkv = np.empty((3, HEADS, rows_cap, HD), np.uint16)   # rows from seq on are never written: NaN, as in the tower
+        qkv[:] = np.resize(vp.NAN_ROWS, rows_cap * HD).reshape(1, 1, rows_cap, HD)
         xb, xnb, qkvb_ = B(x), B(xn), B(qkv)
 
         def launch(name, entry, grid, local, *a):
@@ -414,8 +443,13 @@ def run_tower(args):
                 c = gemm(dev_get(xnb, xn)[r0:r0 + r], r, H, b["qkvw"], n_qkv)
                 launch("vis_qkv_pairs", "vis_qkv", (r * 128,), (128,), B(c), np.uint32(n_qkv), B(b["qkvb"]), invb, qkvb_,
                        np.uint32(r0), np.uint32(rows_cap), np.uint32(h), np.uint32(w))
-            launch("vis_attn_hd64", "vis_attn_hd", (((seq + 63) // 64) * 64, HEADS), (64, 1), qkvb_, xnb, np.uint32(0), np.uint32(seq),
-                   np.uint32(rows_cap), scale_log2)
+            if args.attn == "vis_attn_hd64":
+                grid, local = (((seq + 63) // 64) * 64, HEADS), (64, 1)
+                entry = "vis_attn_hd"
+            else:
+                grid, local = ((seq + flash[1] - 1) // flash[1] * 16 * flash[0], HEADS), (16 * flash[0], 1)
+                entry = "vis_flash_attn"
+            launch(args.attn, entry, grid, local, qkvb_, xnb, np.uint32(0), np.uint32(seq), np.uint32(rows_cap), scale_log2)
             for r0 in range(0, seq, ch):
                 r = min(ch, seq - r0)
                 c = gemm(dev_get(xnb, xn)[r0:r0 + r], r, H, b["projw"], n_h)
@@ -487,6 +521,8 @@ def main():
     t.add_argument("--weights", required=True)
     t.add_argument("--cases", default="small")
     t.add_argument("--chunk", type=int, default=2048, help="GEMM rows a chunk (the tower's is 2048)")
+    t.add_argument("--attn", default="vis_flash_attn_hd64", choices=["vis_flash_attn_hd64", "vis_attn_hd64"],
+                   help="the attention kernel the walk launches (the tower's is vis_flash_attn_hd64)")
     t.add_argument("--verbose", action="store_true")
     t.add_argument("--dump", help="a directory to write each case's final hidden rows and features to (.npy, bf16 words)")
     args = ap.parse_args()
