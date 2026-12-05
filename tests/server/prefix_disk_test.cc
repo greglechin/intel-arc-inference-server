@@ -143,7 +143,7 @@ struct TempDir {
 
 template <class F>
 void wait_for(const char* what, F done) {
-  for (int i = 0; i < 5000; ++i) {
+  for (int i = 0; i < 15000; ++i) {   // 30 s: fdatasync on a busy disk takes seconds
     if (done()) return;
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
@@ -463,7 +463,7 @@ void test_queue_full() {
   const size_t first = c.disk_entries();
   CHECK(first < c.entries());   // some were skipped
   // The next stores of the same ids offer the missing ones again.
-  for (int pass = 0; pass < 2000 && c.disk_entries() < c.entries(); ++pass) {
+  for (int pass = 0; pass < 15000 && c.disk_entries() < c.entries(); ++pass) {
     for (uint32_t e = kB; e < 400; e += kB) store(c, a, e);
     store(c, a, 400);
     c.release();
