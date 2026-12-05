@@ -46,6 +46,8 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
 | `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (67.6 GB for `--parallel tp`, 66.7 GB for one card or `pp`), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive), `pp` 78 s instead of 84 s. The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). A new engine version whose repacking changed, or another checkpoint, writes a new entry in place of the old one. Other models load in 10-20 s and ignore it |
+| `--vision auto\|off\|P` | `auto` | Qwen4-35B-A3B: image input, its vision tower on card 0. `auto` loads it when the checkpoint holds it (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen4-35B-A3B`); `off` refuses image parts and frees the VRAM. See [images](#images-qwen4-35b-a3b) |
+| `--vision-max-pixels N` | `4194304` | Qwen4-35B-A3B: the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). The tower's scratch on card 0 grows with it |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram`, decode past 32k about 5 % slower, and 51 GB less host memory is pinned). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
 | `--spec-fixed-k` | off | developer: draft `--spec-max` ids every round and verify them all, instead of the count the measured round costs pick; for A/B ratios only ([18-development.md](18-development.md)) |
 | `--prefill-chunk N` | the planned width | developer, several requests: the most prompt ids one request gets in a prefill call ([18-development.md](18-development.md)) |
@@ -145,6 +147,38 @@ machines.
 Chat clients that drop the model's reasoning from the history (opencode does) change the prompt right after the last
 turn. `--prefix-split-last` makes each next turn a prefix cache hit exactly where it diverges. Use it for agentic
 sessions and leave it off for benchmarks. Every agentic recipe below includes it.
+
+### Images (Qwen4-35B-A3B)
+
+Qwen4-35B-A3B reads images in chat requests, as the release does: b70-serve loads its vision tower on card 0 when the
+checkpoint holds it (`--vision auto`, the default), or from the checkpoint `--vision P` names. A request sends each
+image as a content part, in any of the forms OpenAI-style clients use:
+
+```json
+{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0..."}}
+```
+
+(`input_image`, and transformers' `{"type": "image", "image": ...}`, are taken the same way.) The URL is a `data:`
+URL or bare base64; an `http(s)` URL is refused, since the server fetches nothing. PNG, JPEG, GIF (its first frame) and
+BMP decode; WebP, TIFF and AVIF are refused by name. Video and audio parts are refused.
+
+- **What the model sees.** The image is decoded and preprocessed on the host as transformers' image processor does
+  (`src/vision`): PNG, GIF and BMP bit for bit, JPEG within 3 levels of libjpeg-turbo's pixels. Its size is rounded to
+  multiples of 32 between 65,536 pixels and `--vision-max-pixels`; each 32 x 32 square is one token of the prompt, at
+  the three-axis positions transformers gives it (tests/server/qwen4_mrope_cases.json is transformers' own layout).
+- **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch: 1.2 GB at the default
+  4,194,304 pixels, 1.77 GB at the processor's 16,777,216. The plan keeps it off card 0 before the context and the
+  experts are sized; on one card and `pp`, `--max-len auto` picks the same context with it as without
+  (qwen4exp_plan_test).
+- **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
+  sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
+  tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one.
+- **Checking a server.** `tools/bench/vision_check.py --url http://localhost:8000` draws its own images (digits, a
+  colour grid, a 1,920 x 1,080 page, two images in one request), sends them and checks the answers and each request's
+  image token count.
+
+The tower, its kernels and the engine's image path have been checked on the CPU against transformers (docs/12-kernels.md,
+"Vision tower kernels"); the timings on a card are not measured yet.
 
 ## Qwen3.8-27B
 

@@ -59,7 +59,8 @@ Inkling 2 Mini runs its own release:
   `tp` and `pp`, also with several requests: up to 4 a card, 8 on two cards). One card,
   its n-gram table read from the model's drive (a fast NVMe); 262,144 tokens of context, 524,288 with
   `--kv-cache int8`. On two cards `tp`, `pp` or `replica` for up to 8 requests; `tp` and `pp` hold its full
-  1,048,576 tokens.
+  1,048,576 tokens. Reads images in chat requests (its vision tower on card 0,
+  [images](docs/17-running-models.md#images-qwen4-35b-a3b)).
 - **[Qwen3.8-Flash-Next](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ)** - MoE, 512
   experts (10 a token), linear attention beside sparse attention, MTP head. Two cards, 64 GB of RAM and a fast NVMe
   for its n-gram table (128 GB of RAM with `--n-gram-location ram`).
