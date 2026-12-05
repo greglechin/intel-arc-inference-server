@@ -1525,6 +1525,9 @@ function(add_q4_decode_rows MM)
   add_ocloc_kernel(prep_gated_head_M${MM}_SIG SOURCE ${PREP_CL} DEFINES M=${MM} GDN_GATE_SIGMOID=1)
   add_ocloc_kernel(attn_prep_M${MM}_Q24KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS})
   add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+  # the target's M-RoPE twin (MROPE_DECODE_DEFINES; the MTP head's _S1 keeps index positions)
+  add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_MR SOURCE ${ATTN_CL}
+                   DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
   # q4_hc.cl: the combine + grouped norm by what it folds (_E embedding, _S<S> the mixer's slices, _Y the MoE's y,
   # _X nothing; _NN without the norm) and the up-mix (_I with the 4 inject rows; the final mixer without).
   add_ocloc_kernel(q4_hc_combine_norm_M${MM}_E SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=0 HC_NORM=1)
@@ -1584,6 +1587,9 @@ function(add_q4_decode_rows MM)
   # _I4H: the indexer scored in int4 x int4 on DPAS after the 128-point Hadamard - the engine's form
   add_ocloc_kernel(q4_qsa_M${MM}_T512_W1024_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                    DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1)
+  add_ocloc_kernel(q4_qsa_M${MM}_T512_W1024_MR_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                   DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1
+                   ${MROPE_DECODE_DEFINES})
   if(MM EQUAL 1)   # the bf16 form: the kernel test's and bench's reference
     add_ocloc_kernel(q4_qsa_M${MM}_T512_W1024 SOURCE ${Q4_CL}/q4_qsa.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES})
@@ -1652,6 +1658,8 @@ if(B70_Q4EXP AND B70_TP)
   add_ocloc_kernel(prep_gated_head_M1_GK8V24_SIG SOURCE ${PREP_CL}
                    DEFINES M=1 GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
   add_ocloc_kernel(attn_prep_M1_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=1 FA_Q_HEADS=12 FA_KV_HEADS=1)
+  add_ocloc_kernel(attn_prep_M1_Q12KV1_MR SOURCE ${ATTN_CL}
+                   DEFINES ${ATTN_DEFINES} M=1 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
   add_ocloc_kernel(q4_qsa_attn_M1_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                    DEFINES ${CTRL_DEFINES} M=1 TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
   foreach(R 0 1)
@@ -1700,6 +1708,8 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP)
       add_ocloc_kernel(prep_gated_head_M${MM}_GK8V24_SIG SOURCE ${PREP_CL}
                        DEFINES M=${MM} GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
       add_ocloc_kernel(attn_prep_M${MM}_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1)
+      add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_MR SOURCE ${ATTN_CL}
+                       DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       add_ocloc_kernel(q4_qsa_attn_M${MM}_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                        DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
       foreach(R 0 1)
@@ -1822,6 +1832,12 @@ if(B70_Q4EXP)
                    DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4)
   add_ocloc_kernel(q4_qsa_M2048_T512_W256_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                    DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+  # the target's: the chunk's rotary positions in a last argument (the plain binary above is the MTP head's). The
+  # indexer is the 4 x 128 one Qwen4-35B-A3B's shape set shares, so this name (and its _PG twin) is its binary too:
+  # IDX_LD=768 spelled out, as its block does.
+  add_ocloc_kernel(q4_qsa_M2048_T512_W256_MR_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                   DEFINES ${CTRL_DEFINES} M=2048 TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                           IDX_LD=768 ${MROPE_ROWS_DEFINES})
   add_ocloc_kernel(q4_ple_gather_M2048_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
                    DEFINES ${CTRL_DEFINES} M=2048 PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
   add_ocloc_kernel(q4_ple_gather_M2048_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
@@ -1852,6 +1868,9 @@ if(B70_Q4EXP)
                      DEFINES ${CTRL_DEFINES} M=${MM} UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
     add_ocloc_kernel(q4_qsa_M${MM}_T512_W256_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+    add_ocloc_kernel(q4_qsa_M${MM}_T512_W256_MR_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                             IDX_LD=768 ${MROPE_ROWS_DEFINES})
     add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_PF SOURCE ${Q4_CL}/q4_ple.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} PLE_GATHER=1 PLE_EOS=248044 PLE_SCALE_BF16=1 PLE_PF=1)
     add_ocloc_kernel(q4_ple_gather_M${MM}_BF16_PF_ST SOURCE ${Q4_CL}/q4_ple.cl
@@ -1869,6 +1888,8 @@ if(B70_Q4EXP)
   set(Q4_PF_FA FA_Q_HEADS=24 FA_KV_HEADS=2)
   add_ocloc_kernel(pf_attn_prep_q16_Q24KV2 SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
                    DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${Q4_PF_FA})
+  add_ocloc_kernel(pf_attn_prep_q16_Q24KV2_MR SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
+                   DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${Q4_PF_FA} ${MROPE_ROWS_DEFINES})
   add_ocloc_kernel(pf_attn_Q24KV2 SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${Q4_PF_FA})
   add_ocloc_kernel(pf_flash_attn_Q24KV2 SOURCE ${Q4_PF_REUSE}/pf_flash_attn.cl
                    DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${Q4_PF_FA} OPTIONS -cl-intel-256-GRF-per-thread)
@@ -1990,6 +2011,8 @@ if(B70_Q4EXP AND B70_TP)
   set(Q4_TP_PF_FA FA_Q_HEADS=12 FA_KV_HEADS=1)
   add_ocloc_kernel(pf_attn_prep_q16_Q12KV1 SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
                    DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${Q4_TP_PF_FA})
+  add_ocloc_kernel(pf_attn_prep_q16_Q12KV1_MR SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
+                   DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${Q4_TP_PF_FA} ${MROPE_ROWS_DEFINES})
   add_ocloc_kernel(pf_attn_Q12KV1 SOURCE ${Q4_PF_REUSE}/pf_attn.cl DEFINES ${Q4_TP_PF_FA})
   add_ocloc_kernel(pf_flash_attn_Q12KV1 SOURCE ${Q4_PF_REUSE}/pf_flash_attn.cl
                    DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${Q4_TP_PF_FA} OPTIONS -cl-intel-256-GRF-per-thread)
@@ -2162,9 +2185,14 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
   add_ocloc_kernel(prep_gated_head_M16_SIG SOURCE ${PREP_CL} DEFINES M=16 GDN_GATE_SIGMOID=1)
   add_ocloc_kernel(attn_prep_M16_Q24KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=16 ${Q4_FA_HEADS})
   add_ocloc_kernel(attn_prep_M16_Q24KV2_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=16 QKV_S=1 ${Q4_FA_HEADS})
+  add_ocloc_kernel(attn_prep_M16_Q24KV2_MR SOURCE ${ATTN_CL}
+                   DEFINES ${ATTN_DEFINES} M=16 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
   add_ocloc_kernel(q4_qsa_M16_T512_W1024_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
                    DEFINES ${_wc} M=16 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
                            QSA_IDX_LD=640)
+  add_ocloc_kernel(q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
+                   DEFINES ${_wc} M=16 TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                           QSA_IDX_LD=640 ${MROPE_DECODE_DEFINES})
   add_ocloc_kernel(q4_qsa_attn_M16_T32 SOURCE ${Q4_CL}/q4_qsa_attn.cl DEFINES ${_wc} M=16 TGT=32 ${Q4_LIST_DEFINES})
   add_ocloc_kernel(q4_route_M16_E512_T10_N528_L256 SOURCE ${Q4_CL}/q4_moe.cl
                    DEFINES M=16 ROUTE_E=512 ROUTE_K=10 ROUTE_WG=256 ROUTE_LN=528)
@@ -2195,6 +2223,8 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
                      DEFINES ${_kv8w} M=16 QKV_S=2 ${Q4_FA_HEADS})
     add_ocloc_kernel(attn_prep_M16_Q24KV2_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                      DEFINES ${_kv8w} M=16 QKV_S=1 ${Q4_FA_HEADS})
+    add_ocloc_kernel(attn_prep_M16_Q24KV2_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                     DEFINES ${_kv8w} M=16 QKV_S=2 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     add_ocloc_kernel(q4_qsa_attn_M16_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                      DEFINES ${_wc} M=16 TGT=32 ${Q4_LIST_DEFINES} KV8=1)
   endif()
@@ -2261,9 +2291,14 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
     _q4e_add(prep_gated_head_M${MM}_SIG SOURCE ${PREP_CL} DEFINES M=${MM} GDN_GATE_SIGMOID=1)
     _q4e_add(attn_prep_M${MM}_Q24KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS})
     _q4e_add(attn_prep_M${MM}_Q24KV2_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+    _q4e_add(attn_prep_M${MM}_Q24KV2_MR SOURCE ${ATTN_CL}
+             DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     _q4e_add(q4_qsa_M${MM}_T512_W1024_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
              DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
                      QSA_IDX_LD=640)
+    _q4e_add(q4_qsa_M${MM}_T512_W1024_MR_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
+             DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                     QSA_IDX_LD=640 ${MROPE_DECODE_DEFINES})
     _q4e_add(q4_qsa_attn_M${MM}_T32 SOURCE ${Q4_CL}/q4_qsa_attn.cl DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES})
     _q4e_add(q4_route_M${MM}_E512_T10_N528_L256 SOURCE ${Q4_CL}/q4_moe.cl
              DEFINES M=${MM} ROUTE_E=512 ROUTE_K=10 ROUTE_WG=256 ROUTE_LN=528)
@@ -2288,6 +2323,8 @@ if(B70_Q4EXP AND B70_MTP AND B70_VERIFY_M8)
                DEFINES ${_kv8e} M=${MM} QKV_S=2 ${Q4_FA_HEADS})
       _q4e_add(attn_prep_M${MM}_Q24KV2_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                DEFINES ${_kv8e} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+      _q4e_add(attn_prep_M${MM}_Q24KV2_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+               DEFINES ${_kv8e} M=${MM} QKV_S=2 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
       _q4e_add(q4_qsa_attn_M${MM}_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} KV8=1)
     endif()
@@ -2322,12 +2359,17 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
   add_ocloc_kernel(prep_gated_head_M16_GK8V24_SIG SOURCE ${PREP_CL}
                    DEFINES M=16 GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
   add_ocloc_kernel(attn_prep_M16_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=16 FA_Q_HEADS=12 FA_KV_HEADS=1)
+  add_ocloc_kernel(attn_prep_M16_Q12KV1_MR SOURCE ${ATTN_CL}
+                   DEFINES ${ATTN_DEFINES} M=16 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
   add_ocloc_kernel(q4_qsa_attn_M16_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                    DEFINES ${_wc} M=16 TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
   if(B70_KV8)
     add_ocloc_kernel(attn_prep_M16_Q12KV1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                      DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=16 QKV_S=2 FA_Q_HEADS=12
                              FA_KV_HEADS=1)
+    add_ocloc_kernel(attn_prep_M16_Q12KV1_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                     DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=16 QKV_S=2 FA_Q_HEADS=12
+                             FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
     add_ocloc_kernel(q4_qsa_attn_M16_T32_Q12KV1_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                      DEFINES ${_wc} M=16 TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1 KV8=1)
   endif()
@@ -2379,12 +2421,17 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
     _q4te_add(prep_gated_head_M${MM}_GK8V24_SIG SOURCE ${PREP_CL}
               DEFINES M=${MM} GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
     _q4te_add(attn_prep_M${MM}_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1)
+    _q4te_add(attn_prep_M${MM}_Q12KV1_MR SOURCE ${ATTN_CL}
+              DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
     _q4te_add(q4_qsa_attn_M${MM}_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
               DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
     if(B70_KV8)
       _q4te_add(attn_prep_M${MM}_Q12KV1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                 DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 FA_Q_HEADS=12
                         FA_KV_HEADS=1)
+      _q4te_add(attn_prep_M${MM}_Q12KV1_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=2 FA_Q_HEADS=12
+                        FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       _q4te_add(q4_qsa_attn_M${MM}_T32_Q12KV1_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                 DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1 KV8=1)
     endif()
@@ -2474,11 +2521,15 @@ if(B70_Q4EXP AND B70_KV8)
   foreach(MM 1 2 3 4)
     add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_KV8 SOURCE ${_kv8} DEFINES ${_kv8_prep} M=${MM} QKV_S=2 ${Q4_FA_HEADS})
     add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_S1_KV8 SOURCE ${_kv8} DEFINES ${_kv8_prep} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+    add_ocloc_kernel(attn_prep_M${MM}_Q24KV2_MR_KV8 SOURCE ${_kv8}
+                     DEFINES ${_kv8_prep} M=${MM} QKV_S=2 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     add_ocloc_kernel(q4_qsa_attn_M${MM}_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} KV8=1)
     if(B70_TP)
       add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_KV8 SOURCE ${_kv8}
                        DEFINES ${_kv8_prep} M=${MM} QKV_S=2 FA_Q_HEADS=12 FA_KV_HEADS=1)
+      add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_MR_KV8 SOURCE ${_kv8}
+                       DEFINES ${_kv8_prep} M=${MM} QKV_S=2 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       add_ocloc_kernel(q4_qsa_attn_M${MM}_T32_Q12KV1_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                        DEFINES ${CTRL_DEFINES} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1 KV8=1)
     endif()
@@ -2496,6 +2547,7 @@ if(B70_Q4EXP AND B70_KV8)
       set(_q4 Q4_Q_HEADS=12 Q4_KV_HEADS=1)
     endif()
     add_ocloc_kernel(pf_attn_prep_kv8_${TAG} SOURCE ${_kv8} DEFINES ${_kv8_prep} PF=1 ${_fa})
+    add_ocloc_kernel(pf_attn_prep_kv8_${TAG}_MR SOURCE ${_kv8} DEFINES ${_kv8_prep} PF=1 ${_fa} ${MROPE_ROWS_DEFINES})
     if(TAG STREQUAL "Q24KV2")   # the MTP head's prompt pass: the kv heads only (KV_ONLY)
       add_ocloc_kernel(pf_attn_prep_kv8_${TAG}_KVO SOURCE ${_kv8} DEFINES ${_kv8_prep} PF=1 ${_fa} KV_ONLY=1)
     endif()
@@ -2507,6 +2559,8 @@ if(B70_Q4EXP AND B70_KV8)
     # the int8 prompt pass (`--prefill-backend l0-int8`) on a chunk without dense rows: the writer's int8 q and the
     # sparse rows' int8 scores (kv8.cl KV8_I8S, q4_pf_attn.cl KV8_I8S)
     add_ocloc_kernel(pf_attn_prep_kv8_${TAG}_I8S SOURCE ${_kv8} DEFINES ${_kv8_prep} PF=1 KV8_I8S=1 ${_fa})
+    add_ocloc_kernel(pf_attn_prep_kv8_${TAG}_MR_I8S SOURCE ${_kv8}
+                     DEFINES ${_kv8_prep} PF=1 KV8_I8S=1 ${_fa} ${MROPE_ROWS_DEFINES})
     add_ocloc_kernel(q4_pf_sparse_attn_${TAG}_KV8_I8S SOURCE ${Q4_CL}/q4_pf_attn.cl
                      DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} ${_q4} KV8=1 KV8_I8S=1
                      OPTIONS -cl-intel-256-GRF-per-thread)
@@ -2531,7 +2585,9 @@ endif()
 #   pf_attn_prep.cl / kv8.cl   the prompt pass's writers (_KVO: the head's kv heads), pf_flash_attn (the dense rows,
 #                         its non-split r8 form), pf_flash_attn_kv8, q4_pf_sparse_attn (the sparse rows' gathered keys)
 # at every row count a list of the pool form binds: decode and verify M = 1..4, the 8-row lists 5..8 and the 16-row list
-# (B70_VERIFY_M8), the prompt pass at 2048..16384 rows. B70_Q4EXP_POOL_KERNELS lists them.
+# (B70_VERIFY_M8), the prompt pass at 2048..16384 rows. The target's attention and indexer preps are the _MR twins'
+# paged forms (no plain one is built here); the MTP head's _S1, _KVO and indexer prompt pass keep index positions and
+# their plain names. B70_Q4EXP_POOL_KERNELS lists them.
 if(B70_Q4EXP)
   set(_q4p "")
   function(_q4p_add NAME)   # NAME's command line (SOURCE, DEFINES, OPTIONS) + KV_PAGED, as NAME_PG<page>
@@ -2559,32 +2615,35 @@ if(B70_Q4EXP)
       set(_ac ${CTRL_DEFINES})
       set(_kv8a ${_kv8d})
     endif()
-    _q4p_add(attn_prep_M${MM}_Q24KV2 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS})
+    _q4p_add(attn_prep_M${MM}_Q24KV2_MR SOURCE ${ATTN_CL}
+             DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     _q4p_add(attn_prep_M${MM}_Q24KV2_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
     if(MM LESS 5)
-      _q4p_add(q4_qsa_M${MM}_T512_W1024_I4H SOURCE ${Q4_CL}/q4_qsa.cl
-               DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1)
+      _q4p_add(q4_qsa_M${MM}_T512_W1024_MR_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+               DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1
+               ${MROPE_DECODE_DEFINES})
     else()
-      _q4p_add(q4_qsa_M${MM}_T512_W1024_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
+      _q4p_add(q4_qsa_M${MM}_T512_W1024_MR_PF_I4H_LD640 SOURCE ${Q4_CL}/q4_qsa.cl
                DEFINES ${_ac} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
-                       QSA_IDX_LD=640)
+                       QSA_IDX_LD=640 ${MROPE_DECODE_DEFINES})
     endif()
     _q4p_add(q4_qsa_attn_M${MM}_T32 SOURCE ${Q4_CL}/q4_qsa_attn.cl DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES})
     if(B70_KV8)
-      _q4p_add(attn_prep_M${MM}_Q24KV2_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
-               DEFINES ${_kv8a} M=${MM} QKV_S=2 ${Q4_FA_HEADS})
+      _q4p_add(attn_prep_M${MM}_Q24KV2_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+               DEFINES ${_kv8a} M=${MM} QKV_S=2 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
       _q4p_add(attn_prep_M${MM}_Q24KV2_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                DEFINES ${_kv8a} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
       _q4p_add(q4_qsa_attn_M${MM}_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} KV8=1)
     endif()
     if(B70_TP)   # a tp card's 12 q / 1 kv heads
-      _q4p_add(attn_prep_M${MM}_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1)
+      _q4p_add(attn_prep_M${MM}_Q12KV1_MR SOURCE ${ATTN_CL}
+               DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       _q4p_add(q4_qsa_attn_M${MM}_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
       if(B70_KV8)
-        _q4p_add(attn_prep_M${MM}_Q12KV1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
-                 DEFINES ${_kv8d} M=${MM} QKV_S=2 FA_Q_HEADS=12 FA_KV_HEADS=1)
+        _q4p_add(attn_prep_M${MM}_Q12KV1_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                 DEFINES ${_kv8d} M=${MM} QKV_S=2 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
         _q4p_add(q4_qsa_attn_M${MM}_T32_Q12KV1_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                  DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1 KV8=1)
       endif()
@@ -2592,8 +2651,13 @@ if(B70_Q4EXP)
   endforeach()
   # the prompt pass: the indexer at every chunk width, the writers, the dense flash and the sparse rows' flash
   foreach(MM 2048 4096 8192 16384)
-    _q4p_add(q4_qsa_M${MM}_T512_W256_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
-             DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+    _q4p_add(q4_qsa_M${MM}_T512_W256_MR_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+             DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
+                     IDX_LD=768 ${MROPE_ROWS_DEFINES})
+    if(B70_MTP)   # the head's prompt pass keeps index positions
+      _q4p_add(q4_qsa_M${MM}_T512_W256_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
+               DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1)
+    endif()
   endforeach()
   set(_tags Q24KV2)
   if(B70_TP)
@@ -2607,16 +2671,17 @@ if(B70_Q4EXP)
       set(_fa FA_Q_HEADS=12 FA_KV_HEADS=1)
       set(_q4 Q4_Q_HEADS=12 Q4_KV_HEADS=1)
     endif()
-    _q4p_add(pf_attn_prep_q16_${TAG} SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
-             DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${_fa})
+    _q4p_add(pf_attn_prep_q16_${TAG}_MR SOURCE ${Q4_PF_REUSE}/pf_attn_prep.cl
+             DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 Q_BF16=1 ${_fa} ${MROPE_ROWS_DEFINES})
     _q4p_add(pf_flash_attn_${TAG} SOURCE ${Q4_PF_REUSE}/pf_flash_attn.cl
              DEFINES KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${_fa} OPTIONS -cl-intel-256-GRF-per-thread)
     _q4p_add(q4_pf_sparse_attn_${TAG} SOURCE ${Q4_CL}/q4_pf_attn.cl DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} ${_q4}
              OPTIONS -cl-intel-256-GRF-per-thread)
     if(B70_KV8)
-      _q4p_add(pf_attn_prep_kv8_${TAG} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl DEFINES ${_kv8d} PF=1 ${_fa})
-      _q4p_add(pf_attn_prep_kv8_${TAG}_I8S SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
-               DEFINES ${_kv8d} PF=1 KV8_I8S=1 ${_fa})
+      _q4p_add(pf_attn_prep_kv8_${TAG}_MR SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+               DEFINES ${_kv8d} PF=1 ${_fa} ${MROPE_ROWS_DEFINES})
+      _q4p_add(pf_attn_prep_kv8_${TAG}_MR_I8S SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+               DEFINES ${_kv8d} PF=1 KV8_I8S=1 ${_fa} ${MROPE_ROWS_DEFINES})
       _q4p_add(pf_flash_attn_kv8_${TAG} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                DEFINES KV8_FLASH=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 ${_fa} OPTIONS -cl-intel-256-GRF-per-thread)
       _q4p_add(q4_pf_sparse_attn_${TAG}_KV8 SOURCE ${Q4_CL}/q4_pf_attn.cl

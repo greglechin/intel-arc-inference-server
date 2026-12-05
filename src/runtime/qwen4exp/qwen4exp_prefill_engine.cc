@@ -86,7 +86,7 @@ struct Qwen4ExpPrefillState {
     Q4PfOwnRows own;
     Dev(l0::Context& c, const model::Qwen4ExpDesc& d, uint32_t max_len, uint32_t rows)
         : cx(c), kc(c), s(c, d, max_len, rows), ctl(c, l0::MemKind::Host, kPfDepth * sizeof(Control)) {}
-    // Qwen4-35B-A3B's images (qwen4exp_media.h), a chunk slot each in host memory outside the device plan: the chunk's
+    // a request's images (qwen4exp_media.h), a chunk slot each in host memory outside the device plan: the chunk's
     // rotary positions (u32 [rows + 4 * (seqs + 1)][3]: a pass's runs back to back), the rows it takes (bf16 [rows][hidden], lazy:
     // only a request with rows) and what the walk reads
     [[=gs::Outside("host memory: a chunk's rotary positions")]] std::unique_ptr<l0::Mem> pos3[kPfDepth];

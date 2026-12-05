@@ -57,12 +57,15 @@ int main(int argc, char** argv) {
       return 1;
     }
   // the names the walks form (a few, by hand)
-  CHECK(bound.count("attn_prep_M1_Q24KV2_PG2048") && bound.count("q4_qsa_M1_T512_W1024_I4H_PG2048") &&
-        bound.count("q4_qsa_attn_M1_T32_PG2048") && bound.count("q4_qsa_M2048_T512_W256_PF_I4H_PG2048") &&
+  CHECK(bound.count("attn_prep_M1_Q24KV2_MR_PG2048") && bound.count("q4_qsa_M1_T512_W1024_MR_I4H_PG2048") &&
+        bound.count("q4_qsa_attn_M1_T32_PG2048") && bound.count("q4_qsa_M2048_T512_W256_MR_PF_I4H_PG2048") &&
         bound.count("pf_flash_attn_Q24KV2_PG2048") && bound.count("q4_pf_sparse_attn_Q24KV2_PG2048"));
-  CHECK(!kv8 || (bound.count("q4_qsa_attn_M1_T32_KV8_PG2048") && bound.count("pf_attn_prep_kv8_Q24KV2_I8S_PG2048") &&
+  CHECK(!kv8 || (bound.count("q4_qsa_attn_M1_T32_KV8_PG2048") && bound.count("pf_attn_prep_kv8_Q24KV2_MR_I8S_PG2048") &&
                  bound.count("q4_pf_sparse_attn_Q24KV2_KV8_I8S_PG2048")));
-  CHECK(!(mtp && m8) || bound.count("q4_qsa_M16_T512_W1024_PF_I4H_LD640_PG2048"));
+  CHECK(!(mtp && m8) || bound.count("q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640_PG2048"));
+  CHECK(!mtp || (bound.count("attn_prep_M2_Q24KV2_S1_PG2048") && bound.count("q4_qsa_M2048_T512_W256_PF_I4H_PG2048") &&
+                 bound.count("pf_attn_prep_q16_Q24KV2_KVO_PG2048")));   // the MTP head keeps index positions
+  CHECK(!tp || (bound.count("attn_prep_M1_Q12KV1_MR_PG2048") && bound.count("pf_attn_prep_q16_Q12KV1_MR_PG2048")));
   for (const auto& [name, own] : sets) {
     const kq::Q4Shapes* sh = nullptr;
     for (const kq::Q4Shapes* s : kq::kShapeSets)

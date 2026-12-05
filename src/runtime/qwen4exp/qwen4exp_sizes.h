@@ -723,11 +723,12 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
                              bool int8_head, bool mtp, bool debug_tap = false, bool prefill = false,
                              uint32_t pf_rows = kPfC, const model::DFlashDesc* dflash = nullptr,
                              loader::DraftFormat df_format = loader::DraftFormat::Int8);
-// The capacities to plan against when device 0 also runs the vision tower (Qwen4-35B-A3B's images): its weights and
-// scratch, `vision_bytes`, come off device 0 before anything else is placed - the embedding's device, so one card, pp's
-// first card, tp's card 0 and each replica copy's own card - and the KV, the expert cache and the prompt scratch share
-// what is left. Passed wherever the planner takes device_bytes (plan fits, layers_that_fit, max_len_that_fits,
-// expert_budget, tp_expert_budget, require_fits): every pass (l0, l0-int8), KV form and mode sees the same capacity.
+// The capacities to plan against when device 0 also runs the vision tower (Flash-Next's and Qwen4-35B-A3B's images):
+// its weights and scratch, `vision_bytes`, come off device 0 before anything else is placed - the embedding's device,
+// so one card, pp's first card, tp's card 0 and each replica copy's own card - and the KV, the expert cache and the
+// prompt scratch share what is left. Passed wherever the planner takes device_bytes (plan fits, layers_that_fit,
+// max_len_that_fits, expert_budget, tp_expert_budget, require_fits): every pass (l0, l0-int8), KV form and mode sees
+// the same capacity.
 inline std::array<size_t, kPpDevices> less_vision(std::array<size_t, kPpDevices> device_bytes, size_t vision_bytes) {
   device_bytes[0] -= std::min(device_bytes[0], vision_bytes);
   return device_bytes;
