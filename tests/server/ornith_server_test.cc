@@ -14,9 +14,15 @@
 //   2. a history with an OpenAI-form tool call (arguments a JSON string) and two tool
 //      results, thinking on: the prompt equals transformers' render of the same messages
 //      (ornith_template_tool_response.txt, rendered from the object form the server
-//      normalises to) and the output's reasoning and answer split at </think>.
+//      normalises to) and the output's reasoning and answer split at </think>;
+//   3. image parts (a fake vision side): the prompt is transformers' render of the same
+//      messages (ornith_template_image_part.txt, ornith_template_two_images.txt) with each
+//      image's one pad expanded to its tokens, and the engine is given each image's rows at
+//      its first token and its three-axis positions.
 //
 // usage: ornith_server_test <tests/tokenizer>   (exit 77 if the vendored files are absent)
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -30,6 +36,7 @@
 #include "check.h"
 #include "server/mock.h"
 #include "server/server.h"
+#include "server/sha256.h"
 #include "tokenizer/chat_template.h"
 
 namespace {
@@ -52,21 +59,66 @@ struct OrnithTemplate : server::TemplateIface {
   chat::Template tmpl;
 };
 
+constexpr uint32_t kStart = 248053, kPad = 248056, kEnd = 248054;
+
+// the mock tokenizer with the vision markers as the checkpoint's special ids
+struct VisionTok : MockTok {
+  std::vector<uint32_t> encode(std::string_view text) override {
+    static const std::pair<std::string_view, uint32_t> marks[] = {
+        {"<|vision_start|>", kStart}, {"<|image_pad|>", kPad}, {"<|vision_end|>", kEnd}};
+    std::vector<uint32_t> out;
+    while (!text.empty()) {
+      size_t at = text.size(), len = 0;
+      uint32_t id = 0;
+      for (const auto& [mark, mark_id] : marks)
+        if (const size_t p = text.find(mark); p < at) {
+          at = p;
+          len = mark.size();
+          id = mark_id;
+        }
+      const std::vector<uint32_t> words = MockTok::encode(text.substr(0, at));
+      out.insert(out.end(), words.begin(), words.end());
+      if (len != 0) out.push_back(id);
+      text.remove_prefix(at + len);
+    }
+    return out;
+  }
+};
+
+// "data:image/png;base64,<b64>": a 4 x 6 patch grid (6 tokens), the digest and each feature row from the URL
+struct FakeVision : server::VisionIface {
+  Image encode(const std::string& url) override {
+    Image im;
+    im.grid_t = 1;
+    im.grid_h = 4;
+    im.grid_w = 6;
+    im.digest = server::sha256(url.data(), url.size());
+    std::vector<uint16_t> f(6 * kMockHidden);
+    for (size_t i = 0; i < f.size(); ++i) f[i] = uint16_t(im.digest[i % 32] * 131 + i);
+    im.features = std::make_shared<const std::vector<uint16_t>>(std::move(f));
+    return im;
+  }
+  uint32_t pad_id() const override { return kPad; }
+  uint32_t merge() const override { return 2; }
+};
+
 struct Fixture {
-  explicit Fixture(const std::string& snap) : tmpl(snap), server({tok, tmpl, engine}, options()) {
+  explicit Fixture(const std::string& snap, bool vision = false)
+      : tmpl(snap), server({tok, tmpl, engine}, options(vision)) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
-  static server::Options options() {
+  static server::Options options(bool vision) {
     server::Options o;
     o.host = "127.0.0.1";
     o.port = 0;
     o.served_model = "ornith";
     // Ornith's generation_config.json: [248046 <|im_end|>, 248044 <|endoftext|>].
     o.eos_ids = {248046, 248044};
+    if (vision) o.vision = std::make_shared<FakeVision>();
     return o;
   }
-  MockTok tok;
+  VisionTok tok;
   OrnithTemplate tmpl;
   MockEngine engine;
   server::Server server;
@@ -181,6 +233,35 @@ void history_with_reasoning(const std::string& dir, const json& cases) {
   std::printf("tool_response: reasoning and content split at </think>, finish stop\n");
 }
 
+void images(const std::string& dir, const json& cases) {
+  for (const char* name : {"image_part", "two_images"}) {
+    Fixture f(dir + "/ornith", /*vision=*/true);
+    const json c = find_case(cases, name);
+    f.engine.script = f.tok.raw("A sign.", 7);
+    (void)post(f, {{"model", "ornith"}, {"messages", c.at("messages")}, {"max_tokens", 16},
+                   {"chat_template_kwargs", {{"enable_thinking", c.at("think").get<bool>()}}}});
+    // transformers' render, each pad its image's 6 tokens
+    std::vector<uint32_t> want;
+    for (const uint32_t id : f.tok.encode(slurp(dir + "/ornith_template_" + name + ".txt")))
+      want.insert(want.end(), id == kPad ? 6 : 1, id);
+    if (f.engine.last_prompt != want) {
+      std::fprintf(stderr, "%s: the engine's prompt is not transformers' render with the pads expanded (%zu vs %zu ids)\n",
+                   name, f.engine.last_prompt.size(), want.size());
+      std::exit(1);
+    }
+    CHECK(f.engine.media != nullptr);
+    const runtime::PromptMedia& m = *f.engine.media;
+    CHECK_EQ(m.rows.size(), size_t(std::count(want.begin(), want.end(), kStart)));
+    for (const runtime::PromptMedia::Rows& rows : m.rows) {
+      CHECK_EQ(want[rows.at - 1], kStart);
+      const auto& p = m.pos[rows.at];
+      CHECK(m.pos[rows.at + 5] == (std::array<uint32_t, 3>{p[0], p[1] + 1, p[2] + 2}));   // row 1, column 2
+    }
+    std::printf("%s: prompt == transformers' render with %zu image(s) expanded, %zu ids; rows and positions given\n",
+                name, m.rows.size(), want.size());
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -196,6 +277,7 @@ int main(int argc, char** argv) {
   tool_call_buffered(dir, cases);
   tool_call_streamed(dir, cases);
   history_with_reasoning(dir, cases);
+  images(dir, cases);
   std::puts("ornith_server_test OK");
   return 0;
 }

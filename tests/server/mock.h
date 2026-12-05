@@ -124,6 +124,8 @@ struct MockEngine : server::EngineIface {
     last_prompt = ids;
     ring = ids;   // mock drafter: the prompt's positions projected at prefill
   }
+  std::shared_ptr<const runtime::PromptMedia> media;   // set_media's, kept to be read
+  void set_media(std::shared_ptr<const runtime::PromptMedia> m) override { media = std::move(m); }
 
   uint32_t step(const server::Sampling& s) override {
     sample_first(s);
