@@ -3,11 +3,12 @@
 // prompts with no image, one, a tall one, two, one first and a screenshot-sized one) give the expanded ids, the three
 // positions of every token and the rope delta; the axis each of the 32 rotary frequencies takes is the fixture's too
 // (checked here against the rule the kernels follow: H at i % 3 == 1 below 33, W at i % 3 == 2 below 30, else T).
-// Then: the keys (each image's tokens one id from its digest, bit 31 set; the text as it is), the rows (each image's
-// features at its first token), two images of the same digest keyed alike, and a prompt whose pads are not one an
-// image refused.
+// Then: the keys (each image's tokens ids from its digest, bit 31 set; the text as it is), the rows (each image's
+// features at its first token), two images of the same digest keyed alike, two whose digests differ only in the last
+// byte keyed apart, and a prompt whose pads are not one an image refused.
 //
 // usage: images_test <repo root>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -73,8 +74,8 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < expanded.size(); ++i)
       for (int a = 0; a < 3; ++a)
         if (p.media->pos[i][a] != pos[a][i]) {
-          std::fprintf(stderr, "%s: token %zu axis %d at %u, transformers' %u\n", c.at("name").get<std::string>().c_str(),
-                       i, a, p.media->pos[i][a], pos[a][i]);
+          std::fprintf(stderr, "%s: token %zu axis %d at %u, transformers' %u\n",
+                       c.at("name").get<std::string>().c_str(), i, a, p.media->pos[i][a], pos[a][i]);
           return 1;
         }
     CHECK_EQ(p.media->shift, c.at("delta").get<int32_t>());
@@ -107,12 +108,22 @@ int main(int argc, char** argv) {
     CHECK_EQ(p.keys[2], p.keys[2 + 4 + 3]);
     CHECK(p.keys[2] != p.keys[2 + 2 * (4 + 3)]);
   }
+  // digests equal but for their last byte: the image's eighth token tells them apart
+  {
+    server::VisionIface::Image b = image(1, 6, 6, 7);
+    b.digest[31] = 8;
+    const std::vector<uint32_t> ids = {1, kStart, kPad, kEnd};
+    const server::ImagePrompt pa = server::expand_images(ids, {image(1, 6, 6, 7)}, kPad, merge);
+    const server::ImagePrompt pb = server::expand_images(ids, {b}, kPad, merge);
+    CHECK(std::equal(pa.keys.begin(), pa.keys.begin() + 2 + 7, pb.keys.begin()));
+    CHECK(pa.keys[2 + 7] != pb.keys[2 + 7]);
+  }
   // pads and images that do not pair up
   for (const size_t n : {size_t(0), size_t(2)}) {
     bool refused = false;
     try {
-      (void)server::expand_images({1, kStart, kPad, kEnd}, std::vector<server::VisionIface::Image>(n, image(1, 2, 2, 1)),
-                                  kPad, merge);
+      (void)server::expand_images({1, kStart, kPad, kEnd},
+                                  std::vector<server::VisionIface::Image>(n, image(1, 2, 2, 1)), kPad, merge);
     } catch (const std::invalid_argument&) {
       refused = true;
     }
