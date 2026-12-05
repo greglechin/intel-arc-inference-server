@@ -3,7 +3,7 @@
 vision tower (src/runtime/vision/inkling_tower.cc, tests/runtime/inkling_vision_test.cc) is held to.
 
     inkling2_vision_ref.py --weights <snapshot dir | visual.safetensors> --config <snapshot dir | config.json>
-                           [--out DIR] [--cases small,wide,tall,screen] [--image FILE ...] [--threads N]
+                           [--out DIR] [--cases small,wide,tall,mid,screen] [--image FILE ...] [--threads N]
 
 Needs torch, torchvision, transformers >= 5.26 (inkling2), pillow, safetensors, numpy (the b70-vis venv); no card.
 `--weights` is a snapshot directory (its model.safetensors.index.json names the shards holding model.visual.*; only
@@ -48,6 +48,7 @@ DEFAULT_CASES = {            # name: (width px, height px) of the synthetic imag
     "small": (130, 70),      # tokens 2 x 4 (the last tile of each row and column is padded)
     "wide": (400, 80),       # 2 x 10
     "tall": (80, 360),       # 9 x 2
+    "mid": (400, 320),       # 8 x 10 = 80 tokens, 321 rows: more than one 256-row GEMM chunk
     "screen": (1920, 1080),  # a screenshot: 27 x 48 = 1,296 tokens, 5,184 patches
 }
 
