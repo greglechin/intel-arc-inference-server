@@ -1,7 +1,8 @@
 // vis_flash_attn - the vision tower's attention on the matrix engine: the same function as vis_attn (softmax(q k^T /
-// sqrt(HD)) v over the patches of ONE frame, no mask, 16 heads of HD = 72), the same arguments, layout and grid
-// meaning, in the form of the prefill's pf_flash_attn. vis_attn stays as the reference this is checked against
-// (tools/probe/vision_pocl.py on the CPU through an emulation of the extensions used here, tests/runtime/
+// sqrt(HD)) v over the patches of ONE frame, no mask, 16 heads of HD = 72; Inkling's tower builds it with HD = 64 as
+// vis_flash_attn_hd64), the same arguments, layout and grid meaning, in the form of the prefill's pf_flash_attn.
+// vis_attn (vis_attn_hd64 for Inkling) stays as the reference this is checked against (tools/probe/vision_pocl.py and
+// tools/probe/inkling_vision_pocl.py on the CPU through an emulation of the extensions used here, tests/runtime/
 // vis_flash_attn_test.cc on the card).
 //
 // Work split. A sub-group (SIMD16) owns 8 * RB = 16 query rows of one head; a work-group is NSG = 4 sub-groups on
@@ -9,17 +10,17 @@
 // and those reads hit the L1. Q is read once into registers (RB x 5 operands). The head's keys are walked KT = 64 at
 // a time, so the softmax's reductions and the rescale of O (10 float8) are paid once a 64 keys. The binary uses the
 // 256 registers of -cl-intel-256-GRF-per-thread; ocloc reports no spill at RB = 2 with KT = 32 or 64, and spills 121
-// registers at RB = 3 and 212 at RB = 4 (KT = 32); HD = 64 spills none either. HD (the head size, a multiple of 8; 64
-// is one more build), RB, NSG and KT are defines; kernels::vision::kFlashQueries is 8 * RB * NSG. A sub-group wholly
-// past the frame's end does the same walk on zero rows and stores nothing (at most NSG - 1 of them in the last
+// registers at RB = 3 and 212 at RB = 4 (KT = 32); HD = 64 spills none either (RB = 3 spills 104 there). HD (the head
+// size, a multiple of 8), RB, NSG and KT are defines; kernels::vision::kFlashQueries is 8 * RB * NSG. A sub-group
+// wholly past the frame's end does the same walk on zero rows and stores nothing (at most NSG - 1 of them in the last
 // work-group of a head), so no sub-group leaves early.
 //
-// Operands. HD = 72 is 4.5 dim atoms of 16; the fifth atom is 8 dims and 8 zeros. Q, K and V are 2D block surfaces of
-// one head's plane, HD bf16 (144 bytes) wide, `seg0 + seg_len` rows high: the hardware reads zero for whatever lies
-// outside the surface, which gives the zero dims 72..79 and zero rows past the frame's end. vis_qkv writes only rows
-// below the frame's patch count, so the rows between the frame's end and rows_total are uninitialised memory that may
-// hold NaN, and they must never reach a DPAS (not even as P = 0 times a NaN): the surface's height is the frame's end
-// and nothing past it is read.
+// Operands. HD = 72 is 4.5 dim atoms of 16; the fifth atom is 8 dims and 8 zeros (HD = 64 is 4 whole atoms and has no
+// fifth). Q, K and V are 2D block surfaces of one head's plane, HD bf16 (144 bytes; 128 at HD = 64) wide, `seg0 +
+// seg_len` rows high: the hardware reads zero for whatever lies outside the surface, which gives the zero dims 72..79
+// and zero rows past the frame's end. vis_qkv writes only rows below the frame's patch count, so the rows between the
+// frame's end and rows_total are uninitialised memory that may hold NaN, and they must never reach a DPAS (not even as
+// P = 0 times a NaN): the surface's height is the frame's end and nothing past it is read.
 //   Q   A operand, 8 rows x 16 dims a read (16b_8r16x2c for two whole atoms, 16b_8r16x1c for the last)
 //   K^T B operand, lane = key, 16 keys x 16 dims a 32-bit transposed read
 //   V   B operand, 32 keys x 16 dims a VNNI read (the two halves of its 16 dwords are the PV DPAS's two key atoms)
