@@ -14,7 +14,7 @@
 
 namespace server {
 
-// The vision side: b70-serve's decodes and preprocesses an image on the host (src/vision) and encodes it with the vision
+// The vision side: b70-serve decodes and preprocesses an image on the host (src/vision) and encodes it with the vision
 // tower on the card; the tests' fake one makes features up.
 struct VisionIface {
   virtual ~VisionIface() = default;
@@ -32,8 +32,9 @@ struct VisionIface {
 
 struct ImagePrompt {
   std::vector<uint32_t> ids;    // each image's pad expanded to its tokens: what the engine prefills
-  // `ids` with each image's tokens replaced by an id from its digest (bit 31 set: outside every vocabulary) - what the
-  // prefix cache matches, so two prompts that differ only in an image never share a restore
+  // `ids` with each image's tokens replaced by ids from its digest (bit 31 set: outside every vocabulary; token j takes
+  // the digest's word j % 8, so an image of 8 tokens or more carries 248 of its bits) - what the prefix cache matches,
+  // in RAM and on disk, so two prompts that differ only in an image never share a restore
   std::vector<uint32_t> keys;
   std::shared_ptr<runtime::PromptMedia> media;
 };

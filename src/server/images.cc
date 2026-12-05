@@ -26,14 +26,15 @@ ImagePrompt expand_images(const std::vector<uint32_t>& ids, const std::vector<Vi
     }
     const VisionIface::Image& im = images[k++];
     const uint32_t rows = im.grid_h / merge, cols = im.grid_w / merge;
-    const uint32_t key = 0x80000000u | ((uint32_t(im.digest[0]) << 24 | uint32_t(im.digest[1]) << 16 |
-                                         uint32_t(im.digest[2]) << 8 | im.digest[3]) & 0x7fffffffu);
     m.rows.push_back({uint32_t(out.ids.size()), *im.features});
+    uint32_t j = 0;   // the image's token: its key is the digest's 32-bit word j % 8
     for (uint32_t t = 0; t < im.grid_t; ++t)
       for (uint32_t r = 0; r < rows; ++r)
-        for (uint32_t col = 0; col < cols; ++col) {
+        for (uint32_t col = 0; col < cols; ++col, ++j) {
+          const uint8_t* w = im.digest.data() + 4 * (j % 8);
           out.ids.push_back(pad);
-          out.keys.push_back(key);
+          out.keys.push_back(0x80000000u | ((uint32_t(w[0]) << 24 | uint32_t(w[1]) << 16 | uint32_t(w[2]) << 8 | w[3]) &
+                                            0x7fffffffu));
           m.pos.push_back({c + t, c + r, c + col});
           top = std::max({top, c + t, c + r, c + col});
         }
