@@ -5703,7 +5703,7 @@ set_tests_properties(inkling_vision_test PROPERTIES LABELS "vision;checkpoint" S
 # the sizes and the description, host only
 add_executable(inkling_vision_plan_test runtime/inkling_vision_plan_test.cc)
 target_include_directories(inkling_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(inkling_vision_plan_test PRIVATE b70_vision_tower b70_l0)
+target_link_libraries(inkling_vision_plan_test PRIVATE b70_vision_tower b70_vision b70_l0)
 add_test(NAME inkling_vision_plan_test COMMAND inkling_vision_plan_test)
 set_tests_properties(inkling_vision_plan_test PROPERTIES LABELS vision)
 # ==== Inkling 2 Mini's vision tower ==== (end) ====
