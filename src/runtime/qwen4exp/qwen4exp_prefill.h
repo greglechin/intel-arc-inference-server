@@ -361,8 +361,9 @@ bool q4_project_wide(TapDrafter& d, prefill::Context& cx, prefill::KernelCache& 
                      const model::Qwen4ExpDesc& card, uint32_t max_len, uint32_t rows, const void* taps, uint32_t pos,
                      uint32_t n);
 
-// A chunk's images (qwen4exp_media.h; Qwen4-35B-A3B's shape set, whose _MR binaries read it - every chunk of that set
-// carries one, a text chunk's with the index as positions; every other set none): host memory the device reads.
+// A chunk's images (qwen4exp_media.h; a shape set with M-RoPE - Flash-Next's, Qwen4-35B-A3B's - whose _MR binaries read
+// it: every chunk of that set carries one, a text chunk's with the index as positions; every other set none): host
+// memory the device reads.
 // `pos3`: u32 [pos % kMediaBlock + C][3], (t, h, w) of tokens pos - pos % kMediaBlock .. pos + C - 1 (the attention
 // prep's rows and the indexer's group start before the chunk); `rows`: bf16 [C][hidden] with the chunk's row r at r,
 // valid in the chunk rows `runs` name ({first, count}, ascending): after the embedding gather the walk copies them over x.
@@ -438,7 +439,7 @@ struct Q4PfChunk {
   const Q4PfTaps* taps = nullptr;      // the drafter's taps of the chunk, or null
   const void* ple_stage = nullptr;     // --n-gram-location ssd (device 0): the chunk's staged PLE rows
   uint32_t rows = 0;                   // the walk's rows (prefill_chunk's `rows`; 0: the scratch's)
-  const Q4PfMedia* media = nullptr;    // the chunk's images (every chunk of a Qwen4-35B-A3B set's)
+  const Q4PfMedia* media = nullptr;    // the chunk's images (every chunk of a set with M-RoPE)
   // a pass of several requests' runs in place of one chunk (prefill_pass' rules on this device's layers): pos / C /
   // ctl / ids / mtp / ple_stage / taps are then the pass's (C its rows, ctl its Control, ids from its first row) or the
   // runs' own, media the runs' own; empty: a chunk

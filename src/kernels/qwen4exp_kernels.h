@@ -92,7 +92,8 @@ struct Q4Shapes {
   unsigned dense = 0;   // a dense model's intermediate_size (experts, top_k, inter 0); 0 on a MoE set
   bool gate_silu = false;   // the GDN output gate: silu (prep_gated_head / pf_gated_head _OB), else sigmoid (_SIG)
   // the target's attention and indexer preps take three rotary positions a token (M-RoPE: mrope.h, a request's images):
-  // their binaries are the _MR twins (mr_tag). Only a set no other model shares the attention binaries of can have it.
+  // their binaries are the _MR twins (mr_tag); Flash-Next's plain binaries stay built beside them for the kernel
+  // tests. The dense set (q4d) is built without them.
   bool mrope = false;
   // q4_moe's / q4_moe_union's in-work-group K splits (UP_KS / DN_KS: src/kernels/CMakeLists.txt's add_q4_shape_set)
   unsigned moe_up_ks = kUpKs, moe_dn_ks = kDnKs;
@@ -107,7 +108,8 @@ struct Q4Shapes {
   constexpr unsigned slots() const { return top_k + 1; }
 };
 inline constexpr Q4Shapes kFlashNext{"qwen3.8-flash-next", kHidden, kHc, kHcLow, kQHeads, kKvHeads, kHd, 16, kGdnHeads,
-                                     kIdxHeads, kIdxDim, kExperts, kTopK, kInter, kPleHeads, kPleDim, kVocab};
+                                     kIdxHeads, kIdxDim, kExperts, kTopK, kInter, kPleHeads, kPleDim, kVocab, 0, false,
+                                     true};
 // q4d: the dense Qwen4 (model_type qwen4; the widths a guess at Qwen4-27B - Qwen3.8-27B's hidden 5120, attention
 // 24 / 4, GDN 16 / 48, intermediate 17408 - with the class's 16 x 256 indexer and 4 / 320 hyper-connections), no PLE,
 // the silu output gate (tools/quantize/qwen4exp/shapes/q4d.config.json).
@@ -165,6 +167,12 @@ inline std::string qsa_tag(const Q4Shapes& s) {
 // pf_attn_prep.cl / q4_qsa.cl at -DMROPE; the prompt pass's also MROPE_ROWS). The MTP head's own writers (attn_prep _S1,
 // the _KVO prompt writer, the indexer's prompt-pass prep) stay at index positions and carry no tag.
 inline std::string mr_tag(const Q4Shapes& s) { return s.mrope ? "_MR" : ""; }
+// `s` without M-RoPE: the plain binaries Flash-Next's block builds beside its twins, for the kernel tests and probes
+// that run a prep without the rotary positions an _MR binary takes.
+inline constexpr Q4Shapes without_mrope(Q4Shapes s) {
+  s.mrope = false;
+  return s;
+}
 // The other sources' tags (src/kernels/CMakeLists.txt's add_q4_shape_set): q4_hc / q4_mtp / the HC fin "_D<hidden>"
 // (+ "L<low rank>" off 320), q4_ple / q4_pf_ple "_D<hidden>P<heads>x<dim>", the decode attention "_Q<q>KV<kv>" - each ""
 // at Flash-Next's shapes.
