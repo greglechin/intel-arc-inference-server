@@ -343,8 +343,9 @@ struct InklingTower::Device {
     uint16_t* feat = sp(sl.out);
     uint16_t* pin = sp(sl.pin);
 
-    // the class token's row, then patch embed + position embed -> the residual stream's rows 1 .. n
-    io.copy(x, cls.data(), size_t(H) * 2);
+    // the class token's row, then patch embed + position embed -> rows 1 .. n of xn; ln_pre normalises them into the
+    // residual stream x (the norm kernel reads and writes through restrict pointers, so it never runs in place)
+    io.copy(xn, cls.data(), size_t(H) * 2);
     stage.resize(size_t(std::min(ch, n)) * s.pdk);
     for (uint32_t r0 = 0; r0 < n; r0 += ch) {
       const uint32_t r = std::min(ch, n - r0);
@@ -357,10 +358,10 @@ struct InklingTower::Device {
       io.copy(pin, stage.data(), size_t(r) * s.pdk * 2);
       gemm(pin, s.pdk, r, s.pdk, wt(wl.embed_w), s.n_h);
       cx.launch(kc("vis_embed_pos_halfpix", "vis_embed_pos"), r, 1, 1,
-                {PtrArg(cbuf()), arg_val(s.n_h), PtrArg(wt(wl.zero)), PtrArg(wt(wl.pos)), PtrArg(x), arg_val(r0),
+                {PtrArg(cbuf()), arg_val(s.n_h), PtrArg(wt(wl.zero)), PtrArg(wt(wl.pos)), PtrArg(xn), arg_val(r0),
                  arg_val(h), arg_val(w_)});
     }
-    norm(x, x, wl.lnp_w, wl.lnp_b, seq);
+    norm(xn, x, wl.lnp_w, wl.lnp_b, seq);
 
     const float scale_log2 = float(1.0 / std::sqrt(double(d.head_dim)) * 1.4426950408889634);
     for (uint32_t l = 0; l < d.depth; ++l) {

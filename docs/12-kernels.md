@@ -1687,7 +1687,8 @@ One block is the Qwen block's table with those substitutions: `vis_ln_1024` (ln_
 one `vis_attn_hd64` launch for the whole image, the out_proj GEMM and `vis_epi_resid_scaled`, `vis_ln_1024` (ln_2), the
 c_fc GEMM and `vis_epi_gelu_erf`, the c_proj GEMM and `vis_epi_resid_scaled`. Before block 0 the patch embed GEMM (its
 input staged with each 1,200-value row padded to 1,216) and `vis_embed_pos_halfpix` fill rows 1 .. n, the host puts
-`bf16(class_embedding + cls_position_embedding)` in row 0, and `vis_ln_1024` (`ln_pre`) runs in place over all n + 1 rows.
+`bf16(class_embedding + cls_position_embedding)` in row 0 (all of this in the norm output's buffer), and `vis_ln_1024`
+(`ln_pre`) normalises the n + 1 rows into the residual stream.
 Rounding is the Qwen tower's: a Linear's output is `bf16(C + bias)` from the fp32 sums, a layer-scaled branch is rounded
 once more (`bf16(gamma * h)`, torch's bf16 product) before it is added to the residual, and the LayerNorm and GELU round
 once. A 1,920 x 1,080 image is 5,185 rows, 3 GEMM chunks, 27 launches a block.
@@ -1708,11 +1709,11 @@ image: x 4.1).
 
 ### How this was checked
 
-- `tools/oracle/inkling2_vision_ref.py` runs transformers' `Inkling2VisionModel` on four cases (synthetic pictures of 130 x 70,
-  400 x 80, 80 x 360 and 1,920 x 1,080 pixels through the checkpoint's image processor: 8, 20, 18 and 1,296 tokens) in bf16
-  (the rotary table stays fp32, as in a model loaded in bf16) and in fp32, and writes the patches, the block-0 input, blocks
-  0 and 22 and the projected features. The bf16 run's mean row cosine to the fp32 run: 0.99985, 0.99911, 0.99972 and
-  0.99781 (1,920 x 1,080; minimum row 0.928): the yardstick for the card's.
+- `tools/oracle/inkling2_vision_ref.py` runs transformers' `Inkling2VisionModel` on five cases (synthetic pictures of 130 x 70,
+  400 x 80, 80 x 360, 400 x 320 and 1,920 x 1,080 pixels through the checkpoint's image processor: 8, 20, 18, 80 and 1,296
+  tokens) in bf16 (the rotary table stays fp32, as in a model loaded in bf16) and in fp32, and writes the patches, the
+  block-0 input, blocks 0 and 22 and the projected features. The bf16 run's mean row cosine to the fp32 run: 0.99985,
+  0.99911, 0.99972, 0.99934 and 0.99781 (1,920 x 1,080; minimum row 0.928): the yardstick for the card's.
 - `tools/probe/inkling_vision_pocl.py run` builds each source with the `-D` defines of `src/kernels/vision/CMakeLists.txt` on
   PoCL and runs it on the oracle's real activations (block 0's and the projector's weights) against transformers' own
   step, as `vision_pocl.py` does for the Qwen tower. Elements that are not bit-equal are one bf16 ulp apart (attention:
@@ -1735,7 +1736,11 @@ image: x 4.1).
   (q, k, v stacked, K padded to 1,216), the class row, the GEMMs in row chunks, the projector reading from row 1 - with
   these kernels and numpy sums standing in for `pf_gemm`. Mean row cosine of the projected features from the fp32 run,
   ours (the bf16 oracle's): 0.99980 (0.99985) on the 8-token grid, 0.99965 (0.99911) on 20 tokens, 0.99982 (0.99972) on
-  18: as close to the fp32 run as the reference's own bf16 run, and closer on the two grids with enough rows to average.
+  18, 0.99892 (0.99934) on 80 tokens (321 rows, two 256-row chunks: bit-identical to one chunk). The error of a row is
+  heavy-tailed: in the final hidden rows of that last grid one row is 0.885 from the fp32 run in ours and 0.983 in the
+  oracle's, a third of the gap of the mean over the rows (1.0e-3 in ours, 7.9e-4 in the oracle's); without it ours is
+  6.4e-4 and the oracle's 7.4e-4. So the card test's bar on the mean is twice the oracle's own gap (plus 1e-4), and the
+  minimum row is printed, not gated.
 - `tests/runtime/inkling_vision_plan_test.cc` (host only) pins the allocation sizes and `cli::InklingVisionSide::planned_bytes`;
   `tests/runtime/inkling_vision_test.cc` runs the tower on the card against the oracle's cases with the bars in its header.
   The card's own answer, and the time of an encode, are not in this document until that test has run on one.
