@@ -27,7 +27,10 @@ pf_gemm, and prints the gap to the oracle's bf16 and fp32 runs that tests/runtim
 
        docker run --rm -v <repo>:/repo:ro -v <oracle dir>:/oracle:ro -v <visual.safetensors dir>:/w:ro vis-pocl \
            python3 /repo/tools/probe/vision_pocl.py tower --repo /repo --oracle /oracle --weights /w/visual.safetensors \
-           [--cases small,tall] [--chunk 2048]
+           [--cases small,tall] [--chunk 2048] [--attn vis_attn]
+
+(the walk launches vis_flash_attn, with NaN in the q, k, v rows no patch wrote; `--attn vis_attn` walks the reference
+attention instead)
 
 `run` builds every source with the same options and -D defines as src/kernels/vision/CMakeLists.txt gives its
 binary (the defines are read from that file; -cl-intel-256-GRF-per-thread is ocloc's and is left out), launches it
