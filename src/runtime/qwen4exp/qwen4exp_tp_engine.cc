@@ -23,6 +23,7 @@
 #include "model/qwen4exp.h"
 #include "runtime/prefill/profile.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_tp_card.h"
 
@@ -454,6 +455,7 @@ void Qwen4ExpTpEngine::reset() {
   for (auto& c : q().cards) {
     c->buffers.zero(c->imm, q().kv_end);
     c->zero_own();   // the crossings' landings and counters, the state words, the draft Control
+    c->ctl->rope_shift = q().media ? q().media->shift : 0;   // the request's images outlive a reset
   }
   if (q().cpu) q().cpu->reset();
   if (pool_) {   // its pages back, each zeroed below the positions it wrote (before another request can take it)
@@ -597,8 +599,31 @@ void Qwen4ExpTpEngine::step_plain() {
     submit(&*q().cards[0]->step, &*q().cards[1]->step);
 }
 
+l0::Context& Qwen4ExpTpEngine::context(uint32_t card) const { return q().cards.at(card)->ctx; }
+
+void Qwen4ExpTpEngine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (!m && !kernels::qwen4exp::shapes(model_.desc).mrope) return;
+  if (!kernels::qwen4exp::shapes(model_.desc).mrope)
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::set_media: " + model_.desc.name + " takes no images");
+  claim();
+  if (m) check_media(*m, model_.desc.hidden);
+  const std::lock_guard running(run_mu_);   // another request's lists are not on the cards
+  for (uint32_t r = 0; r < 2; ++r) {
+    Card& c = *q().cards[r];
+    if (c.pending && !c.fence.wait_for(uint64_t(opt_.timeout_ms) * 1000000ull))
+      throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine::set_media: card " + std::to_string(r) +
+                               "'s last step is still running after " + std::to_string(opt_.timeout_ms) + " ms");
+    c.pending = false;
+  }
+  q().media = std::move(m);
+  for (auto& c : q().cards) c->ctl->rope_shift = q().media ? q().media->shift : 0;
+}
+
 void Qwen4ExpTpEngine::ingest(const std::vector<uint32_t>& ids) {
   claim();
+  // a step ropes its token at pos + shift and takes the table's row: a request's image tokens go through prefill()
+  if (!media_decodable(q().media.get(), pos(), pos() + uint32_t(ids.size()), model_.desc.hidden))
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::ingest: this request's image tokens go through prefill()");
   for (uint32_t id : ids) {
     for (auto& c : q().cards) c->ctl->n_active = 1;
     set_token(id);
@@ -1387,8 +1412,6 @@ struct Rebind {
   }
 };
 }  // namespace
-
-l0::Context& Qwen4ExpTpEngine::context() const { return q().cards[0]->ctx; }
 
 void Qwen4ExpTpEngine::build_rows() {
   const model::Qwen4ExpDesc& d = model_.desc;

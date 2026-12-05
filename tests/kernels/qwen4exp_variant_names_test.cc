@@ -57,7 +57,7 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
         if (d.has_ple()) b.insert(kq::pf_ple_gather_variant(true, C, true, sh));   // --n-gram-location ssd
       }
     }
-  add(kq::pf_int8_variants(d));
+  add(kq::pf_int8_variants(d, sh));
   if (d.experts)
     for (bool table : {false, true})   // the int8 walk's W4A8 gate||up
       b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * d.moe_inter) + (table ? "_TBL" : ""));
@@ -115,7 +115,7 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
   }
   for (bool ple_bf16 : {false, true})
     for (unsigned C : {kq::kPfC, kq::kPfCWide}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
-  add(kq::pf_int8_variants(model::q4_tp_card(d, 0)));
+  add(kq::pf_int8_variants(model::q4_tp_card(d, 0), sh));
   for (bool table : {false, true})   // the int8 walk's W4A8 gate||up at the card's half
     b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * kq::tp_inter(sh)) + (table ? "_TBL" : ""));
   return b;
@@ -243,7 +243,7 @@ int main(int argc, char** argv) {
   CHECK(kq::shapes_of(d) == &kq::kFlashNext && kq::qsa_variant(1) == "q4_qsa_M1_T512_W1024_I4H");
   // The shape sets' indexer names: the heads, and the dim off 128.
   CHECK(kq::qsa_variant(1, false, kq::kQwen4Dense) == "q4_qsa_M1_T512_W1024_H16D256_I4H" &&
-        kq::qsa_variant(1, false, kq::kQwen4Moe) == "q4_qsa_M1_T512_W1024_I4H");
+        kq::qsa_variant(1, false, kq::kQwen4Moe) == "q4_qsa_M1_T512_W1024_MR_I4H");
   // The GDN gated head by the set's output gate: Flash-Next's sigmoid builds (_SIG), a silu set Qwen3.8's.
   {
     kq::Q4Shapes silu = kq::kFlashNext;

@@ -17,6 +17,7 @@
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 // Qwen3.8-Flash-Next's prefill - one chunk of at most kPfC positions (or kPfCWide, the
@@ -360,6 +361,17 @@ bool q4_project_wide(TapDrafter& d, prefill::Context& cx, prefill::KernelCache& 
                      const model::Qwen4ExpDesc& card, uint32_t max_len, uint32_t rows, const void* taps, uint32_t pos,
                      uint32_t n);
 
+// A chunk's images (qwen4exp_media.h; Qwen4-35B-A3B's shape set, whose _MR binaries read it - every chunk of that set
+// carries one, a text chunk's with the index as positions; every other set none): host memory the device reads.
+// `pos3`: u32 [pos % kMediaBlock + C][3], (t, h, w) of tokens pos - pos % kMediaBlock .. pos + C - 1 (the attention
+// prep's rows and the indexer's group start before the chunk); `rows`: bf16 [C][hidden] with the chunk's row r at r,
+// valid in the chunk rows `runs` name ({first, count}, ascending): after the embedding gather the walk copies them over x.
+struct Q4PfMedia {
+  const uint32_t* pos3 = nullptr;
+  const uint16_t* rows = nullptr;
+  std::span<const std::array<uint32_t, 2>> runs;
+};
+
 // ONE chunk at absolute position `pos`, C rows, through device `part.device`'s layers. The caller has written the ids
 // into `ids` (the chunk's slot of s.ids), set `ctl` - this chunk's Control for this device, host memory, a copy of the
 // device's with pos = pos, n_active = C (the HC, the prep, the indexer, the PLE kernels read both) - and - device 1 of
@@ -376,7 +388,7 @@ void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefi
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, bool two_cards, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring = nullptr, const Q4PfTaps* taps = nullptr,
-                   const void* ple_stage = nullptr, uint32_t rows = 0);
+                   const void* ple_stage = nullptr, uint32_t rows = 0, const Q4PfMedia* media = nullptr);
 
 // One request's piece of a pass (prefill_pass): C rows at its position pos, rows [row0, row0 + C) of the pass.
 struct Q4PfRun {
@@ -387,6 +399,7 @@ struct Q4PfRun {
   const void* ple_stage = nullptr;           // --n-gram-location ssd: its staged PLE q rows, or null
   const Qwen4ExpMtpPrefill* mtp = nullptr;   // its MTP head's pass (every run or none), or null
   const Q4PfTaps* taps = nullptr;            // the drafter's taps of its rows (r0 from its first row), or null
+  const Q4PfMedia* media = nullptr;          // its images: pos3 / rows from its own first row (every run's or none's)
 };
 // Several requests' prompt pieces in ONE pass on one device holding every layer: the embedding, the hyper-connections,
 // every linear, the router and the MoE once over the pass's rows; per run, in order, what reads or writes a request's
@@ -425,9 +438,10 @@ struct Q4PfChunk {
   const Q4PfTaps* taps = nullptr;      // the drafter's taps of the chunk, or null
   const void* ple_stage = nullptr;     // --n-gram-location ssd (device 0): the chunk's staged PLE rows
   uint32_t rows = 0;                   // the walk's rows (prefill_chunk's `rows`; 0: the scratch's)
+  const Q4PfMedia* media = nullptr;    // the chunk's images (every chunk of a Qwen4-35B-A3B set's)
   // a pass of several requests' runs in place of one chunk (prefill_pass' rules on this device's layers): pos / C /
   // ctl / ids / mtp / ple_stage / taps are then the pass's (C its rows, ctl its Control, ids from its first row) or the
-  // runs' own; empty: a chunk
+  // runs' own, media the runs' own; empty: a chunk
   std::span<const Q4PfRun> runs = {};
 };
 // `n` (1 or 2) consecutive chunks on one device of two (`--parallel pp`), a layer at a time - chunk A's
@@ -469,6 +483,7 @@ struct Q4TpChunk {
   const Q4PfTaps* taps = nullptr;            // the drafter's taps of the chunk (card 1 beside the drafter), or null
   const void* ple_stage = nullptr;           // --n-gram-location ssd: the chunk's staged PLE rows (both cards read them)
   bool rsplit = false;                       // the gated residuals split by rows (Q4TpPrefill::x; the whole set's)
+  const Q4PfMedia* media = nullptr;          // the chunk's images (both cards read it: each gathers the embedding)
   // a pass of several requests' runs in place of one chunk (Q4TpChunk's fields then the pass's or the runs' own, as
   // Q4PfChunk::runs; no row split): each run's state on its own buffers (Q4PfRun::b, this card's)
   std::span<const Q4PfRun> runs = {};
