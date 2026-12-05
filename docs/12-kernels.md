@@ -1677,8 +1677,15 @@ about
   fp32
   peak (256 EUs x 16 lanes x 2.8 GHz = 11.5 x 10^12 a second) 10 ms, the `exp2` at a quarter rate 4 ms. Not overlapped
   that is 33 ms, at half the peak 70 ms: 0.03-0.07 s a screenshot against `vis_attn`'s 0.28-0.46 s (4-10 times less),
-  0.08-0.18 s at 8,160 patches. **Not measured: no card has run it.** `tests/runtime/vis_flash_attn_test.cc` prints both
-  kernels' time at 5,040 and 8,160 patches.
+  0.08-0.18 s at 8,160 patches. Measured on the card (`tests/runtime/vis_flash_attn_test.cc`, one layer's attention
+  over 16 heads, host-timed launch to wait, best of 5): 5,040 patches 2.66 ms against `vis_attn`'s 11.90 ms (4.5x), so
+  0.072 s an image over 27 layers against 0.32 s; 8,160 patches 7.56 ms against 30.74 ms (4.1x), 0.20 s against
+  0.83 s.
+- On the card it is the algorithm's own rounding: on the test's seeded inputs (q, k of sigma 1.5, scores of sigma
+  2.25, a peaked softmax) it is 5-9 bf16 ulps from fp32 attention at the worst element and 0.16-0.28 on average
+  (67-84% bit-equal), where the same walk computed in double with the weights rounded to bf16 is 5-11 and 0.22-0.27
+  (numpy, the same input distribution): rounding the weights costs that much on peaked softmaxes, and the real
+  activations below are milder. The test judges the kernel against that walk.
 
 ### How these were checked
 
@@ -1813,11 +1820,11 @@ What the surfaces need, checked against `InklingTower`'s buffers:
   and no recompile warning. Control, the same source with `-DRB=3`: a warning "spilled around 104" and `spill_size:
   6656`, so the check does see a spill. HD = 64 needs 4 dim atoms of Q and O where HD = 72 needs 5, so it has room.
 
-Derived cost (not measured: no card has run it): the 9.9 x 10^9 pairs of a 5,185-row image, 256 matrix-engine FLOP a
-pair (four dim atoms, twice, an FMA as 2): 2.5 TFLOP, 14 ms at the 183 TFLOP/s peak; about ten fp32 vector operations a
-pair at 11.5 x 10^12 a second, 9 ms; the `exp2` at a quarter rate, 3 ms. Not overlapped 26 ms, at half the peak about
-50 ms, against `vis_attn_hd64`'s 0.22-0.37 s above. `tests/runtime/vis_flash_attn_test.cc` prints both kernels' time at
-5,185 rows.
+Derived cost: the 9.9 x 10^9 pairs of a 5,185-row image, 256 matrix-engine FLOP a pair (four dim atoms, twice, an
+FMA as 2): 2.5 TFLOP, 14 ms at the 183 TFLOP/s peak; about ten fp32 vector operations a pair at 11.5 x 10^12 a second,
+9 ms; the `exp2` at a quarter rate, 3 ms. Not overlapped 26 ms, at half the peak about 50 ms. Measured on the card
+(`tests/runtime/vis_flash_attn_test.cc`, one layer, best of 5): 2.02 ms against `vis_attn_hd64`'s 8.75 ms at 5,185 rows
+(4.3x), 46 ms an image over 23 layers against 0.20 s.
 
 ### How this was checked
 
