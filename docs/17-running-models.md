@@ -173,8 +173,10 @@ line. Without the flag nothing changes: no thread, no file, no check.
   it the space you can spare; `auto` takes half of the filesystem's free space at the start. The RAM tier sets how much
   of a session comes back at once: size `--prefix-cache-gb` for the longest session you want restored whole.
 - **What survives a restart.** Every entry whose file was complete, as long as the model (the snapshot path, so the
-  revision), `--kv-cache`, the drafter and `--prefill-backend` are the ones that wrote it. A server started with another
-  of them reads and writes another subdirectory of `DIR` and never uses these files. A file that is damaged, truncated
+  revision), `--kv-cache`, the drafter, `--prefill-backend` and the build (the executable and every compiled kernel,
+  byte for byte) are the ones that wrote it. A server started with another of them reads and writes another
+  subdirectory of `DIR` and never uses these files, so neither an upgrade nor a settings change needs a cleanup: the
+  files no server reads any more age out under the cap. A file that is damaged, truncated
   or not complete is deleted at the start or when it is first read, and costs one earlier restore point. The write is to
   a temporary name, synced and renamed, so killing the server leaves no half file. Stop the server with `SIGTERM` to let
   it finish the writes it has queued (at most 64 entries and 2 GiB).

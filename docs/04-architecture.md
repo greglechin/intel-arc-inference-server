@@ -483,9 +483,10 @@ payload is the state (with the head image) and the KV in the layout `save_kv` wr
 
 The namespace is a hash of everything that makes the bytes valid: the model as the server resolved it (a Hugging Face
 repo id becomes the snapshot path, which names the revision) with `--prefill-backend` and `--layers` when given, the
-KV form and drafter that root the hash chain, the state, KV-block and head sizes, the block length and the file
-format's version. Another model, another `--kv-cache`, another drafter or another build whose sizes differ reads and
-writes another directory; nothing of it is ever read as this server's.
+build (a checksum of the executable and every compiled kernel, byte for byte), the KV form and drafter that root the
+hash chain, the state, KV-block and head sizes, the block length and the file format's version. Another model, another
+`--kv-cache`, another drafter or another build reads and writes another directory; nothing of it is ever read as this
+server's, so an upgrade needs no cleanup.
 
 At start the tier reads the headers of its namespace (not the payloads) and rebuilds the tree: every file becomes an
 entry with no RAM behind it, hung under its parent by id; a file with no parent, a header that fails its checks or a

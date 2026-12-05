@@ -4,6 +4,7 @@
 // over runtime::PipelineEngine, the Qwen-family model split over two B70s
 // (cli/pipeline_serve.h has what it serves and refuses); with --parallel tp over runtime::TpEngine, Qwen3.8
 // with every layer split over two B70s.
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -2416,6 +2417,23 @@ int run(int argc, char** argv) {
     options.prefix_disk.model = std::filesystem::weakly_canonical(loader::resolve_snapshot(path)).string();
     if (f.prefill_backend.given) options.prefix_disk.model += " prefill-backend " + f.prefill_backend.value;
     if (f.layers.given) options.prefix_disk.model += " layers " + f.layers.value;
+    // The build: this executable and every compiled kernel, byte for byte. Another build may compute other numbers for
+    // the same ids, so its entries go to a namespace of their own and an upgrade needs no cleanup: this build's files
+    // age out under the cap.
+    std::vector<std::filesystem::path> parts;
+    for (const auto& e : std::filesystem::directory_iterator(kernels::kernel_dir()))
+      if (e.path().extension() == ".bin") parts.push_back(e.path());
+    std::ranges::sort(parts);
+    parts.insert(parts.begin(), std::filesystem::read_symlink("/proc/self/exe"));
+    uint64_t build = 0;
+    std::vector<char> bytes;
+    for (const auto& p : parts) {
+      const std::string name = p.filename().string();
+      bytes.resize(std::filesystem::file_size(p));
+      std::ifstream(p, std::ios::binary).read(bytes.data(), std::streamsize(bytes.size()));
+      build = server::disk_checksum(bytes.data(), bytes.size(), server::disk_checksum(name.data(), name.size(), build));
+    }
+    options.prefix_disk.model += std::format(" build {:016x}", build);
   }
   std::string spec_arg = cli::parse_spec(f.spec);
   uint32_t spec_max = f.spec_max.value;
