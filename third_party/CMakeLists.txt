@@ -16,3 +16,6 @@ target_compile_options(b70_third_party_minja INTERFACE $<$<CXX_COMPILER_ID:GNU>:
 add_library(b70_third_party_httplib INTERFACE)
 target_include_directories(b70_third_party_httplib SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/httplib)
 target_link_libraries(b70_third_party_httplib INTERFACE pthread)
+
+add_library(b70_third_party_stb INTERFACE)
+target_include_directories(b70_third_party_stb SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
