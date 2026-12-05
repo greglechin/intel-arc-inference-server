@@ -696,10 +696,11 @@ inline size_t df_staging_bytes(uint32_t hidden, uint32_t taps, uint32_t window) 
 // state, ring; the PLE layer: + the PLE state).
 std::vector<size_t> pp_layer_bytes(const model::Qwen4ExpDesc& d, uint32_t max_len);
 // dev0_fixed = the embedding + the RoPE table + control; dev1_fixed = the final mixer + lm_head (+ the MTP
-// head, or the DFlash drafter with `dflash`) + the RoPE table + control - then runtime::pp_balance.
+// head, or the DFlash drafter with `dflash`) + the RoPE table + control - then runtime::pp_balance. `dev0_extra`: bytes
+// device 0 holds beside them (the vision tower, less_vision's), so the balance moves layers to device 1.
 PpBalance pp_split(const model::Qwen4ExpDesc& d, uint32_t max_len, bool int8_head, bool mtp, bool prefill = false,
                    const model::DFlashDesc* dflash = nullptr,
-                   loader::DraftFormat df_format = loader::DraftFormat::Int8);
+                   loader::DraftFormat df_format = loader::DraftFormat::Int8, size_t dev0_extra = 0);
 
 // --- the planner ---------------------------------------------------------------------------------------
 // One device's plan in memory_line()'s components: model = weights + RoPE; kv = KV + indexer keys + tails;
@@ -722,6 +723,15 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
                              bool int8_head, bool mtp, bool debug_tap = false, bool prefill = false,
                              uint32_t pf_rows = kPfC, const model::DFlashDesc* dflash = nullptr,
                              loader::DraftFormat df_format = loader::DraftFormat::Int8);
+// The capacities to plan against when device 0 also runs the vision tower (Qwen4-35B-A3B's images): its weights and
+// scratch, `vision_bytes`, come off device 0 before anything else is placed - the embedding's device, so one card, pp's
+// first card, tp's card 0 and each replica copy's own card - and the KV, the expert cache and the prompt scratch share
+// what is left. Passed wherever the planner takes device_bytes (plan fits, layers_that_fit, max_len_that_fits,
+// expert_budget, tp_expert_budget, require_fits): every pass (l0, l0-int8), KV form and mode sees the same capacity.
+inline std::array<size_t, kPpDevices> less_vision(std::array<size_t, kPpDevices> device_bytes, size_t vision_bytes) {
+  device_bytes[0] -= std::min(device_bytes[0], vision_bytes);
+  return device_bytes;
+}
 // Whether every device's plan + reserve fits its capacity.
 bool fits(const std::vector<DevicePlan>& p, const std::array<size_t, kPpDevices>& device_bytes, size_t reserve);
 // `--layers auto`: the largest N in [min_layers(d), d.layers] whose truncated model (layers [0, N), the final
