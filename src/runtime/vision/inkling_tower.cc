@@ -376,7 +376,8 @@ struct InklingTower::Device {
       }
       // the whole image is one segment, the class token first; the attention's output goes to xn: the norm output was
       // consumed by the qkv GEMMs above
-      cx.launch(kc("vis_attn_hd64", "vis_attn_hd"), (seq + kv::kAttnQueries - 1) / kv::kAttnQueries, d.heads, 1,
+      cx.launch(kc("vis_flash_attn_hd64", "vis_flash_attn"), (seq + kv::kFlashQueries - 1) / kv::kFlashQueries,
+                d.heads, 1,
                 {PtrArg(qkv), PtrArg(xn), arg_val(0u), arg_val(seq), arg_val(sl.rows_cap), arg_val(scale_log2)});
       for (uint32_t r0 = 0; r0 < seq; r0 += ch) {
         const uint32_t r = std::min(ch, seq - r0);
