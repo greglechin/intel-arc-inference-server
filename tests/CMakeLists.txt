@@ -4651,6 +4651,14 @@ if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AN
   add_test(NAME qwen4exp_media_test COMMAND qwen4exp_media_test "${B70_QWEN4_MOE_SNAPSHOT}"
     ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
   set_tests_properties(qwen4exp_media_test PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  # Qwen3.8-Flash-Next's: its export (B70_Q4EXP_SNAPSHOT), the whole model on pp and tp (a load of about 80 s each),
+  # and 18 layers on one card, pp and tp with the int8 KV cache and the int8 prompt pass (the _KV8 and _I8S twins).
+  add_test(NAME qwen4exp_media_flash_next_test COMMAND qwen4exp_media_test "${B70_Q4EXP_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids pp tp)
+  add_test(NAME qwen4exp_media_flash_next_layers_test COMMAND qwen4exp_media_test "${B70_Q4EXP_SNAPSHOT}"
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids one pp tp kv8 l0-int8 --layers 18)
+  set_tests_properties(qwen4exp_media_flash_next_test qwen4exp_media_flash_next_layers_test
+    PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   # the same on two cards (pp, tp), and two requests a drafter session each (one card, pp, tp: each bitwise itself
   # alone in ids and drafts, tests/runtime/qwen4exp_dflash_seqs_test.cc)
   if(B70_TP)
