@@ -5702,6 +5702,14 @@ target_include_directories(image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SO
 target_link_libraries(image_test PRIVATE b70_vision)
 add_test(NAME image_test COMMAND image_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
 
+# host: Inkling 2 Mini's image preprocessing (src/vision/inkling_image.h) against transformers' Inkling2ImageProcessor, from
+# the fixtures tools/oracle/inkling2_image_fixtures.py wrote (its inputs are image_test's, plus Inkling's own pictures).
+add_executable(inkling_image_test vision/inkling_image_test.cc)
+target_include_directories(inkling_image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling_image_test PRIVATE b70_vision)
+add_test(NAME inkling_image_test COMMAND inkling_image_test ${CMAKE_SOURCE_DIR}/tests/vision/inkling_fixtures
+         ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+
 # ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
 # The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
 # $B70_DATA/oracle-out/qwen4-vision (tools/oracle/qwen4_vision_ref.py writes them) and the export's snapshot. SKIP 77
@@ -5730,3 +5738,24 @@ add_test(NAME qwen_vision_plan_test COMMAND qwen_vision_plan_test
   ${CMAKE_CURRENT_SOURCE_DIR}/model/dflash/qwen38_dflash2_config.json)
 set_tests_properties(qwen_vision_plan_test PROPERTIES LABELS vision)
 # ==== Qwen4-35B-A3B's vision tower ==== (end) ====
+
+# ==== Inkling 2 Mini's vision tower (label vision) ==== (begin) ====
+# The tower on the card against transformers' Inkling2VisionModel on the CPU: the oracle's cases under
+# $B70_DATA/oracle-out/inkling2-vision (tools/oracle/inkling2_vision_ref.py writes them) and the Inkling 2 Mini
+# snapshot.
+# SKIP 77 without a card, the snapshot (B70_INKLING_SNAPSHOT) or the cases.
+add_executable(inkling_vision_test runtime/inkling_vision_test.cc)
+target_include_directories(inkling_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling_vision_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(inkling_vision_test)
+add_dependencies(inkling_vision_test ${B70_VISION_KERNELS} kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4
+  kernel_pf_gemm_small_A4_B2_S4)
+add_test(NAME inkling_vision_test COMMAND inkling_vision_test "${B70_INKLING_SNAPSHOT}" ${B70_ORACLE}/inkling2-vision)
+set_tests_properties(inkling_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# the sizes and the description, host only
+add_executable(inkling_vision_plan_test runtime/inkling_vision_plan_test.cc)
+target_include_directories(inkling_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling_vision_plan_test PRIVATE b70_vision_tower b70_vision b70_l0)
+add_test(NAME inkling_vision_plan_test COMMAND inkling_vision_plan_test)
+set_tests_properties(inkling_vision_plan_test PROPERTIES LABELS vision)
+# ==== Inkling 2 Mini's vision tower ==== (end) ====

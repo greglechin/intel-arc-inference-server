@@ -5,6 +5,7 @@
 // from stb_image's decoder and differ from libjpeg-turbo's by a few levels (see decode_image).
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -33,6 +34,13 @@ struct Image {
   uint32_t width = 0, height = 0;
   std::vector<uint8_t> rgb;
 };
+// A picture as transformers' load_image returns it, with the transparency key PIL keeps in its `info`: the RGB colour
+// whose pixels are transparent (a PNG gray or RGB tRNS colour, a palette whose tRNS is one 0 among 255s, a GIF's
+// transparent index), if the file has one. The pixels are not painted: a pixel of the key's colour is still that colour.
+struct Picture {
+  Image image;
+  std::optional<std::array<uint8_t, 3>> key;
+};
 // Encoded bytes (PNG, JPEG, GIF first frame, BMP) -> RGB8 as the processor reads the picture transformers' load_image
 // returns: PIL's Image.open, ImageOps.exif_transpose (JPEG APP1 and PNG eXIf orientation) and convert("RGB") - which drops
 // an alpha channel without compositing it - and then the processor's convert_to_rgb, which paints white every pixel of the
@@ -44,6 +52,9 @@ struct Image {
 // JPEG), when the data is corrupt or truncated, or when the decoded picture would exceed max_decoded_pixels.
 inline constexpr uint64_t max_decoded_pixels = 100'000'000;
 Image decode_image(std::span<const uint8_t> bytes);
+// The same bytes decoded as decode_image does, but the transparency key is returned instead of painted white: for a
+// processor that fills the key's pixels with something else (Inkling2ImageProcessor's checkerboard). The same refusals.
+Picture decode_picture(std::span<const uint8_t> bytes);
 
 // transformers' smart_resize (factor = patch * merge): {height, width}. Throws std::invalid_argument on an aspect ratio
 // over 200, as it does.
@@ -63,6 +74,8 @@ struct Patches {
   std::array<uint8_t, 32> digest{};
   uint32_t tokens(uint32_t merge) const { return grid_t * grid_h * grid_w / (merge * merge); }
 };
+// The digest above, from a grid and the bf16 patches: the key a processor's own patches are hashed to.
+std::array<uint8_t, 32> patches_digest(uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, std::span<const uint16_t> bf16);
 // Resizes with torch's uint8 antialiased bicubic (PIL's separable fixed-point resample), normalises as the processor does
 // (rescale folded into mean and std in float32) and cuts patches. Throws std::invalid_argument on an aspect ratio over 200.
 Patches preprocess(const Image& image, const ProcessorConfig& cfg);
