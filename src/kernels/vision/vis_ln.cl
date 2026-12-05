@@ -1,6 +1,7 @@
-// vis_ln - LayerNorm over one 1152-wide row, bf16 in, bf16 out: the vision tower's norm1 / norm2 of every block and
-// the patch merger's norm (nn.LayerNorm(1152, eps 1e-6), affine with a bias). One work-group of 128 work-items a row,
-// 9 elements each, at stride 128 so a sub-group's loads are contiguous.
+// vis_ln - LayerNorm over one HIDDEN-wide row (a multiple of 128; 1152 unless built otherwise), bf16 in, bf16 out: the
+// Qwen vision tower's norm1 / norm2 of every block and its patch merger's norm (nn.LayerNorm(1152, eps 1e-6), affine
+// with a bias), and with HIDDEN=1024 EPS=1e-5f Inkling's ln_pre and every block's ln_1 / ln_2. One work-group of 128
+// work-items a row, HIDDEN / 128 elements each, at stride 128 so a sub-group's loads are contiguous.
 //
 // torch's LayerNorm on bf16 computes in fp32 and rounds once: mean and variance of the fp32 row (two passes, the
 // variance of x - mean), rstd = 1 / sqrt(var + eps), y = (x - mean) * rstd * w + b, then rne to bf16. This kernel
@@ -8,13 +9,18 @@
 // chunks, which moves a result by one fp32 ulp at most, below bf16's resolution except at a rounding tie
 // (docs/12-kernels.md, "Vision tower kernels").
 //
-// Grid: (rows, 1, 1) work-groups; `x` and `y` are [rows][1152] bf16 and may be the same buffer.
+// Grid: (rows, 1, 1) work-groups; `x` and `y` are [rows][HIDDEN] bf16 and may be the same buffer.
 #pragma OPENCL FP_CONTRACT OFF
 #include "bf16.h"
 
+#ifndef HIDDEN
 #define HIDDEN 1152
+#endif
+#ifndef EPS
+#define EPS 1e-6f
+#endif
 #define WG 128
-#define PER (HIDDEN / WG)   // 9
+#define PER (HIDDEN / WG)   // 9 at 1152, 8 at 1024
 
 __attribute__((reqd_work_group_size(WG, 1, 1)))
 __kernel void vis_ln(__global const ushort* restrict x, __global const ushort* restrict w,
@@ -47,7 +53,7 @@ __kernel void vis_ln(__global const ushort* restrict x, __global const ushort* r
     if (lid < o) red[lid] += red[lid + o];
     barrier(CLK_LOCAL_MEM_FENCE);
   }
-  const float rstd = 1.0f / sqrt(red[0] / (float)HIDDEN + 1e-6f);
+  const float rstd = 1.0f / sqrt(red[0] / (float)HIDDEN + EPS);
   for (uint i = 0; i < PER; ++i) {
     const uint c = lid + i * WG;
     y[row + c] = rne_bf16((v[i] - mean) * rstd * bf16f(w[c]) + bf16f(b[c]));

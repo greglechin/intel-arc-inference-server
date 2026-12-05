@@ -7,20 +7,22 @@ namespace kernels::vision {
 
 inline constexpr unsigned kHidden = 1152, kHeads = 16, kHeadDim = 72, kMerge = 2;
 
-// vis_epi's epilogue after the GEMM's fp32 sums
-enum class Epi { Bias, Resid, GeluTanh, GeluErf };
+// vis_epi's epilogue after the GEMM's fp32 sums; ResidScaled (Inkling's layer scale) takes the scale vector as one more
+// argument
+enum class Epi { Bias, Resid, GeluTanh, GeluErf, ResidScaled };
 inline std::string epi_variant(Epi e) {
   switch (e) {
     case Epi::Bias: return "vis_epi_bias";
     case Epi::Resid: return "vis_epi_resid";
     case Epi::GeluTanh: return "vis_epi_gelu_tanh";
     case Epi::GeluErf: return "vis_epi_gelu_erf";
+    case Epi::ResidScaled: return "vis_epi_resid_scaled";
   }
   return "";
 }
 
 // work-group sizes: the grid is one group a patch row (vis_ln, vis_epi, vis_embed_pos, vis_qkv) or 64 queries a head
-// (vis_attn)
+// (vis_attn, vis_attn_hd64)
 inline constexpr unsigned kAttnQueries = 64;
 
 }  // namespace kernels::vision
