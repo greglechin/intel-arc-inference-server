@@ -336,7 +336,8 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
       for (uint32_t r = 0; r < 2; ++r) {
         std::copy(runs[t.k].ids + (t.pos - base[t.k]), runs[t.k].ids + (t.pos - base[t.k]) + t.rows,
                   staging[r] + j * fill[0] + t.row0);
-        pass[r][j].push_back({t.row0, t.rows, t.pos, base[t.k] + runs[t.k].n, cards_[r]->view_, cards_[r]->media_.get()});
+        pass[r][j].push_back(
+            {t.row0, t.rows, t.pos, base[t.k] + runs[t.k].n, cards_[r]->view_, cards_[r]->media_.get()});
       }
     }
   const std::array<size_t, 2> first{cards_[0]->kernels_.size(), cards_[1]->kernels_.size()};

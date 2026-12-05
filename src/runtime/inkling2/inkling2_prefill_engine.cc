@@ -335,10 +335,12 @@ void Engine::inject_media(l0::CmdList& list, void* x, const PassRun& run) {
   if (!run.media) return;
   constexpr size_t H = D::hidden;
   for (const PromptMedia::Rows& r : run.media->rows) {
-    const uint32_t a = std::max(r.at, run.position), b = std::min<uint32_t>(r.at + r.bf16.size() / H, run.position + run.rows);
+    const uint32_t a = std::max(r.at, run.position);
+    const uint32_t b = std::min<uint32_t>(r.at + r.bf16.size() / H, run.position + run.rows);
     if (a >= b) continue;
     // bf16 to fp32 is a shift: the rows reach x exactly as the tower made them
-    auto& stage = *media_stage_.emplace_back(std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, size_t(b - a) * H * f32));
+    auto& stage =
+        *media_stage_.emplace_back(std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, size_t(b - a) * H * f32));
     const uint16_t* from = r.bf16.data() + size_t(a - r.at) * H;
     auto* to = stage.as<uint32_t>();
     for (size_t i = 0; i < size_t(b - a) * H; ++i) to[i] = uint32_t(from[i]) << 16;

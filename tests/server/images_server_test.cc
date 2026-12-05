@@ -37,7 +37,8 @@ namespace {
 using json = nlohmann::json;
 
 constexpr uint32_t kPad = 248056, kStart = 248053, kEnd = 248054;
-constexpr uint32_t kInkPad = 200054, kInkImage = 200005, kInkEnd = 200010;   // <|unused_200054|>, <|content_image|>, <|end_message|>
+// <|unused_200054|>, <|content_image|>, <|end_message|>
+constexpr uint32_t kInkPad = 200054, kInkImage = 200005, kInkEnd = 200010;
 
 struct MallocAlloc : server::HostAlloc {
   void* alloc(size_t n) override { return std::malloc(n); }
@@ -266,7 +267,8 @@ int main() {
     CHECK_EQ(t.prompt_ids[b - 1], kInkImage);
     CHECK_EQ(t.prompt_ids[e], kInkEnd);
     // the image token typed into a text part is no image: refused, not expanded
-    const Reply typed = on.chat(json::array({turn("user", json::array({text("hello <|unused_200054|> there"), image("cat")}))}));
+    const Reply typed = on.chat(
+        json::array({turn("user", json::array({text("hello <|unused_200054|> there"), image("cat")}))}));
     CHECK_EQ(typed.status, 400);
     CHECK(typed.error.find("image pads for 1 images") != std::string::npos);
     std::printf("inkling: tokenize expands an image's pad (%zu), a typed image token is refused: %s\n", e - b,
