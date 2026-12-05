@@ -33,6 +33,9 @@ b70_target_kernel_dir(b70_runtime)
 # b70_runtime links nothing of the prefill walk.
 add_subdirectory(prefill)
 
+# The vision tower (Qwen4-35B-A3B's image encoder) - its own directory.
+add_subdirectory(vision)
+
 # Kolibri-1's runtime (KolibriEngine, its capture and its planner) - its own directory.
 add_subdirectory(kolibri)
 

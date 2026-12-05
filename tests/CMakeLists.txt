@@ -5627,3 +5627,24 @@ add_executable(image_test vision/image_test.cc)
 target_include_directories(image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(image_test PRIVATE b70_vision)
 add_test(NAME image_test COMMAND image_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+
+# ==== Qwen4-35B-A3B's vision tower (label vision) ==== (begin) ====
+# The tower on the card against transformers' Qwen4MoeVisionModel on the CPU: the oracle's cases under
+# $B70_DATA/oracle-out/qwen4-vision (tools/oracle/qwen4_vision_ref.py writes them) and the export's snapshot. SKIP 77
+# without a card, the snapshot (B70_QWEN4_MOE_SNAPSHOT) or the cases.
+set(B70_QWEN4_MOE_SNAPSHOT "" CACHE STRING "Our Qwen4-35B-A3B W4A16 g64 export (its PLE file beside it)")
+add_executable(qwen4_vision_test runtime/qwen4_vision_test.cc)
+target_include_directories(qwen4_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen4_vision_test PRIVATE b70_vision_tower b70_l0)
+b70_target_kernel_dir(qwen4_vision_test)
+add_dependencies(qwen4_vision_test ${B70_VISION_KERNELS} kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4
+  kernel_pf_gemm_small_A4_B2_S4)
+add_test(NAME qwen4_vision_test COMMAND qwen4_vision_test "${B70_QWEN4_MOE_SNAPSHOT}" ${B70_ORACLE}/qwen4-vision)
+set_tests_properties(qwen4_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# the sizes and the description, host only
+add_executable(qwen4_vision_plan_test runtime/qwen4_vision_plan_test.cc)
+target_include_directories(qwen4_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen4_vision_plan_test PRIVATE b70_vision_tower b70_l0)
+add_test(NAME qwen4_vision_plan_test COMMAND qwen4_vision_plan_test)
+set_tests_properties(qwen4_vision_plan_test PROPERTIES LABELS vision)
+# ==== Qwen4-35B-A3B's vision tower ==== (end) ====
