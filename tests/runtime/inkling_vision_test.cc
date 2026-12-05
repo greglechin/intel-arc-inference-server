@@ -17,8 +17,8 @@
 //        max |ours - fp32|         <= 3 max |bf16 - fp32| + 1e-3
 //      A wrong layout, a missing term or a wrong kernel moves the cosines far more than bf16 noise does. The errors of
 //      the rows are heavy-tailed (a few fragile rows, 0.88 in ours and 0.98 in the oracle's on one 80-token grid, are
-//      a third of the mean of the hidden rows over 320), which is why the margin is 2 and not tighter. The minimum row cosine is
-//      printed, not gated.
+//      a third of the mean of the hidden rows over 320), which is why the margin is 2 and not tighter. The minimum row
+//      cosine is printed, not gated.
 //   4. determinism: the second encode is bitwise the first
 //
 // Prints the encode time of each case (the first call includes the kernels' first launch). Exit 77 (SKIP) without a
@@ -83,17 +83,17 @@ Gap gap(const std::vector<float>& a, const std::vector<float>& b, size_t rows, s
 }
 
 // ours (bf16 words) against the bf16 and fp32 oracles at `rows` x `cols`; false when over the bars in the header
-bool judge(const char* what, const std::string& name, const std::vector<uint16_t>& ours, const std::vector<uint16_t>& bf,
-           const std::vector<float>& f32, size_t rows, size_t cols) {
+bool judge(const char* what, const std::string& name, const std::vector<uint16_t>& ours,
+           const std::vector<uint16_t>& bf, const std::vector<float>& f32, size_t rows, size_t cols) {
   const std::vector<float> g = widen(ours), b = widen(bf);
   const Gap bf_f = gap(b, f32, rows, cols), ours_f = gap(g, f32, rows, cols), ours_b = gap(g, b, rows, cols);
   const double e = 1.0 - bf_f.mean_cos;
   const bool ok = 1.0 - ours_f.mean_cos <= 2 * e + 1e-4 && 1.0 - ours_b.mean_cos <= 3 * e + 1e-4 &&
                   ours_f.max_abs <= 3 * bf_f.max_abs + 1e-3;
-  std::printf("  %-8s %-7s bf16 oracle vs fp32: cos mean %.6f min %.6f max|d| %.4g | ours vs fp32: cos mean %.6f min %.6f "
-              "max|d| %.4g | ours vs bf16: cos mean %.6f min %.6f max|d| %.4g  %s\n",
-              what, name.c_str(), bf_f.mean_cos, bf_f.min_cos, bf_f.max_abs, ours_f.mean_cos, ours_f.min_cos, ours_f.max_abs,
-              ours_b.mean_cos, ours_b.min_cos, ours_b.max_abs, ok ? "ok" : "**OUTSIDE THE BARS**");
+  std::printf("  %-8s %-7s bf16 oracle vs fp32: cos mean %.6f min %.6f max|d| %.4g | ours vs fp32: cos mean %.6f "
+              "min %.6f max|d| %.4g | ours vs bf16: cos mean %.6f min %.6f max|d| %.4g  %s\n",
+              what, name.c_str(), bf_f.mean_cos, bf_f.min_cos, bf_f.max_abs, ours_f.mean_cos, ours_f.min_cos,
+              ours_f.max_abs, ours_b.mean_cos, ours_b.min_cos, ours_b.max_abs, ok ? "ok" : "**OUTSIDE THE BARS**");
   return ok;
 }
 

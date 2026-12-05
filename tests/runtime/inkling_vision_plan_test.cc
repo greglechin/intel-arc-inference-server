@@ -158,9 +158,10 @@ int main() {
   {   // planned_bytes: a snapshot's config.json and processor_config.json
     const std::string dir = write_config(shipped);
     std::ofstream(dir + "processor_config.json")
-        << "{\"image_processor\": {\"image_processor_type\": \"Inkling2ImageProcessor\", \"image_mean\": [0.5, 0.5, 0.5],"
-           " \"image_std\": [0.5, 0.5, 0.5], \"rescale_factor\": 0.00392156862745098, \"size\": {\"height\": 40,"
-           " \"width\": 40}}, \"image_token\": \"<|unused_200054|>\", \"processor_class\": \"Inkling2Processor\"}";
+        << R"({"image_processor": {"image_processor_type": "Inkling2ImageProcessor", "image_mean": [0.5, 0.5, 0.5],)"
+        << R"( "image_std": [0.5, 0.5, 0.5], "rescale_factor": 0.00392156862745098,)"
+        << R"( "size": {"height": 40, "width": 40}},)"
+        << R"( "image_token": "<|unused_200054|>", "processor_class": "Inkling2Processor"})";
     using Side = cli::InklingVisionSide;
     CHECK_EQ(Side::planned_bytes(dir, 4194304), size_t(636'549'376 + 173'803'520));   // 2,621 tokens: the default limit
     CHECK_EQ(Side::planned_bytes(dir, 1296 * 1600), size_t(636'549'376 + 121'374'720));   // 1,920 x 1,080
