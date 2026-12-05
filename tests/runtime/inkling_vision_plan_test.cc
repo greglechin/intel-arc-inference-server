@@ -6,7 +6,9 @@
 //   2. weight_bytes is the sum of the layout in docs/13-loader.md ("Inkling's vision tower weights"), computed here
 //      from the shapes: the linears transposed with N padded to 256 columns (the patch embed's K from 1,200 to 1,216),
 //      everything 256-byte aligned
-//   3. scratch_bytes is the residual stream (and the projector's padded read of it), the norm output and q, k, v plus a
+//   3. cli::InklingVisionSide::planned_bytes (what b70-serve keeps off card 0) is those two sums at the patches of
+//      --vision-max-pixels worth of image tokens, and refuses a limit under one token
+//   4. scratch_bytes is the residual stream (and the projector's padded read of it), the norm output and q, k, v plus a
 //      fixed part for the GEMM chunk (2,048 rows), at a one-token image, 1,920 x 1,080 (5,184 patches), the largest
 //      image the default --vision-max-pixels takes (2,621 tokens) and 65,536 patches
 #include <unistd.h>
@@ -21,6 +23,7 @@
 #include <utility>
 
 #include "check.h"
+#include "cli/inkling_vision_side.h"
 #include "runtime/vision/inkling_tower.h"
 
 namespace {
@@ -152,6 +155,28 @@ int main() {
   // the whole tower for 1,920 x 1,080 (27 x 48 = 1,296 tokens) and the largest image --vision-max-pixels 4194304 takes
   CHECK_EQ(rv::weight_bytes(d) + rv::scratch_bytes(d, 4 * 1296), size_t(636'549'376 + 121'374'720));
   CHECK_EQ(rv::weight_bytes(d) + rv::scratch_bytes(d, 4 * 2621), size_t(636'549'376 + 173'803'520));
+  {   // planned_bytes: a snapshot's config.json and processor_config.json
+    const std::string dir = write_config(shipped);
+    std::ofstream(dir + "processor_config.json")
+        << "{\"image_processor\": {\"image_processor_type\": \"Inkling2ImageProcessor\", \"image_mean\": [0.5, 0.5, 0.5],"
+           " \"image_std\": [0.5, 0.5, 0.5], \"rescale_factor\": 0.00392156862745098, \"size\": {\"height\": 40,"
+           " \"width\": 40}}, \"image_token\": \"<|unused_200054|>\", \"processor_class\": \"Inkling2Processor\"}";
+    using Side = cli::InklingVisionSide;
+    CHECK_EQ(Side::planned_bytes(dir, 4194304), size_t(636'549'376 + 173'803'520));   // 2,621 tokens: the default limit
+    CHECK_EQ(Side::planned_bytes(dir, 1296 * 1600), size_t(636'549'376 + 121'374'720));   // 1,920 x 1,080
+    CHECK_EQ(Side::planned_bytes(dir, 1600), rv::weight_bytes(d) + rv::scratch_bytes(d, 4));
+    CHECK(Side::config(dir).tile == 40 && Side::config(dir).image_token == "<|unused_200054|>");
+    CHECK_EQ(Side::max_tokens(Side::config(dir), 4194304), 2621u);
+    std::string what;
+    try {
+      Side::planned_bytes(dir, 1599);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    CHECK(what.find("--vision-max-pixels 1599") != std::string::npos);
+    std::printf("planned_bytes: 4,194,304 pixels %zu B, 1,920 x 1,080 %zu B\n", Side::planned_bytes(dir, 4194304),
+                Side::planned_bytes(dir, 1296 * 1600));
+  }
   std::filesystem::remove_all(std::filesystem::temp_directory_path() /
                               ("inkling_vision_plan_" + std::to_string(::getpid())));
   std::printf("PASS\n");
