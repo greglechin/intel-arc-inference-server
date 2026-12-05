@@ -4481,9 +4481,15 @@ if(TARGET b70-serve)
     --vision /nonexistent/vision EXPECT "--vision /nonexistent/vision: not a directory")
   b70_serve_reject(cli_reject_serve_qwen4exp_vision_no_tower ${_q4_cfg} --layers 4 --parallel 1 --vision ${_q4_cfg}
     EXPECT "holds no vision tower (model.visual.*)")
+  # off by default: --vision on asks for the served checkpoint's own tower, and --vision-max-pixels needs a tower on
+  b70_serve_reject(cli_reject_serve_qwen4exp_vision_on_no_tower ${_q4_cfg} --layers 4 --parallel 1 --vision on
+    EXPECT "--vision on: ")
+  b70_serve_reject(cli_reject_serve_vision_max_pixels_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off")
   set_tests_properties(
     cli_reject_serve_qwen4_moe_dflash_tp cli_reject_serve_qwen4_moe_dflash_seqs
     cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
+    cli_reject_serve_qwen4exp_vision_on_no_tower cli_reject_serve_vision_max_pixels_off
     cli_reject_serve_vision_kolibri cli_reject_serve_qwen4_moe_vision_missing
     cli_reject_serve_qwen4exp_seqs_replica cli_reject_serve_qwen4exp_seqs_five
     cli_reject_serve_qwen4exp_split_alone cli_reject_serve_qwen4exp_tokenizer

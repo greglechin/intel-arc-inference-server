@@ -235,11 +235,11 @@ struct Flags {
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
   std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
-  [[=Help("auto|off|P", "image input: the model's vision tower on card 0 (1.2 GB of VRAM at the default\n"
-                        "--vision-max-pixels; Kolibri-1 has none). auto: on when the checkpoint holds the\n"
-                        "tower; P: another checkpoint's tower and image processor, a directory or HF repo id\n"
-                        "(the model's release). off: image parts are refused.")]]
-  std::string vision = "auto";   // (cli/vision_side.h)
+  [[=Help("off|on|P", "image input: the model's vision tower on card 0 (1.2 GB of VRAM at the default\n"
+                      "--vision-max-pixels, taken from the context; Kolibri-1 has none). off: image parts are\n"
+                      "refused. on: the checkpoint's own tower; P: another checkpoint's tower and image\n"
+                      "processor, a directory or HF repo id (the model's release).")]]
+  std::string vision = "off";   // (cli/vision_side.h)
   [[=Help("N", "the largest image, pixels: a larger one is scaled down to it as the image\n"
                "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it. Inkling\n"
                "2 Mini's processor never rescales (40 x 40 pixel tiles), so there a larger image is refused.")]]
@@ -611,23 +611,21 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   // --vision: the checkpoint's tower (model.visual.backbone.*) on card 0, the embedding's, where an image is encoded.
   // Its image processor cuts an image into 40 x 40 pixel tiles at the image's own size and never rescales it, so
   // --vision-max-pixels is the largest image taken (a larger one is refused) and sizes the tower's scratch.
-  std::string vision_dir;   // the checkpoint whose tower runs (empty: none)
+  std::string vision_dir;   // the checkpoint whose tower runs (empty: none, the default)
+  if (f.vision == "off" && f.vision_max_pixels.given)
+    throw std::runtime_error("--vision-max-pixels sizes the vision tower, which is off: add --vision on");
   if (f.vision != "off") {
     std::string dir;
     try {
-      dir = loader::resolve_snapshot(f.vision == "auto" ? path : f.vision);
+      dir = f.vision == "on" ? snapshot_dir : loader::resolve_snapshot(f.vision);
     } catch (const std::exception& error) {
-      if (f.vision != "auto") throw std::runtime_error("--vision " + f.vision + ": " + error.what());
+      throw std::runtime_error("--vision " + f.vision + ": " + error.what());
     }
-    if (!dir.empty() && runtime::vision::has_inkling_vision(dir))
-      vision_dir = dir;
-    else if (f.vision != "auto")
+    if (!runtime::vision::has_inkling_vision(dir))
       throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower " +
-                               "(model.visual.backbone.*); name Inkling 2 Mini's release " +
+                               "(model.visual.backbone.*); give --vision Inkling 2 Mini's release " +
                                "(thinkingmachines/Inkling-2-Mini), which does");
-    else if (!dir.empty())
-      std::print(stderr, "vision: {} holds no vision tower (model.visual.backbone.*): image parts are refused; "
-                 "--vision <the model's release> runs its tower\n", dir.c_str());
+    vision_dir = dir;
   }
   // kept off card 0 by every plan below
   const size_t vision_bytes =
@@ -2214,28 +2212,26 @@ int run(int argc, char** argv) {
   // --vision: the Qwen family's one tower (runtime/vision/vision_tower.h: Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next,
   // Qwen4-35B-A3B; Inkling 2 Mini's own is serve_inkling's). Kolibri-1 has none.
   const bool no_tower = !is_q4 && cli::kolibri::is_kolibri(path);
-  if (no_tower && ((f.vision != "auto" && f.vision != "off") || f.vision_max_pixels.given))
+  if (no_tower && (f.vision != "off" || f.vision_max_pixels.given))
     throw std::runtime_error(std::string(f.vision_max_pixels.given ? "--vision-max-pixels" : "--vision " + f.vision) +
                              ": Kolibri-1 has no vision tower; drop it");
-  // the checkpoint whose tower and image processor run (empty: none), checked before the device
+  if (f.vision == "off" && f.vision_max_pixels.given)
+    throw std::runtime_error("--vision-max-pixels sizes the vision tower, which is off: add --vision on");
+  // the checkpoint whose tower and image processor run (empty: none, the default), checked before the device
   std::string vision_dir;
   if (!no_tower && f.vision != "off") {
     std::string dir;
     bool has = false;
     try {
-      dir = loader::resolve_snapshot(f.vision == "auto" ? path : f.vision);
+      dir = loader::resolve_snapshot(f.vision == "on" ? path : f.vision);
       has = runtime::vision::has_vision(dir);
     } catch (const std::exception& error) {
-      if (f.vision != "auto") throw std::runtime_error("--vision " + f.vision + ": " + error.what());
+      throw std::runtime_error("--vision " + f.vision + ": " + error.what());
     }
-    if (has)
-      vision_dir = dir;
-    else if (f.vision != "auto")
-      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.*); name the " +
-                               "model's release (e.g. Qwen/Qwen4-35B-A3B), which does");
-    else if (!dir.empty() && loader::read_json(dir + "config.json").find("vision_config") != nullptr)
-      std::print(stderr, "vision: {} holds no vision tower (model.visual.*): image parts are refused; --vision <the "
-                 "model's release> runs its tower\n", dir.c_str());
+    if (!has)
+      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.*); give " +
+                               "--vision the model's release (e.g. Qwen/Qwen4-35B-A3B), which does");
+    vision_dir = dir;
   }
   const bool q4_seqs = max_num_seqs > 1 && is_q4;
   if (q4_seqs) cli::qwen4exp::check_seqs(pipe, max_num_seqs, cli::qwen4exp::model_name(path));

@@ -465,8 +465,8 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
     });
   });
   if (has_images && !opts_.vision)
-    throw BadRequest("image parts are refused: this server loads no vision tower (b70-serve loads the model's own "
-                     "unless started with --vision off; Kolibri-1 has none)");
+    throw BadRequest("image parts are refused: this server loads no vision tower (start b70-serve with --vision on; "
+                     "Kolibri-1 has none)");
   try {
     if (!r.chat) {
       prompt = r.prompt;
