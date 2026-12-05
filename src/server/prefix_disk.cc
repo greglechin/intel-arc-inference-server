@@ -246,16 +246,16 @@ bool PrefixDisk::read_header(int fd, uint64_t file_bytes, DiskMeta& m, uint64_t&
 
 std::vector<PrefixDisk::File> PrefixDisk::scan() {
   std::vector<File> out;
-  std::error_code ec;
+  std::error_code ec, stat_ec;
   for (fs::directory_iterator d(ns_dir_, ec), end; !ec && d != end; d.increment(ec)) {
     const std::string name = d->path().filename().string();
     if (!ends_with(name, ".kv")) continue;
     File f;
     f.name = name;
-    f.bytes = d->file_size(ec);
+    f.bytes = d->file_size(stat_ec);
     const int fd = ::open(d->path().c_str(), O_RDONLY | O_CLOEXEC);
     uint64_t sum = 0, at = 0;
-    const bool ok = fd >= 0 && !ec && read_header(fd, f.bytes, f.meta, sum, at) && disk_file_name(f.meta) == name;
+    const bool ok = fd >= 0 && !stat_ec && read_header(fd, f.bytes, f.meta, sum, at) && disk_file_name(f.meta) == name;
     if (fd >= 0) ::close(fd);
     if (ok) out.push_back(std::move(f));
     else fs::remove(d->path());
