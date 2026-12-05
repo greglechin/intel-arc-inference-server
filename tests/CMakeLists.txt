@@ -5325,3 +5325,10 @@ set_tests_properties(cpu_expert_q4_test PROPERTIES LABELS cpu TIMEOUT 600)
 # its table on canned responses. Host only.
 add_test(NAME served_bench_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/bench/test_served_bench.py)
 add_test(NAME readme_cells_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/docs/test_readme_cells.py)
+# host: image decoding and preprocessing for the vision tower (src/vision) against transformers' Qwen2VLImageProcessor,
+# from the fixtures tools/oracle/qwen4_image_fixtures.py wrote: smart_resize sweep, every fixture bit-exact (JPEG decode
+# within a few levels), digest, data URLs, refusals, truncated and garbled inputs.
+add_executable(image_test vision/image_test.cc)
+target_include_directories(image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(image_test PRIVATE b70_vision)
+add_test(NAME image_test COMMAND image_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
