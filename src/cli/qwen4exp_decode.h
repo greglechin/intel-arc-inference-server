@@ -111,6 +111,7 @@ struct DecodeArgs {
   bool bench = false;
   MaxLenArg max_len{false, 16384};
   size_t reserve = 0;
+  size_t vision_bytes = 0;      // the vision tower's weights + scratch on device 0 (runtime::qwen4exp::less_vision); 0: no images
   size_t card_bytes = 0;        // the smallest visible card's memory (cli::hardware_gate): the fit checks before a device opens
   uint32_t cards = 1;           // the visible cards (cli::hardware_gate): --parallel auto's choice (devices_of)
   size_t prefix_bytes = 0;     // b70-serve's explicit --prefix-cache-gb: pinned host memory settle keeps for it (auto
@@ -292,9 +293,11 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
 // beside the cards - they must fit MemAvailable less 16 GiB (loader::check_q4_host_fit) before anything is pinned;
 // the whole model's --max-len auto stops at the first length whose mirrors would not.
 inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a,
-                      const std::array<size_t, runtime::kPpDevices>& dev, const std::string& snapshot,
+                      const std::array<size_t, runtime::kPpDevices>& card_bytes, const std::string& snapshot,
                       const loader::Q4PleHost* ple_host) {   // nullptr: a model without a PLE layer
   namespace rq = runtime::qwen4exp;
+  // the vision tower sits on device 0 (the embedding's): everything below plans against what it leaves
+  const std::array<size_t, runtime::kPpDevices> dev = rq::less_vision(card_bytes, a.vision_bytes);
   model::Qwen4ExpDesc full = checkpoint;
   full.seqs = a.seqs;
   const bool int8 = a.int8_head(), pf = a.prefills();   // the prefill scratch planned
@@ -347,8 +350,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   // The startup chart: one VRAM block per card from the plan, then the host memory pinned (zero parts left out).
   const auto bars = [&](const std::vector<rq::DevicePlan>& pl, size_t experts) {
     for (const rq::DevicePlan& dp : pl) {
-      const runtime::VramCard c{runtime::vram_parts(dp, dp.mtp ? "MTP head" : "decode state", "drafter"), a.reserve,
-                                dev[dp.device]};
+      const runtime::VramCard c{runtime::vram_parts(dp, dp.mtp ? "MTP head" : "decode state", "drafter"),
+                                a.reserve + (dp.device == 0 ? a.vision_bytes : 0), card_bytes[dp.device]};
       std::print(stderr, "{}", runtime::vram_block(c, dp.device, uint32_t(pl.size()), runtime::vram_utf8()));
     }
     std::print(stderr, "{}", runtime::vram_host_line({{"experts", experts}, {"n-gram table", ple},
@@ -445,7 +448,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     const std::vector<uint32_t> prof = loader::load_q4_profile(snapshot, full, &prof_path);
     const auto place = [&](uint32_t len) {
       return devs == 1 ? model::Q4Placement::one(d)
-                       : model::Q4Placement::two(d, a.pipe.split_auto ? rq::pp_split(d, len, int8, hd, pf, df, dff).split
+                       : model::Q4Placement::two(d, a.pipe.split_auto ? rq::pp_split(d, len, int8, hd, pf, df, dff, a.vision_bytes).split
                                                                       : a.pipe.split);
     };
     const auto tier_at = [&](uint32_t len, rq::ExpertBudget* out = nullptr, uint32_t rows = rq::kPfC) {
@@ -525,7 +528,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   uint32_t len = a.max_len.value;
   if (a.max_len.is_auto) {
     if (devs == 2 && a.pipe.split_auto)
-      p = model::Q4Placement::two(d, rq::pp_split(d, runtime::kMinAutoMaxLen, int8, hd, pf).split);
+      p = model::Q4Placement::two(d, rq::pp_split(d, runtime::kMinAutoMaxLen, int8, hd, pf, nullptr, loader::DraftFormat::Int8, a.vision_bytes).split);
     len = rq::max_len_that_fits(d, p, int8, hd, dev, a.reserve, cap, pf);
     if (len == 0)
       throw std::runtime_error("--max-len auto: not even " + std::to_string(runtime::kMinAutoMaxLen) + " positions fit - " +
@@ -534,7 +537,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     std::print(stderr, "max_len: auto -> {:d} (the largest multiple of {:d} that fits every card with a {:.3f} GB "
                "reserve; trained context {:d})\n", len, runtime::kMaxLenQuantum, a.reserve / 1e9, cap);
   } else {
-    if (devs == 2 && a.pipe.split_auto) p = model::Q4Placement::two(d, rq::pp_split(d, len, int8, hd, pf).split);
+    if (devs == 2 && a.pipe.split_auto) p = model::Q4Placement::two(d, rq::pp_split(d, len, int8, hd, pf, nullptr, loader::DraftFormat::Int8, a.vision_bytes).split);
     std::print(stderr, "max_len: {:d} (--max-len)\n", len);
   }
   // every expert resident (B70_Q4_RESIDENT aside): the 4096-row chunk when its plan fits

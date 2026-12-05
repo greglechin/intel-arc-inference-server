@@ -411,10 +411,10 @@ size_t dflash_seqs_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uin
 }
 
 PpBalance pp_split(const model::Qwen4ExpDesc& d, uint32_t max_len, bool int8_head, bool mtp, bool prefill,
-                   const model::DFlashDesc* dflash, loader::DraftFormat df_format) {
+                   const model::DFlashDesc* dflash, loader::DraftFormat df_format, size_t dev0_extra) {
   if (d.layers < 2) throw std::invalid_argument(d.name + ": " + std::to_string(d.layers) + " layer(s), nothing to split");
   const size_t rope = d.rope_table_bytes(max_len), ctl = sizeof(Control);
-  const size_t dev0 = rope + ctl + (prefill ? prefill_state(d, 2, 0, max_len) : 0);
+  const size_t dev0 = rope + ctl + dev0_extra + (prefill ? prefill_state(d, 2, 0, max_len) : 0);
   const size_t dev1 = loader::q4_final_mixer_bytes(d) + loader::q4_lm_head_bytes(d, int8_head) +
                       (mtp ? loader::q4_mtp_bytes(d) : 0) +
                       (dflash ? dflash_plan_bytes(*dflash, d.hidden, d.vocab, max_len, df_format) +

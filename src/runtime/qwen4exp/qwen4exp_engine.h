@@ -26,6 +26,7 @@
 #include "runtime/kv_pool.h"
 #include "runtime/memory_plan.h"
 #include "runtime/pipeline_engine.h"   // PipelineOptions, PipelineLink (unchanged)
+#include "runtime/prompt_media.h"
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"   // ListSpec, MtpBinding
 #include "runtime/qwen4exp/qwen4exp_ple_stage.h"
@@ -140,6 +141,15 @@ class Qwen4ExpEngine {
   // The host-memory experts' CPU route (--host-experts auto or cpu, where some layer has a host mirror) of the
   // selected request (each request has its own: two in flight hand off at once); null without.
   CpuExperts* cpu_experts() { return q().cpu.get(); }
+  // The selected (bound) request's images (runtime/prompt_media.h; Qwen4-35B-A3B's shape set takes them, every other set
+  // throws), held for every later prefill, ingest and step of the request until the next set_media - reset(),
+  // reset_to_load() and load_state() keep them. A prefill starting at `base` reads the positions of tokens [base - base %
+  // 4, end) (the indexer's group start before the chunk) and the rows overlapping [base, end), wherever a prefix cache
+  // restore left base; a step ropes its token at p + the media's shift. null: positions are the index again. A prompt
+  // that ends inside an image's tokens (or whose last group does) is refused by prefill(), and ingest() refuses a
+  // token that is not text after the last image: only prefill() reads rows and per-token positions.
+  void set_media(std::shared_ptr<const PromptMedia> m);
+  const PromptMedia* media() const { return q().media.get(); }
   // One replay per id; ids must be < vocab. pos advances by ids.size().
   void ingest(const std::vector<uint32_t>& ids);
   // Greedy-generates n ids (Engine::generate's contract: id i is the previous fence's, the (n+1)-th is left
@@ -412,6 +422,7 @@ class Qwen4ExpEngine {
   uint32_t slot_len(uint32_t) const { return max_len_; }
   uint32_t max_rows() const { return kWideRows; }
   bool share_page(uint32_t, uint32_t, uint32_t) { return false; }   // no prefix pages shared between requests
+  // device 0's Level Zero context: the embedding's, where a request's images are encoded (each replica copy's card 0)
   l0::Context& context() const { return stage_ctx(0); }
   const uint32_t* verify_ids() const;   // the last device's out_token[0..k]
   // `defer_projection` (the drafter): its projection of the committed rows stays pending and runs at the front of the
@@ -526,6 +537,7 @@ class Qwen4ExpEngine {
   static constexpr uint32_t kNoRows = 0xFFFFFFFFu;
   struct Seq {
     uint32_t index = 0;    // its place in seqs_: its sequence in the KV page pool
+    std::shared_ptr<const PromptMedia> media;   // its images (set_media), or null
     uint32_t kv_end = 0;   // several requests: the positions [0, kv_end) its calls may have written since its reset
     // the host-RAM experts on the CPU (null: not asked for, or none in host RAM). Before st: the lists wait on its
     // events and read its host buffers, so it is destroyed after them.

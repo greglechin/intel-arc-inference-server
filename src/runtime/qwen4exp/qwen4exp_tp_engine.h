@@ -20,6 +20,7 @@
 #include "runtime/capture.h"
 #include "runtime/control.h"
 #include "runtime/kv_pool.h"
+#include "runtime/prompt_media.h"
 #include "runtime/buffer_sizes.h"   // KvCache
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"   // MtpBinding
@@ -139,6 +140,12 @@ class Qwen4ExpTpEngine {
   // reset() and the expert tier back to the load's: the prefill scratch's lent experts as the load left them
   // (POST /v1/control/reset, b70-decode's --prefill-length list)
   void reset_to_load();
+  // The selected (bound) request's images: Qwen4ExpEngine::set_media's contract on both cards (each gathers the
+  // embedding, so each takes the rows; both read the positions), held across reset().
+  void set_media(std::shared_ptr<const PromptMedia> m);
+  const PromptMedia* media() const { return q().media.get(); }
+  // card `card`'s Level Zero context (card 0 holds the embedding: where a request's images are encoded)
+  l0::Context& context(uint32_t card = 0) const;
   void ingest(const std::vector<uint32_t>& ids);
   std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
   void set_token(uint32_t id);
@@ -320,6 +327,7 @@ class Qwen4ExpTpEngine {
   // A request: its cards, the head's buffers, binding and draft event, the iteration's bookkeeping.
   struct Seq {
     uint32_t index = 0;    // its sequence in the KV page pool
+    std::shared_ptr<const PromptMedia> media;   // its images (set_media), or null
     // several requests: its cards' buffers' group in each card's lend (Q4LendState::add_request; kNoGroup: the card
     // lends nothing), and whether they hold lent experts now (from its reset until its next call that uses them)
     std::vector<uint32_t> lend_group;

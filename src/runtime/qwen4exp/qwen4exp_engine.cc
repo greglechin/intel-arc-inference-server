@@ -23,6 +23,7 @@
 #include "loader/qwen4exp_ple_hash.h"
 #include "runtime/prefill/profile.h"
 #include "runtime/qwen4exp/qwen4exp_capture.h"
+#include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 
 namespace runtime::qwen4exp {
@@ -538,6 +539,7 @@ void Qwen4ExpEngine::reset_request() {
   for (uint32_t i = 0; i < q().st.size(); ++i) {
     st(i).buffers.zero(st(i).imm);
     std::memset(st(i).ctl, 0, sizeof(Control));   // the device's was zeroed with the buffers
+    st(i).ctl->rope_shift = q().media ? q().media->shift : 0;   // the request's images outlive a reset
   }
   if (q().cpu) q().cpu->reset();
   if (q().link) q().link->zero(st(1).imm);
@@ -665,8 +667,25 @@ void Qwen4ExpEngine::set_token(uint32_t id) {
   for (auto& s : q().st) s->ctl->cur_token[0] = id;
 }
 
+void Qwen4ExpEngine::set_media(std::shared_ptr<const PromptMedia> m) {
+  if (!m && !kernels::qwen4exp::shapes(model_.desc).mrope) return;
+  if (!kernels::qwen4exp::shapes(model_.desc).mrope)
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::set_media: " + model_.desc.name + " takes no images");
+  claim();
+  if (m) check_media(*m, model_.desc.hidden);
+  for (uint32_t i = 0; i < q().st.size(); ++i)
+    if (!settle(i))
+      throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine::set_media: device " + std::to_string(i) +
+                               "'s last step is still running after " + std::to_string(opt_.timeout_ms) + " ms");
+  q().media = std::move(m);
+  for (auto& s : q().st) s->ctl->rope_shift = q().media ? q().media->shift : 0;
+}
+
 void Qwen4ExpEngine::ingest(const std::vector<uint32_t>& ids) {
   claim();
+  // a step ropes its token at pos + shift and takes the table's row: a request's image tokens go through prefill()
+  if (!media_decodable(q().media.get(), pos(), pos() + uint32_t(ids.size()), model_.desc.hidden))
+    throw std::logic_error("runtime::qwen4exp::Qwen4ExpEngine::ingest: this request's image tokens go through prefill()");
   for (uint32_t id : ids) {
     for (auto& s : q().st) s->ctl->n_active = 1;
     set_token(id);
@@ -1231,6 +1250,8 @@ void Qwen4ExpEngine::require_spec(const char* what) const {
                              ": no proposer - load the model with its MTP head or build the engine with a drafter "
                              "(b70-serve --spec mtp or --spec dflash)");
 }
+// The head's Control keeps rope_shift 0: the head (and the DFlash drafter) propose drafts the target verifies, so they
+// stay at index positions whatever the request's images (the target's own prep binaries are the _MR twins).
 Control* Qwen4ExpEngine::hctl() const { return q().mtp->hctl.as<Control>(); }
 const l0::Mem& Qwen4ExpEngine::control_block(uint32_t dev) const { return st(dev).buffers.control; }
 

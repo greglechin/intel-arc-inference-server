@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace runtime {
@@ -9,7 +10,7 @@ namespace runtime {
 // and reads out_token[0] after the fence. Nothing else moves per token.
 // 128 B = two cache lines (64 B is too small: its own
 // fields need 96); 256 B (the wide rows' ids), 768 B
-// (the deep rows' ids).
+// (the deep rows' ids), 832 B (the rope shift).
 struct Control {
   uint32_t pos;            // KV slot / position of token 0 of this step
   uint32_t n_active;       // tokens in this step (1 in this plan)
@@ -41,6 +42,13 @@ struct Control {
   // 16-row list under tp (no deep list there) writes each row's winning value (fp32 bits) to deep_out[0..15].
   uint32_t deep_cur[64];
   uint32_t deep_out[64];
+  // Qwen4-35B-A3B's M-RoPE (kernels/mrope.h; the _MR binaries' CTRL_SHIFT = word 192): the rotary position of the token
+  // at p is p + rope_shift on every axis - a generated token, a prompt token after the last image (<= 0: an image's
+  // rows take fewer positions than they have tokens). 0 for every other model and for every text request. The
+  // tokens an image's rows take, and the prompt pass's, have their own positions (runtime::PromptMedia).
+  int32_t rope_shift;
+  uint32_t pad[15];
 };
-static_assert(sizeof(Control) == 768, "control block is twelve cache lines");
+static_assert(sizeof(Control) == 832, "control block is thirteen cache lines");
+static_assert(offsetof(Control, rope_shift) == 192 * 4, "src/kernels/CMakeLists.txt's MROPE_DECODE_DEFINES CTRL_SHIFT");
 }  // namespace runtime
