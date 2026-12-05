@@ -57,9 +57,15 @@ int main() {
     const size_t from = s.find(':', at) + 1, to = s.find_first_of(",}", from);
     return s.replace(from, to - from, " " + value);
   };
+  // the merger's width is the model's text hidden size: Qwen3.8-27B 5120, Qwen3.8-Flash-Next 2560
+  for (const uint32_t w : {5120u, 2560u}) {
+    const rv::VisionDesc dw = rv::vision_desc(write_config(with("out_hidden_size", std::to_string(w))));
+    CHECK_EQ(dw.out_hidden, w);
+    CHECK(rv::weight_bytes(dw) > rv::weight_bytes(rv::VisionDesc{}));
+  }
   for (const auto& [key, value] : {std::pair<const char*, const char*>{"depth", "24"}, {"hidden_size", "1024"}, {"num_heads", "8"},
                                    {"intermediate_size", "4096"}, {"patch_size", "14"}, {"temporal_patch_size", "1"},
-                                   {"spatial_merge_size", "3"}, {"out_hidden_size", "3584"}, {"num_position_embeddings", "1024"},
+                                   {"spatial_merge_size", "3"}, {"out_hidden_size", "0"}, {"num_position_embeddings", "1024"},
                                    {"hidden_act", "\"gelu\""}, {"deepstack_visual_indexes", "[7, 15]"}}) {
     const std::string what = refusal(with(key, value));
     std::printf("  %-26s -> %s\n", key, what.c_str());

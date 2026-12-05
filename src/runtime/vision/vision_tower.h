@@ -6,13 +6,15 @@
 
 #include "l0/context.h"
 
-// Qwen4-35B-A3B's vision tower on one card: the 27-block ViT and its patch merger (model.visual.*), the image
-// features the prompt's <|image_pad|> positions are filled with. Layouts and rounding: docs/12-kernels.md ("Vision
+// The Qwen family's vision tower on one card: the 27-block ViT and its patch merger (model.visual.*), the image
+// features the prompt's <|image_pad|> positions are filled with. Qwen3.8-27B, Ornith 1.5 35B-A3B, Qwen3.8-Flash-Next
+// and Qwen4-35B-A3B ship the same tower; only the merger's output width differs (their text hidden size: 5120, 2048,
+// 2560, 2048). Layouts and rounding: docs/12-kernels.md ("Vision
 // tower kernels") and docs/13-loader.md ("The vision tower's weights"); the reference is transformers'
 // Qwen4MoeVisionModel (tools/oracle/qwen4_vision_ref.py).
 namespace runtime::vision {
 
-// config.json's vision_config, held to what the kernels are built for.
+// config.json's vision_config, held to what the kernels are built for (out_hidden: the model's own).
 struct VisionDesc {
   uint32_t depth = 27, hidden = 1152, heads = 16, head_dim = 72, mlp = 4304, patch = 16, temporal = 2, merge = 2,
            in_channels = 3, out_hidden = 2048, pos_side = 48;
