@@ -49,7 +49,8 @@
 #include "cli/serve_reconfigure.h"
 #include "cli/spec_args.h"
 #include "cli/serve_adapters.h"
-#include "cli/vision_side.h"       // --vision: Qwen4-35B-A3B's image input
+#include "cli/inkling_vision_side.h"   // --vision: Inkling 2 Mini's image input
+#include "cli/vision_side.h"           // --vision: the Qwen family's image input
 #include "kernels/dflash_kernels.h"   // the Flash-Next drafter's candidate count
 #include "kernels/kernels.h"
 #include "l0/context.h"
@@ -240,8 +241,8 @@ struct Flags {
                         "(the model's release). off: image parts are refused.")]]
   std::string vision = "auto";   // (cli/vision_side.h)
   [[=Help("N", "the largest image, pixels: a larger one is scaled down to it as the image\n"
-               "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it. Not for\n"
-               "Inkling 2 Mini: its image processor cuts 40 x 40 pixel tiles at the image's own size.")]]
+               "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it. Inkling\n"
+               "2 Mini's processor never rescales (40 x 40 pixel tiles), so there a larger image is refused.")]]
   Arg<uint32_t> vision_max_pixels{4194304};
   [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
                           "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
@@ -609,10 +610,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   const std::string snapshot_dir = loader::resolve_snapshot(path);
   // --vision: the checkpoint's tower (model.visual.backbone.*) on card 0, the embedding's, where an image is encoded.
   // Its image processor cuts an image into 40 x 40 pixel tiles at the image's own size and never rescales it, so
-  // there is no --vision-max-pixels to give.
-  if (f.vision_max_pixels.given)
-    throw std::runtime_error("--vision-max-pixels: Inkling 2 Mini's image processor has a fixed tile size (40 x 40 "
-                             "pixels) and never rescales an image; drop the flag");
+  // --vision-max-pixels is the largest image taken (a larger one is refused) and sizes the tower's scratch.
   std::string vision_dir;   // the checkpoint whose tower runs (empty: none)
   if (f.vision != "off") {
     std::string dir;
@@ -621,7 +619,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     } catch (const std::exception& error) {
       if (f.vision != "auto") throw std::runtime_error("--vision " + f.vision + ": " + error.what());
     }
-    if (!dir.empty() && ci::has_vision(dir))
+    if (!dir.empty() && runtime::vision::has_inkling_vision(dir))
       vision_dir = dir;
     else if (f.vision != "auto")
       throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower " +
@@ -631,7 +629,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
       std::print(stderr, "vision: {} holds no vision tower (model.visual.backbone.*): image parts are refused; "
                  "--vision <the model's release> runs its tower\n", dir.c_str());
   }
-  const size_t vision_bytes = vision_dir.empty() ? 0 : ci::kVisionBytes;   // kept off card 0 by every plan below
+  // kept off card 0 by every plan below
+  const size_t vision_bytes =
+      vision_dir.empty() ? 0 : cli::InklingVisionSide::planned_bytes(vision_dir, f.vision_max_pixels.value);
   // The DFlash 2 drafter: --draft-model, else the Hugging Face cache's copy - our packed int4 export when it is
   // downloaded, else the bf16 release. --spec auto takes it in every mode; DSpark (the checkpoint's own) otherwise.
   std::string dflash_dir;
@@ -697,14 +697,21 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     return ci::served_max_len(desc, checkpoint.layout(), capacity, reserve, length, draft, chunk, kv8, int8_pass,
                               vision);
   };
-  // The vision side, on card 0 once its engine is built. Image parts are refused (400: no vision side) until this
-  // builds Inkling's tower into options.vision - the one place a vision side is made for Inkling 2 Mini:
-  //   options.vision = std::make_shared<the Inkling tower's server::VisionIface>(card, vision_dir, ...);
+  // The vision side: Inkling's tower on card 0 once its engine is built, in the VRAM every plan kept for it; every
+  // serve path below takes its images through options.vision (replica: card 1's requests too - the features cross
+  // in host memory).
   const auto load_vision = [&](l0::Context& card) {
     if (vision_dir.empty()) return;
-    (void)card;
-    std::print(stderr, "vision: {} holds the tower, but this build has no vision side for it: image parts are "
-               "refused\n", vision_dir.c_str());
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string pad_token = cli::InklingVisionSide::config(vision_dir).image_token;
+    const std::optional<uint32_t> pad = tokenizer.t.token_to_id(pad_token);
+    if (!pad) throw std::runtime_error("tokenizer.json has no " + pad_token + ", the image token the processor names");
+    auto side = std::make_shared<cli::InklingVisionSide>(card, vision_dir, *pad, f.vision_max_pixels.value);
+    std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images up to {:d} tiles of 40 x 40 "
+               "pixels, from {}\n", double(side->device_bytes()) / 1e9,
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+               cli::InklingVisionSide::max_tokens(side->processor(), f.vision_max_pixels.value), vision_dir.c_str());
+    options.vision = std::move(side);
   };
 
   options.chat_format = server::ChatFormat::inkling();

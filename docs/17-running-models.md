@@ -1001,8 +1001,9 @@ b70-serve runs it on card 0 under `--vision auto` (the default; `--vision off` r
 `--vision P` runs another checkpoint's tower and image processor). A request sends images as for Qwen4-35B-A3B
 ([above](#images)): `image_url`, `input_image` or transformers' `image` parts, a `data:` URL or bare
 base64.
-`--vision-max-pixels` is refused: the image processor cuts the image into 40 x 40 pixel tiles at its own size (never
-rescaled) and each tile is one token.
+The image processor cuts the image into 40 x 40 pixel tiles at its own size (never rescaled) and each tile is one
+token, so `--vision-max-pixels` is the largest image taken (a larger one is refused with a 400, not scaled down) and
+sizes the tower's scratch: the default 4,194,304 pixels is 2,621 tiles.
 
 - **What the prompt holds.** The release's chat template writes each image part as its own message,
   `<|message_user|><|content_image|><|unused_200054|><|end_message|>` (user and tool messages only; the template refuses
@@ -1022,12 +1023,13 @@ rescaled) and each tile is one token.
   image rows, and a chat prompt ends in text.
 - **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's), so a turn restores past an
   unchanged image and no further than the start of another.
-- **Memory.** The plan keeps the tower's bytes off card 0 in every mode (0.8 GB planned: 636.5 MB of weights and the
-  tower's scratch; `b70-serve` prints a refusal that names it). Context lost at `--max-len auto`, the largest over
-  every prompt pass, KV form and drafter (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions,
-  tp 96,256, pp none (card 1 is the tighter card); 1,048,576 under `pp` still starts wherever it did,
-  and under `tp` the one combination that stops is 5 or 6 requests with the int8 prompt pass, whose pool holds one
-  request up to 1,017,856 / 972,800 with the tower (`--vision off` gives the context back).
+- **Memory.** The plan keeps the tower's bytes off card 0 in every mode (0.81 GB at the default
+  `--vision-max-pixels`: 636.5 MB of weights and the scratch for 2,621 tiles; `b70-serve` prints a refusal that names
+  it). Context lost at `--max-len auto`, the largest over every prompt pass, KV form and drafter
+  (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions, tp 98,304, pp none (card 1 is the
+  tighter card); 1,048,576 under `pp` still starts wherever it did, and under `tp` the one combination that stops is 5
+  or 6 requests with the int8 prompt pass, whose pool holds one request up to 1,017,856 / 970,752 with the tower
+  (`--vision off` gives the context back).
 
 ```sh
 ./build/src/cli/b70-serve $I                       # the tower on card 0

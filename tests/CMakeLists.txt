@@ -5256,7 +5256,7 @@ endif()
 # replica, tp, pp) and drafter at --max-len auto and 1,048,576; the refusals of N and of what does not fit.
 add_executable(inkling2_pool_plan_test runtime/inkling2_pool_plan_test.cc)
 target_include_directories(inkling2_pool_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(inkling2_pool_plan_test PRIVATE b70_inkling2_plan b70_runtime)
+target_link_libraries(inkling2_pool_plan_test PRIVATE b70_inkling2_plan b70_runtime b70_vision b70_vision_tower)
 if(B70_INKLING_SNAPSHOT AND B70_INKLING_DFLASH2)
   add_test(NAME inkling2_pool_plan_test COMMAND inkling2_pool_plan_test "${B70_INKLING_SNAPSHOT}" "${B70_INKLING_DFLASH2}")
   set_tests_properties(inkling2_pool_plan_test PROPERTIES LABELS inkling)

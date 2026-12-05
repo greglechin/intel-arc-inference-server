@@ -1,7 +1,6 @@
 #pragma once
 #include <algorithm>
 #include <format>
-#include <fstream>
 #include <print>
 #include "cli/max_len.h"
 #include "runtime/inkling2/inkling2_sizes.h"
@@ -16,23 +15,6 @@ inline bool is_inkling2(const std::string& path) {
     return false;   // the chosen loader reports a bad path or config
   }
 }
-
-// Inkling 2 Mini's checkpoint holds its vision tower: config.json's vision_config and model.visual.backbone.* in the
-// weight index.
-inline bool has_vision(const std::string& snapshot_dir) {
-  const std::string index = snapshot_dir + "model.safetensors.index.json";
-  if (!std::ifstream(index).good() || loader::read_json(snapshot_dir + "config.json").find("vision_config") == nullptr)
-    return false;
-  const auto weights = loader::read_json(index);
-  const auto* map = weights.is_object() ? weights.find("weight_map") : nullptr;
-  return map != nullptr && map->is_object() &&
-         std::any_of(map->obj().begin(), map->obj().end(),
-                     [](const auto& e) { return e.first.starts_with("model.visual.backbone."); });
-}
-
-// The vision tower's weights (636.5 MB) and an allowance for its scratch: the VRAM kept off card 0 until the tower
-// reports its own.
-inline constexpr size_t kVisionBytes = 800'000'000;
 
 // What a refusal adds when the vision tower takes `vision_bytes` of card 0: where some of the context went.
 inline std::string tower_note(size_t vision_bytes) {

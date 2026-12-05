@@ -7,7 +7,8 @@
 // page does not; N above a mode's limit, DSpark beside N > 1 and the DFlash 2 drafter beside tp N > 4 are refused.
 // Prints the pools (the docs' table).
 //
-// Then the same combinations with the vision tower's bytes (cli::inkling2::kVisionBytes) kept off card 0 - one card and
+// Then the same combinations with the vision tower's bytes (what b70-serve plans at the default --vision-max-pixels,
+// 4,194,304: cli::InklingVisionSide::planned_bytes) kept off card 0 - one card and
 // replica's card 0, tp's and pp's first card - at --max-len auto and 1,048,576: every combination that starts without
 // the tower starts with it at auto, each card's plan fits with the tower on card 0 (and not the next page / 256
 // positions), the context never grows, and 1,048,576 starts wherever it started without the tower or is refused naming
@@ -19,6 +20,7 @@
 
 #include "check.h"
 #include "cli/inkling2_decode.h"
+#include "cli/inkling_vision_side.h"
 #include "runtime/inkling2/inkling2_tp_split.h"
 
 namespace {
@@ -127,8 +129,9 @@ Plan pp_plan(const loader::Inkling2Checkpoint& c, cli::MaxLenArg length, bool dr
 }
 
 // Every combination with and without the tower; the losses at auto by mode, the largest of each
-void vision_plans(const loader::Inkling2Checkpoint& dspark, const loader::Inkling2Checkpoint& dflash) {
-  constexpr size_t kVision = cli::inkling2::kVisionBytes;
+void vision_plans(const loader::Inkling2Checkpoint& dspark, const loader::Inkling2Checkpoint& dflash,
+                  const std::string& snapshot) {
+  const size_t tower = cli::InklingVisionSide::planned_bytes(snapshot, 4194304);
   const cli::MaxLenArg automatic{true, 0}, million{false, kMillion};
   struct Loss {
     const char* mode;
@@ -165,27 +168,27 @@ void vision_plans(const loader::Inkling2Checkpoint& dspark, const loader::Inklin
           for (uint32_t n = 1; n <= ri::kMaxSeqs; ++n) {
             if (drafter == 2 && n > 1) continue;
             compare(0, one_card(c, length, n, draft, kv8, int8_pass, 0),
-                    one_card(c, length, n, draft, kv8, int8_pass, kVision), n);
+                    one_card(c, length, n, draft, kv8, int8_pass, tower), n);
           }
           for (uint32_t n = 2; n <= 2 * ri::kMaxSeqs; ++n) {   // card 0 holds the tower, card 1 plans without
             if (drafter == 2 && n > 2) continue;
             const uint32_t card0 = (n + 1) / 2;
             compare(1, one_card(c, length, card0, draft, kv8, int8_pass, 0),
-                    one_card(c, length, card0, draft, kv8, int8_pass, kVision), n);
+                    one_card(c, length, card0, draft, kv8, int8_pass, tower), n);
           }
           for (uint32_t n = 1; n <= ri::kMaxTpSeqs; ++n) {
             if (drafter == 2 && n > 1) continue;
             compare(2, tp_plan(c, length, n, draft, kv8, int8_pass, 0),
-                    tp_plan(c, length, n, draft, kv8, int8_pass, kVision), n);
+                    tp_plan(c, length, n, draft, kv8, int8_pass, tower), n);
           }
           compare(3, pp_plan(c, length, draft, kv8, int8_pass, 0),
-                  pp_plan(c, length, draft, kv8, int8_pass, kVision), 1);
+                  pp_plan(c, length, draft, kv8, int8_pass, tower), 1);
         }
       }
     }
   for (const Loss& l : loss)
     std::printf("vision tower (%.2f GB on card 0), %s: at most %u positions lost at --max-len auto; 1,048,576 refused "
-                "with the tower in %u combinations\n", kVision / 1e9, l.mode, l.most, l.at_million_refused);
+                "with the tower in %u combinations\n", tower / 1e9, l.mode, l.most, l.at_million_refused);
   std::printf("inkling2_pool_plan_test: %u combinations with the vision tower\n", combos);
 }
 }  // namespace
@@ -322,7 +325,7 @@ int main(int argc, char** argv) {
   CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 2, "mtp"); }).empty());
   std::printf("one card N 4: %u pages bf16 / %u int8; tp N 4: %u / %u (l0, DFlash 2)\n", one[0][4], one[1][4], two[0][4],
               two[1][4]);
-  vision_plans(dspark, dflash);
+  vision_plans(dspark, dflash, argv[1]);
   std::printf("inkling2_pool_plan_test OK (%u combinations)\n", combos);
   return 0;
 }

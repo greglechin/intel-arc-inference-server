@@ -54,10 +54,12 @@ Inkling 2 Mini runs its own release:
 - **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** - looped MoE (24 layers run as 48
   visits), the release itself (its NVFP4 / MXFP8 experts run exactly), with the
   [DFlash 2 drafter](https://huggingface.co/urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound) for faster writing. One card; two cards
-  `tp` for one faster session, `pp` for the 1,048,576-token context with `--kv-cache int8`.
+  `tp` for one faster session, `pp` for the 1,048,576-token context with `--kv-cache int8`. Reads images in chat
+  requests (its own vision tower on card 0, [images](docs/17-running-models.md#images-inkling-2-mini)).
 - **[Qwen3.8-27B](https://huggingface.co/urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ)** - dense, linear attention
   beside full attention, MTP head. One card, the full 262,144-token context; with the
-  [DFlash drafter](https://huggingface.co/urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound) for faster writing.
+  [DFlash drafter](https://huggingface.co/urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound) for faster writing. Reads
+  images in chat requests (its vision tower on card 0, [images](docs/17-running-models.md#images)).
 
 ## Install
 
