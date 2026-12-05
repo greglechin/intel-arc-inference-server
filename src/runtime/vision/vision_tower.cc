@@ -187,7 +187,7 @@ size_t scratch_bytes(const VisionDesc& d, uint32_t max_patches) { return scratch
 struct VisionTower::Device {
   Device(l0::Context& ctx_, const VisionDesc& d_, uint32_t max_patches)
       : ctx(ctx_), d(d_), s(d_), wl(weight_layout(d_)), sl(scratch_layout(d_, max_patches)), cx(ctx_), kc(ctx_),
-        w(ctx_, l0::MemKind::Device, wl.total), sc(ctx_, l0::MemKind::Device, sl.total) {}
+        w(ctx_, l0::MemKind::Device, wl.total), sc(ctx_, l0::MemKind::Device, sl.total), io(l0::CmdList::immediate(ctx_)) {}
 
   l0::Context& ctx;
   VisionDesc d;
@@ -197,6 +197,7 @@ struct VisionTower::Device {
   prefill::Context cx;
   prefill::KernelCache kc;
   l0::Mem w, sc;
+  l0::CmdList io;   // the synchronous list the caller's (pageable) memory crosses on, with the compute list idle
   uint32_t last_rows = 0;
 
   uint16_t* wt(size_t off) const { return reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(w.ptr()) + off); }
@@ -207,7 +208,7 @@ struct VisionTower::Device {
     const std::string snap = with_slash(dir);
     const std::function<bool(const std::string&)> skip = [](const std::string& n) { return !is_visual(n); };
     const loader::SafetensorsSet set(snap, skip);
-    l0::CmdList imm = l0::CmdList::immediate(ctx);
+    l0::CmdList& imm = io;
     auto tensor = [&](const std::string& name, std::vector<uint64_t> shape) -> const uint16_t* {
       const auto it = set.tensors().find("model.visual." + name);
       if (it == set.tensors().end())
@@ -298,7 +299,8 @@ struct VisionTower::Device {
     // patch embed + position embed -> the residual stream
     for (uint32_t r0 = 0; r0 < n; r0 += ch) {
       const uint32_t r = std::min(ch, n - r0);
-      cx.copy(pin, patches + size_t(r0) * s.pd, size_t(r) * s.pd * 2);
+      cx.wait();
+      io.copy(pin, patches + size_t(r0) * s.pd, size_t(r) * s.pd * 2);
       gemm(pin, s.pd, r, s.pd, wt(wl.embed_w), s.n_h);
       cx.launch(kc("vis_embed_pos", "vis_embed_pos"), r, 1, 1,
                 {PtrArg(cbuf()), arg_val(s.n_h), PtrArg(wt(wl.embed_b)), PtrArg(wt(wl.pos)), PtrArg(x), arg_val(r0),
@@ -347,9 +349,9 @@ struct VisionTower::Device {
       epi(kv::Epi::GeluErf, r, s.n_mw, wt(wl.m1_b), act, s.mw, s.mw);
       gemm(act, s.mw, r, s.mw, wt(wl.m2_w), s.n_out);
       epi(kv::Epi::Bias, r, s.n_out, wt(wl.m2_b), feat, s.out, s.out);
-      cx.copy(out + size_t(m0) * s.out, feat, size_t(r) * s.out * 2);
+      cx.wait();
+      io.copy(out + size_t(m0) * s.out, feat, size_t(r) * s.out * 2);
     }
-    cx.wait();
   }
 };
 
@@ -382,8 +384,8 @@ void VisionTower::encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid
 
 void VisionTower::read_hidden(uint16_t* out, uint32_t rows) {
   if (rows > dev_->last_rows) throw std::runtime_error("vision tower: read_hidden asks for more rows than the last encode made");
-  dev_->cx.copy(out, dev_->sp(dev_->sl.x), size_t(rows) * dev_->s.H * 2);
   dev_->cx.wait();
+  dev_->io.copy(out, dev_->sp(dev_->sl.x), size_t(rows) * dev_->s.H * 2);
 }
 
 size_t VisionTower::device_bytes() const { return dev_->w.size() + dev_->sc.size(); }
