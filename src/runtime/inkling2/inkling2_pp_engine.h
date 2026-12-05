@@ -49,6 +49,8 @@ class PpEngine {
       pre(!int8_pass || kv8);
   ~PpEngine();
   void reset();
+  // The request's images (Engine::set_media's contract): card 0, which embeds the prompt, takes the rows.
+  void set_media(std::shared_ptr<const PromptMedia> m) { cards_[0]->set_media(std::move(m)); }
   uint32_t append(uint32_t token);
   uint32_t prefill(std::span<const uint32_t> ids, uint32_t chunk)
       pre(pending() == 0 && !ids.empty() && ids.size() <= max_len() - position())

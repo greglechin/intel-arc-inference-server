@@ -240,7 +240,8 @@ struct Flags {
                         "(the model's release). off: image parts are refused.")]]
   std::string vision = "auto";   // (cli/vision_side.h)
   [[=Help("N", "the largest image, pixels: a larger one is scaled down to it as the image\n"
-               "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it.")]]
+               "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it. Not for\n"
+               "Inkling 2 Mini: its image processor cuts 40 x 40 pixel tiles at the image's own size.")]]
   Arg<uint32_t> vision_max_pixels{4194304};
   [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
                           "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
@@ -606,6 +607,31 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   ci::check_seqs(f.parallel, seqs, f.spec);
 
   const std::string snapshot_dir = loader::resolve_snapshot(path);
+  // --vision: the checkpoint's tower (model.visual.backbone.*) on card 0, the embedding's, where an image is encoded.
+  // Its image processor cuts an image into 40 x 40 pixel tiles at the image's own size and never rescales it, so
+  // there is no --vision-max-pixels to give.
+  if (f.vision_max_pixels.given)
+    throw std::runtime_error("--vision-max-pixels: Inkling 2 Mini's image processor has a fixed tile size (40 x 40 "
+                             "pixels) and never rescales an image; drop the flag");
+  std::string vision_dir;   // the checkpoint whose tower runs (empty: none)
+  if (f.vision != "off") {
+    std::string dir;
+    try {
+      dir = loader::resolve_snapshot(f.vision == "auto" ? path : f.vision);
+    } catch (const std::exception& error) {
+      if (f.vision != "auto") throw std::runtime_error("--vision " + f.vision + ": " + error.what());
+    }
+    if (!dir.empty() && ci::has_vision(dir))
+      vision_dir = dir;
+    else if (f.vision != "auto")
+      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower " +
+                               "(model.visual.backbone.*); name Inkling 2 Mini's release " +
+                               "(thinkingmachines/Inkling-2-Mini), which does");
+    else if (!dir.empty())
+      std::print(stderr, "vision: {} holds no vision tower (model.visual.backbone.*): image parts are refused; "
+                 "--vision <the model's release> runs its tower\n", dir.c_str());
+  }
+  const size_t vision_bytes = vision_dir.empty() ? 0 : ci::kVisionBytes;   // kept off card 0 by every plan below
   // The DFlash 2 drafter: --draft-model, else the Hugging Face cache's copy - our packed int4 export when it is
   // downloaded, else the bf16 release. --spec auto takes it in every mode; DSpark (the checkpoint's own) otherwise.
   std::string dflash_dir;
@@ -667,8 +693,18 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   else if (f.spec != "off" && !draft)
     std::print(stderr, "spec: off - this checkpoint has no mtp.safetensors (its drafter)\n");
   // The one-card plan (the planner's, b70-decode --plan's); replica plans it on each card.
-  const auto plan = [&](size_t capacity) {
-    return ci::served_max_len(desc, checkpoint.layout(), capacity, reserve, length, draft, chunk, kv8, int8_pass);
+  const auto plan = [&](size_t capacity, size_t vision) {
+    return ci::served_max_len(desc, checkpoint.layout(), capacity, reserve, length, draft, chunk, kv8, int8_pass,
+                              vision);
+  };
+  // The vision side, on card 0 once its engine is built. Image parts are refused (400: no vision side) until this
+  // builds Inkling's tower into options.vision - the one place a vision side is made for Inkling 2 Mini:
+  //   options.vision = std::make_shared<the Inkling tower's server::VisionIface>(card, vision_dir, ...);
+  const auto load_vision = [&](l0::Context& card) {
+    if (vision_dir.empty()) return;
+    (void)card;
+    std::print(stderr, "vision: {} holds the tower, but this build has no vision side for it: image parts are "
+               "refused\n", vision_dir.c_str());
   };
 
   options.chat_format = server::ChatFormat::inkling();
@@ -714,7 +750,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   // --parallel auto: one card when the asked context fits it, else pp (one request on two cards).
   if (f.parallel == "auto" && !replica && !length.is_auto && hw.cards >= 2) {
     try {
-      (void)plan(d0.memory_bytes());
+      (void)plan(d0.memory_bytes(), vision_bytes);
     } catch (const std::runtime_error&) {
       pp = true;
       std::print(stderr, "parallel: auto -> pp (the context does not fit one card)\n");
@@ -736,13 +772,13 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     // ri::TpEngine::chunk_rows of each prompt.
     const size_t capacity = std::min(d0.memory_bytes(), c1.memory_bytes());
     const uint32_t fits = is_tp ? ri::tp_max_len_that_fits(desc, checkpoint.layout(), capacity, reserve, draft,
-                                                           ri::kPrefillRows, kv8, int8_pass)
+                                                           ri::kPrefillRows, kv8, int8_pass, vision_bytes)
                                 : ri::pp_max_len_that_fits(desc, checkpoint.layout(), capacity, reserve, draft, 2048,
-                                                           kv8, int8_pass);
+                                                           kv8, int8_pass, vision_bytes);
     if constexpr (is_tp) {
       if (seqs > 1) {   // several requests on the cards' KV page pools, both cards' alike
         const auto pool = ci::served_tp_pool(desc, checkpoint.layout(), capacity, reserve, length, seqs, draft,
-                                             ri::kPrefillRows, kv8, int8_pass);
+                                             ri::kPrefillRows, kv8, int8_pass, vision_bytes);
         const std::unique_ptr<PinnedAlloc> prefix_alloc =
             make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/true);
         const bool hooked = options.prefix_cache_bytes != 0;
@@ -751,6 +787,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
           set_depth_costs(checkpoint.dflash() ? std::span<const ri::DepthCost>(ri::kTpDflashCosts)
                                               : std::span<const ri::DepthCost>(ri::kTpCosts));
         ri::TpEngine engine(d0, c1, checkpoint, pool, draft, ri::kPrefillRows, kv8, int8_pass);
+        load_vision(d0);
         for (uint32_t i = 0; i < 2; ++i)
           std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                              i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -795,16 +832,18 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     const uint32_t len = length.is_auto ? fits : length.value;
     const uint32_t pp_chunk = is_tp ? ri::kPrefillRows
                                     : ri::pp_prefill_rows(desc, checkpoint.layout(), capacity, reserve, len, draft, kv8,
-                                                          int8_pass);
+                                                          int8_pass, vision_bytes);
     if (len == 0 || len > fits)
       throw std::runtime_error("Inkling 2 Mini does not fit two cards at --max-len " + std::to_string(length.value) +
                                " with the " + (kv8 ? "int8" : "bf16") + " KV cache. Use --max-len auto or at most " +
-                               std::to_string(fits) + (kv8 ? "." : ", or add --kv-cache int8."));
+                               std::to_string(fits) + (kv8 ? "." : ", or add --kv-cache int8.") +
+                               ci::tower_note(vision_bytes));
     const auto t_load = std::chrono::steady_clock::now();
     if (draft)
       set_depth_costs(checkpoint.dflash() ? (is_tp ? std::span<const ri::DepthCost>(ri::kTpDflashCosts) : ri::kPpDflashCosts)
                                           : is_tp ? std::span<const ri::DepthCost>(ri::kTpCosts) : ri::kPpCosts);
     E engine(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass);
+    load_vision(d0);
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                          i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -858,7 +897,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     const char* name = replica ? (i ? "card 1" : "card 0") : "card";
     if (per_card[i] > 1) {   // several requests on the card's KV page pool
       const auto pool = ci::served_pool(desc, checkpoint.layout(), c.memory_bytes(), reserve, length, per_card[i], draft,
-                                        chunk, kv8, int8_pass);
+                                        chunk, kv8, int8_pass, i == 0 ? vision_bytes : 0);
       engines.push_back(std::make_unique<ri::Engine>(c, checkpoint, pool, draft, chunk, kv8, int8_pass));
       lens.push_back(pool.cap);
       std::print(stderr, "{}\n", runtime::format_memory(name, ri::pool_sizes(desc, checkpoint.layout(), pool, draft, chunk,
@@ -871,7 +910,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
       std::print(stderr, "{}\n", pools.back());
       continue;
     }
-    const uint32_t len = plan(c.memory_bytes());
+    const uint32_t len = plan(c.memory_bytes(), i == 0 ? vision_bytes : 0);   // the tower is card 0's
     engines.push_back(std::make_unique<ri::Engine>(c, checkpoint, len, draft, chunk, kv8, int8_pass));
     lens.push_back(len);
     pools.emplace_back();
@@ -881,10 +920,12 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   std::print(stderr, "load: {:.1f} s ({} engine{})\n",
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), engines.size(),
              engines.size() > 1 ? "s" : "");
+  load_vision(d0);
   if (draft) {
     const size_t capacity = d0.memory_bytes();
-    const uint32_t without = std::min(D::trained_max_len, ri::max_len_that_fits(desc, checkpoint.layout(), capacity, reserve,
-                                                                                false, chunk, kv8, int8_pass));
+    const uint32_t without = std::min(D::trained_max_len,
+                                      ri::max_len_that_fits(desc, checkpoint.layout(), capacity, reserve + vision_bytes,
+                                                            false, chunk, kv8, int8_pass));
     const size_t vram = ri::sizes(desc, checkpoint.layout(), lens[0], true, chunk, kv8, int8_pass).memory().drafter;
     std::print(stderr, "spec: {}, up to {:d} drafts a step (the K a request's acceptance picks), {:.2f} GB of card "
                "memory{}; prompt lookup inside it on{}\n",

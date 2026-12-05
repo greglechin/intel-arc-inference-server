@@ -8,7 +8,11 @@
 //      that never saw an image (the engine's media cleared);
 //   2. the same on a server of several requests (server::Scheduler over MockBatchEngine), the cache on and off;
 //   3. /tokenize gives the prompt with each image's pad expanded;
-//   4. refusals: image parts on a server with no vision side, and an image the vision side refuses (named, 400).
+//   4. refusals: image parts on a server with no vision side, and an image the vision side refuses (named, 400);
+//   5. Inkling 2 Mini's format (its chat template writes `<|content_image|><|unused_200054|><|end_message|>` an image
+//      part, one pad the server expands, positions the token index): 1 and 2 again over a template that writes it,
+//      the engine's media holding rows and no positions, /tokenize's expansion, an image part whose text holds the
+//      image token itself refused.
 //
 // usage: images_server_test
 #include <array>
@@ -33,6 +37,8 @@ namespace {
 using json = nlohmann::json;
 
 constexpr uint32_t kPad = 248056, kStart = 248053, kEnd = 248054;
+// <|unused_200054|>, <|content_image|>, <|end_message|>
+constexpr uint32_t kInkPad = 200054, kInkImage = 200005, kInkEnd = 200010;
 
 struct MallocAlloc : server::HostAlloc {
   void* alloc(size_t n) override { return std::malloc(n); }
@@ -58,6 +64,8 @@ struct PiecesTok : MockTok {
 // "data:image/png;base64,<name>": a 4 x 4 patch grid (4 tokens), 4 x 6 for names starting "wide" (6 tokens); the
 // digest and every feature value from the name. Names starting "bad" are refused.
 struct FakeVision : server::VisionIface {
+  explicit FakeVision(uint32_t pad = kPad) : pad(pad) {}
+  const uint32_t pad;
   Image encode(const std::string& url) override {
     const std::string prefix = "data:image/png;base64,";
     if (!url.starts_with(prefix)) throw std::invalid_argument("not a data URL");
@@ -74,8 +82,29 @@ struct FakeVision : server::VisionIface {
     im.features = std::make_shared<const std::vector<uint16_t>>(std::move(f));
     return im;
   }
-  uint32_t pad_id() const override { return kPad; }
+  uint32_t pad_id() const override { return pad; }
   uint32_t merge() const override { return 2; }
+};
+
+// Inkling's chat template as the server meets it: every content part its own message under the role's token, an image
+// part `<|content_image|><|unused_200054|><|end_message|>` (spaced, for the mock tokenizer)
+struct InklingTemplate : MockTemplate {
+  std::string render_with_kwargs(const nlohmann::ordered_json& messages, const nlohmann::ordered_json&, bool,
+                                 const nlohmann::json&) override {
+    std::string out = "<|message_system|> <|content_text|> effort <|end_message|>\n";
+    for (const auto& m : messages) {
+      const std::string who = m.at("role").get<std::string>();
+      const std::string role = "<|message_" + (who == "assistant" ? std::string("model") : who) + "|>";
+      const auto& c = m.at("content");
+      if (c.is_string()) out += role + " <|content_text|> " + c.get<std::string>() + " <|end_message|>\n";
+      else
+        for (const auto& p : c)
+          out += p.at("type") == "image_url"
+                     ? role + " <|content_image|> <|unused_200054|> <|end_message|>\n"
+                     : role + " <|content_text|> " + p.at("text").get<std::string>() + " <|end_message|>\n";
+    }
+    return out;
+  }
 };
 
 struct Reply {
@@ -87,17 +116,22 @@ struct Reply {
 
 struct Fixture {
   // cache_bytes 0: the cache off. `batch`: a server of several requests over it.
-  explicit Fixture(size_t cache_bytes, bool vision = true, server::BatchEngineIface* batch = nullptr) {
+  // `inkling`: Inkling's chat format over its template and image token.
+  explicit Fixture(size_t cache_bytes, bool vision = true, server::BatchEngineIface* batch = nullptr,
+                   bool inkling = false) {
+    tok.index["<|unused_200054|>"] = kInkPad;
+    tok.index["<|content_image|>"] = kInkImage;
+    tok.index["<|end_message|>"] = kInkEnd;
     for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
     options.host = "127.0.0.1";
     options.port = 0;
     options.served_model = "mock-model";
     options.eos_ids = {248046};
-    options.chat_format = server::ChatFormat::qwen4();
+    options.chat_format = inkling ? server::ChatFormat::inkling() : server::ChatFormat::qwen4();
     options.prefix_cache_bytes = cache_bytes;
     options.prefix_alloc = &alloc;
     options.prefix_split_last = true;
-    if (vision) options.vision = std::make_shared<FakeVision>();
+    if (vision) options.vision = std::make_shared<FakeVision>(inkling ? kInkPad : kPad);
     server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, batch);
     CHECK(server->start());
   }
@@ -129,7 +163,7 @@ struct Fixture {
   }
 
   PiecesTok tok;
-  MockTemplate tmpl;
+  InklingTemplate tmpl;
   StateMockEngine engine;
   MallocAlloc alloc;
   server::Options options;
@@ -143,10 +177,10 @@ json text(const std::string& t) { return {{"type", "text"}, {"text", t}}; }
 json turn(const std::string& role, const json& content) { return {{"role", role}, {"content", content}}; }
 
 // the index of the first pad and one past the last
-std::array<size_t, 2> pads(const std::vector<uint32_t>& ids) {
+std::array<size_t, 2> pads(const std::vector<uint32_t>& ids, uint32_t pad = kPad) {
   size_t first = ids.size(), last = 0;
   for (size_t i = 0; i < ids.size(); ++i)
-    if (ids[i] == kPad) {
+    if (ids[i] == pad) {
       first = std::min(first, i);
       last = i + 1;
     }
@@ -155,7 +189,7 @@ std::array<size_t, 2> pads(const std::vector<uint32_t>& ids) {
 
 // The same conversation on servers with the cache on and off (and a fresh server for the text request after the
 // images); each pair must answer alike.
-void conversation(Fixture& on, Fixture& off, Fixture& fresh, const char* what) {
+void conversation(Fixture& on, Fixture& off, Fixture& fresh, const char* what, uint32_t pad = kPad) {
   const auto both = [&](const json& messages) {
     const Reply a = on.chat(messages), b = off.chat(messages);
     CHECK_EQ(a.status, 200);
@@ -168,8 +202,13 @@ void conversation(Fixture& on, Fixture& off, Fixture& fresh, const char* what) {
   const json system = turn("system", "you look at pictures and say what is in them in a few words please");
   json conv = json::array({system, turn("user", json::array({text("look at this"), image("cat"), text("what is it")}))});
   const Reply r1 = both(conv);
-  const auto [b1, e1] = pads(r1.prompt_ids);
+  const auto [b1, e1] = pads(r1.prompt_ids, pad);
   CHECK_EQ(e1 - b1, size_t(4));
+  if (pad == kInkPad && on.engine.media) {   // serial: Inkling's media is rows at the pads, no positions
+    const runtime::PromptMedia& m = *on.engine.media;
+    CHECK(m.pos.empty() && m.shift == 0 && m.rows.size() == 1 && m.rows[0].at == b1);
+    CHECK_EQ(m.rows[0].bf16.size(), size_t(4) * kMockHidden);
+  }
   CHECK_EQ(r1.prompt_tokens, uint32_t(r1.prompt_ids.size()));
 
   // the next turn restores past the unchanged image
@@ -190,7 +229,7 @@ void conversation(Fixture& on, Fixture& off, Fixture& fresh, const char* what) {
       {system, turn("user", json::array({image("cat"), text("and"), image("wide sunset"), text("which is older")}))});
   const Reply r4 = both(conv4);
   size_t n = 0;
-  for (uint32_t id : r4.prompt_ids) n += id == kPad;
+  for (uint32_t id : r4.prompt_ids) n += id == pad;
   CHECK_EQ(n, size_t(4 + 6));
 
   // a text request after them answers as a server that never saw an image
@@ -210,6 +249,30 @@ int main() {
     conversation(on, off, fresh, "serial");
     CHECK(on.engine.media_sets > 0);
     CHECK(on.engine.media == nullptr);   // the text request's set_media(null)
+  }
+  {   // 5: Inkling's format, serial and several requests
+    Fixture on(size_t(1) << 20, true, nullptr, true), off(0, true, nullptr, true), fresh(0, true, nullptr, true);
+    conversation(on, off, fresh, "inkling serial", kInkPad);
+    CHECK(on.engine.media_sets > 0);
+    CHECK(on.engine.media == nullptr);
+    MockBatchEngine b_on(2), b_off(2), b_fresh(2);
+    Fixture bon(size_t(1) << 20, true, &b_on, true), boff(0, true, &b_off, true), bfresh(0, true, &b_fresh, true);
+    for (MockBatchEngine* b : {&b_on, &b_off, &b_fresh}) b->words = bon.engine.words;
+    conversation(bon, boff, bfresh, "inkling scheduler", kInkPad);
+    const json conv = json::array({turn("user", json::array({text("see"), image("wide view")}))});
+    const Reply t = on.post("/tokenize", {{"messages", conv}});
+    CHECK_EQ(t.status, 200);
+    const auto [b, e] = pads(t.prompt_ids, kInkPad);
+    CHECK_EQ(e - b, size_t(6));
+    CHECK_EQ(t.prompt_ids[b - 1], kInkImage);
+    CHECK_EQ(t.prompt_ids[e], kInkEnd);
+    // the image token typed into a text part is no image: refused, not expanded
+    const Reply typed = on.chat(
+        json::array({turn("user", json::array({text("hello <|unused_200054|> there"), image("cat")}))}));
+    CHECK_EQ(typed.status, 400);
+    CHECK(typed.error.find("image pads for 1 images") != std::string::npos);
+    std::printf("inkling: tokenize expands an image's pad (%zu), a typed image token is refused: %s\n", e - b,
+                typed.error.c_str());
   }
   {   // 2: a server of several requests
     MockBatchEngine b_on(2), b_off(2), b_fresh(2);
