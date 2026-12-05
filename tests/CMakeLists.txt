@@ -3588,6 +3588,10 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
   target_include_directories(qwen4exp_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(qwen4exp_kernels_test PRIVATE b70_l0 b70_qwen4exp_loader)
   b70_target_kernel_dir(qwen4exp_kernels_test)
+  get_property(_moe_ks GLOBAL PROPERTY B70_Q4_MOE_KS_KERNELS)   # --bench-moe's K splits
+  if(_moe_ks)
+    add_dependencies(qwen4exp_kernels_test ${_moe_ks})
+  endif()
   add_dependencies(qwen4exp_kernels_test ${B70_Q4EXP_DECODE_KERNELS} kernel_q4_ple_gather_M4_BF16 kernel_q4_ple_gather_M4_BF16_ST kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
     kernel_q4_moe_M1_E512_T10_D2560_I640_SHB kernel_q4_hc_combine_norm_M1_S1   # the MTP head's bf16 shared expert, S 1
     kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_slab_i8_N336    # prefill forms (test 8)
@@ -4466,12 +4470,8 @@ if(TARGET b70-serve)
     EXPECT "--parallel replica runs at most 8 Qwen3.8-Flash-Next requests (4 a card)")
   b70_serve_reject(cli_reject_serve_qwen4exp_seqs_five ${_q4_cfg} --max-num-seqs 5 --parallel tp
     EXPECT "runs at most 4 requests at once")
-  # Qwen4-35B-A3B's DFlash drafter: one card, one request (tests/model/qwen4-moe: the model_type stub)
-  b70_serve_reject(cli_reject_serve_qwen4_moe_dflash_tp ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec dflash
-    --parallel tp EXPECT "--spec dflash on Qwen4-35B-A3B runs on one card, one request at a time")
-  b70_serve_reject(cli_reject_serve_qwen4_moe_dflash_seqs ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec dflash
-    --max-num-seqs 2 EXPECT "--spec dflash on Qwen4-35B-A3B runs on one card, one request at a time")
-  # --vision: not on Kolibri-1 (no tower), and a named checkpoint that resolves
+  # --vision: not on Kolibri-1 (no tower), and a named checkpoint that resolves (tests/model/qwen4-moe: Qwen4-35B-A3B's
+  # model_type stub)
   b70_serve_reject(cli_reject_serve_vision_kolibri ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1 --vision Qwen/Qwen4-35B-A3B
     EXPECT "--vision Qwen/Qwen4-35B-A3B: Kolibri-1 has no vision tower")
   b70_serve_reject(cli_reject_serve_qwen4_moe_vision_missing ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
@@ -4487,7 +4487,6 @@ if(TARGET b70-serve)
   b70_serve_reject(cli_reject_serve_vision_max_pixels_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
     --parallel 1 --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off")
   set_tests_properties(
-    cli_reject_serve_qwen4_moe_dflash_tp cli_reject_serve_qwen4_moe_dflash_seqs
     cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
     cli_reject_serve_qwen4exp_vision_on_no_tower cli_reject_serve_vision_max_pixels_off
     cli_reject_serve_vision_kolibri cli_reject_serve_qwen4_moe_vision_missing
@@ -5004,6 +5003,24 @@ if(B70_Q4EXP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP AND B70_ORNITH)
     ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids one pp tp kv8 l0-int8 --layers 18)
   set_tests_properties(qwen4exp_media_flash_next_test qwen4exp_media_flash_next_layers_test
     PROPERTIES LABELS "checkpoint;qwen4exp;vision" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  # the same on two cards (pp, tp), and two requests a drafter session each (one card, pp, tp: each bitwise itself
+  # alone in ids and drafts, tests/runtime/qwen4exp_dflash_seqs_test.cc)
+  if(B70_TP)
+    foreach(mode pp tp)
+      add_test(NAME qwen4_moe_dflash_${mode}_test COMMAND qwen4_moe_dflash_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode})
+      set_tests_properties(qwen4_moe_dflash_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endforeach()
+  endif()
+  if(TARGET qwen4exp_dflash_seqs_test)
+    foreach(mode one pp tp)
+      add_test(NAME qwen4_moe_dflash_seqs_${mode}_test COMMAND qwen4exp_dflash_seqs_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        RadixArk/Qwen4-35B-A3B-Dflash2 ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode})
+      set_tests_properties(qwen4_moe_dflash_seqs_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;dflash"
+        SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endforeach()
+  endif()
 endif()
 # ==== Qwen4-35B-A3B's DFlash 2 drafter ==== (end) ====
 
