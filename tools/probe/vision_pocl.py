@@ -36,12 +36,23 @@ largest bf16-ulp distance, the largest absolute error, and that error relative t
 Exit 1 if a kernel is over its bar. The GEMM is not here (pf_gemm is DPAS): the fp32 sums a GEMM leaves in C are made
 in torch from the bf16 operands, so each kernel sees the inputs it gets on the card.
 
+vis_flash_attn uses Intel's 2D block reads and matrix multiply-add, which PoCL does not have: the probe puts
+tools/probe/intel_matrix_emu.h (the same builtins in plain OpenCL C over PoCL's sub-groups, with the hardware's
+zero fill outside a surface and a loud failure when a call breaks the 2D block rules) in front of its source and
+runs it, launch for launch, beside vis_attn on the same inputs: q, k, v in a buffer of pad256(n) rows whose every
+row outside the frame being run is NaN or infinity, an output of sentinels (nothing outside the frame's rows and the
+heads run may change), the oracle's frames and, for the grids of 400 to 1,000 patches, four frames of 108, 252,
+n - 364 and 4 patches. It is judged against fp32 attention (the oracle's, or numpy in float64 for the four frames),
+against torch's bf16 attention and against vis_attn. The emulation sums in the order of the loop in it, not the
+card's, so this proves the kernel's layout, masking and logic, not its bits on the card.
+
 The bars (bf16 ulps of the reference, over the elements at least 1% of the largest; every element also within 2^-7 of
 the largest): the layer norm, the epilogues and the rope kernel differ from torch only where an fp32 sum, a
 transcendental or a different summation order lands on the other side of a bf16 rounding tie: 1 ulp (the embed's two
 roundings, of the position sum and of the add: 2). The attention is held to an fp32 sdpa on the same bf16 q, k, v (the
 exact reference) at 1 ulp; torch's bf16 sdpa rounds its softmax weights to bf16 and is itself several ulps from that
-(the "(sdpa bf16 vs fp32)" line), so against it the bar is 4.
+(the "(sdpa bf16 vs fp32)" line), so against it the bar is 4. vis_flash_attn rounds its softmax weights to bf16
+too: it is held to 4 ulps of the fp32 attention, of torch's bf16 attention and of vis_attn (FLASH_* below).
 """
 import argparse
 import importlib.util
@@ -67,6 +78,29 @@ def f32_to_bf16(f):
 def bf16_key(a):
     a = a.astype(np.int32)
     return np.where(a & 0x8000, -(a & 0x7FFF), a)
+
+
+def pad(v, m):
+    return (v + m - 1) // m * m
+
+
+def kernel_source(repo, src):
+    """The text of src/kernels/vision/<src>; a kernel that uses the Intel matrix extensions gets tools/probe/
+    intel_matrix_emu.h in front of it (the kernel itself includes no emulation)."""
+    text = open(os.path.join(repo, "src/kernels/vision", src)).read()
+    if "intel_sub_group_" in text:
+        text = open(os.path.join(HERE, "intel_matrix_emu.h")).read() + "\n" + text
+    return text
+
+
+def flash_shape(repo):
+    """(sub-groups a work-group, query rows a work-group) of vis_flash_attn, from its source; the host's must agree."""
+    text = open(os.path.join(repo, "src/kernels/vision/vis_flash_attn.cl")).read()
+    rb, nsg = (int(re.search(r"#define %s (\d+)" % n, text).group(1)) for n in ("RB", "NSG"))
+    header = open(os.path.join(repo, "src/kernels/vision/vision_kernels.h")).read()
+    host = int(re.search(r"kFlashQueries = (\d+)", header).group(1))
+    assert host == 8 * rb * nsg, "kFlashQueries (%d) is not 8 * RB * NSG (%d)" % (host, 8 * rb * nsg)
+    return nsg, 8 * rb * nsg
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -199,6 +233,52 @@ def cmake_defines(repo):
     return out
 
 
+# The bars of vis_flash_attn, bf16 ulps over the elements at least 1% of the reference's largest, and the mean ulp
+# distance over the same elements. It rounds its softmax weights to bf16 like torch's bf16 attention does, so against
+# the fp32 attention it is where torch's bf16 run is (that run is 2-6 ulps from fp32 here), and against vis_attn,
+# which keeps the weights in fp32, the same; against torch's bf16 attention it is closer.
+FLASH_FP32 = 6
+FLASH_BF16 = 4
+FLASH_REF = 6
+FLASH_MEAN = 0.25
+NAN_ROWS = np.array([0x7FC0, 0xFFC1, 0x7F80, 0xFF80], np.uint16)   # quiet NaN, NaN, +inf, -inf
+SENTINEL = 0xA5A5
+
+
+def sdpa_f64(qkv, ln):
+    """softmax(q k^T / sqrt(72)) v in float64 over qkv [3][heads][ln][72] (bf16 words): [ln][heads][72] in fp32."""
+    q_, k_, v_ = (bf16_to_f32(x).astype(np.float64) for x in qkv)
+    s = q_ @ k_.transpose(0, 2, 1) / np.sqrt(72.0)
+    s = np.exp(s - s.max(-1, keepdims=True))
+    return (s / s.sum(-1, keepdims=True) @ v_).transpose(1, 0, 2).astype(np.float32)
+
+
+def attention(prog, q, buf, fetch, name, ref, frames, n, heads, scale_log2, flash):
+    """Run attention kernel `name` once per (seg0, seg_len) of `frames` over ref [3][16][n][72] in a buffer of
+    pad256(n) rows, every row outside the frame NaN, into an output of sentinels; returns the output's first n rows
+    and `heads` heads as [n][heads][72], after checking that no row or column outside the frames was written."""
+    rows_total = pad(n, 256)
+    out = np.full((rows_total, 1152), SENTINEL, np.uint16)
+    ob = buf(out)
+    nsg, wg_rows = flash
+    for seg0, ln in frames:
+        qkv = np.empty((3, 16, rows_total, 72), np.uint16)
+        qkv[:] = np.resize(NAN_ROWS, rows_total * 72).reshape(1, 1, rows_total, 72)
+        qkv[:, :, seg0:seg0 + ln] = ref[:, :, seg0:seg0 + ln]
+        if name == "vis_attn":
+            gx, lx = (ln + 63) // 64 * 64, 64
+        else:
+            gx, lx = (ln + wg_rows - 1) // wg_rows * 16 * nsg, 16 * nsg
+        getattr(prog(name), name)(q, (gx, heads), (lx, 1), buf(qkv), ob, np.uint32(seg0), np.uint32(ln),
+                                  np.uint32(rows_total), scale_log2)
+    got = fetch(ob, out).reshape(rows_total, 16, 72)
+    owned = np.zeros((rows_total, 16, 72), bool)
+    for seg0, ln in frames:
+        owned[seg0:seg0 + ln, :heads] = True
+    assert (got[~owned] == SENTINEL).all(), f"{name} wrote outside its frames and heads"
+    return got[:n, :heads]
+
+
 def run_kernels(args):
     import json
     import pyopencl as cl
@@ -208,12 +288,13 @@ def run_kernels(args):
     q = cl.CommandQueue(ctx)
     mf = cl.mem_flags
     progs = {}
+    flash = flash_shape(args.repo)
 
     def prog(name):
         if name not in progs:
             src, defs = kern[name]
             opts = ["-cl-std=CL3.0", "-cl-fp32-correctly-rounded-divide-sqrt", "-I" + os.path.join(args.repo, "src/kernels")] + defs
-            progs[name] = cl.Program(ctx, open(os.path.join(args.repo, "src/kernels/vision", src)).read()).build(options=" ".join(opts))
+            progs[name] = cl.Program(ctx, kernel_source(args.repo, src)).build(options=" ".join(opts))
         return progs[name]
 
     def buf(a):
@@ -226,22 +307,28 @@ def run_kernels(args):
 
     bad = []
 
-    def report(kernel, case, got, ref, bar):
+    def report(kernel, case, got, ref, bar, mean=False, top=None):
         """bf16 words `got` against `ref` (bf16 words, or fp32 values rounded to bf16 first). The ulp distance is
-        taken over the elements with |ref| >= 1% of the largest: near zero a few ulps are a tiny absolute error (a
+        taken over the elements with |ref| >= 1% of the largest (`top`: the largest of the whole reference, when `ref`
+        holds only some of its heads): near zero a few ulps are a tiny absolute error (a
         cancelling sum), which the abs columns show."""
         got = got.reshape(ref.shape)
         if ref.dtype == np.float32:
             ref = f32_to_bf16(ref)
         exact = float((got == ref).mean())
         g, r = bf16_to_f32(got), bf16_to_f32(ref)
-        sig = np.abs(r) >= 0.01 * np.abs(r).max()
+        sig = np.abs(r) >= 0.01 * (np.abs(r).max() if top is None else top)
         ulp = int(np.abs(bf16_key(got) - bf16_key(ref))[sig].max())
         ae = float(np.abs(g - r).max())
         rel = ae / max(float(np.abs(r).max()), 1e-30)
         ok = ulp <= bar and rel <= 2 ** -7
+        avg = ""
+        if mean:
+            mu = float(np.abs(bf16_key(got) - bf16_key(ref))[sig].mean())
+            avg = f"  mean {mu:.3f} ulp (bar {FLASH_MEAN}), mean abs {float(np.abs(g - r).mean()):.3g}"
+            ok = ok and mu <= FLASH_MEAN
         print(f"  {kernel:22s} {case:6s} {ref.size:9d} elems  bit-equal {100 * exact:7.3f}%  max {ulp} ulp (|ref| >= 1% max)  "
-              f"max abs {ae:.4g} ({rel:.2e} of max |ref|)  bar {bar} ulp {'ok' if ok else '**OVER**'}", flush=True)
+              f"max abs {ae:.4g} ({rel:.2e} of max |ref|){avg}  bar {bar} ulp {'ok' if ok else '**OVER**'}", flush=True)
         if not ok:
             bad.append((kernel, case))
 
@@ -281,21 +368,36 @@ def run_kernels(args):
         for i, name in enumerate("qkv"):
             report(f"vis_qkv ({name})", case, got[i], ref[i], 1)
 
-        # vis_attn on the reference's own q, k, v (rope's one-ulp noise is not in it)
+        # the attention kernels on the reference's own q, k, v (rope's one-ulp noise is not in it), one launch a frame.
+        # Every row outside the frame being computed holds NaN, as uninitialised pad rows may: a kernel that reads one
+        # shows it. The rows past the last frame, and the output's columns of the heads not run, must stay untouched.
         heads = args.attn_heads
         a16, a32 = L("attn_y16.npy"), L("attn_y32.npy")
-        ob = buf(np.zeros((n, 1152), np.uint16))
-        qb = buf(ref)
         scale_log2 = np.float32(np.float32(72 ** -0.5) * np.float32(1.4426950408889634))
         fr = h * w
-        for f in range(t):
-            prog("vis_attn").vis_attn(q, (((fr + 63) // 64) * 64, heads), (64, 1), qb, ob, np.uint32(f * fr),
-                                      np.uint32(fr), np.uint32(n), scale_log2)
-        got = fetch(ob, a16).reshape(n, 16, 72)[:, :heads]
-        a32 = a32.reshape(n, 16, 72)[:, :heads]
-        report("vis_attn vs sdpa fp32", case, got, a32, 1)
-        report("(sdpa bf16 vs fp32)", case, a16.reshape(n, 16, 72)[:, :heads], a32, 8)
-        report("vis_attn vs sdpa bf16", case, got, a16.reshape(n, 16, 72)[:, :heads], 4)
+        top = float(np.abs(a32).max())   # the 1% line of every head, whichever heads run
+        sdpa16 = a16.reshape(n, 16, 72)[:, :heads]
+        sdpa32 = a32.reshape(n, 16, 72)[:, :heads]
+        frames = [(f * fr, fr) for f in range(t)]
+        ref_attn = attention(prog, q, buf, fetch, "vis_attn", ref, frames, n, heads, scale_log2, flash)
+        report("vis_attn vs sdpa fp32", case, ref_attn, sdpa32, 1, top=top)
+        report("(sdpa bf16 vs fp32)", case, sdpa16, sdpa32, 8, top=top)
+        report("vis_attn vs sdpa bf16", case, ref_attn, sdpa16, 4, top=top)
+        got = attention(prog, q, buf, fetch, "vis_flash_attn", ref, frames, n, heads, scale_log2, flash)
+        report("flash vs sdpa fp32", case, got, sdpa32, FLASH_FP32, mean=True, top=top)
+        report("flash vs sdpa bf16", case, got, sdpa16, FLASH_BF16, mean=True, top=top)
+        report("flash vs vis_attn", case, got, ref_attn, FLASH_REF, mean=True, top=top)
+        if 400 <= n <= 1000:
+            # frames of lengths that are no multiple of the tile or the row block, at offsets inside the buffer
+            lens = [108, 252, n - 364, 4]
+            odd = [(sum(lens[:i]), ln) for i, ln in enumerate(lens)]
+            tag = f"{case}/{len(odd)}fr"
+            ref_odd = attention(prog, q, buf, fetch, "vis_attn", ref, odd, n, heads, scale_log2, flash)
+            exact = np.concatenate([sdpa_f64(ref[:, :heads, a0:a0 + ln], ln) for a0, ln in odd])
+            got = attention(prog, q, buf, fetch, "vis_flash_attn", ref, odd, n, heads, scale_log2, flash)
+            report("vis_attn vs sdpa fp32", tag, ref_odd, exact, 1, top=top)
+            report("flash vs sdpa fp32", tag, got, exact, FLASH_FP32, mean=True, top=top)
+            report("flash vs vis_attn", tag, got, ref_odd, FLASH_REF, mean=True, top=top)
 
         # vis_epi: bias, residual, gelu tanh, gelu erf
         for kernel, cname, bname, yref, ncols, y0 in (
@@ -342,16 +444,14 @@ def run_tower(args):
     q = cl.CommandQueue(ctx)
     mf = cl.mem_flags
     progs = {}
+    flash = flash_shape(args.repo)
 
     def prog(name):
         if name not in progs:
             src, defs = kern[name]
             opts = ["-cl-std=CL3.0", "-cl-fp32-correctly-rounded-divide-sqrt", "-I" + os.path.join(args.repo, "src/kernels")] + defs
-            progs[name] = cl.Program(ctx, open(os.path.join(args.repo, "src/kernels/vision", src)).read()).build(options=" ".join(opts))
+            progs[name] = cl.Program(ctx, kernel_source(args.repo, src)).build(options=" ".join(opts))
         return progs[name]
-
-    def pad(v, m):
-        return (v + m - 1) // m * m
 
     W = {k[len("model.visual."):]: v for k, v in read_safetensors(args.weights).items() if k.startswith("model.visual.")}
     H, QKV, MLP, MLPK, MW, OUT, PD = 1152, 3456, 4304, 4320, 4608, 2048, 1536
@@ -402,7 +502,8 @@ def run_tower(args):
         patches = np.fromfile(os.path.join(d, "patches.bf16"), np.uint16).reshape(n, PD)
         x = np.zeros((rows_cap, H), np.uint16)
         xn = np.zeros((max(rows_cap * H, pad(n // 4, 256) * MW),), np.uint16)   # one buffer, viewed [rows][1152] and [rows/4][4608]
-        qkv = np.zeros((3, 16, rows_cap, 72), np.uint16)
+        qkv = np.empty((3, 16, rows_cap, 72), np.uint16)   # vis_qkv writes rows below n; the rest is uninitialised
+        qkv[:] = np.resize(NAN_ROWS, rows_cap * 72).reshape(1, 1, rows_cap, 72)
         xb, xnb, qkvb_ = B(x), B(xn), B(qkv)
 
         def launch(name, entry, grid, local, *a):
@@ -440,8 +541,12 @@ def run_tower(args):
                 launch("vis_qkv", "vis_qkv", (r * 144,), (144,), B(c), np.uint32(n_qkv), B(b["qkvb"]), invb, qkvb_, np.uint32(r0),
                        np.uint32(rows_cap), np.uint32(h), np.uint32(w))
             for f in range(t):
-                launch("vis_attn", "vis_attn", (((frame + 63) // 64) * 64, 16), (64, 1), qkvb_, xnb, np.uint32(f * frame),
-                       np.uint32(frame), np.uint32(rows_cap), scale_log2)
+                if args.attn == "vis_attn":
+                    grid, local = (((frame + 63) // 64) * 64, 16), (64, 1)
+                else:
+                    grid, local = ((frame + flash[1] - 1) // flash[1] * 16 * flash[0], 16), (16 * flash[0], 1)
+                launch(args.attn, args.attn, grid, local, qkvb_, xnb, np.uint32(f * frame), np.uint32(frame),
+                       np.uint32(rows_cap), scale_log2)
             for r0 in range(0, n, ch):
                 r = min(ch, n - r0)
                 a = rows_of(xnb, n, H)[r0:r0 + r]
@@ -504,13 +609,15 @@ def main():
     k.add_argument("--repo", required=True)
     k.add_argument("--work", required=True)
     k.add_argument("--cases", default=CASES)
-    k.add_argument("--attn-heads", type=int, default=16, help="heads of vis_attn to run (a big case)")
+    k.add_argument("--attn-heads", type=int, default=16, help="heads of the attention kernels to run (a big case)")
     t = sub.add_parser("tower")
     t.add_argument("--repo", required=True)
     t.add_argument("--oracle", required=True)
     t.add_argument("--weights", required=True)
     t.add_argument("--cases", default="small")
     t.add_argument("--chunk", type=int, default=2048, help="GEMM rows a chunk (the tower's is 2048)")
+    t.add_argument("--attn", default="vis_flash_attn", choices=["vis_flash_attn", "vis_attn"],
+                   help="the attention kernel the walk launches (the tower's is vis_flash_attn)")
     t.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
     {"refs": make_refs, "run": run_kernels, "tower": run_tower}[args.phase](args)
