@@ -4,8 +4,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <format>
+#include <map>
 #include <print>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace server {
@@ -14,6 +17,7 @@ struct PrefixCache::Entry {
   bool is_block = true;
   Entry* parent = nullptr;               // nullptr only for the root
   uint64_t hash = 0;                     // the chain: hash(parent->hash, ids)
+  uint64_t id = 0;                       // the disk tier's chain (disk_chain), set when the tier is on
   uint32_t begin = 0, end = 0;           // KV [begin, end); a snapshot's pos is `end`
   std::vector<uint32_t> ids;             // ids [begin, end), exact
   void* state = nullptr;                 // snapshot only
@@ -27,6 +31,15 @@ struct PrefixCache::Entry {
   uint64_t lru = 0;
   int pins = 0;
   bool ready = false;
+  // The disk tier. A stub (resident false) is an entry only its file holds: its ids, sizes and place in the tree stay
+  // (`bytes` and `state_alloc` are what a promotion allocates), its memory is gone.
+  bool resident = true;
+  bool with_head = false;                // a snapshot that keeps a head image
+  bool on_disk = false;                  // its file is complete
+  bool writing = false;                  // queued for the writer: its memory must stay as it is
+  bool dead = false;                     // its file is gone (or its parent's is): never a hit again
+  int res_kids = 0;                      // children that are resident
+  std::string file;
 };
 
 namespace {
@@ -42,6 +55,10 @@ uint8_t kNoBytes = 0;
 
 bool same_ids(const std::vector<uint32_t>& a, const uint32_t* b) {
   return std::memcmp(a.data(), b, a.size() * sizeof(uint32_t)) == 0;
+}
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 }  // namespace
 
@@ -78,20 +95,23 @@ PrefixCache::PrefixCache(size_t budget_bytes, size_t state_bytes, KvBytesFn kv_b
   if (!kv_bytes_) throw std::invalid_argument("PrefixCache: no kv_bytes function");
   root_->ready = true;
   root_->hash = kv_form;   // every chain starts from the KV form (0 = bf16)
+  root_->id = kv_form;
 }
 
 uint64_t PrefixCache::kv_form() const { return root_->hash; }
 
 PrefixCache::~PrefixCache() {
+  disk_.reset();   // the writer finishes before the memory it reads from goes back
   for (auto& e : all_) everybody_wants_a_backstage_pass(*e);
 }
 
 void PrefixCache::everybody_wants_a_backstage_pass(const Entry& e) {
+  if (!e.resident) return;
   if (e.state_alloc) alloc_.free(e.state, e.state_alloc);
   if (e.kv && e.bytes > e.state_alloc) alloc_.free(e.kv, e.bytes - e.state_alloc);
 }
 
-size_t PrefixCache::entries() const { return all_.size(); }
+size_t PrefixCache::entries() const { return n_resident_; }
 
 uint64_t PrefixCache::hash(uint64_t parent, const uint32_t* ids, size_t n) const {
   if (hash_) return hash_(parent, ids, n);
@@ -103,7 +123,7 @@ uint64_t PrefixCache::hash(uint64_t parent, const uint32_t* ids, size_t n) const
 PrefixCache::Entry* PrefixCache::find_block(Entry* parent, const uint32_t* ids) const {
   const uint64_t h = hash(parent->hash, ids, block_);
   for (Entry* c : parent->children)
-    if (c->is_block && c->ready && c->hash == h && same_ids(c->ids, ids)) return c;
+    if (c->is_block && c->ready && !c->dead && c->hash == h && same_ids(c->ids, ids)) return c;
   return nullptr;
 }
 
@@ -112,7 +132,7 @@ PrefixCache::Entry* PrefixCache::find_snap(Entry* parent, const uint32_t* ids,
   const uint32_t n = end - parent->end;
   const uint64_t h = hash(parent->hash, ids, n);
   for (Entry* c : parent->children)
-    if (!c->is_block && c->end == end && c->hash == h && same_ids(c->ids, ids)) return c;
+    if (!c->is_block && !c->dead && c->end == end && c->hash == h && same_ids(c->ids, ids)) return c;
   return nullptr;
 }
 
@@ -125,25 +145,37 @@ void PrefixCache::but_a_rooms_too_small_cant_fit_that_mass(Entry* e) {
   Entry* p = e->parent;
   p->children.erase(std::find(p->children.begin(), p->children.end(), e));
   everybody_wants_a_backstage_pass(*e);
-  used_ -= e->bytes;
+  if (e->resident) {
+    used_ -= e->bytes;
+    --n_resident_;
+    --p->res_kids;
+  }
+  if (e->dead) --n_dead_;
+  if (const auto f = by_file_.find(e->file); f != by_file_.end() && f->second == e) by_file_.erase(f);
   auto it = std::find_if(all_.begin(), all_.end(), [e](const auto& u) { return u.get() == e; });
   all_.erase(it);
 }
 
 bool PrefixCache::excommunicado() {
+  reap();
   Entry* victim = nullptr;
   for (auto& u : all_) {
     Entry* e = u.get();
-    if (!e->children.empty() || e->pins > 0 || !e->ready) continue;
+    if (!e->resident || e->res_kids != 0 || e->pins > 0 || !e->ready || e->writing) continue;
+    // an entry without a file leaves the tree, so it must have nothing hanging off it
+    if (!e->on_disk && !e->children.empty()) continue;
     if (victim == nullptr || e->lru < victim->lru) victim = e;
   }
   if (victim == nullptr) return false;
   // A dropped snapshot is a prefix cache miss for the next prompt that would have restored from it: say so.
-  std::print(stderr, "prefix cache: full - dropped the least recently used {} ending at {:d} ids ({:.1f} MB) for a new entry; "
+  const bool kept = victim->on_disk && !victim->dead;
+  std::print(stderr, "prefix cache: full - dropped the least recently used {} ending at {:d} ids ({:.1f} MB) for a new entry{}; "
                      "{:d} entries left, {:.2f} of {:.2f} GB\n",
-             victim->is_block ? "block" : "snapshot", victim->end, victim->bytes / 1e6, all_.size() - 1,
+             victim->is_block ? "block" : "snapshot", victim->end, victim->bytes / 1e6,
+             !disk_ ? "" : kept ? " (still on disk)" : " (not on disk)", n_resident_ - 1,
              (used_ - victim->bytes) / 1e9, budget_ / 1e9);
-  but_a_rooms_too_small_cant_fit_that_mass(victim);
+  if (kept) to_stub(victim);
+  else but_a_rooms_too_small_cant_fit_that_mass(victim);
   return true;
 }
 
@@ -164,6 +196,7 @@ void* PrefixCache::alloc(size_t bytes) {
 
 PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_t end,
                                        bool is_block_end, bool head) {
+  reap();
   Slot slot;
   if (end == 0 || ids.size() < end) return slot;
   if (is_block_end != (end % block_ == 0))
@@ -177,6 +210,8 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
     if (b == nullptr) break;
     b->lru = ++clock_;
     pin(b);
+    maybe_write(b);
+    touch(b);
     node = b;
     at += block_;
   }
@@ -191,11 +226,14 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
     e->end = at + block_;
     e->ids.assign(ids.begin() + at, ids.begin() + at + block_);
     e->hash = hash(node->hash, e->ids.data(), block_);
+    if (disk_) e->id = disk_chain(node->id, e->ids.data(), block_);
     e->kv = p;
     e->bytes = bytes;
     e->lru = ++clock_;
     used_ += bytes;
     node->children.push_back(e.get());
+    ++node->res_kids;
+    ++n_resident_;
     pin(e.get());
     slot.kv.push_back({at, at + block_, p});
     slot.entries.push_back(e.get());
@@ -206,6 +244,8 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
   // The snapshot at `end`, under the block that ends at base.
   if (Entry* s = find_snap(node, ids.data() + base, end)) {
     s->lru = ++clock_;
+    maybe_write(s);
+    touch(s);
     return slot;
   }
   const size_t kv = end > base ? kv_bytes_(end - base) : 0;
@@ -235,14 +275,18 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
   e->end = end;
   e->ids.assign(ids.begin() + base, ids.begin() + end);
   e->hash = hash(node->hash, e->ids.data(), end - base);
+  if (disk_) e->id = disk_chain(node->id, e->ids.data(), end - base);
   e->state = p;
   e->kv = q;
   e->head = hb ? static_cast<uint8_t*>(p) + state_bytes_ : nullptr;
+  e->with_head = hb != 0;
   e->state_alloc = sb;
   e->bytes = sb + kv;
   e->lru = ++clock_;
   used_ += kv;
   node->children.push_back(e.get());
+  ++node->res_kids;
+  ++n_resident_;
   pin(e.get());
   slot.state = p;
   slot.head = e->head;
@@ -253,7 +297,10 @@ PrefixCache::Slot PrefixCache::reserve(const std::vector<uint32_t>& ids, uint32_
 }
 
 void PrefixCache::commit(const Slot& slot) {
-  for (Entry* e : slot.entries) e->ready = true;
+  for (Entry* e : slot.entries) {
+    e->ready = true;
+    maybe_write(e);
+  }
 }
 
 void PrefixCache::release() {
@@ -321,6 +368,10 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
   Plan out;
   const uint32_t len = uint32_t(prompt.size());
   if (len == 0) return out;
+  reap();
+  promoted_ = 0;
+  promoted_bytes_ = 0;
+  promoted_ms_ = 0;
   uint32_t lcp = 0;
   if (resident_valid) {
     const size_t n = std::min(prompt.size(), resident.size());
@@ -329,21 +380,24 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
   const bool cont = resident_valid && !resident.empty() && resident.size() <= len - 1 &&
                     lcp == resident.size();
 
-  // The deepest snapshot whose ids are prompt[0:p], p <= len - 1 - or with `whole` p == len for one
-  // that keeps a head image.
+  // The snapshots whose ids are prompt[0:p], p <= len - 1 - or with `whole` p == len for one that keeps a head
+  // image - each with the number of matched blocks below it; the deepest that can be restored is the restore point.
   const uint32_t top = whole ? len : len - 1;
   std::vector<Entry*> chain;             // matched blocks, root excluded
+  struct Candidate {
+    Entry* snap;
+    size_t blocks;
+  };
+  std::vector<Candidate> candidates;
   Entry* node = root_.get();
-  Entry* best = nullptr;
   for (;;) {
     for (Entry* c : node->children) {
-      if (c->is_block || !c->ready) continue;
+      if (c->is_block || !c->ready || c->dead) continue;
       const uint32_t e = c->end;
-      if (e > len - 1 && (e > top || c->head == nullptr)) continue;
-      if (best != nullptr && e <= best->end) continue;
+      if (e > len - 1 && (e > top || !c->with_head)) continue;
       if (c->hash != hash(node->hash, prompt.data() + node->end, e - node->end)) continue;
       if (!same_ids(c->ids, prompt.data() + node->end)) continue;
-      best = c;
+      candidates.push_back({c, chain.size()});
     }
     if (node->end + block_ > top) break;
     Entry* b = find_block(node, prompt.data() + node->end);
@@ -351,22 +405,37 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
     chain.push_back(b);
     node = b;
   }
+  std::stable_sort(candidates.begin(), candidates.end(),
+                   [](const Candidate& a, const Candidate& b) { return a.snap->end > b.snap->end; });
 
-  if (best != nullptr && (!cont || best->end > resident.size())) {
+  // The deepest one whose entries are all in RAM or can be read into it; a file that is gone or fails its checks
+  // sends the plan to the next best, and with none left it continues the resident session or starts cold.
+  for (const Candidate& cand : candidates) {
+    Entry* best = cand.snap;
+    if (cont && best->end <= resident.size()) break;
+    if (best->dead) continue;
+    const uint32_t d = std::min(lcp, best->end);
+    std::vector<Entry*> need;            // what the restore reads
+    for (size_t i = 0; i < cand.blocks; ++i)
+      if (chain[i]->end > d) need.push_back(chain[i]);
+    need.push_back(best);
+    if (!bring_in(need)) continue;
+    reap_dead();
     out.kind = Plan::Restore;
     out.restart = best->end;
     out.state = best->state;
     if (best->end == len) out.head = best->head;
-    const uint32_t d = std::min(lcp, best->end);
     out.kv_from = best->end;
-    for (Entry* b : chain) {
-      if (b->end > best->begin) break;   // blocks below the snapshot's base only
+    for (size_t i = 0; i < cand.blocks; ++i) {   // blocks below the snapshot's base only
+      Entry* b = chain[i];
       if (b->end > d) {
         out.kv.push_back({b->begin, b->end, b->kv});
         out.kv_from = std::min(out.kv_from, b->begin);
       }
       b->lru = ++clock_;
       pin(b);
+      maybe_write(b);
+      touch(b);
     }
     if (best->end > best->begin && best->end > d) {
       out.kv.push_back({best->begin, best->end, best->kv});
@@ -374,25 +443,264 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
     }
     best->lru = ++clock_;
     pin(best);
+    maybe_write(best);
+    touch(best);
+    out.disk_entries = promoted_;
+    out.disk_bytes = promoted_bytes_;
+    out.disk_ms = promoted_ms_;
     return out;
   }
+  reap_dead();
   if (cont) {
     out.kind = Plan::Continue;
     out.restart = uint32_t(resident.size());
     out.kv_from = out.restart;
   }
+  out.disk_entries = promoted_;
+  out.disk_bytes = promoted_bytes_;
+  out.disk_ms = promoted_ms_;
   return out;
+}
+
+// ---- the disk tier -----------------------------------------------------------------
+
+DiskMeta PrefixCache::meta_of(const Entry& e) const {
+  DiskMeta m;
+  m.is_block = e.is_block;
+  m.begin = e.begin;
+  m.end = e.end;
+  m.id = e.id;
+  m.parent_id = e.parent->id;
+  m.state_bytes = e.state_alloc;
+  m.kv_bytes = e.bytes - e.state_alloc;
+  m.head = e.with_head;
+  m.ids = e.ids;
+  return m;
+}
+
+void PrefixCache::enable_disk(const DiskConfig& cfg) {
+  DiskIdentity id;
+  id.model = cfg.model;
+  id.root = root_->hash;
+  id.state_bytes = state_bytes_;
+  id.kv_block_bytes = kv_bytes_(block_);
+  id.head_bytes = head_bytes_;
+  id.block = block_;
+  disk_ = std::make_unique<PrefixDisk>(cfg, id);
+  std::vector<PrefixDisk::File> files = disk_->scan();
+  // Parents before their children: by end, a block before the snapshot that ends where it does.
+  std::sort(files.begin(), files.end(), [](const PrefixDisk::File& a, const PrefixDisk::File& b) {
+    return a.meta.end != b.meta.end ? a.meta.end < b.meta.end : a.meta.is_block && !b.meta.is_block;
+  });
+  // A block is found by its end and id; two files with both (an id collision) are neither believed.
+  std::map<std::pair<uint32_t, uint64_t>, int> twins;
+  for (const auto& f : files)
+    if (f.meta.is_block) ++twins[{f.meta.end, f.meta.id}];
+  std::map<std::pair<uint32_t, uint64_t>, Entry*> blocks;
+  size_t found = 0, bytes = 0, dropped = 0;
+  for (auto& f : files) {
+    DiskMeta& m = f.meta;
+    Entry* parent = nullptr;
+    if (m.begin == 0) {
+      parent = root_.get();
+    } else if (const auto it = blocks.find({m.begin, m.parent_id}); it != blocks.end()) {
+      parent = it->second;
+    }
+    const uint32_t n = m.end - m.begin;
+    bool ok = parent != nullptr && parent->id == m.parent_id && m.ids.size() == n &&
+              (!m.is_block || twins[{m.end, m.id}] == 1) &&
+              disk_chain(parent->id, m.ids.data(), m.ids.size()) == m.id;
+    if (ok && m.is_block)
+      ok = m.begin % block_ == 0 && n == block_ && m.state_bytes == 0 && !m.head && m.kv_bytes == kv_bytes_(block_);
+    else if (ok)
+      ok = m.end != 0 && m.begin == m.end / block_ * block_ && (!m.head || head_bytes_ != 0) &&
+           m.state_bytes == state_bytes_ + (m.head ? head_bytes_ : 0) && m.kv_bytes == (n ? kv_bytes_(n) : 0);
+    if (!ok) {
+      disk_->remove(f.name);
+      ++dropped;
+      continue;
+    }
+    auto e = std::make_unique<Entry>();
+    e->is_block = m.is_block;
+    e->parent = parent;
+    e->begin = m.begin;
+    e->end = m.end;
+    e->ids = std::move(m.ids);
+    e->hash = hash(parent->hash, e->ids.data(), e->ids.size());
+    e->id = m.id;
+    e->state_alloc = m.state_bytes;
+    e->bytes = m.state_bytes + m.kv_bytes;
+    e->with_head = m.head;
+    e->resident = false;
+    e->ready = true;
+    e->on_disk = true;
+    e->file = f.name;
+    parent->children.push_back(e.get());
+    by_file_[f.name] = e.get();
+    if (e->is_block) blocks[{e->end, e->id}] = e.get();
+    all_.push_back(std::move(e));
+    ++found;
+    bytes += f.bytes;
+  }
+  std::print(stderr, "prefix cache disk: {} (namespace {}), cap {:.1f} GB ({}); {:d} entries, {:.2f} GB found{}\n",
+             cfg.dir.c_str(), disk_->ns().substr(0, 8).c_str(), cfg.cap_bytes / 1e9, cfg.cap_why.c_str(), found,
+             bytes / 1e9, dropped ? std::format("; {:d} unusable files deleted", dropped).c_str() : "");
+}
+
+void PrefixCache::forget_disk() {
+  if (disk_) disk_->forget();
+}
+
+size_t PrefixCache::disk_entries() {
+  reap();
+  return size_t(std::count_if(all_.begin(), all_.end(), [](const auto& e) { return e->on_disk; }));
+}
+
+void PrefixCache::reap() {
+  if (!disk_) return;
+  std::vector<PrefixDisk::Done> done;
+  std::vector<std::string> pruned;
+  disk_->reap(done, pruned);
+  for (const PrefixDisk::Done& d : done) {
+    Entry* e = static_cast<Entry*>(d.token);
+    e->writing = false;
+    e->on_disk = d.ok;
+    if (d.ok && e->dead) disk_->remove(e->file);   // its parent went while it was written
+    if (!d.ok) {
+      if (const auto f = by_file_.find(e->file); f != by_file_.end() && f->second == e) by_file_.erase(f);
+      e->file.clear();
+    }
+  }
+  for (const std::string& name : pruned) {
+    const auto f = by_file_.find(name);
+    if (f == by_file_.end()) continue;
+    Entry* e = f->second;
+    by_file_.erase(f);
+    e->on_disk = false;
+    e->file.clear();
+    if (!e->resident) mark_dead(e);   // only the disk held it
+  }
+  reap_dead();
+}
+
+void PrefixCache::maybe_write(Entry* e) {
+  if (!disk_ || !e->ready || !e->resident || e->on_disk || e->writing || e->dead) return;
+  const DiskMeta m = meta_of(*e);
+  const std::string name = disk_file_name(m);
+  if (!disk_->write(name, m, e->state, e->kv, e)) return;
+  e->writing = true;
+  e->file = name;
+  by_file_[name] = e;
+}
+
+void PrefixCache::touch(Entry* e) {
+  if (disk_ && e->on_disk) disk_->touch(e->file);
+}
+
+void PrefixCache::to_stub(Entry* e) {
+  everybody_wants_a_backstage_pass(*e);
+  used_ -= e->bytes;
+  --n_resident_;
+  --e->parent->res_kids;
+  e->resident = false;
+  e->state = e->kv = e->head = nullptr;
+}
+
+// An entry that was dropped and a restore needs again gets its memory as a store does: the same allocator (so the
+// pinned, locked pieces) and the same eviction of what has been used least.
+bool PrefixCache::map_in(Entry* e) {
+  const size_t sb = e->state_alloc, kv = e->bytes - sb;
+  void* p = nullptr;
+  void* q = nullptr;
+  if (e->is_block) {
+    if ((q = alloc(kv)) == nullptr) return false;
+    used_ += kv;
+  } else {
+    p = sb != 0 ? alloc(sb) : static_cast<void*>(&kNoBytes);
+    if (p == nullptr) return false;
+    used_ += sb;
+    if (kv != 0 && (q = alloc(kv)) == nullptr) {
+      if (sb != 0) alloc_.free(p, sb);
+      used_ -= sb;
+      return false;
+    }
+    used_ += kv;
+  }
+  e->state = p;
+  e->kv = q;
+  e->head = e->with_head ? static_cast<uint8_t*>(p) + state_bytes_ : nullptr;
+  e->resident = true;
+  ++n_resident_;
+  ++e->parent->res_kids;
+  return true;
+}
+
+bool PrefixCache::promote(Entry* e) {
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!map_in(e)) return false;
+  const PrefixDisk::Read r = disk_->read(e->file, meta_of(*e), e->state, e->kv);
+  if (r == PrefixDisk::Read::Ok) {
+    e->lru = ++clock_;
+    ++promoted_;
+    promoted_bytes_ += e->bytes;
+    promoted_ms_ += ms_since(t0);
+    return true;
+  }
+  std::print(stderr, "prefix cache disk: the file of the {} ending at {:d} ids is {}; restoring from an earlier point\n",
+             e->is_block ? "block" : "snapshot", e->end,
+             r == PrefixDisk::Read::Missing ? "gone (pruned?)" : "damaged and was deleted");
+  to_stub(e);
+  e->on_disk = false;
+  e->file.clear();
+  mark_dead(e);
+  return false;
+}
+
+bool PrefixCache::bring_in(const std::vector<Entry*>& need) {
+  size_t total = 0;
+  for (const Entry* e : need) total += e->bytes;
+  if (total > budget_) return false;     // more than the RAM tier can hold at once
+  for (Entry* e : need) ++e->pins;       // nothing read in for this restore is evicted by the next read
+  bool ok = true;
+  for (Entry* e : need)
+    if (!e->resident && !promote(e)) {
+      ok = false;
+      break;
+    }
+  for (Entry* e : need) --e->pins;
+  return ok;
+}
+
+void PrefixCache::mark_dead(Entry* e) {
+  if (e->dead) return;
+  e->dead = true;
+  ++n_dead_;
+  e->lru = 0;                            // the first to go when it is in RAM
+  if (!e->file.empty()) {
+    if (disk_ && e->on_disk) disk_->remove(e->file);
+    if (const auto f = by_file_.find(e->file); f != by_file_.end() && f->second == e) by_file_.erase(f);
+  }
+  e->on_disk = false;
+  for (Entry* c : e->children) mark_dead(c);
+}
+
+void PrefixCache::reap_dead() {
+  for (bool again = n_dead_ != 0; again;) {
+    again = false;
+    for (auto& u : all_) {
+      Entry* e = u.get();
+      if (e->dead && e->children.empty() && e->pins == 0 && !e->writing) {
+        but_a_rooms_too_small_cant_fit_that_mass(e);
+        again = true;
+        break;
+      }
+    }
+  }
 }
 
 // ---- the request path --------------------------------------------------------------
 
-namespace {
-double ms_since(std::chrono::steady_clock::time_point t0) {
-  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
-}  // namespace
-
-PrefixSession::PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc* alloc)
+PrefixSession::PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc* alloc, const DiskConfig* disk)
     : engine_(engine) {
   if (budget_bytes == 0) return;
   if (alloc == nullptr) throw std::invalid_argument("PrefixSession: a budget needs an allocator");
@@ -401,6 +709,7 @@ PrefixSession::PrefixSession(EngineIface& engine, size_t budget_bytes, HostAlloc
                                          engine.block(), *alloc, PrefixCache::HashFn{},
                                          store_root(engine.kv_form(), engine.drafter_key()),
                                          engine.head_bytes());
+  if (disk != nullptr) cache_->enable_disk(*disk);
   engine_.set_block_hook([this](uint32_t end, bool is_block_end) {
     if (prompt_ != nullptr) store(*prompt_, end, is_block_end, end == head_at_);
   });
@@ -503,6 +812,9 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt,
   }
   r.kind = plan.kind;
   r.restart = plan.restart;
+  r.disk_entries = plan.disk_entries;
+  r.disk_bytes = plan.disk_bytes;
+  r.disk_ms = plan.disk_ms;
   r.store_ms = store_ms_;
   resident_ = prompt;
   valid_ = true;
