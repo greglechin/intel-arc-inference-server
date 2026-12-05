@@ -7,9 +7,11 @@ add_ocloc_kernel(vis_ln SOURCE ${VIS_CL}/vis_ln.cl)
 add_ocloc_kernel(vis_embed_pos SOURCE ${VIS_CL}/vis_embed.cl)
 add_ocloc_kernel(vis_qkv SOURCE ${VIS_CL}/vis_qkv.cl)
 add_ocloc_kernel(vis_attn SOURCE ${VIS_CL}/vis_attn.cl OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(vis_flash_attn SOURCE ${VIS_CL}/vis_flash_attn.cl OPTIONS -cl-intel-256-GRF-per-thread)
 add_ocloc_kernel(vis_epi_bias SOURCE ${VIS_CL}/vis_epi.cl DEFINES EPI=0)
 add_ocloc_kernel(vis_epi_resid SOURCE ${VIS_CL}/vis_epi.cl DEFINES EPI=1)
 add_ocloc_kernel(vis_epi_gelu_tanh SOURCE ${VIS_CL}/vis_epi.cl DEFINES EPI=2)
 add_ocloc_kernel(vis_epi_gelu_erf SOURCE ${VIS_CL}/vis_epi.cl DEFINES EPI=3)
-set(B70_VISION_KERNELS kernel_vis_ln kernel_vis_embed_pos kernel_vis_qkv kernel_vis_attn kernel_vis_epi_bias
-    kernel_vis_epi_resid kernel_vis_epi_gelu_tanh kernel_vis_epi_gelu_erf CACHE INTERNAL "the vision tower's device binaries")
+set(B70_VISION_KERNELS kernel_vis_ln kernel_vis_embed_pos kernel_vis_qkv kernel_vis_attn kernel_vis_flash_attn
+    kernel_vis_epi_bias kernel_vis_epi_resid kernel_vis_epi_gelu_tanh kernel_vis_epi_gelu_erf
+    CACHE INTERNAL "the vision tower's device binaries")
