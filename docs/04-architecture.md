@@ -443,9 +443,10 @@ payload is the state (with the head image) and the KV in the layout `save_kv` wr
 
 The namespace is a hash of everything that makes the bytes valid: the model as the server resolved it (a Hugging Face
 repo id becomes the snapshot path, which names the revision) with `--prefill-backend` and `--layers` when given, the
-KV form and drafter that root the hash chain, the state, KV-block and head sizes, the block length and the file
-format's version. Another model, another `--kv-cache`, another drafter or another build whose sizes differ reads and
-writes another directory; nothing of it is ever read as this server's.
+build (a checksum of the executable and every compiled kernel, byte for byte), the KV form and drafter that root the
+hash chain, the state, KV-block and head sizes, the block length and the file format's version. Another model, another
+`--kv-cache`, another drafter or another build reads and writes another directory; nothing of it is ever read as this
+server's, so an upgrade needs no cleanup.
 
 At start the tier reads the headers of its namespace (not the payloads) and rebuilds the tree: every file becomes an
 entry with no RAM behind it, hung under its parent by id; a file with no parent, a header that fails its checks or a
@@ -460,6 +461,8 @@ from disk in Y ms` follows the `prefix:` line of such a request.
 
 A second thread keeps the whole `DIR` under the cap (`--prefix-cache-disk-gb`): when it is over, it deletes the files
 with the oldest modification time, from every namespace (so an older model's files age out), down to 90 % of the cap.
+vLLM's filesystem offload tier can share `DIR` with it: its blocks (`*.bin`, at any depth outside the namespaces) count
+against the cap and go by the same order, whichever engine wrote the oldest file; its temporaries an hour old go too.
 A file's modification time is the last use of its entry: a writer touches it when the entry is stored again, matched
 by a plan or restored. A pruned entry is dropped from the tree when the cache next looks. At shutdown the writer
 finishes what is queued (at most 64 entries and 2 GiB), then the memory goes back; `POST /v1/control/reset` deletes

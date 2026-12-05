@@ -556,14 +556,25 @@ void test_prune_and_read() {
     wrong.kv_bytes = 1001;
     CHECK(d.read(names[5], wrong, nullptr, back.data()) == server::PrefixDisk::Read::Bad);
   }
-  // Eight files left, oldest first by modification time: n = 0 is the oldest. Another namespace's old file goes first.
+  // Eight files left, oldest first by modification time: n = 0 is the oldest. Another namespace's old file goes first,
+  // then a block of vLLM's offload tier sharing the directory (its layout: <base>_r<rank>/<hhh>/<hh>_g<group>/<hash>.bin);
+  // the newest of vLLM's blocks stays with our newest. vLLM's stale temporary goes, its fresh one stays.
   const fs::path other_ns = fs::path(dir.path) / std::string(32, 'a');
+  const fs::path vllm = fs::path(dir.path) / "kv_r0" / "1a2" / "3b_g0";
   fs::create_directories(other_ns);
+  fs::create_directories(vllm);
   {
     std::ofstream(other_ns / "x.kv") << std::string(1000, 'x');
+    std::ofstream(vllm / "old.bin") << std::string(1000, 'v');
+    std::ofstream(vllm / "new.bin") << std::string(1000, 'v');
+    std::ofstream(vllm / "stale.bin.tmp") << "t";
+    std::ofstream(vllm / "fresh.bin.tmp") << "t";
   }
   const auto base = fs::file_time_type::clock::now() - std::chrono::hours(10);
   fs::last_write_time(other_ns / "x.kv", base);
+  fs::last_write_time(vllm / "old.bin", base + std::chrono::seconds(30));
+  fs::last_write_time(vllm / "new.bin", base + std::chrono::hours(1));
+  fs::last_write_time(vllm / "stale.bin.tmp", base);
   std::vector<std::string> alive;
   for (uint32_t n = 0; n < 10; ++n) {
     if (!fs::exists(ns_dir / names[n])) continue;
@@ -572,13 +583,18 @@ void test_prune_and_read() {
   }
   CHECK_EQ(alive.size(), size_t(8));
   const uint64_t one = fs::file_size(ns_dir / alive[0]);
-  const size_t cap = size_t(one * 6.5);   // 8 files and the other namespace's held: down to 90 % of 6.5 files, so five stay
+  CHECK_EQ(server::disk_held_bytes(dir.path), 8 * one + 3000);
+  // 8 files, the other namespace's and vLLM's two: down to 90 % of 7.5 files, so five of ours and vLLM's newest stay
+  const size_t cap = size_t(one * 7.5);
   server::DiskConfig cfg = dir.config(cap);
   server::PrefixDisk d(cfg, id);
-  wait_for("the prune", [&] { return dir.bytes() <= cap; });
+  wait_for("the prune", [&] { return !fs::exists(vllm / "old.bin") && dir.bytes() <= cap; });
   std::set<std::string> left;
   for (const auto& f : dir.files()) left.insert(f.filename().string());
   CHECK(!fs::exists(other_ns / "x.kv"));
+  CHECK(fs::exists(vllm / "new.bin"));
+  CHECK(!fs::exists(vllm / "stale.bin.tmp"));
+  CHECK(fs::exists(vllm / "fresh.bin.tmp"));
   CHECK_EQ(left.size(), size_t(5));
   for (size_t i = 0; i < alive.size(); ++i) CHECK_EQ(left.count(alive[i]) == 1, i >= alive.size() - 5);   // the newest five
   std::vector<server::PrefixDisk::Done> done;
@@ -589,8 +605,8 @@ void test_prune_and_read() {
   });
   CHECK(std::set<std::string>(pruned.begin(), pruned.end()) ==
         std::set<std::string>(alive.begin(), alive.begin() + 3));
-  std::printf("prune: oldest first across namespaces, down to 90 %% of the cap (%zu B), reported to the cache; read() checks "
-              "ids and sizes OK\n", cap);
+  std::printf("prune: oldest first across namespaces and vLLM's blocks, down to 90 %% of the cap (%zu B), reported to the "
+              "cache; read() checks ids and sizes OK\n", cap);
 }
 
 }  // namespace

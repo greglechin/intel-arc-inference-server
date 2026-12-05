@@ -12,8 +12,9 @@
 //
 // A writer thread takes the entries to write from a bounded queue and writes each to a temporary name, syncs it and
 // renames it into place, so a crash leaves a whole file or none. A second thread keeps the whole DIR (every
-// namespace: the files of older models age out too) under the cap by deleting the oldest files first, down to 90 % of
-// it; a file's modification time is the last use of its entry (touch()).
+// namespace: the files of older models age out too; and vLLM's filesystem offload tier's *.bin blocks when the two
+// engines share DIR) under the cap by deleting the oldest files first, down to 90 % of it; a file's modification time
+// is the last use of its entry (touch()).
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -64,7 +65,7 @@ uint64_t disk_chain(uint64_t parent_id, const uint32_t* ids, size_t n);
 
 // "" when `dir` is a directory this process can create files in; else what to do about it.
 std::string disk_dir_problem(const std::string& dir);
-// Free bytes on the filesystem holding `dir`, and the bytes `dir` already holds (every namespace).
+// Free bytes on the filesystem holding `dir`, and the bytes `dir` already holds (every namespace, and vLLM's blocks).
 uint64_t disk_free_bytes(const std::string& dir);
 uint64_t disk_held_bytes(const std::string& dir);
 // The cap `--prefix-cache-disk-gb auto` takes: half of what the filesystem can give the directory (its free space
