@@ -85,8 +85,8 @@ Plan one_card(const loader::Inkling2Checkpoint& c, cli::MaxLenArg length, uint32
   });
   return p;
 }
-Plan tp_plan(const loader::Inkling2Checkpoint& c, cli::MaxLenArg length, uint32_t n, bool draft, bool kv8, bool int8_pass,
-             size_t vision) {
+Plan tp_plan(const loader::Inkling2Checkpoint& c, cli::MaxLenArg length, uint32_t n, bool draft, bool kv8,
+             bool int8_pass, size_t vision) {
   Plan p;
   p.why = refusal([&] {
     if (n == 1) {
@@ -95,8 +95,8 @@ Plan tp_plan(const loader::Inkling2Checkpoint& c, cli::MaxLenArg length, uint32_
       if (fits == 0 || (!length.is_auto && fits < length.value)) throw std::runtime_error("tp N 1 does not fit");
       p.len = length.is_auto ? fits : length.value;
       for (uint32_t r = 0; r < 2; ++r)
-        CHECK(ri::sizes(c.desc(), ri::tp_weights(c.desc(), c.layout(), r).layout, p.len, draft, kChunk, kv8, int8_pass, {},
-                        ri::Tp{r, 2}).memory().total() <= kCapacity - kReserve - (r == 0 ? vision : 0));
+        CHECK(ri::sizes(c.desc(), ri::tp_weights(c.desc(), c.layout(), r).layout, p.len, draft, kChunk, kv8, int8_pass,
+                        {}, ri::Tp{r, 2}).memory().total() <= kCapacity - kReserve - (r == 0 ? vision : 0));
       return;
     }
     const auto s = cli::inkling2::served_tp_pool(c.desc(), c.layout(), kCapacity, kReserve, length, n, draft, kChunk,
@@ -178,7 +178,8 @@ void vision_plans(const loader::Inkling2Checkpoint& dspark, const loader::Inklin
             compare(2, tp_plan(c, length, n, draft, kv8, int8_pass, 0),
                     tp_plan(c, length, n, draft, kv8, int8_pass, kVision), n);
           }
-          compare(3, pp_plan(c, length, draft, kv8, int8_pass, 0), pp_plan(c, length, draft, kv8, int8_pass, kVision), 1);
+          compare(3, pp_plan(c, length, draft, kv8, int8_pass, 0),
+                  pp_plan(c, length, draft, kv8, int8_pass, kVision), 1);
         }
       }
     }

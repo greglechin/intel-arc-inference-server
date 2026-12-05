@@ -89,7 +89,8 @@ std::shared_ptr<const runtime::PromptMedia> random_rows() {
   return rows_media(std::move(rows));
 }
 // the text prompt's embeddings there, as the model makes them: bf16 of the table's row through embed_norm
-std::shared_ptr<const runtime::PromptMedia> identity_rows(const loader::SafetensorsSet& set, const Ids& text, float eps) {
+std::shared_ptr<const runtime::PromptMedia> identity_rows(const loader::SafetensorsSet& set, const Ids& text,
+                                                          float eps) {
   const std::string root(model::kInkling2Prefix);
   const auto* table = reinterpret_cast<const uint16_t*>(set.data(set.tensors().at(root + "embed.weight")));
   const auto* gamma = reinterpret_cast<const uint16_t*>(set.data(set.tensors().at(root + "embed_norm.weight")));
@@ -110,7 +111,8 @@ struct Row {
   Ids ids;                     // the first kGen ids
 };
 
-// `cuts`: the prompt prefilled in calls ending there; `hook`: the prefix cache's block hook set (chunks end at block ends)
+// `cuts`: the prompt prefilled in calls ending there; `hook`: the prefix cache's block hook set (chunks end at block
+// ends)
 template <class E>
 Row run(E& e, const std::shared_ptr<const runtime::PromptMedia>& media, const Ids& ids, std::vector<uint32_t> cuts = {},
         uint32_t cap = ink::kPrefillRows, bool hook = false) {
@@ -178,7 +180,8 @@ bool check_mode(const char* mode, E& e, const Prompts& p, const loader::Safetens
   const Row rand = run(e, media, p.image);
   {
     const double di = distance(ident.logits, plain.logits), dr = distance(rand.logits, plain.logits);
-    std::printf("       identity rows: first ids %s the plain run's\n", ident.ids == plain.ids ? "equal" : "differ from");
+    std::printf("       identity rows: first ids %s the plain run's\n",
+                ident.ids == plain.ids ? "equal" : "differ from");
     say(di * kUse < dr, "identity rows land on the plain run, random rows do not", di, false);
   }
   // 3. cuts
@@ -191,7 +194,8 @@ bool check_mode(const char* mode, E& e, const Prompts& p, const loader::Safetens
   };
   for (const uint32_t at : {2000u, 1900u, 2156u})
     cut("image: two prefill calls cut at " + std::to_string(at), run(e, media, p.image, {at}));
-  cut("image: the prefix cache's hook (chunk end at 2048, inside)", run(e, media, p.image, {}, ink::kPrefillRows, true));
+  cut("image: the prefix cache's hook (chunk end at 2048, inside)",
+      run(e, media, p.image, {}, ink::kPrefillRows, true));
   cut("image: 2048-row chunks", run(e, media, p.image, {}, ink::kPrefillAttentionRows));
   // 4. the rows are used
   {
@@ -201,13 +205,14 @@ bool check_mode(const char* mode, E& e, const Prompts& p, const loader::Safetens
   // 5. the drafter on the injected rows
   if (e.drafter()) {
     const Ids d = drafted(e, media, p.image);
-    say(std::equal(d.begin(), d.begin() + 4, rand.ids.begin()), "drafted run: the first ids are the plain steps'", 0, false);
+    say(std::equal(d.begin(), d.begin() + 4, rand.ids.begin()), "drafted run: the first ids are the plain steps'", 0,
+        false);
   }
   // 6. nothing held over
   {
     const Row again = run(e, nullptr, p.text);
-    say(same_bits(again.logits, plain.logits) && again.ids == plain.ids, "text after set_media(null) == the first text run", 0,
-        true);
+    say(same_bits(again.logits, plain.logits) && again.ids == plain.ids,
+        "text after set_media(null) == the first text run", 0, true);
   }
   if (one_card) {
     if (one_card->logits.empty()) {
@@ -252,7 +257,8 @@ int main(int argc, char** argv) {
     return 77;
   }
   if (modes.empty())
-    modes = l0::Context::gpu_count() >= 2 ? std::vector<std::string>{"one", "pp", "tp"} : std::vector<std::string>{"one"};
+    modes = l0::Context::gpu_count() >= 2 ? std::vector<std::string>{"one", "pp", "tp"}
+                                          : std::vector<std::string>{"one"};
   const loader::Inkling2Checkpoint checkpoint(argv[1], dflash);
   const loader::SafetensorsSet set(checkpoint.directory());
   const Prompts p = prompts();

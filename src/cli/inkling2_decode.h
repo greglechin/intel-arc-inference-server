@@ -123,7 +123,8 @@ inline runtime::PoolShape served_pool(const model::Inkling2Desc& d, const loader
     const auto int8 = ri::pool_that_fits(d, w, seqs, capacity, reserve, limit, draft, chunk, true, int8_pass);
     if (int8.pages != 0 && int8.cap >= length.value)
       throw std::runtime_error(msg + "Add --kv-cache int8 (one request up to " + std::to_string(int8.cap) +
-                               ") or use --max-len " + std::to_string(pool.cap) + " or less." + tower_note(vision_bytes));
+                               ") or use --max-len " + std::to_string(pool.cap) + " or less." +
+                               tower_note(vision_bytes));
   }
   const uint32_t tp_seqs = std::min(seqs, ri::kMaxTpSeqs);
   const auto tp = ri::tp_pool_that_fits(d, w, tp_seqs, capacity, reserve - vision_bytes, limit, draft, chunk, true,
@@ -141,7 +142,8 @@ inline runtime::PoolShape served_tp_pool(const model::Inkling2Desc& d, const loa
                                          uint32_t chunk, bool kv8, bool int8_pass = false, size_t vision_bytes = 0) {
   namespace ri = runtime::inkling2;
   const uint32_t limit = length.is_auto ? model::Inkling2Desc::trained_max_len : length.value;
-  const auto pool = ri::tp_pool_that_fits(d, w, seqs, capacity, reserve, limit, draft, chunk, kv8, int8_pass, vision_bytes);
+  const auto pool =
+      ri::tp_pool_that_fits(d, w, seqs, capacity, reserve, limit, draft, chunk, kv8, int8_pass, vision_bytes);
   if (pool.pages != 0 && (length.is_auto || pool.cap >= length.value)) return pool;
   std::string msg = "Inkling with " + std::to_string(seqs) + " requests on two cards (tp) cannot hold one request of " +
                     std::to_string(length.value) + " positions with the " + (kv8 ? "int8" : "bf16") +
@@ -151,7 +153,8 @@ inline runtime::PoolShape served_tp_pool(const model::Inkling2Desc& d, const loa
         ri::tp_pool_that_fits(d, w, seqs, capacity, reserve, limit, draft, chunk, true, int8_pass, vision_bytes);
     if (int8.pages != 0 && int8.cap >= length.value)
       throw std::runtime_error(msg + "Add --kv-cache int8 (one request up to " + std::to_string(int8.cap) +
-                               ") or use --max-len " + std::to_string(pool.cap) + " or less." + tower_note(vision_bytes));
+                               ") or use --max-len " + std::to_string(pool.cap) + " or less." +
+                               tower_note(vision_bytes));
   }
   throw std::runtime_error(msg + "Use --max-len auto or at most " + std::to_string(pool.cap) + "." +
                            tower_note(vision_bytes));

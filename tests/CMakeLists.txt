@@ -5165,8 +5165,8 @@ if(B70_INKLING_SNAPSHOT)
 endif()
 
 # card (two for pp and tp; skipped, 77, without): Inkling's images - a request's embedding rows over the image tokens of
-# the prompt pass, on one card, pp and tp: identity rows, cuts through the image, the rows used, the drafter, nothing held
-# over, and pp's run bitwise one card's.
+# the prompt pass, on one card, pp and tp: identity rows, cuts through the image, the rows used, the drafter, nothing
+# held over, and pp's run bitwise one card's.
 add_executable(inkling2_media_test runtime/inkling2_media_test.cc)
 target_include_directories(inkling2_media_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(inkling2_media_test PRIVATE b70_inkling2_runtime)

@@ -967,7 +967,8 @@ measured costs at the request's depth. Weights are 17.8 GB on the card, the draf
 The release's checkpoint holds its vision tower (`model.visual.backbone.*`, 23 layers of width 1024, 636.5 MB), and
 b70-serve runs it on card 0 under `--vision auto` (the default; `--vision off` refuses image parts and keeps the VRAM,
 `--vision P` runs another checkpoint's tower and image processor). A request sends images as for Qwen4-35B-A3B
-([above](#images-qwen4-35b-a3b)): `image_url`, `input_image` or transformers' `image` parts, a `data:` URL or bare base64.
+([above](#images-qwen4-35b-a3b)): `image_url`, `input_image` or transformers' `image` parts, a `data:` URL or bare
+base64.
 `--vision-max-pixels` is refused: the image processor cuts the image into 40 x 40 pixel tiles at its own size (never
 rescaled) and each tile is one token.
 
@@ -978,10 +979,10 @@ rescaled) and each tile is one token.
   server does the same expansion, in the client's order; a text part that holds the image token itself is refused.
 - **Positions.** Inkling's text attention has a relative position bias and `position_ids` is `arange`: an image's tokens
   are ordinary positions, with no M-RoPE and nothing shifted after them. The only change an image makes is the
-  tokens' embeddings: transformers' `masked_scatter` puts the tower's rows over the output of `embed_tokens` (the table's
-  row through the embedding norm), so the engine copies the rows over the normed embedding of those tokens, in fp32
-  (bf16 widened exactly), in every prompt pass: one card, `replica` and `--max-num-seqs` slots, `pp` (card 0 embeds) and `tp`
-  (both cards), chunk cuts through an image, and a prefix cache restart that begins inside or after one. The rows of a
+  tokens' embeddings: transformers' `masked_scatter` puts the tower's rows over the output of `embed_tokens` (the
+  table's row through the embedding norm), so the engine copies the rows over the normed embedding of those tokens, in
+  fp32 (bf16 widened exactly), in every prompt pass: one card, `replica` and `--max-num-seqs` slots, `pp` (card 0
+  embeds) and `tp` (both cards), chunk cuts through an image, and a prefix cache restart that begins inside or after one. The rows of a
   pass wait in host memory, 9.2 KB an image token, until the pass ends.
 - **The drafters.** DFlash 2 and DSpark read the target's tap rows, which come from the injected embeddings; they embed
   only the anchor (a generated token). transformers has no drafter or MTP head for Inkling, so there is nothing else to

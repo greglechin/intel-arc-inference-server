@@ -5,8 +5,8 @@
 // (checked here against the rule the kernels follow: H at i % 3 == 1 below 33, W at i % 3 == 2 below 30, else T).
 // Then: the keys (each image's tokens ids from its digest, bit 31 set; the text as it is), the rows (each image's
 // features at its first token), two images of the same digest keyed alike, two whose digests differ only in the last
-// byte keyed apart, and a prompt whose pads are not one an image refused; then Inkling 2 Mini's expansion (expand_inkling_images:
-// the grid's merged tokens in the ordinary positions, rows and keys, no positions).
+// byte keyed apart, and a prompt whose pads are not one an image refused; then Inkling 2 Mini's expansion
+// (expand_inkling_images: the grid's merged tokens in the ordinary positions, rows and keys, no positions).
 //
 // usage: images_test <repo root>
 #include <algorithm>
@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(p.media->shift, 0);
     CHECK_EQ(p.media->rows.size(), size_t(2));
     CHECK_EQ(p.media->rows[0].at, 3u);
-    CHECK_EQ(p.media->rows[1].at, 13u);   // after the first image's tokens, its end, the text, a user token and the marker
+    CHECK_EQ(p.media->rows[1].at, 13u);   // after the first image's tokens, its end, text, a user token, the marker
     CHECK(p.media->rows[0].bf16 == *image(1, 6, 4, 3).features);
     for (size_t i = 0; i < p.ids.size(); ++i) {
       if (p.ids[i] != kInkPad) {
@@ -156,8 +156,10 @@ int main(int argc, char** argv) {
     }
     CHECK(p.ids[3 + 6] == kInkEnd && p.ids[p.media->rows[1].at - 1] == kInkImage);
     // the same digest keys alike (a cache restore past an unchanged image); another digest apart; text as it is
-    const server::ImagePrompt same = server::expand_inkling_images({7, kInkPad, 9}, {image(1, 4, 4, 3)}, kInkPad, merge);
-    const server::ImagePrompt other = server::expand_inkling_images({7, kInkPad, 9}, {image(1, 4, 4, 4)}, kInkPad, merge);
+    const server::ImagePrompt same =
+        server::expand_inkling_images({7, kInkPad, 9}, {image(1, 4, 4, 3)}, kInkPad, merge);
+    const server::ImagePrompt other =
+        server::expand_inkling_images({7, kInkPad, 9}, {image(1, 4, 4, 4)}, kInkPad, merge);
     CHECK(std::equal(same.keys.begin() + 1, same.keys.begin() + 5, p.keys.begin() + 3));
     CHECK(same.keys[1] != other.keys[1] && same.keys[0] == other.keys[0] && same.keys.back() == other.keys.back());
     // an image of 8 tokens or more carries every word of its digest: eight tokens' keys are the eight words
@@ -172,7 +174,8 @@ int main(int argc, char** argv) {
       bool refused = false;
       try {
         (void)server::expand_inkling_images({1, kInkImage, kInkPad, kInkEnd},
-                                            std::vector<server::VisionIface::Image>(n, image(1, 2, 2, 1)), kInkPad, merge);
+                                            std::vector<server::VisionIface::Image>(n, image(1, 2, 2, 1)), kInkPad,
+                                            merge);
       } catch (const std::invalid_argument&) {
         refused = true;
       }

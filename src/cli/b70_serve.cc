@@ -684,8 +684,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     if (!dir.empty() && ci::has_vision(dir))
       vision_dir = dir;
     else if (f.vision != "auto")
-      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.backbone.*); "
-                               "name Inkling 2 Mini's release (thinkingmachines/Inkling-2-Mini), which does");
+      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower " +
+                               "(model.visual.backbone.*); name Inkling 2 Mini's release " +
+                               "(thinkingmachines/Inkling-2-Mini), which does");
     else if (!dir.empty())
       std::print(stderr, "vision: {} holds no vision tower (model.visual.backbone.*): image parts are refused; "
                  "--vision <the model's release> runs its tower\n", dir.c_str());
@@ -753,16 +754,17 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     std::print(stderr, "spec: off - this checkpoint has no mtp.safetensors (its drafter)\n");
   // The one-card plan (the planner's, b70-decode --plan's); replica plans it on each card.
   const auto plan = [&](size_t capacity, size_t vision) {
-    return ci::served_max_len(desc, checkpoint.layout(), capacity, reserve, length, draft, chunk, kv8, int8_pass, vision);
+    return ci::served_max_len(desc, checkpoint.layout(), capacity, reserve, length, draft, chunk, kv8, int8_pass,
+                              vision);
   };
-  // The vision side, on card 0 once its engine is built. Image parts are refused (400: no vision side) until this builds
-  // Inkling's tower into options.vision - the one place a vision side is made for Inkling 2 Mini:
+  // The vision side, on card 0 once its engine is built. Image parts are refused (400: no vision side) until this
+  // builds Inkling's tower into options.vision - the one place a vision side is made for Inkling 2 Mini:
   //   options.vision = std::make_shared<the Inkling tower's server::VisionIface>(card, vision_dir, ...);
   const auto load_vision = [&](l0::Context& card) {
     if (vision_dir.empty()) return;
     (void)card;
-    std::print(stderr, "vision: {} holds the tower, but this build has no vision side for it: image parts are refused\n",
-               vision_dir.c_str());
+    std::print(stderr, "vision: {} holds the tower, but this build has no vision side for it: image parts are "
+               "refused\n", vision_dir.c_str());
   };
 
   options.chat_format = server::ChatFormat::inkling();
