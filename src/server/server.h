@@ -128,7 +128,7 @@ struct Options {
   // call gives one request and the rows of a prompt pass, a multiple of 64 up to the engine's planned width; 0 = the
   // engine's own.
   uint32_t prefill_chunk = 0;
-  // the vision side (server/images.h) where b70-serve loads the model's vision tower (Qwen4-35B-A3B, unless
+  // the vision side (server/images.h) where b70-serve loads the model's vision tower (unless
   // --vision off): a chat request's image parts are encoded and the engine given their rows and positions
   // (EngineIface::set_media). Null: image parts are refused.
   std::shared_ptr<VisionIface> vision;
