@@ -419,7 +419,7 @@ struct PipelineEngine::PrefillDriver {
   void mtp_kv(PfDevice& D, Stage& S, const PpChunk& c, uint32_t j) {
     const size_t row = size_t(S.model.desc->hidden) * 2;
     uint8_t* hid = p.mtp_hid->as<uint8_t>();
-    Control* hc = p.head_control(j);   // chunk j - 2 is done with it (back-pressure)
+    Control* hc = p.head_control(j);   // chunk j - 2 is done with it (back-pressure); index positions, as Engine's
     hc->pos = c.pos == 0 ? 0 : c.pos - 1;
     hc->n_active = prefill::mtp_kv_rows(c.pos, c.rows);
     D.cx.copy(D.scratch.ids.ptr(), p.ids_of(j), size_t(c.rows) * 4);   // step_mtp_kv's embed input

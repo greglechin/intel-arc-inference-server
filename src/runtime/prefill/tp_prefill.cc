@@ -503,7 +503,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
             fail("the MTP head's prefill needs " + std::to_string(passes) + " passes a chunk (built for " +
                  std::to_string(TpPfCard::kHeadPasses) + ")");
           for (uint32_t q = 0; q < passes; ++q) {
-            Control* c = k.head_ctl(h, q);
+            Control* c = k.head_ctl(h, q);   // index positions, as Engine's head
             c->pos = (pos == 0 ? 0 : pos - 1) + q * prefill::tp_mtp_kv_pass(k.s);
             c->n_active = std::min(prefill::tp_mtp_kv_pass(k.s), prefill::mtp_kv_rows(pos, C) - q * prefill::tp_mtp_kv_pass(k.s));
             hctl[q] = c;
