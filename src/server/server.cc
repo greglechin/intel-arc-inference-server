@@ -469,7 +469,7 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
       return p.is_object() && p.contains("type") && p.at("type") == "image_url";
     });
   });
-  if (has_images && (!opts_.vision || opts_.chat_format.kind != ChatFormat::Kind::Qwen4))
+  if (has_images && !opts_.vision)
     throw BadRequest("image parts are refused: this server loads no vision tower (b70-serve loads the model's own "
                      "unless started with --vision off; Kolibri-1 has none)");
   try {
@@ -493,6 +493,14 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
     } else {
       prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking);
     }
+    // a chat template writes one pad an image part, every message's parts in order (the Qwen family's templates;
+    // Qwen4's encoder returned its own above)
+    if (has_images && images.empty())
+      for (const nlohmann::ordered_json& m : r.messages)
+        if (const nlohmann::ordered_json& c = m.at("content"); c.is_array())
+          for (const nlohmann::ordered_json& p : c)
+            if (p.is_object() && p.contains("type") && p.at("type") == "image_url")
+              images.push_back(p.at("image_url").at("url").get<std::string>());
   } catch (const std::exception& error) {
     throw BadRequest(error.what());
   }
