@@ -990,11 +990,16 @@ identically on both sides (`out_i = fma(x_i, cos_i, −(x_{i+32}·sin_i))`,
 
 ### M-RoPE: the `_MR` twins
 
-Qwen4-35B-A3B's images give a token three rotary positions (see [03-models.md](03-models.md)). The target's attention
-and indexer preps that serve it are built a second time under `-DMROPE`, named with an `_MR` before the other tags
-(`attn_prep_M1_Q16KV2_MR_KV8`, `q4_qsa_M1_T512_W1024_MR_I4H`, `pf_attn_prep_q16_Q16KV2_MR`); no other model has them,
-and every other binary's preprocessed source is what it was (checked for 628 variants against the tree before the
-change). `src/kernels/mrope.h` holds the one rule: frequency `i` reads stream h when `i % 3 == 1 and i < MROPE_H_END`,
+Qwen4-35B-A3B's and Qwen3.8-Flash-Next's images give a token three rotary positions (see
+[03-models.md](03-models.md)). The target's attention and indexer preps that serve them are built a second time under
+`-DMROPE`, named with an `_MR` before the other tags (`attn_prep_M1_Q16KV2_MR_KV8`, `attn_prep_M1_Q24KV2_MR` and a
+tensor-parallel card's `attn_prep_M1_Q12KV1_MR` for Flash-Next, `q4_qsa_M1_T512_W1024_MR_I4H`,
+`pf_attn_prep_q16_Q24KV2_MR`); no other model has them, and every other binary's preprocessed source is what it was
+(checked for 628 variants against the tree before Qwen4-35B-A3B's change). Flash-Next's change adds 92 names, replaces
+the 51 plain paged-pool forms of its own pool block with the twins' paged forms, and moves no other binary's command
+line (compared across 4,490 names). Its other plain binaries stay built beside the twins, for the kernel tests that run
+a prep without positions. Its indexer is the 4 x 128 one Qwen4-35B-A3B's
+is, so the `q4_qsa` twins are one set of binaries for both. `src/kernels/mrope.h` holds the one rule: frequency `i` reads stream h when `i % 3 == 1 and i < MROPE_H_END`,
 stream w when `i % 3 == 2 and i < MROPE_W_END`, else stream t. Two forms:
 
 - the decode, verify and wide forms (`-DMROPE`): row `p` is roped at `p + ctrl[CTRL_SHIFT]` on every stream

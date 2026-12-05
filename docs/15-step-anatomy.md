@@ -25,8 +25,8 @@ change per token (position, current token, active row count) live in a control b
 read and the sampler writes. So the host's work per token is waiting on the fence and reading the answer
 ([04-architecture.md](04-architecture.md)).
 
-A request's rotary positions come from its index, except for Qwen4-35B-A3B's images: its target binaries are the `_MR`
-twins, which read a token's three positions (the prompt pass from a table the host writes beside each chunk's ids, a
+A request's rotary positions come from its index, except for Qwen4-35B-A3B's and Qwen3.8-Flash-Next's images: their
+target binaries are the `_MR` twins, which read a token's three positions (the prompt pass from a table the host writes beside each chunk's ids, a
 decode list from the index plus `Control::rope_shift`; [12-kernels.md](12-kernels.md)). The KV slot, the page table and
 the GDN state keep the index.
 
