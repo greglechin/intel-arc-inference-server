@@ -445,7 +445,7 @@ far. The prefix cache lets a request skip the part of its prompt the engine has 
 
 There are two levels. One resident session stays on the card. Behind it is a store in pinned host RAM to which every
 finished chunk is also written (`--prefix-cache-gb`, default `auto`: at most 32 GiB, sized from the machine's RAM;
-`0` turns it off).
+`0` turns it off). An optional disk tier sits behind it (`--prefix-cache-disk`, below).
 
 The attention layers' KV cache can be cut at any position, but the delta-net layers keep a running state that cannot
 be rewound, so reuse needs snapshots of that state. The store (`src/server/prefix_cache.{h,cc}`) keeps KV blocks of
@@ -468,6 +468,42 @@ answers as a cold run does.
 The store is made of 2 GiB pieces for a two-card reason. On two cards the second card maps the first card's host
 allocation. A mapping larger than 4 GiB can fail in the kernel, which answers "busy", and the GPU driver retries a
 busy answer forever: a hang, not an error. So any host allocation that both cards use stays at or below 4 GiB.
+
+With `--prefix-cache-disk DIR` the store has a second tier on disk (`src/server/prefix_disk.{h,cc}`). RAM stays the
+gateway: every entry reaches the disk from RAM, and an entry read from the disk goes back through RAM, so a restore
+never reads straight into the card. When a store commits an entry, a writer thread copies it to `DIR/<namespace>/`
+from the pinned memory (the entry is not evicted until the copy is done); the request that stored it does not wait. The
+queue is bounded: with the writer behind, or the disk full, the entry stays in RAM only, the log says so once, and a
+later store that passes over it offers it again. Each entry is one file, `b-<end>-<id>.kv` for a KV block and
+`s-<end>-<id>.kv` for a snapshot. The file is written under a temporary name, synced and renamed, so a crash leaves a
+whole file or none (and the start removes the temporaries). Its header carries a magic and version, the namespace, the
+entry's kind, begin and end, its id and its parent's (a second hash chain, with its own constants, over every id from
+the root), the exact ids as full 32-bit values, the sizes, and a checksum of the payload and of the header; the
+payload is the state (with the head image) and the KV in the layout `save_kv` writes.
+
+The namespace is a hash of everything that makes the bytes valid: the model as the server resolved it (a Hugging Face
+repo id becomes the snapshot path, which names the revision) with `--prefill-backend` and `--layers` when given, the
+KV form and drafter that root the hash chain, the state, KV-block and head sizes, the block length and the file
+format's version. Another model, another `--kv-cache`, another drafter or another build whose sizes differ reads and
+writes another directory; nothing of it is ever read as this server's.
+
+At start the tier reads the headers of its namespace (not the payloads) and rebuilds the tree: every file becomes an
+entry with no RAM behind it, hung under its parent by id; a file with no parent, a header that fails its checks or a
+size that is not the file's is deleted. An entry the RAM evicts, because its file is complete, stays in the tree the
+same way. `plan()` takes the deepest snapshot whose ids are a prefix of the prompt as before; if the entries its
+restore needs are not in RAM it reads them in, in order, through the same allocator a store uses (so into the locked
+pieces, evicting the entries used least), checks each file's ids, sizes and payload checksum, and holds each until
+the restore has read it. A file that is gone or fails a check is deleted, the entries that hung under it go with it,
+and the plan takes the next best snapshot; a restore needing more than the RAM tier can hold falls back the same way, to
+a shorter one or to a cold prompt. The reads are on the request path; the log line `prefix: read N entries (X MB) back
+from disk in Y ms` follows the `prefix:` line of such a request.
+
+A second thread keeps the whole `DIR` under the cap (`--prefix-cache-disk-gb`): when it is over, it deletes the files
+with the oldest modification time, from every namespace (so an older model's files age out), down to 90 % of the cap.
+A file's modification time is the last use of its entry: a writer touches it when the entry is stored again, matched
+by a plan or restored. A pruned entry is dropped from the tree when the cache next looks. At shutdown the writer
+finishes what is queued (at most 64 entries and 2 GiB), then the memory goes back; `POST /v1/control/reset` deletes
+the namespace's files, so the next run is cold, and a reconfigure rescans them.
 
 The server also owns the tokenizer and chat template. Both are host code on the request path: encode once per
 request, detokenise once per token, off the card's critical path and overlapping the next replay. Details are in
