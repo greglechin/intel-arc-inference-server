@@ -153,7 +153,7 @@ inline PpSettled pp_settle(const model::ModelDesc& d, const runtime::PpWeights& 
     if (pipe.split_auto) split = runtime::pp_auto_split(d, w, len, kv, pf, x);
     const runtime::PpPlan p = runtime::pp_plan(d, split, len, w, kv, pf, x);
     for (uint32_t i = 0; i < runtime::kPpDevices; ++i)
-      if (p.dev[i].total() + reserve > dev[i]) {
+      if (p.dev[i].total() + runtime::pp_reserve(reserve, x, i) > dev[i]) {
         const uint32_t cap = trained != 0 ? trained : len;
         const uint32_t best =
             cap < runtime::kMaxLenQuantum
@@ -178,7 +178,7 @@ inline PpSettled pp_settle(const model::ModelDesc& d, const runtime::PpWeights& 
     std::print(stderr, "{}",
                runtime::vram_block({runtime::vram_parts(p.dev[i], p.extras.mtp && i == runtime::kPpDevices - 1 ? "MTP head" : "decode state",
                                                         "DFlash drafter"),
-                                    reserve, dev[i]},
+                                    runtime::pp_reserve(reserve, x, i), dev[i]},
                                    i, runtime::kPpDevices, runtime::vram_utf8()));
   return {split, len};
 }
