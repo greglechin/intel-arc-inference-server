@@ -79,7 +79,7 @@ struct Q4TpPrefillState {
     // chunk h's slot k: fp32 [2 slices][rows][hidden]
     // chunk h's slot k at walk rows `rows`: fp32 [2 slices][rows][hidden]
     size_t slot_off(uint32_t h, uint32_t k, uint32_t rows) const { return (size_t(h) * 2 + k) * 2 * rows * hidden; }
-    // Qwen4-35B-A3B's images (qwen4exp_media.h), a chunk each, host memory outside the device plan: the rotary
+    // a request's images (qwen4exp_media.h), a chunk each, host memory outside the device plan: the rotary
     // positions, the staged rows (lazy) and what the walk reads
     [[=gs::Outside("host memory: a chunk's rotary positions")]] std::unique_ptr<l0::Mem> pos3[kTpPfChunks];
     [[=gs::Outside("host memory: a chunk's staged image rows")]] std::unique_ptr<l0::Mem> rows_stage[kTpPfChunks];

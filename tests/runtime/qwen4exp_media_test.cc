@@ -1,9 +1,12 @@
-// Qwen4-35B-A3B's images in the engine: a request's M-RoPE positions and injected embedding rows (runtime::PromptMedia)
-// through the prompt pass and the decode list, on one card, pp and tp.
-//   qwen4exp_media_test <checkpoint> <prompt.ids> [one|pp|tp ...] [--cache <weights-cache-dir>] [--layers N]
+// Qwen4-35B-A3B's and Qwen3.8-Flash-Next's images in the engine: a request's M-RoPE positions and injected embedding
+// rows (runtime::PromptMedia) through the prompt pass and the decode list, on one card, pp and tp.
+//   qwen4exp_media_test <checkpoint> <prompt.ids> [one|pp|tp ...] [kv8] [l0-int8] [--cache <weights-cache-dir>]
+//                       [--layers N]
 // The real checkpoint, planned and loaded as b70-serve does (cli::qwen4exp::settle, max_len 16384); each mode named
-// (default: one, then pp and tp when a second card is present) gets its own engine in turn. SKIP 77 without the
-// checkpoint or a card. What it checks, per mode (a text prompt, then the prompt with 64 image pad ids at 200):
+// (default: one, then pp and tp when a second card is present) gets its own engine in turn; `kv8` runs the int8 KV
+// cache (the _KV8 twins), `l0-int8` the int8 prompt pass (the _I8S writers). Flash-Next's whole model does not fit one
+// card: its default modes are pp and tp, and `one` needs --layers N. SKIP 77 without the checkpoint or a card. What it
+// checks, per mode (a text prompt, then the prompt with 64 image pad ids at 200):
 //   1. text: set_media(null), and media with every position equal to the index, give the same logits row and ids bit for
 //      bit (the _MR kernels at identity positions are the plain kernels' bits)
 //   2. image: the media's rows over the pads and 3D positions (an 8 x 8 merged grid at 200, the text after it at 208 + i):
@@ -204,16 +207,20 @@ int main(int argc, char** argv) {
     std::printf("SKIP: %s\n", why.c_str());
     return 77;
   }
-  if (cq::model_name(snap) != "Qwen4-35B-A3B") {
-    std::printf("SKIP: %s is not Qwen4-35B-A3B\n", snap.c_str());
+  const std::string name = cq::model_name(snap);
+  if (name != "Qwen4-35B-A3B" && name != "Qwen3.8-Flash-Next") {
+    std::printf("SKIP: %s is not Qwen4-35B-A3B or Qwen3.8-Flash-Next\n", snap.c_str());
     return 77;
   }
   std::vector<std::string> modes;
   std::string cache;
   uint32_t layers = 0;
+  bool kv8 = false, pf_int8 = false;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "one" || a == "pp" || a == "tp") modes.push_back(a);
+    else if (a == "kv8") kv8 = true;
+    else if (a == "l0-int8") pf_int8 = true;
     else if (a == "--cache" && i + 1 < argc) cache = argv[++i];
     else if (a == "--layers" && i + 1 < argc) layers = uint32_t(std::atoi(argv[++i]));
     else {
@@ -225,7 +232,12 @@ int main(int argc, char** argv) {
     std::printf("SKIP: no GPU\n");
     return 77;
   }
-  if (modes.empty()) modes = l0::Context::gpu_count() >= 2 ? std::vector<std::string>{"one", "pp", "tp"} : std::vector<std::string>{"one"};
+  const bool whole_flash_next = name == "Qwen3.8-Flash-Next" && layers == 0;   // routed experts partly in host memory
+  if (modes.empty()) {
+    if (l0::Context::gpu_count() >= 2) modes = {"one", "pp", "tp"};
+    else modes = {"one"};
+    if (whole_flash_next) modes.erase(modes.begin());
+  }
   const model::Qwen4ExpDesc full = cq::checkpoint_desc(snap, false, false);
   const Ids src = qwen4exp_rig::read_ids(argv[2], full.vocab);
   CHECK(src.size() >= 400);
@@ -237,11 +249,17 @@ int main(int argc, char** argv) {
       std::printf("SKIP %s: one GPU\n", mode.c_str());
       continue;
     }
+    if (mode == "one" && whole_flash_next) {
+      std::printf("SKIP one: the whole model does not fit one card; give --layers N\n");
+      continue;
+    }
     cq::DecodeArgs a;
     a.path = snap;
     a.lm_head = loader::LmHeadForm::Int8;
     a.prefill = true;
     a.layers = layers;
+    a.kv8 = kv8;
+    a.pp_backend = pf_int8 ? runtime::PrefillBackend::L0Int8 : runtime::PrefillBackend::L0;
     a.max_len = cli::MaxLenArg{false, 16384};
     if (!cache.empty()) a.weights_cache = cache;
     a.pipe.mode = mode == "one" ? cli::Parallel::One : mode == "pp" ? cli::Parallel::Pp : cli::Parallel::Tp;
@@ -258,7 +276,8 @@ int main(int argc, char** argv) {
         s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
     model.desc.seqs = s.desc.seqs;
     const uint32_t hidden = model.desc.hidden, used = model.desc.vocab_used;
-    std::printf("qwen4exp media: %s, max_len %u, %u layers\n", mode.c_str(), s.max_len, s.desc.layers);
+    std::printf("qwen4exp media: %s %s, max_len %u, %u layers%s%s\n", name.c_str(), mode.c_str(), s.max_len,
+                s.desc.layers, kv8 ? ", kv int8" : "", pf_int8 ? ", l0-int8" : "");
     if (mode == "tp") {
       rq::Qwen4ExpTpEngine e(*c0, *c1, std::move(model), s.max_len);
       e.prepare_prefill();

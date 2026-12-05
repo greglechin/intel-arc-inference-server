@@ -15,7 +15,7 @@ Flash were dropped and are not supported.
 | model | in short |
 |---|---|
 | Ornith 1.5 35B-A3B | 40 layers: 30 GDN (gated delta-net, a linear-attention layer) and 10 full attention; a 256-expert MoE (mixture of experts: a router picks a few expert networks per token) with top-8 routing plus a shared expert; about 3 B parameters active per token |
-| Qwen3.8-Flash-Next | 12 QSA sparse-attention layers and 36 GDN layers, a 512-expert top-10 MoE, 4-stream hyper-connections and a 51.8 GB n-gram embedding held in host memory. The whole model does not fit two 32 GB cards, so it is served on two cards with part of its routed experts read from host memory. Its chat template is Qwen3.8's byte for byte; its tokenizer is not (the original's split adds `\p{M}`) |
+| Qwen3.8-Flash-Next | 12 QSA sparse-attention layers and 36 GDN layers, a 512-expert top-10 MoE, 4-stream hyper-connections and a 51.8 GB n-gram embedding held in host memory. The whole model does not fit two 32 GB cards, so it is served on two cards with part of its routed experts read from host memory. Its chat template is Qwen3.8's byte for byte; its tokenizer is not (the original's split adds `\p{M}`). It reads images through the vision tower Qwen4-35B-A3B uses, with the output width of its own text, 2,560 (see RoPE below) |
 | Kolibri-1 | 50 MoE layers (384 experts, top 6, plus a shared expert), 40 of them with sliding-window attention; needs two cards at int4 |
 
 What each model runs, and with which flags, is in [17-running-models.md](17-running-models.md).
@@ -170,7 +170,8 @@ RoPE (rotary position embedding) encodes each token's position by rotating pairs
 and video. For text the model expands one position id to every stream, so `apply_interleaved_mrope` copies each
 frequency onto itself, which is plain RoPE. The loader precomputes `cos/sin[max_model_len, 64]` once.
 
-**Qwen4-35B-A3B's images use the three streams.** Its text RoPE is the same interleaved mRoPE over 32 frequencies:
+**Qwen4-35B-A3B's and Qwen3.8-Flash-Next's images use the three streams.** Both text models' RoPE is the same
+interleaved mRoPE over 32 frequencies (`partial_rotary_factor 0.25`, `rope_theta 1e7`):
 frequency `i` takes its angle from the height stream when `i % 3 == 1 and i < 33`, from the width stream when
 `i % 3 == 2 and i < 30`, and from the time stream otherwise. A text token's three positions are equal; an image token
 at merged-grid row `r`, column `c` after `s` positions sits at `(s, s + r, s + c)`; text after an image continues at

@@ -1,8 +1,8 @@
 #pragma once
 
-// A request's images on the server side (Qwen4-35B-A3B's vision input): the vision side's answer for an image part,
-// and the encoded prompt with each image's one pad expanded - the ids the engine prefills, the ids the prefix cache
-// matches, the M-RoPE positions and the embedding rows the image's features replace (runtime::PromptMedia).
+// A request's images on the server side (the qwen4exp models' vision input): the vision side's answer for an image
+// part, and the encoded prompt with each image's one pad expanded - the ids the engine prefills, the ids the prefix
+// cache matches, the M-RoPE positions and the embedding rows the image's features replace (runtime::PromptMedia).
 
 #include <array>
 #include <cstdint>

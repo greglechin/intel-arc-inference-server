@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""The M-RoPE twins of the Qwen4-35B-A3B attention and indexer preps (the `_MR` kernels: -DMROPE, -DMROPE_ROWS) on the
-CPU through PoCL, against the same kernels built without the define and against a numpy model of transformers'
-apply_rotary_pos_emb with the recomposed (interleaved M-RoPE) cos / sin.
+"""The M-RoPE twins of the Qwen4-35B-A3B and Qwen3.8-Flash-Next attention and indexer preps (the `_MR` kernels: -DMROPE,
+-DMROPE_ROWS; Flash-Next's at 24 / 2 heads and a tp card's 12 / 1, Qwen4-35B-A3B's at 16 / 2 and 8 / 1; the indexer is
+4 x 128 in both, so its `_MR` binaries are one set) on the CPU through PoCL, against the same kernels built without the
+define and against a numpy model of transformers' apply_rotary_pos_emb with the recomposed (interleaved M-RoPE)
+cos / sin.
 
 Run (a throwaway container with PoCL and pyopencl; nothing is installed on the host; build/build.ninja names each
 binary's -D defines, so configure once - `cmake -S . -B build -G Ninja` - and the kernels need not be built):
@@ -434,8 +436,8 @@ def main():
     rep = Report()
 
     print("decode / verify attention prep (attn.cl):")
-    for qh, kvh in ((16, 2), (8, 1)):
-        for m_rows in (1, 4):
+    for qh, kvh in ((16, 2), (8, 1), (24, 2), (12, 1)):
+        for m_rows in (1, 4, 16):   # 16: the wide verify list's binary (Flash-Next's; q4m's is built at 16 as well)
             decode_prep_case(c, rep, qh, kvh, m_rows, 301, 0, rng, "identity")
             decode_prep_case(c, rep, qh, kvh, m_rows, 301, -37, rng, "shifted")
 
@@ -443,28 +445,40 @@ def main():
     # 5 text tokens, a 6 x 5 merged-grid image, text after; the chunk is rows [258, 258 + 70)
     pos, rows_n = 258, 70
     p3 = image_positions(0, 250, 6, 5, pos + rows_n)[pos - pos % 4:]
-    for qh, kvh in ((16, 2), (8, 1)):
+    for qh, kvh in ((16, 2), (8, 1), (24, 2), (12, 1)):
         prompt_prep_case(c, rep, qh, kvh, rows_n, pos, p3, rng, "3D")
     # a text chunk: 3D positions with every axis equal to the index (a request that has images elsewhere)
-    prompt_prep_case(c, rep, 16, 2, 40, 100, np.stack([np.arange(100, 140)] * 3, 1).astype(np.uint32), rng, "text")
+    for qh, kvh in ((16, 2), (24, 2)):
+        prompt_prep_case(c, rep, qh, kvh, 40, 100, np.stack([np.arange(100, 140)] * 3, 1).astype(np.uint32), rng,
+                         "text")
 
     print("int8-KV writers (kv8.cl):")
     kv8_case(c, rep, "attn_prep_M1_Q16KV2_KV8", 16, 2, 1, 301, rng, False)
     kv8_case(c, rep, "attn_prep_M4_Q16KV2_KV8", 16, 2, 4, 301, rng, False)
     kv8_case(c, rep, "pf_attn_prep_kv8_Q16KV2", 16, 2, 70, 258, rng, True)
     kv8_case(c, rep, "pf_attn_prep_kv8_Q16KV2_I8S", 16, 2, 70, 258, rng, True)
+    for qh, kvh in ((24, 2), (12, 1)):   # Flash-Next's, one card and a tp card
+        kv8_case(c, rep, f"attn_prep_M1_Q{qh}KV{kvh}_KV8", qh, kvh, 1, 301, rng, False)
+        kv8_case(c, rep, f"attn_prep_M4_Q{qh}KV{kvh}_KV8", qh, kvh, 4, 301, rng, False)
+        kv8_case(c, rep, f"attn_prep_M16_Q{qh}KV{kvh}_KV8", qh, kvh, 16, 301, rng, False)
+        kv8_case(c, rep, f"pf_attn_prep_kv8_Q{qh}KV{kvh}", qh, kvh, 70, 258, rng, True)
+        kv8_case(c, rep, f"pf_attn_prep_kv8_Q{qh}KV{kvh}_I8S", qh, kvh, 70, 258, rng, True)
 
-    print("indexer prep (q4_qsa.cl), decode and prompt-pass forms:")
+    print("indexer prep (q4_qsa.cl), decode and prompt-pass forms (Flash-Next's binaries are these):")
     run_qsa(c, rep, "q4_qsa_M1_T512_W1024_I4H", "q4_qsa_M1_T512_W1024_MR_I4H", 1, 303, None, -37, rng, "decode shifted", False)
     run_qsa(c, rep, "q4_qsa_M1_T512_W1024_I4H", "q4_qsa_M1_T512_W1024_MR_I4H", 1, 303, None, 0, rng, "decode identity", False)
     run_qsa(c, rep, "q4_qsa_M4_T512_W1024_I4H", "q4_qsa_M4_T512_W1024_MR_I4H", 4, 302, None, -37, rng, "verify 4 rows shifted", False)
     run_qsa(c, rep, "q4_qsa_M8_T512_W1024_PF_I4H_LD640", "q4_qsa_M8_T512_W1024_MR_PF_I4H_LD640", 8, 301, None, -37, rng,
             "verify 8 rows shifted", False)
+    run_qsa(c, rep, "q4_qsa_M16_T512_W1024_PF_I4H_LD640", "q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640", 16, 301, None,
+            -37, rng, "wide 16 rows shifted", False)
     # the chunk starts at 258 (258 % 4 = 2): rows [256, 258) are the previous chunk's - image tokens (rpos rows 0, 1) - and
     # the group [256, 260) completes in this chunk, so its key is roped at token 256's three positions
     p3 = image_positions(0, 200, 8, 8, 258 + 68)
     p3 = p3[256:]
     run_qsa(c, rep, "q4_qsa_M4096_T512_W256_PF_I4H", "q4_qsa_M4096_T512_W256_MR_PF_I4H", 68, 258, p3, 0, rng, "prompt pass 3D", True)
+    run_qsa(c, rep, "q4_qsa_M2048_T512_W256_PF_I4H", "q4_qsa_M2048_T512_W256_MR_PF_I4H", 68, 258, p3, 0, rng,
+            "prompt pass 3D (2048-row build)", True)
     print("FAILED: %d" % rep.failed if rep.failed else "mrope_pocl OK")
     return 1 if rep.failed else 0
 
