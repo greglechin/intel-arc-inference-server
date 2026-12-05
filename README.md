@@ -45,7 +45,8 @@ Inkling 2 Mini runs its own release:
   token), linear attention beside sparse attention, MTP head: Qwen3.8-Flash-Next's design at a smaller width, with the
   [DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) for faster writing on one card. One card,
   its n-gram table read from the model's drive (a fast NVMe); 262,144 tokens of context, 524,288 with
-  `--kv-cache int8`. On two cards `tp`, `pp`, or `replica` for up to 8 requests (MTP).
+  `--kv-cache int8`. On two cards `tp`, `pp`, or `replica` for up to 8 requests (MTP). Reads images in chat requests
+  (its vision tower on card 0, [images](docs/17-running-models.md#images-qwen4-35b-a3b)).
 - **[Qwen3.8-Flash-Next](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ)** - MoE, 512
   experts (10 a token), linear attention beside sparse attention, MTP head. Two cards, 64 GB of RAM and a fast NVMe
   for its n-gram table (128 GB of RAM with `--n-gram-location ram`).

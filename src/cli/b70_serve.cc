@@ -49,6 +49,7 @@
 #include "cli/serve_reconfigure.h"
 #include "cli/spec_args.h"
 #include "cli/serve_adapters.h"
+#include "cli/vision_side.h"       // --vision: Qwen4-35B-A3B's image input
 #include "kernels/dflash_kernels.h"   // the Flash-Next drafter's candidate count
 #include "kernels/kernels.h"
 #include "l0/context.h"
@@ -233,6 +234,14 @@ struct Flags {
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
   std::string host_experts = "auto";   // (runtime/qwen4exp/qwen4exp_cpu_experts.h)
+  [[=Help("auto|off|P", "Qwen4-35B-A3B's image input: its vision tower on card 0 (1.2 GB of VRAM at the\n"
+                        "default --vision-max-pixels). auto: on when the checkpoint holds the tower\n"
+                        "(model.visual.*); P: another checkpoint's tower and image processor, a directory\n"
+                        "or HF repo id (Qwen/Qwen4-35B-A3B). off: image parts are refused.")]]
+  std::string vision = "auto";   // (cli/vision_side.h)
+  [[=Help("N", "the largest image, pixels: a larger one is scaled down to it as the image\n"
+               "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it.")]]
+  Arg<uint32_t> vision_max_pixels{4194304};
   [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
                           "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
                           "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
@@ -1110,11 +1119,26 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     }();
     drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k);
   }
+  // --vision: the tower on card 0 (the embedding's), in the VRAM the plan kept for it; every serve path below takes
+  // its images through options.vision (replica: card 1's requests too - the features cross in host memory)
+  const auto load_vision = [&](l0::Context& card) {
+    if (a.vision_dir.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint32_t pad = uint32_t(loader::read_json(a.snapshot_dir + "config.json").at("image_token_id").num());
+    auto side = std::make_shared<cli::VisionSide>(card, a.vision_dir, pad, a.vision_max_pixels);
+    std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images up to {:d} pixels ({:d} tokens), "
+               "from {}\n", double(side->device_bytes()) / 1e9,
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+               side->processor().max_pixels, cli::VisionSide::max_patches(side->processor()) / (side->merge() * side->merge()),
+               a.vision_dir.c_str());
+    options.vision = std::move(side);
+  };
   if (da.pipe.tp()) {   // tensor parallel - every layer's half on each card (Qwen4ExpTpEngine)
     runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len, {}, da.host_experts,
                                                drafter ? &drafter->d : nullptr);
     if (drafter) drafter->attach(engine, ctx, s.max_len);
     engine.prepare_prefill();   // both cards' prefill scratch and the binaries' check at load, not in a request
+    load_vision(engine.context(0));
     using Q4TpAdapter = cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpTpEngine>;
     if (engine.seqs() > 1) {   // several requests on both cards' KV page pools: an adapter a request, its own thread
       std::vector<std::unique_ptr<Q4TpAdapter>> adapters;
@@ -1213,6 +1237,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   if (drafter) drafter->attach(engine, ctx, s.max_len);
   engine.prepare_prefill();   // every card's prefill scratch and the binaries' check at load, not in a request
   std::print(stderr, "{}\n", engine.memory_line().c_str());
+  load_vision(engine.context());
   if (tokenizer.vocab_used() != engine.model().desc.vocab_used)
     std::print(stderr, "note: {} defines {:d} ids, the greedy argmax masks from {:d}; sampling masks from {:d}\n",
                tok_path.c_str(), tokenizer.vocab_used(), engine.model().desc.vocab_used, tokenizer.vocab_used());
@@ -2101,6 +2126,30 @@ int run(int argc, char** argv) {
   // Flash-Next's several requests: two in flight on pp (each card runs one request's half of the layers while the other
   // card runs the other's); its own rule, before the Qwen family's.
   const bool is_q4 = cli::qwen4exp::is_qwen4exp(path);
+  const bool q4_vision = is_q4 && cli::qwen4exp::model_name(path) == "Qwen4-35B-A3B";
+  if (!q4_vision && ((f.vision != "auto" && f.vision != "off") || f.vision_max_pixels.given))
+    throw std::runtime_error(std::string(f.vision_max_pixels.given ? "--vision-max-pixels" : "--vision " + f.vision) +
+                             ": only Qwen4-35B-A3B takes images; drop it");
+  // --vision: the checkpoint whose tower and image processor run (empty: none), checked before the device
+  std::string vision_dir;
+  if (q4_vision && f.vision != "off") {
+    std::string dir;
+    bool has = false;
+    try {
+      dir = loader::resolve_snapshot(f.vision == "auto" ? path : f.vision);
+      has = runtime::vision::has_vision(dir);
+    } catch (const std::exception& error) {
+      if (f.vision != "auto") throw std::runtime_error("--vision " + f.vision + ": " + error.what());
+    }
+    if (has)
+      vision_dir = dir;
+    else if (f.vision != "auto")
+      throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.*); name a " +
+                               "checkpoint with Qwen4-35B-A3B's, e.g. Qwen/Qwen4-35B-A3B");
+    else if (!dir.empty())
+      std::print(stderr, "vision: {} holds no vision tower (model.visual.*): image parts are refused; --vision "
+                 "Qwen/Qwen4-35B-A3B runs the release's\n", dir.c_str());
+  }
   const bool q4_seqs = max_num_seqs > 1 && is_q4;
   if (q4_seqs) cli::qwen4exp::check_seqs(pipe, max_num_seqs, cli::qwen4exp::model_name(path));
   else max_num_seqs = cli::check_max_num_seqs(pipe, max_num_seqs, have_max_num_seqs);
@@ -2401,6 +2450,10 @@ int run(int argc, char** argv) {
     qs.prefix_auto = prefix_auto;
     qs.prefix_cache_gb = prefix_cache_gb;
     qa.prefix_bytes = prefix_auto ? 0 : size_t(prefix_cache_gb) << 30;   // settle counts an explicit cache
+    // --vision: the tower's VRAM kept off device 0 before the KV and the experts are sized
+    qs.vision_dir = vision_dir;
+    qs.vision_max_pixels = f.vision_max_pixels.value;
+    if (!qs.vision_dir.empty()) qa.vision_bytes = cli::VisionSide::planned_bytes(qs.vision_dir, qs.vision_max_pixels);
     return serve_qwen4exp(qs, options, hardware, q4_files, explain_q4_auto);
   }
   // Kolibri-1 (model_type kolibri1) runs runtime::kolibri::KolibriEngine on two cards by default -

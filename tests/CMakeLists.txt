@@ -2595,7 +2595,7 @@ for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_h
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --pipeline-split --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb
     --prefix-split-last --layers --kv-cache
-    --prefill-backend)
+    --prefill-backend --vision --vision-max-pixels)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
   add_test(NAME cli_readme_flags COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cli/readme_flags_test.py
@@ -4441,8 +4441,14 @@ if(TARGET b70-serve)
     --parallel tp EXPECT "--spec dflash on Qwen4-35B-A3B runs on one card, one request at a time")
   b70_serve_reject(cli_reject_serve_qwen4_moe_dflash_seqs ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec dflash
     --max-num-seqs 2 EXPECT "--spec dflash on Qwen4-35B-A3B runs on one card, one request at a time")
+  # --vision: Qwen4-35B-A3B only, and a named checkpoint that resolves
+  b70_serve_reject(cli_reject_serve_vision_other ${_q4_cfg} --vision Qwen/Qwen4-35B-A3B
+    EXPECT "--vision Qwen/Qwen4-35B-A3B: only Qwen4-35B-A3B takes images")
+  b70_serve_reject(cli_reject_serve_qwen4_moe_vision_missing ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision /nonexistent/vision EXPECT "--vision /nonexistent/vision: not a directory")
   set_tests_properties(
     cli_reject_serve_qwen4_moe_dflash_tp cli_reject_serve_qwen4_moe_dflash_seqs
+    cli_reject_serve_vision_other cli_reject_serve_qwen4_moe_vision_missing
     cli_reject_serve_qwen4exp_seqs_replica cli_reject_serve_qwen4exp_seqs_five
     cli_reject_serve_qwen4exp_split_alone cli_reject_serve_qwen4exp_tokenizer
     cli_reject_serve_layers_other PROPERTIES LABELS qwen4exp)
