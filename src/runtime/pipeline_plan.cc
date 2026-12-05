@@ -308,7 +308,7 @@ uint32_t best_split_at(const model::ModelDesc& d, const PpWeights& w, uint32_t m
   size_t best_max = 0, best_diff = 0;
   const auto consider = [&](uint32_t s) {
     const PpPlan p = pp_plan(d, s, max_len, w, kv, pf, x);
-    const size_t a = p.dev[0].total(), b = p.dev[1].total();
+    const size_t a = p.dev[0].total() + x.vision, b = p.dev[1].total();
     const size_t mx = std::max(a, b), diff = a > b ? a - b : b - a;
     if (best == 0 || mx < best_max || (mx == best_max && diff < best_diff)) {
       best = s;
@@ -364,7 +364,7 @@ uint32_t pp_max_len_that_fits(const model::ModelDesc& d, uint32_t split, const P
   const auto fits = [&](uint32_t len) {
     const PpPlan p = pp_plan(d, split, len, w, kv, pf, x);
     for (uint32_t i = 0; i < kPpDevices; ++i)
-      if (p.dev[i].total() + reserve > device_bytes[i]) return false;
+      if (p.dev[i].total() + pp_reserve(reserve, x, i) > device_bytes[i]) return false;
     return true;
   };
   // Every term is non-decreasing in max_len on both devices (memory_plan.cc's argument),
@@ -389,7 +389,7 @@ uint32_t pp_chunk_cap_that_fits(const model::ModelDesc& d, uint32_t split, uint3
   wide.chunk_cap = PrefillScratchDims::kCMax;
   const PpPlan p = pp_plan(d, split, max_len, w, kv, wide, x);
   for (uint32_t i = 0; i < kPpDevices; ++i)
-    if (p.dev[i].total() + reserve > device_bytes[i]) return PrefillScratchDims::kCDefault;
+    if (p.dev[i].total() + pp_reserve(reserve, x, i) > device_bytes[i]) return PrefillScratchDims::kCDefault;
   return PrefillScratchDims::kCMax;
 }
 
@@ -436,6 +436,11 @@ std::string pp_describe(const PpPlan& p, const std::array<size_t, kPpDevices>& d
       reserve / gb, (p.dev[i].total() + reserve) / gb, p.dev[i].weights / gb,
       p.dev[i].rope / gb, p.dev[i].link);
     out += tail;
+    if (i == 0 && p.extras.vision != 0) {   // the line is unchanged without it
+      tail = std::format("; + vision tower {:.3f} GB = {:.3f} GB", p.extras.vision / gb,
+                         (p.dev[i].total() + reserve + p.extras.vision) / gb);
+      out += tail;
+    }
     if (p.dev[i].prefill_link != 0) {   // the line is unchanged without it
       tail = std::format(" + prefill hand-off {:d} B", p.dev[i].prefill_link);
       out += tail;
