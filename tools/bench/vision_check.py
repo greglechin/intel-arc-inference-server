@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Image input against a running b70-serve (Qwen4-35B-A3B with its vision tower): read, count and compare (stdlib only).
+"""Image input against a running b70-serve (any model with its vision tower): read, count and compare (stdlib only).
 
     python3 tools/bench/vision_check.py [--url http://localhost:8000] [--model NAME] [--repeat 3] [--keep-png DIR]
 
