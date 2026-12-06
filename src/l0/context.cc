@@ -1,10 +1,15 @@
 #include "l0/context.h"
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "l0/cmdlist.h"
 #include "l0/error.h"
+#include "l0/memory.h"
 
 namespace l0 {
 namespace {
@@ -196,5 +201,59 @@ bool Context::peer_access(uint32_t a, uint32_t b) {
   ze_bool_t ok = 0;
   ZE_CHECK(zeDeviceCanAccessPeer(gpus[a], gpus[b], &ok));
   return ok != 0;
+}
+
+std::vector<double> Context::peer_bandwidth_gbps(uint32_t n_gpus,
+                                                 const std::vector<std::pair<uint32_t, uint32_t>>& pairs) {
+  std::vector<double> out(pairs.size(), 0.0);
+  if (pairs.empty()) return out;
+  constexpr size_t kProbeBytes = size_t(64) << 20;
+  constexpr int kReps = 4;
+  std::vector<bool> used(n_gpus, false);
+  uint32_t first = n_gpus;
+  for (const auto& [a, b] : pairs) {
+    if (a >= n_gpus || b >= n_gpus)
+      throw std::runtime_error("GPU index out of range in peer bandwidth probe");
+    used[a] = true;
+    used[b] = true;
+    if (first == n_gpus) first = a;
+  }
+  Context root(first);
+  std::vector<std::unique_ptr<Context>> views(n_gpus);
+  std::vector<std::unique_ptr<Mem>> bufs(n_gpus);
+  std::vector<std::unique_ptr<CmdList>> lists(n_gpus);
+  // Pseudo-random non-zero seed defeats lossless compression on uncompressed-zero device copies.
+  std::vector<uint32_t> seed(kProbeBytes / sizeof(uint32_t));
+  uint32_t rng = 0x9E3779B9u;
+  for (uint32_t& w : seed) {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    w = rng;
+  }
+  for (uint32_t i = 0; i < n_gpus; ++i) {
+    if (!used[i]) continue;
+    if (i != first) views[i] = std::make_unique<Context>(root, i);
+    Context& ctx = (i == first) ? root : *views[i];
+    bufs[i] = std::make_unique<Mem>(ctx, MemKind::Device, kProbeBytes);
+    lists[i] = std::make_unique<CmdList>(CmdList::immediate_copy(ctx));
+    lists[i]->copy(bufs[i]->ptr(), seed.data(), kProbeBytes);
+    lists[i]->host_synchronize();
+  }
+  using Clock = std::chrono::steady_clock;
+  const auto measure_dir = [&](uint32_t src, uint32_t dst) {
+    lists[src]->copy(bufs[dst]->ptr(), bufs[src]->ptr(), kProbeBytes);
+    lists[src]->host_synchronize();
+    const auto t0 = Clock::now();
+    for (int r = 0; r < kReps; ++r) lists[src]->copy(bufs[dst]->ptr(), bufs[src]->ptr(), kProbeBytes);
+    lists[src]->host_synchronize();
+    const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+    return sec > 0.0 ? (kReps * double(kProbeBytes)) / (sec * 1e9) : 0.0;
+  };
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    const auto [a, b] = pairs[i];
+    out[i] = std::min(measure_dir(a, b), measure_dir(b, a));
+  }
+  return out;
 }
 }  // namespace l0

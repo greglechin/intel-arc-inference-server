@@ -708,8 +708,8 @@ int run_decode(DecodeArgs a) {
   a.cards = hw.cards;
   const uint32_t devs = devices_of(a);
   if (devs == 2) require_two_devices(hw.cards);
-  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
-  std::unique_ptr<l0::Context> c1 = devs == 2 ? std::make_unique<l0::Context>(*c0, 1u) : nullptr;
+  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);
+  std::unique_ptr<l0::Context> c1 = devs == 2 ? std::make_unique<l0::Context>(*c0, cli::active_pair[1]) : nullptr;
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1) ctx.push_back(c1.get());
   std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
@@ -857,9 +857,11 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
                              std::to_string(a.max_len.value));
   std::optional<loader::Q4PleHost> ple;   // the n-gram table's files (a model with a PLE layer)
   if (full.has_ple()) ple.emplace(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
-  require_two_devices_for_tp(hardware_gate().cards);
-  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
-  std::unique_ptr<l0::Context> c1 = std::make_unique<l0::Context>(*c0, 1u);
+  const uint32_t tp_cards = hardware_gate().cards;
+  require_two_devices_for_tp(tp_cards);
+  require_not_four_for_tp(tp_cards);
+  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);
+  std::unique_ptr<l0::Context> c1 = std::make_unique<l0::Context>(*c0, cli::active_pair[1]);
   std::vector<l0::Context*> ctx = {c0.get(), c1.get()};
   const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1->memory_bytes()};
   const Settled s = settle(full, a, dev, a.path, ple ? &*ple : nullptr);

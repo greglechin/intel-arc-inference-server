@@ -125,7 +125,7 @@ class Qwen4ExpTpEngine {
   // `d1` is a view of d0's context; both cards must access each other's memory. `model` was loaded at the tp placement.
   Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4LoadedModel model, uint32_t max_len,
                    const Q4TpOptions& opt = {}, CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off,
-                   TapDrafter* drafter = nullptr);
+                   TapDrafter* drafter = nullptr, const CpuExperts* cpu_pool_of = nullptr);
   ~Qwen4ExpTpEngine();
   Qwen4ExpTpEngine(const Qwen4ExpTpEngine&) = delete;
   Qwen4ExpTpEngine& operator=(const Qwen4ExpTpEngine&) = delete;

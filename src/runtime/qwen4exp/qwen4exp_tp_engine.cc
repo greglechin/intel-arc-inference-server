@@ -34,7 +34,8 @@ double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std
 }  // namespace
 
 Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4LoadedModel model, uint32_t max_len,
-                                   const Q4TpOptions& opt, CpuExperts::Mode cpu_experts, TapDrafter* drafter)
+                                   const Q4TpOptions& opt, CpuExperts::Mode cpu_experts, TapDrafter* drafter,
+                                   const CpuExperts* cpu_pool_of)
     : model_(std::move(model)), max_len_(max_len), opt_(opt), drafter_(drafter) {
   const model::Qwen4ExpDesc& d = model_.desc;
   if (!model_.placement.tp || model_.parts.size() != 2)
@@ -113,7 +114,7 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
       if (CpuExperts::has_host_experts(model_) &&
           (CpuExperts::built_for(model_.desc) || cpu_experts == CpuExperts::Mode::All))
         q().cpu = std::make_unique<CpuExperts>(std::vector<l0::Context*>{&d0, &d1}, model_, cpu_experts,
-                                               seq_ ? seqs_[0]->cpu.get() : nullptr);
+                                               seq_ ? seqs_[0]->cpu.get() : cpu_pool_of);
       else if (cpu_experts == CpuExperts::Mode::All && seq_ == 0)   // asked for by name (auto is silent)
         std::fprintf(stderr, "experts: every routed expert is on the cards, so there is nothing for the CPU to compute "
                      "(--host-experts cpu has no effect)\n");

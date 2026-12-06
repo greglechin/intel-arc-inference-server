@@ -277,6 +277,35 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
   }
   if constexpr (requires { e.rows_built(); })
     if (e.rows_built()) {   // the step of several requests against each alone at the row lists' K
+      // A request can skip drafting for consecutive shared verifies. Its committed taps must still
+      // reach the ring before the next verify overwrites them.
+      std::vector<uint8_t> state(e.state_bytes()), ring[2];
+      for (const bool defer : {false, true}) {
+        for (uint32_t r = 0; r < 2; ++r) {
+          e.select(r);
+          start(r);
+        }
+        for (uint32_t i = 0; i < 2; ++i) {
+          e.verify_rows({{0, 0}, {1, 0}});
+          for (uint32_t r = 0; r < 2; ++r) {
+            e.select(r);
+            e.commit(0, e.rows_ids()[r], defer);
+          }
+        }
+        for (uint32_t r = 0; r < 2; ++r) {
+          e.select(r);
+          e.save_state(state.data());
+          const auto first = state.end() - d.ring_bytes();
+          if (!defer) {
+            ring[r].assign(first, state.end());
+          } else if (!std::equal(first, state.end(), ring[r].begin())) {
+            std::fprintf(stderr, "dflash seqs: request %u lost committed rows when it skipped drafting\n", r);
+            ++bad;
+          }
+        }
+        reset_both();
+        e.select(0);
+      }
       for (const uint32_t k : {3u, e.rows_max_k(2)}) {
         Run alone_k[2], rows[2];
         for (uint32_t r = 0; r < 2; ++r) {

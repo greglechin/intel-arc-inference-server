@@ -64,6 +64,7 @@
 #include <vector>
 
 #include "check.h"
+#include "cli/pipeline_args.h"
 #include "common/json.h"
 #include "kernels/qwen4exp_kernels.h"
 #include "loader/dflash_layout.h"
@@ -1241,6 +1242,30 @@ int main(int argc, char** argv) {
           }
     std::printf("Qwen4-35B-A3B: %zu configurations (one card, pp, tp; l0 / l0-int8; kv bf16 / int8; 1, 2, 4 and 8 "
                 "requests; 65536 and the longest auto, up to %u) planned and fit\n", cases, longest_seen);
+    // four cards (--parallel replica-tp / replica-pp): N requests as two pairs, a pair planned as its two-card mode for
+    // ceil(N / 2) - the 1, 2, 4 and 8 above, so every N in {1, 2, 4, 8, 16} is a planned configuration; N = 1 keeps
+    // the second pair idle and 17 are refused
+    for (const char* mode : {"replica-tp", "replica-pp"}) {
+      cli::PipelineArgs args;
+      cli::parse_parallel(mode, args);
+      for (const uint32_t total : {1u, 2u, 4u, 8u, 2 * rq::kMaxSeqs}) {
+        CHECK_EQ(cli::check_max_num_seqs(args, total, true), total);
+        const uint32_t per_pair = cli::per_pair_requests(total, cli::pair_count(4));
+        CHECK(per_pair == 1 || per_pair == 2 || per_pair == 4 || per_pair == 8);
+        CHECK(per_pair <= rq::max_seqs(2));
+      }
+    }
+    {
+      cli::PipelineArgs args;
+      cli::parse_parallel("replica-tp", args);
+      bool refused = false;
+      try {
+        cli::check_slot_limit(args, 2 * rq::kMaxSeqs + 1, 4);
+      } catch (const std::runtime_error&) {
+        refused = true;
+      }
+      CHECK(refused);
+    }
     // its DFlash 2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2, int8 at load) - one card (replica: one card's plan a
     // card), pp and tp, 1, 2 and 4 requests (a drafter session a further request): every pass and KV form at 65536 and
     // the longest auto, the plan carries the drafter (and its sessions) and fits with the tier

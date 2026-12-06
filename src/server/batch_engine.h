@@ -244,6 +244,10 @@ struct BatchEngineIface {
   // back to all of them; card_pages_free is the group's) - every card one group under pool_shared, else each its own;
   // --parallel replica of pooled engines: a group a physical card, its requests the cards.
   virtual uint32_t pool_group(uint32_t card) { return pool_shared() ? 0 : card; }
+  // Pairs of cards behind this engine that serve requests on their own (four cards: two tensor- or pipeline-parallel
+  // pairs): each pair's cards are the pool groups numbered below pairs(). The scheduler counts running requests,
+  // places new ones and queues waiting ones per pair. 1: today's one card, two cards or one pair.
+  virtual uint32_t pairs() { return 1; }
   virtual bool take_pages(uint32_t /*slot*/, uint32_t /*upto*/) { return true; }
   // shared prefix pages: slot's next page becomes `from`'s page `index`, read-only for both until one
   // writes there (take_pages then gives the writer a private copy). The caller vouches for the same KV there (the

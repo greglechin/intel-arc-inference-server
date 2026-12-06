@@ -76,6 +76,7 @@
 #include "runtime/verify_attn.h"   // the 64-row list's per-depth cap (the startup line)
 #include "runtime/vram_bars.h"
 #include "cli/tp_dflash.h"
+#include "cli/tp_pair.h"
 #include "runtime/dflash/tp_dflash_drafter.h"
 #include "server/lookup_in_dflash.h"   // lookup inside DFlash's constants (the startup line)
 #include "server/server.h"
@@ -252,7 +253,9 @@ struct Flags {
                "--max-num-seqs 2.\n"
                "tp (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini): every layer split\n"
                "over both cards (needs peer access) - one request at a time, faster (the Qwen4\n"
-               "family: or --max-num-seqs 2 to 4); --spec auto / mtp / dflash.")]]
+               "family: or --max-num-seqs 2 to 4); --spec auto / mtp / dflash.\n"
+               "replica-tp / replica-pp (four cards): two pairs of cards behind one server, each pair\n"
+               "tp (every model but Kolibri-1) or pp (the Qwen4 family) - --max-num-seqs up to 16.")]]
   std::string parallel = "auto";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N) (auto: the split whose heavier card\n"
                     "holds the fewest bytes). An override, for experiments; it implies pp.")]]
@@ -332,7 +335,7 @@ void reconfigure_in_place(server::Options& options, Adapter& adapter, bool dflas
 void usage() {
   std::print(stderr,
              "usage: b70-serve <snapshot-or-repo> [--spec auto|off|mtp|dflash] [--max-num-seqs N]\n"
-             "                 [--max-len auto|L] [--parallel auto|1|pp|replica|tp] [--host 0.0.0.0] [--port 8000]\n"
+             "                 [--max-len auto|L] [--parallel auto|1|pp|replica|replica-tp|replica-pp|tp] [--host 0.0.0.0] [--port 8000]\n"
              "\n"
              "  The model is chosen from the checkpoint's config.json (Qwen3.8, Qwen3.8-Flash-Next,\n"
              "  Qwen4-35B-A3B, Inkling 2 Mini, Kolibri-1) and served under its name\n"
@@ -546,8 +549,8 @@ int serve_kolibri(const KolibriServe& a, server::Options options) {
   const uint32_t devs = cli::kolibri::devices_of(da);
   if (devs == 2) cli::require_two_devices(hw.cards);
   else cli::kolibri::check_one_card_fit(da, pre);
-  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
-  std::unique_ptr<l0::Context> c1 = devs == 2 ? std::make_unique<l0::Context>(*c0, 1u) : nullptr;
+  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);
+  std::unique_ptr<l0::Context> c1 = devs == 2 ? std::make_unique<l0::Context>(*c0, cli::active_pair[1]) : nullptr;
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1) ctx.push_back(c1.get());
   const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : 0};
@@ -649,10 +652,12 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   const uint32_t spec_max = f.spec_max.given ? f.spec_max.value : ci::Inkling2EngineAdapterT<ri::Engine>::kMaxK;
   if (f.spec_max.given && (spec_max == 0 || spec_max > 7))
     throw std::runtime_error("--spec-max " + std::to_string(spec_max) + ": Inkling 2 Mini's drafter verifies 1..7 drafts");
-  if (f.parallel != "auto" && f.parallel != "1" && f.parallel != "replica" && f.parallel != "pp" && f.parallel != "tp")
+  if (f.parallel != "auto" && f.parallel != "1" && f.parallel != "replica" && f.parallel != "pp" && f.parallel != "tp" &&
+      f.parallel != "replica-tp")
     throw std::runtime_error("--parallel " + f.parallel + ": Inkling 2 Mini runs on one card (1), as replica (a full "
                              "copy on each card, two requests at once), pp (the model split over two cards, for a "
-                             "longer context) or tp (every layer split over two cards, one request faster)");
+                             "longer context), tp (every layer split over two cards, one request faster) or, on four cards, replica-tp (two "
+                             "tp pairs)");
   const uint32_t seqs = f.max_num_seqs.value;
   ci::check_seqs(f.parallel, seqs, f.spec);
 
@@ -694,8 +699,22 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   TemplateAdapter chat_template(snapshot_dir);
   const cli::Hardware hw = cli::hardware_gate();
   // --parallel auto with several requests: replica on two cards; one card takes up to kMaxSeqs
-  const bool replica = f.parallel == "replica" || (f.parallel == "auto" && seqs >= 2 && hw.cards >= 2);
-  if (!replica && f.parallel != "tp") ci::check_seqs("1", seqs, f.spec);
+  const bool pairs = f.parallel == "replica-tp" || (f.parallel == "auto" && seqs >= 2 && hw.cards == 4);
+  if (pairs && f.parallel == "auto")
+    std::print(stderr, "parallel: auto -> replica-tp (four cards: two tp pairs, {:d} requests)\n", seqs);
+  if (pairs) {
+    if (hw.cards != 4)
+      throw std::runtime_error("--parallel replica-tp runs two pairs of cards and needs four GPUs; " +
+                               std::to_string(hw.cards) + " usable - --parallel auto picks the mode for them");
+    if (seqs > 2 * ri::kMaxTpSeqs)
+      throw std::runtime_error("--max-num-seqs " + std::to_string(seqs) + ": --parallel replica-tp serves at most " +
+                               std::to_string(2 * ri::kMaxTpSeqs) + " requests at once (" +
+                               std::to_string(ri::kMaxTpSeqs) + " a pair)");
+    ci::check_seqs("tp", cli::per_pair_requests(seqs, 2), f.spec);
+  }
+  const uint32_t pair_seqs = cli::per_pair_requests(seqs, 2);   // a pair's requests under replica-tp
+  const bool replica = f.parallel == "replica" || (f.parallel == "auto" && seqs >= 2 && hw.cards >= 2 && !pairs);
+  if (!replica && f.parallel != "tp" && !pairs) ci::check_seqs("1", seqs, f.spec);
   if (replica) ci::check_seqs("replica", seqs, f.spec);   // --parallel auto too
   if (replica) cli::require_two_devices_for_replica(hw.cards);
   bool pp = f.parallel == "pp";
@@ -705,9 +724,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                seqs == 2 ? std::string("one request a card") : std::to_string(seqs) + " requests");
   // several requests on a card draft with the DFlash 2 drafter or none: --spec auto without it decodes plain and says
   // how to get it
-  const bool several = replica ? seqs > 2 : seqs > 1;
+  const bool several = replica ? seqs > 2 : pairs ? pair_seqs > 1 : seqs > 1;
   // tp: the drafter's row-step commit holds kDraftSeqs requests (check_seqs refuses --spec dflash above it)
-  const bool tp_wide = f.parallel == "tp" && seqs > ri::kDraftSeqs;
+  const bool tp_wide = (f.parallel == "tp" && seqs > ri::kDraftSeqs) || (pairs && pair_seqs > ri::kDraftSeqs);
   const bool draft = f.spec != "off" && checkpoint.has_drafter() && (!several || checkpoint.dflash()) && !tp_wide;
   if (f.spec != "off" && tp_wide && checkpoint.has_drafter())
     std::print(stderr, "spec: off - under --parallel tp the DFlash 2 drafter serves up to {:d} requests at once\n",
@@ -761,7 +780,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   const bool prefix_auto = f.prefix_cache_gb == "auto";
   const uint32_t prefix_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
 
-  l0::Context d0(0u);
+  l0::Context d0(cli::active_pair[0]);
   // --parallel auto: one card when the asked context fits it, else pp (one request on two cards).
   if (f.parallel == "auto" && !replica && !length.is_auto && hw.cards >= 2) {
     try {
@@ -781,7 +800,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     if (!is_tp && seqs > 1)
       throw std::runtime_error(std::string("--parallel ") + mode + " serves one request at a time (--max-num-seqs 1)");
     cli::require_two_devices(hw.cards);
-    l0::Context c1(d0, 1u);
+    l0::Context c1(d0, cli::active_pair[1]);
     // pp: the context at 2,048-row chunks, then 4,096 where both cards still hold it; each prompt takes
     // ri::PpEngine::chunk_rows (two chunks in flight from a 4k prompt on) up to that width. tp plans 4,096 and takes
     // ri::TpEngine::chunk_rows of each prompt.
@@ -890,9 +909,72 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                draft ? (is_tp ? " on both cards" : " on card 1") : "", kv8 ? "int8 (the full-attention visits)" : "bf16");
     return listen_until_stopped(server, options);
   };
+  if (pairs) {   // two tp pairs behind the replica engine: each pair its own engine over the one checkpoint
+    std::vector<std::unique_ptr<l0::Context>> views;
+    std::vector<std::array<l0::Context*, 2>> ctx;
+    size_t capacity = d0.memory_bytes();
+    for (const cli::CardPair& p : hw.pairs) {
+      l0::Context* first = ctx.empty() ? &d0 : views.emplace_back(std::make_unique<l0::Context>(d0, p[0])).get();
+      l0::Context* second = views.emplace_back(std::make_unique<l0::Context>(d0, p[1])).get();
+      capacity = std::min({capacity, first->memory_bytes(), second->memory_bytes()});
+      ctx.push_back({first, second});
+    }
+    const auto pool = ci::served_tp_pool(desc, checkpoint.layout(), capacity, reserve, length, pair_seqs, draft,
+                                         ri::kPrefillRows, kv8, int8_pass);
+    const std::unique_ptr<PinnedAlloc> prefix_alloc =
+        make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/true);
+    const bool hooked = options.prefix_cache_bytes != 0;
+    if (draft) {
+      options.mtp_adaptive.cost =
+          checkpoint.dflash() ? server::MtpCost::inkling_dflash2_tp() : server::MtpCost::inkling_dspark_tp();
+      set_depth_costs(checkpoint.dflash() ? std::span<const ri::DepthCost>(ri::kTpDflashCosts)
+                                          : std::span<const ri::DepthCost>(ri::kTpCosts));
+    }
+    std::vector<std::unique_ptr<ri::TpEngine>> engines;
+    std::vector<std::unique_ptr<cli::InklingTpSlotsEngine>> slots;
+    std::vector<cli::ReplicaEngine::Card> cards;
+    for (uint32_t g = 0; g < ctx.size(); ++g) {
+      std::print(stderr, "pair {:d} (cards {:d} and {:d}):\n", g, hw.pairs[g][0], hw.pairs[g][1]);
+      engines.push_back(std::make_unique<ri::TpEngine>(*ctx[g][0], *ctx[g][1], checkpoint, pool, draft, ri::kPrefillRows,
+                                                       kv8, int8_pass));
+      for (uint32_t i = 0; i < 2; ++i)
+        std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engines[g]->memory(i),
+                                                           ctx[g][i]->memory_bytes()));
+      slots.push_back(std::make_unique<cli::InklingTpSlotsEngine>(*engines[g], D::vocab_used, draft ? spec_max : 0,
+                                                                  options.spec_dflash_lookup, hooked, ri::kRows, draft));
+      cards.push_back({nullptr, ri::kPrefillRows, slots.back().get()});
+    }
+    cli::ReplicaEngine router(cards, hooked, /*wide_stride=*/true, std::nullopt, uint32_t(ctx.size()));
+    std::optional<server::LiveCost> live;
+    if (draft) {
+      measure_round_costs(live, slots[0]->adapter(0));
+      for (auto& sl : slots) sl->set_live_costs(&*live);
+    }
+    g_in_place.spec = draft ? "auto" : "off";
+    g_in_place.spec_auto = true;
+    g_in_place.spec_max = spec_max;
+    g_in_place.host_experts_why = "Inkling 2 Mini keeps every expert on the cards";
+    {
+      cli::InPlace in = g_in_place;
+      in.set_proposer = [&slots](uint32_t k, bool on) {
+        for (auto& sl : slots) sl->set_spec(on ? k : 0);
+      };
+      options.reconfigure = cli::reconfigure<Flags>(std::move(in), options);
+    }
+    options.parallel_desc = "replica-tp - " + std::to_string(ctx.size()) + " pairs of cards, each tp, " +
+                            std::to_string(pair_seqs) + " request" + (pair_seqs > 1 ? "s" : "") + " a pair";
+    server::Server server({tokenizer, chat_template, slots[0]->adapter(0)}, options, &router);
+    std::print(stderr, "b70-serve: {} on http://{}:{:d}, Inkling 2 Mini ({} chat format), --parallel replica-tp: {:d} "
+               "pairs, {:d} request(s) a pair, one up to {:d}, eos ", options.served_model.c_str(), options.host.c_str(),
+               options.port, options.chat_format.name(), ctx.size(), pair_seqs, pool.cap);
+    print_eos(eos);
+    std::print(stderr, ", prefill {} (chunk {:d}), spec {}{}, kv cache {}\n", int8_pass ? "l0-int8" : "l0",
+               ri::kPrefillRows, draft ? drafter : "off", draft ? " on each pair" : "", kv8 ? "int8 (the full-attention visits)" : "bf16");
+    return listen_until_stopped(server, options);
+  }
   if (tp) return two_cards(std::type_identity<ri::TpEngine>{});
   if (pp) return two_cards(std::type_identity<ri::PpEngine>{});
-  std::unique_ptr<l0::Context> d1 = replica ? std::make_unique<l0::Context>(d0, 1u) : nullptr;
+  std::unique_ptr<l0::Context> d1 = replica ? std::make_unique<l0::Context>(d0, cli::active_pair[1]) : nullptr;
   std::vector<l0::Context*> ctx{&d0};
   if (d1) ctx.push_back(d1.get());
   // the requests a card serves: one card all of them; replica card 0 the odd one (one request a card at N = 2)
@@ -1096,6 +1178,170 @@ struct Qwen4ExpFiles {
   std::optional<loader::Q4PleHost> ple;   // empty: a model without a PLE layer
 };
 
+// b70-serve --parallel replica-tp / replica-pp - Qwen4 as two pairs of cards behind cli::ReplicaEngine and
+// server::Scheduler (`Tp`: every layer split over a pair, Qwen4ExpTpEngine; else the layers split over a pair,
+// Qwen4ExpEngine). The requests split over the pairs, each pair's KV page pool its own. The four cards are views of one
+// Level Zero context; the second pair's load takes the first's host tables (the n-gram table, the embedding, the
+// experts' mirrors) and its engine runs its host experts on the first's CPU pool, so host memory and the CPU hold one
+// copy of the model whatever the pair count.
+template <bool Tp>
+int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs da, server::Options options,
+                   const cli::Hardware& hw, Qwen4ExpFiles& files, bool fixed_costs,
+                   const model::DFlashTargetShape& df_target) {
+  namespace cq = cli::qwen4exp;
+  using E = std::conditional_t<Tp, runtime::qwen4exp::Qwen4ExpTpEngine, runtime::qwen4exp::Qwen4ExpEngine>;
+  using Adapter = cli::pp::PipelineEngineAdapterT<E>;
+  using Slots = cli::SlotsEngineT<E>;
+  const auto& full = files.full;
+  auto& tokenizer = files.tokenizer;
+  auto& chat_template = *files.chat_template;
+  const uint32_t pairs = uint32_t(hw.pairs.size());
+  da.pipe.mode = Tp ? cli::Parallel::Tp : cli::Parallel::Pp;   // each pair is planned as the two-card mode
+  da.pipe.devices = Tp ? 1 : 2;
+  da.pp_given = !Tp;
+  da.cards = 2;
+  da.seqs = cli::per_pair_requests(da.seqs, pairs);
+  l0::Context root(hw.pairs[0][0]);
+  std::vector<std::unique_ptr<l0::Context>> views;
+  std::vector<std::vector<l0::Context*>> ctx;
+  size_t mem = root.memory_bytes();
+  for (const cli::CardPair& p : hw.pairs) {
+    std::vector<l0::Context*> pc;
+    for (uint32_t i = 0; i < 2; ++i) {
+      l0::Context* c = ctx.empty() && i == 0 ? &root : views.emplace_back(std::make_unique<l0::Context>(root, p[i])).get();
+      mem = std::min(mem, c->memory_bytes());
+      pc.push_back(c);
+    }
+    ctx.push_back(pc);
+  }
+  const std::array<size_t, runtime::kPpDevices> dev{mem, mem};
+  const cq::Settled s = cq::settle(full, da, dev, a.snapshot_dir, files.ple ? &*files.ple : nullptr);
+  std::vector<std::unique_ptr<cq::Q4Drafter>> drafters;
+  std::vector<std::unique_ptr<E>> engines;
+  runtime::PipelineOptions opt;
+  for (uint32_t g = 0; g < pairs; ++g) {
+    std::vector<l0::Context*>& pc = ctx[g];
+    std::print(stderr, "pair {:d} (cards {:d} and {:d}):\n", g, hw.pairs[g][0], hw.pairs[g][1]);
+    loader::Q4LoadedModel model = [&] {
+      StdoutToStderr redirect;
+      return loader::load_qwen4exp(pc, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
+                                   s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
+                                   s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
+                                   s.ple_ssd, da.pf_int8(), da.weights_cache, g ? &engines[0]->model() : nullptr);
+    }();
+    model.desc.seqs = s.desc.seqs;
+    cq::Q4Drafter* drafter = nullptr;
+    if (a.dflash.on) {
+      loader::DFlashWeights w = [&] {
+        StdoutToStderr redirect;
+        return loader::load_drafter(cq::Q4Drafter::card(pc, Tp), a.dflash.model, df_target, *model.parts[0].embed,
+                                    da.df_format);
+      }();
+      drafters.push_back(std::make_unique<cq::Q4Drafter>(pc, model, Tp, std::move(w), s.max_len, a.dflash.max_k));
+      drafter = drafters.back().get();
+    }
+    runtime::qwen4exp::CpuExperts* pool = g ? engines[0]->cpu_experts() : nullptr;
+    if constexpr (Tp)
+      engines.push_back(std::make_unique<E>(*pc[0], *pc[1], std::move(model), s.max_len, runtime::qwen4exp::Q4TpOptions{},
+                                            da.host_experts, drafter ? &drafter->d : nullptr, pool));
+    else
+      engines.push_back(std::make_unique<E>(pc, std::move(model), s.max_len, /*debug_tap=*/false, opt,
+                                            runtime::CaptureOptions{}, da.host_experts,
+                                            drafter ? &drafter->d : nullptr, pool));
+    if (drafter) drafter->attach(*engines[g], pc, s.max_len);
+    engines[g]->prepare_prefill();
+    if constexpr (!Tp) std::print(stderr, "{}\n", engines[g]->memory_line().c_str());
+  }
+  E& e0 = *engines[0];
+  const uint32_t per = e0.seqs();
+  if (tokenizer.vocab_used() != e0.model().desc.vocab_used)
+    std::print(stderr, "note: {} defines {:d} ids, the greedy argmax masks from {:d}; sampling masks from {:d}\n",
+               (a.snapshot_dir + "tokenizer.json").c_str(), tokenizer.vocab_used(), e0.model().desc.vocab_used,
+               tokenizer.vocab_used());
+  const std::unique_ptr<PinnedAlloc> prefix_alloc =
+      make_prefix_alloc(root, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+  // the batched draft and its row lists: tp beside Qwen4-35B-A3B's drafter, pp from three requests a pair beside it
+  // (the pair rules of --parallel tp and pp)
+  const bool want_rows = per > 1 && a.dflash.on &&
+                         (Tp ? e0.model().desc.name == "qwen4-35b-a3b"
+                             : (cq::model_name(a.snapshot_dir) == "Qwen4-35B-A3B" && per > 2));
+  if (want_rows)
+    for (auto& e : engines) e->build_rows();
+  const bool rows = want_rows && e0.rows_built();
+  const uint32_t draft_k = Tp && a.dflash.on ? std::min(a.dflash.max_k, e0.max_draft()) : a.dflash.on ? a.dflash.max_k : a.mtp_k;
+  const uint32_t chunk = (Tp ? runtime::qwen4exp::kTpPfChunks : 2u) * e0.model().pf_rows;
+  std::vector<std::unique_ptr<Slots>> slots;
+  std::vector<std::unique_ptr<Adapter>> adapters;
+  std::vector<cli::ReplicaEngine::Card> cards;
+  std::vector<cli::ReplicaEngine::SharedPool> pools;
+  for (uint32_t g = 0; g < pairs; ++g) {
+    E& e = *engines[g];
+    if (rows) {
+      slots.push_back(std::make_unique<Slots>(e, tokenizer.vocab_used(), draft_k, /*lookup=*/false,
+                                              options.prefix_cache_bytes != 0, E::kMaxRows, a.dflash.on));
+      cards.push_back({nullptr, chunk, slots.back().get()});
+      continue;
+    }
+    if (per > 1) pools.push_back(q4_shared_pool(e, g * per));
+    for (uint32_t r = 0; r < per; ++r) {
+      if (per > 1) e.select(r);   // the adapter's host rows are its request's
+      adapters.push_back(std::make_unique<Adapter>(e, tokenizer.vocab_used(), e.vocab(), draft_k, false, a.dflash.on));
+      adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
+      cards.push_back({adapters.back().get(), chunk, nullptr, 0,
+                       per > 1 ? std::function<void()>([ep = &e, r] { ep->bind(r); }) : std::function<void()>(), g});
+    }
+    if (per > 1) e.select(0);
+  }
+  Adapter& first = rows ? slots[0]->adapter(0) : *adapters[0];
+  std::optional<server::LiveCost> live;   // every request times its rounds into one (the table is the prior)
+  if (a.mtp_k > 0 || a.dflash.on) {
+    const server::RowCost prior{.dflash = a.dflash.on, .v16 = Tp ? 3.8 : 4.2};
+    q4_round_costs(fixed_costs, live, first, options, Tp ? server::MtpCost::qwen4_35b_tp() : server::MtpCost::qwen4_35b_pp(),
+                   prior);
+    for (auto& ad : adapters) ad->set_live_costs(&*live);
+    for (auto& sl : slots) sl->set_live_costs(&*live);
+  }
+  q4_mtp_lookup(options, first.mtp_lookup(), a.mtp_k);
+  cq::chat_options(options, files.eos, files.model_type);
+  cli::ReplicaEngine requests(cards, options.prefix_cache_bytes != 0, /*wide_stride=*/true, std::move(pools),
+                              pairs);
+  cli::InPlace in = g_in_place;
+  const bool dflash = a.dflash.on;
+  in.set_proposer = [&adapters, &slots, dflash](uint32_t k, bool on) {
+    for (auto& ad : adapters) ad->set_spec(on ? k : 0, false, on && dflash, false);
+    for (auto& sl : slots) sl->set_spec(on ? k : 0);
+  };
+  if (e0.cpu_experts()) {   // one CPU pool serves every pair: its mode is the one switch
+    runtime::qwen4exp::CpuExperts* cpu = e0.cpu_experts();
+    in.set_host_experts = [cpu](const std::string& v) { cpu->set_mode(cq::host_experts_mode(v)); };
+  } else {
+    in.host_experts_why = da.host_experts == runtime::qwen4exp::CpuExperts::Mode::Off
+                              ? "needs a restart: the server started with --host-experts gpu, which builds no CPU "
+                                "route; start it with auto or cpu to switch"
+                              : "every expert of this model sits on the cards: nothing is read from host memory";
+  }
+  options.reconfigure = cli::reconfigure<Flags>(std::move(in), options);
+  for (uint32_t g = 0; g < pairs; ++g)
+    std::print(stderr, "experts: pair {:d}'s host-memory experts read once in {:.0f} ms\n", g,
+               engines[g]->read_host_experts());
+  options.parallel_desc = std::string(Tp ? "replica-tp" : "replica-pp") + " - " + std::to_string(pairs) +
+                          " pairs of cards, each " + (Tp ? "tp" : "pp") + ", " + std::to_string(per) +
+                          " request" + (per > 1 ? "s" : "") + " a pair" +
+                          (rows ? " (a step of a pair's requests one batched draft and one verify over their rows)"
+                                : std::string());
+  server::Server server({tokenizer, chat_template, first}, options, &requests);
+  std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos ", options.served_model.c_str(),
+             options.host.c_str(), options.port, s.max_len);
+  print_eos(files.eos);
+  std::print(stderr, ", {} ({} chat format), --parallel {}: {:d} request(s) a pair on {:d} KV pages of {:d} positions, "
+             "prefill backend {} (chunk {:d}), {}, lm_head {}, kv cache {}\n", cq::model_name(a.snapshot_dir),
+             options.chat_format.name(), Tp ? "replica-tp" : "replica-pp", per, e0.kv_pool_pages(), runtime::kKvPage,
+             da.pf_int8() ? "l0-int8" : "l0", e0.model().pf_rows,
+             a.dflash.on ? "dflash " + std::to_string(draft_k) + " (a drafter a pair)" : "mtp " + std::to_string(a.mtp_k),
+             loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16");
+  return listen_until_stopped(server, options);
+}
+
 int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                    std::optional<cli::Hardware> hardware, std::optional<Qwen4ExpFiles>& files,
                    bool explain_auto_without_drafter) {
@@ -1127,6 +1373,12 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     cli::require_two_devices_for_replica(da.cards);
     da.seqs = (da.seqs + 1) / 2;   // each card's engine plans its half of the requests
   }
+  if (da.pipe.mode == cli::Parallel::Auto && da.seqs > 1 && da.cards == 4) {
+    da.pipe.mode = cli::Parallel::ReplicaPp;
+    da.pipe.devices = 1;
+    std::print(stderr, "parallel: auto -> replica-pp (--max-num-seqs {:d} on four cards: two pp pairs, half the "
+               "requests on each)\n", da.seqs);
+  }
   if (da.pipe.mode == cli::Parallel::Auto && da.seqs > 1 && da.cards == 1) {
     da.pipe.mode = cli::Parallel::One;
     std::print(stderr, "parallel: auto -> 1 (--max-num-seqs {:d} on the one card visible)\n", da.seqs);
@@ -1135,17 +1387,23 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     da.pipe.devices = 2;
     std::print(stderr, "parallel: auto -> pp (--max-num-seqs {:d}: each card runs one request's half of the layers "
                "while the other card runs the other's)\n", da.seqs);
-  } else if (da.pipe.mode == cli::Parallel::Auto && da.cards == 2 && da.layers == 0 && !da.layers_auto) {
+  } else if (da.pipe.mode == cli::Parallel::Auto && da.cards >= 2 && da.layers == 0 && !da.layers_auto) {
     da.pipe.mode = cli::Parallel::Tp;
     std::print(stderr, "parallel: auto -> tp (one request at a time: every layer split over both cards, the fastest "
                "session)\n");
   }
   if (explain_auto_without_drafter)
     std::print(stderr, "spec: auto -> mtp ({})\n", cq::auto_keeps_head("", da.pipe.mode));
+  if (da.pipe.pairs()) {
+    cli::require_four_devices_for_pairs(da.pipe, da.cards);
+    return da.pipe.mode == cli::Parallel::ReplicaTp
+               ? serve_q4_pairs<true>(a, da, std::move(options), *hardware, *files, fixed_costs, df_target)
+               : serve_q4_pairs<false>(a, da, std::move(options), *hardware, *files, fixed_costs, df_target);
+  }
   const uint32_t devs = cq::devices_of(da);
   if (devs == 2) cli::require_two_devices(da.cards);
-  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
-  std::unique_ptr<l0::Context> c1 = devs == 2 || replica ? std::make_unique<l0::Context>(*c0, 1u) : nullptr;
+  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);
+  std::unique_ptr<l0::Context> c1 = devs == 2 || replica ? std::make_unique<l0::Context>(*c0, cli::active_pair[1]) : nullptr;
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1 && !replica) ctx.push_back(c1.get());
   const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
@@ -1625,7 +1883,7 @@ struct PipeServe {
 int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options, TokAdapter& tokenizer,
                    TemplateAdapter& chat_template) {
   cli::require_two_devices(l0::Context::gpu_count());
-  l0::Context d1(d0, 1u);
+  l0::Context d1(d0, cli::active_pair[1]);
   if (!d0.can_access_peer(d1))
     throw std::runtime_error(
         "--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer 0 -> 1 is false), "
@@ -1732,153 +1990,24 @@ int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options,
 // the head, the two-card prefill prepared before the first request. The prefix cache's entries are the one-card host
 // layouts (runtime/tp_gather.h), keyed like one card's, and its hook fires at the TP pair stride (tp_prefill_chunks).
 // --parallel's refusals ran in run(), before the device.
-struct TpServe {
-  runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
-  std::string snapshot_dir;
-  cli::MaxLenArg max_len_arg;
-  size_t mem_reserve = 0;
-  runtime::KvCache kv_cache = runtime::KvCache::Bf16;
-  loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;
-  uint32_t mtp_k = 0;
-  bool mtp_auto = false;
-  bool prefix_auto = true;
-  uint32_t prefix_cache_gb = 0;
-  uint32_t trained = 0;
-  std::vector<uint32_t> eos;
-  std::string auto_why;   // set when --parallel auto chose tp: the reason, printed
-  cli::dflash::Args dflash;   // --spec dflash, the drafter split over both cards
-  bool dflash_lookup = false;   // lookup inside DFlash (policy under TP)
-  uint32_t max_num_seqs = 1;    // above 1: the requests on one KV page pool over both cards
-};
+using cli::TpServe;
 
 int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
              TemplateAdapter& chat_template) {
   cli::require_two_devices_for_tp(l0::Context::gpu_count());
-  l0::Context d0(0u);
-  l0::Context d1(d0, 1u);
-  if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0))
-    throw std::runtime_error(
-        "--parallel tp: the cards cannot access each other's memory (zeDeviceCanAccessPeer 0 -> 1 and 1 -> 0), and "
-        "every crossing writes the other card's VRAM. Peer access needs the P2P-capable kernel and both cards under "
-        "one root complex (docs/01-hardware.md)");
-  const bool head = a.mtp_k > 0;
-  const model::TpCrossing crossing = runtime::kTpDefaultCrossing;
-  runtime::PrefillPath path;
-  path.prefill = true;   // every request prefills, with flash attention
-  path.backend = a.backend;
-  std::array<loader::LoadedModel, 2> cards = [&] {
-    StdoutToStderr redirect;
-    const uint32_t len = cli::load_len(a.max_len_arg, a.trained);
-    return std::array<loader::LoadedModel, 2>{
-        loader::load_tp(d0, a.snapshot_dir, loader::TpSlice{0, crossing}, len, a.lm_head, head),
-        loader::load_tp(d1, a.snapshot_dir, loader::TpSlice{1, crossing}, len, a.lm_head, head)};
-  }();
-  const model::ModelDesc& card = *cards[0].desc;
-  const std::array<size_t, 2> weights{cards[0].report.total() - cards[0].report.rope_bytes,
-                                      cards[1].report.total() - cards[1].report.rope_bytes};
-  const std::array<size_t, 2> dev{d0.memory_bytes(), d1.memory_bytes()};
-  // the drafter's halves beside the cards' slices, planned with them.
-  std::unique_ptr<cli::dflash::TpLoaded> halves;
-  if (a.dflash.on) {
-    StdoutToStderr redirect;
-    halves = std::make_unique<cli::dflash::TpLoaded>(cli::dflash::load_tp({&d0, &d1}, a.dflash, cards));
-  }
-  const runtime::DrafterPlan drafter_plan = halves ? halves->plan : runtime::DrafterPlan{};
-  uint32_t len = a.max_len_arg.value;
-  // the prefill chunk a card: one request at 4096 rows - --max-len auto sizes the context for them, an explicit
-  // --max-len takes them when both cards hold them beside it (b70-decode tp l0-int8 32k 3,286 -> 3,630 t/s); several
-  // requests keep 2048, since a pair stalls every decoding request and a 4096-row pair stalls them twice as long.
-  if (a.max_num_seqs == 1)
-    path.chunk_cap = a.max_len_arg.is_auto ? runtime::PrefillScratchDims::kCMax
-                                           : runtime::tp_chunk_cap_that_fits(card, crossing, len, weights, dev,
-                                                                             a.mem_reserve, a.kv_cache, path, head,
-                                                                             drafter_plan);
-  // --max-num-seqs N > 1: N requests on one KV page pool split over both cards (runtime::tp_pool_that_fits: the most
-  // pages both cards hold beside N requests' state; a request up to the trained context or --max-len).
-  runtime::PoolShape pool;
-  if (a.max_num_seqs > 1) {
-    const uint32_t limit = a.max_len_arg.is_auto ? cards[0].trained_max_len : a.max_len_arg.value;
-    const std::string beside = " with --parallel tp --max-num-seqs " + std::to_string(a.max_num_seqs);
-    pool = runtime::tp_pool_that_fits(card, crossing, a.max_num_seqs, weights, dev, a.mem_reserve, limit, a.kv_cache,
-                                      path, head, drafter_plan);
-    if (pool.pages == 0)
-      throw std::runtime_error("not even " + std::to_string(std::min(runtime::kMinAutoMaxLen, limit)) +
-                               " positions of KV fit both cards" + beside + " - a smaller --max-num-seqs");
-    if (!a.max_len_arg.is_auto && pool.cap < a.max_len_arg.value)
-      throw std::runtime_error("--max-len " + std::to_string(a.max_len_arg.value) + " does not fit" + beside +
-                               ": the KV both cards leave beside the requests' state holds " +
-                               std::to_string(pool.positions()) + " positions. --max-len auto, at most " +
-                               std::to_string(pool.cap) + ", or a smaller --max-num-seqs");
-    len = uint32_t(pool.positions());
-    std::print(stderr, "kv pool: {:d} pages of {:d} ({:d} tokens, half the kv heads on each card) shared by {:d} "
-                       "requests; one request up to {:d}{}\n",
-               pool.pages, runtime::kKvPage, pool.positions(), a.max_num_seqs, pool.cap,
-               a.max_len_arg.is_auto ? "" : " (--max-len)");
-    for (uint32_t r = 0; r < 2; ++r) loader::set_max_len(r == 0 ? d0 : d1, cards[r], len, pool.cap);
-  } else if (a.max_len_arg.is_auto) {
-    len = runtime::tp_max_len_that_fits(card, crossing, weights, dev, a.mem_reserve, cards[0].trained_max_len,
-                                        a.kv_cache, path, head, drafter_plan);
-    if (len == 0)
-      throw std::runtime_error("--parallel tp --max-len auto: not even " + std::to_string(runtime::kMinAutoMaxLen) +
-                               " positions fit both cards beside the weights");
-    std::print(stderr,
-               "max_len: auto -> {:d} (the largest multiple of {:d} that fits BOTH cards, {:.3f} and {:.3f} GB, with a "
-               "{:.3f} GB reserve each; trained context {:d})\n",
-               len, runtime::kMaxLenQuantum, dev[0] / 1e9, dev[1] / 1e9, a.mem_reserve / 1e9,
-               cards[0].trained_max_len);
-    for (uint32_t r = 0; r < 2; ++r) loader::set_max_len(r == 0 ? d0 : d1, cards[r], len);
-  } else {
-    for (uint32_t r = 0; r < 2; ++r) {
-      const runtime::MemoryPlan p =
-          runtime::tp_card_plan(card, crossing, len, weights[r], a.kv_cache, path, head, drafter_plan);
-      if (p.total() + a.mem_reserve > dev[r])
-        throw std::runtime_error("--parallel tp --max-len " + std::to_string(len) + " does not fit card " +
-                                 std::to_string(r) + ": " + runtime::describe(p, dev[r], a.mem_reserve) +
-                                 " - --max-len auto gives the largest that fits");
-    }
-  }
-  for (uint32_t r = 0; r < 2; ++r) {
-    const runtime::MemoryPlan p =
-        pool.pages != 0 ? runtime::tp_plan_pool(card, crossing, pool, weights[r], a.kv_cache, path, head, drafter_plan)
-                        : runtime::tp_card_plan(card, crossing, len, weights[r], a.kv_cache, path, head, drafter_plan);
-    std::print(stderr, "{}", runtime::vram_block({runtime::vram_parts(p, runtime::vram_state_name(p), "DFlash drafter"),
-                                                  a.mem_reserve, dev[r]},
-                                                 r, 2, runtime::vram_utf8()));
-  }
-  std::unique_ptr<runtime::dflash::TpDFlashDrafter> drafter;
-  if (halves)
-    drafter = std::make_unique<runtime::dflash::TpDFlashDrafter>(
-        std::array<l0::Context*, 2>{&d0, &d1}, std::move(halves->halves), len, a.dflash.max_k, runtime::CaptureOptions{},
-        pool.pages != 0 ? a.max_num_seqs : 1);
-  runtime::TpEngine engine(d0, d1, std::move(cards), len, {}, a.kv_cache, drafter.get(),
-                           pool.pages != 0 ? std::vector<uint32_t>(a.max_num_seqs, pool.cap) : std::vector<uint32_t>{},
-                           pool.pages);
-  if (drafter) drafter->attach(engine);
-  const std::string layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
-                                                   " KV pages, one up to " + std::to_string(pool.cap)
-                                             : std::to_string(len);
-  if (pool.pages != 0)
-    std::print(stderr, "slots: {:d} ({}) - several requests at once over both cards; the lists captured in {:.0f} ms\n",
-               engine.slots(), layout.c_str(), engine.capture_ms());
-  engine.set_prefill_backend(a.backend);
-  engine.set_prefill_chunk_cap(path.chunk_cap);
-  engine.prepare_prefill();   // the two cards' prefill scratch, crossings and head rows at load, not in a request
-  for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", engine.memory_line(r).c_str());
+  l0::Context d0(cli::active_pair[0]);
+  l0::Context d1(d0, cli::active_pair[1]);
+  cli::TpPair pair(d0, d1, a, tokenizer.vocab_used(), options.prefix_cache_bytes != 0, "");
+  runtime::TpEngine& engine = *pair.engine;
+  const model::ModelDesc& card = *pair.card;
+  const uint32_t len = pair.len;
+  const std::string& layout = pair.layout;
   if (tokenizer.vocab_used() != card.vocab_used)
     std::print(stderr, "note: tokenizer.json defines {:d} ids, Qwen3.8's greedy argmax masks from {:d}; sampling masks "
                        "from {:d}\n",
                tokenizer.vocab_used(), card.vocab_used, tokenizer.vocab_used());
-  cli::pp::PipelineEngineAdapterT<runtime::TpEngine> engine_adapter(
-      engine, tokenizer.vocab_used(), model::Qwen35::kVocab, a.dflash.on ? a.dflash.max_k : a.mtp_k, false,
-      a.dflash.on, a.dflash_lookup);
-  // several slots - the scheduler over cli::TpSlotsEngine (a tp adapter per slot, the row lists for a step of several
-  // requests), as one card's slots.
-  std::unique_ptr<cli::TpSlotsEngine> slots_engine;
-  if (engine.slots() > 1)
-    slots_engine = std::make_unique<cli::TpSlotsEngine>(engine, tokenizer.vocab_used(),
-                                                        a.dflash.on ? a.dflash.max_k : a.mtp_k, /*lookup=*/false,
-                                                        /*hooked=*/options.prefix_cache_bytes != 0,
-                                                        runtime::TpEngine::kMaxRows, a.dflash.on);
+  cli::pp::PipelineEngineAdapterT<runtime::TpEngine>& engine_adapter = *pair.adapter;
+  std::unique_ptr<cli::TpSlotsEngine>& slots_engine = pair.slots_engine;
   std::optional<server::LiveCost> live;   // the server measures its own round costs (the table is the prior)
   if (a.mtp_k > 0 || a.dflash.on) {
     if (slots_engine) {
@@ -1922,6 +2051,83 @@ int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
   return listen_until_stopped(server, options);
 }
 
+// b70-serve --parallel replica-tp (and --parallel auto with several requests on four cards) - Qwen3.8 as two
+// tensor-parallel pairs of cards (cli::TpPair each) behind cli::ReplicaEngine and server::Scheduler: the requests split
+// over the pairs (`a.max_num_seqs` rounded up for the first), each pair's KV page pool its own. All four cards are views of ONE
+// Level Zero context, so the prefix cache's pinned host store is device-visible to every card.
+int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, server::Options options,
+                   TokAdapter& tokenizer, TemplateAdapter& chat_template) {
+  l0::Context root(pairs[0][0]);
+  std::vector<std::unique_ptr<l0::Context>> views;   // the pairs' second and later cards
+  std::vector<std::array<l0::Context*, 2>> ctx;
+  for (const cli::CardPair& p : pairs) {
+    l0::Context* first = ctx.empty() ? &root : views.emplace_back(std::make_unique<l0::Context>(root, p[0])).get();
+    l0::Context* second = views.emplace_back(std::make_unique<l0::Context>(root, p[1])).get();
+    ctx.push_back({first, second});
+  }
+  const bool hooked = options.prefix_cache_bytes != 0;
+  std::vector<std::unique_ptr<cli::TpPair>> built;
+  for (uint32_t i = 0; i < ctx.size(); ++i) {
+    TpServe each = a;
+    each.max_num_seqs = cli::per_pair_requests(a.max_num_seqs, uint32_t(ctx.size()));
+    std::print(stderr, "pair {:d} (cards {:d} and {:d}): ", i, pairs[i][0], pairs[i][1]);
+    built.push_back(std::make_unique<cli::TpPair>(*ctx[i][0], *ctx[i][1], each, tokenizer.vocab_used(), hooked,
+                                                  "pair " + std::to_string(i) + ": "));
+  }
+  const model::ModelDesc& card = *built[0]->card;
+  if (tokenizer.vocab_used() != card.vocab_used)
+    std::print(stderr, "note: tokenizer.json defines {:d} ids, Qwen3.8's greedy argmax masks from {:d}; sampling masks "
+                       "from {:d}\n",
+               tokenizer.vocab_used(), card.vocab_used, tokenizer.vocab_used());
+  std::vector<cli::ReplicaEngine::Card> cards;
+  uint32_t requests = 0;
+  for (auto& p : built) {
+    const uint32_t cap = p->engine->prefill_chunk_cap();
+    if (p->slots_engine) cards.push_back({nullptr, cap, p->slots_engine.get()});
+    else cards.push_back({p->adapter.get(), cap, nullptr});
+    requests += p->engine->slots();
+  }
+  cli::ReplicaEngine replica(cards, hooked, /*wide_stride=*/true, std::nullopt, uint32_t(pairs.size()));
+  std::optional<server::LiveCost> live;   // every pair times its rounds into one (the table is the prior)
+  if (a.mtp_k > 0 || a.dflash.on) {
+    auto& meas = built[0]->slots_engine ? built[0]->slots_engine->adapter(0) : *built[0]->adapter;
+    measure_round_costs(live, meas, options, server::RowCost{a.dflash.on});
+    for (auto& p : built) {
+      if (p->slots_engine) p->slots_engine->set_live_costs(&*live);
+      else p->adapter->set_live_costs(&*live);
+    }
+  }
+  options.eos_ids = a.eos;
+  const std::unique_ptr<PinnedAlloc> prefix_alloc =
+      make_prefix_alloc(root, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+  options.parallel_desc = "replica-tp - " + std::to_string(pairs.size()) + " pairs of cards, each tp, " +
+                          std::to_string(requests) + " requests at once (" + built[0]->layout + " a pair)";
+  {
+    cli::InPlace in = g_in_place;
+    in.set_proposer = [&built, dflash = a.dflash.on](uint32_t k, bool on) {
+      for (auto& p : built) {
+        if (p->slots_engine) p->slots_engine->set_spec(on ? k : 0);
+        else p->adapter->set_spec(on ? k : 0, false, on && dflash, false);
+      }
+    };
+    options.reconfigure = cli::reconfigure<Flags>(std::move(in), options);
+  }
+  server::EngineIface& first = built[0]->slots_engine ? built[0]->slots_engine->adapter(0) : *built[0]->adapter;
+  server::Server server({tokenizer, chat_template, first}, options, &replica);
+  runtime::TpEngine& engine = *built[0]->engine;
+  std::print(stderr, "b70-serve: {} on http://{}:{:d}, --parallel replica-tp{}: {:d} requests at once, max_len {:d}, eos ",
+             options.served_model.c_str(), options.host.c_str(), options.port, a.auto_why.c_str(), requests,
+             built[0]->len);
+  print_eos(a.eos);
+  std::print(stderr, ", prefill backend {}, mtp {}{:d}{}, lm_head {}, kv cache {}\n",
+             runtime::prefill_backend_name(engine.prefill_backend()), a.mtp_auto ? "auto, max " : "", a.mtp_k,
+             engine.has_drafter() ? ", DFlash drafter split over each pair" : "", loader::lm_head_form_name(a.lm_head),
+             runtime::kv_cache_name(engine.kv_cache()));
+  print_proposer(options, a.mtp_auto);
+  cli::notice_int8_prefill(engine.prefill_backend(), card);
+  return listen_until_stopped(server, options);
+}
+
 // b70-serve --parallel replica - Qwen3.8 (its slots too) on
 // both cards, one runtime::Engine each (each
 // card's own plan: its --max-len auto, its prefill chunk cap, MTP / lookup per --spec), behind cli::ReplicaEngine and
@@ -1957,8 +2163,8 @@ struct ReplicaServe {
 int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& tokenizer,
                   TemplateAdapter& chat_template) {
   cli::require_two_devices_for_replica(l0::Context::gpu_count());
-  l0::Context d0(0u);
-  l0::Context d1(d0, 1u);
+  l0::Context d0(cli::active_pair[0]);
+  l0::Context d1(d0, cli::active_pair[1]);
   std::array<l0::Context*, 2> ctx{&d0, &d1};
   std::vector<std::unique_ptr<runtime::dflash::DFlashDrafter>> drafters;   // outlive the engines, as on one card
   std::vector<std::unique_ptr<runtime::Engine>> engines;
@@ -2188,7 +2394,12 @@ int run(int argc, char** argv) {
   }
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.
-  if (cli::inkling2::is_inkling2(path)) return serve_inkling(path, f, options);
+  if (cli::inkling2::is_inkling2(path)) {
+    if (f.parallel == "replica-pp")
+      throw std::runtime_error("--parallel replica-pp: Inkling 2 Mini's pp serves one request at a time; use "
+                               "--parallel replica-tp on four cards");
+    return serve_inkling(path, f, options);
+  }
   cli::resolve_overrides(pipe);   // --pipeline-split under --parallel auto: pp
   if (pipe.mode == cli::Parallel::One && pipe.have_split)   // before the model is even resolved
     throw std::runtime_error("--pipeline-split belongs to --parallel pp (the layer device 1 starts at)");
@@ -2202,7 +2413,7 @@ int run(int argc, char** argv) {
   // weight file.
   std::string architecture, name;
   bool config_read = false;
-  if (!q4_seqs && (pipe.replica() || pipe.tp() || max_num_seqs > 1)) {
+  if (!q4_seqs && (pipe.replica() || pipe.tp() || pipe.pairs() || max_num_seqs > 1)) {
     if (pipe.replica()) cli::check_replica_flags(pipe);
     try {
       const std::string snap = loader::resolve_snapshot(path);
@@ -2228,7 +2439,7 @@ int run(int argc, char** argv) {
     }
     if (pipe.replica()) {
       if (!is_q4) cli::check_replica_model(architecture, name);   // the Qwen4 family's replica: its own flow
-    } else if (pipe.tp()) {
+    } else if (pipe.tp() || pipe.pairs()) {
       if (!is_q4) cli::check_tp_model(architecture, name);   // Flash-Next's tp: its own flow
     } else if (!cli::slots_architecture(architecture))
       throw std::runtime_error("--max-num-seqs above 1 is built for Qwen3.8 (its sequence slots); " +
@@ -2276,6 +2487,7 @@ int run(int argc, char** argv) {
     std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
                "model\n");
   const bool is_kol = !is_q4 && cli::kolibri::is_kolibri(path);
+  cli::check_pairs_model(pipe, is_kol, false, is_q4);
   // A path that does not resolve is the Qwen family here: every flag refusal below keeps its order, and the
   // snapshot's own error comes after them.
   std::string model_type, q_snap, q_arch;
@@ -2313,7 +2525,7 @@ int run(int argc, char** argv) {
     auto eos = eos_ids(snap);
     const uint32_t trained = loader::trained_context(snap);
     cli::check_before_load(max_len_arg, trained, /*require_quantum=*/true);
-    const auto& desc = loader::check_checkpoint(snap, cli::load_len(max_len_arg, trained), pipe.tp());
+    const auto& desc = loader::check_checkpoint(snap, cli::load_len(max_len_arg, trained), pipe.tp() || pipe.pairs());
     if (pipe.on() && !pipe.split_auto) runtime::require_split(desc, pipe.split);
     qwen_files.emplace(snap, std::move(eos), trained, desc);
   };
@@ -2323,7 +2535,7 @@ int run(int argc, char** argv) {
   const std::string model_name = is_q4 ? "Qwen3.8-Flash-Next" : is_kol ? "Kolibri-1" : "this model";
   // --spec auto = the MTP head; on Qwen3.8 the DFlash 2 drafter instead when its snapshot is in the HF cache (the
   // packed int4 export, else the bf16 release) and a card serves at most kDflashSlots requests, as Inkling's auto.
-  uint32_t per_card = pipe.replica() ? max_num_seqs / 2 + max_num_seqs % 2 : max_num_seqs;
+  uint32_t per_card = pipe.replica() || pipe.pairs() ? max_num_seqs / 2 + max_num_seqs % 2 : max_num_seqs;
   bool auto_dflash = false;
   bool explain_q4_auto = false;
   if (spec_arg == "auto" && family == cli::SpecFamily::Qwen && q_arch == "Qwen3_5ForConditionalGeneration" &&
@@ -2340,7 +2552,7 @@ int run(int argc, char** argv) {
     if (!drafter.empty() && pipe.mode == cli::Parallel::Auto && max_num_seqs > cli::dflash::kDflashSlots &&
         max_num_seqs <= 2 * cli::dflash::kDflashSlots) {
       prepare_qwen();
-      if (get_hardware().cards == 2) per_card = (max_num_seqs + 1) / 2;
+      if (get_hardware().cards >= 2) per_card = (max_num_seqs + 1) / 2;
     }
     const std::string why = cli::auto_keeps_mtp(drafter, per_card, cli::dflash::kDflashSlots);
     auto_dflash = why.empty();
@@ -2362,15 +2574,15 @@ int run(int argc, char** argv) {
     const std::string drafter = flash_next || q4_moe ? cli::qwen4exp::cached_drafter(q4_name) : "";
     cli::Parallel q4_mode = pipe.mode;
     if (pipe.mode == cli::Parallel::Auto && q4_seqs) {
-      q4_mode = get_hardware().cards == 2 ? cli::Parallel::Pp : cli::Parallel::One;
+      q4_mode = get_hardware().cards >= 2 ? cli::Parallel::Pp : cli::Parallel::One;
     } else if (q4_moe && pipe.mode == cli::Parallel::Auto) {
-      q4_mode = get_hardware().cards == 2 ? cli::Parallel::Tp : cli::Parallel::One;
+      q4_mode = get_hardware().cards >= 2 ? cli::Parallel::Tp : cli::Parallel::One;
     } else if (pipe.mode == cli::Parallel::Auto && !have_q4_layers && !drafter.empty()) {
       cli::qwen4exp::DecodeArgs qa;
       qa.max_len = max_len_arg;
       qa.kv8 = kv_cache == runtime::KvCache::Int8;
       q4_files.emplace(loader::resolve_snapshot(path), qa);
-      if (get_hardware().cards == 2) q4_mode = cli::Parallel::Tp;
+      if (get_hardware().cards >= 2) q4_mode = cli::Parallel::Tp;
     }
     const std::string why = cli::qwen4exp::auto_keeps_head(drafter, q4_mode, q4_name);
     auto_dflash = why.empty();
@@ -2432,7 +2644,7 @@ int run(int argc, char** argv) {
   // 2 kDflashSlots under pp and tp too (its engine's two groups of drafter sessions and row lists).
   if (is_q4 && cli::qwen4exp::model_name(path) == "Qwen4-35B-A3B" &&
       (pipe.mode == cli::Parallel::Pp || pipe.mode == cli::Parallel::Tp ||
-       (pipe.mode == cli::Parallel::Auto && get_hardware().cards == 2)))
+       (pipe.mode == cli::Parallel::Auto && get_hardware().cards >= 2)))
     per_card = (max_num_seqs + 1) / 2;
   if (dflash.on && per_card > cli::dflash::kDflashSlots &&
       !(pipe.mode == cli::Parallel::Auto && !is_q4 && !is_kol && max_num_seqs <= 2 * cli::dflash::kDflashSlots))
@@ -2453,7 +2665,7 @@ int run(int argc, char** argv) {
     options.mtp_adaptive.measure = is_q4;
     // tensor parallel's own table (its verify rows cross at M rows, its drafts read half the head);
     // Qwen3.8-Flash-Next's under tp.
-    if (pipe.tp())
+    if (pipe.tp() || pipe.pairs())
       options.mtp_adaptive.cost = is_q4 ? server::MtpCost::tp_flash_next() : server::MtpCost::tp_int8_head();
   }
   // the drafter's AdaptiveK policy (the server's adaptive loop, over the drafter's cost table). Kolibri DSpark sets
@@ -2546,6 +2758,7 @@ int run(int argc, char** argv) {
   options.sampling_defaults = generation_defaults(snapshot_dir);
   if (dflash.on) cli::dflash::resolve_format(dflash, &desc);
   const cli::Hardware& hw = get_hardware();
+  if (pipe.tp()) cli::require_not_four_for_tp(hw.cards);   // as given: auto picks its own pair
   if (pipe.mode == cli::Parallel::Auto && max_num_seqs > 1 && !q4_seqs)
     std::print(stderr, "parallel: auto -> {} (--max-num-seqs {:d})\n",
                hw.cards >= 2 ? "replica (two cards: each card its slots)" : "1 (one card: its slots)", max_num_seqs);
@@ -2564,7 +2777,11 @@ int run(int argc, char** argv) {
     std::print(stderr, "parallel: auto -> tp (two cards with peer access, Qwen3.8: every layer split over both)\n");
     if (mtp_on && spec.adaptive) options.mtp_adaptive.cost = server::MtpCost::tp_int8_head();
   }
-  if (pipe.tp()) {   // tensor parallel, serve_tp's own flow
+  if (pipe.pairs()) {   // two pairs of cards, serve_tp_pairs' flow
+    cli::check_pairs_model(pipe, false, false, false);   // replica-pp is the Qwen4 family's
+    cli::require_four_devices_for_pairs(pipe, hw.cards);
+  }
+  if (pipe.tp() || pipe.mode == cli::Parallel::ReplicaTp) {   // tensor parallel, serve_tp's own flow
     if (dflash.on) options.mtp_adaptive.cost = server::MtpCost::tp_dflash();   // TP's own table
     TpServe ts;
     ts.backend = pp_path.backend;
@@ -2583,6 +2800,7 @@ int run(int argc, char** argv) {
     ts.dflash = dflash;
     ts.dflash_lookup = spec.kind == cli::SpecKind::DFlash;
     ts.max_num_seqs = max_num_seqs;
+    if (pipe.pairs()) return serve_tp_pairs(ts, hw.pairs, options, tokenizer, chat_template);
     return serve_tp(ts, options, tokenizer, chat_template);
   }
   if (pipe.replica()) {   // one engine per card behind the scheduler
@@ -2621,7 +2839,7 @@ int run(int argc, char** argv) {
       cli::dflash::check_engine(dflash, true, kv_cache, /*pipeline_served=*/true);
     }
   }
-  std::unique_ptr<l0::Context> d0 = std::make_unique<l0::Context>(0u);
+  std::unique_ptr<l0::Context> d0 = std::make_unique<l0::Context>(cli::active_pair[0]);
   if (pipe.on()) {   // two cards, serve_pipeline's own flow
     PipeServe ps;
     ps.snapshot_dir = snapshot_dir;

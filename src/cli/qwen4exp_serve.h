@@ -121,9 +121,17 @@ struct ServeArgs {
 };
 
 // --max-num-seqs above 1: 4 requests a card - up to runtime::qwen4exp::kMaxSeqsCard on --parallel 1, kMaxSeqs (8) on
-// pp (or auto) and tp, their KV on one page pool a card; replica up to 8, half on each card's engine (its own pool)
+// pp (or auto) and tp, their KV on one page pool a card; replica up to 8, half on each card's engine (its own pool);
+// replica-tp / replica-pp up to 2 kMaxSeqs, half on each pair
 // (tests/CMakeLists.txt's cli_reject_serve_qwen4exp_seqs_*).
 inline void check_seqs(const PipelineArgs& p, uint32_t n, const std::string& model) {
+  if (p.pairs()) {   // two pairs of cards, each as many as one pair runs on two cards
+    if (n > 2 * runtime::qwen4exp::kMaxSeqs)
+      throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": --parallel replica-tp / replica-pp runs at "
+                               "most " + std::to_string(2 * runtime::qwen4exp::kMaxSeqs) + " " + model +
+                               " requests (" + std::to_string(runtime::qwen4exp::kMaxSeqs) + " a pair)");
+    return;
+  }
   if (p.replica()) {
     if (n > 2 * runtime::qwen4exp::kMaxSeqsCard)
       throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": --parallel replica runs at most " +

@@ -61,6 +61,7 @@ class CpuExperts {
   CpuExperts(const std::vector<l0::Context*>& cards, const loader::Q4LoadedModel& m, Mode mode,
              const CpuExperts* pool_of = nullptr);
   ~CpuExperts();
+  bool same_pool(const CpuExperts& o) const { return pool_mu_ == o.pool_mu_; }   // built with `o` as its pool_of
   CpuExperts(const CpuExperts&) = delete;
   CpuExperts& operator=(const CpuExperts&) = delete;
   static bool has_host_experts(const loader::Q4LoadedModel& m);

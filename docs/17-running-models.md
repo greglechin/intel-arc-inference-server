@@ -582,6 +582,30 @@ MTP in `b70-serve`:
   1.00x, prose 1.05x, every output identical but one 32k quoting prompt, which writes another text from its 14th
   token.
 
+### Four cards: two pairs behind one server
+
+With four B70s visible, `--parallel replica-tp` and `--parallel replica-pp` run the model on two pairs of cards, each
+pair `tp` or `pp` as on two cards, and split the requests over the pairs (`--max-num-seqs N` up to twice what one pair
+takes, rounded up for the first pair). Each pair has its own KV page pool and its own drafter; the second pair's load
+reuses the first's host tables (the n-gram table, the embedding, the experts' host mirrors) and CPU expert pool, so host
+memory holds one copy of the model. A lone request runs on the first pair and leaves the second idle.
+
+```
+# Qwen4-35B-A3B and Qwen3.8-Flash-Next: two pp pairs (what --parallel auto picks from --max-num-seqs 2 up on four cards)
+./build/src/cli/b70-serve $Q4 --parallel replica-pp --max-num-seqs 8
+# the same with every layer split over each pair; Qwen3.8-27B and Inkling 2 Mini take only this form
+./build/src/cli/b70-serve $Q4 --parallel replica-tp --max-num-seqs 8
+```
+
+The gate picks the pairs from the cards' peer access and a bandwidth probe (the three ways to split four cards into two
+pairs; the pair with the better of its slower direction wins, canonical order within 2 %), and prints the pairing. With
+three visible cards it uses the best pair and says so; with more than four it refuses and names `ZE_AFFINITY_MASK`.
+`--parallel tp` across four cards is refused (use `replica-tp`). Kolibri-1 serves one request at a time and has no pair
+mode. Two pairs of cards have been checked on a two-card machine only, as two pairs on the same two cards one request
+at a time (tests `same_cards_replica_tp_test`, `same_cards_replica_q4_test`, `qwen4exp_shared_host_test`): two pairs
+running at once on the same two cards cannot be compared there, because their crossing kernels wait for partners on the
+other pair's busy card.
+
 ### Several requests at once: `--max-num-seqs N`
 
 `--max-num-seqs 2` to `4` serves several requests at once on `pp` or `tp` (one card does not hold the model). The

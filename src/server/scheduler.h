@@ -60,6 +60,15 @@
 //     chunk, ...). A request goes to the slot holding its prefix (affinity), else to the card
 //     with the most free slots; each card's rows are dealt drafts against that card's own
 //     budget (card_row_budget);
+//   - several pairs of cards (BatchEngineIface::pairs(), four cards): running requests, free slots and pool pages
+//     are counted per pair (a pair's cards are one pool group). A new request is queued on one pair: the one
+//     with a free slot beyond its queue holding the longest prefix of it, else the fewest running and queued
+//     requests, else (every pair full) the pair holding its prefix if its queue has room, else the least loaded
+//     (queue_depth a pair). Each pair grants from its own queue, so a full pair never holds back a request
+//     another pair has room for; a request its pair's pool cannot hold runs cold on another pair that has room;
+//     a paused request waits at the head of its own pair's queue; a pair with free slots and no queue takes the
+//     oldest request waiting on a pair with none (it runs cold). Idle sessions
+//     are evicted within their pair;
 //   - per-slot failures: an engine that throws SlotsFailed fails only the rows it names; a
 //     callback (on_token / on_done) that throws ends its own request with Error and nothing
 //     else - the other rows of the step still get their ids, the engine stays usable.
@@ -105,7 +114,7 @@ struct SchedulerOptions {
   // with pass_rows()); 0 = the engine's own cut and pass.
   uint32_t prefill_rows = 0;
   double burst_hold_s = 0.005;   // Batched: admission waits this long after the first arrival
-  size_t queue_depth = 4;        // requests waiting beyond the free slots; more get nullptr
+  size_t queue_depth = 4;        // requests waiting beyond the free slots (a pair's, with several pairs); more get nullptr
   std::vector<uint32_t> eos_ids;
   std::function<double()> clock; // seconds; empty = std::chrono::steady_clock
   // a speculative engine only: each request's K policy (max_k clamped to the
@@ -333,7 +342,12 @@ class Scheduler {
                     const std::function<std::vector<std::vector<uint32_t>>()>& step);
   bool spec_cards();
   void finish(const std::shared_ptr<Job>& job, Finish::Reason reason, std::string error = {});
-  int pick_slot(const Job& job) const;   // -1: no free slot the prompt fits
+  int pick_slot(const Job& job, int avoid = -1, int only = -1) const;   // -1: no free slot the prompt fits
+  // several pairs (BatchEngineIface::pairs): what a slot's request counts against, where a new request queues
+  uint32_t pair_of(uint32_t slot) const;
+  int pick_pair(const Job& job, const std::vector<size_t>& queued) const;   // -1: every pair's queue is full
+  void place_waiting();
+  void steal(uint32_t pair, size_t n, std::vector<std::shared_ptr<Job>>& into);
   // a KV page pool: the reservation, the eviction of idle sessions, a running request's growth.
   uint32_t reserve_upto(const Job& job, uint32_t slot) const;
   int oldest_idle(uint32_t keep) const;

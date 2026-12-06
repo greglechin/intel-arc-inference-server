@@ -78,7 +78,8 @@ Qwen4ExpEngine::Stage& Qwen4ExpEngine::st(uint32_t dev) const {
 
 Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4LoadedModel model, uint32_t max_len,
                                bool debug_tap, const PipelineOptions& opt, const CaptureOptions& cap,
-                               CpuExperts::Mode cpu_experts, TapDrafter* drafter)
+                               CpuExperts::Mode cpu_experts, TapDrafter* drafter,
+                               const CpuExperts* cpu_pool_of)
     : model_(std::move(model)), max_len_(max_len), opt_(opt), cap_(cap), drafter_(drafter) {
   const model::Qwen4ExpDesc& d = model_.desc;
   const model::Q4Placement& p = model_.placement;
@@ -167,7 +168,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
     // the CPU route only at its widths, or asked for by name (which refuses any other model)
     if (cpu_experts != CpuExperts::Mode::Off && CpuExperts::has_host_experts(model_) &&
         (CpuExperts::built_for(model_.desc) || cpu_experts == CpuExperts::Mode::All))
-      q().cpu = std::make_unique<CpuExperts>(devices, model_, cpu_experts, seq_ ? seqs_[0]->cpu.get() : nullptr);
+      q().cpu = std::make_unique<CpuExperts>(devices, model_, cpu_experts, seq_ ? seqs_[0]->cpu.get() : cpu_pool_of);
     for (uint32_t i = 0; i < p.devices; ++i) {
       st(i).step.emplace(build(st(i).ctx, model_, model_.parts[i], st(i).buffers, q().link ? &q().binding : nullptr,
                                taps_[i].get(), nullptr));
@@ -1641,22 +1642,121 @@ void Qwen4ExpEngine::verify_rows(const std::vector<Run>& runs) {
     if (r.k > rows_max_k(uint32_t(runs.size()))) throw std::invalid_argument(who + "k " + std::to_string(r.k));
     part[group_of(r.slot)].push_back(r);
   }
-  std::map<uint32_t, std::vector<uint32_t>> ids;   // each request's argmaxes
+  // each request's calls act on it: bound on this thread for the call, as bind() binds a request's own thread
+  const struct Bound {
+    uint64_t serial;
+    uint32_t seq;
+    ~Bound() {
+      bound_serial_ = serial;
+      bound_seq_ = seq;
+    }
+  } was{bound_serial_, bound_seq_};
+  const auto use = [&](uint32_t s) {
+    bound_serial_ = serial_;
+    bound_seq_ = s;
+  };
+  std::map<uint32_t, std::vector<uint32_t>> ids;
+  std::array<RowVerify, 2> work;
+  for (uint32_t g = 0; g < 2; ++g)
+    if (!part[g].empty()) work[g] = prepare_verify_group(g, part[g], ids);
+
+  std::array<ze_command_list_handle_t, 2> first{}, second{};
+  uint32_t count = 0;
+  RowSet* submit = nullptr;
   for (uint32_t g = 0; g < 2; ++g) {
-    if (part[g].empty()) continue;
-    verify_group(g, part[g]);
-    size_t at = 0;
-    for (const Run& r : part[g]) {
-      ids[r.slot].assign(rows_ids_.begin() + at, rows_ids_.begin() + at + r.k + 1);
-      at += r.k + 1;
+    const RowVerify& w = work[g];
+    if (!w.list) continue;   // this group's requests verified on their own lists
+    if (!submit) submit = &rs_[g];
+    first[count] = w.list->handle();
+    if (w.list1) second[count] = w.list1->handle();
+    ++count;
+    // The device gathers wait for each request's SSD n-gram reads.
+    for (uint32_t sq : w.order) {
+      use(sq);
+      if (!q().ple) continue;
+      q().ple_ready->host_reset();
+      q().ple->begin(st(0).ctl->pos, st(0).ctl->cur_token, st(0).ctl->n_active);
     }
   }
+
+  if (submit) {
+    const bool pp = submit->st1 != nullptr;
+    if (pf_lend_ && pf_lend_(false)) {
+      const std::unique_lock alone(run_mu_);
+      pf_lend_(true);
+    }
+    const std::shared_lock running(run_mu_);
+    if (pp)
+      for (uint32_t g = 0; g < 2; ++g)
+        if (work[g].list) rs_[g].link->event->host_reset();
+    // Each queue runs the groups in order. Card 0 can start the next group once it has handed off the first.
+    submit->st->queue.execute(count, first.data(), &submit->st->fence);
+    if (pp) submit->st1->queue.execute(count, second.data(), &submit->st1->fence);
+
+    std::exception_ptr ple_err;
+    for (const RowVerify& w : work)
+      for (uint32_t sq : w.order) {
+        use(sq);
+        if (!q().ple) continue;
+        try {
+          q().ple->finish();
+        } catch (...) {
+          if (!ple_err) ple_err = std::current_exception();
+        }
+        q().ple_ready->host_signal();
+      }
+
+    if (pp) {
+      const uint64_t ns = uint64_t(opt_.timeout_ms) * 1000000ull;
+      const bool arrived = submit->st1->fence.wait_for(ns);
+      if (!arrived) {
+        for (uint32_t g = 0; g < 2; ++g)
+          if (work[g].list) rs_[g].link->event->host_signal();
+        submit->st1->fence.wait_for(ns);
+      }
+      if (!submit->st->fence.wait_for(ns) || !arrived) {
+        for (uint32_t g = 0; g < 2; ++g)
+          if (work[g].list)
+            for (const Run& r : part[g]) {
+              use(r.slot);
+              q().broken = true;
+            }
+        throw std::runtime_error("pipeline hand-off: the verify over several requests did not finish within " +
+                                 std::to_string(opt_.timeout_ms) + " ms on both devices. Their states are not valid; "
+                                 "reset() each before its next step");
+      }
+    } else {
+      submit->st->fence.wait();
+    }
+
+    for (uint32_t g = 0; g < 2; ++g) {
+      const RowVerify& w = work[g];
+      if (!w.list) continue;
+      for (size_t i = 0; i < part[g].size(); ++i) {
+        const Run& r = part[g][i];
+        use(r.slot);
+        q().verify_k = r.k;
+        q().last_verify_m = w.per;
+        q().rings = w.per == kDfRows;   // an 8-row run's commit list writes its ring slots
+        q().rows_at = w.at[i] * w.per;
+        q().rows_g = g;
+        // The argmaxes return from card 1. The next list must not replay the committed rows twice.
+        if (pp) std::memcpy(st(0).ctl, st(1).ctl, sizeof(Control));
+        for (auto& o : q().st) o->ctl->gdn_pend &= ~0xFFu;
+        const uint32_t* v = verify_ids();
+        ids[r.slot].assign(v, v + r.k + 1);
+      }
+    }
+    if (ple_err) std::rethrow_exception(ple_err);
+  }
+
   rows_runs_ = runs;   // the argmaxes back to back in the call's order
   rows_ids_.clear();
   for (const Run& r : runs) rows_ids_.insert(rows_ids_.end(), ids[r.slot].begin(), ids[r.slot].end());
 }
 
-void Qwen4ExpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
+Qwen4ExpEngine::RowVerify Qwen4ExpEngine::prepare_verify_group(uint32_t g, const std::vector<Run>& runs,
+                                                              std::map<uint32_t, std::vector<uint32_t>>& ids) {
   RowSet& G = rs_[g];
   const std::string who = "runtime::qwen4exp::Qwen4ExpEngine::verify_rows: ";
   if (runs.empty() || runs.size() * kVerifyRows > kWideRows)
@@ -1680,7 +1780,6 @@ void Qwen4ExpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
     bound_serial_ = serial_;
     bound_seq_ = s;
   };
-  rows_ids_.clear();
   // two requests beside the drafter with a draft past kMaxDraft: 8 rows each, else 4
   bool eight = runs.size() == 2 && !G.lists8.empty();
   if (eight) eight = std::any_of(runs.begin(), runs.end(), [](const Run& r) { return r.k > kMaxDraft; });
@@ -1696,9 +1795,9 @@ void Qwen4ExpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
       use(r.slot);
       verify(r.k);
       const uint32_t* v = verify_ids();
-      rows_ids_.insert(rows_ids_.end(), v, v + r.k + 1);
+      ids[r.slot].assign(v, v + r.k + 1);
     }
-    return;
+    return {};
   }
   // the list's runs in slot order (one list a set of requests): run i of the call is the list's run at[i]
   std::vector<uint32_t> order;
@@ -1716,6 +1815,7 @@ void Qwen4ExpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
     require_spec("verify_rows");
     if (q().lent) throw std::logic_error(who + "a request whose buffers are lent");
     if (q().broken) throw std::runtime_error("pipeline: a hand-off failed earlier in this session; reset() first");
+    flush_projection();   // the shared verify overwrites the taps even when the request did not draft
     const uint32_t p = pos();
     if (p == 0) throw std::runtime_error(who + "request " + std::to_string(runs[i].slot) + " at pos 0");
     Control* c = st(0).ctl;
@@ -1747,72 +1847,9 @@ void Qwen4ExpEngine::verify_group(uint32_t g, const std::vector<Run>& runs) {
     q().verify_pos = p;
   }
   if (pp) std::memcpy(G.st1->ctl, rc, sizeof(Control));
-  CapturedStep& list = (eight ? G.lists8 : G.lists).at(order);
-  CapturedStep* list1 = pp ? &(eight ? G.lists81 : G.lists1).at(order) : nullptr;
-  // --n-gram-location ssd: each request's rows staged; the list's gathers wait on each request's event
-  for (uint32_t sq : order) {
-    use(sq);
-    if (!q().ple) continue;
-    q().ple_ready->host_reset();
-    q().ple->begin(st(0).ctl->pos, st(0).ctl->cur_token, st(0).ctl->n_active);
-  }
-  std::exception_ptr ple_err;
-  if (pf_lend_ && pf_lend_(false)) {   // the table rows may change: no step of any request runs then
-    const std::unique_lock alone(run_mu_);
-    pf_lend_(true);
-  }
-  bool late = false;   // pp: a list that did not finish within the hand-off's bound
-  {
-    const std::shared_lock running(run_mu_);
-    if (pp) G.link->event->host_reset();
-    G.st->queue.execute(list.list, &G.st->fence);
-    if (pp) G.st1->queue.execute(list1->list, &G.st1->fence);
-    for (uint32_t sq : order) {
-      use(sq);
-      if (!q().ple) continue;
-      try {
-        q().ple->finish();
-      } catch (...) {
-        if (!ple_err) ple_err = std::current_exception();
-      }
-      q().ple_ready->host_signal();
-    }
-    if (pp) {
-      const uint64_t ns = uint64_t(opt_.timeout_ms) * 1000000ull;
-      if (!G.st1->fence.wait_for(ns)) {   // device 0's rows never arrived: release device 1's wait, drain
-        late = true;
-        G.link->event->host_signal();
-        G.st1->fence.wait_for(ns);
-      }
-      late = !G.st->fence.wait_for(ns) || late;
-    } else {
-      G.st->fence.wait();
-    }
-  }
-  if (late) {
-    for (const Run& r : runs) {
-      use(r.slot);
-      q().broken = true;
-    }
-    throw std::runtime_error("pipeline hand-off: the verify over several requests did not finish within " +
-                             std::to_string(opt_.timeout_ms) + " ms on both devices. Their states are not valid; "
-                             "reset() each before its next step");
-  }
-  for (size_t i = 0; i < runs.size(); ++i) {
-    use(runs[i].slot);
-    q().verify_k = runs[i].k;
-    q().last_verify_m = per;
-    q().rings = eight;   // an 8-row run wrote no ring slot: its commit runs the commit list
-    q().rows_at = at[i] * per;
-    q().rows_g = g;
-    // device 1's argmaxes back to device 0's Control (submit's way back); the list replayed the committed rows, a
-    // second replay must not (gdn_step.cl, DEFERRED)
-    if (pp) std::memcpy(st(0).ctl, st(1).ctl, sizeof(Control));
-    for (auto& o : q().st) o->ctl->gdn_pend &= ~0xFFu;
-    const uint32_t* v = verify_ids();
-    rows_ids_.insert(rows_ids_.end(), v, v + runs[i].k + 1);
-  }
-  if (ple_err) std::rethrow_exception(ple_err);
+  auto& list = (eight ? G.lists8 : G.lists).at(order).list;
+  auto* list1 = pp ? &(eight ? G.lists81 : G.lists1).at(order).list : nullptr;
+  return {std::move(order), std::move(at), per, &list, list1};
 }
 
 std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const std::vector<Run>& runs, uint32_t replays) {
