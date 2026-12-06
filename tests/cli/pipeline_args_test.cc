@@ -71,10 +71,9 @@ void check_parse() {
   CHECK(p.mode == cli::Parallel::Replica && p.replica() && !p.on() && p.given() && p.devices == 1u);
   CHECK(says([&] { cli::refuse_replica_in_decode(p); }, "--parallel replica is b70-serve's"));
   CHECK(says([] { cli::check_replica_model("LlamaForCausalLM", "llama"); },
-             "--parallel replica serves Qwen3.8 and Ornith only"));
+             "--parallel replica serves Qwen3.8 only"));
   CHECK(says([] { cli::check_replica_model("", ""); }, "no readable config.json"));
   cli::check_replica_model("Qwen3_5ForConditionalGeneration", "Qwen3.8");     // no throw
-  cli::check_replica_model("Qwen3_5MoeForConditionalGeneration", "Ornith");   // no throw
   CHECK(says([] { cli::require_two_devices_for_replica(1); }, "--parallel replica needs two GPUs"));
   cli::require_two_devices_for_replica(2);
   cli::check_replica_flags(p);
@@ -314,8 +313,7 @@ void check_max_num_seqs() {
   CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 9, 2); }, "two cards run at most 8 requests"));
   CHECK(says([&] { cli::PipelineArgs x; cli::parse_parallel("1", x); cli::resolve_max_num_seqs(x, 5, 2); },
              "--parallel replica runs up to 8 on two"));
-  // Ornith has sequence slots too - several requests a card, as Qwen3.8.
-  CHECK(cli::slots_architecture("Qwen3_5MoeForConditionalGeneration"));
+  // Qwen3.8 has sequence slots - several requests a card.
   CHECK(cli::slots_architecture("Qwen3_5ForConditionalGeneration"));
   CHECK(!cli::slots_architecture("LlamaForCausalLM"));
 }

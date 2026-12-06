@@ -26,7 +26,7 @@ own section below:
    cross-check"), with a test that reads the weights back off the card ("Proving the bytes").
 
 The later sections cover the other checkpoint forms the loader accepts: a self-quantised checkpoint with an int4
-head, g128 groups, compressed-tensors, and Qwen3.8-Flash-Next.
+head, g128 groups, compressed-tensors, and Qwen3.8-Flash-Next with Qwen4-35B-A3B.
 
 The code is `src/loader/{snapshot,safetensors,quant,loader}.{h,cc}` plus `src/loader/small_layout.h`, which holds
 the small-tensor block offsets shared with the model description and the device kernels. The loader is driven by
@@ -41,9 +41,9 @@ config parser and `LinearSrc::classify`, all described below.
 
 | Loader | Models | Files |
 |---|---|---|
-| `load`, and `load_tp`, which slices every layer for tensor parallel so each card takes half | Qwen3.8-27B (dense) and Ornith 1.5 35B-A3B (a mixture of experts, or MoE: many small expert MLPs, of which a few run per token) | `loader.cc`, `moe.*` |
+| `load`, and `load_tp`, which slices every layer for tensor parallel so each card takes half | Qwen3.8-27B | `loader.cc` |
 | `load_kolibri1` | Kolibri-1 | `kolibri1_*` |
-| `load_qwen4exp` | Qwen3.8-Flash-Next (see the section near the end) | `qwen4exp_*` |
+| `load_qwen4exp` | Qwen3.8-Flash-Next and Qwen4-35B-A3B (see the section near the end) | `qwen4exp_*` |
 | `load_drafter` | the DFlash draft model: the bf16 original, quantised to int8 at load, or our packed int4 export, loaded as shipped | `dflash_*`, `nvfp4.h` |
 
 ### Three forms of Qwen3.8's output head
@@ -88,8 +88,7 @@ per name, and the shard named there is the shard that is opened. Each shard is m
 data section. The length check is written as `hlen > n - 8` rather than `8 + hlen > n`, so a crafted 64-bit header
 length cannot wrap around it.
 
-Trusting the index, rather than globbing `*.safetensors`, comes from a 9B checkpoint that was dropped
-(`letechlead/Ornith-1.5-9B-INT4-W4A16-AutoRound`). It shipped a `model_extra_tensors.safetensors` that overlapped
+Trusting the index, rather than globbing `*.safetensors`, comes from a 9B checkpoint that is not supported. It shipped a `model_extra_tensors.safetensors` that overlapped
 the numbered shards, so a loader that merged every header found two different tensors under one name and no way to
 tell which was live. The 27B also ships a `model_extra_tensors.safetensors`, and the index points at it for some
 tensors, but no name appears twice. The rule stays because a wrong weight fails silently.
@@ -114,15 +113,6 @@ something stronger. The model description says `in_proj_a` and `in_proj_b` are b
 `load_linear` throws if a part classifies the other way ("the checkpoint's dynamic exclusions moved"). A regex the
 loader never reads cannot mislead it.
 
-`a‖b`'s kind, like `lm_head`'s, belongs to the checkpoint. Ornith's int4 checkpoint
-(`urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ`) quantises `in_proj_a` and `in_proj_b` at int4 g64, where
-Qwen3.8's export keeps them bf16. The loader classifies the first delta-net layer's `in_proj_a` by content
-(`loader/ab.h`) and takes either the table's bf16 `AB` row or the descriptor's `ab_int4` row. Both keep the same
-128-column contract: the real columns are zero-padded with the int4 zero (nibble 8, scale +0) and read by the
-layout-1 GEMV in `gemv.cl`, which writes `ab_out` exactly where `gemv_bf16` did. Every delta-net layer must agree; a
-layer in the other form throws, by name. For prefill the loader also keeps a bf16 copy, dequantised once with the
-prefill dequant's arithmetic (`LoadedModel::ab_prefill`, counted in `total()` but not read per token), which
-`pf_ab_proj` reads unchanged.
 
 `QuantConfig::parse` adds its own checks. It throws unless `bits == 4`, the group size is 64 (or 128, see "g128
 checkpoints"), `sym == true`, and `desc_act` is false or absent. Absence is auto-round's way of writing false, and the
@@ -602,7 +592,7 @@ over-approximation (the invariants hold for them), and it is why the packed-head
 ## Picking the model
 
 The model is picked from `config.json`'s `architectures[0]`, with no flag (`model::desc_for_architecture`).
-`Qwen3_5ForConditionalGeneration` (Qwen3.8) and `Qwen3_5MoeForConditionalGeneration` (Ornith) get a `ModelDesc`
+`Qwen3_5ForConditionalGeneration` (Qwen3.8) gets a `ModelDesc`
 (`src/model/model_desc.h`: layer counts, widths, the MLP's intermediate size, `W`, the tokenizer's id count). An
 unknown architecture throws, naming it and the supported ones. Agnes 3.0 Flash is not supported, and a
 `config.json` naming `AgnesForConditionalGeneration` is refused by name. Kolibri-1 and Flash-Next have their own
@@ -666,8 +656,6 @@ bf16 scales, writes them in both formats, and checks three things: every convert
 `common::Int4Gptq::at` (the kernels' host reference) and through the layout-1 tiles, equals the format's own
 dequantisation (u − 8) × s, which equals q × s from the quantisation; the converted `qweight` and scales are
 byte-equal to the GPTQ checkpoint of the same q and s; and one group's scale is subnormal in f16.
-`ornith_repack_test` converts a compressed-tensors MoE layer (separate and fused experts, g128 on one) and compares
-it with the GPTQ layer's device bytes.
 
 What is refused, by field or by tensor:
 
@@ -705,11 +693,19 @@ The configs checked so far are fixtures in `tests/loader/ct/`. Accepted: RedHatA
 g128, `actorder` static, bf16 scales, an fp8 `kv_cache_scheme`). Refused: the checkpoints with `symmetric = false`
 (Kolibri's W4A16-GPTQ and RedHatAI's Qwen3-8B) and one with an int8 channel group.
 
-## Qwen3.8-Flash-Next: the checkpoint form, the PLE file
+## Qwen3.8-Flash-Next and Qwen4-35B-A3B: the checkpoint form, the PLE file
 
 `loader::load_qwen4exp` (`src/loader/qwen4exp_*`) is a separate loader. It reuses `resolve_snapshot`,
 `QuantConfig::parse`, `SafetensorsSet`, `assert_quant_invariants` and `check_quant_scan`, `LinearSrc::classify`, the
 int8 head and `rtn_int4_g64`
+
+One loader serves the family, whose members differ in widths only. The model type in `config.json` picks the member:
+`qwen4_exp` (Qwen3.8-Flash-Next: hidden 2560, 512 experts of width 640, 24 query heads) and `qwen4_moe`
+(Qwen4-35B-A3B: hidden 2048, 256 experts of width 512, 16 query heads), each also in its `_text` form. The descriptor is
+built from the config and the tensor names before any device is touched (`qwen4exp_checkpoint_desc`), which is what the
+command-line planner reads for `--layers auto`, `--parallel` and `--max-len auto`. `max_len` may not exceed the
+checkpoint's `max_position_embeddings`. Everything below is written with Flash-Next's numbers; Qwen4-35B-A3B's
+checkpoint has the same form at its own widths, and its int8 n-gram table and its tokenizer follow the same rules.
 
 Checkpoint forms are read from the tensor names. `q4_forms` reads three groups, each all-or-nothing, as `.qweight`
 (int4) or `.weight` (bf16): the dense projections (the delta-net `in_proj_qkv`, `in_proj_z` and `out_proj`, and the
@@ -720,7 +716,9 @@ shared group, a routed expert at any group size but 64, and a bf16 or fused (`ml
 in the main model are each refused by name: the bf16 original is the reference's input, never the engine's.
 `quantization_config.group_size` must be 64.
 
-The layouts live in `qwen4exp_layout.h`, the one formula the memory planner and the loader share. Routed experts are
+The layouts live in `qwen4exp_layout.h`, the one formula the memory planner and the loader share. The hyper-connection
+blocks (the down and inject rows, the up rows and the norm of each gated residual, and the final mixer) are quantised to
+int8 at load with a scale every 32 values; the checkpoint ships them in bf16. Routed experts are
 layout-1 blocks, one contiguous range per allocation, with expert `e` at `e × 1,740,800` (gate‖up, interleaved by
 `cols_interleave16`) and `e × 870,400` (down). The router carries `shared_expert_gate` as row 512. The dense int4
 linears are GPTQ layout 0. The delta-net small block comes from `make_small_layout`, and every `1 + w` norm is baked
@@ -745,8 +743,23 @@ Every tensor is either read once or skipped by design and counted: `model.visual
 MTP head is not loaded, and the later layers when `--layers N` loads only the first N.
 
 The plan comes before the first allocation. `runtime::qwen4exp::plan` and `require_fits` check that weights and
-persistent state fit. The whole model does not fit two cards' VRAM, so its routed experts are split between VRAM and
-pinned host memory (the expert tier, [17-running-models.md](17-running-models.md)).
+persistent state fit. Flash-Next does not fit two cards' VRAM, so its routed experts are split between VRAM and
+pinned host memory (the expert tier, [17-running-models.md](17-running-models.md)). With `--max-len auto` Qwen4-35B-A3B
+keeps every routed expert on the cards: the context doubles from its floor only while the planned tier still holds every expert in VRAM. A
+tier's layers all bind one table form: each layer has a row of block addresses, each in the layer's VRAM arena or its
+pinned host mirror. After the upload the engine reads sampled words of every block back through that table (the first
+and last word of each block and one every 1 MiB, so every 2 MiB page of every arena and mirror) and compares them with
+the checkpoint's.
+
+The DFlash 2 drafters load through `load_drafter` beside the target (`flash_next_dflash.*` checks the drafter's
+descriptor against the target's shape, hidden 2560 or 2048). The bf16 release is quantised to int8 at load and a packed
+W4A16 g64 export loads as shipped. The drafter shares the target's embedding and `lm_head`; under `tp` the loader cuts
+its linears for each card (`dflash_tp_split.*`).
+
+`--weights-cache DIR` (opt-in) keeps the repacked weights on disk, one file for each layer's piece for each card,
+under a key made from the loader's byte-format version, the checkpoint's file names, sizes and modification times and
+the layout (the form, the split and the layers). A load with a complete entry of the same key reads it instead of
+repacking; any other key loads as without the cache and replaces the entry of that model.
 
 Serving adds no loader code. `b70-serve` loads through `load_qwen4exp` as `b70-decode` does, with `mtp = true` under
 `--spec mtp`. The one file it checks besides the weights is `tokenizer.json`: it must be the
@@ -849,7 +862,7 @@ max_pixels)` is the sum the planner keeps off device 0.
 ## Deliberately not loaded
 
 - `model.visual.*` (333 tensors, 0.921 GB on Qwen3.8; 0.893 GB on Qwen4-35B-A3B): the text loaders skip them. The
-  vision tower loads them (the section above) for Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B; Inkling
+  vision tower loads them (the section above) for Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B; Inkling
   2 Mini's (`model.visual.*`, 422 tensors, 0.637 GB) are its own tower's ("Inkling's vision tower weights" above).
 - `mtp.*` (15 tensors, 0.849 GB on the published checkpoint; 29 on the self-quantised one): skipped unless the caller
   asks for the head (`load(..., mtp = true)`, which `--spec mtp` and `--spec auto` do). The skip is counted in the

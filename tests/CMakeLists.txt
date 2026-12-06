@@ -174,6 +174,12 @@ target_include_directories(prompt_lookup_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(prompt_lookup_test PRIVATE b70_server)
 add_test(NAME prompt_lookup_test COMMAND prompt_lookup_test)
 
+# b70-serve's new-version check: the version comparison, host only.
+add_executable(update_check_test server/update_check_test.cc)
+target_include_directories(update_check_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(update_check_test PRIVATE b70_server)
+add_test(NAME update_check_test COMMAND update_check_test)
+
 # the golden tie rule for the speculative greedy gates (tests/server/greedy_tie.h).
 add_executable(greedy_tie_test server/greedy_tie_test.cc)
 target_include_directories(greedy_tie_test PRIVATE ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/server)
@@ -292,11 +298,6 @@ add_executable(protocol_test server/protocol_test.cc)
 target_include_directories(protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(protocol_test PRIVATE b70_server)
 add_test(NAME protocol_test COMMAND protocol_test)
-# the llama.cpp-style `timings` of every completion response, serial and batched, host only.
-add_executable(timings_server_test server/timings_server_test.cc)
-target_include_directories(timings_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(timings_server_test PRIVATE b70_server)
-add_test(NAME timings_server_test COMMAND timings_server_test)
 
 # P3 is raw Level Zero/OpenCL C only: it requires a B70 and its kernels.
 add_executable(dequant_test prefill/dequant_test.cc)
@@ -345,7 +346,7 @@ add_dependencies(pf_prep_test
   kernel_prep_silu_mul_M1 kernel_pf_gemm_T0_SILU)
 add_test(NAME pf_prep_test COMMAND pf_prep_test)
 
-# The residual fold + RMSNorm in one launch against the pair, every byte (Qwen3.8's 5120 here; Ornith's 2048 below).
+# The residual fold + RMSNorm in one launch against the pair, every byte (Qwen3.8's 5120).
 add_executable(pf_norm_fused_test prefill/pf_norm_fused_test.cc)
 target_include_directories(pf_norm_fused_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
                            ${CMAKE_SOURCE_DIR}/tests/kernels)
@@ -368,13 +369,6 @@ target_include_directories(pf_gemv_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_
 target_link_libraries(pf_gemv_test PRIVATE b70_l0)
 b70_target_kernel_dir(pf_gemv_test)
 add_dependencies(pf_gemv_test kernel_pf_ab_proj kernel_gemv_bf16_M1_K5120_N128_C16_S16)
-if(B70_ORNITH)   # the ab_gemm case (Ornith's a||b by tiled_gemm, pf_gdn_gate at pitch 256)
-  target_compile_definitions(pf_gemv_test PRIVATE B70_PF_AB_GEMM=1)
-  target_link_libraries(pf_gemv_test PRIVATE b70_prefill_host)
-  add_dependencies(pf_gemv_test kernel_pf_route_slab_K2048_N128_P256 kernel_pf_gemm_T0
-                   kernel_pf_gemm_small_A2_B2_S4 kernel_pf_gemm_small_A4_B2_S4
-                   kernel_pf_gdn_conv_GK16V32 kernel_pf_gdn_conv_GK16V32_AB256)
-endif()
 add_test(NAME pf_gemv_test COMMAND pf_gemv_test)
 
 add_executable(pf_attn_test prefill/pf_attn_test.cc)
@@ -487,7 +481,7 @@ add_test(NAME gemm_sm_ref_test COMMAND gemm_sm_ref_test)
 # block's binaries. gemm_sm_test (device): N2 against fp64 and gemv, N3 property R, every row at every built M.
 get_property(B70_GEMM_SM_KERNELS GLOBAL PROPERTY B70_GEMM_SM_KERNELS)
 get_property(B70_GEMM_SM_CONSUMERS GLOBAL PROPERTY B70_GEMM_SM_CONSUMERS)
-if(B70_MTP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_ORNITH AND B70_Q4EXP)
+if(B70_MTP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES)
   add_executable(gemm_sm_names_test kernels/gemm_sm_names_test.cc)
   target_include_directories(gemm_sm_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   b70_target_kernel_dir(gemm_sm_names_test)
@@ -522,7 +516,7 @@ add_test(NAME attn_verify_ref_test COMMAND attn_verify_ref_test)
 # attn_verify_dpas names are its arguments (every (M, KV form) the rule can bind must be on a CMake line).
 set(_vattn_built)
 foreach(MM 2 3 4 5 6 7 8 16 32 64)   # 16: wide list; 32 / 64: deep lists
-  foreach(SFX "" _KV8 _Q12KV2 _Q12KV2_KV8 _Q16KV2)   # the per-card 12 / 2 builds; Ornith's 16 / 2
+  foreach(SFX "" _KV8 _Q12KV2 _Q12KV2_KV8 _Q16KV2)   # the per-card 12 / 2 builds; 16 / 2 (q4m)
     if(TARGET kernel_attn_verify_dpas_M${MM}_T32${SFX})
       list(APPEND _vattn_built attn_verify_dpas_M${MM}_T32${SFX})
     endif()
@@ -566,14 +560,6 @@ if(B70_VERIFY_DPAS AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
   set_tests_properties(attn_verify_dpas_test PROPERTIES TIMEOUT 3600)
   add_test(NAME attn_verify_dpas_kv8_m8_test COMMAND attn_verify_dpas_test --kv8-m8)
   set_tests_properties(attn_verify_dpas_kv8_m8_test PROPERTIES LABELS "kv8;dflash" TIMEOUT 300)
-  if(B70_ORNITH)   # Ornith's heads in its wide lookup verify lists (row chunks of 8), against v2 at M = 1
-    add_dependencies(attn_verify_dpas_test kernel_attn_v2_M1_T32_Q16KV2)
-    foreach(MM 16 32 64)
-      add_dependencies(attn_verify_dpas_test kernel_attn_verify_dpas_M${MM}_T32_Q16KV2 kernel_attn_v2_M${MM}_T32_Q16KV2)
-    endforeach()
-    add_test(NAME attn_verify_dpas_ornith_wide_test COMMAND attn_verify_dpas_test --ornith-wide)
-    set_tests_properties(attn_verify_dpas_ornith_wide_test PROPERTIES LABELS "ornith;mtp" TIMEOUT 600)
-  endif()
 endif()
 
 # The production attn_verify_dpas[_kv8] against its frozen copy (kernels/attn_verify_control.cl, main 865da900's
@@ -789,18 +775,6 @@ set_tests_properties(attn_v2_test PROPERTIES TIMEOUT 900)
 add_executable(moe_ref_test kernels/moe_ref_test.cc)
 target_include_directories(moe_ref_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 add_test(NAME moe_ref_test COMMAND moe_ref_test)
-# ... and moe.cl on the card against it at Ornith's shape (needs a B70, no checkpoint):
-# the router GEMV + route, ties, every slot of gate||up against its own expert, down's
-# fixed-order sum + gate + residual fold, bitwise replay.
-if(B70_ORNITH)
-  add_executable(moe_test kernels/moe_test.cc)
-  target_include_directories(moe_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(moe_test PRIVATE b70_l0)
-  b70_target_kernel_dir(moe_test)
-  add_dependencies(moe_test kernel_moe_M1_E256_T8_D2048_I512 kernel_gemv_bf16_M1_K2048_N272_C16_S16)
-  add_test(NAME moe_test COMMAND moe_test)
-  set_tests_properties(moe_test PROPERTIES LABELS ornith TIMEOUT 900)
-endif()
 
 # The two kernels at a token's boundary. Both read the shared control block at
 # *execution* time, which is what the replayed list needs and what a kernel
@@ -880,17 +854,9 @@ target_include_directories(dequant_fixture_test PRIVATE ${CMAKE_SOURCE_DIR}/src 
 target_link_libraries(dequant_fixture_test PRIVATE b70_loader)
 add_test(NAME dequant_fixture_test COMMAND dequant_fixture_test ${CMAKE_SOURCE_DIR}/tests/golden/dequant_fixture.safetensors)
 
-# the MoE layer repack (loader/moe.h) on a synthetic per-expert GPTQ
-# checkpoint the test writes itself (both per-expert forms, g128, the refusals) and
-# Ornith's MoE byte figures. Host only.
-add_executable(ornith_repack_test loader/ornith_repack_test.cc)
-target_include_directories(ornith_repack_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(ornith_repack_test PRIVATE b70_loader)
-add_test(NAME ornith_repack_test COMMAND ornith_repack_test)
-
 # the GDN a||b in the checkpoint's form (loader/ab.h) - the int4 checkpoint's
 # a||b repacked exactly with its zero padding, its bf16 prefill copy, the bf16 row
-# untouched - on a fixture the test writes at Ornith's real a/b shape. Host only.
+# untouched - on a fixture the test writes at a 2048-wide a/b shape. Host only.
 add_executable(ab_int4_test loader/ab_int4_test.cc)
 target_include_directories(ab_int4_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(ab_int4_test PRIVATE b70_loader)
@@ -920,7 +886,7 @@ target_link_libraries(model_desc_test PRIVATE b70_model)
 add_test(NAME model_desc_test COMMAND model_desc_test)
 
 # the kernel variant names built from a descriptor - main's names at
-# Qwen3.8's shapes, suffixed ones at Ornith's. Host only; names only.
+# Qwen3.8's shapes, suffixed ones at other heads. Host only; names only.
 add_executable(variant_names_test kernels/variant_names_test.cc)
 target_include_directories(variant_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(variant_names_test PRIVATE b70_model)
@@ -1515,8 +1481,7 @@ b70_cli_reject(cli_reject_int8_kv_bf16 ${B70_NO_MODEL} --bench --prefill-length 
   --prefill-backend l0-int8 --kv-cache bf16 EXPECT "--prefill-backend l0-int8 runs on the int8 context")
 b70_cli_reject(cli_reject_turbo_unknown ${B70_NO_MODEL} --bench --prefill-length 64
   --prefill-backend l0-int8 --turbo EXPECT "unknown option")
-# the int8 prompt pass's startup notice - printed with l0-int8 on the dense model, not with l0, and (below,
-# B70_ORNITH) not on a MoE model, whose l0-int8 is the W4A8 experts the numbers did not measure. A real load (the
+# the int8 prompt pass's startup notice - printed with l0-int8 on the dense model, not with l0. A real load (the
 # model's descriptor decides), so `checkpoint`; each run must reach its "prefill backend:" line.
 function(b70_int8_notice name want snapshot backend)
   add_test(NAME ${name} COMMAND sh -c [==[
@@ -1550,6 +1515,13 @@ b70_cli_reject(cli_reject_missing_snapshot ${B70_NO_MODEL} --ids ${B70_OK_IDS} -
 # "id 248320 is outside the vocabulary" - read_ids' bound, from the fixture.
 b70_cli_reject(cli_reject_oov_id ${B70_NO_MODEL} --ids ${B70_OOV_IDS} --n 4
   EXPECT "outside the vocabulary")
+# a dropped model refused at startup by its config.json's architecture (tests/cli/config_qwen35_moe) and by its
+# name (a repo id that is not on the machine: nothing is resolved or downloaded first).
+set(B70_DROPPED_REFUSAL "Ornith 1.5 35B-A3B is no longer supported")
+b70_cli_reject(cli_reject_dropped_architecture ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_qwen35_moe --ids ${B70_OK_IDS}
+  --n 4 EXPECT "${B70_DROPPED_REFUSAL}")
+b70_cli_reject(cli_reject_dropped_name urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ --ids ${B70_OK_IDS} --n 4
+  EXPECT "${B70_DROPPED_REFUSAL}")
 # --profile is a third mode, exclusive with the other two: it replays an
 # INSTRUMENTED list (774 host-scope event signals per step), so it can never
 # produce a bench row, and it sizes its own run with --depth and --steps rather
@@ -1906,80 +1878,6 @@ if(B70_MTP)
 endif()
 set_tests_properties(${_b70_plan_box_tests} PROPERTIES LABELS checkpoint
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 1800)
-# --- Ornith 1.5 35B-A3B decode on the card (label `ornith`) ----------------
-# The int4 checkpoint is our AutoRound W4A16 g64 export,
-# urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ (settled);
-# B70_ORNITH_SNAPSHOT names it (resolved in the HF cache). Until it is on the machine
-# ornith_decode_test SKIPs (77), and the golden registrations SKIP on the absent
-# `$B70_DATA/oracle-out/ornith/golden` (Ornith's golden set) before they load anything. Its
-# tokenizer.json gives the committed tests/golden/prompts ids (checked), so
-# B70_ORNITH_PROMPTS_DIR stays the committed directory.
-#   R3 (decode): golden_gate_test, descriptor-driven (the tap is the layer
-#       output when the FFN folds inside the layer), bf16 and int8 heads;
-#   R2 + the list + replay bitwise + the plan: ornith_decode_test.
-if(B70_ORNITH)
-  set(B70_ORNITH_SNAPSHOT "urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ"
-    CACHE STRING "Ornith int4 checkpoint (repo id resolved in the HF cache, or a snapshot directory)")
-  set(B70_ORNITH_ORACLE_DIR "${B70_ORACLE}/ornith/golden"
-    CACHE PATH "The CPU-oracle golden set of Ornith, with router_logits.L* for the routes check")
-  # the token gates' judge (tests/golden/golden_common.h, `--judge=`) -
-  # the f32 teacher-forced reference, tools/oracle/ornith_ref.py <data tree> ornith.
-  set(B70_ORNITH_F32_DIR "${B70_ORACLE}/ornith/f32"
-    CACHE PATH "Ornith's f32 teacher-forced reference (the golden gates' judge)")
-  # ... and its quantisation-aware twins (tools/oracle/int8_sim.py; f32_oracle.sh ornith-i8head / ornith-pfi8):
-  # the int8 head, and the prompt forward through l0-int8 linears.
-  set(B70_ORNITH_F32_I8HEAD_DIR "${B70_ORACLE}/ornith/f32-i8head"
-    CACHE PATH "Ornith's f32 reference through the int8 head (the _i8head gate's judge)")
-  set(B70_ORNITH_F32_PFI8_DIR "${B70_ORACLE}/ornith/f32-pfi8"
-    CACHE PATH "Ornith's f32 reference with the l0-int8 prefill linears (the l0-int8 prefill gates' judge)")
-  set(B70_ORNITH_PROMPTS_DIR "${CMAKE_SOURCE_DIR}/tests/golden/prompts"
-    CACHE PATH "Ornith's prompt ids (the committed ones: the int4 checkpoint's tokenizer gives them)")
-  b70_int8_notice(cli_no_int8_notice_ornith 0 ${B70_ORNITH_SNAPSHOT} l0-int8)   # no Qwen3.8 numbers here
-  # The greedy argmax is Qwen3.8's argmax_stage1_M1 (vocab_used 248077); a||b is
-  # the int4 checkpoint's gemv_M1_K2048_N128_S1_L1, its bf16 form kept for a checkpoint that
-  # ships a||b bf16.
-  set(B70_ORNITH_DECODE_KERNELS
-    kernel_embed_gather_M1_D2048 kernel_argmax_stage1_M1 kernel_argmax_stage2
-    kernel_prep_res_fold_M1_K2048_SP0_G20 kernel_prep_res_fold_M1_K2048_SP4_G20
-    kernel_prep_norm_finish_M1_K2048_G20_W20 kernel_prep_gated_head_M1_GK16V32
-    kernel_gdn_step_M1_GK16V32 kernel_attn_prep_M1_Q16KV2 kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q16KV2
-    kernel_gemv_M1_K2048_N12288_S1_L1 kernel_gemv_M1_K4096_N2048_S4_L0
-    kernel_gemv_M1_K2048_N9216_S2_L0 kernel_gemv_M1_K2048_N248320_S1_L1
-    kernel_gemv_M1_K2048_N128_S1_L1
-    kernel_gemv_bf16_M1_K2048_N128_C16_S16 kernel_gemv_bf16_M1_K2048_N272_C16_S16
-    kernel_gemv_bf16_M1_K2048_N248320 kernel_gemv_i8w_M1_K2048_N248320
-    kernel_moe_M1_E256_T8_D2048_I512)
-  add_dependencies(golden_gate_test ${B70_ORNITH_DECODE_KERNELS})
-  add_test(NAME golden_gate_ornith_test COMMAND golden_gate_test
-    ${B70_ORNITH_ORACLE_DIR} ${B70_ORNITH_PROMPTS_DIR} ${B70_ORNITH_SNAPSHOT} --judge=${B70_ORNITH_F32_DIR})
-  add_test(NAME golden_gate_ornith_i8head_test COMMAND golden_gate_test
-    ${B70_ORNITH_ORACLE_DIR} ${B70_ORNITH_PROMPTS_DIR} ${B70_ORNITH_SNAPSHOT} int8 --judge=${B70_ORNITH_F32_I8HEAD_DIR}
-    --accept=code:3,cjk:15)   # known divergences, 2026-10-23 (debug 2026-10-26)
-  set_tests_properties(golden_gate_ornith_test golden_gate_ornith_i8head_test PROPERTIES
-    LABELS "checkpoint;golden;ornith" SKIP_RETURN_CODE 77 TIMEOUT 3600)
-  # the served form (the int8 head) over the int8 KV cache, by the same f32 judge and the bf16 list plus
-  # prose row 18, accepted by the owner 2026-11-22: the engine picks 32 (the bf16 golden's token), the f32 judge 760
-  # by 0.456 logit (7 bf16 ulp; the bf16 cache passes this row).
-  add_test(NAME golden_gate_ornith_i8head_kv8_test COMMAND golden_gate_test
-    ${B70_ORNITH_ORACLE_DIR} ${B70_ORNITH_PROMPTS_DIR} ${B70_ORNITH_SNAPSHOT} int8 --judge=${B70_ORNITH_F32_I8HEAD_DIR}
-    --accept=code:3,cjk:15,prose:18=32)
-  set_tests_properties(golden_gate_ornith_i8head_kv8_test PROPERTIES LABELS "checkpoint;golden;ornith;kv8"
-    SKIP_RETURN_CODE 77 TIMEOUT 3600 ENVIRONMENT "B70_KV_CACHE=int8")
-
-  add_executable(ornith_decode_test golden/ornith_decode_test.cc)
-  target_include_directories(ornith_decode_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  # Engine::memory_use / memory_line live in b70_prefill_host (engine_prefill.cc), as for ornith_mtp_test.
-  target_link_libraries(ornith_decode_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
-  add_dependencies(ornith_decode_test ${B70_ORNITH_DECODE_KERNELS})
-  # The routes check is judged by the f32 reference (as above); the routes are teacher-forced, so the head form does not
-  # move them and both registrations take the checkpoint-head judge.
-  add_test(NAME ornith_decode_test COMMAND ornith_decode_test ${B70_ORNITH_SNAPSHOT}
-    ${B70_ORNITH_ORACLE_DIR} ${B70_ORNITH_PROMPTS_DIR} --judge=${B70_ORNITH_F32_DIR})
-  add_test(NAME ornith_decode_i8head_test COMMAND ornith_decode_test ${B70_ORNITH_SNAPSHOT}
-    ${B70_ORNITH_ORACLE_DIR} ${B70_ORNITH_PROMPTS_DIR} int8 --judge=${B70_ORNITH_F32_DIR})
-  set_tests_properties(ornith_decode_test ornith_decode_i8head_test PROPERTIES
-    LABELS "checkpoint;golden;ornith" SKIP_RETURN_CODE 77 TIMEOUT 3600)
-endif()
 
 # --- the int8 KV cache (`--kv-cache int8`, src/kernels/kv8.cl) ----------------
 # Written blind on the Mac. `kv8` labels all of them: `ctest -L kv8`.
@@ -2059,19 +1957,6 @@ if(B70_KV8)
   endif()
   add_test(NAME kv8_i8s_test COMMAND kv8_i8s_test)
   set_tests_properties(kv8_i8s_test PROPERTIES LABELS kv8 SKIP_RETURN_CODE 77 TIMEOUT 1800)
-  # the int8 KV cache's binaries at Ornith's 16 / 2 heads bitwise their Qwen3.8 twins on the same heads (the
-  # writers, decode v2, the flash forms and the gate), and its paged prefill twins bitwise the unpaged ones.
-  if(B70_ORNITH)
-    add_executable(kv8_ornith_test kernels/kv8_ornith_test.cc)
-    target_include_directories(kv8_ornith_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-    target_link_libraries(kv8_ornith_test PRIVATE b70_l0)
-    b70_target_kernel_dir(kv8_ornith_test)
-    get_property(_kv8o_k DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
-    get_property(_kv8o_pf DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill PROPERTY BUILDSYSTEM_TARGETS)
-    add_dependencies(kv8_ornith_test ${_kv8o_k} ${_kv8o_pf})
-    add_test(NAME kv8_ornith_test COMMAND kv8_ornith_test)
-    set_tests_properties(kv8_ornith_test PROPERTIES LABELS "kv8;ornith" TIMEOUT 1800)
-  endif()
 
   add_ocloc_kernel(kv8_scale_test SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kernels/kv8_scale_test.cl
     DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1
@@ -2232,308 +2117,27 @@ if(B70_KV8)
   endif()
 endif()
 
-# --- Ornith 1.5 35B-A3B prefill (label `ornith`) ---------------------------------
-# Written blind on the Mac. The host reference test runs everywhere; the rest need a B70, and
-# the checkpoint ones SKIP (77) until the Ornith int4 checkpoint and its golden set
-# `$B70_DATA/oracle-out/ornith/golden` are on the machine, as Ornith's do.
-#   the reference itself: pf_moe_ref_test (host) - the sort's invariants and tile bound,
-#       row independence, the combine == decode's, the whole chunk against decode's chain;
-#   the kernels: pf_moe_test (a B70, no checkpoint) - sort / gathers / combine exact,
-#       grouped == dense GEMMs bitwise, row independence and replay on the card;
-#   R3 (prefill): prefill_gate_test on $B70_DATA/oracle-out/ornith/golden, l0 and l0-int8, one chunk and
-#       chunks of 16;
-#   continuation: prefill_split_test on Ornith (splits at multiples of 64 bitwise; the other
-#       bars are Qwen3.8's, PROVISIONAL here until the test machine measures Ornith's);
-#   the walk, determinism + replay, chunking, prefill-vs-decode routes and tokens, R2 on the
-#       prefill path: ornith_prefill_test.
+# The MoE prompt pass's host reference (tests/kernels/pf_moe_ref.h): the sort's invariants and tile bound, row
+# independence, the combine == decode's, the whole chunk against decode's chain. Host only.
 add_executable(pf_moe_ref_test kernels/pf_moe_ref_test.cc)
 target_include_directories(pf_moe_ref_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 add_test(NAME pf_moe_ref_test COMMAND pf_moe_ref_test)
-if(B70_ORNITH)
-  set(B70_ORNITH_PREFILL_KERNELS
-    kernel_pf_res_fold_K2048_SP0_G20 kernel_pf_res_fold_K2048_SP1_G20
-    kernel_pf_norm_finish_K2048_G20_W20 kernel_pf_embed_gather_D2048 kernel_pf_ab_proj_D2048
-    kernel_pf_dequant_slab_K2048_N12288_L1 kernel_pf_dequant_slab_K4096_N2048_L0
-    kernel_pf_dequant_slab_K2048_N9216_L0 kernel_pf_quant_had_K2048 kernel_pf_quant_had_K4096
-    kernel_pf_gdn_conv_GK16V32 kernel_pf_gdn_wy_GK16V32 kernel_pf_gdn_scan_GK16V32
-    kernel_pf_gated_head_GK16V32 kernel_pf_gdn_intra_GK16V32 kernel_pf_gdn_front_GK16V32 kernel_pf_res_norm_K2048_SP0_G20 kernel_pf_res_norm_K2048_SP1_G20
-    kernel_pf_attn_prep_q16_Q16KV2 kernel_pf_attn_Q16KV2
-    kernel_pf_flash_attn_Q16KV2 kernel_pf_flash_attn_pair_Q16KV2 kernel_pf_flash_attn_pairg_Q16KV2
-    kernel_pf_flash_attn_split_Q16KV2 kernel_pf_flash_merge_Q16KV2 kernel_pf_flash_mergeg_Q16KV2 kernel_pf_moe_router_K2048_N272 kernel_pf_moe_E256_T8_D2048_I512
-    kernel_pf_moe_combine_norm_E256_T8_D2048_I512_G20
-    kernel_pf_route_slab_K2048_N272_P512 kernel_pf_route_slab_K2048_N128_P256 kernel_moe_M1_E256_T8_D2048_I512_R512
-    kernel_pf_gdn_conv_GK16V32_AB256 kernel_pf_gemm_small_A2_B2_S4 kernel_pf_gemm_small_A4_B2_S4
-    kernel_pf_moe_sort_mw_E256_T8 kernel_pf_moe_q4gemm_K2048_N1024_SILU kernel_pf_moe_q4gemm_K2048_N1024_SILU_SHX kernel_pf_moe_q4gemm_K2048_N1024_SILU_AIX kernel_pf_moe_q4gemm_K512_N2048
-    kernel_pf_moe_w4a8_K2048_N1024
-    kernel_pf_moe_gemm_K2048_N1024_SILU kernel_pf_moe_gemm_i8_K2048_N1024_SILU
-    kernel_pf_moe_gemm_K512_N2048
-    kernel_pf_requant_rot_L0 kernel_pf_requant_rot_L1 kernel_pf_gemm_T0 kernel_pf_gemm_T0_SILU
-    kernel_pf_gemm_i8 kernel_pf_gemm_i8_SILU
-    ${B70_ORNITH_DECODE_KERNELS})
 
-  add_executable(gdn_front_test prefill/gdn_front_test.cc)
-  target_include_directories(gdn_front_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
-                             ${CMAKE_SOURCE_DIR}/tests/kernels)
-  target_link_libraries(gdn_front_test PRIVATE b70_l0)
-  b70_target_kernel_dir(gdn_front_test)
-  add_dependencies(gdn_front_test kernel_pf_gdn_conv_GK16V32 kernel_pf_gdn_front_GK16V32 kernel_pf_gdn_conv
-                   kernel_pf_gdn_front_PL)
-  add_test(NAME gdn_front_test COMMAND gdn_front_test)
-  set_tests_properties(gdn_front_test PROPERTIES LABELS "ornith;prefill")
-
-  add_dependencies(pf_norm_fused_test kernel_pf_res_fold_K2048_SP0_G20 kernel_pf_res_fold_K2048_SP1_G20
-                   kernel_pf_norm_finish_K2048_G20_W20 kernel_pf_res_norm_K2048_SP0_G20 kernel_pf_res_norm_K2048_SP1_G20)
-  add_test(NAME pf_norm_fused_test COMMAND pf_norm_fused_test 2048)
-  set_tests_properties(pf_norm_fused_test PROPERTIES LABELS "ornith;prefill")
-  if(B70_MTP)   # at Ornith's hidden
-    add_dependencies(pf_norm_fused_test kernel_pf_res_fold_K2048_SP1_G20_Z kernel_pf_res_norm_K2048_SP1_G20_Z
-                     kernel_pf_embed_gather_D2048 kernel_pf_norm_finish_K2048_G20_W20_X4096 kernel_pf_mtp_front_K2048_G20)
-    add_test(NAME pf_norm_fused_mtp_test COMMAND pf_norm_fused_test 2048 mtp)
-    set_tests_properties(pf_norm_fused_mtp_test PROPERTIES LABELS "ornith;prefill;mtp")
-    add_dependencies(pf_attn_prep_kvo_test kernel_pf_attn_prep_q16_Q16KV2 kernel_pf_attn_prep_q16_Q16KV2_KVO)
-    add_test(NAME pf_attn_prep_kvo_ornith_test COMMAND pf_attn_prep_kvo_test 16 2)
-    set_tests_properties(pf_attn_prep_kvo_ornith_test PROPERTIES LABELS "ornith;prefill;mtp")
-  endif()
-
-  add_executable(pf_moe_test kernels/pf_moe_test.cc)
-  target_include_directories(pf_moe_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(pf_moe_test PRIVATE b70_prefill_host b70_l0)
-  b70_target_kernel_dir(pf_moe_test)
-  add_dependencies(pf_moe_test ${B70_ORNITH_PREFILL_KERNELS})
-  add_dependencies(attn_chunk_test kernel_pf_flash_attn_Q16KV2 kernel_pf_flash_attn_pair_Q16KV2 kernel_pf_flash_attn_pairg_Q16KV2
-    kernel_pf_flash_attn_split_Q16KV2 kernel_pf_flash_merge_Q16KV2 kernel_pf_flash_mergeg_Q16KV2)
-  # The split-K attention at Ornith's heads: the split against the pair form and fp64, the gated merge bitwise the merge + pf_attn_gate;
-  # the HPW 4 split is a timing arm only (flash_split_test --ornith --time).
-  if(TARGET flash_split_test)
-    add_ocloc_kernel(pf_flash_attn_split_Q16KV2_H4 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_flash_attn.cl
-                     DEFINES KT=64 RPW=8 HPW=4 QREG=0 EXP2=1 SPLIT=1 FA_Q_HEADS=16 FA_KV_HEADS=2
-                     OPTIONS -cl-intel-256-GRF-per-thread)
-    add_dependencies(flash_split_test kernel_pf_flash_attn_pair_Q16KV2 kernel_pf_flash_attn_pairg_Q16KV2
-      kernel_pf_flash_attn_split_Q16KV2 kernel_pf_flash_attn_split_Q16KV2_H4 kernel_pf_flash_merge_Q16KV2
-      kernel_pf_flash_mergeg_Q16KV2 kernel_pf_attn_Q16KV2)
-    add_test(NAME flash_split_ornith_test COMMAND flash_split_test --ornith)
-    set_tests_properties(flash_split_ornith_test PROPERTIES LABELS "ornith;prefill" TIMEOUT 1800)
-  endif()
-  add_test(NAME pf_moe_test COMMAND pf_moe_test)
-  set_tests_properties(pf_moe_test PROPERTIES LABELS "ornith;prefill" TIMEOUT 1800)
-
-  add_executable(ornith_prefill_test golden/ornith_prefill_test.cc)
-  target_include_directories(ornith_prefill_test PRIVATE ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/golden)
-  target_link_libraries(ornith_prefill_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
-  add_dependencies(ornith_prefill_test ${B70_ORNITH_PREFILL_KERNELS})
-  add_dependencies(prefill_gate_test ${B70_ORNITH_PREFILL_KERNELS})
-  add_dependencies(prefill_split_test ${B70_ORNITH_PREFILL_KERNELS})
-  foreach(b l0 l0-int8)
-    set(_near 0)
-    set(_judge ${B70_ORNITH_F32_DIR})
-    # Known divergences (debug 2026-10-26; golden_common.h): exactly
-    # the rows that failed that day - golden_common.h AcceptList. cjk 15's engine id at c16 is 99737 (the l0 c16 runs of
-    # 2026-11-12 / 13), so the entry names it (item 30 (4)).
-    set(_acc_one "")
-    set(_acc_c16 "cjk:15=99737")
-    if(b STREQUAL "l0-int8")
-      # l0-int8's experts are W4A8, judged by the PLAIN f32 reference (the pfi8 judge
-      # simulates the rotated int8 form it replaced) under the gate's near-miss rule (prefill_gate_test.cc), no
-      # per-row accept lists - except cjk row 15 (f32 margin 3.02 ulp; l0 misses it at c16 too), accepted
-      # 2026-11-15, for the engine's id 99737 there only (item 30 (4): golden_common.h AcceptList's `=id`).
-      set(_near 1)   # the l0-int8 gate's standing near-tie allowance, as Qwen3.8's
-      set(_acc_one "cjk:15=99737")
-      set(_acc_c16 "cjk:15=99737")
-    endif()
-    add_test(NAME prefill_gate_ornith_${b}_test COMMAND prefill_gate_test
-      ${B70_ORNITH_ORACLE_DIR} ${B70_ORNITH_PROMPTS_DIR} ${B70_ORNITH_SNAPSHOT} --judge=${_judge}
-      --accept=${_acc_one} prose,code,cjk 0 ${b} ${_near})
-    add_test(NAME prefill_gate_ornith_${b}_c16_test COMMAND prefill_gate_test
-      ${B70_ORNITH_ORACLE_DIR} ${B70_ORNITH_PROMPTS_DIR} ${B70_ORNITH_SNAPSHOT} --judge=${_judge}
-      --accept=${_acc_c16} prose,code,cjk 16 ${b} ${_near})
-    add_test(NAME prefill_split_ornith_${b}_test COMMAND prefill_split_test ${B70_ORNITH_SNAPSHOT}
-      ${B70_ORNITH_PROMPTS_DIR}/long32k.ids ${b})
-    # Its routes and token rows go to the PLAIN f32 judge on both backends (l0-int8 too,
-    # under the same no-further-from-f32-than-the-bf16-golden rule); the l0-int8 token gate keeps pfi8 above.
-    add_test(NAME ornith_prefill_${b}_test COMMAND ornith_prefill_test ${B70_ORNITH_SNAPSHOT}
-      ${B70_ORNITH_PROMPTS_DIR} ${b} ${B70_ORNITH_ORACLE_DIR} --judge=${B70_ORNITH_F32_DIR})
-    set_tests_properties(prefill_gate_ornith_${b}_test prefill_gate_ornith_${b}_c16_test
-      PROPERTIES LABELS "checkpoint;golden;prefill;ornith" SKIP_RETURN_CODE 77 TIMEOUT 3600)
-    set_tests_properties(prefill_split_ornith_${b}_test ornith_prefill_${b}_test PROPERTIES
-      LABELS "checkpoint;prefill;ornith" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-      TIMEOUT 3600)
-    # the split runs judged by the f32 reference of long32k[0, 2600), no further from it
-    # than the bf16 reference (tools/oracle/qwen_forced.py split; absent: the fixed bars).
-    set_tests_properties(prefill_split_ornith_${b}_test PROPERTIES ENVIRONMENT
-      "B70_SPLIT_REFS=${B70_ORACLE}/ornith/split/long32k-2600-f32.golden.safetensors,${B70_ORACLE}/ornith/split/long32k-2600-bf16.golden.safetensors")
-    # the prompt pass over the int8 KV cache, by the same f32 judge; cjk row 15 at chunk 0 accepted by the
-    # owner 2026-11-22 for the engine's 99737 (f32 97663 by 0.299 logit, 3.02 ulp - the row the c16 list accepts).
-    if(b STREQUAL "l0")
-      add_test(NAME prefill_gate_ornith_l0_kv8_test COMMAND prefill_gate_test
-        ${B70_ORNITH_ORACLE_DIR} ${B70_ORNITH_PROMPTS_DIR} ${B70_ORNITH_SNAPSHOT} --judge=${_judge}
-        --accept=cjk:15=99737 prose,code,cjk 0 l0 0)
-      set_tests_properties(prefill_gate_ornith_l0_kv8_test PROPERTIES LABELS "checkpoint;golden;prefill;ornith;kv8"
-        SKIP_RETURN_CODE 77 TIMEOUT 3600 ENVIRONMENT "B70_KV_CACHE=int8")
-    endif()
-    # l0-int8 on a MoE model is opt-in and its accuracy gates are diagnostic
-    # (the tests print their verdicts and do not fail on them); prefill_gate's quantisation-aware judge (pfi8: a miss
-    # there is a kernel error, not an accuracy loss) still gates.
-    if(b STREQUAL "l0-int8")
-      set_property(TEST prefill_split_ornith_${b}_test ornith_prefill_${b}_test APPEND PROPERTY LABELS diagnostic)
-    endif()
-  endforeach()
-  # the prompt pass with the mixer linears held in bf16 bitwise the pass that unpacks them, at the
-  # chunk caps 2048 and 4096; the scratch grows by the plan's dense_slab_bytes.
-  add_executable(prefill_dense_bf16_test prefill/prefill_dense_bf16_test.cc)
-  target_include_directories(prefill_dense_bf16_test PRIVATE ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/golden)
-  target_link_libraries(prefill_dense_bf16_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
-  add_dependencies(prefill_dense_bf16_test ${B70_ORNITH_PREFILL_KERNELS})
-  add_test(NAME prefill_dense_bf16_ornith_test COMMAND prefill_dense_bf16_test ${B70_ORNITH_SNAPSHOT}
-    ${B70_ORNITH_PROMPTS_DIR})
-  add_test(NAME prefill_dense_bf16_ornith_cap4096_test COMMAND prefill_dense_bf16_test ${B70_ORNITH_SNAPSHOT}
-    ${B70_ORNITH_PROMPTS_DIR} --chunk-cap 4096)
-  set_tests_properties(prefill_dense_bf16_ornith_test prefill_dense_bf16_ornith_cap4096_test PROPERTIES
-    LABELS "checkpoint;prefill;ornith" SKIP_RETURN_CODE 77 TIMEOUT 3600)
-
+# pf_gdn_front (the GDN front's conv1d + SiLU and l2norm in one launch) against the two launches it replaces.
+add_executable(gdn_front_test prefill/gdn_front_test.cc)
+target_include_directories(gdn_front_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+                           ${CMAKE_SOURCE_DIR}/tests/kernels)
+target_link_libraries(gdn_front_test PRIVATE b70_l0)
+b70_target_kernel_dir(gdn_front_test)
+add_dependencies(gdn_front_test kernel_pf_gdn_conv kernel_pf_gdn_front_PL)
+add_test(NAME gdn_front_test COMMAND gdn_front_test)
+set_tests_properties(gdn_front_test PROPERTIES LABELS "prefill")
+# the q4m heads' (16 / 2) prompt-pass attention prep with the MTP head's KV out.
+if(B70_MTP AND TARGET pf_attn_prep_kvo_test AND B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES)
+  add_dependencies(pf_attn_prep_kvo_test kernel_pf_attn_prep_q16_Q16KV2 kernel_pf_attn_prep_q16_Q16KV2_KVO)
+  add_test(NAME pf_attn_prep_kvo_q16kv2_test COMMAND pf_attn_prep_kvo_test 16 2)
+  set_tests_properties(pf_attn_prep_kvo_q16kv2_test PROPERTIES LABELS "prefill;mtp")
 endif()
-
-
-
-# ==== Ornith 1.5 35B-A3B served, and its MoE MTP head (label `ornith`) == (begin) ==
-# One delimited block for every Ornith serving registration (the branches in flight beside it edit
-# their own blocks). Host tests first - they run on the Mac - then the
-# card's, which SKIP (77) until the Ornith int4 checkpoint is on the machine.
-#
-# the chat template. Ornith's chat_template.jinja is Qwen3.5's, not Qwen3.8's (no
-# reasoning-effort block; every assistant turn keeps its <think> block): rendered by the
-# engine on six message lists against transformers' render (tools/tokenizer/
-# dump_agnes_template.py with the checkpoint's two template files, vendored at
-# tests/tokenizer/ornith/ - MIT, ornith-ai/Ornith-1.5-35B-A3B at 10fbf86f) ...
-if(B70_TOKENIZER_ENABLED)
-  add_test(NAME template_ornith_test COMMAND template_test ${CMAKE_SOURCE_DIR}/tests/tokenizer
-    ${CMAKE_SOURCE_DIR}/tests/tokenizer/ornith ornith_template_cases.json ornith)
-  set_tests_properties(template_ornith_test PROPERTIES LABELS ornith SKIP_RETURN_CODE 77)
-  # ... and the server over that template (mock engine and tokenizer): the prompt is
-  # transformers' render, Ornith-format tool calls come back as OpenAI tool calls (buffered
-  # and streamed), reasoning splits at </think>.
-  add_executable(ornith_server_test server/ornith_server_test.cc)
-  target_include_directories(ornith_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(ornith_server_test PRIVATE b70_server b70_tokenizer)
-  add_test(NAME ornith_server_test COMMAND ornith_server_test ${CMAKE_SOURCE_DIR}/tests/tokenizer)
-  set_tests_properties(ornith_server_test PROPERTIES LABELS ornith SKIP_RETURN_CODE 77 TIMEOUT 120)
-endif()
-#
-# the MoE MTP head. Host, on the Mac too: the RTN quantiser and the
-# head's MoE layer repacked from a synthetic checkpoint in the published head's naming,
-# the head's byte figures and the memory planner with the head (ornith_mtp_head_test) ...
-add_executable(ornith_mtp_head_test loader/ornith_mtp_head_test.cc)
-target_include_directories(ornith_mtp_head_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(ornith_mtp_head_test PRIVATE b70_loader b70_plan)
-add_test(NAME ornith_mtp_head_test COMMAND ornith_mtp_head_test)
-set_tests_properties(ornith_mtp_head_test PROPERTIES LABELS ornith)
-if(B70_ORNITH AND B70_MTP)
-  add_executable(ornith_mtp_names_test kernels/ornith_mtp_names_test.cc)
-  target_include_directories(ornith_mtp_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(ornith_mtp_names_test PRIVATE b70_model)
-  b70_target_kernel_dir(ornith_mtp_names_test)
-  add_test(NAME ornith_mtp_names_test COMMAND ornith_mtp_names_test)
-  set_tests_properties(ornith_mtp_names_test PROPERTIES LABELS ornith)
-
-  # On the card, no checkpoint: moe.cl at M = 2..4, every row bitwise M = 1's (the verify
-  # lists' MoE block).
-  add_executable(moe_m_test kernels/moe_m_test.cc)
-  target_include_directories(moe_m_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-  target_link_libraries(moe_m_test PRIVATE b70_l0)
-  b70_target_kernel_dir(moe_m_test)
-  add_dependencies(moe_m_test kernel_moe_M1_E256_T8_D2048_I512 kernel_moe_M2_E256_T8_D2048_I512
-    kernel_moe_M3_E256_T8_D2048_I512 kernel_moe_M4_E256_T8_D2048_I512)
-  if(B70_VERIFY_M8)   # the wide lookup verify lists' rows
-    add_dependencies(moe_m_test kernel_moe_M16_E256_T8_D2048_I512 kernel_moe_M32_E256_T8_D2048_I512
-      kernel_moe_M64_E256_T8_D2048_I512 kernel_moe_M16_E256_T8_D2048_I512_U kernel_moe_M32_E256_T8_D2048_I512_U
-      kernel_moe_M4_E256_T8_D2048_I512_U)
-  endif()
-  add_test(NAME moe_m_test COMMAND moe_m_test)
-  set_tests_properties(moe_m_test PROPERTIES LABELS "ornith;mtp" TIMEOUT 900)
-
-  # On the card with the checkpoint (SKIP 77 without it): the lists, M2 bitwise rows
-  # (logits, GDN slots, every layer's routes), M3 greedy --spec mtp == --spec off against a
-  # head-less engine, the head's route row; both lm_head forms. And M1 - the head's draft
-  # logits against tools/oracle/mtp_ref.py's dump on Ornith ($B70_DATA/oracle-out/ornith/mtp-head, spec
-  # Ornith's; SKIP without it) - through own mtp_head_test.
-  if(TARGET mtp_head_test)
-    get_property(_o15e_k DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
-    get_property(_o15e_pf DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill PROPERTY BUILDSYSTEM_TARGETS)
-    add_executable(ornith_mtp_test runtime/ornith_mtp_test.cc)
-    b70_target_kernel_dir(ornith_mtp_test)
-    target_include_directories(ornith_mtp_test PRIVATE ${CMAKE_SOURCE_DIR}/src
-      ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests/golden)
-    target_link_libraries(ornith_mtp_test PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
-    add_dependencies(ornith_mtp_test ${_o15e_k} ${_o15e_pf})
-    add_test(NAME ornith_mtp_test COMMAND ornith_mtp_test ${B70_ORNITH_SNAPSHOT}
-      ${B70_ORNITH_PROMPTS_DIR} int8)
-    add_test(NAME ornith_mtp_bf16head_test COMMAND ornith_mtp_test ${B70_ORNITH_SNAPSHOT}
-      ${B70_ORNITH_PROMPTS_DIR} bf16)
-    add_test(NAME mtp_head_ornith_test COMMAND mtp_head_test ${B70_ORNITH_SNAPSHOT}
-      ${B70_ORNITH_PROMPTS_DIR} ${B70_ORACLE}/ornith/mtp-head/m1
-      ${B70_ORACLE}/ornith/mtp-head)
-    set_tests_properties(ornith_mtp_test ornith_mtp_bf16head_test mtp_head_ornith_test PROPERTIES
-      LABELS "checkpoint;mtp;ornith" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-      TIMEOUT 3600)
-    # M1 judged by the f32 reference of the same rows (tools/oracle/qwen_forced.py
-    # ornith-mtp), the engine missing no more rows than the bf16 reference.
-    set_tests_properties(mtp_head_ornith_test PROPERTIES
-      ENVIRONMENT "B70_MTP_JUDGE=${B70_ORACLE}/ornith/mtp-head-f32/m1")
-    # r16.mtp's f32 judges: the forced contexts of each head form (B70_DUMP_FORCED ->
-    # oracle-forced-dumps/ornith-mtp, f32_refs.sh forced ornith ... [-i8head --lm-head int8]).
-    set_tests_properties(ornith_mtp_test PROPERTIES
-      ENVIRONMENT "B70_FORCED_JUDGE=${B70_ORACLE}/ornith/f32-i8head-forced")
-    set_tests_properties(ornith_mtp_bf16head_test PROPERTIES
-      ENVIRONMENT "B70_FORCED_JUDGE=${B70_ORACLE}/ornith/f32-forced")
-    # the MTP verify and draft lists over the int8 KV cache, by the int8 head's forced judges.
-    add_test(NAME ornith_mtp_kv8_test COMMAND ornith_mtp_test ${B70_ORNITH_SNAPSHOT}
-      ${B70_ORNITH_PROMPTS_DIR} int8)
-    set_tests_properties(ornith_mtp_kv8_test PROPERTIES LABELS "checkpoint;mtp;ornith;kv8" SKIP_RETURN_CODE 77
-      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600
-      ENVIRONMENT "B70_FORCED_JUDGE=${B70_ORACLE}/ornith/f32-i8head-forced;B70_KV_CACHE=int8")
-    # Ornith's sequence slots - pool_test's cases on Ornith (pool_test.cc), with S0 against the
-    # one-request engine; S4 judged by the int8 head's f32 references of the forced contexts.
-    if(TARGET pool_test)
-      add_dependencies(pool_test ${_o15e_k} ${_o15e_pf})
-      # prefill_runs_test on Ornith (B1, B3, B4, B2 inside one class), int8 KV, both prompt passes.
-      if(TARGET prefill_runs_test)
-        foreach(_pr_be l0 l0-int8)
-          add_test(NAME ornith_prefill_runs_${_pr_be}_test COMMAND prefill_runs_test ${B70_ORNITH_SNAPSHOT} --backend ${_pr_be})
-          set_tests_properties(ornith_prefill_runs_${_pr_be}_test PROPERTIES LABELS "checkpoint;mtp;pool;ornith"
-            SKIP_RETURN_CODE 77 ENVIRONMENT "B70_KV_CACHE=int8;B70_FORCED_JUDGE=${B70_ORACLE}/ornith/f32-i8head-forced"
-            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
-        endforeach()
-      endif()
-      add_test(NAME ornith_pool_test COMMAND pool_test ${B70_ORNITH_SNAPSHOT} --one-slot)
-      set_tests_properties(ornith_pool_test PROPERTIES LABELS "checkpoint;mtp;pool;ornith" SKIP_RETURN_CODE 77
-        ENVIRONMENT "B70_FORCED_JUDGE=${B70_ORACLE}/ornith/f32-i8head-forced"
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
-      # the KV page pool's cases on Ornith (pool_test.cc's --pool: P1-P5).
-      add_test(NAME ornith_pool_pages_test COMMAND pool_test ${B70_ORNITH_SNAPSHOT} --pool)
-      set_tests_properties(ornith_pool_pages_test PROPERTIES LABELS "checkpoint;mtp;pool;ornith" SKIP_RETURN_CODE 77
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600)
-      # both over the int8 KV cache (the restore and reset cases included: S2, P2).
-      add_test(NAME ornith_pool_kv8_test COMMAND pool_test ${B70_ORNITH_SNAPSHOT} --one-slot)
-      add_test(NAME ornith_pool_pages_kv8_test COMMAND pool_test ${B70_ORNITH_SNAPSHOT} --pool)
-      set_tests_properties(ornith_pool_kv8_test ornith_pool_pages_kv8_test PROPERTIES
-        LABELS "checkpoint;mtp;pool;ornith;kv8" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 3600
-        ENVIRONMENT "B70_FORCED_JUDGE=${B70_ORACLE}/ornith/f32-i8head-forced;B70_KV_CACHE=int8")
-    endif()
-  endif()
-  # mtp_verify_test's W16 / W32 / W64 cases on Ornith one card - its int8 head, its int8-head forced judges
-  # (W16's rows against the plain steps; W32 / W64 bitwise the 16-row list's rows, no judge).
-  if(TARGET mtp_verify_test AND B70_VERIFY_M8)
-    add_test(NAME mtp_verify_wide_ornith_test COMMAND mtp_verify_test ${B70_ORNITH_SNAPSHOT} 16384 rule wide)
-    set_tests_properties(mtp_verify_wide_ornith_test PROPERTIES LABELS "checkpoint;mtp;ornith" SKIP_RETURN_CODE 77
-      ENVIRONMENT "B70_FORCED_JUDGE=${B70_ORACLE}/ornith/f32-i8head-forced"
-      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 1800)
-    add_test(NAME mtp_verify_deep_ornith_test COMMAND mtp_verify_test ${B70_ORNITH_SNAPSHOT} 16384 rule deep)
-    set_tests_properties(mtp_verify_deep_ornith_test PROPERTIES LABELS "checkpoint;mtp;ornith" SKIP_RETURN_CODE 77
-      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 1800)
-  endif()
-endif()
-# ==== Ornith 1.5 35B-A3B served, and its MoE MTP head (label `ornith`) ==== (end) ====
 
 # The renderer extensions - third_party/minja's b70 patches (third_party/VERSIONS) - each
 # against Jinja2's own render (tools/tokenizer/dump_minja_ext.py).
@@ -2593,8 +2197,7 @@ fi
   b70_serve_reject(cli_reject_serve_missing_snapshot ${B70_NO_MODEL} --port 0
     EXPECT "not a directory and not an <org>/<name> repo id")
   b70_serve_reject(cli_accept_serve_flags ${B70_NO_MODEL} --host 127.0.0.1 --port 8001 --max-len 8192 --max-num-seqs 1
-    --log-requests /nonexistent/log --prefix-cache-gb 0 --prefix-split-last --request-timings --spec mtp --spec-max 2
-    --prefill-backend l0
+    --log-requests /nonexistent/log --prefix-cache-gb 0 --prefix-split-last --spec mtp --spec-max 2 --prefill-backend l0
     --kv-cache bf16 --parallel 1 EXPECT "cannot create directories: Permission denied [/nonexistent/log]")
   b70_serve_reject(cli_accept_serve_flags_draft ${B70_NO_MODEL} --spec dflash --draft-model /nonexistent/drafter
     --prefix-cache-gb auto --parallel auto --max-len auto
@@ -2606,7 +2209,7 @@ out=$("$bin" --help 2>&1) || { echo "cli_serve_help: --help did not exit 0" >&2;
 for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_help: --help does not name $f" >&2; exit 1; }; done
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --pipeline-split --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb
-    --prefix-split-last --request-timings --layers --kv-cache
+    --prefix-split-last --layers --kv-cache
     --prefill-backend --vision --vision-max-pixels --vision-min-pixels)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
@@ -2620,7 +2223,7 @@ endif()
 # `pp` labels the device ones: `ctest -L pp`.
 #
 # Host, no device: the planner (stages, weights by device, the per-device plan, auto split
-# and auto length for Qwen3.8 / Ornith), and b70-decode's
+# and auto length for Qwen3.8), and b70-decode's
 # --parallel flag.
 add_executable(pipeline_plan_test runtime/pipeline_plan_test.cc)
 target_include_directories(pipeline_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -2781,7 +2384,7 @@ if(B70_KV8 AND COMMAND b70_kv8_twin)
   b70_kv8_twin(tp_decode)
 endif()
 
-# Qwen3.8-27B's (or Ornith 1.5's) images in runtime::Engine, one card / pp / tp: M-RoPE positions and injected rows through the
+# Qwen3.8-27B's images in runtime::Engine, one card / pp / tp: M-RoPE positions and injected rows through the
 # prompt pass (cut inside, before and after the image) and the decode lists. SKIP 77 without a card (or two for pp and tp).
 # Operator: ctest -R qwen_media, or the binary with `<checkpoint> one pp tp [--mtp]`.
 add_executable(qwen_media_test runtime/qwen_media_test.cc)
@@ -3054,8 +2657,12 @@ if(TARGET b70-serve AND COMMAND b70_serve_reject)
     EXPECT "--pipeline-split belongs to --parallel pp")
   b70_serve_reject(cli_reject_serve_pp_handoff_removed ${B70_NO_MODEL} --parallel pp --pipeline-handoff copy
     EXPECT "unknown option '--pipeline-handoff'")
-  # --parallel replica is Qwen3.8's and Ornith's - other models by name (their config.json), an unreadable
+  # --parallel replica is Qwen3.8's - other models by name (their config.json), an unreadable
   # checkpoint, the pp override flags; all before the device.
+  b70_serve_reject(cli_reject_serve_dropped_architecture ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_qwen35_moe
+    EXPECT "${B70_DROPPED_REFUSAL}")
+  b70_serve_reject(cli_reject_serve_dropped_name urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ
+    EXPECT "${B70_DROPPED_REFUSAL}")
   b70_serve_reject(cli_reject_serve_replica_kolibri ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1 --parallel replica
     EXPECT "has no replica engine")
   b70_serve_reject(cli_reject_serve_replica_no_model ${B70_NO_MODEL} --parallel replica
@@ -3547,7 +3154,7 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
       endif()
     endforeach()
   endforeach()
-  # and the gemm_sm rows their verify and 16-row lists bind (q4d: Qwen3.8-27B's shapes, q4m: Ornith's, both the sets'
+  # and the gemm_sm rows their verify and 16-row lists bind (q4d: Qwen3.8-27B's shapes, q4m: hidden 2048, both the sets'
   # layout-0 qkv||z and S8 out_proj)
   foreach(_t IN LISTS B70_GEMM_SM_KERNELS)
     if(_t MATCHES "^kernel_gemm_sm(_i8w)?_M(2|3|4|16)_K(5120_N(16384_S1_L0|14336|34816|248320)|6144_N5120_S8|17408_N5120_S4|2048_N(12288_S1_L0|9216|248320)|4096_N2048_S8)_")
@@ -4137,6 +3744,15 @@ if(B70_Q4EXP AND B70_MTP)
   foreach(MM 1 2 3 4)
     list(APPEND B70_Q4EXP_MTP_KERNELS kernel_gdn_step_defer_M${MM}_G1 kernel_gemv_bf16_M${MM}_K2560_N2560
       kernel_q4_mtp_M${MM}_SINGLE)
+    if(MM EQUAL 4)   # the down GEMVs' rows split (kernels::qwen4exp::hc_down_i8_mr)
+      list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_hc_down_i8_M4_N336_KS32_R2 kernel_q4_hc_down_i8_M4_N320_KS32_R2
+        kernel_gdn_step_defer_M4_G1_RUNS4)
+    elseif(NOT MM EQUAL 1)
+      list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_hc_down_i8_M${MM}_N336_KS32 kernel_q4_hc_down_i8_M${MM}_N320_KS32)
+    endif()
+    if(NOT MM EQUAL 1)   # one draft step over several requests: the head's MoE at a row each
+      list(APPEND B70_Q4EXP_MTP_KERNELS kernel_q4_moe_M${MM}_E512_T10_D2560_I640_SHB)
+    endif()
     if(NOT MM EQUAL 1)
       list(APPEND B70_Q4EXP_MTP_KERNELS kernel_gemv_M${MM}_K2560_N16384_S1_L0 kernel_gemv_M${MM}_K2560_N13312_S2_L0
         kernel_gemv_M${MM}_K6144_N2560_S8_L0 kernel_gemv_bf16_M${MM}_K2560_N13312 kernel_gemv_bf16_M${MM}_K2560_N128_C16_S16
@@ -4146,7 +3762,6 @@ if(B70_Q4EXP AND B70_MTP)
         kernel_attn_prep_M${MM}_Q24KV2_S1 kernel_q4_hc_combine_norm_M${MM}_E
         kernel_q4_hc_combine_norm_M${MM}_S8 kernel_q4_hc_combine_norm_M${MM}_Y kernel_q4_hc_combine_norm_M${MM}_Y_NN
         kernel_q4_hc_combine_norm_M${MM}_X kernel_q4_hc_up_mix_M${MM}_I_Q8_B kernel_q4_hc_up_mix_M${MM}_Q8_B
-        kernel_q4_hc_down_i8_M${MM}_N336_KS32 kernel_q4_hc_down_i8_M${MM}_N320_KS32
         kernel_q4_ple_gather_M${MM}_BF16 kernel_q4_ple_gather_M${MM}_BF16_ST kernel_q4_ple_gather_M${MM}_F32
         kernel_q4_qsa_M${MM}_T512_W1024_MR_I4H
         kernel_q4_qsa_attn_M${MM}_T32 kernel_q4_route_M${MM}_E512_T10_N528_L256
@@ -4179,7 +3794,7 @@ if(B70_Q4EXP AND B70_MTP)
   add_test(NAME qwen4exp_mtp_names_test COMMAND qwen4exp_mtp_names_test ${B70_Q4EXP_MTP_KERNELS} --reused ${_q4mtp_reused})
   set_tests_properties(qwen4exp_mtp_names_test PROPERTIES LABELS qwen4exp)
   # the head's attn_prep over the kv heads only, every K / V word against the full grid of the same source at
-  # 24 / 2 (the executable is the MTP block's above when that builds it - Qwen3.8's and Ornith's heads)
+  # 24 / 2 (the executable is the MTP block's above when that builds it - Qwen3.8's and q4m's heads)
   if(NOT TARGET pf_attn_prep_kvo_test)
     add_executable(pf_attn_prep_kvo_test prefill/pf_attn_prep_kvo_test.cc)
     target_include_directories(pf_attn_prep_kvo_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
@@ -4217,7 +3832,7 @@ if(B70_Q4EXP AND B70_MTP)
       kernel_q4_pf_ple_C16 kernel_q4_mtp_M16_SINGLE kernel_q4_hc_combine_norm_M16_E kernel_q4_hc_combine_norm_M16_S8
       kernel_q4_hc_combine_norm_M16_S1 kernel_q4_hc_combine_norm_M16_Y kernel_q4_hc_combine_norm_M16_Y_NN
       kernel_q4_hc_combine_norm_M16_X kernel_q4_hc_up_mix_M16_I_Q8_B kernel_q4_hc_up_mix_M16_Q8_B
-      kernel_q4_hc_down_i8_M16_N336_KS32 kernel_q4_hc_down_i8_M16_N320_KS32 kernel_gemv_bf16_M16_K2560_N128_C16_S16
+      kernel_q4_hc_down_i8_M16_N336_KS32_R2 kernel_q4_hc_down_i8_M16_N320_KS32_R2 kernel_gemv_bf16_M16_K2560_N128_C16_S16
       kernel_gemv_bf16_M16_K2560_N640_C16_S16 kernel_gemv_bf16_M16_K2560_N528_C16_S16 kernel_gemv_bf16_M16_K2560_N12800
       kernel_gemv_bf16_M16_K2560_N2560 kernel_gemv_bf16_M16_K2560_N13312 kernel_gemv_bf16_M16_K2560_N248320 kernel_argmax_stage1_M16 kernel_argmax_stage2_W16
       kernel_gemm_sm_M16_K2560_N16384_S1_L0_mg kernel_gemm_sm_M16_K2560_N13312_S2_L0_mg
@@ -4268,20 +3883,44 @@ if(B70_Q4EXP AND B70_MTP)
     set_tests_properties(qwen4exp_golden_prefill_shape_${set}_pp_test
       PROPERTIES LABELS "checkpoint;golden;qwen4exp;shapes;pp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
     if(B70_TP)
-      foreach(mode pp tp)   # pp writes the rows tp reads: in this order
+      # a dense set (q4d): none - tp refuses it (qwen4exp_tp_mtp_shape_q4d_refused_test below), and pp's run only
+      # writes the rows tp reads
+      set(_tp_modes pp tp)
+      if(set STREQUAL "q4d")
+        set(_tp_modes)
+      endif()
+      foreach(mode ${_tp_modes})   # pp writes the rows tp reads: in this order
         add_test(NAME qwen4exp_tp_shape_${set}_${mode}_test COMMAND qwen4exp_tp_test ${_q4x}/ckpt
           ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_${set}_rows.f32 4)
         set_tests_properties(qwen4exp_tp_shape_${set}_${mode}_test
           PROPERTIES LABELS "checkpoint;qwen4exp;shapes;tp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
       endforeach()
-      # the MTP head under tp: plain writes the ids mtp reads (in this order); wide the 16-row verify list
-      foreach(mode plain mtp wide)
+      # the MTP head under tp: plain writes the ids mtp reads (in this order); wide the 16-row verify list (none at
+      # q4m's widths: the engine leaves it off there, qwen4exp_tp_engine.cc). A dense set (q4d): tp refuses it at
+      # the build (a dense card down is split-K 2 where the crossing folds 4) - the refusal is the check, through
+      # cmake -E env so the abort that ends it does not fail the test
+      set(_tpm_modes plain mtp wide)
+      if(set STREQUAL "q4m")
+        set(_tpm_modes plain mtp)
+      elseif(set STREQUAL "q4d")
+        set(_tpm_modes)
+        add_test(NAME qwen4exp_tp_mtp_shape_q4d_refused_test COMMAND ${CMAKE_COMMAND} -E env
+          $<TARGET_FILE:qwen4exp_tp_mtp_test> ${_q4x}/ckpt ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids plain
+          ${CMAKE_BINARY_DIR}/qwen4exp_tp_mtp_q4d_ids.u32 0)
+        set_tests_properties(qwen4exp_tp_mtp_shape_q4d_refused_test PROPERTIES
+          PASS_REGULAR_EXPRESSION "tensor parallel runs a MoE int4 export" LABELS "checkpoint;qwen4exp;shapes;tp"
+          SKIP_RETURN_CODE 77 TIMEOUT 3600)
+      endif()
+      foreach(mode ${_tpm_modes})
         add_test(NAME qwen4exp_tp_mtp_shape_${set}_${mode}_test COMMAND qwen4exp_tp_mtp_test ${_q4x}/ckpt
           ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_mtp_${set}_ids.u32 0)
         set_tests_properties(qwen4exp_tp_mtp_shape_${set}_${mode}_test
           PROPERTIES LABELS "checkpoint;qwen4exp;shapes;tp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
       endforeach()
-      set_tests_properties(qwen4exp_tp_mtp_shape_${set}_mtp_test PROPERTIES DEPENDS qwen4exp_tp_mtp_shape_${set}_plain_test)
+      if(_tpm_modes)
+        set_tests_properties(qwen4exp_tp_mtp_shape_${set}_mtp_test PROPERTIES DEPENDS
+          qwen4exp_tp_mtp_shape_${set}_plain_test)
+      endif()
     endif()
   endforeach()
   # several requests on the KV page pool (the ours synthetic, the MTP head): a lone request bitwise the one-request
@@ -4324,6 +3963,11 @@ if(B70_Q4EXP AND B70_MTP)
       set_tests_properties(qwen4exp_pool_one_${kv}_${form}_test PROPERTIES LABELS "checkpoint;qwen4exp"
         SKIP_RETURN_CODE 77 TIMEOUT 3600)
     endforeach()
+    # pp: two passes a call, walked as a pair
+    add_test(NAME qwen4exp_pool_pp2_${kv}_pass_test COMMAND qwen4exp_pool_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
+      ${_q4m_ids} pp2 ${_kv_arg} pass)
+    set_tests_properties(qwen4exp_pool_pp2_${kv}_pass_test PROPERTIES LABELS "checkpoint;qwen4exp"
+      SKIP_RETURN_CODE 77 TIMEOUT 3600)
   endforeach()
   # the expert tier on the ours synthetic (tests/runtime/qwen4exp_tier_test.cc): O0 / O1 - the
   # direct form against the table at all / none / random:0.5:7 / adversarial, prefill, decode and verify at M = 2..4,
@@ -4365,6 +4009,38 @@ if(B70_Q4EXP AND B70_MTP)
     add_test(NAME qwen4exp_moe_union_test COMMAND qwen4exp_moe_union_test)
     set_tests_properties(qwen4exp_moe_union_test PROPERTIES LABELS qwen4exp SKIP_RETURN_CODE 77 TIMEOUT 1800)
   endif()
+  # The union MoE with its schedule (the 8- and 16-row lists' _U_PL, one card and a tp card, the several-request
+  # list's _PLR): the 5..8-row lists' rows bitwise the 16-row list's; --ref <kernel dir> [--time] against another
+  # build's binaries. Flash-Next's and, where built, q4m's. Needs a B70, no checkpoint.
+  if(B70_TP AND B70_MTP AND B70_VERIFY_M8)
+    add_executable(qwen4exp_moe_plan_test kernels/qwen4exp_moe_plan_test.cc)
+    target_include_directories(qwen4exp_moe_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+    target_link_libraries(qwen4exp_moe_plan_test PRIVATE b70_l0)
+    b70_target_kernel_dir(qwen4exp_moe_plan_test)
+    foreach(_set flash-next q4m)
+      if(_set STREQUAL "flash-next")
+        set(_w E512_T10_D2560)
+        set(_i 640)
+        set(_ti 320)
+      elseif("q4m" IN_LIST B70_Q4_SHAPES)
+        set(_w E256_T8_D2048)
+        set(_i 512)
+        set(_ti 256)
+      else()
+        continue()
+      endif()
+      foreach(MM 5 6 7 8 16)
+        foreach(F "" _TBL)
+          add_dependencies(qwen4exp_moe_plan_test kernel_q4_moe_M${MM}_${_w}_I${_i}_SH4${F}_U_PL
+                           kernel_q4_moe_M${MM}_${_w}_I${_ti}_SH4${F}_U_PL)
+        endforeach()
+      endforeach()
+      add_dependencies(qwen4exp_moe_plan_test kernel_q4_moe_M16_${_w}_I${_i}_SH4_U_PLR
+                       kernel_q4_moe_M16_${_w}_I${_i}_SH4_TBL_U_PLR)
+      add_test(NAME qwen4exp_moe_plan_${_set}_test COMMAND qwen4exp_moe_plan_test --set ${_set})
+      set_tests_properties(qwen4exp_moe_plan_${_set}_test PROPERTIES LABELS qwen4exp SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    endforeach()
+  endif()
   # the MTP head under --parallel tp (GPU only; our export, 18 layers): the plain run's
   # greedy ids, then the head's plain steps, loop at K 1..3 and a restored snapshot against them.
   if(B70_TP AND TARGET qwen4exp_tp_prefill_test)
@@ -4403,6 +4079,11 @@ if(B70_Q4EXP AND B70_MTP)
           ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_kv_arg})
         set_tests_properties(qwen4exp_pool_tp_${kv}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
           TIMEOUT 3600)
+        # several requests' prompt pieces in one call of passes in flight (Qwen4ExpTpEngine::prefill_runs)
+        add_test(NAME qwen4exp_pool_tp_${kv}_pass_test COMMAND qwen4exp_pool_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
+          ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_kv_arg} pass)
+        set_tests_properties(qwen4exp_pool_tp_${kv}_pass_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+          SKIP_RETURN_CODE 77 TIMEOUT 3600)
       endforeach()
     endif()
     foreach(mode plain mtp)
@@ -4476,12 +4157,14 @@ if(TARGET b70-serve)
     EXPECT "--pipeline-split belongs to --parallel pp")
   b70_serve_reject(cli_reject_serve_qwen4exp_tokenizer ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4exp-q38tok --layers 4
     EXPECT "Serve a snapshot that ships")
-  b70_serve_reject(cli_reject_serve_layers_other ${CMAKE_CURRENT_SOURCE_DIR}/model/ornith --layers 4
+  b70_serve_reject(cli_reject_serve_layers_other ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_no_architecture --layers 4
     EXPECT "belongs to Qwen3.8-Flash-Next")
   b70_serve_reject(cli_reject_serve_qwen4exp_seqs_replica ${_q4_cfg} --max-num-seqs 9 --parallel replica
     EXPECT "--parallel replica runs at most 8 Qwen3.8-Flash-Next requests (4 a card)")
-  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_five ${_q4_cfg} --max-num-seqs 5 --parallel tp
-    EXPECT "runs at most 4 requests at once")
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_five ${_q4_cfg} --max-num-seqs 9 --parallel tp
+    EXPECT "runs at most 8 requests at once on two cards")
+  b70_serve_reject(cli_reject_serve_qwen4exp_seqs_one ${_q4_cfg} --max-num-seqs 5 --parallel 1
+    EXPECT "runs at most 4 requests at once on one card")
   # --vision: not on Kolibri-1 (no tower), and a named checkpoint that resolves (tests/model/qwen4-moe: Qwen4-35B-A3B's
   # model_type stub)
   b70_serve_reject(cli_reject_serve_vision_kolibri ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1 --vision Qwen/Qwen4-35B-A3B
@@ -4524,7 +4207,7 @@ if(TARGET b70-serve)
     cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
     cli_reject_serve_qwen4exp_vision_on_no_tower cli_reject_serve_vision_max_pixels_off
     cli_reject_serve_vision_kolibri cli_reject_serve_qwen4_moe_vision_missing
-    cli_reject_serve_qwen4exp_seqs_replica cli_reject_serve_qwen4exp_seqs_five
+    cli_reject_serve_qwen4exp_seqs_replica cli_reject_serve_qwen4exp_seqs_five cli_reject_serve_qwen4exp_seqs_one
     cli_reject_serve_qwen4exp_split_alone cli_reject_serve_qwen4exp_tokenizer
     cli_reject_serve_layers_other PROPERTIES LABELS qwen4exp)
 endif()
@@ -4998,7 +4681,7 @@ target_link_libraries(qwen4_moe_dflash_desc_test PRIVATE b70_dflash_loader b70_q
 add_test(NAME qwen4_moe_dflash_desc_test
          COMMAND qwen4_moe_dflash_desc_test ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4_moe_dflash/config.json)
 set_tests_properties(qwen4_moe_dflash_desc_test PROPERTIES LABELS "qwen4exp;dflash")
-if(B70_Q4EXP AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP AND B70_ORNITH)
+if(B70_Q4EXP AND "q4m" IN_LIST B70_Q4_SHAPES AND B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   # every binary the drafter's lists name is compiled (src/kernels/CMakeLists.txt's block). Host only.
   add_executable(qwen4_moe_dflash_names_test kernels/qwen4_moe_dflash_names_test.cc)
   target_include_directories(qwen4_moe_dflash_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -5703,14 +5386,14 @@ if(B70_TOKENIZER_ENABLED)
   set_tests_properties(template_inkling2_test inkling2_tokenizer_test PROPERTIES LABELS inkling SKIP_RETURN_CODE 77)
 endif()
 # The serial server's prompt encode (tok::Tokenizer::encode_extending: the ids of the previous prompt's shared start
-# kept) equals encode on growing, edited, cut and unrelated conversations - Qwen3.8's (and Ornith's renders), Inkling's
+# kept) equals encode on growing, edited, cut and unrelated conversations - Qwen3.8's, Inkling's
 # and Kolibri's tokenizers; each one absent is skipped.
 if(B70_TOKENIZER_ENABLED)
   add_executable(tokenizer_extend_test tokenizer/tokenizer_extend_test.cc)
   target_include_directories(tokenizer_extend_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
   target_link_libraries(tokenizer_extend_test PRIVATE b70_tokenizer)
   add_test(NAME tokenizer_extend_test COMMAND tokenizer_extend_test ${CMAKE_SOURCE_DIR}/tests/tokenizer
-    default=template_ default=ornith_template_ ${B70_INKLING2_TOKENIZER_JSON}=inkling2_template_
+    default=template_ ${B70_INKLING2_TOKENIZER_JSON}=inkling2_template_
     ${B70_KOLIBRI_TOKENIZER_JSON}=kolibri_template_)
   set_tests_properties(tokenizer_extend_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
@@ -5824,7 +5507,7 @@ target_include_directories(qwen4_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/sr
 target_link_libraries(qwen4_vision_plan_test PRIVATE b70_vision_tower b70_l0)
 add_test(NAME qwen4_vision_plan_test COMMAND qwen4_vision_plan_test)
 set_tests_properties(qwen4_vision_plan_test PROPERTIES LABELS vision)
-# the tower's VRAM in Qwen3.8's and Ornith's plans - one card, its slots, replica, pp, tp - host only
+# the tower's VRAM in Qwen3.8's plans - one card, its slots, replica, pp, tp - host only
 add_executable(qwen_vision_plan_test runtime/qwen_vision_plan_test.cc)
 target_include_directories(qwen_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen_vision_plan_test PRIVATE b70_plan b70_vision_tower b70_l0 b70_dflash_plan b70_dflash_loader

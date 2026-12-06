@@ -8,15 +8,21 @@ A general engine cannot hardcode the things this one hardcodes. Specialising to 
 
 ## The other models
 
-Qwen3.8-27B, used for agentic coding, comes first; Qwen3.8-Flash-Next is next in line. Ornith 1.5, Kolibri-1 and
+Qwen3.8-27B, used for agentic coding, comes first; Qwen3.8-Flash-Next is next in line. Kolibri-1 and
 Qwen3.8-Flash-Next (`qwen4_exp`) each have their own engine, specialised the same way. Muse-Glimmer and Agnes 3.0
-Flash were dropped and are not supported.
+Flash were dropped and are not supported. Ornith 1.5 35B-A3B is not supported; 1.4.2 is the last release that runs
+it.
 
 | model | in short |
 |---|---|
-| Ornith 1.5 35B-A3B | 40 layers: 30 GDN (gated delta-net, a linear-attention layer) and 10 full attention; a 256-expert MoE (mixture of experts: a router picks a few expert networks per token) with top-8 routing plus a shared expert; about 3 B parameters active per token |
+| Qwen4-35B-A3B | 40 layers: 30 GDN and 10 QSA sparse-attention layers (16 query and 2 KV heads of 256 in the QSA layers, an indexer of 4 query heads of 128), hidden size 2048; a 256-expert top-8 MoE with experts of width 512 plus a shared expert; 4-stream hyper-connections (low rank 256) whose mixers run in int8; a per-layer n-gram embedding table (PLE, 16 heads of 128) read from the model's drive; an MTP head and the DFlash 2 drafter `RadixArk/Qwen4-35B-A3B-Dflash2`. It is Qwen3.8-Flash-Next's design at a smaller width, and the same `qwen4_exp` engine runs both. The experts and dense weights fit one card (19.5 GB of 32 GB): 262,144 tokens of context in bf16 and 524,288 with the int8 KV cache on one card, 1,048,576 on two (`tp`, `pp`). It runs on one card, `tp`, `pp`, `replica` and with several requests (up to 4 a card, 8 on `replica`); `--max-len auto` keeps every expert on the cards |
 | Qwen3.8-Flash-Next | 12 QSA sparse-attention layers and 36 GDN layers, a 512-expert top-10 MoE, 4-stream hyper-connections and a 51.8 GB n-gram embedding held in host memory. The whole model does not fit two 32 GB cards, so it is served on two cards with part of its routed experts read from host memory. Its chat template is Qwen3.8's byte for byte; its tokenizer is not (the original's split adds `\p{M}`). It reads images through the vision tower Qwen4-35B-A3B uses, with the output width of its own text, 2,560 (see RoPE below) |
+| Inkling 2 Mini | `inkling2_loop`: 24 layers run as 48 visits (layers 6-17 three times, the later passes steered by loop controllers); 20 sliding-window layers (1,024 keys) and 4 full-attention layers without RoPE, which are visited 8 times and hold 32 KiB of KV a position; hidden size 2304, 24 query and 8 KV heads of 128; 128 experts of width 1,152, top 8, in the release's own NVFP4 / MXFP8 codes decoded exactly in the kernels; about 3.4 B parameters active per token; trained context 1,048,576. The attention, gate and output projections run int8 (quantised at load). Its own DSpark drafter ships in the release, and a DFlash 2 drafter beside it. One card, `replica`, `pp` (the full 1M context with the int8 KV cache) and `tp` (one faster session), and several requests |
 | Kolibri-1 | 50 MoE layers (384 experts, top 6, plus a shared expert), 40 of them with sliding-window attention; needs two cards at int4 |
+
+Qwen4-35B-A3B runs its DFlash 2 drafter in every mode it serves in: `tp` verifies up to 7 drafts a round, and several
+requests on a card share one batched draft and one 16-row verify (`--spec auto` takes it on one card and `replica`).
+Its prompt is built by the release's own chat encoder in code, not a Jinja template, with a reasoning effort per request.
 
 What each model runs, and with which flags, is in [17-running-models.md](17-running-models.md).
 
@@ -170,7 +176,7 @@ RoPE (rotary position embedding) encodes each token's position by rotating pairs
 and video. For text the model expands one position id to every stream, so `apply_interleaved_mrope` copies each
 frequency onto itself, which is plain RoPE. The loader precomputes `cos/sin[max_model_len, 64]` once.
 
-**Images use the three streams** (Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B; the vision tower is
+**Images use the three streams** (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B; the vision tower is
 the same one, only its merger's width follows the model). The text RoPE of all four is the same interleaved mRoPE over
 32 frequencies (`theta 1e7`, `partial_rotary_factor 0.25`): frequency `i` takes its angle from the height stream when
 `i % 3 == 1 and i < 33`, from the width stream when `i % 3 == 2 and i < 30`, and from the time stream otherwise. A text

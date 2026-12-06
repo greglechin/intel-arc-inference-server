@@ -76,7 +76,7 @@ struct PrefillSlot {
 // counted from the run's first row. The caller has uploaded every run's ids into `s.ids` at its row0. The runs are
 // contiguous from row 0 in order, together at most the chunk cap, each slot at most once.
 //
-// The embedding, every linear, norm, residual fold and a MoE model's experts run ONCE over all the pass's rows; each
+// The embedding, every linear, norm and residual fold run ONCE over all the pass's rows; each
 // layer's GDN chain and attention (prep, attention, gate; at int8 its widening) run once a run, one run after the
 // other on the in-order list, on the run's row slice - every per-run kernel is bounded by its run's rows, so a run
 // reads and writes only its own rows and state. A run's results are bitwise its alone chunk's where the pass's width
@@ -111,7 +111,7 @@ void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::L
 
 // pipeline parallel prefill across two B70s: step_chunk restricted to one pipeline
 // stage's layers [st.first, st.last), on the device `cx` / `s` / `m` belong to - `m` a stage
-// model (runtime/pipeline_place.h: its layer_small / moe hold the stage's layers, indexed by
+// model (runtime/pipeline_place.h: its layer_small holds the stage's layers, indexed by
 // layer - first) and the four state buffers the stage's own (PersistentBuffers' stage
 // constructor; `kv` laid out for st.fa layers). For every layer the same launches, arguments
 // and order as step_chunk, so the two stages compute exactly what one card does (P1):
@@ -295,8 +295,7 @@ size_t step_layer_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t
 size_t step_stage_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
                            const PpStage& st, KvCache kv = KvCache::Bf16, uint32_t pos = 0);
 // What the cut adds over one card: the input norm is one fused pf_res_norm on one card, at the cut the
-// fold on stage 0 plus the norm-finish on stage 1 - one launch more; and on a MoE model stage 0's last
-// combine runs without the next layer's norm - one more.
+// fold on stage 0 plus the norm-finish on stage 1 - one launch more.
 size_t step_cut_extra_launches(const model::ModelDesc& d);
 
 }  // namespace runtime::prefill

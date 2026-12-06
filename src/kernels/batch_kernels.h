@@ -34,8 +34,7 @@ inline std::string gdn_step_rows_variant(unsigned M, unsigned gdn_layers, unsign
   return "gdn_step_rows_M" + std::to_string(M) + (gdn_layers == 48 ? std::string() : "_G" + std::to_string(gdn_layers)) +
          gdn_suffix(gdn_k, gdn_v);
 }
-// the DEFERRED row build (BROW_PEND, PEND_SEQ - the shapes kernels::gdn_defer_built names;
-// Ornith's `_G30_GK16V32` too).
+// the DEFERRED row build (BROW_PEND, PEND_SEQ - the shapes kernels::gdn_defer_built names).
 inline std::string gdn_step_rows_defer_variant(unsigned M, unsigned gdn_layers = 48, unsigned gdn_k = kRefGdnKHeads,
                                                unsigned gdn_v = kRefGdnVHeads) {
   return "gdn_step_rows_defer_M" + std::to_string(M) +

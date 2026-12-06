@@ -16,8 +16,7 @@
 //
 // **The split comes from the descriptor.** Layers [0, s) run on device 0 with the
 // embedding; layers [s, layers) on device 1 with the final norm, lm_head and the argmax.
-// Which layers are GDN and which FA, and every byte, are ModelDesc's - so Qwen3.8 (64
-// layers) and Ornith (40) split without code changes.
+// Which layers are GDN and which FA, and every byte, are ModelDesc's.
 //
 // **`--pipeline-split auto` balances BYTES, not layers** (and vLLM's
 // PP = 2 lesson on these cards: an even layer split leaves the lm_head card heavier, and
@@ -67,10 +66,10 @@ size_t pp_stage_launches(const model::ModelDesc& d, const PpStage& st);
 
 // The loaded weights' device bytes by where they go.
 struct PpWeights {
-  std::vector<size_t> layer;   // per layer: its linears, small blocks, MoE blocks
+  std::vector<size_t> layer;   // per layer: its linears, small blocks
   size_t embed = 0;            // device 0: embed_tokens
   size_t head = 0;             // the last device: lm_head and the final norm
-  // the MTP head's weights (its linears, norms, FA block, a MoE head's experts) on
+  // the MTP head's weights (its linears, norms, FA block) on
   // the last device.
   // Not in total() or stage(): pp_plan adds them (and the replicated embedding) under
   // PpExtras::mtp, so every plan without them is unchanged.
@@ -81,8 +80,7 @@ struct PpWeights {
 };
 // From the descriptor, in the device forms loader::load allocates (int4 layout 0: GPTQ
 // words + f16 scales; layout 1: 136-word tiles with inline scales; bf16 a||b padded to
-// 128 columns; the small blocks of loader/small_layout.h; a MoE layer's blocks of
-// loader/moe_layout.h; lm_head in `lm_head`'s form). Qwen3.8 with its bf16 head sums to
+// 128 columns; the small blocks of loader/small_layout.h; lm_head in `lm_head`'s form). Qwen3.8 with its bf16 head sums to
 // the measured load, 18,082,777,088 B. The CLI plans from the LOADED model's allocations
 // instead (runtime::pp_weights(const loader::LoadedModel&), pipeline_place.h) - exact for
 // whatever the checkpoint shipped.
@@ -155,8 +153,7 @@ struct PpExtras {
 };
 // What device `dev` keeps free beside its plan: `reserve`, and on device 0 the vision tower.
 inline size_t pp_reserve(size_t reserve, const PpExtras& x, uint32_t dev) { return reserve + (dev == 0 ? x.vision : 0); }
-// The capacities to plan against when device 0 also runs the vision tower (`--vision`: Qwen3.8-27B's and Ornith 1.5's
-// images): its weights and scratch, `vision_bytes`, come off device 0 - the embedding's device, so one card, pp's first
+// The capacities to plan against when device 0 also runs the vision tower (`--vision`: Qwen3.8-27B's images): its weights and scratch, `vision_bytes`, come off device 0 - the embedding's device, so one card, pp's first
 // card, tp's card 0 and each replica copy's card 0 - and the KV and the prompt scratch share what is left.
 inline std::array<size_t, kPpDevices> less_vision(std::array<size_t, kPpDevices> device_bytes, size_t vision_bytes) {
   device_bytes[0] -= std::min(device_bytes[0], vision_bytes);
@@ -257,7 +254,7 @@ uint32_t pp_max_len_that_fits(const model::ModelDesc& d, uint32_t split, const P
 
 // The prefill chunk cap at an explicit max_len and split: 4096 rows (PrefillScratchDims::kCMax) when both devices'
 // plans hold its scratch, else 2048 (kCDefault); `pf.chunk_cap` is not read. --max-len auto plans its context at 4096
-// instead (b70-serve's pp). Only Qwen3.8 takes it: a MoE model's pp keeps 2048 (Ornith's pp is not timed at 4096).
+// instead (b70-serve's pp).
 uint32_t pp_chunk_cap_that_fits(const model::ModelDesc& d, uint32_t split, uint32_t max_len, const PpWeights& w,
                                 const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, KvCache kv,
                                 const PrefillPath& pf, const PpExtras& x = {});

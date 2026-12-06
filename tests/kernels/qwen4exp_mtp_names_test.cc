@@ -7,7 +7,7 @@
 // binaries, Qwen3.8's argmax_stage1_M<2..4>). Every bound name is built; every binary of that block is bound (nothing
 // dead). Then the launch counts the capture asserts (runtime::qwen4exp::verify_device_launches / draft_launches /
 // mtp_prefill_launches) at 48 layers and the synthetic's 4, one card and two:
-//   verify at M: the decode list at M (779 at 48 layers) + 2 on the PLE layer at M > 1 (q4_pf_ple's three for
+//   verify at M: the decode list at M (791 at 48 layers) + 2 on the PLE layer at M > 1 (q4_pf_ple's three for
 //     q4_ple_block) + the head's KV pass 10 + M on the last device;
 //   a draft step: 27, + 2 when it selects (step 0);
 //   the prefill's head pass a chunk: 1 + 26 (just the _Y_NN when the chunk has no head row: pos 0, one id).
@@ -96,9 +96,9 @@ int main(int argc, char** argv) {
   // The launch counts (derived).
   const model::Qwen4ExpDesc& full = model::qwen4exp();
   const model::Q4Placement one = model::Q4Placement::one(full), two = model::Q4Placement::two(full, 24);
-  CHECK_EQ(rq::decode_launches(full, one), size_t(779));
+  CHECK_EQ(rq::decode_launches(full, one), size_t(791));
   for (uint32_t M = 1; M <= rq::kVerifyRows; ++M) {
-    const size_t want = 779 + (M > 1 ? 2 : 0) + 10 + M;
+    const size_t want = 791 + (M > 1 ? 2 : 0) + 10 + M;
     CHECK_EQ(rq::verify_launches(full, one, M), want);
     // two cards: device 0 holds the PLE layer (+2 at M > 1) and ends with _Y_NN; device 1 the head pass
     CHECK_EQ(rq::verify_device_launches(full, two, 0, M), rq::device_launches(full, two, 0) + (M > 1 ? 2 : 0));
@@ -108,12 +108,12 @@ int main(int argc, char** argv) {
                 rq::verify_device_launches(full, two, 0, M), rq::verify_device_launches(full, two, 1, M));
   }
   const model::Qwen4ExpDesc d4 = rq::truncated(full, 4);
-  CHECK_EQ(rq::decode_launches(d4, model::Q4Placement::one(d4)), size_t(75));
-  CHECK_EQ(rq::verify_launches(d4, model::Q4Placement::one(d4), 1), size_t(75 + 11));
-  CHECK_EQ(rq::verify_launches(d4, model::Q4Placement::one(d4), 4), size_t(75 + 2 + 14));
-  CHECK_EQ(rq::draft_launches(true), size_t(31));
+  CHECK_EQ(rq::decode_launches(d4, model::Q4Placement::one(d4)), size_t(76));
+  CHECK_EQ(rq::verify_launches(d4, model::Q4Placement::one(d4), 1), size_t(76 + 11));
+  CHECK_EQ(rq::verify_launches(d4, model::Q4Placement::one(d4), 4), size_t(76 + 2 + 14));
+  CHECK_EQ(rq::draft_launches(true), size_t(32));
   CHECK_EQ(rq::draft_launches(false), size_t(29));
-  CHECK_EQ(rq::draft_launches(true, true), size_t(30));   // a dense head: its MLP's 3 for the MoE's 4
+  CHECK_EQ(rq::draft_launches(true, true), size_t(31));   // a dense head: its MLP's 3 for the MoE's 4
   CHECK_EQ(rq::mtp_prefill_launches(d4, 0, 1), size_t(1));
   CHECK_EQ(rq::mtp_prefill_launches(d4, 0, 2048), size_t(26));
   CHECK_EQ(rq::mtp_prefill_launches(d4, 2048, 2048), size_t(26));
@@ -121,12 +121,12 @@ int main(int argc, char** argv) {
   CHECK_EQ(rq::mtp_prefill_rows(2048, 7), 7u);
   CHECK_EQ(rq::prefill_chunk_launches(d4, model::Q4Placement::one(d4), 0, 2048, false, true),
            rq::prefill_chunk_launches(d4, model::Q4Placement::one(d4), 0, 2048) + 26);
-  std::printf("--layers 4: decode 75, verify at M = 1 / 4: %zu / %zu; a draft step 31 / 29 (step 0 / later); "
+  std::printf("--layers 4: decode 76, verify at M = 1 / 4: %zu / %zu; a draft step 32 / 29 (step 0 / later); "
               "the prefill's head pass 26 a chunk\n", rq::verify_launches(d4, model::Q4Placement::one(d4), 1),
               rq::verify_launches(d4, model::Q4Placement::one(d4), 4));
   // an iteration at K drafts: K draft steps + the verify at M = K + 1 (K = 3 at 48 layers, one card, flash)
   const size_t it3 = rq::draft_launches(true) + 2 * rq::draft_launches(false) + rq::verify_launches(full, one, 4);
-  std::printf("an iteration at K = 3 (48 layers, one card): %zu launches for up to 4 tokens (plain: 779 a token)\n", it3);
+  std::printf("an iteration at K = 3 (48 layers, one card): %zu launches for up to 4 tokens (plain: 791 a token)\n", it3);
   std::puts("qwen4exp_mtp_names_test OK");
   return 0;
 }

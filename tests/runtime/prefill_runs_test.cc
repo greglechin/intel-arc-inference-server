@@ -19,7 +19,6 @@
 //       bitwise its alone prefill at the same cuts.
 //   B5  a run ending at a block end (2,048) beside a run of 1,536: its slot's snapshot (state and KV) restored into
 //       another slot continues (a 500-id run and its head) bitwise as the alone prefill of the same cuts.
-// A MoE model (Ornith: 2,048-row chunks only) runs B2 as two runs of 512 into 1,024 (one class) on the first engine.
 // Without a proposer every pass's launches are step_pass_launches' (and the ending runs' head norms).
 #include <algorithm>
 #include <cstdint>
@@ -398,14 +397,12 @@ int main(int argc, char** argv) {
   const std::vector<std::vector<uint32_t>> prompts = {cut(long32k, 0, 4000), cut(code, 0, 4000), cut(prose, 0, 4000),
                                                       cut(lng, 0, 4000)};
   l0::Context ctx(0);
-  const std::string tag = std::string(o.snap.find("Ornith") != std::string::npos ? "ornith_prefill_runs_" : "prefill_runs_") + runtime::kv_cache_name(runtime::default_kv_cache()) + "_" +
+  const std::string tag = std::string("prefill_runs_") + runtime::kv_cache_name(runtime::default_kv_cache()) + "_" +
                           runtime::prefill_backend_name(o.backend) +
                           (!o.dsnap.empty() ? "_dflash" : o.mtp ? "" : "_nomtp");
   bool ok = true;
-  bool moe = false;
   {
     Rig r(ctx, o, 2048);
-    moe = r.e->model().desc->is_moe();
     ok &= b1(r, code);
     std::vector<std::vector<uint32_t>> short4, short2;
     for (uint32_t q = 0; q < 4; ++q) short4.push_back(cut(prompts[q], 0, 900));
@@ -413,10 +410,8 @@ int main(int argc, char** argv) {
     ok &= b3(r, short4, 128, tag + "_4x128");
     ok &= b3(r, short2, 512, tag + "_2x512");
     ok &= b4(r, prompts);
-    // a MoE model plans 2,048-row chunks only: B2 inside one class there (pf_gemm_small, fp32 qkv||z partials)
-    if (moe) ok &= b2(r, prompts, 2, 512);
   }
-  if (!moe) {
+  {
     Rig r(ctx, o, 4096);
     ok &= b2(r, prompts, 2, 1536);
     ok &= b2(r, prompts, 3, 1280);

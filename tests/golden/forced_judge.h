@@ -1,8 +1,8 @@
 #pragma once
 // The f32 judges of the gates f32_oracle.sh's three golden prompts do not cover: a
 // test's engine run is the reference context - a prompt and the ids every compared row is teacher-forced on - and
-// the f32 reference is run on exactly that context afterwards, on the CPU (tools/oracle/qwen_forced.py
-// forced <model> <dir>: ornith_ref.py run --lean --force).
+// the f32 reference is run on exactly that context afterwards, on the CPU (the model's reference script, teacher-forced
+// on the dumped ids, --lean).
 //
 //   B70_DUMP_FORCED=<dir>    the test writes <dir>/<key>.prompt.ids and <key>.force.ids for every context it
 //                            would judge (the engine is deterministic: a second run is the same context)
@@ -11,7 +11,7 @@
 //   B70_FORCED_BF16=<dir>    the bf16 twin of each judge (f32_refs.sh forced ... with DTYPE=bf16 --gemm f32): the
 //                            plain bf16 reference on the same context.  with it, an engine
 //                            path passes when the judge rejects no more of its ids than of the twin's argmax (the
-//                            Ornith R2 principle, 2026-10-28) - rank-1/2 misses a few ulp below the f32 top are what
+//                            2026-10-28 ruling) - rank-1/2 misses a few ulp below the f32 top are what
 //                            bf16 arithmetic does, and the twin measures how many of them this context has.
 //                            Round 2 of the same day: more misses than the twin still pass by the near-miss
 //                            rule (NearMiss, below) - each extra one a near-tie, the path's logits as close.
@@ -193,13 +193,13 @@ struct CosRows {
 //   1. every EXTRA miss - a row where the judge rejects the path's id but accepts the twin's - is a near-tie: the
 //      id at most kNearMissUlp bf16 ulp (golden_common.h bf16_ulp_at, of the f32 top) below the judge's top. The
 //      judge's own rule calls one ulp a tie; the extra misses measured on 2026-10-30/31 sat 1.8 - 6.2 ulp below it
-//      (Ornith prefix l0 a / e: 6.24, 5.36, 3.05), and the
+//      (a 35B-A3B MoE's prefix gates: 6.24, 5.36, 3.05), and the
 //      bf16 twins' OWN misses on the same contexts 3.1 - 8.6 ulp - what bf16 arithmetic alone does there.
 //   2. the path's logits rows are no further from the judge's than the twin's are: the cosine distance (1 - cos)
 //      of its median row at most kCosSlack times the twin's (the min row's ratio is printed, not judged: one
 //      confident row's logit tail moved it alone, prose-4096 row 46, owner 2026-11-27). kCosSlack is the "tiny
 //      tolerance": the engine's UNCACHED paths measured up to 1.53x the twin's distance on the same
-//      contexts (Ornith prefix l0 e: cold median 0.999249 vs the twin's 0.999545) - two bf16 implementations of
+//      contexts (a 35B-A3B MoE's prefix gate: cold median 0.999249 vs the twin's 0.999545) - two bf16 implementations of
 //      one model whose rounding points differ - so 2 is that spread, not room for a defect (a wrong row or a lost
 //      state moves the distance by orders of magnitude).
 // Every number is printed: each miss with its margin, both counts, both cosines and their distance ratios.

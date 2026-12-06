@@ -25,7 +25,7 @@ change per token (position, current token, active row count) live in a control b
 read and the sampler writes. So the host's work per token is waiting on the fence and reading the answer
 ([04-architecture.md](04-architecture.md)).
 
-A request's rotary positions come from its index, except for the images of Qwen3.8-27B, Ornith 1.5,
+A request's rotary positions come from its index, except for the images of Qwen3.8-27B,
 Qwen3.8-Flash-Next and Qwen4-35B-A3B: their target binaries are the `_MR` twins, which read a token's three positions
 (the prompt pass from a table the host writes beside each chunk's ids, a decode list from the index plus
 `Control::rope_shift`, a row list from the index plus its row's `BatchRow::shift`; [12-kernels.md](12-kernels.md)). The
@@ -109,8 +109,10 @@ per row.
 Every wait has a time limit. A half that does not arrive in time fails the step with a message naming what is missing,
 and every later step throws until the engine is reset.
 
-Tensor parallel has no slots and serves one request at a time; `--max-num-seqs` above 1 means replica. Tensor parallel
-with slots was tried and ruled out, because replica is faster at 2 to 4 requests with MTP.
+With `--max-num-seqs` above 1 (up to 8, or 4 beside the DFlash drafter) `tp` keeps one model copy on the two cards and
+puts the requests on one KV page pool split by heads over them; their rows run in one row step of at most 8 rows, as
+on one card. `replica` stays the default for N above 1: `tp` has about twice its KV room, `replica` is faster at 2 to
+4 requests with MTP.
 
 Prefill cuts the prompt into chunks and takes them in pairs. Each card walks both chunks layer by layer, alternating,
 so that while chunk A's half crosses to the other card on the copy engine, the compute engine runs chunk B's unit. Each
@@ -123,6 +125,37 @@ sampler. One token is one replay of each card's list, submitted back to back; th
 peer write, and after the fence the host mirrors card 1's control block into card 0's. Decode speed is about one
 card's, since the cards take turns; the gain is memory, for models too big for one card. Prefill is a chunk pipeline:
 card 0 runs a chunk's first layers and hands its rows to card 1 while starting on the next chunk.
+
+### The other models' steps
+
+Qwen3.8-27B is the model the rest of this document measures. The others run the same way, one captured list per step
+and a control block the kernels read, with different layers in it.
+
+**Qwen4-35B-A3B and Qwen3.8-Flash-Next** (one engine, two widths). The residual is 4 hyper-connection streams, so
+every layer's attention side and MLP side is a gated residual of three launches (a combine and norm, the down and
+inject GEMV, the up mix), with no norms of their own; the combine of one block is folded into the next block's.
+A delta-net layer is the `qkv || z` GEMV, the `a || b` GEMV, `gdn_step`, the gated head and `out_proj`. A sparse-attention
+layer is the `q || gate || k || v` GEMV, the indexer's GEMV, the attention prep, a select that picks the blocks of the
+compressed keys each query reads (two launches when the context is deep), the attention and its reduce, and `o_proj`.
+Every layer's MLP is the router GEMV, a route launch that writes the top-k expert ids on the device, and the experts'
+gate-up and down GEMVs, which read those ids: no host work between the router and the experts. One delta-net layer
+(the per-layer embedding's) also runs the n-gram gather, the key and value GEMV and the embedding block. The step ends
+with the final mixer, `lm_head` and two argmax stages.
+
+The speculative lists are this step at more rows. The MTP head verifies at M = 1 to 4 rows; the DFlash 2 drafter's
+blocks verify in 8-row lists (4 to 7 drafts, on one card, `pp` and `tp`), and a long prompt-lookup run in a 16-row list.
+The delta-net step of a verify list defers its state update, so a rejected row leaves nothing behind. With several
+requests on a card each request has its own state, lists and drafter session, and a step of several requests is one
+batched draft of their blocks and one verify list over their rows: 16 rows, 8 each at two requests and 4 each at three
+or four. Under `tp` each card runs its half of every layer (half the heads, half of every expert), and the cards add
+their halves over the peer-to-peer protocol of [04-architecture.md](04-architecture.md); under `pp` card 0 hands the
+residual's four streams to card 1.
+
+**Inkling 2 Mini.** A step walks 48 visits: layers 6 to 17 run three times, with a controller between passes, and the
+sliding-window visits (1,024 keys) read a ring instead of the whole cache, so only the 8 full-attention visits grow with
+the context. Its verify lists hold up to 8 rows for one request, and 16 rows in one step of several requests. Under
+`tp` each visit's heads and each expert's width are split between the cards (two all-reduces a visit); under `pp` visits
+0 to 23 run on card 0 and 24 to 47 on card 1.
 
 ## Part 2: the first one-card decode profile
 

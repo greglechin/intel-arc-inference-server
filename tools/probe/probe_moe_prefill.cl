@@ -1,4 +1,4 @@
-// probe_moe_prefill.cl - PROBE kernels of Ornith MoE prefill: the grouped expert GEMM read
+// probe_moe_prefill.cl - PROBE kernels of the MoE prefill: the grouped expert GEMM read
 // straight from the int4 layout-1 expert blocks (no per-chunk bf16 weight pass). No runtime path binds them; the
 // probe's control runs the production binaries (pf_moe_dequant_* + pf_moe_gemm), which is what makes the memcmp a
 // gate. One source, the form by define:

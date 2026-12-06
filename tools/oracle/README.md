@@ -38,7 +38,6 @@ reference ran in vLLM XPU images (`vllm-xpu-env-next-p314-t216-vxkp0` from 2026-
 | `dump_taps.py` | The Qwen3.8 bf16 target (layer-streamed, as `kv_int8_probe.py run` builds it) over [prompt + recorded greedy continuation]; per source the residual after the drafter's tap layers (5, 19, 33, 47, 61), the greedy next ids and the top-64 logits. `test_dump_taps.py`: the check that tap i = layer i's OUTPUT, on a tiny checkpoint. "The DFlash P0" below. |
 | `dflash_accept.py` | Teacher-forced acceptance of the DFlash 2 drafter on those dumps, K = 1..7, arms bf16 / int8 RTN / int8 + int8 head / W4A16; batched over anchors. `test_dflash_accept.py`: the batch against `dflash_ref.draft_block`. |
 | `dflash_p0.sh` | The two above on the Mac in a 28 GB container, resumable, refusing to start beside the int8 KV repeat; `DRY_RUN=1` plans only. |
-| `ornith_ref.py` | Ornith 1.5 35B-A3B from its **int4** checkpoint - transformers' `Qwen3_5MoeForCausalLM`, layer-streamed, the routed experts dequantised on demand; `run` (golden file + every layer's router / shared-gate logits and routes, and with `--mtp-out` the MoE MTP head's M1 reference), `facts` (the checkpoint facts the reference rests on). `test_ornith_ref.py` checks it on tiny random weights; `ornith_golden.sh` is the Mac run. "The Ornith reference" below. |
 | `kolibri_ref.py` | The Kolibri-1 reference - layer at a time, bf16 or int4 GPTQ by name (sandwich norms, RoPE sliding / NoPE full layers, window 513 incl. the query, fp32 router on logit + expert_bias with sigmoid weights, ungated shared expert, fp32 head); `run`, `ppl`, `hfcheck`, `facts`, layer-major `run_batch` (the quantisation script's coverage and eval). `test_kolibri_ref.py` (KL0, 21 tests): the transformers port == it bitwise. |
 | `qwen4exp_ref.py` | The Qwen4 family's CPU reference - Qwen3.8-Flash-Next (`qwen4_exp`), Qwen4-MoE (`qwen4_moe`) and the dense Qwen4 (`qwen4`: no PLE, a SwiGLU MLP) - the family's own `...ForCausalLM` from transformers **5.26** (the first release with Qwen4; refused on another release line - it runs on the quantize scripts' venv, the oracle image carries 5.24), layer-streamed, the QSA indexer's block keys cached (bitwise transformers' per-query recomputation), the PLE table by mmap (bf16 shards or the int8 PLE file), routed experts lazy in every form (fused bf16, int4 g64, per-expert); `run` (golden layout), `ppl`, `hfcheck`, `image` (a chat request with images: the vision tower's features in the pad rows, transformers' 3-axis positions, each answer token's top 5 logits; bitwise transformers' own conditional model on the tiny model), `trace` (the offload routing traces), `facts`; `expected_names`, `PleTable`, the restated ops the engine-side tools import. `test_qwen4exp_ref.py` (F1, bitwise on the tiny model). "The Qwen3.8-Flash-Next reference" below. |
 | `device.py` | The fp32 references on a GPU (`--device xpu` of `qwen4exp_ref.py forced`, `inkling_ref.py forced`, `qwen_forced.py run`): fp32 matmul precision "highest" and oneDNN's fp32 mode "ieee" (no TF32 / bf16), checked by one K = 4096 product against float64 (B70: 9e-7 to 3e-6 relative; refused above 3e-5); 4 host threads, no CPU lock. The forced commands run every context of a set layer-major (each layer's int4 / NVFP4 weights cross PCIe once and are dequantised on the card, only routed experts read) with the continuation teacher-forced in the pass. Measured 2026-12-04 on one B70: Flash-Next 48 layers, 6 contexts (13,174 ids) in 373 s against 27,376 s on 16-22 CPU threads; Inkling 13 contexts in 163 s against ~22.7 h. |
@@ -105,7 +104,7 @@ repeated `--prompt`/`--out` pairs would save ~4 minutes per full re-run; it was
 not worth touching the numerics path for.
 
 **Outputs live outside the tree**, one directory a set: `$B70_DATA/oracle-out/<model>/<set>/` (`qwen38/golden`,
-`qwen38/f32-i8head-forced`, `ornith/f32-forced`, `flash-next/a4-ours`, ...) - hundreds of MB per prompt.
+`qwen38/f32-i8head-forced`, `flash-next/a4-ours`, ...) - hundreds of MB per prompt.
 `$B70_DATA/oracle-out/README.md` on the machine lists every set: what it is, the script and mode that made it, the
 tests that read it, its date and size. A job's work in progress sits beside its set as `<set>.partial/` and is moved
 into place when complete. `run_in_container.sh` mounts `$B70_DATA/oracle-out` at its own path, so container commands
@@ -400,8 +399,8 @@ out = d.draft_block(anchor_id, p, K, ctx, temperature=0.0)  # out.ids, cand_ids,
   < p are read. `1 <= K <= block_size - 1`.
 - **Sampling** (temperature > 0 needs a seed): Gumbel-max keyed like vLLM by (seed, P - 1 + 2^30,
   token id); `q` is softmax(scores / T) on the row's 16 candidates (DFlash 2) or over the head (v1).
-- **Ornith's DFlash (v1)** resolves to 5 *causal* sliding layers + 1 non-causal full layer: vLLM's
-  rule when a config has `layer_types` and no `is_causal` (`_dflash_layer_causal`).
+- **A DFlash v1 config** with `layer_types` and no `is_causal` resolves to *causal* sliding layers and
+  non-causal full layers: vLLM's rule (`_dflash_layer_causal`).
 
 The tests take ~10 s; the last one loads `z-lab/Qwen3.8-27B-DFlash2` (+ `syvai/...-W4A16`) and the
 `Qwen/Qwen3.8-27B` embedding / head from the HF cache (~16 GB RSS, estimated: not yet run) and prints SKIP when they are not
@@ -460,40 +459,6 @@ docker run --rm --memory 6g -v "$PWD":/ws -w /ws agnes-ref-img:latest python3 to
 docker run --rm --memory 6g -v "$PWD":/ws -w /ws agnes-ref-img:latest python3 tools/oracle/test_dflash_accept.py
 ```
 
-### The Ornith reference (from the int4 checkpoint, 2026-10-06)
-
-`ornith_ref.py` runs transformers 5.24's own `Qwen3_5MoeForCausalLM` (eager attention, the
-`grouped_mm` experts implementation unless `--experts eager`, bf16 - the checkpoint's top-level
-`dtype: float16` is AutoRound's export label; its text config and every unquantised tensor are
-bf16) on `urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ` dequantised by `dequant.py`'s rule
-(stream.py's C++ `dequant_t`), so the engine - which loads the same int4 weights - can match it
-token for token. Layer-streamed (`stream.attach`); the per-expert GPTQ
-tensors are stacked into the class's 3D `gate_up_proj` (gate rows first) / `down_proj` only for
-the experts a forward routes to, in one buffer pair shared by all layers - bitwise the fully
-materialised model (`test_ornith_ref.py`, both experts implementations), and a decode step
-dequantises 9 experts per layer instead of 257.
-
-Outputs: `$B70_DATA/oracle-out/ornith/golden/<p>.golden.safetensors` - dump.py's tensors plus `router_logits.L*`
-bf16 [T + gen, 256], `shared_gate_logits.L*` [T + gen, 1] (what ornith_decode_test's R2 reads),
-`route.{ids,w,gap}.L*` (the reference's top-8, their weights, p8 - p9; the log prints the gap
-distribution for R2's tolerance) - and `$B70_DATA/oracle-out/ornith/mtp-head/m1/<p>.mtp.safetensors` +
-`<p>.cont256.ids` (mtp_head_ornith_test's M1: the head on this run's post-norm hidden, its 257
-experts RTN-quantised exactly as loader/rtn.h does at load; `--mtp-experts bf16` for the shipped
-weights). The committed `tests/golden/prompts/{prose,code,cjk}.ids` are this checkpoint's
-tokenisation too (checked).
-
-Tests (tiny random weights, ~1 min; run 2026-10-06, all pass):
-
-```bash
-# from the repo (or worktree) root on the Mac
-docker run --rm --cpus 2 --memory 6g -v "$PWD":/ws -w /ws -e HF_HOME=/tmp/hf \
-  -e TORCH_EXTENSIONS_DIR=/tmp/torch_ext agnes-ref-img:latest python3 tools/oracle/test_ornith_ref.py
-```
-
-The real run - download first (it needs the disk, RAM and time of a full int4 checkpoint), then
-`tools/oracle/ornith_golden.sh` (detached, resumable, 28 GB cap, `facts` first) and
-`tools/oracle/ornith_golden.sh --status`.
-
 ### The Qwen3.8-Flash-Next reference (2026-10-09)
 
 `qwen4exp_ref.py` runs **transformers 5.24**'s own `Qwen4ExpForCausalLM` (it refuses any
@@ -502,7 +467,7 @@ layer-streamed (`stream.attach`) on any of the forms: the original's fused bf16 
 expert), our per-expert int4 g64 (`stream.dequant_t`: `bf16(float(q - 8) x float(scale))`,
 qzeros checked to be 0x77777777), the tiny model's per-expert fp32. Both name forms are read
 (`model.language_model.*` and the tiny's `model.layers.*`); `mtp.*` and `model.visual.*` are not part of it.
-Three pieces Ornith did not need:
+Three pieces a plain layer-streamed reference does not need:
 
 - **the PLE table is never materialised** (102.4 GB): `ngram_embedding` is replaced by `PleLookup`, 16 rows
   a token by numpy memmap from the shards, or from the int8 PLE file (`--ple int8:<dir>`: per head
@@ -645,18 +610,15 @@ docker run --rm --memory 8g --cpus 4 -v "$B70_DATA/oracle-out:$B70_DATA/oracle-o
 `tools/toolcall/oracle_generate.py --batch N|auto --resident none|auto` (what
 `tools/toolcall/a4_ref.sh` runs by default since branch `a4-ref-batched`: `BATCH=auto
 RESIDENT=auto`; `BATCH=1 RESIDENT=none` is the old run, byte for byte the old code path) for the
-MoE references, Ornith (`ornith_ref.layer_major`) and Kolibri (`KolibriRef.forward_many`):
+MoE references, Kolibri (`KolibriRef.forward_many`) and Flash-Next (`qwen4exp_ref.layer_major`):
 
 - **Layer-major, each sequence alone.** Up to N scenarios are in flight; a pass takes every one
   through decoder layer 0, then every one through layer 1, ... - each layer's weights read (and
-  dequantised) once for the pass: stream.py's hold mode keeps an Ornith layer materialised until
+  dequantised) once for the pass: stream.py's hold mode keeps a layer materialised until
   every sequence has run it, `LazyExperts` fills each routed expert once per layer pass,
   Kolibri's `LayerWeights` (dense part and expert cache) are shared by the pass. Nothing else is
   shared: each sequence runs the sequential path's own calls on its own `[1, T]` tensors and its
-  own cache (Ornith: what `Qwen3_5MoeTextModel.forward` does before its layer loop - embed,
-  positions from the cache length, the two masks, rotary - restated with the module's own
-  functions, then each `Qwen3_5MoeDecoderLayer` with the arguments that loop passes; Kolibri:
-  `forward()` split at its layer loop, one `decoder_layer` body for both). No op ever sees two
+  own cache (Kolibri: `forward()` split at its layer loop, one `decoder_layer` body for both). No op ever sees two
   sequences - no padding, no concatenated rows, no batch-shaped GEMM - so a row's bits cannot
   depend on what else is in the batch, ragged prompts and positions are free, and the head runs
   over every row exactly as `forward()` runs it (the last row is kept). A sequence that ends
@@ -671,56 +633,21 @@ MoE references, Ornith (`ornith_ref.layer_major`) and Kolibri (`KolibriRef.forwa
   cap (the cgroup's, i.e. MEM), the base (embed + head, the streamed layer and its prefetch, the
   expert buffers), the largest single forward (the longest prompt: `[T, V]` logits, eager
   attention's scores - sequences run one at a time, so one is live), per sequence (KV / GDN
-  state at the longest prompt + N new ids: Ornith 0.13 GiB), in 85% of the cap less 2 GiB; auto batch at
-  most 4 (Ornith, Kolibri). Ornith at 60g: batch 4, 40/40 dense + 26/40 expert layers resident (~49 GiB
-  peak); at 28g Ornith keeps 8 expert layers.
+  state at the longest prompt + N new ids), in 85% of the cap less 2 GiB; auto batch at most 4.
 - **Each greedy step's top-1 minus top-2 logit** goes to `<name>.bf16.gap` (both modes), and
   `tools/toolcall/compare_ref.py A B` compares two runs id for id - the first differing position
   and both gaps there - and gap for gap where both wrote them.
-- **Tests** (`tools/toolcall/test_oracle_batched.py`, agnes-ref-img, 2 CPUs, ~1 min; run
-  2026-10-08, all pass): tiny random Ornith (int4, streamed, lazy experts) and
-  Kolibri (bf16, sliding + full) checkpoints through `moe_runner` as the A4 run loads them; five
+- **Tests** (`tools/toolcall/test_oracle_batched.py`, agnes-ref-img, 4 CPUs, ~4 min; run
+  2026-12-05: Kolibri and the CLI pass, Flash-Next SKIPs there as it needs transformers 5.24): tiny random Kolibri (bf16, sliding + full) and Flash-Next (int4 g64, streamed,
+  lazy experts; transformers 5.24) checkpoints through `moe_runner` as the A4 run loads them; five
   ragged prompts (1-17 ids), a cap per prompt, an EOS set making two sequences stop early at
   different lengths and others at their caps; batch 2 (refills), 3 (reverse order) and 5 - **ids
   and every logits row the greedy loop read, `torch.equal` against the sequential path**, and the
   same with dense + half the expert layers resident (sequential and batch 3); the CLI end to end
   (`--batch 1` and `--batch 3` file for file, one scenario resumed untouched, `--only`,
-  `--resident auto`); the plan on the real configs. `test_oracle_generate.py` (no torch): the
+  `--resident auto`). `test_oracle_generate.py` (no torch): the
   scheduler feeds every sequence exactly greedy()'s (ids, pos) at batch 1 / 2 / 4 / 6;
-  compare_ref. The existing test_ornith_ref / test_kolibri_ref pass unchanged. Weight reads on the tiny models, sequential -> batch 5:
-  Ornith 80 -> 32 layer loads, 236 -> 130 expert dequants (tiny models
-  share experts far more than real ones: 6-12 experts; timing there means nothing).
-- **Where Ornith's time goes** (MEASURED: the sequential run, 6 of 36 done, 920-2694 s a
-  scenario; py-spy over 800 s of it, 600 s of them decode at ~1150-1200 ids of context): a decode
-  step (~6-9 s) is 38% routed-expert dequant + copy into the buffers (per layer and expert: a
-  batch shares only the experts its rows have in common - ~6% fewer at 4 rows if routing were
-  uniform), 23% the GDN's **bf16 depthwise conv1d** (76 ms a call on one thread at [1, 8192, 5],
-  1 ms in fp32 - per sequence; not replaced: an fp32 rewrite would have to match its summation
-  order, unproven), 13% `grouped_mm`, 9% linears, 6% attention, 5% the GDN recurrence - per
-  sequence - and 1% the dense layers' (prefetched) dequant. The prompt forward (~1900 s at ~2800
-  ids, derived from two scenarios of near-equal prompt length) is attention 29%, `grouped_mm`
-  22%, expert fill 22%, linears 10%, the head over every prompt row 7%, GDN 7%. So for Ornith the
-  per-step cost is mostly per-sequence compute: **batching alone ~5%, batching + 26 resident
-  expert layers ~1.25x (ESTIMATED: ~11.5 h for the 29 scenarios left instead of ~14.5 h)**.
-
-Resume Ornith batched (after stopping the sequential container: outputs resume per scenario) and
-the cross-check of the four scenarios the sequential run made first:
-
-```bash
-docker stop a4-ref-ornith && docker rm a4-ref-ornith          # the owner's call
-# cross-check first (ESTIMATED ~2 h: the 4 prompts in one pass, then <= 126 decode passes)
-mkdir -p $B70_DATA/oracle-out/ornith/a4-xcheck && cp -R $B70_DATA/oracle-out/ornith/a4/set $B70_DATA/oracle-out/ornith/a4-xcheck/
-OUT=$B70_DATA/oracle-out/ornith/a4-xcheck NAME=a4-ref-ornith-xcheck MEM=60g BATCH=4 \
-  ONLY=t1_define-linear_l0,t2_explain-linear_l0,t3_rename-linear_l0,t4_comment-linear_l0 \
-  tools/toolcall/a4_ref.sh ornith ref
-OUT=$B70_DATA/oracle-out/ornith/a4-xcheck NAME=a4-ref-ornith-xcheck tools/toolcall/a4_ref.sh ornith status   # until DONE
-python3 tools/toolcall/compare_ref.py $B70_DATA/oracle-out/ornith/a4 $B70_DATA/oracle-out/ornith/a4-xcheck \
-  t1_define-linear_l0 t2_explain-linear_l0 t3_rename-linear_l0 t4_comment-linear_l0
-docker rm a4-ref-ornith-xcheck
-# then the rest, into the real directory (skips the scenarios already there)
-MEM=60g tools/toolcall/a4_ref.sh ornith ref                     # BATCH=auto RESIDENT=auto
-```
-
+  compare_ref. The existing test_kolibri_ref passes unchanged.
 ## The gate: what these files are compared against, and what it proved
 
 `tests/golden/golden_gate_test.cc` is the consumer of everything above. The full

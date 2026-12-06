@@ -27,7 +27,7 @@
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
 #include "loader/loader.h"
-#include "loader/moe_layout.h"
+#include "loader/mtp_layout.h"
 #include "model/model_desc.h"
 #include "runtime/memory_plan.h"
 #include "runtime/vram_bars.h"
@@ -67,13 +67,14 @@ inline bool int8_context_model(const std::string& path) {
   const common::json::Value* archs = config.find("architectures");
   if (!archs || !archs->is_array() || archs->arr().empty() || !archs->arr()[0].is_string()) return true;
   try {
-    return !model::desc_for_architecture(archs->arr()[0].str()).is_moe();
+    (void)model::desc_for_architecture(archs->arr()[0].str());
+    return true;
   } catch (const std::exception&) {
     return false;
   }
 }
 
-// The zero-config cleanup's `--parallel auto` for the Qwen family (Qwen3.8, Ornith): one card
+// The zero-config cleanup's `--parallel auto` for the Qwen family (Qwen3.8): one card
 // when the model and the asked context fit it - the faster choice (one answer is not faster on two
 // cards, docs/17-running-models.md) - else pipeline parallel. Decided before the load, from the
 // checkpoint's descriptor (config.json architectures[0]) and the planner's weight model

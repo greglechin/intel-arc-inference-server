@@ -65,9 +65,8 @@ std::string format_memory(const char* label, const MemoryComponents& c, size_t d
 //
 //   l0 (default)        allowance for the slab ([intermediate][1024] bf16); fully fused short
 //                       linears leave it unallocated until a later slab-backed call.
-//   l0-int8             Int8State (xq, xs, w8, every int4 linear's column scales - on a MoE
-//                       model also every layer's expert gate||up array); the L0
-//                       slab (a MoE model's mixer linears, a dense model's short chunks, MTP's bf16 linears).
+//   l0-int8             Int8State (xq, xs, w8, every int4 linear's column scales); the L0
+//                       slab (short chunks, MTP's bf16 linears).
 //   (the flash attention builds no pf_s / pf_p: those are the composed attention's, a test-only
 //   reference since the zero-config cleanup, and no engine plans them)
 //
@@ -79,15 +78,10 @@ std::string format_memory(const char* label, const MemoryComponents& c, size_t d
 // staging) has that many rows. 4096 costs ~0.70 GB more scratch on Qwen3.8 (~0.76 GB with
 // MTP on l0-int8), which comes out of what auto can give the KV cache; the CLIs choose it
 // by prefill_chunk_cap_that_fits (context first).
-//
-// `dense_bf16`: a MoE model's mixer linears held unpacked in bf16 for the session
-// (runtime::dense_slab_bytes, in prefill_lazy), so no chunk dequantises them; the CLIs take it only when the plan
-// at the settled max_len and chunk cap has room for it (cli/max_len.h settle_chunk_cap).
 struct PrefillPath {
   bool prefill = true;
   PrefillBackend backend = PrefillBackend::L0;
   uint32_t chunk_cap = PrefillScratchDims::kCDefault;
-  bool dense_bf16 = false;
 };
 
 struct MemoryPlan : MemoryComponents {
@@ -103,14 +97,6 @@ struct MemoryPlan : MemoryComponents {
   // sequence with the MTP head or a drafter. 0 elsewhere.
   size_t deep = 0;
   size_t prefill_lazy = 0;   // in prefill_scratch: the lazy buffers `path` builds
-  // a mixture-of-experts model: the loader's expert blocks, routers and shared
-  // experts (loader::moe_bytes - already inside `model_bytes`, the loaded total), and the
-  // decode MoE scratch (runtime::moe_scratch_layout - inside decode_state). 0 when dense.
-  size_t moe_weights = 0;    // in model
-  size_t moe_scratch = 0;    // in decode_state
-  // the MoE prefill scratch (runtime::moe_prefill_layout: routing, sorted rows,
-  // expert activations, the per-chunk weight batch) - inside prefill_scratch. 0 when dense.
-  size_t moe_prefill = 0;
   // a drafter: the engine's verify slots (in decode_state) and the prefill's tap staging (in
   // prefill_scratch, counted with prefill only). 0 without a drafter.
   size_t drafter_slots = 0;

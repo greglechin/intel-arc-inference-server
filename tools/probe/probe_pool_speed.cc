@@ -16,8 +16,6 @@
 //   interleaved, N steps an arm a round: each step's verify_rows (the staging, the replay, the wait) timed; then every
 //   run committed whole ("all": its k + 1 rows pending - the next step replays them, the served case) or at its pending
 //   id ("0": one row). Medians over the rounds, and x the plain step. The MTP head's KV fill rides in every row list.
-// --moe-ab (with --wide on a MoE model): the 16- and 32-row arms twice - the engine's lists (the union read)
-//   and rebuilt with the per-row MoE block (Engine::probe_rows_moe_union) - each round both halves, A B then B A.
 //
 // One engine (Qwen3.8, its MTP head, the int8 lm_head - the served form) with the given sequences (default 4 up to
 // 32768, a pool of 131072 positions),
@@ -191,7 +189,6 @@ int main(int argc, char** argv) {
   std::vector<uint32_t> depths;
   std::vector<std::string> only;
   uint32_t profile_rows = 0, wide = 0;
-  bool moe_ab = false;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -204,7 +201,6 @@ int main(int argc, char** argv) {
     else if (a == "--depths") depths = parse_list(next());
     else if (a == "--profile-rows") profile_rows = uint32_t(std::stoul(next()));
     else if (a == "--wide") wide = uint32_t(std::stoul(next()));
-    else if (a == "--moe-ab") moe_ab = true;
     else if (a == "--arms") {
       const std::string l = next();
       for (size_t b = 0; b <= l.size();) {
@@ -255,15 +251,12 @@ int main(int argc, char** argv) {
       bool all = false;
       std::vector<double> ms;
       bool via16 = false;    // the step on the 16-row list (Engine::probe_rows_wide_from)
-      bool per_row = false;  // --moe-ab: the lists with the per-row MoE block
     };
     std::vector<W> ws{{0, false, {}}};
-    moe_ab = moe_ab && e.model().desc->is_moe() && e.max_rows() > Engine::kMaxRows;
     for (const uint32_t rows : {4u, 8u, 16u, 32u})
       if (rows % S == 0 && rows / S >= 1 && rows / S <= Engine::kMaxRows && rows <= e.max_rows()) {
         ws.push_back({rows, true, {}});   // the served case: every run committed whole
         if (rows <= Engine::kMaxRows && e.max_rows() > Engine::kMaxRows) ws.push_back({rows, true, {}, true});
-        if (rows > Engine::kMaxRows && moe_ab) ws.push_back({rows, true, {}, false, true});
       }
     size_t fid = 0;
     auto one = [&](W& w) {
@@ -295,28 +288,14 @@ int main(int argc, char** argv) {
       }
       return ms;
     };
-    // --moe-ab: a round's halves on the union lists and on the per-row ones (A B, then B A); a wide arm in its own half
-    const auto half = [&](bool per_row) {
-      if (moe_ab) e.probe_rows_moe_union(!per_row);
-      return [per_row](const W& w) { return w.rows <= Engine::kMaxRows || w.per_row == per_row; };
-    };
-    for (const bool pr : {false, true}) {
-      const auto in = half(pr);
-      for (W& w : ws)
-        if (in(w))
-          for (int i = 0; i < 4; ++i) one(w);
-      if (!moe_ab) break;
-    }
+    for (W& w : ws)
+      for (int i = 0; i < 4; ++i) one(w);
     for (uint32_t r = 0; r < rounds; ++r)
-      for (uint32_t hf = 0; hf < (moe_ab ? 2u : 1u); ++hf) {
-        const auto in = half((r + hf) % 2 == 1);
-        for (uint32_t i = 0; i < wide; ++i)
-          for (size_t a = 0; a < ws.size(); ++a) {   // interleaved: every arm once a step, the order rotated
-            W& w = ws[(a + i + r) % ws.size()];
-            if (in(w)) w.ms.push_back(one(w));
-          }
-      }
-    if (moe_ab) e.probe_rows_moe_union(true);
+      for (uint32_t i = 0; i < wide; ++i)
+        for (size_t a = 0; a < ws.size(); ++a) {   // interleaved: every arm once a step, the order rotated
+          W& w = ws[(a + i + r) % ws.size()];
+          w.ms.push_back(one(w));
+        }
     const double base = median(ws[0].ms);
     std::printf("\nT(W): one row step of %u slots x K = W / %u - 1, every arm once a step (rotated), %u steps x %u rounds; "
                 "slot 0 ends at %u\n| rows | committed | list | ms (median) | x the plain step |\n|---|---|---|---|---|\n",
@@ -324,34 +303,8 @@ int main(int argc, char** argv) {
     for (const W& w : ws)
       std::printf("| %s | %s | %s | %.2f | %.3f |\n", w.rows ? std::to_string(w.rows).c_str() : "1 (plain)",
                   w.rows ? (w.all ? "all" : "0") : "-",
-                  w.via16 ? "the 16-row list" : w.per_row ? "per-row MoE" : "engine",
+                  w.via16 ? "the 16-row list" : "engine",
                   median(w.ms), median(w.ms) / base);
-    // Ornith: the distinct routed experts a step of W rows reads, mean a layer, from the route rows of one
-    // step at each width (moe.cl reads every row's TOP_K experts on its own: W x TOP_K expert reads a layer)
-    if (const model::ModelDesc& d = *e.model().desc; d.is_moe()) {
-      const runtime::MoeScratchLayout ml = runtime::moe_scratch_layout(d);
-      l0::CmdList imm = l0::CmdList::immediate(ctx);
-      std::printf("\ndistinct routed experts a layer (of %u, top %u) in one row step:\n| rows | distinct | reads |\n"
-                  "|---|---|---|\n", d.moe.experts, d.moe.top_k);
-      for (W& w : ws) {
-        if (!w.rows || w.via16 || w.per_row) continue;
-        one(w);
-        std::vector<uint32_t> route(size_t(w.rows) * kernels::moe_route::kWords);
-        double sum = 0;
-        for (uint32_t l = 0; l < d.layers; ++l) {
-          imm.copy(route.data(), e.buffers().moe->as<uint8_t>() + ml.route_at(l), route.size() * 4);
-          std::vector<bool> seen(d.moe.experts, false);
-          uint32_t n = 0;
-          for (uint32_t r = 0; r < w.rows; ++r)
-            for (uint32_t k = 0; k < d.moe.top_k; ++k) {
-              const uint32_t x = route[size_t(r) * kernels::moe_route::kWords + kernels::moe_route::kIds + k];
-              if (x < d.moe.experts && !seen[x]) seen[x] = true, ++n;
-            }
-          sum += n;
-        }
-        std::printf("| %u | %.1f | %u |\n", w.rows, sum / d.layers, w.rows * d.moe.top_k);
-      }
-    }
     // the key blocks' arithmetic - one step of 8 and of 32 rows from the same state, each count against
     // the engine's lists
     {
@@ -411,7 +364,7 @@ int main(int argc, char** argv) {
     std::map<uint32_t, double> tot;
     std::vector<uint32_t> Ws;
     for (const W& w : ws)
-      if (w.rows && !w.via16 && !w.per_row) Ws.push_back(w.rows);
+      if (w.rows && !w.via16) Ws.push_back(w.rows);
     for (const uint32_t rows : Ws) {
       const uint32_t k = rows / S - 1;
       std::vector<Engine::Run> runs;
@@ -423,10 +376,8 @@ int main(int argc, char** argv) {
       e.verify_rows(runs);
       runtime::ProfileEvents prof(ctx);
       runtime::BatchRowsBind rb = e.rows_bind();
-      if (rows > Engine::kMaxRows) {   // the engine's wide lists' binding (Engine::build_rows_wide)
+      if (rows > Engine::kMaxRows)   // the engine's wide lists' binding (Engine::build_rows_wide)
         rb.attn_blocks = Engine::kRowsAttnBlocks;
-        rb.moe_union = e.model().desc->is_moe();
-      }
       runtime::CapturedStep l = runtime::build_rows(ctx, e.model(), e.buffers(), rb, rows, &prof);
       std::vector<double> acc(l.kernel_count, 0.0);
       for (uint32_t i = 0; i < profile_rows + 4; ++i) {

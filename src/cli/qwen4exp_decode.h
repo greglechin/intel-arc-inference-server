@@ -379,7 +379,17 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       const double t0 = tier_decode_ms(b0, tier(b0, 0), prof);
       s.max_len = kWholeMinLen;
       std::string tried;
+      // and, when every routed expert fits the cards at 65536, no longer than keeps them all there while decoding at
+      // the chunk the plan prefers (rq::auto_resident_len)
+      const uint32_t pref = pf && widest >= rq::kPfCWide ? rq::kPfCWide : rq::kPfC;
+      const uint32_t resident = forced ? 0 : rq::auto_resident_len(d, kWholeMinLen, cap, [&](uint32_t len) {
+        return budget(len, pref);
+      }, true);
       for (uint32_t len = kWholeMinLen; len <= cap; len *= 2) {
+        if (resident && len > resident) {
+          tried += std::format("{}{:d}: experts off the cards", tried.empty() ? "" : ", ", len);
+          break;
+        }
         const rq::ExpertBudget b = budget(len);
         if (b.cache[0] == 0 || b.cache[1] == 0) break;
         const rq::ExpertTier ta = tier(b, 0), tb = tier(b, 1);
@@ -462,7 +472,17 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       const double t0 = tier_decode_ms(b, tier_at(kWholeMinLen, &b), prof, cpu);
       s.max_len = kWholeMinLen;
       std::string tried;
+      // and, when every routed expert fits the cards at 65536, no longer than keeps them all there while decoding at
+      // the chunk the plan prefers (rq::auto_resident_len)
+      const uint32_t pref = pf && widest >= rq::kPfCWide ? rq::kPfCWide : rq::kPfC;
+      const uint32_t resident = forced ? 0 : rq::auto_resident_len(d, kWholeMinLen, cap, [&](uint32_t len) {
+        return rq::expert_budget(d, place(len), len, int8, hd, pf, dev, a.reserve, pref, df, dff);
+      }, false);
       for (uint32_t len = kWholeMinLen; len <= cap; len *= 2) {
+        if (resident && len > resident) {
+          tried += std::format("{}{:d}: experts off the cards", tried.empty() ? "" : ", ", len);
+          break;
+        }
         const rq::ExpertTier t = tier_at(len, &b);
         std::vector<rq::DevicePlan> pl = rq::plan(d, place(len), len, int8, hd, false, pf, rq::kPfC, df, dff);
         rq::apply_tier(pl, d, t);

@@ -6,8 +6,8 @@
 //   moe_gate_up(route, x, w_gu, h)      grid (SLOTS x NT_UP/4, M), WG 64 x UP_KS
 //   moe_down(route, h, w_dn, resid)     grid (HIDDEN / 16, M),     WG 16 x SLOTS x DN_KS
 //
-// Before them the decode list runs gemv_bf16 over the router || shared-gate rows
-// (loader/moe_layout.h), writing `logits` fp32 [M][ROUTER_N]: the EXPERTS router
+// Before them the decode list runs gemv_bf16 over the router || shared-gate rows,
+// writing `logits` fp32 [M][ROUTER_N]: the EXPERTS router
 // logits, the shared expert's gate logit at column EXPERTS, zero padding. So a MoE
 // block is FOUR launches - router GEMV, route, gate||up, down - with the expert ids
 // produced and consumed on the device: nothing returns to the host and the captured
@@ -15,8 +15,7 @@
 //
 // **The reference this follows** (transformers 5.18.0, modeling_qwen3_5_moe.py,
 // Qwen3_5MoeTopKRouter / Qwen3_5MoeSparseMoeBlock, with transformers' default
-// `grouped_mm` experts - integrations/moe.py grouped_mm_experts_forward; Ornith's golden set pins the
-// oracle's settings), op by op, each torch op rounded where torch rounds it:
+// `grouped_mm` experts - integrations/moe.py grouped_mm_experts_forward), op by op, each torch op rounded where torch rounds it:
 //
 //   l_b   = rne(router GEMV)                      F.linear in bf16: the linear's output
 //   p     = softmax(f32(l_b)) over EXPERTS        dtype=torch.float
@@ -508,7 +507,7 @@ __kernel void moe_down(__global const uint* restrict route,
 // ---------------------------------------------------------------------------
 // MOE_UNION (undefined on every other command line): the row lists of 16 and 32 rows across sequences
 // read each routed expert ONCE for (up to UR of) the rows routed to it - a 16-row step routes ~56 distinct experts a
-// layer for its 128 per-row reads, a 32-row step ~84 for 256 (Ornith, depth 4096). Five launches instead of three:
+// layer for its 128 per-row reads, a 32-row step ~84 for 256 (256 experts top 8, depth 4096). Five launches instead of three:
 //
 //   moe_route(logits, route)                            as above, grid (1, M)
 //   moe_union_plan(ctrl, route, plan)                   grid (1), WG EXPERTS

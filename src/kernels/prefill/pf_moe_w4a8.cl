@@ -1,4 +1,4 @@
-// pf_moe_w4a8 - Ornith's (and Flash-Next tp's, Q4_EXPERT_TABLE) MoE prefill: l0-int8's routed + shared gate||up as W4A8 (
+// pf_moe_w4a8 - Qwen4-35B-A3B's and Flash-Next's (Q4_EXPERT_TABLE) MoE prefill: l0-int8's routed + shared gate||up as W4A8 (
 // revised 2026-11-12); a null W_sh skips the shared block's items (l0-int8 runs the shared
 // expert bf16). The chunk's normed rows are quantised to int8 per token AND 64-k group (one fp32
 // scale a row and group, no rotation: the int4 weights are not rotated), gathered into sorted order with their

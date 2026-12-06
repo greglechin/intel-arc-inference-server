@@ -49,8 +49,8 @@
 //                      lists of 100 launch pairs, 3 warm-up replays each, then 3 rounds of 20 replays with A and B
 //                      interleaved replay by replay; the median round, printed in us per launch pair
 //   --bench-qsa-i4 [deep]  the indexer's timing: score + select, bf16 / _I4H, decode at 4k / 32k / 128k positions and
-//                      the prefill form at 32k / 128k (bench_qsa_i4); deep: decode at 128k / 512k / 1M, the key slots
-//                      sized to the depth
+//                      the prefill form at 32k / 128k (bench_qsa_i4); deep: both at 128k / 512k / 1M, the key slots
+//                      sized to the depth, and the int4h score and select timed apart
 //   --bench-hc8        and timing at M = 1..4 (those built), each pair A / B: the down||inject
 //                      GEMV (gemv_bf16 vs the lists' q4_hc_down_i8, that vs its _A); then the int8 pair, the down and
 //                      the up-mix _I after it (a list entry = both launches): the lists' (raw sums, _Q8_B a work-group
@@ -60,6 +60,10 @@
 //                      round in us a launch. A tensor-parallel card replicates the mixers: its shapes are these
 //   --bench-hc-norm    the prompt pass's combine + norm at 4096 rows (--shapes: that set's widths): the lists' binary
 //                      against its 256-lane twin (_W256), bitwise and timed (bench_hc_norm)
+//   --bench-hc-rows [flash-next]  the hyper-connection down GEMVs at the row lists' M (4, 16; --shapes, default q4m): the lists'
+//                      binary against its rows split over work-groups (_R<mr>), bitwise and timed (bench_hc_rows)
+//   --bench-gdn-runs [flash-next]  the several-request verify's GDN step (--shapes, default q4m): 4 one-request launches
+//                      against one _RUNS4 launch, bitwise and timed (bench_gdn_runs)
 //   --bench-qsa-tgt    q4m's one-row sparse attention at 64 / 128 slices against the lists' 32 (bench_qsa_tgt)
 //   --bench-moe [flash-next]  q4m's (or Flash-Next's) one-row MoE block at the other in-work-group K splits built,
 //                      timed against the lists' (bench_moe)
@@ -862,11 +866,19 @@ std::vector<float> tied_scores(uint32_t n, uint32_t lo, uint32_t hi, uint32_t se
 
 // One q4_qsa_select launch for row p over `scores` against q4ref::qsa_select: the list, the count word, the words
 // past the count untouched, the diagnostic - all exact.
-bool select_case(Dev& d, l0::Module& m, const std::vector<float>& scores, uint32_t p, std::string* why) {
+// `cand`: the two-launch deep form instead (q4_qsa_cand over kSelG slices, then q4_qsa_select_cand) - the same words.
+bool select_case(Dev& d, l0::Module& m, const std::vector<float>& scores, uint32_t p, std::string* why,
+                 bool cand = false) {
   Ctl ctl(d.ctx);
   ctl.at(p);
   l0::Mem sb = d.upload(scores), lb = d.filled(size_t(qk::kListRow) * 4, 0xFFFFFFFFu), db = d.zeros(8);
-  launch(d, m, "q4_qsa_select", qk::kSelectWg, {1, 1, 1}, {ctl.m, sb, uint32_t(scores.size()), lb, db});
+  if (cand) {
+    l0::Mem cb = d.filled(size_t(qk::kSelCandRow) * 4, 0xFFFFFFFFu);
+    launch(d, m, "q4_qsa_cand", qk::kSelectWg, {qk::kSelG, 1, 1}, {ctl.m, sb, uint32_t(scores.size()), cb});
+    launch(d, m, "q4_qsa_select_cand", qk::kSelectWg, {1, 1, 1}, {ctl.m, sb, uint32_t(scores.size()), cb, lb, db});
+  } else {
+    launch(d, m, "q4_qsa_select", qk::kSelectWg, {1, 1, 1}, {ctl.m, sb, uint32_t(scores.size()), lb, db});
+  }
   const qr::Selection sel = qr::qsa_select(scores.data(), p);
   const std::vector<uint32_t> l = d.read<uint32_t>(lb, qk::kListRow);
   const std::vector<float> dg = d.read<float>(db, 2);
@@ -998,11 +1010,12 @@ void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     for (const Case& c : cases) {
       bool ok = true;
       std::string why;
-      for (uint32_t tail = 0; tail < 4 && ok; ++tail) {
-        ok = select_case(d, m, c.s, 4 * uint32_t(c.s.size()) - 1 + tail, &why);
-        if (!ok) why = " (tail " + std::to_string(tail) + ": " + why + ")";
-      }
-      report_bool(name + " q4_qsa_select " + c.name + ", tails 0..3: list, count, diag", ok, why);
+      for (const bool cand : {false, true})
+        for (uint32_t tail = 0; tail < 4 && ok; ++tail) {
+          ok = select_case(d, m, c.s, 4 * uint32_t(c.s.size()) - 1 + tail, &why, cand);
+          if (!ok) why = std::string(cand ? " (q4_qsa_select_cand" : " (q4_qsa_select") + ", tail " + std::to_string(tail) + ": " + why + ")";
+        }
+      report_bool(name + " q4_qsa_select and q4_qsa_select_cand " + c.name + ", tails 0..3: list, count, diag", ok, why);
     }
     for (int k = 0; k < 2; ++k) {   // n 65536 (max_len 262144): the device's scores; coarse scores, ties everywhere
       std::vector<float> s = dev65536;
@@ -1012,12 +1025,37 @@ void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       }
       std::string why;
       bool ok = true;
-      for (uint32_t tail : {0u, 3u})
-        if (ok && !select_case(d, m, s, 4 * 65536 - 1 + tail, &why)) {
-          ok = false;
-          why = " (tail " + std::to_string(tail) + ": " + why + ")";
-        }
-      report_bool(name + " q4_qsa_select n 65536 " + (k ? "coarse ties" : "the device's scores") + ", tails 0 and 3", ok, why);
+      for (const bool cand : {false, true})
+        for (uint32_t tail : {0u, 3u})
+          if (ok && !select_case(d, m, s, 4 * 65536 - 1 + tail, &why, cand)) {
+            ok = false;
+            why = std::string(cand ? " (cand" : " (") + " tail " + std::to_string(tail) + ": " + why + ")";
+          }
+      report_bool(name + " q4_qsa_select and the deep form n 65536 " + (k ? "coarse ties" : "the device's scores") +
+                      ", tails 0 and 3", ok, why);
+    }
+    // the deep form at the trained 1M (n 262144) and at its threshold (n 2 x kSelG x 513): random scores, coarse ties,
+    // and a tie group straddling the 512 / 513 cut; a slice's own cut tied too (ranks 500..530 equal)
+    for (const uint32_t n : {2u * qk::kSelG * (qk::kTopBlocks + 1), 262144u}) {
+      std::mt19937 rng(507 + n);
+      std::vector<std::pair<std::string, std::vector<float>>> deep;
+      std::vector<float> r(n), c(n);
+      for (float& v : r) v = float(rng() % 1000000) * 1e-3f;
+      for (float& v : c) v = 0.25f * float(rng() % 4096);
+      deep.push_back({"random", r});
+      deep.push_back({"coarse ties", c});
+      deep.push_back({"a tie group across 512 / 513", tied_scores(n, 500, 530, 508 + n)});
+      deep.push_back({"a tie group of 2000 across the cut", tied_scores(n, 100, 2100, 509 + n)});
+      for (const auto& [what, s] : deep) {
+        std::string why;
+        bool ok = true;
+        for (uint32_t tail : {0u, 3u})
+          if (ok && !select_case(d, m, s, 4 * n - 1 + tail, &why, true)) {
+            ok = false;
+            why = " (tail " + std::to_string(tail) + ": " + why + ")";
+          }
+        report_bool(name + " q4_qsa_select_cand n " + std::to_string(n) + " " + what + ", tails 0 and 3", ok, why);
+      }
     }
   }
 }
@@ -1595,7 +1633,6 @@ int bench_qsa_i4(Dev& d, bool deep) {
                       : pf ? std::vector<uint32_t>{8192u, 32768u} : std::vector<uint32_t>{1024u, 8192u, 32768u}) {
       // deep: 128k / 512k / 1M positions, the key slots sized to the depth
       const uint32_t stride = deep ? n : 32768u;
-      if (pf && deep) continue;   // the prefill select's group past the device limit at these strides: decode only
       const uint32_t C = pf ? qk::kPfC : 1, R = pf ? 2 : 100, p0 = 4 * n - C;   // the last row sees n blocks
       const IdxSet s = idx_set(n, C, 2, 700 + n);
       Ctl ctl(d.ctx);
@@ -1626,7 +1663,8 @@ int bench_qsa_i4(Dev& d, bool deep) {
         mods.push_back(std::make_unique<l0::Module>(d.ctx, kernels::path(v)));
         ks.push_back(bind(*mods.back(), "q4_qsa_score", qk::kScoreWg,
                           {ctl.m, bf16 ? bufs[1] : bufs[3], bf16 ? bufs[2] : bufs[4], bufs[0], stride}));
-        ks.push_back(bind(*mods.back(), "q4_qsa_select", qk::kSelectWg, {ctl.m, bufs[0], stride, bufs[5], bufs[6]}));
+        ks.push_back(bind(*mods.back(), "q4_qsa_select", pf ? qk::kPfSelectWg : qk::kSelectWg,
+                          {ctl.m, bufs[0], stride, bufs[5], bufs[6]}));
         lists.push_back(l0::CmdList::regular(d.ctx));
         const uint32_t gx = pf ? (n + qk::kScoreWg - 1) / qk::kScoreWg : stride / qk::kScoreWg;
         for (uint32_t r = 0; r < R; ++r) {
@@ -1648,6 +1686,63 @@ int bench_qsa_i4(Dev& d, bool deep) {
                   "(%.2fx) a pair, rounds A B A B\n",
                   pf ? "prefill 2048 rows" : "decode 1 row", n, n * 4, t[0][0], t[1][0], t[0][1], t[1][1],
                   (t[0][0] + t[1][0]) / (t[0][1] + t[1][1]));
+      if (deep) {   // the int4h pair's two kernels apart: score alone, then select alone over the scores it left
+        const uint32_t gx = pf ? (n + qk::kScoreWg - 1) / qk::kScoreWg : stride / qk::kScoreWg;
+        l0::CmdList ls = l0::CmdList::regular(d.ctx), lt = l0::CmdList::regular(d.ctx);
+        for (uint32_t r = 0; r < R; ++r) {
+          ls.launch(ks[2], gx, pf ? qk::pf_score_groups(C) : 1, 1);
+          lt.launch(ks[3], 1, C, 1);
+        }
+        ls.close();
+        lt.close();
+        for (int w = 0; w < 3; ++w) replay(ls), replay(lt);
+        double ts = 0, tt = 0;
+        for (uint32_t i = 0; i < N; ++i) ts += replay(ls), tt += replay(lt);
+        std::printf("bench-qsa-i4: %s, %u positions, int4h apart: score %.2f us, select %.2f us\n",
+                    pf ? "prefill 2048 rows" : "decode 1 row", n * 4, ts / (N * R) * 1e6, tt / (N * R) * 1e6);
+        if (!pf) {   // the deep select: q4_qsa_cand + q4_qsa_select_cand over the same scores
+          l0::Mem cb = d.zeros(size_t(qk::kSelCandRow) * 4);
+          l0::Kernel kc = bind(*mods[1], "q4_qsa_cand", qk::kSelectWg, {ctl.m, bufs[0], stride, cb});
+          l0::Kernel kx = bind(*mods[1], "q4_qsa_select_cand", qk::kSelectWg, {ctl.m, bufs[0], stride, cb, bufs[5], bufs[6]});
+          l0::CmdList lc = l0::CmdList::regular(d.ctx);
+          for (uint32_t r = 0; r < R; ++r) {
+            lc.launch(kc, qk::kSelG, 1, 1);
+            lc.launch(kx, 1, 1, 1);
+          }
+          lc.close();
+          for (int w = 0; w < 3; ++w) replay(lc);
+          double tc = 0;
+          for (uint32_t i = 0; i < N; ++i) tc += replay(lc);
+          std::printf("bench-qsa-i4: decode 1 row, %u positions, the deep select (q4_qsa_cand + q4_qsa_select_cand) "
+                      "%.2f us against q4_qsa_select %.2f us\n", n * 4, tc / (N * R) * 1e6, tt / (N * R) * 1e6);
+        }
+        if (pf)   // a short turn deep in the cache: the first `rows` rows of the chunk alone, score + select, then
+                  // score + the deep select (its pair at the prompt pass's 256 lanes)
+          for (const uint32_t rows : {16u, 64u, 256u}) {
+            Ctl cr(d.ctx);
+            cr.at(4 * n - rows, rows);
+            l0::Mem cb = d.zeros(size_t(rows) * qk::kSelCandRow * 4);
+            l0::Kernel s1 = bind(*mods[1], "q4_qsa_score", qk::kScoreWg, {cr.m, bufs[3], bufs[4], bufs[0], stride});
+            l0::Kernel s2 = bind(*mods[1], "q4_qsa_select", qk::kPfSelectWg, {cr.m, bufs[0], stride, bufs[5], bufs[6]});
+            l0::Kernel s3 = bind(*mods[1], "q4_qsa_cand", qk::kPfSelectWg, {cr.m, bufs[0], stride, cb});
+            l0::Kernel s4 = bind(*mods[1], "q4_qsa_select_cand", qk::kPfSelectWg, {cr.m, bufs[0], stride, cb, bufs[5], bufs[6]});
+            l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
+            for (uint32_t r = 0; r < 4; ++r) {
+              la.launch(s1, (n + qk::kScoreWg - 1) / qk::kScoreWg, qk::pf_score_groups(rows), 1);
+              la.launch(s2, 1, rows, 1);
+              lb.launch(s1, (n + qk::kScoreWg - 1) / qk::kScoreWg, qk::pf_score_groups(rows), 1);
+              lb.launch(s3, qk::kSelG, rows, 1);
+              lb.launch(s4, 1, rows, 1);
+            }
+            la.close();
+            lb.close();
+            for (int w = 0; w < 3; ++w) replay(la), replay(lb);
+            double ta = 0, tb = 0;
+            for (uint32_t i = 0; i < N; ++i) ta += replay(la), tb += replay(lb);
+            std::printf("bench-qsa-i4: a %u-row turn at %u positions, score + select %.2f us, score + the deep select "
+                        "%.2f us a layer\n", rows, n * 4, ta / (N * 4) * 1e6, tb / (N * 4) * 1e6);
+          }
+      }
     }
   return 0;
 }
@@ -1758,6 +1853,191 @@ int bench_hc8(Dev& d) {
     pair("down||inject + up-mix _I (the pair), lead 4", M, pk, pa);
   }
   return 0;
+}
+
+// ---- --bench-hc-rows ----------------------------------------------------------------------------------------------
+// The down||inject and final mixer's down GEMVs (q4_hc_down_i8) at the row lists' M (4, 16; --shapes: that set's
+// widths): the lists' binary (every row in each of the N / 16 work-groups) against its _R<mr> builds (mr rows a
+// work-group, grid (N / 16, M / mr)) - every output bitwise the lists' from the same inputs, then lists of 96
+// launches over 48 weight copies, 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median round in us
+// a launch.
+int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
+  const uint32_t R = 96, NC = 48, NR = 20, ROUNDS = 3, HCN = sh.hc_n();
+  const auto replay = [&](l0::CmdList& l) {
+    const auto t0 = std::chrono::steady_clock::now();
+    d.q.execute(l, &d.f);
+    d.f.wait();
+    return seconds_since(t0);
+  };
+  std::printf("bench-hc-rows (%s): %u launches a list over %u weight copies, 3 warm-up replays, %u rounds of %u "
+              "replays interleaved A / B; the median round\n", sh.name, R, NC, ROUNDS, NR);
+  int bad = 0;
+  for (bool inject : {true, false}) {
+    const uint32_t N = inject ? qk::hc_down_rows(sh) : sh.hc_low;
+    const I8Lin l = quantise(random_bf16(size_t(N) * HCN, -0.05f, 0.05f, 960 + inject), HCN, N);
+    std::vector<l0::Mem> w;
+    for (uint32_t i = 0; i < NC; ++i) w.push_back(d.upload(l.blob()));
+    for (uint32_t M : {4u, 16u}) {
+      const std::string base = qk::hc_down_i8_variant(M, inject, false, sh);
+      if (!built(base)) continue;
+      l0::Mem xb = d.upload(random_bf16(size_t(M) * HCN, -2.f, 2.f, 970 + M)), oa = d.zeros(size_t(M) * N * 4),
+              ob = d.zeros(size_t(M) * N * 4);
+      l0::Module ma(d.ctx, kernels::path(base));
+      launch(d, ma, "q4_hc_down_i8", qk::hc_down_i8_wg(), {N / 16, 1, 1}, {w[0], xb, oa});
+      const std::vector<float> want = d.read<float>(oa, size_t(M) * N);
+      for (uint32_t mr : {1u, 2u, 4u, 8u}) {
+        const std::string v = qk::hc_down_i8_variant(M, inject, false, sh, mr);
+        if (mr >= M || !built(v)) continue;
+        l0::Module mb(d.ctx, kernels::path(v));
+        launch(d, mb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {N / 16, M / mr, 1}, {w[0], xb, ob});
+        const bool same = d.read<float>(ob, size_t(M) * N) == want;
+        bad += !same;
+        l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
+        std::vector<l0::Kernel> ka, kb;
+        for (uint32_t i = 0; i < NC; ++i) {
+          ka.push_back(bind(ma, "q4_hc_down_i8", qk::hc_down_i8_wg(), {w[i], xb, oa}));
+          kb.push_back(bind(mb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {w[i], xb, ob}));
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+          la.launch(ka[r % NC], N / 16, 1, 1);
+          lb.launch(kb[r % NC], N / 16, M / mr, 1);
+        }
+        la.close();
+        lb.close();
+        for (int i = 0; i < 3; ++i) replay(la), replay(lb);
+        std::vector<double> ta, tb;
+        for (uint32_t round = 0; round < ROUNDS; ++round) {
+          double sa = 0, sb = 0;
+          for (uint32_t i = 0; i < NR; ++i) sa += replay(la), sb += replay(lb);
+          ta.push_back(sa / (NR * R) * 1e6);
+          tb.push_back(sb / (NR * R) * 1e6);
+        }
+        std::printf("bench-hc-rows: N %u M %2u: %s %.2f us, %s %.2f us a launch (%.2fx), %s\n", N, M, base.c_str(),
+                    median(ta), v.c_str(), median(tb), median(ta) / median(tb), same ? "bitwise" : "DIFFERS");
+      }
+    }
+  }
+  return bad ? 1 : 0;
+}
+
+// ---- --bench-gdn-runs ----------------------------------------------------------------------------------------------
+// The several-request verify's GDN step (the set's widths): 4 requests' DEFERRED steps at 4 rows as 4 launches of the
+// one-request build (each at its rows of the shared partials, a||b and gdn_o) against one launch of the _RUNS4 build
+// (grid z a request). Each request has its own Control (pos 100 + 37 z, 4 rows, 4 pending rows to replay), conv ring,
+// state and pending rows; both arms start from the same values, primed by one step that left the pending rows. Every
+// output (gdn_o, state, ring, pending rows) bitwise, then lists of 30 layers' worth of launches (one state copy a
+// layer), 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median round in us a layer.
+int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
+  constexpr uint32_t Z = 4, MR = qk::kMtpVerifyRows, L = 30, NR = 20, ROUNDS = 3;
+  const uint32_t KH = sh.gdn_k_heads, VH = sh.gdn_v_heads, CONV = (2 * KH + VH) * qk::kGdnHd,
+                 QN = CONV + VH * qk::kGdnHd, ON = VH * qk::kGdnHd;
+  const std::string va = qk::gdn_defer_variant(MR, sh), vb = qk::gdn_defer_runs_variant(sh);
+  if (!built(va) || !built(vb)) {
+    std::printf("bench-gdn-runs (%s): %s or %s not built\n", sh.name, va.c_str(), vb.c_str());
+    return 1;
+  }
+  const size_t ring_b = size_t(32) * CONV * 2, state_b = size_t(VH) * qk::kGdnHd * qk::kGdnHd * 4,
+               pend_b = 2 * kernels::gdn_pend_layer_bytes(KH, VH), small_b = size_t(1) << 22;
+  const std::vector<float> part = random_f32(size_t(Z) * MR * QN, -1.f, 1.f, 990),
+                           ab = random_f32(size_t(Z) * MR * qk::kAbN, -1.f, 1.f, 991),
+                           small = random_f32(small_b / 4, -0.3f, -0.01f, 992);
+  const std::vector<uint16_t> ring0 = random_bf16(ring_b / 2, -1.f, 1.f, 993);
+  const std::vector<float> state0 = random_f32(state_b / 4, -0.05f, 0.05f, 994);
+  l0::Mem pb = d.upload(part), abb = d.upload(ab), smb = d.upload(small);
+  struct Req {   // one request's own buffers, for each arm
+    std::unique_ptr<Ctl> ctl;
+    l0::Mem ring, pend;
+    std::vector<l0::Mem> state;   // one a layer of the timed lists
+  };
+  const auto make = [&](uint32_t z) {
+    Req r{std::make_unique<Ctl>(d.ctx), d.upload(ring0), d.zeros(pend_b), {}};
+    r.ctl->at(100 + 37 * z, MR);
+    for (uint32_t l = 0; l < L; ++l) r.state.push_back(d.upload(state0));
+    return r;
+  };
+  std::vector<Req> ra, rb;
+  for (uint32_t z = 0; z < Z; ++z) ra.push_back(make(z)), rb.push_back(make(z));
+  l0::Mem oa = d.zeros(size_t(Z) * MR * ON * 4), ob = d.zeros(size_t(Z) * MR * ON * 4);
+  l0::Module ma(d.ctx, kernels::path(va)), mb(d.ctx, kernels::path(vb));
+  const auto one = [&](Req& r, uint32_t z, uint32_t l, const l0::Mem& o) {
+    l0::Kernel k = ma.kernel("gdn_step");
+    k.group_size(256);
+    k.arg_ptr(0, r.ctl->m.ptr());
+    k.arg_ptr(1, static_cast<const float*>(pb.ptr()) + size_t(z) * MR * QN);
+    k.arg_ptr(2, static_cast<const float*>(abb.ptr()) + size_t(z) * MR * qk::kAbN);
+    k.arg_ptr(3, smb.ptr());
+    k.arg_ptr(4, r.ring.ptr());
+    k.arg_ptr(5, r.state[l].ptr());
+    k.arg_ptr(6, static_cast<float*>(o.ptr()) + size_t(z) * MR * ON);
+    k.arg_ptr(7, r.pend.ptr());
+    return k;
+  };
+  const auto runs = [&](uint32_t l) {
+    l0::Kernel k = mb.kernel("gdn_step");
+    k.group_size(256);
+    k.arg_ptr(0, rb[0].ctl->m.ptr());
+    k.arg_ptr(1, pb.ptr());
+    k.arg_ptr(2, abb.ptr());
+    k.arg_ptr(3, smb.ptr());
+    k.arg_ptr(4, rb[0].ring.ptr());
+    k.arg_ptr(5, rb[0].state[l].ptr());
+    k.arg_ptr(6, ob.ptr());
+    k.arg_ptr(7, rb[0].pend.ptr());
+    for (uint32_t z = 1; z < Z; ++z) {
+      k.arg_ptr(4 + 4 * z, rb[z].ctl->m.ptr());
+      k.arg_ptr(5 + 4 * z, rb[z].ring.ptr());
+      k.arg_ptr(6 + 4 * z, rb[z].state[l].ptr());
+      k.arg_ptr(7 + 4 * z, rb[z].pend.ptr());
+    }
+    return k;
+  };
+  // prime: one step each (no replay) leaves 4 rows at parity 1, then every launch replays them
+  for (uint32_t z = 0; z < Z; ++z) {
+    l0::Kernel a = one(ra[z], z, 0, oa), b = one(rb[z], z, 0, ob);
+    d.run(a, VH, 4), d.run(b, VH, 4);
+    ra[z].ctl->c->gdn_pend = rb[z].ctl->c->gdn_pend = MR | (1u << 8);
+  }
+  for (uint32_t z = 0; z < Z; ++z) {
+    l0::Kernel a = one(ra[z], z, 0, oa);
+    d.run(a, VH, 4);
+  }
+  {
+    l0::Kernel b = runs(0);
+    d.run(b, VH, 4, Z);
+  }
+  bool same = d.read<uint8_t>(oa, size_t(Z) * MR * ON * 4) == d.read<uint8_t>(ob, size_t(Z) * MR * ON * 4);
+  for (uint32_t z = 0; z < Z; ++z)
+    same = same && d.read<uint8_t>(ra[z].state[0], state_b) == d.read<uint8_t>(rb[z].state[0], state_b) &&
+           d.read<uint8_t>(ra[z].ring, ring_b) == d.read<uint8_t>(rb[z].ring, ring_b) &&
+           d.read<uint8_t>(ra[z].pend, pend_b) == d.read<uint8_t>(rb[z].pend, pend_b);
+  l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
+  std::vector<l0::Kernel> ka, kb;
+  for (uint32_t l = 0; l < L; ++l) {
+    for (uint32_t z = 0; z < Z; ++z) ka.push_back(one(ra[z], z, l, oa));
+    kb.push_back(runs(l));
+  }
+  for (l0::Kernel& k : ka) la.launch(k, VH, 4, 1);
+  for (l0::Kernel& k : kb) lb.launch(k, VH, 4, Z);
+  la.close();
+  lb.close();
+  const auto replay = [&](l0::CmdList& l) {
+    const auto t0 = std::chrono::steady_clock::now();
+    d.q.execute(l, &d.f);
+    d.f.wait();
+    return seconds_since(t0);
+  };
+  for (int i = 0; i < 3; ++i) replay(la), replay(lb);
+  std::vector<double> ta, tb;
+  for (uint32_t round = 0; round < ROUNDS; ++round) {
+    double sa = 0, sb = 0;
+    for (uint32_t i = 0; i < NR; ++i) sa += replay(la), sb += replay(lb);
+    ta.push_back(sa / (NR * L) * 1e6);
+    tb.push_back(sb / (NR * L) * 1e6);
+  }
+  std::printf("bench-gdn-runs (%s): %u requests at %u rows: %u x %s %.1f us, %s %.1f us a layer (%.2fx), %s\n", sh.name, Z,
+              MR, Z, va.c_str(), median(ta), vb.c_str(), median(tb), median(ta) / median(tb),
+              same ? "bitwise" : "DIFFERS");
+  return same ? 0 : 1;
 }
 
 // ---- --bench-hc-norm -----------------------------------------------------------------------------------------------
@@ -2149,7 +2429,7 @@ int ple_rate(double gb) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool bench = false, rate = false, bench8 = false, bench_i4 = false, bench_hn = false, bench_moe_ = false, bench_tgt = false, deep_i4 = false;
+  bool bench = false, rate = false, bench8 = false, bench_hr = false, bench_gr = false, bench_i4 = false, bench_hn = false, bench_moe_ = false, bench_tgt = false, deep_i4 = false;
   const qk::Q4Shapes* set = nullptr;   // --shapes q4d | q4m: that shape set's family kernels alone
   double gb = 16.0;
   for (int i = 1; i < argc; ++i) {
@@ -2163,6 +2443,12 @@ int main(int argc, char** argv) {
       if (i + 1 < argc && argv[i + 1] == std::string("deep")) deep_i4 = true, ++i;
     } else if (a == "--bench-hc-norm") {
       bench_hn = true;
+    } else if (a == "--bench-hc-rows") {
+      bench_hr = true;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+    } else if (a == "--bench-gdn-runs") {
+      bench_gr = true;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
     } else if (a == "--bench-qsa-tgt") {
       bench_tgt = true;
     } else if (a == "--bench-moe") {
@@ -2180,7 +2466,7 @@ int main(int argc, char** argv) {
       rate = true;
       if (i + 1 < argc && argv[i + 1][0] != '-') gb = std::atof(argv[++i]);
     } else {
-      std::fprintf(stderr, "usage: qwen4exp_kernels_test [--bench-attn | --bench-hc8 | --bench-qsa-i4 | --bench-hc-norm | --bench-moe | --bench-qsa-tgt | "
+      std::fprintf(stderr, "usage: qwen4exp_kernels_test [--bench-attn | --bench-hc8 | --bench-qsa-i4 | --bench-hc-norm | --bench-hc-rows | --bench-gdn-runs | --bench-moe | --bench-qsa-tgt | "
                            "--ple-rate [GB] | --shapes q4d|q4m]\n");
       return 2;
     }
@@ -2200,6 +2486,8 @@ int main(int argc, char** argv) {
   if (bench8) return bench_hc8(d);
   if (bench_i4) return bench_qsa_i4(d, deep_i4);
   if (bench_hn) return bench_hc_norm(d, set ? *set : qk::kFlashNext);
+  if (bench_hr) return bench_hc_rows(d, set ? *set : qk::kQwen4Moe);
+  if (bench_gr) return bench_gdn_runs(d, set ? *set : qk::kQwen4Moe);
   if (bench_moe_) return bench_moe(d, set ? *set : qk::kQwen4Moe);
   if (bench_tgt) return bench_qsa_tgt(d);
   std::printf("qwen4exp_kernels_test on %s\n", d.ctx.name().c_str());

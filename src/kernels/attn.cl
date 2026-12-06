@@ -217,7 +217,7 @@
 // The model's dimensions (model::ModelDesc). Unset FA_Q_HEADS / FA_KV_HEADS (every
 // Qwen3.8 and Agnes command line, unchanged) they are Qwen3.8's, token for token.
 // another model's heads come in as -DFA_Q_HEADS / -DFA_KV_HEADS and the
-// widths follow (Ornith 16 / 2: GQA 8, q||k||v 9216, out 4096); the binary is
+// widths follow (16 / 2: GQA 8, q||k||v 9216, out 4096); the binary is
 // `_Q<q>KV<kv>` (kernels::fa_suffix).
 #ifndef FA_Q_HEADS
 #define Q_HEADS 24        /* full-attention q-heads */

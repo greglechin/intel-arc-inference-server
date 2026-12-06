@@ -38,12 +38,16 @@ bool CpuExperts::has_host_experts(const loader::Q4LoadedModel& m) {
   return false;
 }
 
+bool CpuExperts::built_for(const model::Qwen4ExpDesc& d) {
+  return d.experts == kE && d.top_k == kTopK && d.hidden == kHid && d.moe_inter == cpu::kQ4Inter;
+}
+
 CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4LoadedModel& m, Mode mode,
                        const CpuExperts* pool_of)
     : mode_(mode), pool_(pool_of ? pool_of->pool_ : nullptr),
       pool_mu_(pool_of ? pool_of->pool_mu_ : std::make_shared<std::mutex>()),
       inter_(m.placement.tp ? cpu::kQ4TpInter : cpu::kQ4Inter), share_(m.placement.tp ? 2 : 1) {
-  if (m.desc.experts != kE || m.desc.top_k != kTopK || m.desc.hidden != kHid || m.desc.moe_inter != cpu::kQ4Inter)
+  if (!built_for(m.desc))
     throw std::runtime_error("CpuExperts: built for 512 experts, top 10, hidden 2560, inter 640");
   for (uint32_t i = 0; i < m.parts.size(); ++i) {
     const loader::Q4DevicePart& p = m.parts[i];

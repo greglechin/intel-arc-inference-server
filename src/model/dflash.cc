@@ -280,8 +280,8 @@ void check_dflash_target(const DFlashDesc& d, const DFlashTargetShape& t) {
   if (d.num_target_layers && d.num_target_layers != t.layers)
     bad("num_target_layers " + std::to_string(d.num_target_layers) + " != the target's " +
         std::to_string(t.layers));
-  // A row of the shared embedding - not necessarily a token the tokenizer defines: Ornith's drafter masks with
-  // 248077, the first padded row past its tokenizer's 248077 ids.
+  // A row of the shared embedding - not necessarily a token the tokenizer defines (a padded row past the
+  // tokenizer's ids is legal).
   if (d.mask_id >= target_vocab_rows)
     bad("mask_token_id " + std::to_string(d.mask_id) + " is not a row of the target's embedding (< " +
         std::to_string(target_vocab_rows) + ")");

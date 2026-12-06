@@ -822,7 +822,10 @@ size_t TpEngine::kv_bytes(uint32_t n_pos) const {
 }
 
 namespace {
-// `rows` rows of `width` bytes from src (rows `src_pitch` apart) to dst (rows `dst_pitch` apart), appended to `l`.
+// `rows` rows of `width` bytes from src (rows `src_pitch` apart) to dst (rows `dst_pitch` apart), appended to `l`. Only
+// below 4 GiB into a device allocation: past it the driver's 2D copies read and write wrong bytes
+// (tools/probe/probe_copy_region: every row wrong at 4 and 5 GiB, none below).
+constexpr size_t kCopyRowsReach = size_t(1) << 32;
 void copy_rows(l0::CmdList& l, void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width,
                size_t rows) {
   const ze_copy_region_t region{0, 0, 0, uint32_t(width), uint32_t(rows), 0};   // depth 0: a 2D copy
@@ -924,6 +927,7 @@ namespace {
 struct KvRun {
   uint8_t* dev;
   size_t bytes;
+  size_t end;   // in its allocation, dev's offset plus bytes
 };
 // `rows`: the positions' cache rows as (first row, rows) runs in position order (TpEngine::kv_rows).
 std::vector<KvRun> card_kv_runs(const l0::Mem& k, const l0::Mem& v, const KvLayout& L,
@@ -932,12 +936,13 @@ std::vector<KvRun> card_kv_runs(const l0::Mem& k, const l0::Mem& v, const KvLayo
   for (const l0::Mem* t : {&k, &v}) {
     for (uint32_t l = 0; l < L.layers; ++l)
       for (const auto& [row, n] : rows)
-        runs.push_back({t->as<uint8_t>() + L.rows_offset(l) + size_t(row) * L.row_bytes(), n * L.row_bytes()});
+        runs.push_back({t->as<uint8_t>() + L.rows_offset(l) + size_t(row) * L.row_bytes(), n * L.row_bytes(),
+                        L.rows_offset(l) + size_t(row + n) * L.row_bytes()});
     if (L.form == KvCache::Int8)
       for (uint32_t l = 0; l < L.layers; ++l)
         for (const auto& [row, n] : rows)
-          runs.push_back(
-              {t->as<uint8_t>() + L.scales_offset(l) + size_t(row) * L.scale_row_bytes(), n * L.scale_row_bytes()});
+          runs.push_back({t->as<uint8_t>() + L.scales_offset(l) + size_t(row) * L.scale_row_bytes(),
+                          n * L.scale_row_bytes(), L.scales_offset(l) + size_t(row + n) * L.scale_row_bytes()});
   }
   return runs;
 }
@@ -992,6 +997,8 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) const {
       const size_t t = at / tensor, in = at % tensor;
       const size_t unit = in < rows ? p.kv_lay.row_bytes() : p.kv_lay.scale_row_bytes();
       uint8_t* dst = h + t * out_tensor + 2 * in + (in < rows ? 0 : ks.rows_head) + r * unit;
+      // a card's K (V) is at most 16 layers x 262144 positions (the trained context; a pool's too) x 1 KiB = 4 GiB
+      contract_assert(run.end <= kCopyRowsReach);
       copy_rows(snap_copy(r), dst, 2 * unit, run.dev, unit, unit, run.bytes / unit);
       at += run.bytes;
     }

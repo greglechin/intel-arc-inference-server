@@ -151,21 +151,12 @@ struct UsageOut {
   std::optional<CachedTokens> prompt_tokens_details{};        // chat
   std::optional<ReasoningTokens> completion_tokens_details{};   // chat
 };
-// The llama.cpp server's `timings` (server_slot_stats::to_json): its names, and its meanings.
-struct TimingsOut {
-  uint32_t cache_n, prompt_n;
-  double prompt_ms, prompt_per_token_ms, prompt_per_second;
-  uint32_t predicted_n;
-  double predicted_ms, predicted_per_token_ms, predicted_per_second;
-  std::optional<uint32_t> draft_n{}, draft_n_accepted{};
-};
 struct Body {
   std::string id, object;
   uint64_t created;
   std::string model;
   std::vector<Choice> choices{};
   std::optional<UsageOut> usage{};
-  std::optional<TimingsOut> timings{};
   std::optional<std::vector<uint32_t>> prompt_token_ids{};
 };
 
@@ -180,26 +171,6 @@ UsageOut usage_out(const Request& r, Usage u) {
     usage.completion_tokens_details = ReasoningTokens{u.reasoning_tokens};
   }
   return usage;
-}
-
-TimingsOut timings_out(Usage u) {
-  const uint32_t prompt_n = u.prompt_tokens - u.cached_tokens;
-  // The first id comes out of the prompt pass, so the decode rate counts the ids after it (llama.cpp's n_gen_steps).
-  const uint32_t steps = u.completion_tokens > 0 ? u.completion_tokens - 1 : 0;
-  TimingsOut t{.cache_n = u.cached_tokens,
-               .prompt_n = prompt_n,
-               .prompt_ms = u.prompt_ms,
-               .prompt_per_token_ms = prompt_n > 0 ? u.prompt_ms / prompt_n : 0.0,
-               .prompt_per_second = u.prompt_ms > 0 ? 1e3 / u.prompt_ms * prompt_n : 0.0,
-               .predicted_n = u.completion_tokens,
-               .predicted_ms = u.predicted_ms,
-               .predicted_per_token_ms = steps > 0 ? u.predicted_ms / steps : 0.0,
-               .predicted_per_second = u.predicted_ms > 0 ? 1e3 / u.predicted_ms * steps : 0.0};
-  if (u.draft_n > 0) {
-    t.draft_n = u.draft_n;
-    t.draft_n_accepted = u.draft_n_accepted;
-  }
-  return t;
 }
 
 // The chunk's one choice: chat's delta, or the completion's text.
@@ -502,7 +473,6 @@ std::string completion_body(const Request& r, const std::string& id, uint64_t cr
   if (r.return_token_ids && out_ids != nullptr) choice.token_ids = *out_ids;
   body.choices.push_back(std::move(choice));
   body.usage = usage_out(r, u);
-  if (u.timings) body.timings = timings_out(u);
   if (r.return_token_ids && prompt_ids != nullptr) body.prompt_token_ids = *prompt_ids;
   return json_struct::write(body).dump();
 }
@@ -538,35 +508,38 @@ std::string stream_frame_tool_call(const Request& r, const std::string& id, uint
 }
 
 std::string stream_frame_finish(const Request& r, const std::string& id, uint64_t created,
-                                const std::string& finish_reason, const Usage* timings) {
+                                const std::string& finish_reason) {
   Body body = base(r, id, created, r.chat ? "chat.completion.chunk" : "text_completion");
   body.choices.push_back(chunk_choice(r, ChunkDelta{}, ""));
   body.choices[0].finish_reason = finish_reason;
-  if (timings != nullptr && timings->timings) body.timings = timings_out(*timings);
   return frame(body);
 }
 
 std::string stream_frame_usage(const Request& r, const std::string& id, uint64_t created, Usage u) {
   Body body = base(r, id, created, r.chat ? "chat.completion.chunk" : "text_completion");
   body.usage = usage_out(r, u);
-  if (u.timings) body.timings = timings_out(u);
   return frame(body);
 }
 
-std::string models_body(const std::string& served_name, uint64_t created, uint32_t max_len) {
-  // max_model_len as vLLM lists it: llama-swap copies it into its own listing's context_length, and clients size their
-  // context (and when they compact) from that.
-  struct Model {
-    std::string id, object;
-    uint64_t created;
-    std::string owned_by;
-    uint32_t max_model_len;
-  };
+// One model's object, as GET /v1/models lists it and GET /v1/models/<id> returns it: max_model_len is the context the
+// server runs with (vLLM's field; agent harnesses read it to size their history).
+struct ModelEntry {
+  std::string id, object;
+  uint64_t created;
+  std::string owned_by;
+  uint32_t max_model_len;
+};
+
+std::string models_body(const std::string& served_name, uint64_t created, uint32_t max_model_len) {
   struct Models {
     std::string object;
-    std::vector<Model> data;
+    std::vector<ModelEntry> data;
   };
-  return json_struct::write(Models{"list", {{served_name, "model", created, "b70", max_len}}}).dump();
+  return json_struct::write(Models{"list", {{served_name, "model", created, "b70", max_model_len}}}).dump();
+}
+
+std::string model_body(const std::string& served_name, uint64_t created, uint32_t max_model_len) {
+  return json_struct::write(ModelEntry{served_name, "model", created, "b70", max_model_len}).dump();
 }
 
 }  // namespace server

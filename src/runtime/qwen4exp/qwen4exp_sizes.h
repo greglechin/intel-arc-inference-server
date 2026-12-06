@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -114,7 +115,8 @@ inline constexpr uint32_t kRouteWords = 32, kAttnTgt = 32, kAttnPart = 258, kPle
 //   inj          fp32 [M][4]            the pending inject weights (up_mix writes, the next combine reads)
 //   ab, gdn_o    fp32 [M][128], fp32 [M][48][128]    a||b, gdn_step's output
 //   idx_f32, idx_q   fp32 [M][640], fp32 [M][4][128] the indexer GEMV, the roped query heads
-//   scores       fp32 [M][max_len / 4]  a row's block scores (the term that scales: 1 MiB at 262144)
+//   scores       fp32 [M][max_len / 4]  a row's block scores (the term that scales: 1 MiB at 262144), then u32
+//                [M][kSelCandRow]      the deep select's candidates (q4_qsa_cand, 65.7 KB a row)
 //   list         u32 [qsa layers][M][kListRow]  every QSA layer's selection (positions, count) - the gate S rows
 //   diag         fp32 [qsa layers][M][2]        the 512th / 513th scores
 //   attn_q, attn_gate  fp32 [M][24][256]  attn_prep's
@@ -180,15 +182,15 @@ size_t link_bytes(const model::Qwen4ExpDesc& d, uint32_t dev);
 //   device 0     embed_gather
 //   a GDN layer  15: combine_norm, hc down, up_mix, qkv||z GEMV, a||b, gdn_step, prep_gated_head _SIG, out_proj
 //                GEMV, combine_norm, hc down, up_mix, router GEMV, q4_route, q4_moe_gate_up, q4_moe_down
-//   a QSA layer  19: combine_norm, hc down, up_mix, q||gate||k||v GEMV, indexer GEMV, attn_prep,
-//                q4_qsa_prep / _score / _select, q4_qsa_attn + _reduce, o_proj GEMV, the
+//   a QSA layer  20: combine_norm, hc down, up_mix, q||gate||k||v GEMV, indexer GEMV, attn_prep,
+//                q4_qsa_prep / _score / _cand / _select_cand, q4_qsa_attn + _reduce, o_proj GEMV, the
 //                MLP side's 8 as a GDN layer's
 //   the PLE layer +4: combine_norm _Y_NN (materialise H), q4_ple_gather, key||value GEMV, q4_ple_block (3 when it
 //                is device 1's first layer: the landed H is already materialised)
 //   last device  the final mixer's combine_norm, its down GEMV, up_mix, lm_head, argmax x 2
-// 779 at 48 layers on one card (1 + 36 x 15 + 12 x 19 + 4 + 6); two cards +1 (device 0 ends with
+// 791 at 48 layers on one card (1 + 36 x 15 + 12 x 20 + 4 + 6); two cards +1 (device 0 ends with
 // combine_norm _Y_NN: the materialised H crosses; device 1 starts at its first layer's norm-only _X). `injected` (run with the reference's selections fed in): every QSA layer
-// without q4_qsa_score / _select, 2 fewer. A dense model: the MLP side's router, q4_route and the two MoE launches are
+// without q4_qsa_score / _cand / _select_cand, 3 fewer. A dense model: the MLP side's router, q4_route and the two MoE launches are
 // gate||up, prep_silu_mul and down (3 for 4; the combines that materialise H fold down's slices, _S8_NN).
 size_t device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, bool injected = false);
 size_t decode_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, bool injected = false);
@@ -242,6 +244,9 @@ inline uint32_t pf_ld(uint32_t N) { return pf_pad256(N); }
 inline uint32_t pf_dense_rows(uint32_t pos, uint32_t C) {
   return pos > kPfDenseLast ? 0u : (C < kPfDenseLast + 1 - pos ? C : kPfDenseLast + 1 - pos);
 }
+// A chunk whose select is the deep one (q4_qsa_cand + q4_qsa_select_cand): a short chunk whose last row sees at
+// least kSelDeep blocks.
+bool pf_select_deep(uint32_t pos, uint32_t C);
 // gdn_chunk_q4 (qwen4exp_prefill_gdn.h): its launches and the scratch bytes of one GDN chunk of C rows -
 //   xb bf16 [C][10240], seed bf16 [3][10240], g / beta fp32 [C][48], A / A2 fp32 [C/64][48][64][64],
 //   w / u bf16 [C][48][128], o fp32 [C][48][128]   (PrefillScratch's gdn_* fields at this family's - Qwen3.8's - shape)
@@ -394,7 +399,7 @@ size_t pf_pair_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = kPfC);
 size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t pos,
                                uint32_t C, bool injected = false, bool mtp = false);
 // The MoE block's gate||up reads its rows from x through row_tok (pf_moe_q4gemm _AIX), no gather: the bf16 pass at
-// Ornith's widths (Qwen4-35B-A3B; a tensor-parallel card's halves are not built) from kQ4AixMinRows rows.
+// hidden 2048 (Qwen4-35B-A3B; a tensor-parallel card's halves are not built) from kQ4AixMinRows rows.
 bool pf_moe_aix(const model::Qwen4ExpDesc& d, uint32_t C);
 size_t prefill_chunk_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, uint32_t C,
                               bool injected = false, bool mtp = false);
@@ -519,7 +524,10 @@ VerifySizes verify_sizes(const model::Qwen4ExpDesc& d, const model::Q4Placement&
 // a tp card from the experts (resident f 0.650 / 0.574 -> 0.557 / 0.465 at 4 requests, 65536), and one request on
 // that server decoded x0.78-0.85 of a --max-num-seqs 1 server's speed. The page table: u32 [seqs][kv_pages(max_len)]
 // (a request's entry i is the page of its positions [i kKvPage, (i + 1) kKvPage)).
-inline constexpr uint32_t kMaxSeqs = 4;
+// 4 requests a card: one card 4, two cards (pp, tp) 8 - each engine's cap (replica: an engine a card, 4 each).
+inline constexpr uint32_t kMaxSeqsCard = 4;
+inline constexpr uint32_t kMaxSeqs = 2 * kMaxSeqsCard;
+inline uint32_t max_seqs(uint32_t devices) { return devices == 1 ? kMaxSeqsCard : kMaxSeqs; }
 inline bool pooled(const model::Qwen4ExpDesc& d) { return d.seqs > 1; }
 // 0 with one request.
 uint32_t pool_pages(const model::Qwen4ExpDesc& d, uint32_t max_len);
@@ -689,6 +697,13 @@ size_t dflash_seqs_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uin
 // past it that the projection at prefill width reads (its GEMM's rows up to n padded to 256: the last chunk's)
 inline size_t df_staging_bytes(uint32_t hidden, uint32_t taps, uint32_t window) {
   return (size_t(window) + 256) * taps * hidden * 2;
+}
+// the staging's rows (df_staging_bytes' `window`): the drafter's window; beside several requests the rows of one
+// prefill_runs call, each run's rows inside the window of its end staged run after run - at most the call's rows
+// (`call_rows`: one card a pass, pp two, tp kTpPfChunks) and a window a request
+inline uint32_t df_staging_rows(uint32_t window, uint32_t seqs, uint32_t call_rows) {
+  return seqs < 2 ? window
+                  : uint32_t(std::max<uint64_t>(window, std::min<uint64_t>(uint64_t(seqs) * window, call_rows)));
 }
 
 // --- the split by bytes (the pipeline-parallel rule) ---------------------------------------------------------------------
@@ -1038,6 +1053,14 @@ uint32_t pf_widest_built(const model::Qwen4ExpDesc& d, bool tp, bool ple_bf16_sc
                          const std::function<bool(const std::string&)>& built);
 // The scratch rows an asked --prefill-chunk C past kPfC plans (pf_wide_rows), refused past `widest`.
 uint32_t pf_asked_rows(uint32_t C, uint32_t widest);
+// Budget `b` (its pf_rows) keeps every routed expert on the cards: fill_tier / tp_fill_tier leave none in host memory
+// (no pinned mirror, no host expert route). `tp`: b is tp_expert_budget's.
+bool all_resident(const model::Qwen4ExpDesc& d, const ExpertBudget& b, bool tp);
+// --max-len auto's residency bound: the longest of floor, 2 floor, ... up to cap whose budget `at(len)` keeps every routed
+// expert on the cards (all_resident) - a host expert is read over PCIe 3.0, far past the planner's 1 % slack; 0 when
+// the floor does not (Flash-Next: its experts never fit the cards).
+uint32_t auto_resident_len(const model::Qwen4ExpDesc& d, uint32_t floor, uint32_t cap,
+                           const std::function<ExpertBudget(uint32_t len)>& at, bool tp);
 // tp's chunk rows: pf_chunk_choice against kPfCLong's budget up to kPfCLongMaxLen when `host_fits`
 // it (host memory holds the experts its tier leaves there) and `widest` (pf_widest_built) reaches it, else against
 // kPfCWide's. `at(rows)`: the budget at the startup's length and placement form (tp_expert_budget).

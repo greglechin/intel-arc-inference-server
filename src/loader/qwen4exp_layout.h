@@ -82,7 +82,7 @@ inline size_t q4_gate_up_offset(const model::Qwen4ExpDesc& d, uint32_t e) { retu
 inline size_t q4_down_offset(const model::Qwen4ExpDesc& d, uint32_t e) { return size_t(e) * q4_down_block_bytes(d); }
 
 // --- a hyper-connection block (one gated residual, or the final mixer: no inject rows) ----------------------
-inline constexpr uint32_t kQ4HcGroup = 32;   // the int8 form's k a scale (basalt's "hc8")
+inline constexpr uint32_t kQ4HcGroup = 32;   // the int8 form's k a scale
 inline constexpr size_t q4_hc_i8_bytes(uint32_t K, uint32_t N) {
   return size_t(K) * N + size_t(K / kQ4HcGroup) * N * 2;
 }

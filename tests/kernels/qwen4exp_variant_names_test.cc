@@ -67,6 +67,9 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
       b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * d.moe_inter) + (table ? "_TBL" : ""));
   if (!d.dense())   // the list over several requests' verifies (Qwen4ExpEngine::verify_rows)
     for (bool table : {false, true}) b.insert(kq::rows_moe_variant(kq::kWideRows, table, sh));
+  if (!d.dense()) b.insert(kq::gdn_defer_runs_variant(sh));
+  if (!d.dense())   // one draft step over several requests (Qwen4ExpEngine::draft_rows): the head's MoE at a row each
+    for (unsigned M = 2; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::moe_variant(M, true, false, false, false, sh));
   return b;
 }
 
@@ -79,7 +82,7 @@ model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh) {
 }
 
 // Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, the CPU's
-// host-RAM half experts, decode and verify at M 1..4 and the 16-row list, the prompt pass at both chunk widths and PLE scale forms, the int8
+// host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones, the prompt pass at both chunk widths and PLE scale forms, the int8
 // walk.
 std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d);
 std::set<std::string> tp_bound(const model::Qwen4ExpDesc& d) {
@@ -101,13 +104,19 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
     }
   for (unsigned rank : {0u, 1u})
     for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_variant(true, rank, M, M > 1, true, sh));
-  if (!d.dense())   // the 16-row list a card (B70_VERIFY_M8), its CPU route's MoE beside
-    for (unsigned rank : {0u, 1u}) {
-      for (bool table : {false, true})
-        add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, kq::kWideRows, sh), d.kv8));
-      b.insert(kq::tp_wide_moe_variant(kq::kWideRows, true, true, sh));
-      b.insert(kq::hc_combine_norm_variant(kq::kWideRows, kq::HcSrc::Slices, 1, true, sh));   // the replicated rows' fold
-    }
+  if (!d.dense()) {   // the 16-row list a card (B70_VERIFY_M8), q4m's 8-row ones, the CPU route's MoE beside
+    std::vector<unsigned> rows{kq::kWideRows};
+    if (&sh == &kq::kQwen4Moe)
+      for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) rows.push_back(M);
+    for (unsigned rank : {0u, 1u})
+      for (unsigned M : rows) {
+        for (bool table : {false, true})
+          add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh), d.kv8));
+        b.insert(kq::tp_wide_moe_variant(M, true, true, sh));
+        b.insert(kq::hc_combine_norm_variant(M, kq::HcSrc::Slices, 1, true, sh));   // the replicated rows' fold
+      }
+    b.insert(kq::tp_gdn_defer_runs_variant(sh));   // the drafter's list over several requests' 4-row runs
+  }
   for (bool ple_bf16 : {false, true})
     for (unsigned C : {kq::kPfC, kq::kPfCWide}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
   add(kq::pf_int8_variants(model::q4_tp_card(d, 0), sh));
@@ -298,7 +307,7 @@ int main(int argc, char** argv) {
   // The shape sets' indexer names: the heads, and the dim off 128.
   CHECK(kq::qsa_variant(1, false, kq::kQwen4Dense) == "q4_qsa_M1_T512_W1024_H16D256_I4H" &&
         kq::qsa_variant(1, false, kq::kQwen4Moe) == "q4_qsa_M1_T512_W1024_MR_I4H");
-  // The GDN gated head by the set's output gate: Flash-Next's sigmoid builds (_SIG), a silu set Qwen3.8 / Ornith's.
+  // The GDN gated head by the set's output gate: Flash-Next's sigmoid builds (_SIG), a silu set Qwen3.8's.
   {
     kq::Q4Shapes silu = kq::kFlashNext;
     silu.gate_silu = true;

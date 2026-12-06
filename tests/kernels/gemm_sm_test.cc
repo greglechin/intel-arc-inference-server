@@ -1,7 +1,7 @@
 // gemm_sm_test - for the production small-M GEMM (one card).
 //
 // For every row of kernels::kSmallMTuning (src/kernels/kernels.h) at every M src/kernels/CMakeLists.txt builds
-// for it (M = 2..8, 16, 32 and 64; Ornith's rows at 2..4), on random weights
+// for it (M = 2..8, 16, 32 and 64), on random weights
 // of the shape and random bf16 rows:
 //
 //   N2  the output (the S slices summed in s order, as the consumers fold them) against the fp64 reference
@@ -379,11 +379,12 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
       ++fails;
     }
   }
-  // gemm_sm at G rows, the largest built M up to 16: 16, or 8 for the drafter's batched rows (built at 8 and 32)
+  // gemm_sm at G rows, the largest built M up to 16: 16, or 8 for the drafter's batched rows (built at 8 and 32);
+  // none for a row built at 32 rows only (kSmTpWide32), which has no gemm_sm twin to compare with
   uint32_t G = 0;
   for (uint32_t M : ms)
     if (M <= 16) G = std::max(G, M);
-  if (kernels::gemm_sm_wide_arm(Mmax, t)) {
+  if (G && kernels::gemm_sm_wide_arm(Mmax, t)) {
     Bound bg = bind_gemm_sm(d, t, G);
     for (uint32_t c = 1; c < Mmax / G; ++c) {
       const std::vector<uint16_t> xc(x.begin() + size_t(G) * c * t.K, x.begin() + size_t(G) * (c + 1) * t.K);

@@ -1,7 +1,7 @@
 // the kernel variant names the runtime builds from a model descriptor.
 // Host-only, no device and no compiled kernels: at Qwen3.8's shapes
 // every name is exactly the one main built before (so no binary is
-// renamed - the kernel command-line diff covers the build side), and Ornith's
+// renamed - the kernel command-line diff covers the build side), and other
 // shapes add the suffixes of kernels/shape_suffix.h.
 #include <cstdio>
 #include <string>
@@ -110,52 +110,14 @@ int main() {
            std::string("attn_verify_dpas_M4_T32_KV8"));
   CHECK_EQ(kernels::attn_verify_dpas_variant(4, 32, true), std::string("attn_verify_dpas_M4_T32_KV8"));
 
-  // Ornith: every shape-baking kernel names its own binary (built).
-  const Names o = names(model::ornith());
-  CHECK_EQ(o.embed, std::string("embed_gather_M1_D2048"));
-  CHECK_EQ(o.gdn, std::string("gdn_step_M1_GK16V32"));
-  CHECK_EQ(o.gdn_slots, std::string("gdn_step_slots_M2_G30_GK16V32"));
-  CHECK_EQ(o.gated, std::string("prep_gated_head_M1_GK16V32"));
-  CHECK_EQ(o.attn_prep, std::string("attn_prep_M1_Q16KV2"));
-  CHECK_EQ(o.attn_prep_s1, std::string("attn_prep_M3_Q16KV2_S1"));
-  CHECK_EQ(o.attn_dec, std::string("attn_decode_M1_L16384_B64_Q16KV2"));
-  CHECK_EQ(o.attn_red, std::string("attn_reduce_M1_L16384_B64_Q16KV2"));
-  CHECK_EQ(o.attn_v2, std::string("attn_v2_M1_T32_Q16KV2"));
-  CHECK_EQ(o.pf_embed, std::string("pf_embed_gather_D2048"));
-  CHECK_EQ(o.pf_ab, std::string("pf_ab_proj_D2048"));
-  CHECK_EQ(o.pf_gated, std::string("pf_gated_head_GK16V32"));
-  CHECK_EQ(o.pf_conv, std::string("pf_gdn_conv_GK16V32"));
-  CHECK_EQ(o.pf_wy, std::string("pf_gdn_wy_GK16V32"));
-  CHECK_EQ(o.pf_scan, std::string("pf_gdn_scan_GK16V32"));
-  CHECK_EQ(o.pf_prep_q16, std::string("pf_attn_prep_q16_Q16KV2"));
-  CHECK_EQ(o.pf_attn, std::string("pf_attn_Q16KV2"));
-  CHECK_EQ(o.pf_flash, std::string("pf_flash_attn_Q16KV2"));
-  CHECK_EQ(o.silu, std::string("prep_silu_mul_M1_I512"));
-  CHECK_EQ(o.res_fold, std::string("prep_res_fold_M1_K2048_SP4_G20"));
-  CHECK_EQ(o.norm_finish, std::string("prep_norm_finish_M1_K2048_G20_W20"));
-  CHECK_EQ(o.gemv_qkvz, std::string("gemv_M1_K2048_N12288_S1_L1"));
-  CHECK_EQ(o.gemv_ab, std::string("gemv_bf16_M1_K2048_N128_C16_S16"));
-  // the int4 checkpoint's a||b (the bf16 name above is a checkpoint that keeps
-  // in_proj_a / in_proj_b bf16), and its tokenizer's 248077 ids - Qwen3.8's argmax binary.
-  CHECK_EQ(o.gemv_ab_int4, std::string("gemv_M1_K2048_N128_S1_L1"));
-  CHECK_EQ(o.argmax, std::string("argmax_stage1_M1"));
   // Qwen3.8's checkpoints ship a||b bf16: their int4 row exists in the descriptor
   // (the same contract at K 5120) but no binary is built for it - a capture would name it.
   CHECK_EQ(q.gemv_ab_int4, std::string("gemv_M1_K5120_N128_S1_L1"));
-  // the MoE block's binaries (src/kernels/CMakeLists.txt's Ornith block) and the
-  // geometry capture.cc binds them with: the router || shared-gate GEMV at 272 columns,
-  // moe_gate_up over 9 slots x 16 work-groups of 256, moe_down over 128 n-tiles of 288.
-  const model::MoeDesc& om = model::ornith().moe;
-  CHECK_EQ(kernels::moe_variant(1, om.experts, om.top_k, model::ornith().hidden,
-                                om.expert_intermediate),
-           std::string("moe_M1_E256_T8_D2048_I512"));
-  CHECK_EQ(kernels::gemv_bf16_variant(1, 2048, om.router_n(), kernels::gemv_bf16_tiling(om.router_n())),
-           std::string("gemv_bf16_M1_K2048_N272_C16_S16"));
-  CHECK_EQ(kernels::moe_gate_up_wg(), 256u);
-  CHECK_EQ(kernels::moe_down_wg(om.top_k), 288u);
-  CHECK_EQ(kernels::moe_gate_up_groups(om.top_k, om.expert_intermediate), 144u);
+  // other widths carry their suffixes (the hidden-2048 binaries the q4m shape set reuses).
   CHECK_EQ(kernels::gemv_variant(1, 4096, 2048, 4, 0), std::string("gemv_M1_K4096_N2048_S4_L0"));
   CHECK_EQ(kernels::prep_res_fold_variant(1, 2048, 0, 20), std::string("prep_res_fold_M1_K2048_SP0_G20"));
+  CHECK_EQ(kernels::gdn_step_variant(1, 16, 32), std::string("gdn_step_M1_GK16V32"));
+  CHECK_EQ(kernels::pf_flash_attn_variant(16, 2), std::string("pf_flash_attn_Q16KV2"));
 
   std::puts("variant_names_test OK");
   return 0;

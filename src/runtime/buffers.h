@@ -97,9 +97,6 @@ struct DecodeScratch : DecodeScratchDims {
   l0::Mem attn_out;       // bf16 [M][6144]
   l0::Mem logits;         // fp32 [M][248320] = 7.95 MB
   l0::Mem argmax_part;    // fp32+idx pairs, stage-1 output: [M][243][2]
-  // a MoE model's router logits, route rows and SiLU x up rows - one
-  // allocation at runtime::moe_scratch_layout's offsets; null on a dense model.
-  std::unique_ptr<l0::Mem> moe;
 
   size_t bytes() const;
 
@@ -174,10 +171,6 @@ struct PrefillScratch : PrefillScratchDims {
   // pf_s_buffer() / pf_p_buffer() below.
   l0::Mem pf_o;         // fp32 [24][kC][256]           O = PV, all heads
   l0::Mem pf_rowsum;    // fp32 [24][kC]
-  // a MoE model's routing, sorted rows, expert activations and the per-chunk
-  // expert weight batch - one allocation at runtime::moe_prefill_layout's offsets; null
-  // on a dense model (runtime/prefill/moe.cc).
-  std::unique_ptr<l0::Mem> moe;
   uint32_t max_len;
   // The positions kv8_raw_buffer() holds, K's then V's at k + kv8_len x kv-heads x 256. One sequence prefills at
   // a time and its rows are slot-relative (kv_base apart), so with several sequences it is the per-request cap, not
@@ -191,7 +184,7 @@ struct PrefillScratch : PrefillScratchDims {
   // The model this scratch was sized for (its widths are the descriptor's).
   const model::ModelDesc& desc() const { return *desc_; }
   // Heads that share one QKᵀ / softmax launch on the composed attention path:
-  // one GQA group (6 on Qwen3.8, 8 on Ornith: ModelDesc::fa_gqa). A tile spanning
+  // one GQA group (6 on Qwen3.8: ModelDesc::fa_gqa). A tile spanning
   // a group boundary would need two B pointers in one batched launch, which is
   // why it is the group and not A14's illustrative 4 ("The
   // head tile Lh").
@@ -204,8 +197,7 @@ struct PrefillScratch : PrefillScratchDims {
 
   // the l0 backend's expansion, allocated on first use (pattern one
   // level down) so a session pays only for the backend it runs.
-  l0::Mem& slab_buffer();      // L0: bf16 [widest int4 K][1024] (Qwen3.8 35,651,584 B = 17408*1024*2;
-                               // Ornith's 4096, out_proj / o_proj)
+  l0::Mem& slab_buffer();      // L0: bf16 [widest int4 K][1024] (Qwen3.8 35,651,584 B = 17408*1024*2)
   // the composed attention's score scratch, allocated on the first
   // composed `attn_chunk` (the tests' reference, set_attn_mode_for_test). The
   // flash path never touches them; int8 flash uses its smaller kv8_raw_buffer instead.
@@ -213,14 +205,9 @@ struct PrefillScratch : PrefillScratchDims {
   l0::Mem& pf_p_buffer();      // bf16 [s_heads()][kC][max_len]  P = softmax(S)
   l0::Mem& kv8_raw_buffer();   // bf16 [2][kv8_len][4][256], exact int8 values, scales applied by flash
                                // (a tp card's l0-int8 split chunk, its own rows as their rotated bf16)
-  // MoE, l0: weight `w`'s pf_gemm B slab, `bytes` long, allocated on the first call (`fresh` true:
+  // weight `w`'s pf_gemm B slab, `bytes` long, allocated on the first call (`fresh` true:
   // the caller fills it - prefill::tiled_slab) and kept for the session; runtime::route_slab_bytes counts them.
   l0::Mem& gemm_slab(const void* w, size_t bytes, bool& fresh);
-  // weight `w`'s slab if gemm_slab made one, else null (linear_l0 reads a resident bf16 linear).
-  const l0::Mem* find_gemm_slab(const void* w) const {
-    const auto it = gemm_slabs_.find(w);
-    return it == gemm_slabs_.end() ? nullptr : &it->second;
-  }
   size_t lazy_bytes() const;
   // The lazy allocations (PrefillLazySizes' names), null until their accessor above makes them. Public so the
   // reflected walks reach them; the accessors are the way in.
@@ -232,7 +219,7 @@ struct PrefillScratch : PrefillScratchDims {
   l0::Context* ctx_;
   const model::ModelDesc* desc_;
   uint32_t chunk_cap_;
-  [[=gs::Outside("one slab per weight, made on first use: route_slab_bytes and dense_slab_bytes count them")]]
+  [[=gs::Outside("one slab per weight, made on first use: route_slab_bytes counts them")]]
   std::map<const void*, l0::Mem> gemm_slabs_;
 };
 
@@ -367,7 +354,6 @@ struct DecodeBuffers {
   // --- per-step scratch (overwritten every token) ---
   l0::Mem &resid, &x, &partials, &ab_out, &norm_sumsq, &gdn_o, &attn_q, &attn_gate,
       &attn_part, &attn_out, &logits, &argmax_part;
-  l0::Mem* moe;   // DecodeScratch::moe, null on a dense model
   uint32_t max_len;
   KvLayout kv_lay;   // kv_k / kv_v's form and layout (PersistentBuffers::kv_lay)
 

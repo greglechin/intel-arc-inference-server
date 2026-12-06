@@ -276,7 +276,7 @@ Q4_PF_DEQUANT(q4_pf_dequant_dn_shb, PF_INTER, PF_D, Q4_EXPERT_DN, 1)
 //             sum = sum + rf(f32(y[pair_row[t][k]][n]) x w_k)        the product rounded to bf16, then the fp32 add
 //   out[t][n] = rne(f32(rne(sum)) + f32(rne(f32(y[shared row + t][n]) x sg)))
 //
-// - decode's chain with the down sums read instead of computed; NOT folded into H. (Ornith's combine): every
+// - decode's chain with the down sums read instead of computed; NOT folded into H. (pf_moe.cl's combine): every
 // row is read as one 16-byte piece a lane (a 256-byte message a sub-group; one column a lane was a 32-byte message),
 // each column's chain unchanged. PF_COMBINE_C1 (a test-only binary, tests/kernels/qwen4exp_pf_glue_test.cc) keeps the
 // one-column-a-lane form, grid (PF_D / 256, C), for the comparison.

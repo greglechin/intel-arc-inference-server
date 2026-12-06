@@ -122,8 +122,6 @@ void check_tp1_and_refusals() {
   CHECK_EQ(qkvz.card.N, 16384u);
   CHECK_EQ(find(s, "down")->card.K, 17408u);
   CHECK_EQ(find(s, "head")->card.N, 248320u);
-  // a MoE model (Ornith) is not this probe's: dense only
-  CHECK(throws([] { tp::tp_shapes(model::ornith(), 0, 2); }));
   // an uneven split (3 does not divide 4 kv heads) and a bad rank
   CHECK(throws([] { tp::tp_shapes(model::qwen38(), 0, 3); }));
   CHECK(throws([] { tp::tp_shapes(model::qwen38(), 2, 2); }));

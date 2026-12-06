@@ -64,6 +64,9 @@ class CpuExperts {
   CpuExperts(const CpuExperts&) = delete;
   CpuExperts& operator=(const CpuExperts&) = delete;
   static bool has_host_experts(const loader::Q4LoadedModel& m);
+  // the widths its kernels are built for (Qwen3.8-Flash-Next's: 512 experts, top 10, hidden 2560, inter 640); other
+  // models read their host-memory experts over PCIe
+  static bool built_for(const model::Qwen4ExpDesc& d);
 
   // A layer's hand-off on card `card` at M rows (li: the part's layer index; valid when has(card, li)).
   struct Channel {

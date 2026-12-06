@@ -7,7 +7,7 @@ it is, or who are about to change one.
 
 The kernels are OpenCL C in `src/kernels/`, compiled ahead of time for the B70 with `ocloc`; the host code that
 launches them is in `src/runtime/`. The doc covers the kernels of the main model, Qwen3.8-27B, for decode
-(generating one token at a time) and for prefill (reading the prompt in chunks), then Ornith's mixture-of-experts
+(generating one token at a time) and for prefill (reading the prompt in chunks), then the mixture-of-experts
 prompt pass. The other models' own kernels are listed at the end.
 
 ## Map
@@ -33,7 +33,7 @@ prompt pass. The other models' own kernels are listed at the end.
   [`argmax`](#argmax---deterministic-greedy-sampling-in-two-fixed-stages)
 - [`gdn_step`, the gated delta-rule decode step](#gdn_step---the-gated-delta-rule-decode-step)
 - [Decode attention](#decode-attention), including the int8 KV cache and the verify attention
-- [Prefill kernels](#prefill-kernels), including [the MoE prompt pass](#the-moe-prompt-pass-ornith) and
+- [Prefill kernels](#prefill-kernels), including [the MoE prompt pass](#the-moe-prompt-pass) and
   [how the prefill kernels got here](#how-the-prefill-kernels-got-here)
 - [Vision tower kernels](#vision-tower-kernels)
 - [Inkling's vision tower](#inklings-vision-tower)
@@ -991,7 +991,7 @@ identically on both sides (`out_i = fma(x_i, cos_i, −(x_{i+32}·sin_i))`,
 
 ### M-RoPE: the `_MR` twins
 
-The images of Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B give a token three rotary positions (see
+The images of Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B give a token three rotary positions (see
 [03-models.md](03-models.md)). The target's attention (and the Qwen4 engines' indexer) preps that serve them are built a
 second time under `-DMROPE`, named with an `_MR` after the shape suffix and before the other tags
 (`attn_prep_M1_MR`, `attn_prep_M1_Q16KV2_MR_KV8`, `attn_prep_M5_Q12KV2_MR_KV8_ROWS_PG2048`,
@@ -999,8 +999,8 @@ second time under `-DMROPE`, named with an `_MR` after the shape suffix and befo
 `attn_prep_M1_Q24KV2_MR` and a tensor-parallel card's `attn_prep_M1_Q12KV1_MR`). On `runtime::Engine`, `add_mr_twin` (in
 `src/kernels/CMakeLists.txt` and `src/kernels/prefill/CMakeLists.txt`) makes each from the plain binary's own command
 line plus the M-RoPE defines, at every M, KV form (bf16, int8, int8 with int8 q, a tensor-parallel card's own rows),
-row build and page of the 24 / 4 (Qwen3.8), 16 / 2 (Ornith) and 12 / 2 (a tensor-parallel Qwen3.8 card) shapes; the
-kernel tables (`tp`, `ornith_mtp`) bind the twin in the plain binary's row. The MTP head's writers (`_S1`, `_KVO`)
+row build and page of the 24 / 4 (Qwen3.8) and 12 / 2 (a tensor-parallel Qwen3.8 card) shapes; the
+kernel tables (`tp`) bind the twin in the plain binary's row. The MTP head's writers (`_S1`, `_KVO`)
 have none: the head keeps index positions. Flash-Next's change adds 92 names, replaces the 51 plain paged-pool forms of
 its own pool block with the twins' paged forms, and moves no other binary's command line (compared across 4,490
 names); its other plain binaries stay built beside the twins, for the kernel tests that run a prep without positions.
@@ -1023,7 +1023,7 @@ it always read. `tools/probe/mrope_pocl.py` runs the twins on the CPU through Po
 to the plain kernels, and shifted and 3D positions are bit-equal to a numpy model of transformers'
 `apply_rotary_pos_emb` with the recomposed cos/sin (the int8-KV writers: to the plain binary at the shifted position).
 It covers the decode, paged, row-table and prompt-pass builds at the three shapes and the int8-KV forms; the binaries
-it names are the ones the engines bind (`variant_names_test`, `ornith_mtp_names_test`, `qwen38_tp_names_test`).
+it names are the ones the engines bind (`variant_names_test`, `qwen38_tp_names_test`).
 
 ### What the tests assert
 
@@ -1121,11 +1121,16 @@ moved a DFlash verify row's logits by up to 9 and its argmax off the f32 top. Ra
 
 Which attention a list binds comes from the table in `runtime/verify_attn.h`, by M, KV form and key count: v2 at
 M = 1 always, and DPAS at M >= 2 from a measured depth. For bf16: M = 2 from 11585 keys, M = 3..5 from 4096, M =
-6..8 always. For int8: M = 2 from 11585, M = 3..4 from 4096. The paired v2/DPAS time ratio at 32768 keys is 1.22
+6..8 always. For int8: M = 2 from 11585, M = 3..4 from 4096, M = 5..8 always. The paired v2/DPAS time ratio at 32768 keys is 1.22
 (bf16, M = 2), 1.71 (M = 4) and 8.22 (M = 8), timed on a busy machine. A later long-context rework (int8 K by 2D reads,
 S split by key atom, P·V by dimension atom) made the whole verify step at 150k keys 11.4% faster in bf16 and 20.5%
 faster in int8, bitwise the previous kernel. Re-timing on that kernel would move four of the thresholds, but each
 move changes rounding, so they stay until the f32 judge has checked them.
+
+The 5..8-row lines (both KV forms) use the `SOLO` split: the plain one (one sub-group per row block owning all 256
+dims) spilled 6.6 to 10.6 KB of registers at 256 GRF. `SOLO` has no spill and is bitwise the same
+(`attn_verify_bitwise_test`); at 8 rows and 8 key blocks it ran 1.47 / 1.15 / 0.94 / 0.87x the plain line's time at 1k /
+4k / 32k / 128k keys (bf16, 16 attention layers).
 
 The 16-row line, for prompt lookup's wide verify, takes the same split at one key slice. Each row block's two
 sub-groups compute one key atom of the scores each and swap them through SLM (`PAIR`); 8 more sub-groups make 32
@@ -1298,8 +1303,7 @@ folded with `log2(e)` so the exponential is `exp2` (the flash research below exp
 `pf_attn_gate` (`pf_attn.cl`) is `attn_reduce`'s tail, `rne_bf16(f32(rne_bf16(o)) · sigmoid(gate))`, with the gate
 read from `qkv_partials`
 
-Whole chunks on Qwen3.8 and Ornith run the same source's pair form, `pf_flash_attn_pair` (`PAIR=1`; Ornith's walk
-uses `pf_flash_attn_pairg`, with the gate fused into the epilogue). With 8 rows a sub-group, every K and V operand
+Whole chunks on Qwen3.8 run the same source's pair form, `pf_flash_attn_pair` (`PAIR=1`). With 8 rows a sub-group, every K and V operand
 feeds one `dpas.8x8`: 68 KB of operand reads per 128 DPAS a 64-key tile, which held the kernel near 21 % of the bf16
 peak at any depth. In the pair form two sub-groups share 16 rows of one head. Sub-group k computes the scores of key
 atoms 2k and 2k+1 for both 8-row blocks. The row maxima meet in SLM, sub-group 0 hands its `p0 + p1` to sub-group 1,
@@ -1307,39 +1311,34 @@ which finishes the row sum in the original order, and both publish P in SLM. Eac
 dimensions over all four key atoms in order. Every operand feeds two row blocks, so the reads fall to 43 KB per 128
 DPAS, and since no value, operand or order changes the output is bitwise the 8-row kernel's. A work-group is two
 such pairs, two q-heads, on the same 16 rows. Measured with `tools/probe/probe_pf_attn_long` on one layer, a
-2048-row chunk: 0.62 to 0.75 of the 8-row kernel's time at 2k to 128k keys on Qwen3.8 (34 % of peak), and 0.68 to
-0.74 of Ornith's former 32-row form at 2k to 262k keys. The int8 KV cache's whole chunks on Qwen3.8 run the same
+2048-row chunk: 0.62 to 0.75 of the 8-row kernel's time at 2k to 128k keys on Qwen3.8 (34 % of peak). The int8 KV cache's whole chunks on Qwen3.8 run the same
 structure over the widened rows, `pf_flash_attn_kv8_raw_pair` (`kv8.cl`, `KV8_PAIR=1`): each sub-group multiplies
 its own key atoms' scores by their K scales and its own P atoms by their V scales before publishing them, so the
 output is bitwise `pf_flash_attn_kv8_raw`'s; `probe_pf_attn_long --kv8` measures 0.59 to 0.60 of its time at 64k
 and 128k keys. A whole chunk of more than 2048 rows launches the pair form 2048 rows at a time (rows r.. as their own
 chunk at `pos + r`, bitwise): deep in the cache one 4096-row launch ran 4 to 12 % slower than two 2048-row ones
-(`probe_pf_attn_long --sub`; Qwen3.8 at 64k keys 0.733 to 0.668 of the 8-row kernel, Ornith at 128k 0.704 to 0.61),
+(`probe_pf_attn_long --sub`; Qwen3.8 at 64k keys 0.733 to 0.668 of the 8-row kernel),
 which is what the engine's 4096-row chunks saw: the probe at C = 4096 summed over a 128k prompt predicts 61.3 s of
 attention, the engine's profile measured 64.0 s. Served on one card with 4096-row chunks (one run each against
-the one-launch build): Ornith 128k 36.6 to 35.0 s, 262k 123.7 to 119.7 s, Qwen3.8 64k with the int8 cache 49.5 to
+the one-launch build): Qwen3.8 64k with the int8 cache 49.5 to
 47.7 s, its bf16 cache 64k and 128k under 1 % (48.0 to 47.8 s, 125.7 to 124.7 s); 2048-row chunks are unchanged. The
 kernel itself is bound by its operand loads, not its softmax:
 without the S product it takes 0.44 of its time, without P·V 0.52, and with the K and V reads kept in a few cached
 tiles still 0.82. Bitwise changes that did not pay: skipping the O rescale when no row maximum moved and the mask on
 tiles wholly inside the causal bound (1.05x, the branch costs the schedule), one shuffle tree for all eight row maxima
 (1.07x), the hardware bf16 convert for P (1.00x), prefetching the K and V tiles one to four tiles ahead (1.7-2.6x),
-other work-group orders in one launch (bands of 32-128 row blocks: Ornith 0.62-0.66, Qwen3.8 no better than the split
-launches) and other heads a work-group (Qwen3.8 HPW 3 0.68-0.73, Ornith HPW 8 0.63-0.65, both no better than HPW 2 in
-2048-row launches). The split form for short chunks, the paged KV of sequence slots and the TP card's 12 / 2 heads keep
-the 8-row kernel (Ornith has no int8-KV prompt path).
+other work-group orders in one launch (bands of 32-128 row blocks, no better than the split launches) and other
+heads a work-group (HPW 3 0.68-0.73, no better than HPW 2 in 2048-row launches). The split form for short chunks, the paged KV of sequence slots and the TP card's 12 / 2 heads keep
+the 8-row kernel.
 
 A short chunk deep in the cache - an agentic turn of a few to a few hundred new tokens - gives a whole-chunk launch
-only a handful of work-groups: 16 rows on Ornith are 8 work-groups for the whole card, each walking every key. The
+only a handful of work-groups for the whole card, each walking every key. The
 split form (`pf_flash_attn_split`, `SPLIT=1`, the 8-row kernel's tile loop) cuts the key range into spans, one
 work-group per span, 8 rows and kv head, each writing its unnormalised O and its running max and sum; `pf_flash_merge`
 folds the spans (the largest max, each span weighted by `exp2` of its distance to it). It changes the softmax's
 association, so it is judged, not bitwise: on synthetic data `flash_split_test` holds it to the fp64 attention (it
 lands closer than the whole-chunk kernel). The span count is a rule in `runtime/prefill/attn.cc`. On Qwen3.8 it takes
-chunks to 128 rows from 1024 keys (a 16-row turn at 128k keys 4.5x faster). On Ornith (16 / 2 heads) it takes twice
-the spans, cut to whole waves of 128 work-groups, and chunks to 256 rows from 8192 keys; the merge there also applies
-the output gate (`pf_flash_mergeg`, bitwise `pf_attn_gate`). Ten FA layers at 128k keys: 16 rows 130.7 to 10.5 ms, 64
-rows 130.7 to 33.8 ms, 256 rows 158.5 to 121.6 ms.
+chunks to 128 rows from 1024 keys (a 16-row turn at 128k keys 4.5x faster).
 
 The composed attention (`pf_gemm_T1` for `S = QKᵀ` per 256-row block, `pf_softmax_causal`, `pf_gemm_T0` for `P V`,
 batched over a group's six q-heads, then `pf_attn_gate`) is kept only as the correctness reference the tests grade
@@ -1399,9 +1398,9 @@ Two pitfalls from this family:
 
 #### The MoE models' form
 
-Ornith and Qwen3.8-Flash-Next run `pf_gdn_front` in place of `pf_gdn_conv` + `pf_gdn_l2norm`. It is bitwise: each
+Qwen3.8-Flash-Next runs `pf_gdn_front` in place of `pf_gdn_conv` + `pf_gdn_l2norm`. It is bitwise: each
 (position, head)'s 128-lane l2norm tree is evaluated by one sub-group, with the same pairs and the same adds. On
-`l0`, Ornith also runs `pf_gdn_intra` in place of `pf_gdn_A`, `pf_gdn_solve`, `pf_gdn_wu` and `pf_gdn_A2_hilo`, with
+`l0`, it also runs `pf_gdn_intra` in place of `pf_gdn_A`, `pf_gdn_solve`, `pf_gdn_wu` and `pf_gdn_A2_hilo`, with
 one work-group per (head, 64-position sub-chunk). Inside it:
 
 - A and A2 are bf16 DPAS dots, whose operands are exact;
@@ -1420,12 +1419,10 @@ The rest of a MoE model's layer is also bitwise:
   takes it too, one launch a norm);
 - `pf_gemv_rows` (`pf_route.cl`) is the router and a‖b GEMVs at 16 rows × 2 column tiles a work-group.
 
-### The MoE prompt pass (Ornith)
+### The MoE prompt pass
 
-Ornith's layers have a different shape from Qwen3.8's: hidden size 2048, 30 GDN and 10 attention layers, and a
-256-expert MoE (each token routed to 8 experts plus a shared one) in place of the dense MLP. Its one-card prompt pass
-reads a 4,096-token prompt at 11,036 t/s and a 16,384-token prompt at 8,800. Every kernel below is bitwise against
-the one it replaced unless it says otherwise.
+A mixture-of-experts layer has a routed expert block (each token routed to a few experts plus a shared one) in place
+of Qwen3.8's dense MLP. Every kernel below is bitwise against the one it replaced unless it says otherwise.
 
 The MoE block of a chunk (`src/runtime/prefill/moe.cc`):
 
@@ -1437,7 +1434,7 @@ The MoE block of a chunk (`src/runtime/prefill/moe.cc`):
    writes a tile table padded with -1, so the host never reads per-expert counts.
 3. Gather and GEMM. `pf_moe_q4gemm` is the grouped expert GEMM: one launch covers every expert's tiles, and it reads
    the int4 expert blocks directly, converting them to bf16 in registers as the k loop reaches them. There is no
-   separate dequant pass over the layer's 256 experts. The gate‖up form applies SiLU in its epilogue, and reads the
+   separate dequant pass over the layer's experts. The gate‖up form applies SiLU in its epilogue, and reads the
    shared expert's rows straight from the chunk's activations (`SH_X`), so the gather writes only the routed rows.
 4. Combine. The weighted sum of each token's expert outputs and the next RMSNorm read 16-byte pieces a lane.
 
@@ -1904,9 +1901,43 @@ in a directory or file of `src/kernels/` and are described in their source heade
 
 | where | what |
 |---|---|
-| `moe.cl`, `prefill/pf_moe*.cl` | Ornith 1.5's mixture-of-experts block for one decode step (route, gate‖up, down) and its prefill GEMMs |
+| `moe.cl`, `prefill/pf_moe*.cl` | the mixture-of-experts block for one decode step (route, gate‖up, down) and its prefill GEMMs |
 | `kolibri/` | Kolibri-1: sliding-window and full attention, experts |
-| `qwen4exp/` | Qwen3.8-Flash-Next: the block-selection attention, experts, per-layer embeddings, multi-token head |
-| `dflash/` | the DFlash draft model |
+| `qwen4exp/` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: the block-selection attention, experts, hyper-connections, per-layer embeddings, multi-token head (below) |
+| `inkling2/` | Inkling 2 Mini: the FP32 residual and depth mix, the rows into the attention cache, the int8 prompt linears, the drafter's inputs |
+| `dflash/` | the DFlash 2 drafter: its attention over the context ring, the candidate lists and the selector walk |
 | `tp.cl`, `prefill/pf_tp.cl` | tensor parallel: the all-reduce after each row-parallel linear by P2P writes, and one card's half of the argmax |
 | `noop.cl`, `ctrl_read.cl`, `bw_sum.cl` | measurement helpers: per-launch fixed cost, a control-block read, a read-only bandwidth probe |
+
+### Flash-Next and Qwen4-35B-A3B (`qwen4exp/`)
+
+Qwen3.8-Flash-Next and Qwen4-35B-A3B share one kernel family: a residual of 4 hyper-connection streams, GatedDeltaNet
+layers beside sparse-attention (QSA) layers, an expert MLP with a shared expert, per-layer n-gram embeddings and an
+MTP head. The sources are named `q4_*`; every shape that differs between the two models (hidden width, heads, expert
+count and width, the K splits of the expert kernels) is a define in the binary's name, so Flash-Next's names are
+unchanged. Qwen4-35B-A3B has 256 experts of width 512 and 16 query heads on 2 key-value heads; Flash-Next has 512
+experts of width 640 and 24 on 2. The GatedDeltaNet layers run the Qwen3.8 kernels (`gdn_step`, `pf_gdn_*`).
+
+| source | what it does |
+|---|---|
+| `q4_hc.cl` | the hyper-connections: a gated residual is a combine + grouped norm, a bf16 GEMV and an up-mix. The mixers run in int8 (`q4_hc_down_i8`), and the prompt pass does the up-mix on the matrix engine |
+| `q4_qsa.cl` | the sparse-attention indexer (int4 x int4 on DPAS after a 128-point Hadamard): the query prep and compressed keys, the block scores, and the select of the top 512 blocks plus the open block |
+| `q4_qsa_attn.cl` | decode attention over the selected position list: waves of 16 positions, a fixed-order online softmax, slices merged ascending |
+| `q4_pf_attn.cl` | the prompt pass's attention for rows past the dense range, each row over its own selection |
+| `q4_moe.cl`, `q4_moe_union.cl` | the softmax route (exact ties to the lower id) and the shared-expert block; the union form reads each distinct expert once for every verify row that chose it, bitwise the per-row form |
+| `q4_pf_moe.cl` | the routed experts over a prompt chunk: sort, gather, dequantise, combine around the grouped GEMMs of `prefill/pf_moe_gemm.cl` |
+| `q4_ple.cl`, `q4_pf_ple.cl` | the n-gram embedding: the gather from the int8 table in host memory by a device-computed index, and the block with its conv ring |
+| `q4_mtp.cl` | the MTP head's fusion of the embedding and the hidden state |
+| `q4_expert_check.cl` | the load check of the expert blocks on the cards and in pinned host memory |
+
+The select has two forms. Rows with few blocks use one work-group's radix select. Deep in the cache the select runs in
+two launches (`q4_qsa_cand`, `q4_qsa_select_cand`): each of 16 slices keeps its top 513 blocks, and the second launch
+selects over the candidates. Decode and verify rows take it, and so do prompt-pass chunks of at most 64 rows. A 16-row
+chunk's score and select a layer went from 832 to 193 us at 512k positions; a 256-row chunk keeps the plain select
+(691 against 878 us at 128k). The prompt pass's plain select uses 256 lanes a row, 0.31-0.40x the decode form's time
+for an 8192-row chunk 8-32k deep.
+
+The verify lists (2 to 8 rows, and the 16-row list that several requests share under DFlash 2) bind the union MoE and the
+row-list attention; the 5..8-row forms of both were rebuilt without private arrays, which removed their register
+spills. Tensor-parallel cards bind the same kernels at the half widths (12 query heads on 1 key-value head, the
+experts at half width, each slot's fp32 partial sent to the peer card).

@@ -17,26 +17,31 @@
 //   P5 a snapshot taken from one request (its first block: state and KV) restored into another (other pages) and its
 //      prompt continued: bitwise the first request's trace alone;
 //   P6 memory_use is the plan's (one card / pp: plan, tp: tp_plan): the pool once, every request's own state, scratch
-//      and hand-off (tp: crossings).
+//      and hand-off (tp: crossings), and on one card the shared rows' stage (build_rows).
 // Both engines load the same expert tier, 8 of each layer's 512 experts resident and the rest read from host memory
 // (more than the prompt scratch lends on the 4-layer synthetic), so
 // the pool engine lends each idle request's own buffers to the tier (Q4LendState::add_request): every request above
 // starts on buffers it took back from the tier and zeroed, and its ids are held to its run alone.
 //   P7 every request on its own thread (bind: b70-serve's form - pp's two in flight, tp's turns a step at a time), its
 //      prompt in pieces and its iterations: each bitwise itself alone, and every page free after the resets.
-// With `pass` (one card): several requests' prompt pieces in one pass (Qwen4ExpEngine::prefill_runs, a 4096-row
-// scratch), each ending piece's head after it (prefill_head), then the requests' iterations - each request against
-// its trace alone on the one-request engine at the same cuts (prefill of each piece), every piece's rows and the
-// pass's on the same side of the small GEMM's 1024 rows:
-//   B1 a lone request's pieces of 1536 ids a pass each: bitwise prefill();
+// With `pass`: several requests' prompt pieces in one pass (Qwen4ExpEngine::prefill_runs - pp2: two passes walked as a
+// pair - or Qwen4ExpTpEngine::prefill_runs, a 4096-row scratch), each ending piece's head after it (prefill_head),
+// then the requests' iterations - each request against its trace alone on the one-request engine at the same cuts
+// (prefill of each piece), every piece's rows and the pass's on the same side of the small GEMM's 1024 rows:
+//   B1 a lone request's pieces of 1536 ids a pass each: bitwise prefill() (pp2 / tp: it is prefill());
 //   B2 two requests' pieces of 1536 ids into passes of 3072 rows, and three requests' of 1280 into 3840: each bitwise
 //      itself alone (B4: the others' different prompts leave its pages and state alone);
-//   B3 every request's pieces of 128 ids into passes of up to 512 rows: each bitwise itself alone.
+//   B3 every request's pieces of 128 ids into passes of up to 512 rows: each bitwise itself alone;
+//   pp2 / tp: B6 up to four requests' 2048 ids into two passes of 4096 rows (pp2: a pair; tp: two in flight), and B7
+//      two requests' 2560 ids into 4096 + 1024 rows - the second's run split over both passes, alone cut the same
+//      way (1536, then 1024): each bitwise itself alone.
 // With `rows` (one card): the requests' prompts in pieces as above, then each iteration's verifies in one list
-// (Qwen4ExpEngine::draft_rows: each draft step one list over the requests; verify_rows: one verify over every
-// request's 4 rows; each commits):
+// (each request's own draft chain; verify_rows: one verify over every request's 4 rows; each commits):
 //   V1 two requests, V2 every request (up to 4: 16 rows): each bitwise itself alone - its ids, its logits after each
 //      commit and every layer's state.
+//   D1, D2 the same with each draft step one list over the requests (draft_rows: lossless, not bitwise the request's
+//      own drafts): each request's ids the same as alone over the ids both hold, and over the requests no fewer ids
+//      (the drafts accepted at least as often).
 // With `rows-cost` (one card, the expert tier as loaded, no check): after N prompts of 2048 ids, the median of 8 of
 // each request's verify(3) one after another against one verify_rows over all of them, ms.
 #include <algorithm>
@@ -143,13 +148,19 @@ void finish(E& e, Trace& t) {
 
 // Requests `reqs` (with their prompts) run together: piece by piece, then iteration by iteration, every pool call
 // followed by P2's check. One request: its trace alone.
+// `lens`: one request's pieces at these lengths in place of `cut`'s, each prefill at `chunk` rows (0: the engine's).
 template <class E>
 std::vector<Trace> together(E& e, const std::vector<uint32_t>& reqs, const std::vector<Ids>& prompts, int& bad,
-                            size_t cut = kPiece) {
+                            size_t cut = kPiece, const std::vector<size_t>& lens = {}, uint32_t chunk = 0) {
   const size_t vocab = e.model().desc.vocab;
   std::vector<Trace> t(reqs.size());
   std::vector<std::vector<Ids>> ps;
   for (const Ids& p : prompts) ps.push_back(pieces(p, cut));
+  if (!lens.empty()) {
+    ps[0].clear();
+    for (size_t at = 0, i = 0; i < lens.size(); at += lens[i++])
+      ps[0].emplace_back(prompts[0].begin() + at, prompts[0].begin() + at + lens[i]);
+  }
   for (uint32_t i : reqs) {
     e.select(i);
     e.reset();
@@ -161,7 +172,7 @@ std::vector<Trace> together(E& e, const std::vector<uint32_t>& reqs, const std::
     for (size_t r = 0; r < reqs.size(); ++r)
       if (piece < ps[r].size()) {
         e.select(reqs[r]);
-        e.prefill(ps[r][piece]);
+        e.prefill(ps[r][piece], chunk);
         if (e.kv_pool_pages()) bad += check_tables(e, "a prompt piece");
       }
   for (uint32_t it = 0; it < kIters; ++it)
@@ -186,8 +197,9 @@ int report(const char* what, const Trace& got, const Trace& alone) {
 
 // Requests `reqs` (their prompts cut at `cut` ids) a piece each a pass (prefill_runs), each ending piece's head
 // after it, every pass followed by P2's check; then their iterations.
-std::vector<Trace> in_passes(rq::Qwen4ExpEngine& e, const std::vector<uint32_t>& reqs, const std::vector<Ids>& prompts,
-                             size_t cut, int& bad) {
+template <class E>
+std::vector<Trace> in_passes(E& e, const std::vector<uint32_t>& reqs, const std::vector<Ids>& prompts, size_t cut,
+                             int& bad) {
   const size_t vocab = e.model().desc.vocab;
   std::vector<Trace> t(reqs.size());
   std::vector<std::vector<Ids>> ps;
@@ -199,7 +211,7 @@ std::vector<Trace> in_passes(rq::Qwen4ExpEngine& e, const std::vector<uint32_t>&
   size_t most = 0;
   for (const auto& p : ps) most = std::max(most, p.size());
   for (size_t piece = 0; piece < most; ++piece) {
-    std::vector<rq::Qwen4ExpEngine::PrefillRunIn> runs;
+    std::vector<typename E::PrefillRunIn> runs;
     for (size_t r = 0; r < reqs.size(); ++r)
       if (piece < ps[r].size())
         runs.push_back({reqs[r], ps[r][piece].data(), uint32_t(ps[r][piece].size()), piece + 1 == ps[r].size()});
@@ -222,7 +234,8 @@ std::vector<Trace> in_passes(rq::Qwen4ExpEngine& e, const std::vector<uint32_t>&
 
 // Requests `reqs` (with their prompts): piece by piece, then every iteration's verifies in one list (verify_rows).
 std::vector<Trace> in_rows(rq::Qwen4ExpEngine& e, const std::vector<uint32_t>& reqs, const std::vector<Ids>& prompts,
-                           int& bad) {
+                           int& bad,
+                           bool batched = false) {
   const size_t vocab = e.model().desc.vocab;
   std::vector<Trace> t(reqs.size());
   std::vector<std::vector<Ids>> ps;
@@ -248,7 +261,14 @@ std::vector<Trace> in_rows(rq::Qwen4ExpEngine& e, const std::vector<uint32_t>& r
     }
     std::vector<rq::Qwen4ExpEngine::Run> runs;
     for (uint32_t r : reqs) runs.push_back({r, kK});
-    e.draft_rows(runs, [](size_t, uint32_t, uint32_t argmax) { return argmax; });
+    if (batched) {
+      e.draft_rows(runs, [](size_t, uint32_t, uint32_t argmax) { return argmax; });
+    } else {   // each request's own draft chain: its verify rows bitwise its own
+      for (uint32_t r : reqs) {
+        e.select(r);
+        e.draft(kK);
+      }
+    }
     e.verify_rows(runs);
     for (size_t r = 0; r < reqs.size(); ++r) {
       e.select(reqs[r]);
@@ -300,6 +320,28 @@ int run_rows(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t se
                         .c_str(),
                     t[i], alone[reqs[i]]);
   }
+  // D1 / D2: the same with each draft step one list over the requests (lossless, not bitwise the request's own
+  // drafts): each request's ids the same as alone over the ids both hold, and no fewer ids over the same iterations
+  // (the drafts accepted at least as often)
+  for (const auto& [name, reqs] : cases) {
+    std::vector<Ids> ps;
+    for (uint32_t r : reqs) ps.push_back(prompts[r]);
+    const std::vector<Trace> t = in_rows(*e, reqs, ps, bad, true);
+    size_t got = 0, want = 0;
+    for (size_t i = 0; i < t.size(); ++i) {
+      const Ids& a = alone[reqs[i]].ids;
+      const size_t m = std::min(t[i].ids.size(), a.size());
+      const bool same = std::equal(a.begin(), a.begin() + m, t[i].ids.begin());
+      std::printf("D%s: request %u of %zu, drafts as one list: ids %s the request alone over %zu, %zu ids against %zu\n",
+                  name + 1, reqs[i], reqs.size(), same ? "the same as" : "DIFFER from", m, t[i].ids.size(), a.size());
+      bad += !same;
+      got += t[i].ids.size();
+      want += a.size();
+    }
+    std::printf("D%s: %zu ids against %zu alone over %u iterations each (%s)\n", name + 1, got, want, kIters,
+                got >= want ? "accepted at least as often" : "FEWER accepted");
+    bad += got < want;
+  }
   return bad;
 }
 
@@ -317,7 +359,7 @@ int rows_cost(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t s
     runs.push_back({r, kK});
   }
   const auto ms = [](auto t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
-  std::vector<double> apart, together;
+  std::vector<double> apart, together, commits;
   // the routed experts a layer reads: each request's own verify (the union over its 4 rows), summed over the requests,
   // against the union over all 16 rows (the row list's) - the row list's inputs are the same rows bitwise
   const model::Qwen4ExpDesc& d = e->model().desc;
@@ -363,12 +405,15 @@ int rows_cost(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t s
     }
     t = std::chrono::steady_clock::now();
     e->verify_rows(runs);
+    const auto tc = std::chrono::steady_clock::now();
     for (uint32_t r = 0; r < n; ++r) {
       e->select(r);
       e->commit(0, e->verify_ids()[0]);
     }
-    if (it) together.push_back(ms(t));
+    if (it) together.push_back(ms(t)), commits.push_back(ms(tc));
   }
+  std::sort(commits.begin(), commits.end());
+  std::printf("rows-cost: the %u requests' commits after one verify_rows %.3f ms\n", n, commits[commits.size() / 2]);
   std::sort(apart.begin(), apart.end());
   std::vector<double> drafts_rows;
   for (uint32_t it = 0; it < 9; ++it) {
@@ -411,7 +456,8 @@ int rows_cost(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t s
   return 0;
 }
 
-int run_passes(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t seqs)>& build, const Ids& src, uint32_t n) {
+template <class E>
+int run_passes(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, const Ids& src, uint32_t n, bool two) {
   int bad = 0;
   const auto cycle = [&](size_t len, size_t from) {
     Ids p(len);
@@ -425,22 +471,33 @@ int run_passes(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t 
     const char* name;
     std::vector<uint32_t> reqs;
     size_t cut, len;
+    std::vector<std::vector<size_t>> lens = {};   // each request's pieces alone where not `cut`'s (empty: cut's)
   };
   std::vector<Case> cases = {{"B1", {n - 1}, 1536, 0}, {"B2", {0, 1}, 1536, 0}};
   if (n >= 3) cases.push_back({"B2", {0, 1, 2}, 1280, 2660});
   std::vector<uint32_t> all(n);
   for (uint32_t r = 0; r < n; ++r) all[r] = r;
   cases.push_back({"B3", all, 128, 300});
+  if (two) {   // the passes past one: whole runs in each, then a run split over both
+    std::vector<uint32_t> four(all.begin(), all.begin() + std::min(n, 4u));
+    cases.push_back({"B6", four, 2048, 2048});
+    cases.push_back({"B7", {0, 1}, 2560, 2560, {{2560}, {1536, 1024}}});
+  }
   const auto prompt = [&](const Case& c, uint32_t r) {
     return c.len ? Ids(prompts[r].begin(), prompts[r].begin() + c.len) : prompts[r];
   };
   std::vector<std::vector<Trace>> alone(cases.size());
   {
-    std::unique_ptr<rq::Qwen4ExpEngine> one = build(1);
+    std::unique_ptr<E> one = build(1);
     for (size_t c = 0; c < cases.size(); ++c)
-      for (uint32_t r : cases[c].reqs) alone[c].push_back(together(*one, {0}, {prompt(cases[c], r)}, bad, cases[c].cut)[0]);
+      for (size_t i = 0; i < cases[c].reqs.size(); ++i)
+        alone[c].push_back(together(*one, {0}, {prompt(cases[c], cases[c].reqs[i])}, bad, cases[c].cut,
+                                    cases[c].lens.empty() ? std::vector<size_t>{} : cases[c].lens[i],
+                                    // two devices: a piece alone at one chunk, as in its pass (a lone run is
+                                    // prefill() at its own chunk)
+                                    two && cases[c].cut > 1024 && cases[c].reqs.size() > 1 ? rq::kPfCWide : 0)[0]);
   }
-  std::unique_ptr<rq::Qwen4ExpEngine> e = build(n);
+  std::unique_ptr<E> e = build(n);
   for (size_t c = 0; c < cases.size(); ++c) {
     std::vector<Ids> ps;
     for (uint32_t r : cases[c].reqs) ps.push_back(prompt(cases[c], r));
@@ -483,10 +540,12 @@ int run(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, const Ids
   {   // P6
     const auto& md = e->model();
     std::vector<rq::DevicePlan> plan;
-    if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>)
+    if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>) {
       plan = rq::tp_plan(md.desc, md.placement, e->max_len(), true, true);
-    else
+    } else {
       plan = rq::plan(md.desc, md.placement, e->max_len(), false, true);
+      e->build_rows();   // one card: the shared rows' stage the plan counts (b70-serve builds it)
+    }
     for (uint32_t dev = 0; dev < devices_of(*e); ++dev) {
       const runtime::MemoryComponents m = e->memory_use(dev);
       std::printf("P6: device %u kv %zu / plan %zu, decode state %zu / %zu\n", dev, m.kv, plan[dev].kv,
@@ -621,7 +680,7 @@ int main(int argc, char** argv) {
     else if (a.rfind("seqs:", 0) == 0) n = uint32_t(std::atoi(a.c_str() + 5));
     else CHECK(false);
   }
-  CHECK(n >= 2 && n <= rq::kMaxSeqs && (!pass || mode == "one") && (!rows || (mode == "one" && n <= 4 && !pass)));
+  CHECK(n >= 2 && n <= rq::kMaxSeqs && (!rows || (mode == "one" && n <= 4 && !pass)));
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::open(rig, 1);
   if (mode != "one" && l0::Context::gpu_count() < 2) {
@@ -641,15 +700,14 @@ int main(int argc, char** argv) {
                                               {rig.c0->memory_bytes(), rig.c1->memory_bytes()}, reserve);
     for (size_t& c : b.cache) c = size_t(d.layers) * (d.experts / 64) * b.expert_bytes;   // 8 of each layer's 512
     const rq::ExpertTier t0 = rq::tp_fill_tier(d, b, 0, nullptr), t1 = rq::tp_fill_tier(d, b, 1, nullptr);
-    bad = run<rq::Qwen4ExpTpEngine>(
-        [&](uint32_t seqs) {
-          loader::Q4LoadedModel m = loader::load_qwen4exp(rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, 0, true,
-                                                          &t0, &t1, rq::kPfC, kv8);
-          m.desc.seqs = seqs;
-          m.desc.pool_pages = seqs > 1 ? seqs * runtime::kv_pages(max_len) : 0;
-          return std::make_unique<rq::Qwen4ExpTpEngine>(*rig.c0, *rig.c1, std::move(m), max_len);
-        },
-        src, n);
+    const std::function<std::unique_ptr<rq::Qwen4ExpTpEngine>(uint32_t)> build = [&](uint32_t seqs) {
+      loader::Q4LoadedModel m = loader::load_qwen4exp(rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, 0, true,
+                                                      &t0, &t1, pass ? rq::kPfCWide : rq::kPfC, kv8);
+      m.desc.seqs = seqs;
+      m.desc.pool_pages = seqs > 1 ? seqs * runtime::kv_pages(max_len) : 0;
+      return std::make_unique<rq::Qwen4ExpTpEngine>(*rig.c0, *rig.c1, std::move(m), max_len);
+    };
+    bad = pass ? run_passes<rq::Qwen4ExpTpEngine>(build, src, n, true) : run<rq::Qwen4ExpTpEngine>(build, src, n);
   } else {
     qwen4exp_rig::Options base;
     base.max_len = max_len;
@@ -662,7 +720,7 @@ int main(int argc, char** argv) {
     for (uint32_t i = 0; i < pl.devices && !cost; ++i)   // 8 of each layer's 512
       b.cache[i] = size_t(pl.end(i) - pl.first(i)) * (d.experts / 64) * b.expert_bytes;
     const rq::ExpertTier tier = rq::fill_tier(d, b, nullptr);
-    const auto build = [&](uint32_t seqs) {
+    const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t)> build = [&](uint32_t seqs) {
           qwen4exp_rig::Options o;
           o.max_len = max_len;
           o.devices = mode == "pp2" ? 2 : 1;
@@ -676,7 +734,7 @@ int main(int argc, char** argv) {
           qwen4exp_rig::build(rig, snap, o);
           return std::unique_ptr<rq::Qwen4ExpEngine>(rig.eng.release());
         };
-    bad = pass ? run_passes(build, src, n)
+    bad = pass ? run_passes<rq::Qwen4ExpEngine>(build, src, n, mode == "pp2")
           : cost ? rows_cost(build, src, n)
           : rows ? run_rows(build, src, n)
                  : run<rq::Qwen4ExpEngine>(build, src, n);

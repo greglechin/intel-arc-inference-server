@@ -4,7 +4,8 @@
 #include <cstdio>
 #include <format>
 #include <stdexcept>
-#include "loader/moe_layout.h"
+#include "loader/int4_layout.h"
+#include "loader/mtp_layout.h"
 #include "loader/small_layout.h"
 #include "model/qwen35.h"
 #include "runtime/control.h"
@@ -35,9 +36,9 @@ size_t linear_bytes(const model::FusedLinear& fl) {
   return 0;
 }
 
-// The per-layer launches of the decode walk (runtime::decode_launches' terms): 12 for a
-// dense layer, 13 for a MoE one; the boundary is embed_gather (1) and the head (5).
-size_t layer_launches(const model::ModelDesc& d) { return d.is_moe() ? 13 : 12; }
+// The per-layer launches of the decode walk (runtime::decode_launches' terms): 12 a layer; the boundary is
+// embed_gather (1) and the head (5).
+size_t layer_launches(const model::ModelDesc&) { return 12; }
 constexpr size_t kEmbedLaunches = 1, kHeadLaunches = 5;
 
 }  // namespace
@@ -118,18 +119,11 @@ size_t PpWeights::stage(const model::ModelDesc& d, const PpStage& st) const {
 PpWeights pp_weights(const model::ModelDesc& d, WeightKind lm_head) {
   PpWeights w;
   const loader::SmallLayout sl = d.small_layout();
-  const size_t moe = loader::moe_layer_bytes(d).total();
   for (const model::LayerDesc& ld : d.layer_descs()) {
     size_t b = 0;
-    for (const model::FusedLinear& fl : ld.linears) {
-      // A MoE model's GateUp / Down rows are its shared expert, loaded into the expert
-      // blocks (loader/moe_layout.h), not as linears of their own.
-      if (d.is_moe() && (fl.id == LinearId::GateUp || fl.id == LinearId::Down)) continue;
-      b += linear_bytes(fl);
-    }
+    for (const model::FusedLinear& fl : ld.linears) b += linear_bytes(fl);
     b += sl.norms_block_bytes;
     b += ld.kind == model::LayerKind::FA ? loader::kFaBlockBytes : sl.gdn_block_bytes;
-    b += moe;
     w.layer.push_back(b);
   }
   w.embed = size_t(Qwen35::kVocab) * d.hidden * 2;
@@ -243,10 +237,9 @@ PpPlan pp_plan(const model::ModelDesc& d, uint32_t split, uint32_t max_len, cons
     dp.decode_state = ps.total() - dp.kv + scratch + dp.link;
     if (pf.prefill) {   // memory_plan.cc's prefill terms, per device
       const PrefillScratchSizes s = PrefillScratchDims::sizes(max_len, d, pf.chunk_cap);
-      // l0-int8: a MoE model's mixer linears and a dense model's short chunks walk the slab
-      // too.
+      // l0-int8: the short chunks walk the slab too.
       dp.prefill_scratch = s.eager() + s.slab;
-      // the stage's router / a||b B slabs (a MoE model, both backends).
+      // the stage's a||b B slabs (both backends).
       dp.prefill_scratch += route_slab_bytes(d, st[i].first, st[i].last);
       if (kv == KvCache::Int8) dp.prefill_scratch += s.kv8_raw;
       if (pf.backend == PrefillBackend::L0Int8)
@@ -392,7 +385,6 @@ uint32_t pp_max_len_that_fits(const model::ModelDesc& d, uint32_t split, const P
 uint32_t pp_chunk_cap_that_fits(const model::ModelDesc& d, uint32_t split, uint32_t max_len, const PpWeights& w,
                                 const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, KvCache kv,
                                 const PrefillPath& pf, const PpExtras& x) {
-  if (d.is_moe()) return PrefillScratchDims::kCDefault;
   PrefillPath wide = pf;
   wide.chunk_cap = PrefillScratchDims::kCMax;
   const PpPlan p = pp_plan(d, split, max_len, w, kv, wide, x);

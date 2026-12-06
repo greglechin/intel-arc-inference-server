@@ -33,8 +33,8 @@ against the same oracle, and reaches the same tally. The same gate also runs wit
 (`golden_gate_i8head_test`; the oracle stays bf16) and with the int8 KV cache (`golden_gate_kv8_test`).
 
 The other models have their own gates built on the same ideas, each against its own reference:
-`golden_gate_ornith_test`, `kolibri_golden_test` and `qwen4exp_golden_test` (Flash-Next). The mixture-of-experts
-gates (Ornith, Flash-Next) also compare which experts the router picks for each token. A routing decision can flip on
+`kolibri_golden_test`, `qwen4exp_golden_test` (Flash-Next) and `inkling2_golden_test`
+(Inkling 2 Mini, through the f32 judge below). The Flash-Next gate also compares which experts the router picks for each token. A routing decision can flip on
 a near-tie, when the 8th and 9th scores are a hair apart, so a different expert set passes only when the reference's
 own gap at the cut is a near-tie.
 

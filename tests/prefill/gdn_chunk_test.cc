@@ -208,7 +208,7 @@ Fixture make_fixture() {
 // The launches one gdn_chunk call appends: nine on the four intra-chunk launches (Qwen3.8's conv + l2norm run as
 // one), six on the one-card walk's one-launch pf_gdn_intra.
 size_t walk_launches(const runtime::PrefillScratch& s, bool one_card) {
-  return runtime::prefill::gdn_chunk_launches(s.desc(), runtime::PrefillBackend::L0, one_card);
+  return runtime::prefill::gdn_chunk_launches(s.desc(), one_card);
 }
 
 // Qwen3.8's walk writes o as the bf16 word the gated head rounds it to (pf_gdn_scan_OB): its words widened, and
@@ -255,8 +255,7 @@ Walk run_chunked(Dev& d, runtime::PrefillScratch& s, l0::Mem& d_qkvz,
     runtime::prefill::gdn_chunk(
         d.cx, d.kc, s, p, C, qkvz,
         static_cast<const float*>(d_ab.ptr()) + size_t(p) * kAbWalk,
-        d_state.as<float>(), d_ring.as<uint16_t>(), d_small.ptr(), d_y.as<uint16_t>(), runtime::PrefillBackend::L0,
-        qkvz_b16 != nullptr, true);
+        d_state.as<float>(), d_ring.as<uint16_t>(), d_small.ptr(), d_y.as<uint16_t>(), qkvz_b16 != nullptr, true);
     d.cx.wait();
     // gdn_o and y are per-chunk scratch; harvest before the next call.
     const std::vector<float> o = read_walk_o(d, s, C);

@@ -149,7 +149,7 @@ struct SlotBind {
   void* gdn_x = nullptr;
   void* conv_x = nullptr;
   // the engine's head choice word (head_gate.h). Set, a one-card verify list (a tap drafter's too) at M 2..8
-  // over Qwen3.8's / Ornith's int8 head with loader::LoadedModel::cand_head carries both heads, gated: the full head,
+  // over Qwen3.8's int8 head with loader::LoadedModel::cand_head carries both heads, gated: the full head,
   // or the 2-bit candidate pass + the exact rescore of 64 candidates a row. Null: the full head alone.
   const void* head_gate = nullptr;
 };
@@ -158,17 +158,13 @@ CapturedStep build(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers
                    uint32_t M = 1, const CaptureOptions& opt = {}, const SlotBind& slot = {});
 
 // The decode list's launch count (`CapturedStep::kernel_count` of `build`), which the
-// walk asserts on itself: embed_gather, 12 per dense layer (the input norm pair, the
-// mixer's 5, the post norm pair, gate||up + SiLU + down) or 13 per MoE layer (
-// the router GEMV, moe_route, moe_gate_up, moe_down in place of the dense MLP's 3), and
-// 5 at the boundary (the final norm pair, lm_head, the two argmax stages). Qwen3.8 774,
-// Ornith 526.
+// walk asserts on itself: embed_gather, 12 per layer (the input norm pair, the
+// mixer's 5, the post norm pair, gate||up + SiLU + down), and
+// 5 at the boundary (the final norm pair, lm_head, the two argmax stages). Qwen3.8 774.
 size_t decode_launches(const model::ModelDesc& d);
 // the MTP lists' launch counts, which their walks assert on themselves too.
 // verify_launches: decode_launches + the head's 8-launch KV fill, at every M (Qwen3.8
-// 782, Ornith 534). draft_launches: 21 with a dense head, 22 with a MoE head
-// (its FFN is the 4-launch MoE block in place of gate||up, SiLU, down) - a draft
-// vocabulary swaps 3 launches for 3.
+// 782). draft_launches: 21 - a draft vocabulary swaps 3 launches for 3.
 size_t verify_launches(const model::ModelDesc& d);
 size_t draft_launches(const model::ModelDesc& d);
 
@@ -181,8 +177,7 @@ size_t draft_launches(const model::ModelDesc& d);
 // hctl.pos = pos - 1, hctl.n_active = M, hctl.cur_token = cur_token): row r is the pair
 // (hh[r], cur_token[r]), i.e. (h_{pos-1+r}, x[pos+r]). argmax ids land in out_token[0..M),
 // logits in `logits` [M][kVocab]; argmax_stage2 advances pos by M (the caller rewinds it
-// at commit). 774 + 8 launches at every M (verify_launches; Ornith 526 + 8:
-// its MoE blocks at M rows run moe.cl per row, routing every row independently).
+// at commit). 774 + 8 launches at every M (verify_launches).
 // M is 1..mtp.slots: kSlots = 4 on every engine; probe (probe_mtp_steps, max M
 // 8) builds M = 5..8 over an 8-slot MtpBuffers, binding `gdn_step_slots_M<M>_N8` and the
 // B70_VERIFY_M8 binaries (src/kernels/CMakeLists.txt; Qwen3.8 at the int8 head only).
@@ -252,7 +247,7 @@ CapturedStep build_gdn_flush(l0::Context& ctx, const loader::LoadedModel& m, Dec
 // buffer (peer writes by the copy path), then a barrier signalling `link.event`; in, a wait on
 // `link.event`, then two local copies from the landing buffer into `resid` / `norm_sumsq`.
 // The per-kind state indices are the stage's own (GDN slice g of `b.gdn_state` is the
-// model's GDN layer st.gdn_first + g), and `m.layer_small` / `m.moe` are indexed by
+// model's GDN layer st.gdn_first + g), and `m.layer_small` is indexed by
 // layer - st.first. The labels keep the model's layer numbers ("L32 ..."). No residual tap,
 // no profiling events.
 struct StageLink {
@@ -350,9 +345,6 @@ struct BatchRowsBind {
   // sequence's keys once instead of once a row. Bound where the engine has the wide lists (their binaries,
   // attn_blocks theirs); false: attn_v2's row build.
   bool dpas = false;
-  // the 16- and 32-row lists' MoE block reads each routed expert once for the rows routed to it (moe.cl
-  // MOE_UNION: every row bitwise the per-row block's); false: the per-row block. runtime::Engine binds it on a MoE model.
-  bool moe_union = false;
 };
 // `prof` (probes only, probe_pool_speed --profile-rows): per-launch events exactly as build's - an observer only.
 CapturedStep build_rows(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const BatchRowsBind& br,
@@ -366,8 +358,7 @@ size_t rows_launches(const model::ModelDesc& d, bool head, uint32_t M);
 // head's attn_prep and decode attention are their `_ROWS` builds over the head's KV layer; every other launch is
 // build_draft's at M rows. The rows' post-mtp.norm hidden go back into dh rows 0..M-1, their logits into `logits`
 // [M][kVocab] fp32 and their argmax into hctl.out_token[0..M) (argmax_stage2's in-list advance lands in hctl, which
-// the host rewrites before every replay). draft_launches(d) launches. Qwen3.8's dense head and
-// Ornith's MoE head (its MoE block at M rows, each row routed on its own).
+// the host rewrites before every replay). draft_launches(d) launches. Qwen3.8's dense head.
 struct DraftRowsBind {
   void* hctl = nullptr;        // the head Control, shared: n_active = M, cur_token[0..M) the rows' input ids
   void* head_rows = nullptr;   // runtime::BatchRowTable, shared: each row's draft position, KV base, slot

@@ -399,6 +399,7 @@ struct Q4PfRun {
   const uint32_t* ids = nullptr;             // its ids: the pass's ids from row0
   const void* ple_stage = nullptr;           // --n-gram-location ssd: its staged PLE q rows, or null
   const Qwen4ExpMtpPrefill* mtp = nullptr;   // its MTP head's pass (every run or none), or null
+  const Q4PfTaps* taps = nullptr;            // the drafter's taps of its rows (r0 from its first row), or null
   const Q4PfMedia* media = nullptr;          // its images: pos3 / rows from its own first row (every run's or none's)
 };
 // Several requests' prompt pieces in ONE pass on one device holding every layer: the embedding, the hyper-connections,
@@ -439,6 +440,10 @@ struct Q4PfChunk {
   const void* ple_stage = nullptr;     // --n-gram-location ssd (device 0): the chunk's staged PLE rows
   uint32_t rows = 0;                   // the walk's rows (prefill_chunk's `rows`; 0: the scratch's)
   const Q4PfMedia* media = nullptr;    // the chunk's images (every chunk of a set with M-RoPE)
+  // a pass of several requests' runs in place of one chunk (prefill_pass' rules on this device's layers): pos / C /
+  // ctl / ids / mtp / ple_stage / taps are then the pass's (C its rows, ctl its Control, ids from its first row) or the
+  // runs' own, media the runs' own; empty: a chunk
+  std::span<const Q4PfRun> runs = {};
 };
 // `n` (1 or 2) consecutive chunks on one device of two (`--parallel pp`), a layer at a time - chunk A's
 // layer l, then chunk B's - so each staged layer's copy into the read ahead serves both (tp's arrangement,
@@ -480,6 +485,9 @@ struct Q4TpChunk {
   const void* ple_stage = nullptr;           // --n-gram-location ssd: the chunk's staged PLE rows (both cards read them)
   bool rsplit = false;                       // the gated residuals split by rows (Q4TpPrefill::x; the whole set's)
   const Q4PfMedia* media = nullptr;          // the chunk's images (both cards read it: each gathers the embedding)
+  // a pass of several requests' runs in place of one chunk (Q4TpChunk's fields then the pass's or the runs' own, as
+  // Q4PfChunk::runs; no row split): each run's state on its own buffers (Q4PfRun::b, this card's)
+  std::span<const Q4PfRun> runs = {};
 };
 // `n` (1 to kTpPfChunks) consecutive chunks in flight on both cards - Qwen3.8's TP prefill
 // wavefront: each card appends, for unit u, chunk A's unit then chunk B's, each preceded by the wait for that
@@ -513,9 +521,11 @@ bool tp_rsplit_rows(uint32_t C);
 // exactly as every later one. The caller sets the device's Control::{pos = base + L - 1, n_active = 1};
 // argmax_stage2 leaves pos = base + L and the id in cur_token[0]. kPrefillHeadLaunches launches. With the
 // MTP head the chunk's rows were materialised for the head's pass, so the final mixer reads `R_last` (that row of R,
-// nothing pending: combine _X) instead.
+// nothing pending: combine _X) instead. `own`: the chunk's residual rows, MoE output and inject weights when not the
+// scratch's (pp's pair: the first chunk's, Q4PfOwnRows).
 void prefill_head(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
-                  const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t last_row, const void* R_last = nullptr);
+                  const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t last_row, const void* R_last = nullptr,
+                  const Q4PfOwnRows* own = nullptr);
 // a tensor-parallel card's tail - the last row's two partials (`fold`: the last unit's slot,
 // fp32 [2][kPfC][hidden]) copied side by side into b.partials and folded by combine _S2 at M = 1 with the final mixer's
 // norm, the mixer, the card's vocabulary half of lm_head and tp_argmax's two stages (the card's best id and its value

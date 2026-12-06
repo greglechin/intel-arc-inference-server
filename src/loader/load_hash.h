@@ -1,6 +1,6 @@
 #pragma once
 // B70_Q4_LOAD_HASH=1: a hash of every loaded buffer, in a fixed order (device memory read back, host memory as it is) -
-// for comparing two loader versions byte for byte (Flash-Next's load, Qwen3.8's and Ornith's).
+// for comparing two loader versions byte for byte (Flash-Next's load and Qwen3.8's).
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>

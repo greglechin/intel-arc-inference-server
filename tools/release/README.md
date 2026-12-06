@@ -4,14 +4,14 @@ An inference engine for Intel Arc Pro B70 graphics cards, as a plain tarball - n
 and run `bin/b70-serve` (an OpenAI-compatible server) or `bin/b70-decode` (a single-model benchmark) directly.
 
 ```sh
-tar -xzf intel-inference-server-1.4.2-linux-x86_64.tar.gz
-cd intel-inference-server-1.4.2
+tar -xzf intel-inference-server-1.5.0-linux-x86_64.tar.gz
+cd intel-inference-server-1.5.0
 ```
 
 ## What is inside
 
 ```
-intel-inference-server-1.4.2/
+intel-inference-server-1.5.0/
 ├── bin/
 │   ├── b70-serve     # the server: OpenAI-compatible API on port 8000
 │   └── b70-decode    # decode-step benchmark for one checkpoint
@@ -43,7 +43,8 @@ sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
 sudo apt install libze-intel-gpu1 libze1
 ```
 
-The binaries need glibc 2.43 or newer (they are built on Ubuntu 26.04) and access to the render nodes
+The binaries need glibc 2.43 or newer (they are built on Ubuntu 26.04), OpenSSL 3 (`libssl.so.3`, part of every
+current distribution) and access to the render nodes
 (`stat -c %g /dev/dri/renderD128` names the group to run as, e.g. `render`; the fast two-card session also
 needs peer-to-peer between the cards, native from kernel 7.4).
 

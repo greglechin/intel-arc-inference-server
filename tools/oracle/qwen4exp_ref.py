@@ -5,7 +5,7 @@ classes) and the dense Qwen4 (`qwen4`: no PLE, a dense SwiGLU MLP), F1.
 The model is the family's own `Qwen4ExpForCausalLM` / `Qwen4MoeForCausalLM` / `Qwen4ForCausalLM` from transformers
 5.26 (the first release with Qwen4; refused on any other release line) built on `meta` from the checkpoint's text config and LAYER-STREAMED (stream.py: the
 embedding, lm_head and final mixer resident, each decoder layer materialised by a forward pre-hook
-and dropped after). Three pieces Ornith's reference did not need:
+and dropped after). Three pieces a plain layer-streamed reference does not need:
 
   1. the PLE n-gram table is never materialised (102.4 GB bf16): `ple.ple_embedding.ngram_embedding`
      is replaced by a lookup that reads the 16 rows a token by mmap - from the checkpoint's shards
@@ -17,7 +17,7 @@ and dropped after). Three pieces Ornith's reference did not need:
      recomputing every block for every query (transformers' per-query loop, O(T^2) per layer). The ops
      per block are the same ops, and the per-query scores are the same matmul at the same shapes, so
      the selection and the attention are transformers' bit for bit (test_qwen4exp_ref.py).
-  3. (MoE models) routed experts are dequantised on demand (Ornith's LazyExperts) from any of the forms: the
+  3. (MoE models) routed experts are dequantised on demand (LazyExperts) from any of the forms: the
      original's fused bf16 `mlp.experts.gate_up_proj` / `down_proj` (sliced per expert), our
      per-expert int4 `qweight` / `scales` (g64, stream.dequant_t: bf16(float(q - 8) x float(scale))), the
      tiny model's per-expert `.weight`.
@@ -431,7 +431,7 @@ def layer_state(ck: Ckpt, keys, dtype: torch.dtype, checked: set, device=None) -
 
 
 class LazyExperts:
-    """ornith_ref.LazyExperts for this family: one shared [E][2I][H] / [E][H][I] pair, a layer's routed
+    """One shared [E][2I][H] / [E][H][I] pair, a layer's routed
     experts filled on demand by a pre-hook on `mlp.experts` (it receives top_k_index). Neither experts
     implementation reads an expert no token routes to, so the result is the materialised model's.
     Forms per layer: fused bf16 (sliced), per-expert int4 (dequant_t), per-expert `.weight` (the tiny)."""

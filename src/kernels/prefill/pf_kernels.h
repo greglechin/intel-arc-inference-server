@@ -106,22 +106,12 @@ inline std::string pf_flash_attn_variant(unsigned q = kRefFaQHeads, unsigned kv 
   return "pf_flash_attn" + fa_suffix(q, kv);
 }
 // The same source's PAIR form (bitwise the above): two sub-groups share 16 rows of a head, kPfFlashPairHeads heads a
-// work-group; built at Qwen3.8's 24 / 4 and Ornith's 16 / 2 (the TP card keeps pf_flash_attn); grid
+// work-group; built at Qwen3.8's 24 / 4 (the TP card keeps pf_flash_attn); grid
 // (ceil(C / kPfFlashPairRows), kv-heads, GQA / kPfFlashPairHeads).
 constexpr unsigned kPfFlashPairRows = 16;
 constexpr unsigned kPfFlashPairHeads = 2;
 inline std::string pf_flash_attn_pair_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_pair" + fa_suffix(q, kv);
-}
-// ... with pf_attn_gate fused into its epilogue (Ornith): two more arguments (qkv_partials, the o_proj input), pf_o not
-// written.
-inline std::string pf_flash_attn_pairg_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
-  return "pf_flash_attn_pairg" + fa_suffix(q, kv);
-}
-// the 8-row form with the gate fused (GATE_EPI, the pairg's two arguments) - built paged only, at
-// Ornith's 16 / 2 (an Ornith slot's prefill; the pair form takes no page table).
-inline std::string pf_flash_attn_g_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
-  return "pf_flash_attn_g" + fa_suffix(q, kv);
 }
 // `--kv-cache int8`, src/kernels/kv8.cl: the prefill path over the int8 KV
 // cache - the writer (pf_attn_prep_q16's chain, then rotate and quantise), the flash
@@ -144,7 +134,7 @@ inline std::string pf_flash_attn_kv8_raw_variant(unsigned q = kRefFaQHeads,
   return "pf_flash_attn_kv8_raw" + fa_suffix(q, kv);
 }
 // ... its pair form (kv8.cl KV8_PAIR, bitwise the above): kPfFlashPairRows rows, kPfFlashPairHeads heads a work-group;
-// built at Qwen3.8's 24 / 4 (Ornith has no int8-KV prompt path, the TP card keeps the above); grid
+// built at Qwen3.8's 24 / 4 (the TP card keeps the above); grid
 // (ceil(C / kPfFlashPairRows), kv-heads, GQA / kPfFlashPairHeads).
 inline std::string pf_flash_attn_kv8_raw_pair_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_kv8_raw_pair" + fa_suffix(q, kv);
@@ -173,10 +163,6 @@ inline std::string pf_flash_attn_kv8_raw_split_variant(unsigned q = kRefFaQHeads
 }
 inline std::string pf_flash_merge_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_merge" + fa_suffix(q, kv);
-}
-// ... with pf_attn_gate fused (Ornith, GATE_EPI): two more arguments (qkv_partials, the o_proj input), pf_o not written.
-inline std::string pf_flash_mergeg_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
-  return "pf_flash_mergeg" + fa_suffix(q, kv);
 }
 // The a||b projection, mirroring gemv_bf16's {COLS_PER_WG 16, KSPLIT 16}
 // tiling so that at M = 1 it is BIT-IDENTICAL to the binary capture.cc binds.
@@ -208,7 +194,7 @@ inline std::string pf_gdn_scan_variant(unsigned gdn_k = kRefGdnKHeads,
                                        unsigned gdn_v = kRefGdnVHeads) {
   return "pf_gdn_scan" + gdn_suffix(gdn_k, gdn_v);
 }
-// Ornith, both backends since the router || shared gate and the a||b by the dense GEMM. pf_route.cl's pf_route_slab
+// A MoE router and the a||b by the dense GEMM. pf_route.cl's pf_route_slab
 // re-lays the tiled bf16 [N][K] weight as pf_gemm's B [K][P], P = N padded to whole 256-column tiles; the two
 // consumers read the GEMM's rows at pitch P: moe.cl's moe_route built at ROUTER_N = P (decode's binary keeps 272)
 // and pf_gdn_conv.cl's pf_gdn_gate at AB_STRIDE = P.
@@ -249,7 +235,7 @@ inline std::string pf_gemm_variant(bool transB, bool raster = false) {
 inline std::string pf_gemm_silu_variant(bool raster = false) {
   return raster ? "pf_gemm_T0_SILU_R" : "pf_gemm_T0_SILU";
 }
-// The same GEMM storing C as bf16 (rne of each sum): Ornith's qkv||z partials (pf_gdn_front / pf_gated_head _PB).
+// The same GEMM storing C as bf16 (rne of each sum): qkv||z partials (pf_gdn_front / pf_gated_head _PB).
 inline std::string pf_gemm_bf16c_variant(bool raster = false) {
   return raster ? "pf_gemm_T0_B16_R" : "pf_gemm_T0_B16";
 }
@@ -297,7 +283,7 @@ inline std::string pf_gemm_i8_variant(bool silu, bool resid = false) {
 // pf_gemm_i8's work-group columns (its I8_WIDE tile, 256 x 256): grid (M / 256, N / kPfGemmI8WgN).
 inline constexpr unsigned kPfGemmI8WgN = 256;
 
-// --- a mixture-of-experts model's prefill (Ornith) -----------------------------
+// --- a mixture-of-experts model's prefill (Qwen4-35B-A3B, Flash-Next, Kolibri-1) ---
 // The router || shared-gate GEMV over the chunk: pf_gemv_bf16.cl (entry `pf_ab_proj`) at
 // K = hidden, N = MoeDesc::router_n(), the {16, 16} tiling decode's gemv_bf16 binds there,
 // so each row is bit-identical to decode's router GEMV (pf_gemv_bf16.cl's header).
@@ -310,13 +296,6 @@ inline std::string pf_moe_variant(unsigned experts, unsigned top_k, unsigned hid
                                   unsigned inter) {
   return "pf_moe_E" + std::to_string(experts) + "_T" + std::to_string(top_k) + "_D" +
          std::to_string(hidden) + "_I" + std::to_string(inter);
-}
-// pf_moe.cl built with FOLD_G - entry pf_moe_combine_norm, the combine and the next layer's
-// pf_res_norm (S_PREV 0, G fold groups) in one launch.
-inline std::string pf_moe_combine_norm_variant(unsigned experts, unsigned top_k, unsigned hidden, unsigned inter,
-                                               unsigned G) {
-  return "pf_moe_combine_norm_E" + std::to_string(experts) + "_T" + std::to_string(top_k) + "_D" +
-         std::to_string(hidden) + "_I" + std::to_string(inter) + "_G" + std::to_string(G);
 }
 // pf_moe_sort_mw.cl: the multi-work-group sort, pf_moe_hist / pf_moe_scan /
 // pf_moe_scatter, at one (experts, top_k).

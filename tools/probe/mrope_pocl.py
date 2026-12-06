@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The M-RoPE twins of the Qwen family's attention preps (Qwen3.8-27B 24 / 4 heads, Ornith 16 / 2, a tensor-parallel
+"""The M-RoPE twins of the Qwen family's attention preps (Qwen3.8-27B 24 / 4 heads, a tensor-parallel
 Qwen3.8 card 12 / 2, Qwen4-35B-A3B 16 / 2 and 8 / 1, Qwen3.8-Flash-Next 24 / 2 and a tp card's 12 / 1) and of the Qwen4
 engines' indexer prep (4 x 128 in both, so its `_MR` binaries are one set) (the `_MR` kernels: -DMROPE, -DMROPE_ROWS)
 on the CPU through PoCL, against the same kernels built without the define and against a numpy model of transformers'
@@ -567,7 +567,7 @@ def main():
         kv8_case(c, rep, f"attn_prep_M2{sfx(qh, kvh)}_KV8_PG2048", qh, kvh, 2, 301, rng, False)
         kv8_case(c, rep, f"pf_attn_prep_kv8{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
         kv8_case(c, rep, f"pf_attn_prep_kv8{sfx(qh, kvh)}_PG2048", qh, kvh, 70, 258, rng, True)
-        if (qh, kvh) != (16, 2):   # Ornith's int8 KV prompt pass has no int8-q form
+        if (qh, kvh) != (16, 2):   # the 16 / 2 int8 KV prompt pass has no int8-q form
             kv8_case(c, rep, f"pf_attn_prep_kv8_I8S{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
             kv8_case(c, rep, f"pf_attn_prep_kv8_I8S{sfx(qh, kvh)}_PG2048", qh, kvh, 70, 258, rng, True)
         if (qh, kvh) == (12, 2):   # the tensor-parallel card's own-rows writer

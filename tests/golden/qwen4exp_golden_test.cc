@@ -35,7 +35,7 @@
 //            for an old golden set without route.top.*). With the reference's router logits (route.top.logit) a
 //            one-expert swap at the cut also passes as a ONE-ULP TIE: the reference's top_k-th expert dropped, its
 //            top_k-th and (top_k + 1)-th logits within one bf16 ulp of the former - the MoE gates' standing rule
-//            (Ornith's; golden_common.h's ulp_near_tie): the engine rounds the logits to bf16 before the softmax.
+//            (golden_common.h's ulp_near_tie): the engine rounds the logits to bf16 before the softmax.
 //            With the engine's own router logits too (the debug tap: the decode rows), a one-expert swap of one of the
 //            reference's top_k for its (top_k + 1)-th passes as a DRIFT SWAP when the engine took by its own logits
 //            (q4_route's top-k checked against the tap) and the two experts' reference logit gap is within 2 x

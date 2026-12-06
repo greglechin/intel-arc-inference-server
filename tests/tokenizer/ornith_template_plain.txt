@@ -1,9 +1,0 @@
-<|im_start|>system
-You are a terse assistant.<|im_end|>
-<|im_start|>user
-Name one prime number above 90.<|im_end|>
-<|im_start|>assistant
-<think>
-
-</think>
-

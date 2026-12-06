@@ -51,7 +51,7 @@
 
 namespace cli::kolibri {
 
-// The prefix cache's root for Kolibri (PrefixCache's kv_form): "KOLIBRI\0". Qwen3.8 / Ornith keep
+// The prefix cache's root for Kolibri (PrefixCache's kv_form): "KOLIBRI\0". Qwen3.8 keeps
 // 0 / 1, so no chain crosses models; the entries' bytes are Kolibri's ring and
 // full-layer layouts (bf16 only), meaningless to any other engine.
 inline constexpr uint64_t kKolibriStoreKey = 0x4B4F4C4942524900ull;
@@ -184,6 +184,8 @@ struct KolibriEngineAdapterT : server::EngineIface {
     eng.prefill(ids);
     std::array<double, server::LiveCost::kRows> ms{};
     double draft_ms = 0;
+    std::array<server::TimingMedian, server::LiveCost::kRows> med;   // each width's timings
+    server::TimingMedian draft_med;
     const auto since = [](auto t) {
       return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     };
@@ -197,16 +199,18 @@ struct KolibriEngineAdapterT : server::EngineIface {
         if (k == 0) eng.verify(nullptr, 0);
         else eng.verify(d.data(), k);
         eng.commit(0, cli::kBenchPrompt[i % cli::kBenchPromptLen]);   // one id: the round's commit
-        if (i) ms[rows - 1] += since(t) / kTimed;
+        if (i) med[rows - 1].add(since(t));
       }
     }
+    for (uint32_t r = 0; r < kMeas; ++r) ms[r] = med[r].get();
     for (uint32_t rows = kMeas + 1; rows <= server::LiveCost::kRows; ++rows)
       ms[rows - 1] = ms[kMeas - 1] + (ms[kMeas - 1] - ms[kMeas - 2]) * (rows - kMeas);
     for (uint32_t i = 0; k_ > 0 && i <= kTimed; ++i) {
       const auto t = std::chrono::steady_clock::now();
       (void)df_.draft(std::min(k_, kMaxK), 0.0f, 0);
-      if (i) draft_ms += since(t) / kTimed;
+      if (i) draft_med.add(since(t));
     }
+    draft_ms = draft_med.get();
     reset();
     if (k_ > 0) live.seed(kDepth, ms, draft_ms);
     return {ms, draft_ms};

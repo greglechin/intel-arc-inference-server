@@ -209,6 +209,12 @@ the measured bandwidth on this model, so at most 1.23x of bandwidth is left for 
 remove bytes (a quantised head) or check several tokens per weight read (speculative decoding, batching). A claim of
 a large one-card multiplier usually takes the number with graph replay turned off as its baseline.
 
+The other models obey the same bound with their own `W`. A mixture-of-experts model reads only the experts its router
+picks, so `W` is the dense weights plus 8 of 256 experts a layer (Qwen4-35B-A3B), not the size of the file. Its plain
+decode with MTP off measures 144 t/s on one card at a 4k prompt, 132 t/s after a 128k prompt and 125 t/s after a 512k
+one (int8 KV cache); Inkling 2 Mini's measures 69.5 t/s at 4k on one card ([17-running-models.md](17-running-models.md)).
+The levers are the same: speculative decoding (the drafter's blocks), several requests and two cards.
+
 ## Instrument discipline
 
 The numbers above rest on three rules, each of which cost a wrong conclusion to learn.

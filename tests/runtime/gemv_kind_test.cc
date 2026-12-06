@@ -4,7 +4,7 @@
 //     the MTP head all bind today's gemv / gemv_i8w names, on every model's shapes;
 //   - M >= 2 -> SmallM: every tuned shape of Qwen3.8 (its int4 linears and the int8 head) binds
 //     gemm_sm at M = 2..8, and the shape's S is the one its consumer folds (the S table is one row per shape -
-//     the same at every M, property R's precondition); Ornith's dense projections on gemm_sm at M 2..4; an untuned
+//     the same at every M, property R's precondition); an untuned
 //     shape keeps gemv;
 //   - the override (CaptureOptions::force_linear) forces either kernel at any M;
 //   - the DFlash drafter's int8 linears and draft heads on gemm_sm_i8w (gemv_i8w under the override);
@@ -76,22 +76,6 @@ int main() {
       CHECK(v.find("_M" + std::to_string(M) + "_") != std::string::npos);
       CHECK_EQ(kernels::small_m_tuning(t.K, t.N, t.S, t.layout), &t);
     }
-  // Ornith (added with the small-M tuning): its dense int4 projections and int8 head on gemm_sm at its verify
-  // lists' M = 2..4 (its sequence slots' row lists' 5..8; its wide lookup verify lists'
-  // 16 / 32 / 64), gemv at M = 1; the consumer's S unchanged.
-  const model::ModelDesc& o = model::ornith();
-  for (LinearId id : {LinearId::Qkv, LinearId::OProj, LinearId::QkvZ, LinearId::OutProj, LinearId::AB}) {
-    const model::GemvShape& s = id == LinearId::AB ? o.ab(model::WeightKind::Int4).shape : o.shape(id);
-    const kernels::SmallMTuning* t = kernels::small_m_tuning(s.K, s.N, s.S, s.layout);
-    CHECK(t != nullptr && t->mset == kernels::kSmAll && kernels::gemm_sm_out_s(*t) == s.S);
-    CHECK_EQ(kernels::int4_linear_variant(runtime::gemv_kind(1), 1, s.K, s.N, s.S, s.layout),
-             kernels::gemv_variant(1, s.K, s.N, s.S, s.layout));
-    for (uint32_t M = 2; M <= 8; ++M)
-      CHECK_EQ(kernels::int4_linear_variant(runtime::gemv_kind(M), M, s.K, s.N, s.S, s.layout),
-               kernels::gemm_sm_variant(M, *t));
-  }
-  CHECK(kernels::int8_linear_variant(runtime::gemv_kind(2), 2, o.hidden, model::Qwen35::kVocab)
-            .rfind("gemm_sm_i8w_M2_K2048", 0) == 0);
   // An untuned shape keeps gemv at every M (a made-up one).
   CHECK_EQ(kernels::int4_linear_variant(runtime::gemv_kind(4), 4, 3072, 1024, 2, 0), kernels::gemv_variant(4, 3072, 1024, 2, 0));
   // the DFlash drafter's int8 linears (M 8) and the int8 head at its 7 draft rows on gemm_sm_i8w; under the override (Gemv) every one is gemv_i8w as before; the bf16 forms gemv_bf16.
@@ -121,7 +105,7 @@ int main() {
              std::string("gemm_sm_i8w_M4_K2560_N248320_wg"));
   }
   std::printf("gemv_kind_test OK: %zu tuned int4 decode linears (Qwen3.8), M = 1 on gemv, M >= 2 on "
-              "gemm_sm, Ornith and Flash-Next at M 2..4, the override, the drafter on gemm_sm_i8w (%zu names)\n",
+              "gemm_sm, Flash-Next at M 2..4, the override, the drafter on gemm_sm_i8w (%zu names)\n",
               tuned, drafter);
   return 0;
 }

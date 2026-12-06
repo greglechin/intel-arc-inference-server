@@ -1,4 +1,4 @@
-// pf_moe_sort_mw.cl - Ornith MoE prefill: the prefill MoE sort as a multi-work-group
+// pf_moe_sort_mw.cl - MoE prefill: the prefill MoE sort as a multi-work-group
 // histogram + scan + scatter. It writes the SAME buffers as the one-work-group pf_moe_sort (pf_moe.cl's until
 // 2026-11-15) and q4_pf_moe.cl's q4_pf_sort, byte for byte (the header, the tile table padded to tmax, row_tok, pair_row - their layout is restated in
 // pf_moe.cl), from the same route rows, without the one-work-group serial walk (1.5 ms a layer and chunk at C = 2048)
@@ -21,7 +21,7 @@
 //      shared expert's rows (token t at Rs + t), the header, and the WORK ITEMS of pf_moe_q4gemm.cl: each
 //      block's tiles taken MI rows at a time, items[4 i] = (block, first row, rows <= MI, 0), the routed experts'
 //      in e order, the shared expert's after them, NONE to ibound = (C TOP_K + EXPERTS (MI - 1)) / MI +
-//      ceil(C / MI) (sum_e ceil(c_e / MI) is at most that; runtime::moe_prefill_items is its host home).
+//      ceil(C / MI) (sum_e ceil(c_e / MI) is at most that; runtime::qwen4exp::pf_items is a host home).
 //   3. scatter: block b's ids staged again; lane l walks the block's pairs in ascending (token, slot) order and gives
 //      each pair of its experts the next row of that expert: row_tok[row] = t, pair_row[t][k] = row.
 //

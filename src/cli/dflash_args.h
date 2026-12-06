@@ -141,7 +141,7 @@ inline Loaded load(l0::Context& ctx, const Args& a, const loader::LoadedModel& t
   return l;
 }
 
-// with the MTP head (`mtp_on`) over Qwen3.8's or Ornith's int8 head on one card, the head's 2-bit copy the
+// with the MTP head (`mtp_on`) over Qwen3.8's int8 head on one card, the head's 2-bit copy the
 // greedy verify lists scan for candidates (loader::LoadedModel::cand_head), built before the plan so its bytes are in
 // the model's total. A DFlash drafter brings its own (runtime::TapDrafter::candidate_head2); nothing to do then.
 inline void main_candidate_head(l0::Context& ctx, loader::LoadedModel& m, bool mtp_on) {

@@ -14,7 +14,7 @@
 #error "gdn_ring_commit: CTRL_RC must be defined (Control::ring_commit)"
 #endif
 #ifndef CONV_ROWS
-#define CONV_ROWS 10240   /* Qwen3.8's GDN conv channels (gdn_step.cl); Ornith's 8192 by define */
+#define CONV_ROWS 10240   /* Qwen3.8's GDN conv channels (gdn_step.cl); another count by define */
 #endif
 #define RING 32           /* runtime::PersistentDims::kConvRing */
 #define XROWS 48          /* kernels::kGdnConvXRows */

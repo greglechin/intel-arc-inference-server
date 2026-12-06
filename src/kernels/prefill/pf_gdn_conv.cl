@@ -82,7 +82,7 @@
 // model::Qwen35's dimensions. Unset GDN_K_HEADS / GDN_V_HEADS (every Qwen3.8 and
 // Agnes command line, unchanged) they are spelled token for token as they always
 // were. Another model's heads come in as -DGDN_K_HEADS / -DGDN_V_HEADS
-// (gdn_step.cl's pair) and the widths follow (Ornith 16 / 32: conv rows
+// (gdn_step.cl's pair) and the widths follow (16 / 32: conv rows
 // 8192, qkv||z 12288, b at column 32); the binary is `_GK<k>V<v>`
 // (kernels::gdn_suffix).
 #ifndef GDN_V_HEADS

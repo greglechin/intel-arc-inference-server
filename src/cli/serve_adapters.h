@@ -695,6 +695,8 @@ struct EngineAdapter : server::EngineIface {
     eng.prefill(ids);
     std::array<double, server::LiveCost::kRows> ms{};
     double draft_ms = 0;
+    std::array<server::TimingMedian, server::LiveCost::kRows> med;   // each width's timings
+    server::TimingMedian draft_med;
     const auto since = [](auto t) {
       return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     };
@@ -707,17 +709,19 @@ struct EngineAdapter : server::EngineIface {
         const auto t = std::chrono::steady_clock::now();
         eng.verify(k);
         eng.commit(0, control->cur_token[1]);   // one id: the round's commit, whatever its width
-        if (i) ms[rows - 1] += since(t) / kTimed;
+        if (i) med[rows - 1].add(since(t));
       }
     }
+    for (uint32_t r = 0; r < kMeas; ++r) ms[r] = med[r].get();
     for (uint32_t rows = kMeas + 1; rows <= server::LiveCost::kRows; ++rows)   // no list that wide: extrapolate
       ms[rows - 1] = ms[kMeas - 1] + (ms[kMeas - 1] - ms[kMeas - 2]) * (rows - kMeas);
     for (uint32_t i = 0; k_ > 0 && i <= kTimed; ++i) {
       const auto t = std::chrono::steady_clock::now();
       if (df_) (void)df_->draft(eng, std::min(k_, eng.max_draft()), 0.0f, 0);
       else eng.draft(std::min(k_, eng.max_draft()));
-      if (i) draft_ms += since(t) / kTimed;
+      if (i) draft_med.add(since(t));
     }
+    draft_ms = draft_med.get();
     reset();
     if (k_ > 0) live.seed(kDepth, ms, draft_ms);
     draft_ms_ = draft_ms;

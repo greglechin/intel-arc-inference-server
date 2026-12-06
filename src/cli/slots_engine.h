@@ -79,7 +79,6 @@ template <> struct SlotsTraits<runtime::Engine> {
     return std::make_unique<EngineAdapter>(e, vocab, k, lookup, dflash);
   }
   static l0::Context& context(runtime::Engine& e) { return e.context(); }
-  static bool moe(runtime::Engine& e) { return e.model().desc->is_moe(); }
   static uint32_t prefill_tail(runtime::Engine&) { return 0; }   // Engine::prefill's own cut
   static uint32_t prefill_cap(runtime::Engine& e) { return e.prefill_chunk_cap(); }
   // several slots' chunks in one prompt pass (Engine::prefill_runs), each ending one's head after it
@@ -139,7 +138,6 @@ template <> struct SlotsTraits<runtime::TpEngine> {
     return std::make_unique<Adapter>(e, vocab, uint32_t(V), k, lookup, dflash);
   }
   static l0::Context& context(runtime::TpEngine& e) { return e.context(0); }
-  static bool moe(runtime::TpEngine&) { return false; }   // tp is built for the dense Qwen3.8
   static uint32_t prefill_tail(runtime::TpEngine&) { return 1; }   // a pair stops at the prompt's last block end
   // a prompt pass is a pair of chunks (runtime::tp_prefill_chunks)
   static uint32_t prefill_cap(runtime::TpEngine& e) { return runtime::kTpPrefillChunks * e.prefill_chunk_cap(); }
@@ -212,7 +210,6 @@ struct InklingSlotsTraits {
     return std::make_unique<Adapter>(e, vocab, e.prefill_rows(), k, lookup);
   }
   static l0::Context& context(E& e) { return e.context(); }
-  static bool moe(E&) { return true; }
   static uint32_t prefill_tail(E&) { return 0; }   // Engine::prefill's own cut
   static uint32_t prefill_cap(E& e) { return e.prefill_rows(); }
   static uint32_t pending(E&, Adapter& a, const server::Sampling& s) { return *a.pending_id(s); }
@@ -357,43 +354,49 @@ class SlotsEngineT : public server::BatchEngineIface {
   }
   // An engine with prompt passes: a call's rows shared by the scheduler, at most its chunk cap a pass.
   uint32_t pass_rows() override {
-    if constexpr (kPass) return Traits::pass_rows(e_);
+    if constexpr (kPass)
+      if (pass_on()) return Traits::pass_rows(e_);
     return 0;
   }
   uint32_t passes() override {
-    if constexpr (kPass) return Traits::kPasses;
+    if constexpr (kPass)
+      if (pass_on()) {
+        if constexpr (requires { Traits::passes(e_); }) return Traits::passes(e_);
+        else return Traits::kPasses;
+      }
     return 1;
   }
   void prefill(const std::vector<Chunk>& chunks) override {
-    if constexpr (kPass) {
-      // the call's prompt chunks as ONE pass; then each chunk that ends its prompt has its head run and its first id
-      // drawn (the slots share the logits row: one head at a time); then the split-last replays, in order.
-      std::vector<typename E::PrefillRunIn> runs;
-      for (const Chunk& c : chunks) {
-        if (c.replay) continue;
-        on(c.slot).prefill_begin();
-        runs.push_back({c.slot, c.ids, c.n, c.last});
-      }
-      if (!runs.empty()) e_.prefill_runs(runs);
-      for (const Chunk& c : chunks) {
-        if (c.replay) continue;
-        EngineAdapter& a = on(c.slot);
-        if constexpr (std::is_void_v<decltype(e_.prefill_head(0u))>) {
-          if (c.last) e_.prefill_head(c.slot);
-          a.prefill_end();
-        } else {   // the head's id (Inkling's adapter keeps it)
-          a.prefill_end(c.last ? e_.prefill_head(c.slot) : 0u);
+    if constexpr (kPass)
+      if (pass_on()) {
+        // the call's prompt chunks as ONE pass; then each chunk that ends its prompt has its head run and its first id
+        // drawn (the slots share the logits row: one head at a time); then the split-last replays, in order.
+        std::vector<typename E::PrefillRunIn> runs;
+        for (const Chunk& c : chunks) {
+          if (c.replay) continue;
+          on(c.slot).prefill_begin();
+          runs.push_back({c.slot, c.ids, c.n, c.last});
         }
-        a.sample_first(c.last && c.sampling != nullptr ? *c.sampling : server::Sampling{});
+        if (!runs.empty()) e_.prefill_runs(runs);
+        for (const Chunk& c : chunks) {
+          if (c.replay) continue;
+          EngineAdapter& a = on(c.slot);
+          if constexpr (std::is_void_v<decltype(e_.prefill_head(0u))>) {
+            if (c.last) e_.prefill_head(c.slot);
+            a.prefill_end();
+          } else {   // the head's id (Inkling's adapter keeps it)
+            a.prefill_end(c.last ? e_.prefill_head(c.slot) : 0u);
+          }
+          a.sample_first(c.last && c.sampling != nullptr ? *c.sampling : server::Sampling{});
+        }
+        for (const Chunk& c : chunks) {
+          if (!c.replay) continue;
+          EngineAdapter& a = on(c.slot);
+          a.ingest(std::vector<uint32_t>(c.ids, c.ids + c.n));
+          a.sample_first(c.last && c.sampling != nullptr ? *c.sampling : server::Sampling{});
+        }
+        return;
       }
-      for (const Chunk& c : chunks) {
-        if (!c.replay) continue;
-        EngineAdapter& a = on(c.slot);
-        a.ingest(std::vector<uint32_t>(c.ids, c.ids + c.n));
-        a.sample_first(c.last && c.sampling != nullptr ? *c.sampling : server::Sampling{});
-      }
-      return;
-    }
     for (const Chunk& c : chunks) {
       EngineAdapter& a = on(c.slot);
       std::vector<uint32_t> ids(c.ids, c.ids + c.n);
@@ -439,17 +442,17 @@ class SlotsEngineT : public server::BatchEngineIface {
     return active > mtp_active_max_ ? active : step_rows(active);
   }
   double row_cost(const std::vector<uint32_t>& ks) override {
-    if constexpr (!Traits::kMtp) {   // Inkling's 8-row lists: the costs it measures (the plain step the unit)
+    if constexpr (Traits::kLookupInside) {   // Inkling's 8-row lists: the costs it measures (the plain step the unit)
       if (!live_) return 0;
       server::RowCost c = live_->row_cost(live_pos_);
       c.dflash = df_;
       return c.step(ks);
     }
     if (e_.max_rows() <= E::kMaxRows) return 0;   // the 8-row lists: the round-robin deal
-    // The deal's cost table is the server's own measured one (LiveCost::row_cost) when set; the hardcoded table
-    // (Ornith's own, its MoE rows cost more a row than Qwen3.8's) is only its prior.
+    // The deal's cost table is the server's own measured one (LiveCost::row_cost) when set; the hardcoded table is
+    // only its prior.
     if (live_) return live_->row_cost(live_pos_).step(ks);
-    return (Traits::moe(e_) ? server::RowCost::ornith() : server::RowCost{df_}).step(ks);
+    return server::RowCost{df_}.step(ks);
   }
   // The round costs this engine times into `live_` as the server serves (EngineAdapter's); the lone-row steps are
   // timed by the slot's own adapter, the batched steps here.
@@ -519,7 +522,12 @@ class SlotsEngineT : public server::BatchEngineIface {
   void load_kv(uint32_t slot, uint32_t b, uint32_t en, const void* host) override { on(slot).load_kv(b, en, host); }
 
  private:
-  // A batched run's commit, deferred as EngineAdapter defers its own (truncate_to may keep fewer).
+  // the engine's prompt pass in use: always where it has one, unless its traits say when
+  bool pass_on() {
+    if constexpr (requires { Traits::pass_on(e_); }) return Traits::pass_on(e_);
+    return true;
+  }
+    // A batched run's commit, deferred as EngineAdapter defers its own (truncate_to may keep fewer).
   struct Pending {
     bool on = false;
     uint32_t pos = 0, j = 0, next = 0;
@@ -755,7 +763,10 @@ class SlotsEngineT : public server::BatchEngineIface {
       EngineAdapter& a = *adapters_.at(r.slot);
       e_.select(r.slot);
       xs[i] = Traits::pending(e_, a, *r.sampling);
-      uint32_t k = std::min({r.k, a.mtp_k(), e_.max_verify_k()});
+      uint32_t kmax = e_.max_verify_k();
+      if constexpr (requires { Traits::row_k(e_, 2u); })   // the row lists' drafts a run of this step
+        kmax = std::min(kmax, Traits::row_k(e_, uint32_t(rows.size())));
+      uint32_t k = std::min({r.k, a.mtp_k(), kmax});
       if (r.dflash_lookup && r.propose != nullptr) {
         if (r.lookup_cap != nullptr) *r.lookup_cap = a.lookup_cap(*r.sampling);
         std::vector<uint32_t> d = (*r.propose)(xs[i]);
@@ -763,7 +774,7 @@ class SlotsEngineT : public server::BatchEngineIface {
           looked[i] = true;
           const uint32_t extra = d.size() > r.k ? std::min(uint32_t(d.size()) - r.k, spare) : 0;
           spare -= extra;
-          d.resize(std::min<size_t>({d.size(), size_t(r.k) + extra, e_.max_verify_k()}));
+          d.resize(std::min<size_t>({d.size(), size_t(r.k) + extra, kmax}));
           drafts[i] = d;
           k = uint32_t(d.size());
         }
@@ -848,7 +859,7 @@ class SlotsEngineT : public server::BatchEngineIface {
   // The rows a step of `requests` decoding rows may carry: the engine's; Inkling's 16-row lists from three requests on
   // (two keep the 8-row lists).
   uint32_t step_rows(uint32_t requests) const {
-    if constexpr (!Traits::kMtp)
+    if constexpr (Traits::kLookupInside)
       if (requests <= 2) return std::min<uint32_t>(e_.max_rows(), E::kMaxRows);
     return e_.max_rows();
   }

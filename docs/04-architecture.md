@@ -52,8 +52,9 @@ kernels, the loader and the server. The engine picks the model from the checkpoi
 
 | model | what is different about it |
 |---|---|
-| Ornith 1.5 | a mixture of experts (MoE): a router picks a few expert networks for each token |
-| Qwen3.8-Flash-Next | a larger MoE, served whole on two cards, with part of its routed experts kept in host memory (the expert tier) |
+| Qwen3.8-Flash-Next | a mixture of experts (MoE: a router picks a few expert networks for each token), served whole on two cards, with part of its routed experts kept in host memory (the expert tier) |
+| Qwen4-35B-A3B | the Flash-Next design (`qwen4_exp` engine) at a smaller width: 30 gated delta-net layers and 10 sparse-attention layers (QSA, whose indexer picks the blocks of the KV cache each query reads), a 256-expert MoE (8 a token, width 512), a residual of 4 hyper-connection streams with int8 mixers, a per-layer embedding table (PLE), an MTP head and a DFlash 2 drafter. Its experts and dense weights fit one card (its n-gram table is read from the model's drive); the context is 262,144 tokens in bf16 and 524,288 with the int8 KV cache on one card, up to 1,048,576 on two |
+| Inkling 2 Mini | a looped MoE with its own engine: 24 layers run as 48 visits (layers 6-17 three times), 20 sliding-window layers and 4 full-attention layers, 128 experts (8 a token) read in the release's own NVFP4 / MXFP8 codes; its trained context is 1,048,576 tokens |
 | Kolibri-1 | MoE with sliding-window attention layers; supported by the code but not tuned |
 
 Per-model status and commands are in [17-running-models.md](17-running-models.md).
@@ -66,19 +67,21 @@ Per-model status and commands are in [17-running-models.md](17-running-models.md
   in the request selects DFlash or the `l0-int8` prefill backend. It runs `replica`
   when `--max-num-seqs` is above 1.
 - Any other model, or Qwen3.8 outside those conditions, runs on one card when the model and the asked context fit
-  it, and otherwise as `pp`
+  it, and otherwise as `pp`. Qwen3.8-Flash-Next runs `tp` on two cards, and `pp` when `--max-num-seqs` is above 1
 
-The four modes:
+The modes:
 
 - One card (`--parallel 1`): the whole engine on one card.
-- `tp`, tensor parallel (Qwen3.8 only): every layer is split over both cards, with half the attention heads and
-  half the MLP on each. After each split layer the cards add their halves by writing straight into each other's
-  memory over PCIe (peer-to-peer, P2P). This is the fastest way to serve one request, at the full context, but it
-  serves one request at a time.
-- `replica` (Qwen3.8 and Ornith): a complete copy of the model on each card, one engine per card, with requests
-  spread over the cards. This is the choice for 2 to 8 requests at once.
+- `tp`, tensor parallel (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini): every layer is split over both
+  cards, with half the attention heads and half the MLP (or half of every expert) on each. After each split layer the
+  cards add their halves by writing straight into each other's memory over PCIe (peer-to-peer, P2P). This is the
+  fastest way to serve one request, at the full context. With `--max-num-seqs` above 1 one model copy serves up to 8
+  requests (4 beside a DFlash drafter) on one KV cache split over both cards.
+- `replica` (Qwen3.8, Qwen4-35B-A3B, Inkling 2 Mini): a complete copy of the model on each card, one engine per card,
+  with requests spread over the cards. This is the choice for 2 to 8 requests at once.
 - `pp`, pipeline parallel: the first layers on one card and the rest on the other. It runs at about one card's
-  speed, but each card holds only half the weights, so it serves models that are too big for one card or have no
+  speed, but each card holds only half the weights, so it serves models that are too big for one card, holds a longer
+  context than one card (Qwen4-35B-A3B and Inkling 2 Mini reach their full 1,048,576 tokens) or has no
   tensor-parallel path. The prefix cache and the MTP head work across the split.
 
 Speed numbers per mode are in the [README](../README.md#performance) and [17-running-models.md](17-running-models.md).
@@ -88,16 +91,21 @@ Speed numbers per mode are in the [README](../README.md#performance) and [17-run
 `--max-num-seqs N` (vLLM's name for it) sets how many requests run at once, and the context length follows from
 it. The default, 1, is one request at the largest context that fits. With N above 1 (Qwen3.8) a card holds N
 sequences - each its own delta-net states, conv ring, control blocks and captured lists - and one pool of KV pages
-of 2,048 positions that they share (`src/runtime/kv_pool.h`). The planner gives the pool what the N sequences' fixed
+of 2,048 positions that they share (`src/runtime/kv_pool.h`; the `qwen4_exp` and Inkling engines keep their own pool
+code). The planner gives the pool what the N sequences' fixed
 state leaves on the card; any one request may grow to all of it, up to the trained context or `--max-len`. Each
 sequence reads its KV through a page table; the attention kernels look a page up once per 2,048 keys, the same
 kernels as one request's (within 1 % of the contiguous layout to 32k, 1.06 % at 131k). The host hands a sequence its
 pages before a step writes them and takes them back, zeroing only the rows that were written, when it ends or is
-evicted. One card takes up to 4 sequences; two cards run `replica`, a pool per card, up to 8. `tp` and `pp` refuse N
-above 1, except Qwen3.8-Flash-Next on `pp`: there `--max-num-seqs 2` gives each request its own state for the whole
-context on both cards and runs each request's steps on its own thread, so one card can run one request's half of the
-layers while the other card runs the other's (a prompt holds the other request back while it is read). `--parallel replica` on its own means N = 2, one request a card. Tensor parallel with several requests was
-built and ruled out, because `replica` is faster for several requests at once.
+evicted. One card takes up to 4 sequences; two cards run `replica`, a pool per card, up to 8. `tp` takes up to 8 (Qwen3.8,
+one model copy and one pool split by heads over both cards, about twice `replica`'s KV room, while `replica` stays
+the default for N above 1) and `pp` refuses N above 1, except for the `qwen4_exp` family. For
+Qwen3.8-Flash-Next and Qwen4-35B-A3B up to 4 requests run on one card, `pp` or `tp`, each with its own state for
+the whole context and its own thread, so on `pp` one card can run one request's half of the layers while the other
+card runs another's (a prompt holds the other requests back while it is read); `replica` runs up to 8 of
+Qwen4-35B-A3B. Inkling 2 Mini runs up to 4 on one card, 8 under `replica`, and 8 under `tp` (4 beside its DFlash 2
+drafter); its `pp` serves one.
+`--parallel replica` on its own means N = 2, one request a card.
 
 The scheduler admits a request when a sequence is free and the pool covers its prompt plus a page; it does not
 reserve `max_tokens` (agent clients ask for the whole context). Idle sessions are the swap space: a conversation
@@ -138,10 +146,15 @@ from a proposer, chosen with `--spec`:
 
 | `--spec` | proposer | notes |
 |---|---|---|
-| `auto` (default) | the MTP head on Qwen3.8, Ornith and Qwen3.8-Flash-Next; none on Kolibri-1 | no extra VRAM |
+| `auto` (default) | the MTP head on Qwen3.8 and Qwen3.8-Flash-Next; none on Kolibri-1 | no extra VRAM |
 | `off` | none | |
 | `mtp` | the checkpoint's MTP head (multi-token prediction: a small extra head that predicts up to 3 tokens ahead) | how many guesses to make is decided per step from the head's own acceptance; `--spec-max` caps it (1 to 3) |
-| `dflash` | DFlash, a separate small draft model that proposes a block of up to 7 tokens (Qwen3.8) | needs `--draft-model`; the drafter's weights take VRAM from the context, so it is never chosen by default |
+| `dflash` | DFlash 2, a separate small draft model that proposes a block of up to 7 tokens (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini) | `--draft-model` names it (or the engine takes the model's own from the Hugging Face cache); its weights take VRAM from the context |
+
+`auto` takes the DFlash 2 drafter instead of the head where it is downloaded and serves faster; the startup line
+says which. That is Qwen3.8 (up to 4 requests a card), Qwen3.8-Flash-Next on `pp` and `tp`, Qwen4-35B-A3B on one card and `replica` with any number of
+requests and on `pp` and `tp` with one, and Inkling 2 Mini (its DSpark drafter when DFlash 2 is not downloaded). Without
+the drafter the head serves.
 
 Prompt lookup is a third source of guesses, not a mode of its own. When the answer repeats text that is already in
 the context (an edit that copies a file, a tool call that quotes its input), the text that followed last time is a
@@ -171,10 +184,17 @@ Where each proposer runs:
 | | one card | `replica` | `tp` | `pp` | several requests on a card |
 |---|---|---|---|---|---|
 | `mtp` | yes | yes | yes | yes | yes |
-| `dflash` | yes, with prompt lookup | yes, a drafter on each card | yes, see below | yes | refused |
+| `dflash` | yes, with prompt lookup | yes, a drafter on each card | yes, see below | yes | yes (Qwen3.8 up to 4 a card; see below) |
 
 DFlash under `tp` splits the drafter over both cards; one session runs faster than on one card (both rows in
-[benchmarks.md](benchmarks.md)).
+[benchmarks.md](benchmarks.md)). On Qwen4-35B-A3B `tp` verifies up to 7 drafts a round in 8-row lists, as one card
+does.
+
+With several requests on a card, Qwen4-35B-A3B's step drafts every request's block in one batched draft and verifies
+them in one 16-row list: 8 rows each at 2 requests (up to 7 drafts), 4 each at 3 to 4. `--spec auto` takes this on
+one card and `replica`; under `pp` and `tp` it keeps the MTP head for several requests (`--spec dflash` runs the
+drafter). Against MTP on one card, 2 requests write code x1.85, prose x1.17 and tool calls x0.99, 4 requests code
+x1.36, prose x1.11 and tool calls x1.03 ([benchmarks.md](benchmarks.md)).
 
 Where speculative output differs from the plain run, it is checked against a float32 CPU reference, the f32 judge
 ([14-golden-gate.md](14-golden-gate.md)). Commands and measured speeds are in
@@ -367,15 +387,15 @@ why no prefill improvement moves the decode speed.
 
 ## Server
 
-The server is OpenAI-compatible. `src/server/` provides `/v1/models` (with vLLM's `max_model_len`),
-`/v1/chat/completions` and `/v1/completions` (beside `/health`, `/version`, `/tokenize` and `/detokenize`;
-`server::LoadingListener` answers them with 503 while the model loads), including OpenAI-shaped errors and SSE
-streaming, against the interfaces `TokIface`, `TemplateIface` and `EngineIface`. `b70-serve` wires those interfaces to
-the checkpoint's real tokenizer and template and to the engine its run mode needs. The one intentional parsing deviation
-is that an absent `temperature` means greedy sampling. The parser also accepts the extension fields `min_tokens`,
-`ignore_eos`, `return_token_ids`, `seed`, `repetition_penalty`, `min_p` and `stream_options.include_usage`, and the
-sampling fields `presence_penalty`, `frequency_penalty` and `logit_bias`, all with vLLM's meaning and order of
-operations (logit bias, repetition penalty, frequency and presence penalties, temperature, `min_p`, top-k, top-p):
+The server is OpenAI-compatible. `src/server/` provides `/v1/models`, `/v1/chat/completions` and
+`/v1/completions` (beside `/health`, `/version`, `/tokenize` and `/detokenize`; `server::LoadingListener` answers
+them with 503 while the model loads), including OpenAI-shaped errors and SSE streaming, against the interfaces `TokIface`,
+`TemplateIface` and `EngineIface`. `b70-serve` wires those interfaces to the checkpoint's real tokenizer and template
+and to the engine its run mode needs. The one intentional parsing deviation is that an absent `temperature` means
+greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`,
+`repetition_penalty`, `min_p` and `stream_options.include_usage`, and the sampling fields `presence_penalty`,
+`frequency_penalty` and `logit_bias`, all with vLLM's meaning and order of operations (logit bias, repetition
+penalty, frequency and presence penalties, temperature, `min_p`, top-k, top-p):
 
 - `logit_bias`: an object of token ids (decimal strings) and numbers, each clamped to [-100, 100], added to the raw
   logit of its id. An id past the vocabulary is a 400.
@@ -392,14 +412,6 @@ becomes top-k 1 over the transformed row (the device argmax knows nothing of it)
 batched slots and every speculative proposer, whose acceptance sees the same transformed row. It costs one pass over
 the logits row and the ids seen so far for each token; a request with none of them, or only neutral values (an empty
 `logit_bias`, penalties 0, `min_p` 0), takes the path it always did.
-
-With `--request-timings` every completion response also carries the llama.cpp server's `timings` object, in its field
-names: `prompt_n` (the prompt ids read, the cache hit left out), `cache_n` (the ones reused), `predicted_n`, `prompt_ms`
-(from the request's start of work to its first generated id, a prefix-cache restore and image encoding included, the
-time queued behind other requests not), `predicted_ms` (the first generated id to the last), the per-token times and
-rates, and `draft_n` / `draft_n_accepted` when a speculative proposer ran. A body carries it at the top level, a stream
-in its last chunk (the usage chunk with `stream_options.include_usage`, the finish chunk without), on the serial server
-and the scheduler alike. Without the flag the bodies are as before.
 
 With one request at a time (`--max-num-seqs 1`, the default; one card, `tp` or `pp`), requests share one engine
 through a bounded FIFO queue, and requests beyond its waiting depth of 4 receive 503. `Engine::prefill` runs every
@@ -450,6 +462,11 @@ restarted. An agent's side requests (titles, subagents) replace the session on t
 
 With several slots, each slot is its own resident session over the one shared store. Under `replica` a snapshot
 saved by one card gives a prefix cache hit on the other.
+
+Qwen4-35B-A3B's cache covers its whole 1,048,576-token context. Under `tp` a hit restores each card's K / V rows as
+one plain copy (the driver's 2D copies are wrong 4 GiB or more into an allocation), and a reset zeroes the KV cache,
+its int8 scales and the indexer's keys only at the positions that were written, so a follow-up turn after 912k tokens
+answers as a cold run does.
 
 The store is made of 2 GiB pieces for a two-card reason. On two cards the second card maps the first card's host
 allocation. A mapping larger than 4 GiB can fail in the kernel, which answers "busy", and the GPU driver retries a

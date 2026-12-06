@@ -76,7 +76,7 @@
 
 // The model's dimensions (model::Qwen35). Unset FA_Q_HEADS / FA_KV_HEADS (every
 // Qwen3.8 and Agnes command line) they are Qwen3.8's, token for token.
-// Another model's heads (attn.cl's pair), named `_Q<q>KV<kv>` (Ornith 16 / 2:
+// Another model's heads (attn.cl's pair), named `_Q<q>KV<kv>` (16 / 2:
 // q||k||v 9216).
 #ifndef FA_Q_HEADS
 #define Q_HEADS 24        /* full-attention q-heads */

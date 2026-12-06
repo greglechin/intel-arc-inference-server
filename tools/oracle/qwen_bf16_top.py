@@ -22,7 +22,7 @@ The tests that prefill with l0-int8 (decision b: every mtp_gpu_ key - mtp_gpu_te
 128k twins run `l0-int8`): the reference's PROMPT pass applies the same int8 rounding - every int4 linear the h8 walk
 takes on Qwen3.8 (runtime/prefill/step.cc's pf_linear / linear_i8_silu: GDN in_proj_qkv || in_proj_z and out_proj, FA
 q || k || v and o_proj, the MLP's gate || up and down) computes its prompt rows as int8_sim.fq_x(x) . fq_w(w) (the
-rotation, per-token / per-column int8 codes, de-quantised; ornith_ref.py --sim-int8-prefill's functions), rounded
+rotation, per-token / per-column int8 codes, de-quantised), rounded
 once to bf16. The prompt is the test's own (tests/golden/prompts or tests/golden/toolcall <name>.ids, checked to be
 the key's prefix): the rows after it are the test's decode rows and stay standard bf16. `plan` records it per key
 (pfi8_prompt: the prompt length, 0 = none) and `run` prints it.

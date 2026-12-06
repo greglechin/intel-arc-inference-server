@@ -312,7 +312,7 @@ def trace_routes(head: MtpHead, R: torch.Tensor, ids, chunk: int = 2048) -> dict
 def rtn_dequant(w: torch.Tensor) -> torch.Tensor:
     """loader::rtn_int4_g64 then its dequantisation: bf16 [N][K] -> bf16 [N][K]. Per output row and group of 64:
     s16 = f16(2 amax / 15) (round to nearest even), q = clamp(rint(w / f32(s16)) + 8, 0, 15) (an all-zero group:
-    s16 = 0, q = 8), the value (q - 8) x f32(s16) rounded to bf16 (ornith_ref.rtn_int4_g64's formula)."""
+    s16 = 0, q = 8), the value (q - 8) x f32(s16) rounded to bf16."""
     N, Kd = w.shape
     if Kd % 64:
         raise ValueError(f"RTN g64 over K = {Kd}")

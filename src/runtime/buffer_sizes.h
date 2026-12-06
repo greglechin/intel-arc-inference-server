@@ -129,37 +129,10 @@ struct DecodeScratchSizes {
   [[=gs::scratch]] size_t attn_out = 0;
   [[=gs::scratch]] size_t logits = 0;
   [[=gs::scratch]] size_t argmax_part = 0;
-  [[=gs::scratch]] size_t moe = 0;   // MoeScratchLayout::total, 0 on a dense model (no allocation)
   size_t total() const { return gs::bytes(*this); }
 };
 static_assert(gs::sizes_problem<DecodeScratchSizes, EngineSnap>().empty(),
               gs::sizes_problem<DecodeScratchSizes, EngineSnap>());
-
-// a mixture-of-experts model's decode scratch - ONE allocation
-// (DecodeScratch::moe), five regions, sized here and nowhere else:
-//
-//   logits  fp32 [layer slots][kM][router_n]   the router || shared-gate GEMV's output
-//   route   u32  [layer slots][kM][kMoeRouteWords]   moe_route's rows (ids, weights, gate)
-//   h       bf16 [kM][top_k + 1][expert_intermediate]   SiLU(gate) x up of every slot
-//   dn      bf16 [kWideRowsM][top_k + 1][hidden]   the row lists' union read - each slot's down output
-//                                                 (moe.cl MOE_UNION, moe_down_union -> moe_finish)
-//   plan    u32 [kernels::moe_union_plan_words(kWideRowsM, top_k)]   its plan (moe_union_plan: each expert's rows)
-//
-// The first two are PER LAYER - a layer's MoE block writes its own slice - so after a
-// step every layer's routing is still on the card for R2's router gate to read back
-// (tests/golden/ornith_decode_test.cc) without a debug list; ~0.4 MB on Ornith. The
-// layer slots are layers + 1: the MTP head's MoE layer gets the last one,
-// so no kernel or buffer assumes a layer index below `layers`.
-inline constexpr uint32_t kMoeRouteWords = 32;   // = kernels::moe_route::kWords (capture.cc)
-struct MoeScratchLayout {
-  uint32_t layer_slots = 0;
-  size_t logits_layer = 0, route_layer = 0;   // bytes per layer slot
-  size_t logits_off = 0, route_off = 0, h_off = 0, h = 0, dn_off = 0, dn = 0, plan_off = 0, plan = 0;
-  size_t total = 0;
-  size_t logits_at(uint32_t layer) const { return logits_off + size_t(layer) * logits_layer; }
-  size_t route_at(uint32_t layer) const { return route_off + size_t(layer) * route_layer; }
-};
-MoeScratchLayout moe_scratch_layout(const model::ModelDesc& desc);   // all zero when dense
 
 struct DecodeScratchDims {
   static constexpr uint32_t kM = 8;
@@ -235,7 +208,7 @@ struct DecodeScratchDims {
   static constexpr uint32_t kNormGroups = 20;
 
   // the decode scratch's rows - kDeepM where the deep verify lists can be built (one sequence, the MTP head
-  // bf16 KV, Qwen3.8's attention and delta-net shapes - or Ornith's; the engine
+  // bf16 KV, Qwen3.8's attention and delta-net shapes; the engine
   // also needs the int8 head), kWideM elsewhere. kWideRowsM for several Qwen3.8 sequences with a
   // proposer (`mtp`: the MTP head or a drafter), whose row lists reach 32 rows.
   static uint32_t rows(const model::ModelDesc& desc, bool mtp, KvCache kv, uint32_t seqs);
@@ -279,7 +252,6 @@ struct PrefillScratchSizes : PrefillLazySizes {
   [[=gs::scratch]] size_t pf_attn = 0;
   [[=gs::scratch]] size_t pf_o = 0;
   [[=gs::scratch]] size_t pf_rowsum = 0;
-  [[=gs::scratch]] size_t moe = 0;   // MoePrefillLayout::total, eager on a MoE model, 0 when dense
   size_t eager() const { return gs::bytes(*this); }   // this struct's own members, not the lazy base's
 };
 static_assert(gs::sizes_problem<PrefillLazySizes, EngineSnap>().empty(),
@@ -287,71 +259,19 @@ static_assert(gs::sizes_problem<PrefillLazySizes, EngineSnap>().empty(),
 static_assert(gs::sizes_problem<PrefillScratchSizes, EngineSnap>().empty(),
               gs::sizes_problem<PrefillScratchSizes, EngineSnap>());
 
-// a mixture-of-experts model's PREFILL scratch - one allocation
-// (PrefillScratch::moe), regions at these offsets, sized here and nowhere else
-// (src/kernels/prefill/pf_moe.cl, pf_moe_sort_mw.cl, pf_moe_q4gemm.cl and pf_moe_w4a8.cl say what each holds):
-//
-// (kC here is the session's chunk cap, 2048 or 4096.)
-//
-//   route    u32  [layers][kC][32]          moe_route's rows, PER LAYER: after a prefill every
-//                                           layer's routing is still there for R2 and the
-//                                           prefill-vs-decode routing check to read back
-//   hdr      u32  [pf_moe::hdr_words]       the sort's header (counts, tiles used, Rs)
-//   tiles    u32  [tmax][2]                 the padded tile table: (weight block, first row)
-//   row_tok  u32  [rows]                    the token of every sorted row (NONE: padding)
-//   pair_row u32  [kC][top_k]               the sorted row of every (token, slot)
-//   h        bf16 [rows][expert_intermediate]   SiLU(gate) x up of every sorted row
-//   xg       bf16 [rows][hidden]            the gathered activations (l0-int8: int8 [rows][hidden]
-//                                           in its first half), then - gate||up having consumed
-//                                           them - the down GEMM's rne'd output y
-//   cnt, items, xsg_tok, xsg               the sort's block counts and work items, W4A8's group scales
-//   (no weight batch: the GEMMs read the int4 blocks in place)
-//
-// rows = TM x tmax(kC), tmax(C) = floor((C x top_k + experts x (TM - 1)) / TM) + ceil(C / TM):
-// every expert's rows padded to whole TM-row tiles, the shared expert's C rows last
-// (moe_prefill_tiles). Ornith at kC 2048: 824 tiles, 26,368 rows; ~0.15 GB in all.
-struct MoePrefillLayout {
-  uint32_t tmax = 0, rows = 0;   // at the chunk cap
-  size_t route_off = 0, route_layer = 0, hdr_off = 0, tiles_off = 0,
-         row_tok_off = 0, pair_row_off = 0, h_off = 0, xg_off = 0,
-         cnt_off = 0,            // pf_moe_sort_mw's per-block counts, u32 [ceil(C / 64)][experts]
-         items_off = 0,          // its work items, u32 [ibound][4] (the fused GEMMs' grid)
-         xsg_tok_off = 0,        // W4A8 (l0-int8): the chunk's per-token 64-k group scales, fp32 [C][hidden / 64]
-         xsg_off = 0,            // and the sorted rows', fp32 [rows][hidden / 64]
-         // l0: the router || shared gate's and the a||b's dense GEMM output, INSIDE xg (no bytes
-         // of its own): fp32 [pad256(kC)][gemm_pitch]. The router's rows are consumed by moe_route before the
-         // gather writes xg, the a||b's by pf_gdn_gate before the layer's MoE block.
-         gemm_out_off = 0;
-  uint32_t gemm_pitch = 0;       // the wider of the two GEMMs' padded N (pf_route_slab_pitch)
-  uint32_t ibound = 0;           // at the chunk cap
-  size_t total = 0;
-  size_t route_at(uint32_t layer) const { return route_off + size_t(layer) * route_layer; }
-};
-// At the session's chunk cap (2048 or 4096); all zero when dense.
-MoePrefillLayout moe_prefill_layout(const model::ModelDesc& desc, uint32_t chunk_cap = 2048);
-// tmax(C): the tile table's fixed length for a C-row chunk - the grouped GEMMs' grid.
-uint32_t moe_prefill_tiles(const model::ModelDesc& desc, uint32_t C);
-// The prompt pass's GDN a||b on the dense GEMM (prefill::ab_on_gemm): a MoE model, and Qwen3.8 at
+// The prompt pass's GDN a||b on the dense GEMM (prefill::ab_on_gemm): Qwen3.8 at
 // its one-card GDN heads (16 / 48; a tensor-parallel card's 8 / 24 keep the GEMV).
 bool prefill_ab_on_gemm(const model::ModelDesc& desc);
-// the persistent pf_gemm B slabs of layers [first, last) - a MoE model's every layer's
-// router || shared gate, bf16 [hidden][pf_route_slab_pitch(router_n)], and every GDN layer's a||b, bf16
-// [hidden][pf_route_slab_pitch(128)] (PrefillScratch::gemm_slab; Ornith 40 x 2 MiB + 30 x 1 MiB, Qwen3.8 48 x
-// 2.5 MiB). 0 when prefill_ab_on_gemm is false.
+// the persistent pf_gemm B slabs of layers [first, last) - every GDN layer's a||b, bf16
+// [hidden][pf_route_slab_pitch(N)] (PrefillScratch::gemm_slab; Qwen3.8 48 x 2.5 MiB). 0 when prefill_ab_on_gemm
+// is false.
 size_t route_slab_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t last);
-// a MoE model's mixer linears (qkv||z and out_proj, q||k||v and o_proj) unpacked to bf16 once
-// (prefill::make_dense_slabs, PrefillScratch::gemm_slab), K x N each - Ornith 2.56 GB. 0 when dense.
-size_t dense_slab_bytes(const model::ModelDesc& desc);
-// The work items' bound at C (pf_moe_sort_mw.cl, MI = kernels::pf_moe::kItemM rows an item): the fused grouped
-// GEMMs' grid, a function of C alone.
-uint32_t moe_prefill_items(const model::ModelDesc& desc, uint32_t C);
 
 struct PrefillScratchDims {
   // the chunk's row count is a SESSION value, the chunk cap - kCDefault (2048
   // by default) or kCMax (4096) - and every per-chunk buffer is sized by it. There is no
   // single kC any more: a site that bounds a chunk asks the scratch it writes
-  // (PrefillScratch::chunk_cap(), Int8State::chunk_cap()). A MoE model takes either since plan
-  // 2026-11-12 (the multi-work-group sort has no chunk bound of its own).
+  // (PrefillScratch::chunk_cap(), Int8State::chunk_cap()).
   static constexpr uint32_t kCDefault = 2048;        // (was 4096)
   static constexpr uint32_t kCMax = 4096;
   static constexpr uint32_t kGdnChunk = 64;          // the FLA intra-chunk size
@@ -364,7 +284,7 @@ struct PrefillScratchDims {
 };
 
 // the chunk caps a model may run. Throws std::invalid_argument unless `chunk_cap`
-// is kCDefault or kCMax (a MoE model takes either).
+// is kCDefault or kCMax.
 void check_prefill_chunk_cap(const model::ModelDesc& desc, uint32_t chunk_cap);
 // The cap a `--prefill-chunk C` width needs: 0 for C = 0 (nothing asked), kCDefault for
 // C <= 2048, kCMax for C <= 4096; above 4096, or a cap the model refuses, throws
@@ -406,10 +326,6 @@ struct MtpDims {
   // kernels::kGdnPendParityBytes and kGdnConvXLayerBytes (kernels/kernels.h; engine.cc holds them equal).
   static constexpr size_t kGdnPendParity = size_t{48} * (64 * (16 + 48) * 128 * 2 + 64 * 48 * 2 * 4);
   static constexpr size_t kGdnConvXLayer = size_t{48} * 10240 * 2;
-  // kernels::gdn_pend_parity_bytes at Ornith's 30 GDN layers, 16 / 32 heads (engine.cc holds them equal).
-  static constexpr size_t kGdnPendParityOrnith = size_t{30} * (64 * (16 + 32) * 128 * 2 + 64 * 32 * 2 * 4);
-  // kernels::gdn_conv_x_layer_bytes at Ornith's 8192 conv channels (engine.cc holds them equal).
-  static constexpr size_t kGdnConvXLayerOrnith = size_t{48} * 8192 * 2;
   // the most GDN state slots a buffer may carry - a verify
   // list at M rows needs M slots, and DecodeScratchDims::kM = 8 bounds M.
   static constexpr uint32_t kMaxSlots = 8;
@@ -515,10 +431,10 @@ struct TapVerifyDims {
 //   df_slots  a drafter's GDN states of one sequence: 7 (TapVerifyDims::gdn_spec_bytes); none with several
 //   gdn_pend  a sequence with a proposer (the MTP head or a drafter; each of several, sequence s at s x
 //             gdn_pend / sequences) on a shape gdn_step's DEFERRED build exists for
-//             (kernels::gdn_defer_built: Qwen3.8's, Ornith's): the pending GDN rows, two parities of
+//             (kernels::gdn_defer_built: Qwen3.8's): the pending GDN rows, two parities of
 //             kernels::gdn_pend_parity_bytes (verify-cost-m8)
 //   gdn_x, conv_x  the deep verify lists' chain scratch - one sequence with the MTP head on Qwen3.8's GDN
-//             shapes (or Ornith's) over the bf16 cache (DecodeScratchDims::rows'
+//             shapes over the bf16 cache (DecodeScratchDims::rows'
 //             kDeepM); a GDN state and the conv rows 16.. (kernels::gdn_conv_x_layer_bytes at the model's conv
 //             channels a layer). The engine makes them on its first capture of those lists (the int8 head's:
 //             Engine::capture_wide); the plan counts them where they can be.
@@ -576,17 +492,11 @@ EnginePrefillSizes engine_prefill_sizes(const model::ModelDesc& desc, uint32_t c
 // The three scratch buffers Int8State's constructor allocates for its `max_k` (the
 // MLP intermediate: down's K), and - separately, because they are built per weight
 // on first use - the rotated column scales: ws and 1/ws, fp32 [N] each, for every
-// h8 linear of every layer (lm_head excluded: it is never an h8 linear; a MoE model's mixer
-// linears neither, l0_int8_bf16_linear). Both are
+// h8 linear of every layer (lm_head excluded: it is never an h8 linear). Both are
 // what `Int8State::bytes()` counts. The per-K sign tables (`signs_f32`, `sign_bits`:
 // K x 4 + K / 8 bytes for each of the 3-4 distinct K, ~0.1 MB) are NOT in bytes() and
 // so are not here either; they are inside the reserve (memory_plan.h).
 //
-// on a MoE model `l0-int8` runs the four mixer linears (qkv||z, out_proj, q||k||v, o_proj) on the
-// bf16 l0 walk (its MLP is the experts: W4A8 for the routed ones, the shared expert bf16, prefill::moe_chunk). True
-// for those four there. A dense model runs every prompt linear on h8 (2026-11-21; the
-// MLP-only form is gone): never true.
-bool l0_int8_bf16_linear(const model::ModelDesc& desc, model::LinearId id);
 struct Int8ScratchSizes {
   size_t xq, xs, w8;
   size_t total() const { return xq + xs + w8; }
@@ -597,9 +507,7 @@ size_t int8_scale_bytes(const model::ModelDesc& desc);
 // what that device's Int8State holds (int8_scale_bytes(desc) is the whole range).
 size_t int8_scale_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t last);
 // The `max_k` Engine::prepare_prefill builds Int8State with: the widest int4 K the h8
-// walk runs - the MLP intermediate (down's K) on a dense model; on a
-// MoE model the hidden size, the routed experts' W4A8 quantiser's K (no
-// dense linear runs h8 there).
+// walk runs - the MLP intermediate (down's K).
 uint32_t prefill_int8_max_k(const model::ModelDesc& desc);
 inline uint32_t int8_padded_k(uint32_t K) { return (K + 1023) / 1024 * 1024; }
 

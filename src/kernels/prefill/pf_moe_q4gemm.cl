@@ -1,4 +1,4 @@
-// pf_moe_q4gemm - Ornith MoE prefill: the grouped expert GEMM of a prefill chunk read
+// pf_moe_q4gemm - MoE prefill: the grouped expert GEMM of a prefill chunk read
 // straight from the int4 layout-1 expert blocks. pf_moe_gemm.cl's bf16 form needed every block of the layer
 // converted to bf16 in a separate pass each chunk (pf_moe_dequant_*: 4.9 ms a layer and chunk, the whole array
 // written and read back); here each sub-group converts its own B columns in registers as the k loop reaches them,
@@ -23,8 +23,7 @@
 // [rows][N]. Row independence holds as pf_moe_gemm's (a row's chain never meets another row's).
 //
 // The expert address: block e < EXPERTS at W + e x BLK (the layer's block base and the id - q4_pf_moe.cl's
-// Q4_EXPERT_* line, hook), the shared expert (e == EXPERTS) at W_sh (Ornith passes W + EXPERTS x BLK, its
-// 257th block; Flash-Next its separate int4 block), or null: those items return and the host runs that one block
+// Q4_EXPERT_* line, hook), the shared expert (e == EXPERTS) at W_sh (a model with the shared expert as block 257 passes W + EXPERTS x BLK; Flash-Next its separate int4 block), or null: those items return and the host runs that one block
 // another way).
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
@@ -63,7 +62,7 @@
 #ifndef AK16
 #define AK16 0
 #endif
-// SH_X 1 (Ornith's _SHX binary; Flash-Next's _SHX gate||up binaries, one card's and a tp card's): the shared
+// SH_X 1 (Qwen4-35B-A3B's and Flash-Next's _SHX gate||up binaries, one card's and a tp card's): the shared
 // expert's A rows are read from the chunk's x itself - its sorted rows are the tokens in order (row Rs + t is token t,
 // Rs = hdr[1], pf_moe.cl's / q4_pf_moe.cl's H_SHARED_ROW), so the gather skips them (pf_moe_gather_routed,
 // q4_pf_gather_routed). The same words. Its reads stay inside x: an item ends at most at Rs + C rounded up to whole
@@ -79,7 +78,7 @@
 // the group one group ahead and stores it, and every sub-group reads its af[a] with one 256-byte local block read.
 // Three buffers and the split barrier (MS > 1's): group g + 1's store goes to the buffer group g - 2's DPAS read, which
 // every sub-group finished before it arrived at g - 1. The staging is paid once a work-group, so the work-group spans
-// the whole N (WGN 32 at N 1024): at a 4096-row chunk (Ornith's widths, random top-8 routes) gather + gate||up took
+// the whole N (WGN 32 at N 1024): at a 4096-row chunk (hidden 2048, inter 512, random top-8 routes) gather + gate||up took
 // 2.461 ms, this 2.069 ms (WGN 16: 2.122, WGN 8: 2.346); at 2048 rows 1.225 against 1.213, at 37 rows 0.418 against
 // 0.441. The same A words, the same chain: bitwise the gathered form.
 #ifndef A_IDX

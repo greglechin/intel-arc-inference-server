@@ -8,8 +8,7 @@ that share prefixes, branch inside a GDN chunk and inside an attention query blo
 under another key; then `run` end to end through the layer-streamed build - the files' shape and rows against the
 reference's logits through the bf16 head and the int8 head, the hard link, the key check and the resume. The l0-int8
 prompt pass (--pfi8-re) on a 1024-wide tiny model (int8_sim's rotation is 1024-k blocks): the trie forward against a
-per-context forward whose linears take int8_sim.fq_x / fq_w on the test prompt's rows only (ornith_ref.py
---sim-int8-prefill's style), with contexts where one position is prompt in one key and decode in another. The int8
+per-context forward whose linears take int8_sim.fq_x / fq_w on the test prompt's rows only, with contexts where one position is prompt in one key and decode in another. The int8
 KV cache (--kv8) on the same model (head_dim 256): the trie forward against a per-context forward whose eager attention
 reads K / V through int8_sim.kv8_fq.
 """
@@ -230,7 +229,7 @@ H8 = {"linear_attn": ("in_proj_qkv", "in_proj_z", "out_proj"), "self_attn": ("q_
 
 def ref_hidden_pfi8(m, ids, P, i8):
     """The per-context reference: transformers' f32 forward of `ids` with every h8 linear patched - rows t < P
-    through i8.fq_x(x) . i8.fq_w(w), the rest the plain linear (ornith_ref.sim_int8_prefill's rule, by row)."""
+    through i8.fq_x(x) . i8.fq_w(w), the rest the plain linear, by row."""
     import torch.nn.functional as F
     saved = []
     for lay in m.model.layers:

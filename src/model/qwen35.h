@@ -80,7 +80,7 @@ struct LayerDesc {
 };
 
 // What every supported Qwen3.5-family checkpoint shares: the head dims, the vocabulary, the rotary embedding, the per-layer
-// linear order and the small tensors' names. Qwen3.8 and Ornith both read
+// linear order and the small tensors' names. Qwen3.8 reads
 // these values from their config.json (`head_dim` 256, `linear_key_head_dim` /
 // `linear_value_head_dim` 128, `vocab_size` 248320, `partial_rotary_factor` 0.25,
 // `rope_theta` 1e7). Every per-model shape - hidden, q/kv heads, GDN heads,

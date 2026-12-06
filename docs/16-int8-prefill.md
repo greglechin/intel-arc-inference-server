@@ -26,7 +26,7 @@ What it costs, measured against the bf16 prompt pass on the same server: none of
 text (8k to 99k tokens) came out different; the most likely next token differed at 3 of 585 positions over 4k to
 64k prompts (all three on 4k prompts); the golden gates passed 93 of 93 rows and the 2,820-token long gate 32 of 32
 against the CPU reference. It stays opt-in because its rounding still drifts from the reference more than the bf16 path does; the
-"Limits" section lists what it does not run with. On Ornith it is slower than the bf16 pass.
+"Limits" section lists what it does not run with.
 
 ## What runs
 
@@ -78,14 +78,22 @@ long gate pick a token the f32 reference puts 7.9 logits below its own top, so f
 MLP only and kept the mixer in bf16, at about two thirds of the speed-up. On the current kernels the all-linears form
 passes that gate 32 of 32 and the measurements in "Quality" below, so it is the int8 pass again.
 
-Mixture-of-experts models (MoE: each token is routed to a few of many expert MLPs) such as Ornith run no h8
+Mixture-of-experts models (MoE: each token is routed to a few of many expert MLPs) run no h8
 linears at all. Under `l0-int8` their dense linears, router and GDN a‖b projection stay bf16 as on `l0`, and only
 the routed experts take an int8 form: W4A8, the int4 weights against activations quantised to int8 per token and
 per 64-wide group of k, with no rotation. The dense linears stay bf16 because an int8 dense linear could flip a
 near-tie between two experts in the router.
 
-A model whose hidden size is not a multiple of 1024 cannot use the 1024-wide rotation blocks, so Kolibri-1 and
-Qwen3.8-Flash-Next (hidden size 2560) refuse `l0-int8` by name at startup.
+Qwen3.8-Flash-Next and Qwen4-35B-A3B run `l0-int8` on the same kernels, in the MoE form: the four int4 dense
+linears of the mixers (the GDN projections and the sparse-attention projections) run h8, with K zero-extended to whole
+1024-column blocks (as under `tp`), and the routed experts' gate‖up run W4A8. Everything else
+keeps the `l0` kernels. On an int8 KV cache, a
+sparse-attention layer scores a chunk's rows in int8 when the chunk has no dense rows. Inkling 2 Mini runs its
+linears in int8 as well, at a 256-wide rotation (`ink_int8.cl`): its hidden size 2304 is nine 256 blocks, not whole
+1024 ones.
+
+A model whose hidden size does not fit these rotation blocks cannot run `l0-int8`: Kolibri-1 (hidden size 2560)
+refuses it by name at startup.
 
 ## Why decode stays int4 and bf16
 
@@ -184,7 +192,7 @@ Rotating at full width before splitting would need activation and weight data fr
 boundary. Padding locally keeps TP's wavefront and the established rotation size.
 
 `tp_prefill_int8_test` covers four golden and 36 tool-call prompts. It teacher-forces one card's bf16 ids and
-judges differences on that same context against the f32 reference, with the documented near-miss bar of eight
+judges differences on that same context against the f32 reference, with the documented near-miss bar of ten
 bf16 ulps (`spec_judge.h`, [14-golden-gate.md](14-golden-gate.md)). Missing references print their context keys
 and SKIP. `--one-card` runs the one-card int8 pass on the same contexts as a diagnostic.
 
@@ -213,7 +221,7 @@ session keep bf16 scores. The measured cost is the table above; with the MLP alo
 Every time `l0-int8` is on, the server prints a startup notice with the measured cost above.
 
 On an MoE model, int8 only in the routed experts carries some quality risk, since a near-tie between two experts can
-flip, and on Ornith it is slower than the bf16 pass. More generally the int8 path's results drift further from the
+flip. More generally the int8 path's results drift further from the
 reference than bf16's, which is why it is never the default.
 
 Everything else works on either prefill backend: flash attention and 128k context, prefix caching, MTP and the other

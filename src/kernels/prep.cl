@@ -129,7 +129,7 @@
 // (src/runtime/capture.cc) asserts the pair at capture time - see SILU_S above.
 // another model's GDN heads come in as -DGDN_K_HEADS / -DGDN_V_HEADS (the
 // binary is `_GK<k>V<v>`, kernels::gdn_suffix); unset, the four lines below are
-// Qwen3.8's, token for token. Ornith 16 / 32: 32 heads, qkv||z 12288, z at 8192.
+// Qwen3.8's, token for token. At 16 / 32: 32 heads, qkv||z 12288, z at 8192.
 #define GATED_S 1
 #ifndef GDN_V_HEADS
 #define GATED_HEADS 48
@@ -156,7 +156,7 @@
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 
 // Qwen3.8-Flash-Next's gated norm multiplies by sigmoid(z) (`output_gate_type: sigmoid`, M:491-493)
-// where Qwen3.5 / Ornith multiply by silu(z): -DGDN_GATE_SIGMOID=1 builds prep_gated_head_M<M>_SIG with the
+// where Qwen3.5 / Qwen3.8 multiply by silu(z): -DGDN_GATE_SIGMOID=1 builds prep_gated_head_M<M>_SIG with the
 // sigmoid as 1 / (1 + exp_torch(-z)) (Sleef's expf u10 step for step, eager_attn_ref.h's - the host twin is
 // tests/kernels/qwen4exp_ref.h gated_head_sig, bitwise) and FP_CONTRACT off from here on in that binary only.
 // Unset (every other binary), GATED_ACT(z) is `silu_f32(z)`: the preprocessed source of every existing binary is

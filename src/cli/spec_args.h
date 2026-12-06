@@ -4,7 +4,7 @@
 // 2026-11-06) merged the old `--mtp off|K|auto` into it and dropped the tuning flags (--mtp-max, --mtp-cost,
 // --spec-cost, --spec-min-match, --spec-history, --draft-format): the engine uses the measured defaults.
 //
-//   auto           MTP with an adaptive K on the Qwen family (Qwen3.8, Ornith - an MTP head and its
+//   auto           MTP with an adaptive K on the Qwen family (Qwen3.8 - an MTP head and its
 //                  cost table) and on Qwen3.8-Flash-Next (the head beat plain on real text, its own cost table);
 //                  b70-serve's Qwen3.8 takes the DFlash 2 drafter instead when it is in the HF cache and a card
 //                  serves at most its slots (auto_keeps_mtp below), as Inkling's auto does;
@@ -36,8 +36,8 @@ inline std::string parse_spec(const std::string& v) {
   throw std::runtime_error("--spec expects auto, off, mtp or dflash, got '" + v + "'");
 }
 
-// Which proposers a model family has: Qwen (Qwen3.8, Ornith: the MTP head and its cost table; the
-// drafter for Qwen3.8), Qwen4Exp (Qwen3.8-Flash-Next: the head and its own cost table), Kolibri (Kolibri-1: no head, its own
+// Which proposers a model family has: Qwen (Qwen3.8: the MTP head and its cost table, the
+// drafter), Qwen4Exp (Qwen3.8-Flash-Next: the head and its own cost table), Kolibri (Kolibri-1: no head, its own
 // verify lists to M = 8 - the DSpark drafter), None (no head, no drafter).
 enum class SpecFamily { Qwen, Qwen4Exp, Kolibri, None };
 enum class SpecKind { Off, Mtp, DFlash };
@@ -94,7 +94,7 @@ inline Spec resolve_spec(const std::string& arg, SpecFamily family, const std::s
   return s;
 }
 
-// b70-serve's --spec auto on Qwen3.8 (the dense model; Ornith has no drafter): `drafter` is the DFlash 2 drafter's
+// b70-serve's --spec auto on Qwen3.8: `drafter` is the DFlash 2 drafter's
 // repo found in the HF cache (empty: none), `per_card` the requests a card serves at once, `slots` what a card serves
 // with the drafter (cli/dflash_args.h kDflashSlots). "" when auto takes the drafter, else why it keeps the MTP head.
 inline std::string auto_keeps_mtp(const std::string& drafter, uint32_t per_card, uint32_t slots) {

@@ -24,7 +24,7 @@
 // are read from the names, all-or-nothing per group (q4_forms).
 //
 // **The MTP head's bf16 experts** (when `mtp.*` ships them bf16) are quantised at load to int4 g64 by
-// loader::rtn_int4_g64 - precedent for Ornith's head: the head only drafts, the verify decides
+// loader::rtn_int4_g64: the head only drafts, the verify decides
 // every token, so it moves acceptance, never output. The interim until the head is quantised too.
 //
 // **Refusals are by name.** check_names holds the checkpoint's tensor list to q4_expected_names both ways;

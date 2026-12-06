@@ -84,10 +84,6 @@ struct Options {
   // Opt-in: chat requests feed the last prompt id by a decode replay so that the
   // prompt-end snapshot sits at len - 1 (PrefixSession::begin). Completions never do.
   bool prefix_split_last = false;
-  // --request-timings: every completion response (chat and completions) carries the llama.cpp server's `timings`
-  // object (Usage in server/openai.h): llama-swap's Activity page reads prefill and decode speed, cached tokens and
-  // draft acceptance from it. Off: the response bodies have no `timings`.
-  bool request_timings = false;
   // `--spec mtp`: with an MTP engine (mtp_k() > 0), choose each iteration's K
   // per request (server::AdaptiveK, K <= min(mtp_adaptive.max_k, mtp_k())). Off: every
   // iteration drafts mtp_k(), as before.
@@ -184,7 +180,7 @@ class Server {
     double t_reasoning_end = 0;   // chat: when the last id whose text was reasoning came (usage.reasoning_tokens)
     // The serial path's host stages (steady seconds, 0 on the scheduler path): generate() entered, the template
     // rendered, the prompt tokenized, the previous request's request-end store waited for, the prefix session begun
-    // (restore + prefill). The scheduler path sets t_generate alone: submit_batched() entered.
+    // (restore + prefill).
     double t_generate = 0, t_rendered = 0, t_encoded = 0, t_stored = 0, t_begun = 0;
     PrefixSession::Report prefix;
     int slot = -1;         // the slot (card) that served it under the scheduler; -1 on the serial path

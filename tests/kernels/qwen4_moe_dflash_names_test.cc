@@ -1,8 +1,9 @@
 // host: every binary Qwen4-35B-A3B's DFlash 2 drafter lists bind (kernels::dflash::qwen4_moe_draft_variants: the bf16
 // release loaded as int8, the 2-bit candidate head) is a compiled file in the build's kernel directory - its CMake block
 // plus the df_select / df_candidate binaries Qwen3.8's drafter block builds (the same 248320-row head and selector) and
-// Ornith's 2048 x 512 int8 row and 2-bit head at 7 rows; the target's taps kernel at hidden 2048. And the names carry
-// what their code bakes: df_prep at hidden 2048 / FF 6144 / 16 / 2 heads, the causal reduce, the fc at K 10240. No device.
+// the hidden-2048 x 512 int8 row and 2-bit head at 7 rows; the target's taps kernel at hidden 2048. And the names carry
+// what their code bakes: df_prep at hidden 2048 / FF 6144 / 16 / 2 heads, the causal reduce, the fc at K 10240. The
+// batched draft's SEQS forms (kernels::dflash::qwen4_moe_seqs_variants) too. No device.
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -33,6 +34,13 @@ int main() {
   CHECK(kd::attn_dpas_variant(kd::kQwen4Moe, kd::kQwen4MoeAttnKs) ==
         "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_dpas_k2_g256_blk");
   CHECK(kd::select_variant(true, kd::kQwen4Moe) == "df_select_M8_K16_Q16_RK256_V248320");
+  // several requests' batched draft (one card): the SEQS forms at its shapes, the selector walk Qwen3.8's
+  for (const std::string& x : kd::qwen4_moe_seqs_variants()) built(x);
+  CHECK(kd::qwen4_moe_seqs_variants() ==
+        std::vector<std::string>({"df_prep_M8_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320_SEQS",
+                                  "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_dpas_g256_SEQS",
+                                  "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_H1_B4_C_SEQS",
+                                  "df_select_M8_K16_Q16_RK256_V248320_SEQS"}));
   for (const char* want : {"gemm_sm_i8w_M8_K10240_N2048_wg", "gemm_sm_i8w_M8_K2048_N12288_wg",
                            "gemm_sm_i8w_M8_K2048_N512", "gemm_sm_M7_K2048_N248320_S1_L3",
                            "df_candidate_R7_N248320_U248077_K64", "df_rerank_R7_K2048_U248077_C64_Q4"}) {

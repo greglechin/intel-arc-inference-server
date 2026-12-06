@@ -1,4 +1,4 @@
-// probe_gdn_arms - Ornith's GDN prefill kernels against candidate builds of the same entries, on REAL inputs.
+// probe_gdn_arms - the GDN prefill kernels against candidate builds of the same entries, on REAL inputs.
 //
 // Inputs: a B70_PF_GDN_DUMP directory (runtime/prefill/gdn.cc: gdn<call>_{xb,g,beta}.bin + .txt - the l2normed
 // xb, g_cum and beta of one GDN layer's chunk). Per dump:
@@ -12,10 +12,9 @@
 // A Qwen3.8 dump (heads 16 / 48, no pf_gdn_intra binary): the production pf_gdn_A, pf_gdn_solve, pf_gdn_wu and
 // pf_gdn_A2_hilo make w, u and A2, and the arms are Qwen3.8's (pf_gdn_scan_OB against pf_gdn_scan).
 //
-// --bytes: the two byte-moving kernels instead (no dump needed): pf_gdn_front and pf_gated_head against their
-// candidates on synthetic inputs of Ornith's shapes at C = 4096 (a fixed pseudo-random fill; the arithmetic is per
-// element, so equal words on it are the same check), outputs compared word for word, timed as above; then Qwen3.8's
-// head (pf_gated_head_OB on the bf16 o against pf_gated_head) at 16 / 48 heads.
+// --bytes: the gated head instead (no dump needed): Qwen3.8's pf_gated_head_OB on the bf16 o against pf_gated_head
+// at 16 / 48 heads, on synthetic inputs at C = 4096 (a fixed pseudo-random fill; the arithmetic is per element, so
+// equal words on it are the same check), outputs compared word for word, timed as above.
 //
 //   probe_gdn_arms --dump DIR [--calls 0,9,21] [--rounds 15] [--only BIN] [--tile N] | --bytes [--rounds 15]
 #include <algorithm>
@@ -66,25 +65,6 @@ struct Arm {
   const char* entry;
 };
 const Arm kArms[] = {
-    {"scan", "pf_gdn_scan_pf1_GK16V32", "pf_gdn_scan_dpas_split"},
-    {"scan", "pf_gdn_scan_pf2_GK16V32", "pf_gdn_scan_dpas_split"},
-    {"scan", "pf_gdn_scan_cvt_GK16V32", "pf_gdn_scan_dpas_split"},
-    {"scan_obf", "pf_gdn_scan_obf_GK16V32", "pf_gdn_scan_dpas_split"},   // o as bf16 words: compared to rne(o)
-    {"intra", "pf_gdn_intra_cvt_GK16V32", "pf_gdn_intra"},
-    {"scan", "pf_gdn_scan_qs1_GK16V32", "pf_gdn_scan_dpas_split"},   // q.S beside w.S (production o as bf16)
-    {"scan", "pf_gdn_scan_qs2_GK16V32", "pf_gdn_scan_dpas_split"},   // + A2.vn inside the state update's loop
-    {"scan", "pf_gdn_scan_fold1_GK16V32", "pf_gdn_scan_dpas_split"},  // QS1 + S_t+1's split before the closing barrier
-    {"scan", "pf_gdn_scan_fold2_GK16V32", "pf_gdn_scan_dpas_split"},  // QS1=2 + the same
-    {"intra", "pf_gdn_intra_wu2_GK16V32", "pf_gdn_intra"},          // W / U with lanes = channels
-    // DIAGNOSTIC (outputs incomplete, never bitwise): the intra kernel's stages priced by stopping early
-    {"scan", "pf_gdn_scan_diag1_GK16V32", "pf_gdn_scan_dpas_split"},
-    {"scan", "pf_gdn_scan_diag2_GK16V32", "pf_gdn_scan_dpas_split"},
-    {"scan", "pf_gdn_scan_diag4_GK16V32", "pf_gdn_scan_dpas_split"},
-    {"scan", "pf_gdn_scan_diag3_GK16V32", "pf_gdn_scan_dpas_split"},
-    {"intra", "pf_gdn_intra_stop1_GK16V32", "pf_gdn_intra"},
-    {"intra", "pf_gdn_intra_stop2_GK16V32", "pf_gdn_intra"},
-    {"intra", "pf_gdn_intra_stop3_GK16V32", "pf_gdn_intra"},
-    {"intra", "pf_gdn_intra_stop4_GK16V32", "pf_gdn_intra"},
     // Qwen3.8 (16 / 48 heads)
     {"scan_obf", "pf_gdn_scan_OB", "pf_gdn_scan_dpas_split"},
     {"wu", "pf_gdn_wy_WB", "pf_gdn_wu"},   // vb / kb staged as bf16 words (WU_B16): w and u compared
@@ -145,44 +125,18 @@ int main(int argc, char** argv) {
       return std::pair<double, double>{median(tc), median(ta)};
     };
     if (bytes) {
-      constexpr uint32_t C = 4096, hk = 16, H = 32, conv = (2 * hk + H) * kDim, qkvz = conv + H * kDim, ring = 32;
+      constexpr uint32_t C = 4096, hk = 16;
       uint64_t st = 0x9E3779B97F4A7C15ull;
       auto rnd = [&] {   // xorshift, uniform in [-1, 1)
         st ^= st << 13; st ^= st >> 7; st ^= st << 17;
         return float(int64_t(st >> 11) - (int64_t(1) << 52)) / float(int64_t(1) << 52);
       };
       auto bf = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); };
-      std::vector<float> part(size_t(C) * qkvz), convw(size_t(conv) * 4), o(size_t(C) * H * kDim);
-      std::vector<uint16_t> seed(size_t(3) * conv), gw(kDim);
-      for (float& x : part) x = 3.0f * rnd();
-      for (float& x : convw) x = 0.5f * rnd();
-      for (float& x : o) x = 0.2f * rnd();
-      for (uint16_t& x : seed) x = bf(2.0f * rnd());
+      std::vector<uint16_t> gw(kDim);
       for (uint16_t& x : gw) x = bf(1.0f + 0.3f * rnd());
-      l0::Mem d_p(ctx, l0::MemKind::Device, part.size() * 4), d_cw(ctx, l0::MemKind::Device, convw.size() * 4),
-          d_seed(ctx, l0::MemKind::Device, seed.size() * 2), d_xb(ctx, l0::MemKind::Device, size_t(C) * conv * 2),
-          d_xb2(ctx, l0::MemKind::Device, size_t(C) * conv * 2), d_ring(ctx, l0::MemKind::Device, size_t(ring) * conv * 2),
-          d_ring2(ctx, l0::MemKind::Device, size_t(ring) * conv * 2), d_o(ctx, l0::MemKind::Device, o.size() * 4),
-          d_gw(ctx, l0::MemKind::Device, gw.size() * 2), d_y(ctx, l0::MemKind::Device, size_t(C) * H * kDim * 2),
-          d_y2(ctx, l0::MemKind::Device, size_t(C) * H * kDim * 2);
-      cx.copy(d_p.ptr(), part.data(), part.size() * 4);
-      cx.copy(d_cw.ptr(), convw.data(), convw.size() * 4);
-      cx.copy(d_seed.ptr(), seed.data(), seed.size() * 2);
-      cx.copy(d_o.ptr(), o.data(), o.size() * 4);
+      l0::Mem d_gw(ctx, l0::MemKind::Device, gw.size() * 2);
       cx.copy(d_gw.ptr(), gw.data(), gw.size() * 2);
-      std::vector<uint16_t> zring(size_t(ring) * conv, 0);
-      cx.copy(d_ring.ptr(), zring.data(), zring.size() * 2);
-      cx.copy(d_ring2.ptr(), zring.data(), zring.size() * 2);
       cx.wait();
-      const uint32_t pos = 1000;
-      auto front = [&](l0::Kernel& k, void* xb, void* rg) {
-        cx.launch(k, conv / 256, (C + 31) / 32, 1, {PtrArg(d_p.ptr()), PtrArg(d_seed.ptr()), PtrArg(d_cw.ptr()), PtrArg(xb),
-                                                  PtrArg(rg), arg_val(pos), arg_val(C)});
-      };
-      l0::Kernel& kF = kc(kernels::pf_gdn_front_variant(hk, H), "pf_gdn_front");
-      l0::Kernel& kF2 = kc("pf_gdn_front_pl_GK16V32", "pf_gdn_front");
-      front(kF, d_xb.ptr(), d_ring.ptr());
-      front(kF2, d_xb2.ptr(), d_ring2.ptr());
       auto same = [&](const l0::Mem& a, const l0::Mem& b, size_t n) {
         std::vector<uint8_t> x(n), y(n);
         cx.copy(x.data(), a.ptr(), n);
@@ -190,39 +144,6 @@ int main(int argc, char** argv) {
         cx.wait();
         return std::memcmp(x.data(), y.data(), n) == 0;
       };
-      const bool fs = same(d_xb, d_xb2, size_t(C) * conv * 2) && same(d_ring, d_ring2, zring.size() * 2);
-      auto [fp, fa] = time_pair([&] { front(kF, d_xb.ptr(), d_ring.ptr()); }, [&] { front(kF2, d_xb2.ptr(), d_ring2.ptr()); },
-                                [] {});
-      std::printf("ARM {\"C\":%u,\"arm\":\"pf_gdn_front_pl_GK16V32\",\"bitwise\":%s,\"prod_ms\":%.4f,\"arm_ms\":%.4f,"
-                  "\"ratio\":%.3f}\n", C, fs ? "true" : "false", fp, fa, fa / fp);
-      l0::Kernel& kH = kc(kernels::pf_gated_head_variant(hk, H), "pf_gated_head");
-      l0::Kernel& kH2 = kc("pf_gated_head_sg_GK16V32", "pf_gated_head_sg");
-      auto head = [&](bool c) {
-        if (c) cx.launch(kH2, H / 8, C, 1, {PtrArg(d_p.ptr()), PtrArg(d_o.ptr()), PtrArg(d_gw.ptr()), PtrArg(d_y2.ptr()), arg_val(C)});
-        else cx.launch(kH, H, C, 1, {PtrArg(d_p.ptr()), PtrArg(d_o.ptr()), PtrArg(d_gw.ptr()), PtrArg(d_y.ptr()), arg_val(C)});
-      };
-      head(false);
-      head(true);
-      const bool hs = same(d_y, d_y2, size_t(C) * H * kDim * 2);
-      auto [hp, ha] = time_pair([&] { head(false); }, [&] { head(true); }, [] {});
-      std::printf("ARM {\"C\":%u,\"arm\":\"pf_gated_head_sg_GK16V32\",\"bitwise\":%s,\"prod_ms\":%.4f,\"arm_ms\":%.4f,"
-                  "\"ratio\":%.3f}\n", C, hs ? "true" : "false", hp, ha, ha / hp);
-      {   // the sub-group head reading the scan's bf16 o (rne of the same fp32 o)
-        std::vector<uint16_t> ob(o.size());
-        for (size_t e = 0; e < o.size(); ++e) ob[e] = bf(o[e]);
-        l0::Mem d_ob(ctx, l0::MemKind::Device, ob.size() * 2);
-        cx.copy(d_ob.ptr(), ob.data(), ob.size() * 2);
-        cx.wait();
-        l0::Kernel& kH3 = kc("pf_gated_head_sgo_GK16V32", "pf_gated_head_sg");
-        auto h3 = [&] {
-          cx.launch(kH3, H / 8, C, 1, {PtrArg(d_p.ptr()), PtrArg(d_ob.ptr()), PtrArg(d_gw.ptr()), PtrArg(d_y2.ptr()), arg_val(C)});
-        };
-        h3();
-        const bool s3 = same(d_y, d_y2, size_t(C) * H * kDim * 2);
-        auto [p3, a3] = time_pair([&] { head(false); }, h3, [] {});
-        std::printf("ARM {\"C\":%u,\"arm\":\"pf_gated_head_sgo_GK16V32\",\"bitwise\":%s,\"prod_ms\":%.4f,\"arm_ms\":%.4f,"
-                    "\"ratio\":%.3f}\n", C, s3 ? "true" : "false", p3, a3, a3 / p3);
-      }
       {   // Qwen3.8: pf_gated_head_OB on the scan's bf16 o against pf_gated_head on the fp32 o, 16 / 48 heads
         constexpr uint32_t H8 = 48, qkvz8 = (2 * hk + H8) * kDim + H8 * kDim;
         std::vector<float> p8(size_t(C) * qkvz8), o8(size_t(C) * H8 * kDim);
@@ -341,7 +262,7 @@ int main(int argc, char** argv) {
 
       for (const Arm& arm : kArms) {
         if (!only.empty() && only != arm.bin) continue;
-        if (q38 != (std::strstr(arm.bin, "_GK16V32") == nullptr)) continue;   // the dump's model's arms only
+        if (!q38) continue;   // the arms are Qwen3.8's (16 / 48 heads)
         l0::Kernel& kA = kc(arm.bin, arm.entry);
         const bool is_scan = std::strncmp(arm.kind, "scan", 4) == 0, obf = std::strcmp(arm.kind, "scan_obf") == 0;
         const bool is_wu = std::strcmp(arm.kind, "wu") == 0;   // Qwen3.8: d_T holds the solved T of the walk above

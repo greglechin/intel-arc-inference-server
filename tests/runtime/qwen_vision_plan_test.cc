@@ -1,4 +1,4 @@
-// The vision tower's VRAM in the planners of Qwen3.8-27B and Ornith 1.5 (runtime::Engine's models), host arithmetic
+// The vision tower's VRAM in the planner of Qwen3.8-27B (runtime::Engine's model), host arithmetic
 // only.
 //
 // The tower (weights + scratch at the default --vision-max-pixels, cli::VisionSide::planned_bytes) sits on card 0, the
@@ -6,7 +6,7 @@
 // host memory, so card 1 plans as before). Every combination the CLI can ask - --prefill-backend l0 / l0-int8 x
 // --kv-cache bf16 / int8 x MTP / DFlash / no proposer x one card, --max-num-seqs 4, replica, pp, tp - is planned with
 // the tower at --max-len auto (the trained 262144 as the cap) and at 32768, and:
-//   1. the tower's bytes at out_hidden 5120 / 2048 (the planner's figure, whole);
+//   1. the tower's bytes at out_hidden 5120 (the planner's figure, whole);
 //   2. every plan with the tower fits its card beside it (plan + reserve + tower <= card), and its context is at most
 //      the plan without the tower - and the loss is less than the tower's bytes over a position's (what the cache
 //      gives up);
@@ -52,11 +52,10 @@ size_t tower_bytes(uint32_t out_hidden) {
 
 const char* proposer_name(int p) { return p == 0 ? "-" : p == 1 ? "MTP" : "drafter"; }
 
-runtime::PrefillPath path_of(const model::ModelDesc& d, PrefillBackend backend, bool auto_len) {
+runtime::PrefillPath path_of(PrefillBackend backend, bool auto_len) {
   runtime::PrefillPath path;
   path.backend = backend;
-  path.chunk_cap =
-      auto_len && !d.is_moe() ? runtime::PrefillScratchDims::kCMax : runtime::PrefillScratchDims::kCDefault;
+  path.chunk_cap = auto_len ? runtime::PrefillScratchDims::kCMax : runtime::PrefillScratchDims::kCDefault;
   return path;
 }
 
@@ -87,7 +86,7 @@ void check_one_card(const model::ModelDesc& d, size_t tower, const runtime::Draf
         const runtime::DrafterPlan drafter = proposer == 2 ? dflash : runtime::DrafterPlan{};
         const size_t weights = runtime::pp_weights(d, WeightKind::Int8).total() + (mtp ? d.mtp_checkpoint_bytes() : 0);
         const size_t pos_bytes = one_card_position_bytes(d, kv);
-        const runtime::PrefillPath path = path_of(d, backend, true);
+        const runtime::PrefillPath path = path_of(backend, true);
         // --max-len auto: the cap is the trained context
         Loss l;
         l.before = runtime::max_len_that_fits(d, mtp, weights, kDevice, kReserve, kTrained, path, kv, drafter);
@@ -96,7 +95,7 @@ void check_one_card(const model::ModelDesc& d, size_t tower, const runtime::Draf
         check_loss(l, tower, pos_bytes);
         CHECK(runtime::plan(d, l.after, mtp, weights, path, kv, drafter).total() + kReserve + tower <= kDevice);
         // an explicit 32768 plans with the tower beside it
-        const runtime::PrefillPath short_path = path_of(d, backend, false);
+        const runtime::PrefillPath short_path = path_of(backend, false);
         CHECK(runtime::plan(d, 32768, mtp, weights, short_path, kv, drafter).total() + kReserve + tower <= kDevice);
         // --max-num-seqs 4: the pool
         // several requests keep 2048-row chunks
@@ -123,7 +122,6 @@ void check_one_card(const model::ModelDesc& d, size_t tower, const runtime::Draf
 void check_pp(const model::ModelDesc& d, size_t tower, const runtime::DrafterPlan& dflash) {
   for (const PrefillBackend backend : {PrefillBackend::L0, PrefillBackend::L0Int8})
     for (const KvCache kv : {KvCache::Bf16, KvCache::Int8}) {
-      if (d.is_moe() && kv == KvCache::Int8) continue;   // a MoE model's int8 KV cache is built for one card
       for (const int proposer : {0, 1, 2}) {
         if (proposer == 2 && !dflash.on()) continue;
         runtime::PpWeights w = runtime::pp_weights(d, WeightKind::Int8);
@@ -134,7 +132,7 @@ void check_pp(const model::ModelDesc& d, size_t tower, const runtime::DrafterPla
         if (proposer == 2) x.drafter = dflash;
         runtime::PpExtras xv = x;
         xv.vision = tower;
-        const runtime::PrefillPath path = path_of(d, backend, true);
+        const runtime::PrefillPath path = path_of(backend, true);
         const runtime::PpChoice before = runtime::pp_auto_split_and_len(d, w, kTwo, kReserve, kTrained, kv, path, x),
                                 after = runtime::pp_auto_split_and_len(d, w, kTwo, kReserve, kTrained, kv, path, xv);
         CHECK(before.max_len != 0 && after.max_len != 0);
@@ -149,7 +147,7 @@ void check_pp(const model::ModelDesc& d, size_t tower, const runtime::DrafterPla
         CHECK(runtime::pp_describe(runtime::pp_plan(d, before.split, before.max_len, w, kv, path, x), kTwo, kReserve)
                   .find("vision tower") == std::string::npos);
         // an explicit 32768: the auto split at it plans with the tower and fits both devices
-        const runtime::PrefillPath explicit_path = path_of(d, backend, false);
+        const runtime::PrefillPath explicit_path = path_of(backend, false);
         const uint32_t s = runtime::pp_auto_split(d, w, 32768, kv, explicit_path, xv);
         const runtime::PpPlan q = runtime::pp_plan(d, s, 32768, w, kv, explicit_path, xv);
         for (uint32_t i = 0; i < runtime::kPpDevices; ++i)
@@ -178,7 +176,7 @@ void check_tp(const model::ModelDesc& d, size_t tower, const runtime::DrafterPla
       for (const int proposer : {0, 1, 2}) {
         const bool mtp = proposer == 1;
         const runtime::DrafterPlan drafter = proposer == 2 ? dflash : runtime::DrafterPlan{};
-        const runtime::PrefillPath path = path_of(d, backend, true);
+        const runtime::PrefillPath path = path_of(backend, true);
         Loss l;
         l.before = runtime::tp_max_len_that_fits(card, c, weights, kTwo, kReserve, kTrained, kv, path, mtp, drafter);
         l.after = runtime::tp_max_len_that_fits(card, c, weights, dev, kReserve, kTrained, kv, path, mtp, drafter);
@@ -191,7 +189,7 @@ void check_tp(const model::ModelDesc& d, size_t tower, const runtime::DrafterPla
                 kTwo[r]);
         // --max-num-seqs 4 over both cards
         const uint32_t seqs = proposer == 2 ? runtime::SlotDims::kMaxTpDflashSeqs : 4;
-        const runtime::PrefillPath short_path = path_of(d, backend, false);   // several requests keep 2048-row chunks
+        const runtime::PrefillPath short_path = path_of(backend, false);   // several requests keep 2048-row chunks
         const runtime::PoolShape before =
             runtime::tp_pool_that_fits(card, c, seqs, weights, kTwo, kReserve, kTrained, kv, short_path, mtp, drafter);
         const runtime::PoolShape after =
@@ -211,11 +209,9 @@ void check_tp(const model::ModelDesc& d, size_t tower, const runtime::DrafterPla
 
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
-  const size_t t5120 = tower_bytes(5120), t2048 = tower_bytes(2048);
-  std::printf("vision tower at %u pixels: Qwen3.8-27B (out_hidden 5120) %zu B = %.3f GB, Ornith 1.5 (2048) %zu B = "
-              "%.3f GB\n", kMaxPixels, t5120, t5120 / 1e9, t2048, t2048 / 1e9);
-  CHECK(t5120 > t2048);
-  CHECK(t5120 - t2048 < 50000000);   // the merger's last linear alone differs
+  const size_t t5120 = tower_bytes(5120);
+  std::printf("vision tower at %u pixels: Qwen3.8-27B (out_hidden 5120) %zu B = %.3f GB\n", kMaxPixels, t5120,
+              t5120 / 1e9);
 
   // Qwen3.8's DFlash 2 drafter, as pp_serve_plan_test and tp_plan_test hold it
   runtime::DrafterPlan dflash;
@@ -236,9 +232,7 @@ int main(int argc, char** argv) {
                                                                        loader::DraftFormat::Int8, true);
 
   check_one_card(model::qwen38(), t5120, dflash);
-  check_one_card(model::ornith(), t2048, runtime::DrafterPlan{});
   check_pp(model::qwen38(), t5120, dflash);
-  check_pp(model::ornith(), t2048, runtime::DrafterPlan{});
   check_tp(model::qwen38(), t5120, tp_dflash);
   std::printf("qwen_vision_plan_test OK\n");
   return 0;

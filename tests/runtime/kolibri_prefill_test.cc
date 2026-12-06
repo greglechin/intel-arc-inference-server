@@ -29,7 +29,7 @@
 //     6. tokens: prefill + 32 greedy against ingest + 32 greedy, rule - every row whose
 //        decode-side top-2 gap is at least one bf16 ulp of the top logit agrees; teacher-forced on decode's -
 //        PRINTED, not gated.
-//     5 and 6 compare two bf16 paths, each as far from f32 as the bf16 golden (the Ornith decision of 2026-10-28):
+//     5 and 6 compare two bf16 paths, each as far from f32 as the bf16 golden (the decision of 2026-10-28):
 //     the prefill's routes and tokens are judged against the f32 reference by kolibri_golden_test's prefill
 //     mode (round 2) - on the synthetic checkpoints' chaotic 5 random layers the two
 //     paths' last-chunk sets part at 12 - 14 % of the rows beyond a near-tie (2026-10-31), the bf16 golden's and

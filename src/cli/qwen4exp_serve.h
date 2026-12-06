@@ -26,10 +26,12 @@
 //                          the int8 head pre-selecting 64 candidates a row; the planner carries the drafter's weights,
 //                          buffers and prompt tap staging on the last device (under tp card 1, with the whole int8
 //                          head the drafter reads). Qwen4-35B-A3B: its bf16 release (RadixArk/Qwen4-35B-A3B-Dflash2,
-//                          int8 at load) on one card, pp, tp (K <= 3: no 8-row lists at a tp card's widths) and
-//                          replica (a drafter a card), with --max-num-seqs a drafter session a request
+//                          int8 at load) on one card, pp, tp and
+//                          replica (a drafter a card), with --max-num-seqs a drafter session a request (one card
+//                          and replica: a step of several requests one batched draft of their blocks and one verify
+//                          over their rows: two requests K <= 7 each, more K <= 3)
 //   --kv-cache int8        the QSA layers' KV (and the head's) rotated int8 with fp16 scales
-//   --max-num-seqs 2..4    several requests on --parallel 1, pp (auto picks pp then) or tp: their KV on one page pool a
+//   --max-num-seqs 2..8    several requests on --parallel 1 (up to 4), pp (auto picks pp then) or tp: their KV on one page pool a
 //                          card (Qwen4ExpDesc::seqs, planned: every request's pages at the cap), each request its own
 //                          state, lists and MTP or drafter session; its calls on its own thread (Qwen4ExpEngine / Qwen4ExpTpEngine::bind)
 //                          behind cli::ReplicaEngine and server::Scheduler - under pp each card runs one request's half
@@ -42,7 +44,7 @@
 //                          compressed-key blocks; with the head its tail, R, KV and keys)
 // Refused before the device, each by name (the adaptive K waits for full-model cost numbers: cli::resolve_spec
 // gives this family a fixed K),
-// --prefill-backend l0-int8 with --kv-cache int8 (b70-decode's message), --pipeline-split on one card.
+// --pipeline-split on one card (--prefill-backend l0-int8 runs beside --kv-cache int8).
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -89,17 +91,17 @@ inline std::string cached_drafter(const std::string& model) {
 
 // b70-serve's --spec auto: the DFlash 2 drafter (`drafter`, what cached_drafter(model) found; empty: none) where it
 // serves faster than the head - Qwen3.8-Flash-Next's on --parallel pp and tp with one request (and with
-// --max-num-seqs, a drafter session a request); Qwen4-35B-A3B's with one request a card on one card, pp and replica
-// (served against MTP, same text - one card: golden code x1.54, tool calls x1.05, prose x0.98; pp: code x1.53, tool
-// calls x1.04, prose x1.01; replica: code x1.71, tool calls x1.02, prose x1.03). `mode` the parallel mode the server
-// runs (--parallel auto resolved), `seqs` --max-num-seqs. "" when auto takes the drafter, else why it keeps the head.
-inline std::string auto_keeps_head(const std::string& drafter, Parallel mode, const std::string& model = "Qwen3.8-Flash-Next",
-                                   uint32_t seqs = 1) {
-  if (model == "Qwen4-35B-A3B") {
-    if (mode == Parallel::Tp || (mode == Parallel::Replica ? seqs > 2 : seqs > 1))
-      return "auto takes the DFlash 2 drafter with one request a card on one card, pp and replica; the head serves tp "
-             "and several requests a card (--spec dflash runs the drafter there)";
-  } else if (mode != Parallel::Pp && mode != Parallel::Tp) {
+// --max-num-seqs, a drafter session a request); Qwen4-35B-A3B's with one request a card on one card, pp, tp and
+// replica (served against MTP, same text - one card: golden code x1.54, tool calls x1.05, prose x0.98; pp: code x1.53,
+// tool calls x1.04, prose x1.01; tp: code x1.98, tool calls x1.16, prose x0.97; replica: code x1.71, tool calls x1.02,
+// prose x1.03), and with several requests in every mode (up to 8 on two cards), their steps one batched draft and one
+// verify (one card, 4 requests: code x1.36, prose x1.11, tool calls x1.03; 2: code x1.85, prose x1.17, tool calls
+// x0.99; tp, 4 requests: tool calls x1.46, code x1.91; 2: tool calls x1.09, code x1.67). `mode` the parallel mode the
+// server runs (--parallel auto resolved). "" when auto takes the drafter, else why it keeps the
+// head.
+inline std::string auto_keeps_head(const std::string& drafter, Parallel mode,
+                                   const std::string& model = "Qwen3.8-Flash-Next") {
+  if (model != "Qwen4-35B-A3B" && mode != Parallel::Pp && mode != Parallel::Tp) {
     return "the head is faster on one card";
   }
   if (drafter.empty())
@@ -121,20 +123,23 @@ struct ServeArgs {
   bool loads_head() const { return mtp_k > 0 || spec_lookup; }
 };
 
-// --max-num-seqs above 1: up to runtime::qwen4exp::kMaxSeqs requests on --parallel 1, pp (or auto) or tp, their KV on
-// one page pool a card; replica up to twice that, half on each card's engine (its own pool)
+// --max-num-seqs above 1: 4 requests a card - up to runtime::qwen4exp::kMaxSeqsCard on --parallel 1, kMaxSeqs (8) on
+// pp (or auto) and tp, their KV on one page pool a card; replica up to 8, half on each card's engine (its own pool)
 // (tests/CMakeLists.txt's cli_reject_serve_qwen4exp_seqs_*).
 inline void check_seqs(const PipelineArgs& p, uint32_t n, const std::string& model) {
   if (p.replica()) {
-    if (n > 2 * runtime::qwen4exp::kMaxSeqs)
+    if (n > 2 * runtime::qwen4exp::kMaxSeqsCard)
       throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": --parallel replica runs at most " +
-                               std::to_string(2 * runtime::qwen4exp::kMaxSeqs) + " " + model + " requests (" +
-                               std::to_string(runtime::qwen4exp::kMaxSeqs) + " a card)");
+                               std::to_string(2 * runtime::qwen4exp::kMaxSeqsCard) + " " + model + " requests (" +
+                               std::to_string(runtime::qwen4exp::kMaxSeqsCard) + " a card)");
     return;
   }
-  if (n > runtime::qwen4exp::kMaxSeqs)
+  const bool two = p.tp() || p.on() || p.mode == Parallel::Auto;   // auto with several requests is pp on two cards
+  const uint32_t most = two ? runtime::qwen4exp::kMaxSeqs : runtime::qwen4exp::kMaxSeqsCard;
+  if (n > most)
     throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": " + model + " runs at most " +
-                             std::to_string(runtime::qwen4exp::kMaxSeqs) + " requests at once (--parallel 1, pp or tp)");
+                             std::to_string(most) + " requests at once " +
+                             (two ? "on two cards (pp or tp; 4 a card)" : "on one card (8 on two: pp or tp)"));
 }
 
 // Every refusal that needs no device and no tensor, in this order (tests/CMakeLists.txt's cli_reject_serve_qwen4exp_*).

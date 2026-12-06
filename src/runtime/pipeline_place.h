@@ -22,7 +22,7 @@
 // PipelineEngine rely on:
 //   - `linears` holds exactly the stage's layers (keyed by the model's layer index) and,
 //     on device 1 only, lm_head;
-//   - `layer_small` and `moe` hold the stage's layers in order: entry i is layer first + i;
+//   - `layer_small` holds the stage's layers in order: entry i is layer first + i;
 //   - device 0 keeps `embed`; device 1 holds a 64-byte placeholder there (LoadedModel's
 //     member is not optional; no stage list binds it) - or, with the MTP head, a
 //     replica of the embedding, which the head's drafts and KV fill gather. Device 1 holds

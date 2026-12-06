@@ -16,7 +16,7 @@
 //                                 `:x<N>` issues the decode launch N times a layer (a 32- / 64-row
 //                                 list's chunks of the 16-row line), `=<repeat binary>` takes launches 2..N from
 //                                 that binary (a no-loads ablation: what a shared read could save)
-// M is 1..4, 8 or 16 (the M of the verify lines). After each depth's rounds every arm with both halves and no
+// M is 1..8 or 16 (the M of the verify lines). After each depth's rounds every arm with both halves and no
 // repeats runs once more on cleared buffers and its partials and outputs are compared word for word with arm 0's
 // (the bitwise line: 0 bad words for a probe copy of arm 0's kernel). TFLOP/s counts a DPAS arm's four products
 // (q hi / lo against K, P hi / lo against V) over its rows' keys.
@@ -29,6 +29,9 @@
 //   PKD_CAP_PAD=<rows> rows added to every cache's capacity (moves the buffers' relative addresses)
 //   PKD_EVENTS=1       every decode launch signals a timestamp event; each arm also prints the median of its decode
 //                      kernels' summed durations (`ts dec`)
+//   PKD_BLOCKS=<n>     key blocks a row (default 32): the binaries built at TGT n, e.g. the 8-row line's T8 pair
+//   (a binary named *ROWS*: the row lists' build, bound with a one-slot row table - row m at depth + m, kv base 0)
+//   PKD_TP=1           a tensor-parallel card's heads (12 q / 2 kv): the _Q12KV2 binaries
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -56,7 +59,7 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t kLayers = 16, kBlocks = 32, kRow = 6144, kHeads = 24, kKvRow = 1024;
+constexpr uint32_t kLayers = 16, kRow = 6144;
 
 void fail(const std::string& what) {
   std::fprintf(stderr, "probe_kv8_decode: %s\n", what.c_str());
@@ -85,7 +88,7 @@ void seed(l0::Context& ctx, l0::CmdList& imm, void* dst, size_t bytes, uint32_t 
 
 struct Arm {
   std::string spec, binary, red_binary, rep_binary;
-  bool kv8 = false, dec = true, red = true, dpas = false;
+  bool kv8 = false, dec = true, red = true, dpas = false, rows = false;
   uint32_t reps = 1;
   std::unique_ptr<l0::Module> module, red_module, rep_module;
   std::unique_ptr<l0::CmdList> list;
@@ -97,7 +100,10 @@ struct Arm {
 int main(int argc, char** argv) {
   if (argc < 4) fail("usage: probe_kv8_decode <M> <depths,...> <arm> [<arm> ...]");
   const uint32_t M = uint32_t(std::stoul(argv[1]));
-  if (!(M >= 1 && M <= 4) && M != 8 && M != 16) fail("M is 1..4, 8 or 16");
+  const uint32_t blocks = std::getenv("PKD_BLOCKS") ? uint32_t(std::stoul(std::getenv("PKD_BLOCKS"))) : 32u;
+  // a tensor-parallel card's half (12 q / 2 kv, the _Q12KV2 binaries) or the whole model's 24 / 4
+  const uint32_t kv_heads = std::getenv("PKD_TP") ? 2u : 4u, q_heads = 6 * kv_heads, kv_row = kv_heads * 256;
+  if (!(M >= 1 && M <= 8) && M != 16) fail("M is 1..8 or 16");
   std::vector<uint32_t> depths;
   {
     std::stringstream ss(argv[2]);
@@ -138,13 +144,14 @@ int main(int argc, char** argv) {
     else if (part == "red") arm.dec = false;
     else if (!part.empty()) fail("unknown part @" + part);
     arm.kv8 = arm.binary.find("KV8") != std::string::npos || arm.binary.find("kv8") != std::string::npos;
+    arm.rows = arm.binary.find("ROWS") != std::string::npos;
     (arm.kv8 ? any8 : any16) = true;
     arm.module = std::make_unique<l0::Module>(ctx, kernels::path(arm.binary));
     if (!arm.red_binary.empty()) arm.red_module = std::make_unique<l0::Module>(ctx, kernels::path(arm.red_binary));
     if (!arm.rep_binary.empty()) arm.rep_module = std::make_unique<l0::Module>(ctx, kernels::path(arm.rep_binary));
   }
   // Per layer: its own K / V (and scales) at `capacity` positions.
-  const size_t kv8_bytes = size_t(capacity) * kKvRow, kv16_bytes = kv8_bytes * 2, sc_bytes = size_t(capacity) * 4 * 2;
+  const size_t kv8_bytes = size_t(capacity) * 1024, kv16_bytes = kv8_bytes * 2, sc_bytes = size_t(capacity) * 4 * 2;
   std::vector<std::unique_ptr<l0::Mem>> k8, v8, ks, vs, k16, v16;
   for (uint32_t l = 0; l < kLayers; ++l) {
     if (any8) {
@@ -190,8 +197,11 @@ int main(int argc, char** argv) {
       for (uint32_t l = 0; l < kLayers; ++l) imm.copy((name[3] == 'k' ? k16 : v16)[l]->ptr(), b.data(), kv16_bytes);
     }
   l0::Mem control(ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  // a *ROWS* binary's row table (BATCH_ROWS: 8 words a row, pos 0 / kv base 1 / slot 4): one slot at kv base 0, row m at
+  // depth + m - the plain decode's rows
+  l0::Mem rows(ctx, l0::MemKind::Shared, size_t(M) * 8 * 4);
   l0::Mem attn_q(ctx, l0::MemKind::Device, size_t(M) * kRow * 4), gate(ctx, l0::MemKind::Device, attn_q.size());
-  l0::Mem part(ctx, l0::MemKind::Device, size_t(kHeads) * kBlocks * M * 258 * 4);
+  l0::Mem part(ctx, l0::MemKind::Device, size_t(q_heads) * blocks * M * 258 * 4);
   l0::Mem out(ctx, l0::MemKind::Device, size_t(M) * kRow * 2);
   {
     std::mt19937 rng(7);
@@ -236,11 +246,13 @@ int main(int argc, char** argv) {
         if (arm.kv8) {
           k.arg_ptr(2, k8[l]->ptr()); k.arg_ptr(3, ks[l]->ptr());
           k.arg_ptr(4, v8[l]->ptr()); k.arg_ptr(5, vs[l]->ptr()); k.arg_ptr(6, part.ptr());
+          if (arm.rows) k.arg_ptr(7, rows.ptr());
         } else {
           k.arg_ptr(2, k16[l]->ptr()); k.arg_ptr(3, v16[l]->ptr()); k.arg_ptr(4, part.ptr());
+          if (arm.rows) k.arg_ptr(5, rows.ptr());
         }
         if (events) arm.ev.emplace_back(*pool, evi++);
-        arm.list->launch(k, 4, kBlocks, 1, events ? &arm.ev.back() : nullptr);
+        arm.list->launch(k, kv_heads, blocks, 1, events ? &arm.ev.back() : nullptr);
       }
       if (arm.red) {
         arm.kernels.push_back((arm.red_module ? arm.red_module : arm.module)->kernel(rn.c_str()));
@@ -248,7 +260,8 @@ int main(int argc, char** argv) {
         k.group_size(256);
         k.arg_ptr(0, control.ptr()); k.arg_ptr(1, part.ptr());
         k.arg_ptr(2, gate.ptr()); k.arg_ptr(3, out.ptr());
-        arm.list->launch(k, kHeads, M);
+        if (arm.rows) k.arg_ptr(4, rows.ptr());
+        arm.list->launch(k, q_heads, M);
       }
     }
     arm.list->close();
@@ -271,6 +284,11 @@ int main(int argc, char** argv) {
     *c = runtime::Control{};
     c->pos = depth;
     c->n_active = M;
+    auto* rw = rows.as<uint32_t>();
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t w = 0; w < 8; ++w) rw[m * 8 + w] = 0;
+      rw[m * 8 + 0] = depth + m;
+    }
     for (int w = 0; w < 6; ++w)
       for (Arm& arm : arms) once(arm);
     for (auto& t : ts) t.clear();
@@ -296,10 +314,10 @@ int main(int argc, char** argv) {
                     arms[a].spec.c_str(), ts[a][ts[a].size() / 2]);
         ts[a].clear();
       }
-      const double bytes = double(depth + M) * kKvRow * 2 * (arms[a].kv8 ? 1 : 2) * kLayers +
-                           (arms[a].kv8 ? double(depth + M) * 4 * 2 * 2 * kLayers : 0.0);
+      const double bytes = double(depth + M) * kv_row * 2 * (arms[a].kv8 ? 1 : 2) * kLayers +
+                           (arms[a].kv8 ? double(depth + M) * kv_heads * 2 * 2 * kLayers : 0.0);
       // four products of rows x keys x 256 dims a q head (row m reads depth + m + 1 keys)
-      const double flops = 8.0 * 256 * kHeads * (double(depth) * M + double(M) * (M + 1) / 2) * kLayers * arms[a].reps;
+      const double flops = 8.0 * 256 * q_heads * (double(depth) * M + double(M) * (M + 1) / 2) * kLayers * arms[a].reps;
       std::printf("depth %6u M %2u %-48s %8.3f ms  %6.1f GB/s  %5.1f TFLOP/s  x arm0 %.4f [%.4f, %.4f]\n", depth, M,
                   arms[a].spec.c_str(), ms[a][5], arms[a].dec ? bytes / ms[a][5] / 1e6 : 0.0,
                   arms[a].dec && arms[a].dpas ? flops / ms[a][5] / 1e9 : 0.0, ratio[a][5], ratio[a].front(),

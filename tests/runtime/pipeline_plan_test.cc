@@ -1,6 +1,6 @@
 // the pipeline-parallel planner on the host - the stages, the weights by device,
-// the per-device memory plan, the auto split and the auto length - for Qwen3.8 and
-// Ornith, and the descriptor-free balance. No device, no checkpoint.
+// the per-device memory plan, the auto split and the auto length - for Qwen3.8,
+// and the descriptor-free balance. No device, no checkpoint.
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -40,7 +40,7 @@ bool throws(const std::function<void()>& f) {
 
 void check_stage_sizes() {
   // The stage overload at the model's own counts is the single-card formula.
-  for (const model::ModelDesc* d : {&model::qwen38(), &model::ornith()})
+  for (const model::ModelDesc* d : {&model::qwen38()})
     for (KvCache kv : {KvCache::Bf16, KvCache::Int8})
       for (uint32_t len : {4096u, 16384u, 131072u}) {
         const runtime::PersistentSizes a = runtime::PersistentDims::sizes(len, *d, kv);
@@ -65,10 +65,6 @@ void check_weights() {
   CHECK_EQ(q.layer[3], size_t{197797888});   // an FA layer: qkv, o, gate||up, down, small
   CHECK_EQ(q.embed, size_t{2542796800});
   CHECK_EQ(q.head, size_t{2542796800} + 20480);   // bf16 lm_head + the final norm
-  // Ornith: every layer carries its 257 expert blocks (loader::moe_bytes), no dense MLP rows.
-  const runtime::PpWeights o = runtime::pp_weights(model::ornith(), WeightKind::Bf16);
-  CHECK_EQ(o.layer.size(), size_t{40});
-  CHECK(o.layer[0] > size_t{400} * 1000 * 1000);
 }
 
 void check_stages() {
@@ -96,12 +92,12 @@ void check_stages() {
     CHECK(throws([&] { runtime::require_split(q, bad); }));
   for (uint32_t ok : {4u, 32u, 62u}) runtime::require_split(q, ok);
   // Every model, every legal split: the two stages' compute launches are the single-card
-  // list's (runtime::decode_launches: 774 / 526), cut in two.
+  // list's (runtime::decode_launches: 774), cut in two.
   struct M {
     const model::ModelDesc* d;
     size_t launches;
   };
-  for (const M m : {M{&model::qwen38(), 774}, M{&model::ornith(), 526}}) {
+  for (const M m : {M{&model::qwen38(), 774}}) {
     size_t legal = 0;
     for (uint32_t sp = 1; sp < m.d->layers; ++sp) {
       if (throws([&] { runtime::require_split(*m.d, sp); })) continue;
@@ -159,9 +155,6 @@ void check_auto_splits() {
   CHECK_EQ(check_auto("qwen3.8 int8 head 262144", q, WeightKind::Int8, 262144, KvCache::Bf16), 32u);
   CHECK_EQ(check_auto("qwen3.8 bf16 head 262144", q, WeightKind::Bf16, 262144, KvCache::Bf16), 32u);
   CHECK_EQ(check_auto("qwen3.8 int8 head int8 KV", q, WeightKind::Int8, 262144, KvCache::Int8), 31u);
-  CHECK_EQ(check_auto("ornith bf16 head", model::ornith(), WeightKind::Bf16, 16384, KvCache::Bf16), 20u);
-  CHECK_EQ(check_auto("ornith int8 head 262144", model::ornith(), WeightKind::Int8, 262144,
-                      KvCache::Bf16), 20u);
 }
 
 void check_auto_len() {
@@ -201,7 +194,7 @@ void check_auto_len() {
 }
 
 void check_landing() {
-  for (const model::ModelDesc* d : {&model::qwen38(), &model::ornith()}) {
+  for (const model::ModelDesc* d : {&model::qwen38()}) {
     const runtime::PpLandingLayout l = runtime::pp_landing_layout(*d);
     const runtime::DecodeScratchSizes s = runtime::DecodeScratchDims::sizes(4096, *d);
     CHECK_EQ(l.resid_bytes, s.resid);
@@ -211,9 +204,9 @@ void check_landing() {
     CHECK_EQ(l.total, l.sumsq_off + l.sumsq_bytes);
   }
   // the descriptor-free form is the ModelDesc form at the same two sizes, field for
-  // field (Qwen3.8, Ornith); at Kolibri-1's (one 2560-wide bf16 row, 20 fp32 sums) the
+  // field (Qwen3.8); at Kolibri-1's (one 2560-wide bf16 row, 20 fp32 sums) the
   // sums start on a page of their own.
-  for (const model::ModelDesc* d : {&model::qwen38(), &model::ornith()}) {
+  for (const model::ModelDesc* d : {&model::qwen38()}) {
     const runtime::PpLandingLayout a = runtime::pp_landing_layout(*d);
     const runtime::PpLandingLayout b = runtime::pp_landing_layout(a.resid_bytes, a.sumsq_bytes);
     CHECK(a.resid_bytes == b.resid_bytes && a.sumsq_bytes == b.sumsq_bytes && a.sumsq_off == b.sumsq_off &&

@@ -681,25 +681,37 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
 #if (HCN / 32) % DN_KS != 0 || (DN_KS & (DN_KS - 1)) != 0 || DN_N % 16 != 0
 #error "q4_hc_down_i8: DN_KS must be a power of two dividing K / 32, N whole 16-column tiles"
 #endif
+// DN_MR (the _R<MR> builds): a work-group DN_MR of the M rows, grid (N / 16, M / DN_MR). The grid is only N / 16 = 16..21
+// work-groups, each looping over every row, so at the 16-row list the launch is a few work-groups' row loops; split by
+// rows it fills the card. A row's chain and tree are the one-group build's, so every row is bitwise.
+#ifndef DN_MR
+#define DN_MR M
+#endif
+#if M % DN_MR != 0
+#error "q4_hc_down_i8: DN_MR must divide M"
+#endif
 //   w    int8 tiles {K 10240, N}, then fp16 scales [320][N]      x  bf16 [M][10240] (xn)      out  fp32 [M][N]
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(16 * DN_KS, 1, 1)))
 __kernel void q4_hc_down_i8(__global const uchar* restrict w, __global const ushort* restrict x,
                             __global float* restrict out) {
-  __local float red[DN_KS][M][16];
+  __local float red[DN_KS][DN_MR][16];
   const uint lane = get_sub_group_local_id();
   const uint q = get_sub_group_id();
   const uint n = get_group_id(0) * 16 + lane;
   const uint g0 = q * DN_G;
+  const uint r0 = get_group_id(1) * DN_MR;   // the work-group's first row
+  x += (size_t)r0 * HCN;
+  out += (size_t)r0 * DN_N;
   __global const uchar* tile = w + (size_t)get_group_id(0) * HCN * 16 + (size_t)g0 * 512;
   __global const half* restrict sc = (__global const half*)(w + (size_t)HCN * DN_N);
-  float acc[M];
-  for (uint m = 0; m < M; ++m) acc[m] = 0.0f;
+  float acc[DN_MR];
+  for (uint m = 0; m < DN_MR; ++m) acc[m] = 0.0f;
   for (uint g = g0; g < g0 + DN_G; ++g, tile += 512) {
     const float16 w0 = convert_float16(as_char16(intel_sub_group_block_read_uc16(tile)));
     const float16 w1 = convert_float16(as_char16(intel_sub_group_block_read_uc16(tile + 256)));
     const float sv = vload_half((size_t)g * DN_N + n, sc);
-    for (uint m = 0; m < M; ++m) {
+    for (uint m = 0; m < DN_MR; ++m) {
       const ushort16 x0 = vload16(0, x + (size_t)m * HCN + g * 32);
       const ushort16 x1 = vload16(0, x + (size_t)m * HCN + g * 32 + 16);
       float t = 0.0f;
@@ -722,15 +734,15 @@ __kernel void q4_hc_down_i8(__global const uchar* restrict w, __global const ush
       acc[m] = fma(t, sv, acc[m]);
     }
   }
-  for (uint m = 0; m < M; ++m) red[q][m][lane] = acc[m];
+  for (uint m = 0; m < DN_MR; ++m) red[q][m][lane] = acc[m];
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint stride = DN_KS / 2; stride > 0; stride >>= 1) {
     if (q < stride)
-      for (uint m = 0; m < M; ++m) red[q][m][lane] += red[q + stride][m][lane];
+      for (uint m = 0; m < DN_MR; ++m) red[q][m][lane] += red[q + stride][m][lane];
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   if (q == 0)
-    for (uint m = 0; m < M; ++m) {
+    for (uint m = 0; m < DN_MR; ++m) {
 #if DN_ACT   // _A: the up-mix's a_j and inject values (columns 324.. are padding, left raw)
       const float v = red[0][m][lane];
       out[(size_t)m * DN_N + n] = n < LOW ? hc_act(v) : n < LOW + HC ? hc_inj(v) : v;

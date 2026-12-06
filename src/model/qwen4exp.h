@@ -19,7 +19,7 @@
 //          post-attention / final norm - the HC norm replaces them. Every RMSNorm (1 + w) in fp32, eps 1e-6,
 //          but the GDN gated norm (plain w)
 //   GDN    16 k / 48 v heads x 128, conv 4 over 10240 channels; v head h reads k head h // 3; output gate
-//          sigmoid(z) (`output_gate_type: sigmoid` - Ornith / Qwen3.8 have silu)
+//          sigmoid(z) (`output_gate_type: sigmoid` - Qwen3.8 has silu)
 //   QSA    24 q / 2 kv heads x 256 (GQA 12); q_proj gives [q 256 | gate 256] per head; partial NEOX RoPE on
 //          the first 64 dims, theta 1e7; the indexer: 4 query heads + 1 raw key of 128 (index_qk_proj 640),
 //          blocks of 4 positions, the top 512 blocks (2048 positions) + the open block's tail: <= 2051
@@ -141,7 +141,7 @@ struct Qwen4ExpDesc {
   // model's kind (config.json gives a dense model no expert widths for a MoE head): loader::q4_mtp_desc keeps it.
   uint32_t dense_inter = 0, dense_gu_s = 0, dense_dn_s = 0;
   // The GDN gated norm's output gate: output_gate_type, else hidden_act (transformers' Qwen4 family) - sigmoid
-  // (Flash-Next) or silu (Qwen3.8 / Ornith's form; the dense Qwen4's class default).
+  // (Flash-Next) or silu (Qwen3.8's form; the dense Qwen4's class default).
   bool gate_silu = false;
   std::vector<uint32_t> eos;                            // {248046, 248044} (generation_config.json)
   float rms_eps = 0;

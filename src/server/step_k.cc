@@ -7,7 +7,7 @@
 namespace server {
 
 namespace {
-// The bins' upper edges: finest near 1, where the deep drafts are decided (basalt's draft_policy).
+// The bins' upper edges: finest near 1, where the deep drafts are decided.
 constexpr float kEdge[DraftCalib::kBins - 1] = {0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.98f, 0.995f};
 }  // namespace
 

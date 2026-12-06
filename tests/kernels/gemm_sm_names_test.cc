@@ -26,12 +26,11 @@ int main(int argc, char** argv) {
     (after ? consumers : built).insert(a.substr(7));
   }
   // The consumer builds a one-slice row of another S needs: gate||up's SiLU (I = N / 2) at the lists' M (
-  // 16, the one-card wide list's, on Qwen3.8's row). A tp card's out_proj / o_proj (kSmWide16, kSmTpWide16) has none:
+  // 16, the one-card wide list's, on Qwen3.8's row). A tp card's out_proj / o_proj (kSmWide16) has none:
   // its crossing sums the one slice.
   std::set<std::string> want_c;
   for (const kernels::SmallMTuning& t : kernels::kSmallMTuning)
-    if (t.layout != 2 && kernels::gemm_sm_out_s(t) != t.S && t.mset != kernels::kSmWide16 &&
-        t.mset != kernels::kSmTpWide16)
+    if (t.layout != 2 && kernels::gemm_sm_out_s(t) != t.S && t.mset != kernels::kSmWide16)
       for (unsigned M : kernels::gemm_sm_built_m(t))
         if (M <= 8 || (M >= 16 && t.N == 34816)) want_c.insert(kernels::gemm_sm_silu_variant(M, t.N / 2, kernels::gemm_sm_out_s(t), t.S));
   CHECK(want_c == consumers);
@@ -40,7 +39,7 @@ int main(int argc, char** argv) {
     for (unsigned M : kernels::gemm_sm_built_m(t)) want.insert(kernels::gemm_sm_variant(M, t));
   // the head's gated builds (head_gate.h) at the verify lists' M 2..8 - the full int8 head (gate 1), the 2-bit
   // candidate pass and the exact rescore of its candidates (gate 2) - beside the plain builds above.
-  for (unsigned K : {5120u, 2048u})   // Qwen3.8's and Ornith's heads
+  for (unsigned K : {5120u, 2048u})   // Qwen3.8's and Qwen4-35B-A3B's heads
   for (unsigned M = 2; M <= 8; ++M) {
     const kernels::SmallMTuning* full = kernels::small_m_tuning(K, 248320, 1, 2);
     const kernels::SmallMTuning* cand = kernels::small_m_tuning(K, 248320, 1, 3);
@@ -110,15 +109,9 @@ int main(int argc, char** argv) {
            kernels::gemv_variant(4, 5120, 34816, 8, 0));
   CHECK_EQ(kernels::int4_linear_variant(kernels::LinearKind::SmallM, 4, 5120, 34816, 8, 0),
            std::string("gemm_sm_M4_K5120_N34816_S1_L0_wg_mg_b2d"));
-  CHECK_EQ(kernels::int4_linear_variant(kernels::LinearKind::SmallM, 4, 2048, 128, 1, 1),
-           std::string("gemm_sm_M4_K2048_N128_S1_L1_mg"));   // Ornith's a||b (M 2..4)
   CHECK_EQ(kernels::int8_linear_variant(kernels::LinearKind::SmallM, 2, 2048, 248320),
-           std::string("gemm_sm_i8w_M2_K2048_N248320"));      // Ornith's head
-  // Ornith's rows at its wide lookup verify lists' 16 / 32 / 64 rows
-  CHECK_EQ(kernels::int4_linear_variant(kernels::LinearKind::SmallM, 16, 2048, 12288, 1, 1),
-           std::string("gemm_sm_M16_K2048_N12288_S1_L1_mg"));
-  CHECK_EQ(kernels::int4_linear_variant(kernels::LinearKind::SmallM, 64, 2048, 12288, 1, 1),
-           std::string("gemm_sm_wide_M64_K2048_N12288_S1_L1_mg_rc32_ah_u2_sb_pf1"));
+           std::string("gemm_sm_i8w_M2_K2048_N248320"));      // Qwen4-35B-A3B's head
+  // the same head at the 16 / 32-row verify lists
   CHECK_EQ(kernels::int8_linear_variant(kernels::LinearKind::SmallM, 16, 2048, 248320),
            std::string("gemm_sm_i8w_M16_K2048_N248320"));
   CHECK_EQ(kernels::int8_linear_variant(kernels::LinearKind::SmallM, 32, 2048, 248320),

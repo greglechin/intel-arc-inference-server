@@ -1,4 +1,4 @@
-// Qwen3.8-Flash-Next's MoE prompt-pass glue (Ornith's, merged 41f2a51a) against the forms it replaced, on the
+// Qwen3.8-Flash-Next's MoE prompt-pass glue against the forms it replaced, on the
 // card with synthetic data (no checkpoint):
 //   1. route    the prefill's q4_route (_P768, ROUTE_SG: one sub-group a token) against decode's binary (the 256-lane
 //               form) on the same logits - every word of every route row (ids, order, weights, the shared gate, the

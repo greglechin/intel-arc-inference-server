@@ -12,11 +12,9 @@
 // in the lowest nibble - and f16 scales [K/64][N], zero point 8 (qzeros 0x77777777), so
 // the dequant is the kernels' w = scale x (q - 8) (docs/02, common/int4.h).
 //
-// Used for ONE thing: Ornith's MTP head ships its 257 SwiGLU experts in bf16 (the
-// published checkpoint is all bf16, and an AutoRound export of the main model leaves
-// `mtp.*` as it found it), while the MoE kernels (src/kernels/moe.cl) read int4 g64
-// layout-1 blocks. The head only DRAFTS - the verify list decides every token - so its
-// quantisation moves acceptance, never output. AutoRound is not run at load.
+// Used for an MTP head or drafter that ships its experts or linears in bf16 (an AutoRound export of the main
+// model leaves `mtp.*` as it found it) while the kernels read int4 g64. The head only DRAFTS - the verify list
+// decides every token - so its quantisation moves acceptance, never output. AutoRound is not run at load.
 //
 // The quantiser is GPTQ's symmetric one (maxq 15, zero (maxq + 1) / 2 = 8), per output
 // column n and group of 64 k:

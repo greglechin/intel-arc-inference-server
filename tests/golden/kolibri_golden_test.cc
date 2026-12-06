@@ -40,7 +40,7 @@
 //   tokens   forced_judge.h's near-miss rule with the bf16 golden as the twin - the judge rejects no more of the
 //            engine's ids than of the golden's, or every extra miss is a near-tie and the logits rows are as close;
 //   routing  the (row, layer) expert sets differing from the judge's: the engine's count no larger than the golden's
-//            (the Ornith rule of 2026-10-28/29; the near-tie diagnostic above printed beside it);
+//            (the MoE rule of 2026-10-28/29; the near-tie diagnostic above printed beside it);
 //   tap      (decode only) per layer, the MEDIAN over the prompt rows of the residual's cosine to the judge's within
 //            kCosSlack (2) of the golden's cosine distance - the per-layer median, not one worst row (the minima
 //            printed beside).

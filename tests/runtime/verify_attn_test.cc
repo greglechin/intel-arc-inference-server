@@ -1,11 +1,12 @@
 // verify_attn_test - capture rule (src/runtime/verify_attn.h), host only:
 //   1. M = 1 -> V2 under every override, at every depth, both KV forms;
-//   2. heads other than Qwen3.8's 24 / 4 (Ornith 16 / 2) -> V2 under every override;
+//   2. heads other than Qwen3.8's 24 / 4 and a tensor-parallel card's 12 / 2 (16 / 2, 24 / 2) -> V2 under every
+//      override;
 //   3. the test / probe override (CaptureOptions::force_attn - no environment variable): Auto -> the rule, V2 -> V2,
 //      Dpas -> Dpas where a table row exists (V2 where none);
 //   4. each table row's threshold: V2 at dpas_from - 1, Dpas at dpas_from (never: V2 at every depth);
 //   5. verify_attn_depth_free: true exactly when dpas_from is 0 or never; verify_attn_deep_from (the engines' second
-//      list) is dpas_from exactly where it is finite and > 1, never elsewhere and at Ornith's heads;
+//      list) is dpas_from exactly where it is finite and > 1, never elsewhere and at heads the table has no build for;
 //   6. every (M, KV form) the rule can return Dpas for has its binary on src/kernels/CMakeLists.txt's B70_VERIFY_DPAS
 //      lines (the built names passed as arguments by tests/CMakeLists.txt), and an (M, KV form) without a row
 //      returns V2 (M = 9);
@@ -97,19 +98,14 @@ int main(int argc, char** argv) {
   CHECK(runtime::verify_attn_kind(16, 1, false, 24, 4) == VerifyAttn::Dpas);   // DPAS from the first key
   CHECK(runtime::verify_attn_kind(64, 1, false, 24, 4) == VerifyAttn::Dpas);   // the deep lists, the same
   CHECK(runtime::verify_attn_kind(16, 32768, true, 24, 4, VerifyAttnForce::Dpas) == VerifyAttn::V2);
-  // Ornith's 16 / 2 heads bind DPAS in its wide lists only (bf16 KV; row chunks of 8), from the first key;
-  // its 2-4-row lists keep v2 (above). Where CMake built them (B70_VERIFY_M8), every width is on a line.
+  // 16 / 2 heads keep v2 in the wide lists too, under every override.
   for (uint32_t M : {16u, 32u, 64u}) {
-    for (uint32_t keys : depths) {
-      CHECK(runtime::verify_attn_kind(M, keys, false, 16, 2) == VerifyAttn::Dpas);
-      CHECK(runtime::verify_attn_kind(M, keys, true, 16, 2, VerifyAttnForce::Dpas) == VerifyAttn::V2);
-      CHECK(runtime::verify_attn_kind(M, keys, false, 16, 2, VerifyAttnForce::V2) == VerifyAttn::V2);
-    }
+    for (uint32_t keys : depths)
+      for (bool kv8 : {false, true})
+        CHECK(runtime::verify_attn_kind(M, keys, kv8, 16, 2, VerifyAttnForce::Dpas) == VerifyAttn::V2);
     CHECK(runtime::verify_attn_deep_from(M, false, 16, 2) == runtime::kDpasNever);
-    if (built.count(kernels::attn_verify_dpas_variant(16, 32, false, 16, 2)))
-      CHECK(built.count(kernels::attn_verify_dpas_variant(M, 32, false, 16, 2)) == 1);
   }
-  CHECK(kernels::attn_verify_chunk_rows(16, 2) == 8 && kernels::attn_verify_chunk_rows(24, 4) == 16);
+  CHECK(kernels::attn_verify_chunk_rows(24, 4) == 16);
   std::printf("verify_attn_test: PASS (%zu table rows, %zu built names)\n", rows, built.size());
   return 0;
 }

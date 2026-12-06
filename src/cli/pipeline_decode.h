@@ -87,7 +87,7 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
   const model::ModelDesc& d = *full.desc;
   const runtime::PpWeights w = runtime::pp_weights(full);
   const std::array<size_t, runtime::kPpDevices> dev{d0.memory_bytes(), d1.memory_bytes()};
-  // the chunk cap --prefill-chunk needs (Ornith above 2048 refused by name), planned
+  // the chunk cap --prefill-chunk needs, planned
   // on both devices.
   runtime::PrefillPath pf = a.pf;
   if (pf.prefill) pf.chunk_cap = planned_chunk_cap(runtime::prefill_chunk_cap_for(a.chunk, d), d);

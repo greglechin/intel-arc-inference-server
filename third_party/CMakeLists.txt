@@ -16,6 +16,15 @@ target_compile_options(b70_third_party_minja INTERFACE $<$<CXX_COMPILER_ID:GNU>:
 add_library(b70_third_party_httplib INTERFACE)
 target_include_directories(b70_third_party_httplib SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/httplib)
 target_link_libraries(b70_third_party_httplib INTERFACE pthread)
+# HTTPS for b70-serve's new-version check (server/update_check.cc). On the httplib target, not that one file: the
+# define changes httplib's own classes (httplib::Request gains a member), so every file that includes httplib.h and
+# links into one binary must agree on it.
+find_package(OpenSSL 3 REQUIRED)
+target_compile_definitions(b70_third_party_httplib INTERFACE CPPHTTPLIB_OPENSSL_SUPPORT)
+target_link_libraries(b70_third_party_httplib INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+# The same false -Warray-bounds with HTTPS on: g++ 16.2 at -O2 follows httplib::Client's https branch (a ClientImpl
+# allocation read as an SSLClient) into a file that only builds an http client (reconfigure_server_test.cc).
+target_compile_options(b70_third_party_httplib INTERFACE $<$<CXX_COMPILER_ID:GNU>:-Wno-array-bounds>)
 
 add_library(b70_third_party_stb INTERFACE)
 target_include_directories(b70_third_party_stb SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})

@@ -1550,6 +1550,49 @@ std::vector<std::vector<std::pair<uint32_t, uint32_t>>> pass_calls(const MockBat
 // pack_pass: a pass engine shares each call's rows max-min among the prefilling requests (spec: a request alone gets
 // today's cut; short prompts take their whole rest; long prompts sent together end in the same pass; no chunk crosses
 // a snapshot point; split-last replays after the pass; a request without pages sits out; pass_rows() == 0 is today).
+// An idle pass engine holds a submitted request while the server still renders another it received (incoming()):
+// the two are granted together and share the first pass; a request with none behind it, and one arriving beside
+// running requests, is granted at once.
+void test_pass_burst_hold() {
+  double now = 0;
+  MockBatchEngine eng(4, 8192);
+  configure(eng);
+  eng.cut = 2048;
+  eng.pass = 2048;
+  SchedulerOptions o = opts();
+  o.clock = [&now] { return now; };
+  Scheduler s(eng, o);
+  Out a, b, c, d;
+  s.incoming(2);   // A and B received
+  CHECK(s.submit(make({P(211, 3000), 8, {}}, a, eng)) != nullptr);
+  s.incoming(-1);
+  CHECK(!s.tick());   // held: B is still being rendered
+  CHECK_NEAR(s.hold_remaining(), server::kPassGatherS, 1e-12);
+  now = 0.02;
+  CHECK(s.submit(make({P(212, 3000), 8, {}}, b, eng)) != nullptr);
+  s.incoming(-1);
+  CHECK(s.tick());
+  CHECK_EQ(s.waiting(), size_t(0));
+  s.incoming(1);
+  CHECK(s.submit(make({P(213, 300), 8, {}}, c, eng)) != nullptr);
+  s.incoming(-1);
+  s.tick();
+  CHECK_EQ(s.waiting(), size_t(0));   // beside running requests: no hold
+  drain(s);
+  const auto calls = pass_calls(eng);
+  CHECK_EQ(calls.at(0).size(), size_t(2));   // A and B in the first pass
+  same_as_alone("pass gather, A", {P(211, 3000), 8, {}}, a, 8192);
+  same_as_alone("pass gather, B", {P(212, 3000), 8, {}}, b, 8192);
+  same_as_alone("pass gather, C", {P(213, 300), 8, {}}, c, 8192);
+  CHECK(s.submit(make({P(214, 300), 8, {}}, d, eng)) != nullptr);   // alone, nothing behind it
+  CHECK(s.tick());
+  CHECK_EQ(s.waiting(), size_t(0));
+  drain(s);
+  same_as_alone("pass gather, D alone", {P(214, 300), 8, {}}, d, 8192);
+  std::printf("pass gather: a request held while another is rendered, the two share the first pass; alone or beside "
+              "running requests, granted at once\n");
+}
+
 void test_pass_packing() {
   // one prefilling request: the same chunks as the engine without a pass
   for (const uint32_t pass : {0u, 2048u}) {
@@ -1781,6 +1824,7 @@ int main() {
   test_replica_busy_card();
   test_replica_stepping_cards();
   test_pass_packing();
+  test_pass_burst_hold();
   test_replica_busy_card(true);
   test_replica_pass();
   std::printf("scheduler_test: all cases passed\n");

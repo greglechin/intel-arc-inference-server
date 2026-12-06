@@ -9,12 +9,10 @@ path - `apply_chat_template` when the snapshot has a tokenizer, else
 tokenizer_config.json special tokens (the same call apply_chat_template makes; it
 needs no tokenizer files) - into tests/tokenizer/<prefix>_template_<name>.txt.
 tests/tokenizer/template_test.cc compares the engine's renderer against them.
-Ornith's: `dump_agnes_template.py tests/tokenizer/ornith ornith ornith_template_cases.json`
-(the two snapshot files vendored there, no tokenizer.json, so render_jinja_template).
 The defaults (prefix `agnes`, agnes_template_cases.json) render the fixtures
 tests/tokenizer/agnes_template_*.txt: written for Agnes 3.0 Flash (dropped
-2026-11-07), whose template is byte-identical to Qwen3.8's - Qwen3.8-Flash-Next's and
-Ornith's tests read them, so the script and the fixture names stay.
+2026-11-07), whose template is byte-identical to Qwen3.8's - Qwen3.8-Flash-Next's
+tests read them, so the script and the fixture names stay.
 """
 import hashlib
 import json

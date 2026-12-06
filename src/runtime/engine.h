@@ -158,16 +158,10 @@ class Engine {
   // drafter's tap staging). 2048 (PrefillScratchDims::kCDefault) or 4096 (kCMax); the CLIs
   // set the one their memory plan counted (runtime::prefill_chunk_cap_that_fits). Unset means
   // runtime::default_prefill_chunk_cap() (2048; a test may move it). Throws
-  // std::invalid_argument for a cap check_prefill_chunk_cap refuses (4096 on a MoE model, by
-  // name), and std::logic_error once the prefill scratch exists at another cap (the buffers
+  // std::invalid_argument for a cap check_prefill_chunk_cap refuses, and std::logic_error once the prefill scratch exists at another cap (the buffers
   // are sized once; set it before prepare_prefill()). Defined in engine_prefill.cc.
   void set_prefill_chunk_cap(uint32_t cap);
   uint32_t prefill_chunk_cap() const;
-  // hold a MoE model's mixer linears unpacked in bf16 for the session (prefill::make_dense_slabs,
-  // runtime::dense_slab_bytes), made by the next prepare_prefill(); the CLIs set it when their memory plan has room
-  // (PrefillPath::dense_bf16). Off by default: every chunk unpacks them. Bitwise either way; no effect on a dense
-  // model. Once made they stay for the engine's life.
-  void set_prefill_dense_bf16(bool on) { pf_dense_bf16_ = on; }
 
   // one line summing the device memory this engine holds --
   //   memory: model <GB>, kv <GB>, decode state <GB>, prefill scratch <GB>, int8 <GB>,
@@ -239,8 +233,8 @@ class Engine {
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
 
-  // The selected slot's request's images (runtime/prompt_media.h; a model with a vision tower: Qwen3.8-27B, Ornith
-  // 1.5), held for every later prefill, ingest and step of the slot until the next set_media - reset(), load_state()
+  // The selected slot's request's images (runtime/prompt_media.h; a model with a vision tower: Qwen3.8-27B),
+  // held for every later prefill, ingest and step of the slot until the next set_media - reset(), load_state()
   // and the snapshots keep them. The attention preps are the M-RoPE builds (kernels/mrope.h): a prefill starting at
   // `base` reads the rotary positions of tokens [base - base % 4, end) and the embedding rows over [base, end),
   // wherever a prefix cache restore left base; a step ropes its token at pos + the media's shift
@@ -456,9 +450,6 @@ class Engine {
   static constexpr uint32_t kRowsAttnBlocks = 4;
   // Tests and probes: every step of m..8 rows on the 16-row list (0: a step on the narrowest list that holds it).
   void probe_rows_wide_from(uint32_t m) { rows_wide_from_ = m; }
-  // tests and probes: the 16- and 32-row lists built again with the MoE union read or the per-row MoE block
-  // (BatchRowsBind::moe_union; the engine's own: union on a MoE model). Only where the wide lists exist.
-  void probe_rows_moe_union(bool on);
   uint32_t slots() const { return static_cast<uint32_t>(seqs_.size()); }
   void select(uint32_t slot)
     pre(slot < slots());
@@ -601,7 +592,6 @@ class Engine {
   std::unique_ptr<PrefillEngine, void (*)(PrefillEngine*)> pfx_{nullptr, nullptr};
   std::optional<PrefillBackend> pf_backend_;   // unset = default_prefill_backend()
   std::optional<uint32_t> pf_chunk_cap_;       // unset = default_prefill_chunk_cap()
-  bool pf_dense_bf16_ = false;
   BlockHook block_hook_;
   // the prompt walk's staging of a chunk's images: its rotary positions and the rows that replace image tokens' (made
   // by prepare_prefill)
@@ -673,7 +663,7 @@ class Engine {
   // the row lists at M = 2..kMaxRows (index M - 2) and what they read - several slots only.
   std::vector<CapturedStep> rows_steps_;
   std::unique_ptr<CapturedStep> rows_wide_[2];   // the 16- and 32-row lists, where built
-  void build_rows_wide(bool moe_union);
+  void build_rows_wide();
   uint32_t rows_wide_from_ = 0;
   uint32_t rows_w_ = 0;                          // the last row step's list width (its ids' Control fields)
   bool rows_defer_ = false;                      // the last row step left its delta-net rows pending

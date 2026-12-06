@@ -1,15 +1,14 @@
 // probe_pf_attn_long - the full-chunk prefill attention deep in the cache: today's binary against
 // pf_flash_attn.cl's PAIR form, bitwise and timed on the production shapes.
 //
-//   probe_pf_attn_long <pos> <C> [--heads 24x4|16x2] [--kv8] [--arms <name>[,...]] [--rounds N] [--sub R]
+//   probe_pf_attn_long <pos> <C> [--kv8] [--arms <name>[,...]] [--rounds N] [--sub R]
 //
 // Inputs: Q bf16 [C][q-heads][256] N(0,1), K / V bf16 [pos + C][kv-heads][256] N(0,1) (one layer's cache).
 // --kv8 (Qwen3.8's heads): the int8 KV cache's whole-chunk flash over the widened rows instead - K / V are int8 values
 // in [-127, 127] as bf16 (kv8_widen's output), K / V scales fp16 in [1, 100] / 4096; the control is
 // pf_flash_attn_kv8_raw, the arms kv8.cl's KV8_PAIR form (`pfal_kv8_H<hpw>`, and the production
 // pf_flash_attn_kv8_raw_pair by its name).
-// The control is the RPW 8 binary (pf_flash_attn[_Q16KV2], grid (ceil(C / 8), kv-heads, 1); Ornith ran a 32-row
-// form of it before PAIR, bitwise the same and timed in the PAIR commit). Each arm writes O into its own buffer; every word of rows < C
+// The control is the RPW 8 binary (pf_flash_attn, grid (ceil(C / 8), kv-heads, 1)). Each arm writes O into its own buffer; every word of rows < C
 // is compared with the control's (the count of differing words and the largest ulp distance are printed).
 // Timing: L0 kernel timestamps, a 5-round warm-up, then N rounds interleaving the control and every arm; the
 // headline is the median paired ratio arm / control. PROBE-ONLY: no runtime path binds an arm.
@@ -61,11 +60,11 @@ void copy(l0::Context& ctx, void* dst, const void* src, size_t bytes) {
 int main(int argc, char** argv) {
   try {
     if (argc < 3) {
-      std::fprintf(stderr, "usage: probe_pf_attn_long <pos> <C> [--heads 24x4|16x2] [--kv8] [--arms a,b] [--rounds N]\n");
+      std::fprintf(stderr, "usage: probe_pf_attn_long <pos> <C> [--kv8] [--arms a,b] [--rounds N]\n");
       return 2;
     }
     const uint32_t pos = uint32_t(std::stoul(argv[1])), C = uint32_t(std::stoul(argv[2]));
-    bool ornith = false, kv8 = false;
+    bool kv8 = false;
     std::string arms_arg;
     int rounds = 7;
     uint32_t sub = 0;   // --sub R: each arm as launches of R rows (pos + r, Q and O offset by r); 0 = one launch
@@ -75,24 +74,20 @@ int main(int argc, char** argv) {
         if (++i >= argc) throw std::runtime_error(a + " needs a value");
         return argv[i];
       };
-      if (a == "--heads") ornith = val() == "16x2";
-      else if (a == "--kv8") kv8 = true;
+      if (a == "--kv8") kv8 = true;
       else if (a == "--arms") arms_arg = val();
       else if (a == "--rounds") rounds = std::stoi(val());
       else if (a == "--sub") sub = uint32_t(std::stoul(val()));
       else throw std::runtime_error("unknown argument " + a);
     }
-    if (kv8 && ornith) throw std::runtime_error("--kv8: Ornith has no int8-KV prompt path");
-    const uint32_t qh = ornith ? 16 : 24, kvh = ornith ? 2 : 4, gqa = qh / kvh;
+    const uint32_t qh = 24, kvh = 4, gqa = qh / kvh;
     const uint32_t depth = pos + C, rows = (C + 255) / 256 * 256;
-    const std::string sfx = ornith ? "_Q16KV2" : "";
     if (arms_arg.empty())
-      arms_arg = kv8      ? "pfal_kv8_H1,pfal_kv8_H2,pfal_kv8_H3,pfal_kv8_H6,pf_flash_attn_kv8_raw_pair"
-                 : ornith ? "pfal_H1,pfal_H2,pfal_H4,pfal_H8"
-                          : "pfal_H1,pfal_H2,pfal_H3,pfal_H6";
+      arms_arg = kv8 ? "pfal_kv8_H1,pfal_kv8_H2,pfal_kv8_H3,pfal_kv8_H6,pf_flash_attn_kv8_raw_pair"
+                     : "pfal_H1,pfal_H2,pfal_H3,pfal_H6";
 
     l0::Context ctx(0);
-    std::printf("# probe_pf_attn_long: %s%s, pos %u, C %u, depth %u; device %s\n", ornith ? "Ornith 16/2" : "Qwen3.8 24/4",
+    std::printf("# probe_pf_attn_long: %s%s, pos %u, C %u, depth %u; device %s\n", "Qwen3.8 24/4",
                 kv8 ? " int8 KV" : "", pos, C, depth, ctx.name().c_str());
     std::mt19937 rng(777u + pos + C);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -136,7 +131,7 @@ int main(int argc, char** argv) {
     paths.push_back({ctl, &kc(ctl, fn), (C + 7u) / 8u, 1, 8, nullptr, {}, {}, {}});
     for (size_t st = 0; st <= arms_arg.size();) {
       const size_t e = std::min(arms_arg.find(',', st), arms_arg.size());
-      const std::string nm = arms_arg.substr(st, e - st) + sfx;
+      const std::string nm = arms_arg.substr(st, e - st);
       st = e + 1;
       if (!std::ifstream(kernels::path(nm)).good()) {
         std::printf("%s: NO BINARY\n", nm.c_str());

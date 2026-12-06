@@ -115,115 +115,6 @@ void check_sizes_qwen38() {
            size_t{84680704});
 }
 
-// Ornith 1.5 35B-A3B with the int8 head, derived from the descriptor and
-// the int4 checkpoint's a||b form: 30 GDN layers x (qkv||z 2048 x 12288 int4 +
-// scales 13,369,344, out_proj 4096 x 2048 4,456,448, a||b int4 layout 1 at 128 columns
-// 139,264 with its zero padding + its bf16 prefill copy 128 x 2048 524,288, norms 16,384,
-// GDN block 131,584) + 10 FA layers x (q||k||v 2048 x 9216 10,027,008, o_proj 4,456,448,
-// norms 16,384, FA block 2,048) + 40 MoE layers x 430,604,288 (loader::moe_layer_bytes) +
-// embed 248320 x 2048 x 2 + the int8 head 2048 x 248320 + 248320 x 4 + the final norm 8,192.
-// (A checkpoint that kept a||b bf16 loads 139,264 B less per GDN layer: no int4 row.)
-constexpr size_t kOrnithInt8Weights = 30ull * 18637312 + 10ull * 14501888 + 40ull * 430604288 +
-                                      1017118720ull + 509552640ull + 8192;   // 19,454,989,312
-
-void check_sizes_ornith() {
-  const model::ModelDesc& o = model::ornith();
-  const runtime::PersistentSizes p = runtime::PersistentDims::sizes(16384, o);
-  CHECK_EQ(p.gdn_state, size_t{30} * 32 * 128 * 128 * 4);          //  62,914,560
-  CHECK_EQ(p.conv_ring, size_t{30} * 32 * 8192 * 2);               //  15,728,640
-  // 20 KiB of KV per position: 10 FA layers x 2 kv-heads x 256 x bf16, K and V.
-  CHECK_EQ(runtime::PersistentDims::sizes(1, o).kv_k * 2, size_t{20} * 1024);
-  // The MoE scratch (runtime::moe_scratch_layout): router logits and route rows per layer
-  // slot (40 + the MTP head's), the slots' SiLU x up rows once - 64 rows each (the wide verify lists').
-  const runtime::MoeScratchLayout ml = runtime::moe_scratch_layout(o);
-  CHECK_EQ(ml.layer_slots, uint32_t(41));
-  CHECK_EQ(ml.logits_layer, size_t{64} * 272 * 4);                 // [kDeepM][router_n] fp32
-  CHECK_EQ(ml.route_layer, size_t{64} * 32 * 4);                    // [kDeepM][32] u32
-  CHECK_EQ(ml.route_off, size_t{41} * 69632);
-  CHECK_EQ(ml.h_off, size_t{41} * (69632 + 8192));
-  CHECK_EQ(ml.h, size_t{64} * 9 * 512 * 2);                         // [kDeepM][slots][512] bf16
-  CHECK_EQ(ml.dn, size_t{32} * 9 * 2048 * 2);                       // [kWideRowsM][slots][hidden] bf16
-  CHECK_EQ(ml.dn_off, ml.h_off + ml.h);
-  CHECK_EQ(ml.plan, size_t{1 + 2 * 260 + 32 * 9} * 4);              // its plan: 260 items at most, 288 pairs
-  CHECK_EQ(ml.total, size_t{4963492});
-  CHECK_EQ(ml.route_at(40), ml.route_off + 40 * size_t{8192});
-  const runtime::DecodeScratchSizes d = runtime::DecodeScratchDims::sizes(16384, o);
-  CHECK_EQ(d.moe, size_t{4963492});
-  CHECK_EQ(d.x, size_t{16} * 4096 * 2);                             // 2 x hidden > 512, 16 rows
-  CHECK_EQ(d.attn_part, size_t{16} * 32 * 16 * 258 * 4);            // v2 at 16 q-heads, 16 rows
-  // several sequences with the MTP head keep the 32-row lists' scratch, either KV form
-  CHECK_EQ(runtime::DecodeScratchDims::rows(o, true, runtime::KvCache::Int8, 4), 32u);
-  CHECK_EQ(runtime::DecodeScratchDims::rows(o, true, runtime::KvCache::Bf16, 2), 32u);
-  CHECK_EQ(runtime::DecodeScratchDims::rows(o, false, runtime::KvCache::Bf16, 4), 16u);
-  // Dense models carry no MoE scratch: their sizes are what they were.
-  CHECK_EQ(runtime::DecodeScratchDims::sizes(16384, model::qwen38()).moe, size_t{0});
-  // The plan (decode only here) carries both MoE terms, and the
-  // full trained context fits the card with the default reserve ("262k
-  // context fits", derived).
-  runtime::PrefillPath decode_only;
-  decode_only.prefill = false;
-  const runtime::MemoryPlan pl = runtime::plan(o, 262144, false, kOrnithInt8Weights, decode_only);
-  CHECK_EQ(pl.moe_weights, size_t{17224171520ull});
-  CHECK_EQ(pl.moe_scratch, size_t{4963492});
-  CHECK_EQ(pl.kv, size_t{262144} * 20 * 1024);
-  CHECK_EQ(pl.prefill_scratch, size_t{0});
-  CHECK_EQ(runtime::max_len_that_fits(o, false, kOrnithInt8Weights, kDevice, kReserve, kTrained,
-                                      decode_only),
-           kTrained);
-  std::printf("ornith (int8 head, decode only): %s\n",
-              runtime::describe(pl, kDevice, kReserve).c_str());
-
-  // Ornith's prefill. The MoE prefill scratch (runtime::moe_prefill_layout) at
-  // kC 2048: tmax = (2048 x 8 + 256 x 31) / 32 + 2048 / 32 = 760 + 64 = 824 tiles, 26,368
-  // rows; regions 256-aligned.
-  const runtime::MoePrefillLayout ml2 = runtime::moe_prefill_layout(o);
-  CHECK_EQ(ml2.tmax, uint32_t(824));
-  CHECK_EQ(runtime::moe_prefill_tiles(o, 2048), uint32_t(824));
-  CHECK_EQ(runtime::moe_prefill_tiles(o, 1), uint32_t(248 + 1));   // (8 + 7936) / 32 + 1
-  CHECK_EQ(ml2.rows, uint32_t(26368));
-  CHECK_EQ(ml2.route_layer, size_t{2048} * 32 * 4);
-  CHECK_EQ(ml2.route_off, size_t{0});                             // first (no GEMV logits)
-  // No weight batch (the GEMMs read the int4 blocks in place); + the mw sort's counts (32 blocks
-  // x 256 experts), its work items (540 x 4 u32) and W4A8's group scales (2048 tokens and 26368 rows x 32 groups)
-  CHECK_EQ(runtime::moe_prefill_items(o, 2048), uint32_t(540));     // (16384 + 256 x 63) / 64 + 32
-  CHECK_EQ(ml2.total, size_t{10485760} + 1280 + 6656 + 105472 + 65536 + 27000832 + 108003328 + 32768 + 8704 + 262144 +
-                          3375104);   // 149,347,584
-  const runtime::PrefillScratchSizes ps = runtime::PrefillScratchDims::sizes(16384, o, runtime::PrefillScratchDims::kCDefault);
-  CHECK_EQ(ps.moe, ml2.total);
-  CHECK_EQ(ps.slab, size_t{4096} * 1024 * 2);                       // out_proj / o_proj's K
-  CHECK_EQ(ps.partials, size_t{2048} * 12288 * 4);                  // qkv||z's N
-  // l0's router / a||b B slabs - 40 x [2048][512] + 30 x [2048][256] bf16, per stage by layer range.
-  CHECK_EQ(runtime::route_slab_bytes(o, 0, o.layers), size_t{40} * 2048 * 512 * 2 + size_t{30} * 2048 * 256 * 2);
-  CHECK_EQ(runtime::route_slab_bytes(o, 0, 4), size_t{4} * 2048 * 512 * 2 + size_t{3} * 2048 * 256 * 2);
-  // Qwen3.8 one card: the a||b's only, 48 x [5120][256] bf16; a tensor-parallel card none (its GEMV).
-  CHECK_EQ(runtime::route_slab_bytes(model::qwen38(), 0, model::qwen38().layers), size_t{48} * 5120 * 256 * 2);
-  CHECK_EQ(runtime::route_slab_bytes(model::tp_card_desc(model::qwen38(), model::TpCrossing::Folded), 0, 64), size_t{0});
-  // Dense models carry none, and their slab / int8 K are what they were.
-  CHECK_EQ(runtime::moe_prefill_layout(model::qwen38()).total, size_t{0});
-  CHECK_EQ(runtime::PrefillScratchDims::sizes(16384, model::qwen38(), runtime::PrefillScratchDims::kCDefault).moe, size_t{0});
-  CHECK_EQ(runtime::prefill_int8_max_k(model::qwen38()), uint32_t(17408));
-  CHECK_EQ(runtime::prefill_int8_max_k(model::tp_card_desc(model::qwen38(), model::TpCrossing::Folded)), uint32_t(9216));
-  CHECK_EQ(runtime::prefill_int8_max_k(o), uint32_t(2048));   // the hidden size: the W4A8 experts' quantiser
-  // h8's column scales: none (the four mixer linears are bf16 on l0-int8, the shared expert's GateUp /
-  // Down rows are inside the expert blocks, and the W4A8 experts carry their own group scales).
-  CHECK_EQ(runtime::int8_scale_bytes(o), size_t{0});
-  for (PrefillBackend b : {PrefillBackend::L0Int8, PrefillBackend::L0}) {
-    runtime::PrefillPath path;
-    path.backend = b;
-    const runtime::MemoryPlan pp = runtime::plan(o, 262144, false, kOrnithInt8Weights, path);
-    CHECK_EQ(pp.moe_prefill, ml2.total);
-    CHECK_EQ(pp.int8, b == PrefillBackend::L0Int8
-                          ? runtime::int8_scratch_sizes(2048, runtime::PrefillScratchDims::kCDefault).total()
-                          : size_t{0});
-    // The full trained context still fits with the prefill scratch (derived).
-    CHECK_EQ(runtime::max_len_that_fits(o, false, kOrnithInt8Weights, kDevice, kReserve, kTrained,
-                                        path),
-             kTrained);
-    std::printf("ornith (int8 head, %s prefill): %s\n", runtime::prefill_backend_name(b),
-                runtime::describe(pp, kDevice, kReserve).c_str());
-  }
-}
-
 // measured on the card at 131072 (bf16 head, l0-int8, no MTP, before the
 // first prefill): "memory: model 18.116 GB, kv 8.590 GB, decode state 0.590 GB,
 // prefill scratch 0.700 GB, int8 0.085 GB, total 28.081 GB of 32.530 GB".
@@ -519,7 +410,7 @@ void check_chunk_cap() {
   CHECK_EQ(runtime::int8_scratch_sizes(17408, 2048).total(), size_t{35651584 + 8192 + 17825792});
   CHECK_EQ(runtime::TapVerifyDims::prefill_taps_bytes(q, 5, 4096), size_t{4096} * 5 * 5120 * 2);
 
-  // Refusals: a cap is 2048 or 4096; Ornith takes 4096 (the multi-work-group sort has no KC).
+  // Refusals: a cap is 2048 or 4096.
   auto throws = [](auto&& f, const char* needle) {
     try {
       f();
@@ -534,15 +425,6 @@ void check_chunk_cap() {
   };
   for (uint32_t bad : {0u, 1024u, 3072u, 8192u})
     CHECK(throws([&] { D::sizes(16384, q, bad); }, nullptr));
-  const model::ModelDesc& o = model::ornith();
-  runtime::check_prefill_chunk_cap(o, 4096);
-  {   // the MoE scratch at 4096 rows: tmax (32768 + 7936) / 32 + 128 = 1400, items (32768 + 16128) / 64 + 64 = 828
-    const runtime::MoePrefillLayout m4 = runtime::moe_prefill_layout(o, 4096);
-    CHECK_EQ(m4.tmax, uint32_t(1400));
-    CHECK_EQ(m4.ibound, uint32_t(828));
-    CHECK_EQ(D::sizes(16384, o, 4096).moe, m4.total);
-  }
-  runtime::check_prefill_chunk_cap(o, 2048);
   runtime::check_prefill_chunk_cap(q, 4096);
   // A --prefill-chunk width to the cap it needs: 0 = none asked; up to 2048 -> 2048; up to
   // 4096 -> 4096; above, refused.
@@ -551,9 +433,7 @@ void check_chunk_cap() {
   CHECK_EQ(runtime::prefill_chunk_cap_for(2048, q), 2048u);
   CHECK_EQ(runtime::prefill_chunk_cap_for(2049, q), 4096u);
   CHECK_EQ(runtime::prefill_chunk_cap_for(4096, q), 4096u);
-  CHECK_EQ(runtime::prefill_chunk_cap_for(2048, o), 2048u);
   CHECK(throws([&] { runtime::prefill_chunk_cap_for(4097, q); }, "4096"));
-  CHECK_EQ(runtime::prefill_chunk_cap_for(4096, o), 4096u);
   // The engines' default cap: 2048, read from no environment variable;
   // only the test seam moves it (tests/chunk_cap_arg.h), and only to a cap.
   CHECK_EQ(runtime::default_prefill_chunk_cap(), 2048u);
@@ -596,7 +476,6 @@ void check_chunk_cap() {
       {&q, true, kQwenInt8Weights + kMtpWeights, runtime::KvCache::Bf16, "qwen3.8 + MTP, bf16 KV"},
       {&q, false, kQwenInt8Weights, runtime::KvCache::Int8, "qwen3.8, int8 KV"},
       {&q, true, kQwenInt8Weights + kMtpWeights, runtime::KvCache::Int8, "qwen3.8 + MTP, int8 KV"},
-      {&o, false, kOrnithInt8Weights, runtime::KvCache::Bf16, "ornith, bf16 KV"},
   };
   for (const Row& r : rows)
     for (PrefillBackend b : {PrefillBackend::L0, PrefillBackend::L0Int8}) {
@@ -616,10 +495,9 @@ void check_chunk_cap() {
       CHECK_EQ(cap == 4096u, runtime::plan(*r.d, L, r.mtp, r.w, at, r.kv).total() + kReserve <= kDevice);
       std::printf("chunk cap %-26s %-7s auto max_len %6u -> cap %u\n", r.what,
                   b == PrefillBackend::L0 ? "l0" : "l0-int8", L, cap);
-      // An explicit --max-len well below auto: 4096 (dense models).
-      if (!r.d->is_moe())
-        CHECK_EQ(runtime::prefill_chunk_cap_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, 65536, path, r.kv),
-                 4096u);
+      // An explicit --max-len well below auto: 4096.
+      CHECK_EQ(runtime::prefill_chunk_cap_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, 65536, path, r.kv),
+               4096u);
     }
 
   // The 2026-11-24 decision (cli::planned_chunk_cap): --max-len auto on the bf16 prompt pass plans at 4096 - a shorter
@@ -646,8 +524,8 @@ void check_chunk_cap() {
   const runtime::DrafterPlan* const drafters[] = {nullptr, &draft};
   for (const Row& r : rows)
     for (const runtime::DrafterPlan* dr : drafters) {
-      if (!r.d->is_moe() && r.kv != runtime::KvCache::Int8) continue;   // a dense model's int8 pass runs the int8 cache
-      if (dr && (r.mtp || r.d->is_moe())) continue;                      // a drafter replaces the MTP head
+      if (r.kv != runtime::KvCache::Int8) continue;   // the int8 pass runs the int8 cache
+      if (dr && r.mtp) continue;                      // a drafter replaces the MTP head
       const runtime::DrafterPlan with = dr ? *dr : runtime::DrafterPlan{};
       const runtime::PrefillPath at2{true, PrefillBackend::L0Int8, 2048}, at4{true, PrefillBackend::L0Int8, 4096};
       const uint32_t L2 = runtime::max_len_that_fits(*r.d, r.mtp, r.w, kDevice, kReserve, kTrained, at2, r.kv, with);
@@ -675,7 +553,6 @@ void check_chunk_cap() {
 int main() {
   check_chunk_cap();
   check_sizes_qwen38();
-  check_sizes_ornith();
   check_spec6_line();
   check_paths();
   check_max_len_that_fits();

@@ -1,4 +1,4 @@
-"""oracle_generate.py's MoE greedy loop (Ornith) without a model.
+"""oracle_generate.py's MoE greedy loop without a model.
 
     python3 tools/toolcall/test_oracle_generate.py     (pytest also collects it, where installed)
 

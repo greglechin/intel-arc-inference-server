@@ -1,7 +1,7 @@
 // pf_gdn_front.cl - the GDN
-// front's conv1d + SiLU and q / k l2norm in one launch - against the two-launch walk it replaces in Ornith's
+// front's conv1d + SiLU and q / k l2norm in one launch - against the two-launch walk it replaces in
 // gdn_chunk (pf_gdn_seed, pf_gdn_conv, pf_gdn_l2norm vs pf_gdn_seed, pf_gdn_front), every byte of xb and of the
-// conv ring, at Ornith's heads (16 k / 32 v) and at Qwen3.8's (16 / 48: its one-card walk's pf_gdn_front_PL against
+// conv ring, at Qwen3.8's heads (16 / 48: its one-card walk's pf_gdn_front_PL against
 // pf_gdn_conv + pf_gdn_l2norm), C = 2048 / 37 / 1 at pos 0 and a pos past the ring's wrap.
 #include <cstdint>
 #include <cstdio>
@@ -74,7 +74,7 @@ Out run(Dev& d, const Shape& sh, bool front, uint32_t pos, uint32_t C, const std
 
 int main() {
   Dev d;
-  for (const Shape& sh : {Shape{16, 32, "pf_gdn_front_GK16V32"}, Shape{16, 48, "pf_gdn_front_PL"}}) {
+  for (const Shape& sh : {Shape{16, 48, "pf_gdn_front_PL"}}) {
     const std::vector<float> w = random_f32(size_t(sh.conv()) * 4, 3, 0.0f, 0.5f);
     const std::vector<uint16_t> ring0 = random_bf16(size_t(kRing) * sh.conv(), 7, -2.0f, 2.0f);
     for (uint32_t pos : {0u, 4093u})

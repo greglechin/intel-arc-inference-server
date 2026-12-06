@@ -33,33 +33,15 @@ constexpr size_t kBf16 = 2, kFp32 = 4;
 // MTP head's two concatenated pre-fc norms ([M][2 x hidden], capture.cc's X stride)
 // and SiLU(gate) x up ([M][intermediate]) - so it is the widest of them. On
 // Qwen3.8 the MLP is (17408 > 10240), which is the size it
-// has; Ornith's 512-wide shared expert is not, and 2 x 2048 is.
+// has.
 uint32_t x_width(const model::ModelDesc& d) { return std::max(d.intermediate, 2 * d.hidden); }
 // Prefill's `mixer_out` is the out_proj / o_proj input (GDN value dim, FA value
 // dim) AND, on the fused-SiLU path, the normed [C][hidden] rows (step.cc): 6144
-// on Qwen3.8 (both value dims), 4096 on Ornith.
+// on Qwen3.8 (both value dims).
 uint32_t mixer_width(const model::ModelDesc& d) {
   return std::max({d.gdn_value_dim(), d.fa_value_dim(), d.hidden});
 }
 
-// on a MoE model the table's GateUp / Down rows are the shared expert, which the
-// loader puts into the expert blocks (loader/moe_layout.h), not into a linear of its own:
-// nothing on the prefill walk runs them as a dense linear.
-bool moe_ffn_row(const model::ModelDesc& d, model::LinearId id) {
-  return d.is_moe() && (id == model::LinearId::GateUp || id == model::LinearId::Down);
-}
-// The widest K of a dense int4 linear the prefill walk runs - the L0 slab's rows: the MLP
-// intermediate (down's K) on a dense model; the widest of the four
-// mixer linears on a MoE model (Ornith: out_proj / o_proj's 4096).
-uint32_t slab_k(const model::ModelDesc& d) {
-  if (!d.is_moe()) return d.intermediate;
-  uint32_t k = 0;
-  for (uint32_t i = 0; i < static_cast<uint32_t>(model::LinearId::kCount); ++i) {
-    const model::FusedLinear& fl = d.linear(static_cast<model::LinearId>(i));
-    if (fl.kind == model::WeightKind::Int4 && !moe_ffn_row(d, fl.id)) k = std::max(k, fl.shape.K);
-  }
-  return k;
-}
 
 // attn_decode writes a running (m, l) pair plus the head accumulator for each
 // (q head, KV block, token); attn_reduce combines them.
@@ -183,12 +165,9 @@ PersistentSizes PersistentDims::stage_sizes(uint32_t max_len, const model::Model
 uint32_t DecodeScratchDims::rows(const model::ModelDesc& desc, bool mtp, KvCache kv, uint32_t seqs) {
   const bool qwen = desc.fa_q_heads == 24 && desc.fa_kv_heads == 4 && desc.gdn_layers == 48 &&
                     desc.gdn_k_heads == kernels::kRefGdnKHeads && desc.gdn_v_heads == kernels::kRefGdnVHeads;
-  // Ornith's 16 / 2 attention heads and 30 delta-net layers of 16 / 32 heads
-  const bool ornith = desc.fa_q_heads == 16 && desc.fa_kv_heads == 2 && desc.gdn_layers == 30 &&
-                      desc.gdn_k_heads == 16 && desc.gdn_v_heads == 32;
-  // the 16- and 32-row lists across sequences (Ornith's too)
-  if (mtp && seqs > 1 && (qwen || ornith)) return kWideRowsM;
-  return mtp && seqs == 1 && kv == KvCache::Bf16 && (qwen || ornith) ? kDeepM : kWideM;
+  // the 16- and 32-row lists across sequences
+  if (mtp && seqs > 1 && qwen) return kWideRowsM;
+  return mtp && seqs == 1 && kv == KvCache::Bf16 && qwen ? kDeepM : kWideM;
 }
 
 DecodeScratchSizes DecodeScratchDims::sizes(uint32_t /*max_len*/, const model::ModelDesc& desc, uint32_t rows) {
@@ -212,29 +191,7 @@ DecodeScratchSizes DecodeScratchDims::sizes(uint32_t /*max_len*/, const model::M
   s.attn_out = size_t{rows} * desc.fa_value_dim() * kBf16;
   s.logits = size_t{rows} * Q::kVocab * kFp32;
   s.argmax_part = size_t{rows} * kArgmaxGroups * 2 * kFp32;
-  s.moe = moe_scratch_layout(desc).total;
   return s;
-}
-
-MoeScratchLayout moe_scratch_layout(const model::ModelDesc& desc) {
-  MoeScratchLayout l;
-  if (!desc.is_moe()) return l;
-  const model::MoeDesc& m = desc.moe;
-  // rows for the wide lookup verify lists' 64 (Ornith one card); every list indexes its own rows from 0
-  const size_t kM = DecodeScratchDims::kDeepM;
-  l.layer_slots = desc.layers + 1;
-  l.logits_layer = kM * m.router_n() * kFp32;
-  l.route_layer = kM * kMoeRouteWords * sizeof(uint32_t);
-  l.logits_off = 0;
-  l.route_off = l.logits_off + l.layer_slots * l.logits_layer;
-  l.h_off = l.route_off + l.layer_slots * l.route_layer;
-  l.h = kM * m.slots() * m.expert_intermediate * kBf16;
-  l.dn_off = l.h_off + l.h;
-  l.dn = size_t{DecodeScratchDims::kWideRowsM} * m.slots() * desc.hidden * kBf16;
-  l.plan_off = l.dn_off + l.dn;
-  l.plan = size_t{kernels::moe_union_plan_words(DecodeScratchDims::kWideRowsM, m.top_k)} * sizeof(uint32_t);
-  l.total = l.plan_off + l.plan;
-  return l;
 }
 
 PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::ModelDesc& desc,
@@ -248,9 +205,8 @@ PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::Mod
   // S = 1, so the rectangle is [C][max int4 N] and not
   // [S][C][N] - the sole reason a 2048-row chunk fits at all.
   s.partials = size_t{kC} * max_int4_n(desc) * kFp32;
-  // Qwen3.8 on one card: the a||b's dense GEMM rows, fp32 [pad256(kC)][pf_route_slab_pitch(N)] (a MoE model writes
-  // them inside its MoE scratch).
-  s.ab_out = !desc.is_moe() && prefill_ab_on_gemm(desc)
+  // Qwen3.8 on one card: the a||b's dense GEMM rows, fp32 [pad256(kC)][pf_route_slab_pitch(N)].
+  s.ab_out = prefill_ab_on_gemm(desc)
                  ? size_t{kC + 255} / 256 * 256 * kernels::pf_route_slab_pitch(desc.shape(model::LinearId::AB).N) * kFp32
                  : size_t{kC} * desc.shape(model::LinearId::AB).N * kFp32;
   s.norm_sumsq = size_t{kNormGroups} * kC * kFp32;
@@ -274,15 +230,12 @@ PrefillScratchSizes PrefillScratchDims::sizes(uint32_t max_len, const model::Mod
   // The lazy buffers: the L0 slab [intermediate][1024] (one pf_gemm
   // slab of the widest K); the composed attention's S and P, [one GQA group][kC][max_len]
   // fp32 and bf16, and int8 attention's exact raw K/V widening for one layer.
-  s.slab = size_t{slab_k(desc)} * kernels::kPfSlabWidth * kBf16;
+  s.slab = size_t{desc.intermediate} * kernels::kPfSlabWidth * kBf16;
   s.pf_s = size_t{desc.fa_gqa()} * kC * max_len * kFp32;
   s.pf_p = size_t{desc.fa_gqa()} * kC * max_len * kBf16;
-  // The int8 flash path's widening is built at Qwen3.8's heads, a tensor-parallel card's 12 / 2 and
-  // Ornith's 16 / 2.
-  if ((desc.fa_q_heads == 24 && desc.fa_kv_heads == 4) || (desc.fa_q_heads == 12 && desc.fa_kv_heads == 2) ||
-      (desc.fa_q_heads == 16 && desc.fa_kv_heads == 2))
+  // The int8 flash path's widening is built at Qwen3.8's heads and a tensor-parallel card's 12 / 2.
+  if ((desc.fa_q_heads == 24 && desc.fa_kv_heads == 4) || (desc.fa_q_heads == 12 && desc.fa_kv_heads == 2))
     s.kv8_raw = size_t{max_len} * desc.fa_kv_n() * kBf16 * 2;
-  s.moe = moe_prefill_layout(desc, chunk_cap).total;   // 0 on a dense model
   return s;
 }
 
@@ -361,21 +314,18 @@ EngineSizes EngineDims::sizes(const model::ModelDesc& desc, KvCache kv, uint32_t
   if (debug_tap) s.tap = size_t{desc.layers} * desc.hidden * kBf16;
   // several sequences beside a drafter keep their committed rows pending (below), not in states.
   if (drafter && seqs == 1) s.df_slots = TapVerifyDims::gdn_spec_bytes(desc);
-  if ((mtp || drafter) && ((desc.hidden == 5120 && desc.gdn_layers == 48) || (desc.hidden == 2048 && desc.gdn_layers == 30)))
-    s.head_gate = 64;   // Qwen3.8 and Ornith
+  if ((mtp || drafter) && desc.hidden == 5120 && desc.gdn_layers == 48) s.head_gate = 64;   // Qwen3.8
   // One sequence with a proposer; several with the MTP head or a drafter, each its
   // own pending rows (a lone request's verify lists the one-slot engine's), no deep lists.
   if (!(mtp || drafter)) return s;
   // The shapes kernels::gdn_defer_built names (engine.cc holds the parities equal to the kernels').
   const bool qwen = desc.gdn_layers == 48 && desc.gdn_k_heads == kernels::kRefGdnKHeads &&
                     desc.gdn_v_heads == kernels::kRefGdnVHeads;
-  const bool ornith = desc.gdn_layers == 30 && desc.gdn_k_heads == 16 && desc.gdn_v_heads == 32;
   if (qwen) s.gdn_pend = size_t{seqs} * 2 * MtpDims::kGdnPendParity;
-  else if (ornith) s.gdn_pend = size_t{seqs} * 2 * MtpDims::kGdnPendParityOrnith;
   if (seqs != 1) return s;
-  if ((qwen || ornith) && mtp && kv == KvCache::Bf16) {   // Ornith's deep lists too
+  if (qwen && mtp && kv == KvCache::Bf16) {
     s.gdn_x = gdn_state_bytes(desc);
-    s.conv_x = size_t{desc.gdn_layers} * (qwen ? MtpDims::kGdnConvXLayer : MtpDims::kGdnConvXLayerOrnith);
+    s.conv_x = size_t{desc.gdn_layers} * MtpDims::kGdnConvXLayer;
   }
   return s;
 }
@@ -425,7 +375,7 @@ void check_prefill_chunk_cap(const model::ModelDesc& desc, uint32_t chunk_cap) {
     throw std::invalid_argument("prefill chunk cap " + std::to_string(chunk_cap) + " is neither " +
                                 std::to_string(PrefillScratchDims::kCDefault) + " nor " +
                                 std::to_string(PrefillScratchDims::kCMax));
-  (void)desc;   // every model takes either cap (a MoE model's sort has no chunk bound)
+  (void)desc;   // every model takes either cap
 }
 
 uint32_t prefill_chunk_cap_for(uint32_t chunk, const model::ModelDesc& desc) {
@@ -454,13 +404,8 @@ void set_default_prefill_chunk_cap(uint32_t cap) {
 }
 }  // namespace testing
 
-bool l0_int8_bf16_linear(const model::ModelDesc& desc, model::LinearId id) {
-  return desc.is_moe() && (id == model::LinearId::QkvZ || id == model::LinearId::OutProj ||
-                            id == model::LinearId::Qkv || id == model::LinearId::OProj);
-}
-
 Int8ScratchSizes int8_scratch_sizes(uint32_t max_k, uint32_t chunk_cap) {
-  // 2048 / 4096: the dense and MoE models' chunk caps; 8192 / 16384: Flash-Next's wide prompt-pass scratches
+  // 2048 / 4096: the one-card engine's chunk caps; 8192 / 16384: Flash-Next's wide prompt-pass scratches
   if (chunk_cap != 2048 && chunk_cap != 4096 && chunk_cap != 8192 && chunk_cap != 16384)
     throw std::invalid_argument("int8_scratch_sizes: chunk cap " + std::to_string(chunk_cap) +
                                 " is not 2048, 4096, 8192 or 16384");
@@ -480,89 +425,26 @@ size_t int8_scale_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t l
   for (const model::LayerDesc& ld : desc.layer_descs()) {
     if (ld.index < first || ld.index >= last) continue;
     for (const model::FusedLinear& fl : ld.linears)
-      if (fl.kind == model::WeightKind::Int4 && !moe_ffn_row(desc, fl.id) && !l0_int8_bf16_linear(desc, fl.id))
-        b += 2 * size_t{fl.shape.N} * kFp32;   // ws, 1/ws
+      if (fl.kind == model::WeightKind::Int4) b += 2 * size_t{fl.shape.N} * kFp32;   // ws, 1/ws
   }
-  return b;   // a MoE model: none (the W4A8 experts carry their own group scales)
+  return b;
 }
 
 uint32_t prefill_int8_max_k(const model::ModelDesc& desc) {
-  return int8_padded_k(desc.is_moe() ? desc.hidden : desc.intermediate);
+  return int8_padded_k(desc.intermediate);
 }
-
-// --- the MoE prefill scratch ------------------------------------------------
-
-uint32_t moe_prefill_tiles(const model::ModelDesc& desc, uint32_t C) {
-  if (!desc.is_moe()) return 0;
-  const uint32_t tm = kernels::pf_moe::kTileM;
-  return (C * desc.moe.top_k + desc.moe.experts * (tm - 1)) / tm + (C + tm - 1) / tm;
-}
-uint32_t moe_prefill_items(const model::ModelDesc& desc, uint32_t C) {
-  if (!desc.is_moe()) return 0;
-  const uint32_t mi = kernels::pf_moe::kItemM;
-  return (C * desc.moe.top_k + desc.moe.experts * (mi - 1)) / mi + (C + mi - 1) / mi;
-}
-
-namespace {
-size_t align256(size_t b) { return (b + 255) / 256 * 256; }
-}  // namespace
 
 bool prefill_ab_on_gemm(const model::ModelDesc& desc) {
-  return desc.is_moe() ||
-         (desc.gdn_k_heads == kernels::kRefGdnKHeads && desc.gdn_v_heads == kernels::kRefGdnVHeads);
+  return desc.gdn_k_heads == kernels::kRefGdnKHeads && desc.gdn_v_heads == kernels::kRefGdnVHeads;
 }
 
 size_t route_slab_bytes(const model::ModelDesc& desc, uint32_t first, uint32_t last) {
   if (!prefill_ab_on_gemm(desc)) return 0;
-  const size_t router =
-      desc.is_moe() ? size_t{desc.hidden} * kernels::pf_route_slab_pitch(desc.moe.router_n()) * kBf16 : 0;
   const size_t ab = size_t{desc.hidden} * kernels::pf_route_slab_pitch(desc.shape(model::LinearId::AB).N) * kBf16;
   size_t b = 0;
   for (const model::LayerDesc& L : desc.layer_descs())
-    if (L.index >= first && L.index < last) b += router + (L.kind == model::LayerKind::GDN ? ab : 0);
+    if (L.index >= first && L.index < last && L.kind == model::LayerKind::GDN) b += ab;
   return b;
-}
-
-size_t dense_slab_bytes(const model::ModelDesc& desc) {
-  if (!desc.is_moe()) return 0;
-  auto bytes = [&](model::LinearId id) { return size_t{desc.shape(id).K} * desc.shape(id).N * kBf16; };
-  return desc.gdn_layers * (bytes(model::LinearId::QkvZ) + bytes(model::LinearId::OutProj)) +
-         desc.fa_layers * (bytes(model::LinearId::Qkv) + bytes(model::LinearId::OProj));
-}
-
-MoePrefillLayout moe_prefill_layout(const model::ModelDesc& desc, uint32_t chunk_cap) {
-  MoePrefillLayout l;
-  if (!desc.is_moe()) return l;
-  const model::MoeDesc& m = desc.moe;
-  check_prefill_chunk_cap(desc, chunk_cap);   // the session's chunk cap, 2048 or 4096
-  const size_t kC = chunk_cap;
-  l.tmax = moe_prefill_tiles(desc, chunk_cap);
-  l.rows = l.tmax * kernels::pf_moe::kTileM;
-  size_t at = 0;
-  auto region = [&](size_t bytes) {
-    const size_t off = at;
-    at = align256(at + bytes);
-    return off;
-  };
-  l.route_layer = kC * kMoeRouteWords * sizeof(uint32_t);
-  l.route_off = region(size_t{desc.layers} * l.route_layer);
-  l.hdr_off = region(size_t{kernels::pf_moe::hdr_words(m.experts)} * sizeof(uint32_t));
-  l.tiles_off = region(size_t{l.tmax} * 2 * sizeof(uint32_t));
-  l.row_tok_off = region(size_t{l.rows} * sizeof(uint32_t));
-  l.pair_row_off = region(kC * m.top_k * sizeof(uint32_t));
-  l.h_off = region(size_t{l.rows} * m.expert_intermediate * kBf16);
-  l.xg_off = region(size_t{l.rows} * desc.hidden * kBf16);
-  l.cnt_off = region((kC + 63) / 64 * m.experts * sizeof(uint32_t));
-  l.ibound = moe_prefill_items(desc, chunk_cap);
-  l.items_off = region(size_t{l.ibound} * 4 * sizeof(uint32_t));
-  l.xsg_tok_off = region(kC * (desc.hidden / 64) * kFp32);
-  l.xsg_off = region(size_t{l.rows} * (desc.hidden / 64) * kFp32);
-  l.gemm_pitch = kernels::pf_route_slab_pitch(std::max(m.router_n(), desc.shape(model::LinearId::AB).N));
-  l.gemm_out_off = l.xg_off;
-  if ((kC + 255) / 256 * 256 * l.gemm_pitch * kFp32 > size_t{l.rows} * desc.hidden * kBf16)
-    throw std::logic_error("runtime::moe_prefill_layout: the router / a||b GEMM's rows overflow xg");
-  l.total = at;
-  return l;
 }
 
 }  // namespace runtime

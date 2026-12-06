@@ -127,15 +127,29 @@ A message with the OpenAI role `developer` (the newer name for `system`) reaches
 every model: the templates know `system`, `user`, `assistant` and `tool` only.
 
 A request's `chat_template_kwargs` reach the template through `chat::Template::render(..., kwargs)` for models
-whose `server::ChatFormat` reads them. Kolibri-1 reads them (including `reasoning_effort`); Qwen only takes
-`enable_thinking`. Ornith and Kolibri-1 have their own template tests, `template_ornith_test` and
-`template_kolibri_test`
+whose `server::ChatFormat` reads them (`b70-serve` picks the format from `config.json`'s `model_type`). Kolibri-1 reads
+`reasoning_effort`, `enable_thinking` and `preserve_thinking`; Inkling 2 Mini reads `reasoning_effort` (a name, or a
+number from 0 to 0.99); Qwen3.8 only takes `enable_thinking`. Kolibri-1 and Inkling have their own template
+tests, `template_kolibri_test` and `template_inkling2_test`.
+
+Qwen4-35B-A3B does not go through minja. Its release ships an encoder (`Qwen4ChatEncoder`), and `server/chat_qwen4.cc`
+follows it: the prompt is built in pieces, the format's own markers (`<|im_start|>`, `<think>`, `<tool_call>`, the
+tools text) encoded with the added tokens matched and message data (content, reasoning, tool schemas, a call's body)
+encoded as plain text, so a `<think>` or `<|im_end|>` a user writes stays text. Rendering the release's Jinja file
+gives the same text, but encoding that flat string matches the markers inside data and merges across piece borders
+(`"."` and `"\n\n"` become `".\n\n"`), so its ids differ. The request's `reasoning_effort` (`xhigh`, `high`, `low` or
+`off`; default `high`) is written as the first system turn, and `off` pre-fills `<think></think>`. It is read from
+`chat_template_kwargs.reasoning_effort`, else the top-level `reasoning_effort`; `enable_thinking: false` alone means
+`off`, and a contradicting pair is refused naming both. `chat_template_kwargs.preserve_thinking` (default true) set to
+false drops the reasoning of every assistant turn before the last user turn. The generation prompt ends in `<think>`
+with no newline.
 
 ### Tool calls
 
 Rendering tool definitions into the prompt is covered by the parity vectors. Parsing tool calls out of the model's
-output is server code, one parser per format in `src/server/toolcall*.cc`: Qwen's XML format (Qwen3.8, Ornith,
-Flash-Next) and Kolibri-1's hermes JSON inside `<tool_call>`
+output is server code, one parser per format in `src/server/toolcall*.cc`: Qwen's XML format (Qwen3.8,
+Flash-Next, Qwen4-35B-A3B), Kolibri-1's hermes JSON inside `<tool_call>` and Inkling's JSON call blocks (`NAME`, then
+`<|content_invoke_tool_json|>` and an object with `args`).
 
 ### Key order is part of the prompt
 

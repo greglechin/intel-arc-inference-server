@@ -4,12 +4,25 @@
 #include <unistd.h>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include "l0/error.h"
 
 namespace l0 {
 namespace {
 std::atomic<size_t> g_locked{0}, g_unlocked{0};
 std::atomic<bool> g_lock{false};
+
+// MemFree: memory no one uses, page cache excluded (0 when /proc/meminfo cannot be read).
+size_t free_bytes() {
+  std::FILE* f = std::fopen("/proc/meminfo", "r");
+  if (f == nullptr) return 0;
+  unsigned long long kb = 0;
+  char line[128];
+  while (std::fgets(line, sizeof line, f) != nullptr)
+    if (std::sscanf(line, "MemFree: %llu kB", &kb) == 1) break;
+  std::fclose(f);
+  return size_t(kb) << 10;
+}
 
 // HostLocked: `bytes` (rounded up to pages) of anonymous memory at `align`, mlock()ed, or null when mlock() is refused.
 void* locked_pages(size_t bytes, size_t align, size_t& mapped) {
@@ -23,12 +36,11 @@ void* locked_pages(size_t bytes, size_t align, size_t& mapped) {
   auto* p = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(lo) + align - 1) / align * align);
   if (p > lo) munmap(lo, size_t(p - lo));
   munmap(p + mapped, size_t(lo + align - p));
-  // Small pages: with MADV_HUGEPAGE every 2 MiB fault compacted memory first wherever free memory was short (a box
-  // whose RAM is page cache). On ai.lan (189 GiB, 94 available, vLLM beside it) the 32 GiB prefix cache took 282-379 s
-  // to lock that way and 14.3 s with small pages, and a prefix restore copied 1.47 GB to the card in 66.3 ms against
-  // 65.2 ms; elsewhere 1 GiB took 5.7 s with 838 compaction stalls (half the faults fell back to small pages anyway)
-  // against 1.1 s.
-  madvise(p, mapped, MADV_NOHUGEPAGE);
+  // 2 MiB pages only when free memory (not page cache) holds the whole range: then they are there for the taking (32 GiB
+  // locked in 3.0 s against 8.3 s on small pages). Short of it every 2 MiB fault compacts memory first - 282 s against
+  // 14 s on small pages on a box whose RAM was mostly page cache - while the prefix restore that reads it runs the same
+  // on either (66.3 ms against 65.2 ms for 1.47 GB).
+  if (free_bytes() >= mapped) madvise(p, mapped, MADV_HUGEPAGE);
   if (mlock(p, mapped) != 0) {
     munmap(p, mapped);
     return nullptr;

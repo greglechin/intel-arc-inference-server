@@ -244,7 +244,7 @@ void check_schedule() {
 }
 
 void check_link() {
-  for (const model::ModelDesc* d : {&model::qwen38(), &model::ornith()}) {
+  for (const model::ModelDesc* d : {&model::qwen38()}) {
     const runtime::PpPfLinkLayout l = runtime::pp_prefill_link_layout(*d, runtime::PrefillScratchDims::kCDefault);
     const runtime::PrefillScratchSizes s = runtime::PrefillScratchDims::sizes(16384, *d, runtime::PrefillScratchDims::kCDefault);
     CHECK_EQ(l.resid_bytes, s.resid);
@@ -293,7 +293,7 @@ void check_plan() {
     for (uint32_t i = 0; i < 2; ++i)
       CHECK_EQ(kv8.dev[i].prefill_scratch - bf.dev[i].prefill_scratch, size_t{536870912});
   }
-  for (const model::ModelDesc* d : {&model::qwen38(), &model::ornith()})
+  for (const model::ModelDesc* d : {&model::qwen38()})
     for (PrefillBackend b : {PrefillBackend::L0, PrefillBackend::L0Int8})
       for (uint32_t len : {16384u, 131072u}) {
         const runtime::PpWeights w = runtime::pp_weights(*d, WeightKind::Int8);
@@ -308,7 +308,9 @@ void check_plan() {
           CHECK_EQ(pf.dev[i].kv, dec.dev[i].kv);
           // A MoE model's router / a||b slabs are per layer: a device keeps its own layers' only.
           const size_t others = runtime::route_slab_bytes(*d, i == 0 ? s : 0, i == 0 ? d->layers : s);
-          CHECK_EQ(pf.dev[i].prefill_scratch, one.prefill_scratch - others);
+          // One card's ending runs keep their normed head rows (Engine::prefill_runs, no MTP head); pp has no runs.
+          const size_t runs = runtime::engine_prefill_sizes(*d, runtime::PrefillScratchDims::kCDefault, false, 0).head_rows;
+          CHECK_EQ(pf.dev[i].prefill_scratch, one.prefill_scratch - others - runs);
           CHECK_EQ(pf.dev[i].decode_state, dec.dev[i].decode_state + runtime::pp_prefill_link_bytes(*d, i, runtime::PrefillScratchDims::kCDefault));
           CHECK_EQ(pf.dev[i].prefill_link, runtime::pp_prefill_link_bytes(*d, i, runtime::PrefillScratchDims::kCDefault));
           CHECK_EQ(dec.dev[i].prefill_scratch + dec.dev[i].int8 + dec.dev[i].prefill_link, size_t{0});
@@ -323,8 +325,6 @@ void check_plan() {
       }
   CHECK_EQ(runtime::int8_scale_bytes(model::qwen38()),
            runtime::int8_scale_bytes(model::qwen38(), 0, 29) + runtime::int8_scale_bytes(model::qwen38(), 29, 64));
-  CHECK_EQ(runtime::int8_scale_bytes(model::ornith()),
-           runtime::int8_scale_bytes(model::ornith(), 0, 20) + runtime::int8_scale_bytes(model::ornith(), 20, 40));
   const runtime::PpWeights w = runtime::pp_weights(model::qwen38(), WeightKind::Bf16);
   // b70-decode's prefill runs: auto split and length with the prefill planned (the bf16 head,
   // the default l0-int8 backend) - derived, printed for the report.

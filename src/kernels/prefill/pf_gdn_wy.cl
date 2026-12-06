@@ -60,7 +60,7 @@
 
 // Unset GDN_K_HEADS / GDN_V_HEADS (every Qwen3.8 and Agnes command line) these are
 // Qwen3.8's, token for token; -DGDN_K_HEADS / -DGDN_V_HEADS give another
-// model's (Ornith 16 / 32: conv rows 8192, 2 v-heads per k-head), named `_GK<k>V<v>`.
+// model's (16 / 32: conv rows 8192, 2 v-heads per k-head), named `_GK<k>V<v>`.
 #ifndef GDN_V_HEADS
 #define HEADS 48
 #define DIM 128

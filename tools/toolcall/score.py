@@ -8,7 +8,7 @@ each candidate's first call - its name and raw argument strings - with the refer
 Validity: every first call is also checked against the scenario's
 files - tests/golden/toolcall/tree.json, the repository the 36 conversations were made from (its file
 list and the full text of the six files they read; revision in the file, the one whose lines every
-prompt's read results show; Ornith's, Agnes's and Flash-Next's sets re-render the same
+prompt's read results show; Agnes's and Flash-Next's sets re-render the same
 conversations, and so does Inkling 2 Mini's). Not for `--format hermes`: Kolibri-1's German set was made from a later tree. A call is
 'invalid' when it does not parse ('incomplete') or when its
 arguments would not work there:
@@ -25,7 +25,7 @@ against the reference, not a failure. An invalid call never counts as a match. -
 exit 1 when a candidate has fewer than N matches or any invalid call.
 
 Call syntaxes:
-  Qwen XML (Qwen3.8, Ornith): <tool_call>\\n<function=NAME>\\n<parameter=K>\\nV\\n</parameter>
+  Qwen XML (Qwen3.8, Flash-Next): <tool_call>\\n<function=NAME>\\n<parameter=K>\\nV\\n</parameter>
       ...</function>\\n</tool_call>; the first <tool_call> block wins.
   hermes (Kolibri-1; `--format hermes`: its tags are Qwen's, so it is never detected):
       <tool_call>\n{"name": NAME, "arguments": {...}}\n</tool_call> - the body JSON ("arguments"

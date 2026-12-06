@@ -80,8 +80,6 @@ static_assert(offsetof(Control, gdn_live) == kernels::ctrl_index::kGdnLive * 4, 
 static_assert(offsetof(Control, gdn_pend) == kernels::ctrl_index::kGdnPend * 4, "CTRL_PEND moved");
 // CTRL_DSTAT=28 in src/kernels/CMakeLists.txt's draft_prob lines.
 static_assert(offsetof(Control, draft_stat) == kernels::ctrl_index::kDraftStat * 4, "CTRL_DSTAT moved");
-// the MoE route row - buffer_sizes.h sizes it, moe.cl (RW) writes it.
-static_assert(kMoeRouteWords == kernels::moe_route::kWords, "the MoE route row's width moved");
 // The row table as the BATCH_ROWS builds index it (BROW_DEFINES, src/kernels/CMakeLists.txt) - the
 // host mirror kernels::batch_row against runtime::BatchRow.
 static_assert(kBatchRowWords == kernels::batch_row::kWords, "BROW_WORDS moved");
@@ -139,7 +137,7 @@ constexpr uint32_t kGdnStateChunks = Qwen35::kGdnHeadDim / 32;
 // from the same descriptor rather than shared, and `check_sizes()` below asserts
 // stride x layers == allocation size - so a divergence is a throw at capture,
 // not a wrong KV slot at token 300. The layer COUNTS are the model descriptor's
-// (48 / 16 on Qwen3.8, 30 / 10 on Ornith); so are the widths.
+// (48 / 16 on Qwen3.8); so are the widths.
 
 uint8_t* at(const l0::Mem& m, size_t byte_off) {
   return static_cast<uint8_t*>(m.ptr()) + byte_off;
@@ -336,7 +334,7 @@ class Capture {
       layer_ = head_layer();
       draft();
       if (prob_) draft_prob();
-      // 21 launches with a dense head, 22 with a MoE head (draft_launches). The head's own
+      // 21 launches (draft_launches). The head's own
       // descriptor under TP (tp.cl's two argmax stages replace argmax.cl's one for one). 2 more with
       // the probability.
       const size_t want = draft_launches(hd()) + (prob_ ? 2 : 0);
@@ -433,18 +431,18 @@ class Capture {
     require(mode_ != Mode::Rows || step_.kernel_count == rows_launches(d_, mtp_ != nullptr, kCapM) + split_launches_,
             "the row list has " + std::to_string(step_.kernel_count) + " launches, not rows_launches()'s " +
                 std::to_string(rows_launches(d_, mtp_ != nullptr, kCapM)) + " (+ " + std::to_string(split_launches_) +
-                " for the attention's halves and the MoE union's combine)");
+                " for the attention's halves)");
 
     require(gdn == d_.gdn_layers && fa == d_.fa_layers,
             "layer kind counts are not the descriptor's " + std::to_string(d_.gdn_layers) +
                 " GDN / " + std::to_string(d_.fa_layers) + " FA");
     // The plain list's length is a property of the model (decode_launches): 774 on
-    // Qwen3.8, 526 on Ornith. A walk that grew or lost a launch throws here.
+    // Qwen3.8. A walk that grew or lost a launch throws here.
     require(mode_ != Mode::Plain || step_.kernel_count == decode_launches(d_),
             "the decode list has " + std::to_string(step_.kernel_count) + " launches, not the " +
                 std::to_string(decode_launches(d_)) + " decode_launches() gives " + d_.name);
     // the verify list is the decode list at M rows plus the head's KV fill
-    // (verify_launches): Qwen3.8 782, Ornith 534, at every M.
+    // (verify_launches): Qwen3.8 782, at every M.
     // a deep list's delta-net step is kCapM / 16 links a layer; its bf16 GEMVs run in row chunks.
     const size_t links = (deep() ? (kCapM / 16 - 1) * size_t(d_.gdn_layers) : 0) + split_launches_ + cand_launches_;
     require(mode_ != Mode::Verify || step_.kernel_count == verify_launches(d_) + links,
@@ -573,29 +571,13 @@ class Capture {
     require(d_.shape(LinearId::Qkv).S == 2,
             "qkv is no longer S=2, but attn.cl (QKV_S) bakes a 2-slice sum into every "
             "partials load");
-    // a MoE model's block - its weights (one MoeLayer per layer), its scratch
-    // (runtime::moe_scratch_layout), and the attention it is built for. the
-    // verify and draft lists exist for it too (check_mtp holds the head to its form).
-    if (d_.is_moe()) {
-      require(m_.moe.size() == n_layers_,
-              "the loaded model has " + std::to_string(m_.moe.size()) + " MoE layers, not " +
-                  std::to_string(n_layers_));
-      require(b_.moe != nullptr && b_.moe->size() >= moe_scratch_layout(d_).total,
-              "the decode scratch has no MoE region of moe_scratch_layout()'s size");
-    }
   }
 
   // what the MTP walks need of the head and its buffers.
   void check_mtp() {
     require(mtp_ != nullptr && m_.mtp != nullptr, "an MTP list needs the loaded head and MtpBuffers");
-    // the head's FFN in the descriptor's form - a dense head's two bf16 linears,
-    // or a MoE head's layer (its route row is the MoE scratch's last layer slot).
-    require(hd().mtp_head_moe() ? m_.mtp->moe != nullptr && !m_.mtp->gate_up
-                                : m_.mtp->gate_up != nullptr && m_.mtp->down != nullptr && !m_.mtp->moe,
-            std::string("the loaded MTP head's FFN is not ") +
-                (hd().mtp_head_moe() ? "the MoE layer" : "the dense MLP") + " " + hd().name + " has");
-    require(!hd().mtp_head_moe() || moe_scratch_layout(d_).layer_slots == d_.layers + 1,
-            "the MoE scratch has no layer slot for the MTP head's MoE layer");
+    // the head's FFN: its two bf16 linears.
+    require(m_.mtp->gate_up != nullptr && m_.mtp->down != nullptr, "the loaded MTP head has no dense MLP");
     require(mtp_->max_len == b_.max_len, "MtpBuffers max_len != buffers max_len");
     // a buffer with more slots (probe_mtp_steps' M = 5..8 lists) takes up to
     // `slots` rows; every engine's buffers have kSlots.
@@ -613,8 +595,7 @@ class Capture {
     require((mode_ != Mode::Draft && mode_ != Mode::StageDraft) ||
                 (kCapM == 1 && draft_i_ < MtpBuffers::kMaxK),
             "a draft list is M = 1 with draft index < kMaxK");
-    // a row draft list - its table, Control, rows and logits; the main cache's form. a MoE
-    // head too (Ornith's: moe.cl routes each row on its own, the head's route rows its layer slot's M rows).
+    // a row draft list - its table, Control, rows and logits; the main cache's form.
     require(!draft_rows() ||
                 (dr_ != nullptr && dr_->hctl && dr_->head_rows && dr_->dh && dr_->logits &&
                  stage_ == nullptr),
@@ -693,8 +674,7 @@ class Capture {
       k.arg_ptr(3, vv);
       k.arg_ptr(4, b_.attn_part.ptr());
       if (sb_.pages) k.arg_ptr(5, sb_.pages);
-      // the deep lists' row chunks of 16, a block's chunks side by side (grid dimension 0); Ornith's
-      // wide lists' chunks of 8, its 16-row list too
+      // the deep lists' row chunks of 16, a block's chunks side by side (grid dimension 0)
       const uint32_t chunk = kernels::attn_verify_chunk_rows(ad.fa_q_heads, ad.fa_kv_heads);
       if (vattn_ == VerifyAttn::Dpas && kCapM > chunk)
         launch(k, kCapM / chunk, ad.fa_kv_heads, T);
@@ -729,12 +709,11 @@ class Capture {
       require(br_->taps->size() >= size_t(kCapM) * br_->tap_layers.size() * d_.hidden * kBf16,
               "the rows' tap buffer is smaller than [M][taps][hidden] bf16");
     }
-    // the 16- and 32-row lists - the deferred delta-net rows (gdn_step.cl WIDE_ROWS), Qwen3.8's and
-    // Ornith's shapes.
+    // the 16- and 32-row lists - the deferred delta-net rows (gdn_step.cl WIDE_ROWS), Qwen3.8's shapes.
     require(kCapM <= DecodeScratchDims::kM ||
                 (br_->pend && kernels::gdn_defer_built(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads)),
             "a row list past " + std::to_string(DecodeScratchDims::kM) +
-                " rows needs the deferred delta-net rows (Qwen3.8's and Ornith's shapes)");
+                " rows needs the deferred delta-net rows (Qwen3.8's shapes)");
     if (!mtp_) return;
     // The head's KV fill: its buffers in the main cache's form and length, its table and Control, the gather.
     require(m_.mtp != nullptr, "a row list with the head needs the loaded MTP head");
@@ -763,7 +742,7 @@ class Capture {
                                                                  : nullptr;
     if (pend) {
       require(kernels::gdn_defer_built(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads),
-              "gdn_step_defer_M<M> is built at Qwen3.8's and Ornith's GDN shapes only");
+              "gdn_step_defer_M<M> is built at Qwen3.8's GDN shapes only");
       const size_t pend_layer = kernels::gdn_pend_layer_bytes(d_.gdn_k_heads, d_.gdn_v_heads);
       if (deep()) {
         // gdn_step.cl, ROW0: kCapM / 16 links of the 16-row build, link r0 bound at the list's row r0 of the
@@ -915,7 +894,7 @@ class Capture {
   // Decode attention v2's row build (bf16 or its kv8 twin): the layer's whole cache, each group at its slot's base.
   // where a work-group's SLM at the list's rows - attn_v2.cl's qpack [M x GQA][256] fp32 and sc_x
   // [2][M x GQA][16] fp32 - passes 64 KB, two work-groups no longer share an Xe core's 128 KB and the launch runs in
-  // two waves (Ornith's 8 rows: 72 KB, 5.75 ms against 2.30 at 6 rows, depth 4096): the rows go as two launches of half
+  // two waves (8 rows at a GQA group of 8: 72 KB, 5.75 ms against 2.30 at 6 rows, depth 4096): the rows go as two launches of half
   // the rows each, the row table, q, gate and output at the half's first row and its partials after the first half's.
   // A row's walk does not depend on the rows beside it (header, BATCH_ROWS), so every row keeps its bits.
   // the 16- and 32-row lists in groups of 8 rows for the reduce, their attention one launch of
@@ -1307,7 +1286,7 @@ class Capture {
   // intermediate at M = 1. Checked, not assumed; the head's lm_head is the card's int8 vocabulary half.
   void check_tp_head() {
     const model::ModelDesc& h = hd();
-    require(tp_->head != nullptr && h.hidden == d_.hidden && !h.mtp_head_moe(),
+    require(tp_->head != nullptr && h.hidden == d_.hidden,
             "a TP card's head lists need the head's descriptor at the card's hidden (a dense head, no draft "
             "vocabulary)");
     const size_t M = kCapM, qv = size_t(h.fa_value_dim());
@@ -1526,118 +1505,6 @@ class Capture {
     gemv(layer, LinearId::Down, b_.x.ptr());
   }
 
-  // The layer's feed-forward half: the dense MLP, or the MoE block.
-  void ffn(uint32_t layer, uint32_t mixer_s) {
-    if (d_.is_moe())
-      moe(layer, mixer_s);
-    else
-      mlp(layer, mixer_s);
-  }
-
-  // the mixture-of-experts block - the post norm
-  // pair and FOUR launches, the expert ids produced and consumed on the device:
-  //
-  //   gemv_bf16(router, x, logits_l)                gemv_bf16.cl, router || shared gate,
-  //                                                 N = router_n (272), {16, 16}
-  //   moe_route(logits_l, route_l)                  moe.cl, grid (1, M), WG experts
-  //   moe_gate_up(route_l, x, gate_up, h)           moe.cl, grid (slots x 2I/64, M), WG 256
-  //   moe_down(route_l, h, down, resid)             moe.cl, grid (hidden / 16, M), WG 288
-  //
-  // `logits_l` / `route_l` are this layer's slices of the MoE scratch
-  // (moe_scratch_layout), so every layer's routing survives the step for R2's gate;
-  // `h` is one region every layer reuses (in-order list). moe_down folds the block's
-  // output into `resid` itself, so the next fold is SP0 (ModelDesc::ffn_fold_s). The
-  // shared expert is slot top_k, its weights the last block of `gate_up` / `down`.
-  void moe(uint32_t layer, uint32_t mixer_s) {
-    res_norm(mixer_s, at(small_of(layer).norms, sl_.norms_off_post));
-    moe_block(m_.moe.at(layer - small_base_), layer);
-  }
-
-  // The block's four launches on `x` (normed) into `resid`, for the weights `w` and the
-  // MoE scratch's layer slot `slot` - a main layer's index, or `layers` for
-  // the MTP head's MoE layer, which runs exactly these binaries (moe_scratch_layout's
-  // last slot; its route row survives the draft for the M1 diagnostics).
-  void moe_block(const loader::MoeLayer& w, uint32_t slot) {
-    const model::MoeDesc& md = d_.moe;
-    const MoeScratchLayout ml = moe_scratch_layout(d_);
-    require(slot < ml.layer_slots, "the MoE scratch has no layer slot " + std::to_string(slot));
-    void* lg = at(*b_.moe, ml.logits_at(slot));
-    void* rt = at(*b_.moe, ml.route_at(slot));
-    void* h = at(*b_.moe, ml.h_off);
-    require(w.router.shape.N == md.router_n() && w.router.shape.K == d_.hidden,
-            "the MoE router weight is not [router_n][hidden]");
-    head_gemv(w.router, b_.x.ptr(), lg);   // gemv_bf16; the [M][router_n] fp32 logits
-    // the wide row lists' union read (BatchRowsBind::moe_union) - `_U`'s route, its plan (each expert's rows),
-    // the experts' items each a work-group over its rows, and the per-row combine (moe_finish): two launches more.
-    // the MTP verify list's 4 rows too - on the DPAS an expert's rows cost one decode of its codes (Ornith,
-    // 4k: verify(4) 10.98 -> 10.52 ms; at 2 / 3 rows the plan and the combine cost what the shared reads save).
-    const bool uni = (mode_ == Mode::Rows && kCapM > DecodeScratchDims::kM && br_->moe_union) ||
-                     (mode_ == Mode::Verify && kCapM == 4);
-    const std::string v =
-        kernels::moe_variant(kCapM, md.experts, md.top_k, d_.hidden, md.expert_intermediate) + (uni ? "_U" : "");
-    {
-      l0::Kernel& k = kernel(v, "moe_route", md.experts);
-      k.arg_ptr(0, lg);
-      k.arg_ptr(1, rt);
-      launch(k, 1, kCapM);
-    }
-    if (uni) {
-      require(kCapM <= DecodeScratchDims::kWideRowsM && ml.dn != 0, "the MoE union read is built at 16 and 32 rows");
-      void* dn = at(*b_.moe, ml.dn_off);
-      void* plan = at(*b_.moe, ml.plan_off);
-      const uint32_t items = kernels::moe_union_items(kCapM, md.top_k);
-      {
-        l0::Kernel& k = kernel(v, "moe_union_plan", md.experts);
-        k.arg_ptr(0, ctrl());
-        k.arg_ptr(1, rt);
-        k.arg_ptr(2, plan);
-        launch(k, 1);
-      }
-      {
-        l0::Kernel& k = kernel(v, "moe_gate_up_union", kernels::moe_gate_up_wg());
-        k.arg_ptr(0, plan);
-        k.arg_ptr(1, b_.x.ptr());
-        k.arg_ptr(2, w.gate_up.ptr());
-        k.arg_ptr(3, h);
-        launch(k, items * (kernels::moe_gate_up_groups(md.top_k, md.expert_intermediate) / md.slots()));
-      }
-      {
-        l0::Kernel& k = kernel(v, "moe_down_union", 16 * kernels::kMoeUnionTiles * kernels::kMoeDnKs);
-        k.arg_ptr(0, plan);
-        k.arg_ptr(1, h);
-        k.arg_ptr(2, w.down.ptr());
-        k.arg_ptr(3, dn);
-        launch(k, items * (d_.hidden / 16 / kernels::kMoeUnionTiles));
-      }
-      {
-        l0::Kernel& k = kernel(v, "moe_finish", 16);
-        k.arg_ptr(0, ctrl());
-        k.arg_ptr(1, rt);
-        k.arg_ptr(2, dn);
-        k.arg_ptr(3, b_.resid.ptr());
-        launch(k, d_.hidden / 16, kCapM);
-      }
-      split_launches_ += 2;
-      return;
-    }
-    {
-      l0::Kernel& k = kernel(v, "moe_gate_up", kernels::moe_gate_up_wg());
-      k.arg_ptr(0, rt);
-      k.arg_ptr(1, b_.x.ptr());
-      k.arg_ptr(2, w.gate_up.ptr());
-      k.arg_ptr(3, h);
-      launch(k, kernels::moe_gate_up_groups(md.top_k, md.expert_intermediate), kCapM);
-    }
-    {
-      l0::Kernel& k = kernel(v, "moe_down", kernels::moe_down_wg(md.top_k));
-      k.arg_ptr(0, rt);
-      k.arg_ptr(1, h);
-      k.arg_ptr(2, w.down.ptr());
-      k.arg_ptr(3, b_.resid.ptr());
-      launch(k, d_.hidden / 16, kCapM);
-    }
-  }
-
   // A gated-delta-net layer (48 of 64 on Qwen3.8): 10 kernels.
   void gdn_layer(uint32_t layer, uint32_t g) {
     // Layer 0 leads the whole step, so there are no previous partials to fold
@@ -1648,8 +1515,7 @@ class Capture {
     tap_copy(layer);   // layer - 1's output, when a drafter taps it
     gemv(layer, LinearId::QkvZ, b_.x.ptr());
     // a||b in the checkpoint's form (ModelDesc::ab): bf16 through gemv_bf16
-    // ({16, 16}), or - when the checkpoint quantised in_proj_a / in_proj_b, as the published
-    // Ornith int4 export does - int4 g64 through gemv.cl at S 1. Either writes fp32 [M][128]
+    // ({16, 16}), or - when the checkpoint quantised in_proj_a / in_proj_b - int4 g64 through gemv.cl at S 1. Either writes fp32 [M][128]
     // straight at ab_out (gemv.cl's out[(s*M + m)*N + n] at s = 0), the layout gdn_step
     // reads at AB_STRIDE; one launch either way, so every launch count is unchanged.
     if (m_.linears.at({layer, LinearId::AB}).kind == model::WeightKind::Int4) {
@@ -1673,7 +1539,7 @@ class Capture {
       launch(k, d_.gdn_v_heads, kCapM);
     }
     gemv(layer, LinearId::OutProj, b_.x.ptr());
-    ffn(layer, d_.shape(LinearId::OutProj).S);
+    mlp(layer, d_.shape(LinearId::OutProj).S);
   }
 
   // A full-attention layer (16 of 64 on Qwen3.8): 10 kernels.
@@ -1736,7 +1602,7 @@ class Capture {
     // attn_reduce writes bf16 [M][6144] into `attn_out`, which is exactly this
     // GEMV's K.
     gemv(layer, LinearId::OProj, b_.attn_out.ptr());
-    ffn(layer, d_.shape(LinearId::OProj).S);
+    mlp(layer, d_.shape(LinearId::OProj).S);
   }
 
   // The token boundary: fold layer 63's MLP into the residual stream under the
@@ -2180,7 +2046,6 @@ class Capture {
   // The draft list: the whole head at M = 1 on (hctl.cur_token[0], dh) at hctl.pos,
   // its post-mtp.norm hidden back into dh (the chain's next `h`), its logits into
   // MtpBuffers::logits row draft_i_, the argmax into hctl. 21 launches and one copy.
-  // A MoE head uses a four-launch FFN in place of gate||up, SiLU, down, for 22 launches.
   void draft() {
     const loader::MtpHead& h = *m_.mtp;
     const model::ModelDesc& hd_ = hd();   // the head's own shapes under TP
@@ -2193,30 +2058,19 @@ class Capture {
     const std::string fin = kernels::prep_norm_finish_variant(kCapM, H, G, G);
     fold_norm(fold1, fin, b_.partials.ptr(), b_.resid.ptr(), at(h.norms, loader::mtp_norm_off(hd_, loader::kMtpNormPost)),
               b_.x.ptr());
-    if (h.moe) {
-      // a MoE head's FFN is the main layers' block (moe.cl at M = 1) on the
-      // head's weights and the MoE scratch's last layer slot. moe_down folds the block
-      // into the head's residual itself, so the final norm folds nothing (SP0) - 24
-      // launches in all, one more than the dense head's 23.
-      moe_block(*h.moe, d_.layers);
-      fold_norm(kernels::prep_res_fold_variant(kCapM, H, 0, G), fin, b_.partials.ptr(),
-                b_.resid.ptr(), at(h.norms, loader::mtp_norm_off(hd_, loader::kMtpNormFinal)),
-                b_.x.ptr());
-    } else {
-      head_gemv(*h.gate_up, b_.x.ptr(), b_.partials.ptr());
-      {
-        // The HEAD's intermediate (its down linear's K): 17408 on Qwen3.8.
-        const uint32_t head_i = h.down->shape.K;
-        l0::Kernel& k =
-            kernel(kernels::prep_silu_mul_s1_variant(kCapM, head_i), "prep_silu_mul", kWgSilu);
-        k.arg_ptr(0, b_.partials.ptr());
-        k.arg_ptr(1, b_.x.ptr());
-        launch(k, (head_i + kSiluChunk - 1) / kSiluChunk, kCapM);
-      }
-      head_gemv(*h.down, b_.x.ptr(), b_.partials.ptr());
-      fold_norm(fold1, fin, b_.partials.ptr(), b_.resid.ptr(), at(h.norms, loader::mtp_norm_off(hd_, loader::kMtpNormFinal)),
-                b_.x.ptr());
+    head_gemv(*h.gate_up, b_.x.ptr(), b_.partials.ptr());
+    {
+      // The HEAD's intermediate (its down linear's K): 17408 on Qwen3.8.
+      const uint32_t head_i = h.down->shape.K;
+      l0::Kernel& k =
+          kernel(kernels::prep_silu_mul_s1_variant(kCapM, head_i), "prep_silu_mul", kWgSilu);
+      k.arg_ptr(0, b_.partials.ptr());
+      k.arg_ptr(1, b_.x.ptr());
+      launch(k, (head_i + kSiluChunk - 1) / kSiluChunk, kCapM);
     }
+    head_gemv(*h.down, b_.x.ptr(), b_.partials.ptr());
+    fold_norm(fold1, fin, b_.partials.ptr(), b_.resid.ptr(), at(h.norms, loader::mtp_norm_off(hd_, loader::kMtpNormFinal)),
+              b_.x.ptr());
     step_.list.copy(dh, b_.x.ptr(), size_t(H) * kBf16 * kCapM);
     float* logits = draft_rows() ? static_cast<float*>(dr_->logits)
                                              : mtp_->logits.as<float>() + size_t(draft_i_) * Qwen35::kVocab;
@@ -2340,7 +2194,7 @@ class Capture {
   int layer_ = kBoundary;
   std::string pending_entry_, pending_variant_;
   // a stage walk's range and link (null otherwise), the layer m_.layer_small[0]
-  // and m_.moe[0] hold, the layer counts the buffers and the model were built for (the
+  // holds, the layer counts the buffers and the model were built for (the
   // descriptor's on every single-card walk), and the one-shot "skip this fold" flag.
   const PpStage* stage_ = nullptr;
   const StageLink* link_ = nullptr;
@@ -2409,7 +2263,7 @@ CapturedStep build_tp_draft(l0::Context& ctx, const loader::LoadedModel& m, Deco
 }
 
 size_t decode_launches(const model::ModelDesc& d) {
-  return 1 + size_t(d.layers) * (d.is_moe() ? 13 : 12) + 5;
+  return 1 + size_t(d.layers) * 12 + 5;
 }
 
 // the head's KV fill (head_front: embed, the pre-fc norms' fold and finish (both norms in one
@@ -2423,10 +2277,10 @@ size_t rows_launches(const model::ModelDesc& d, bool head, uint32_t M) {
 }
 
 // head_front 8, the attention pair 2, o 1, the post norm pair 2, the FFN (gate||up,
-// SiLU, down: 3; a MoE head's router, route, gate||up, down: 4), the final norm pair 2,
+// SiLU, down: 3), the final norm pair 2,
 // lm_head and the two argmax stages 3.
-size_t draft_launches(const model::ModelDesc& d) {
-  return 8 + 2 + 1 + 2 + (d.mtp_head_moe() ? 4 : 3) + 2 + 3;
+size_t draft_launches(const model::ModelDesc&) {
+  return 8 + 2 + 1 + 2 + 3 + 2 + 3;
 }
 
 ProfileEvents::ProfileEvents(l0::Context& ctx) : pool(ctx, kProfileCapacity) {

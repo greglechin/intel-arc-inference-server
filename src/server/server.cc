@@ -41,15 +41,6 @@ double steady_seconds() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Usage's prompt_ms and predicted_ms (openai.h) from one request's steady-clock readings: `work` is when its own work
-// began and `queued` the seconds of it spent waiting behind other requests; `first` is the first generated id (0: none
-// came, the request ended in its prompt pass) and `end` the last.
-void set_timings(Usage& u, double work, double queued, double first, double end) {
-  if (first == 0) first = end;
-  u.prompt_ms = 1e3 * (first - work - queued);
-  u.predicted_ms = 1e3 * (end - first);
-}
-
 // The disk tier's settings while the prefix cache is on and a directory was named; null otherwise.
 const DiskConfig* disk_of(const Options& o) {
   return o.prefix_disk.dir.empty() || o.prefix_cache_bytes == 0 ? nullptr : &o.prefix_disk;
@@ -85,6 +76,7 @@ constexpr auto kClientPoll = std::chrono::milliseconds(200);
 constexpr const char* kChatRoute = "/v1/chat/completions";
 constexpr const char* kCompletionsRoute = "/v1/completions";
 constexpr const char* kModelsRoute = "/v1/models";
+constexpr const char* kModelRoute = R"(/v1/models/(.+))";   // one model by id (ids may hold a slash)
 constexpr const char* kTokenizeRoute = "/tokenize";
 constexpr const char* kDetokenizeRoute = "/detokenize";
 constexpr const char* kHealthRoute = "/health";
@@ -137,6 +129,7 @@ LoadingListener::LoadingListener(const Options& opts) : impl_(std::make_unique<I
   impl_->svr.Post(kReconfigureRoute, loading);
   impl_->svr.Post(kResetRoute, loading);
   impl_->svr.Get(kModelsRoute, loading);
+  impl_->svr.Get(kModelRoute, loading);
   impl_->svr.Get(kHealthRoute, [](const httplib::Request&, httplib::Response& response) {
     response.status = 503;
     response.set_content(R"({"status":"loading"})", "application/json");
@@ -244,6 +237,17 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   impl_->svr.Get(kModelsRoute, [this](const httplib::Request&, httplib::Response& response) {
     const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
     response.set_content(models_body(opts_.served_model, impl_->created, max_len), "application/json");
+  });
+  impl_->svr.Get(kModelRoute, [this](const httplib::Request& request, httplib::Response& response) {
+    if (request.matches[1] != opts_.served_model) {
+      response.status = 404;
+      response.set_content(error_body("The model '" + std::string(request.matches[1]) + "' does not exist",
+                                      "invalid_request_error"),
+                           "application/json");
+      return;
+    }
+    const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
+    response.set_content(model_body(opts_.served_model, impl_->created, max_len), "application/json");
   });
   impl_->svr.Post(kTokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
     you_make_me_wanna_meow(request, response);   // /tokenize
@@ -563,7 +567,6 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   const uint32_t budget = static_cast<uint32_t>(max_len - outcome.prompt_ids.size());
   const uint32_t max_tokens = std::min(r.max_tokens.value_or(budget), budget);
   outcome.usage.prompt_tokens = static_cast<uint32_t>(outcome.prompt_ids.size());
-  outcome.usage.timings = opts_.request_timings;
   if (gone()) throw ClientGone("the client hung up before its request started");
 
   // restart from the resident session or the deepest host snapshot, prefill
@@ -744,8 +747,6 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   }
   std::vector<uint32_t> burst;
   size_t burst_at = 0;
-  // Usage::draft_n / draft_n_accepted: the drafts each iteration verified, and the ids it kept past its first.
-  uint32_t draft_n = 0, draft_accepted = 0;
   double t_decode = 0;   // when the first engine call returned: AdaptiveK's settle window starts there
   PromptLookup& matcher = impl_->lookup;
   const auto next_lookup = [&]() -> uint32_t {
@@ -767,8 +768,6 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       if (burst.size() > size_t(proposed) + 1)
         throw std::runtime_error("EngineIface::step_drafts returned more ids than drafts + 1");
       policy->observe(proposed, uint32_t(burst.size() - 1));
-      draft_n += proposed;
-      draft_accepted += uint32_t(burst.size() - 1);
     }
     const uint32_t id = burst[burst_at];
     if (burst_at > 0 || !burst_head_indexed) matcher.append(id);
@@ -843,8 +842,6 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
         policy->observe(made, std::min(made, kept));
         if (mtp_lookup) lid.observe_head(made, kept);
       }
-      draft_n += proposed > 0 ? proposed : step_k ? step_k->verified() : deps_.engine.drafted(k);
-      draft_accepted += kept;
     }
     const uint32_t id = burst[burst_at];
     if (burst_at > 0 || !burst_head_indexed) matcher.append(id);
@@ -861,8 +858,6 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       burst_at = 0;
       if (burst.empty()) throw std::runtime_error("EngineIface::step_chosen returned no ids");
       step_k->observe(uint32_t(burst.size() - 1));
-      draft_n += step_k->verified();
-      draft_accepted += uint32_t(burst.size() - 1);
     } else if (burst_at == burst.size()) {
       const uint32_t k = policy ? policy->next(deps_.engine.pos()) : deps_.engine.mtp_k();
       const double t0 = steady_seconds();
@@ -876,8 +871,6 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       const bool settled = opts_.mtp_adaptive.measure && t_decode > 0 && t0 - t_decode > kSettleSeconds;
       const uint32_t made = deps_.engine.drafted(k);
       if (policy) policy->observe(made, std::min<uint32_t>(made, uint32_t(burst.size() - 1)), settled ? t1 - t0 : 0);
-      draft_n += made;
-      draft_accepted += uint32_t(burst.size() - 1);
     }
     return burst[burst_at++];
   };
@@ -928,15 +921,8 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     if (take(id)) break;
   }
   if (dflash_lookup || mtp_lookup) outcome.session_lookup = impl_->lookup_in_dflash->session_counts;
-  if (burst_at < burst.size()) {
+  if (burst_at < burst.size())
     deps_.engine.truncate_to(deps_.engine.pos() - static_cast<uint32_t>(burst.size() - burst_at));
-    draft_accepted -= static_cast<uint32_t>(burst.size() - burst_at);   // the ids past the end were never kept
-  }
-  // The previous request's store is waited for before the prefix session begins: queue time, not this request's.
-  set_timings(outcome.usage, outcome.t_generate, outcome.t_stored - outcome.t_encoded, outcome.t_first_token,
-              steady_seconds());
-  outcome.usage.draft_n = draft_n;
-  outcome.usage.draft_n_accepted = draft_accepted;
   if (outcome.cancelled) {   // as the scheduler's cancel: no end-of-text rules, no lookup history
     outcome.usage.completion_tokens = static_cast<uint32_t>(outcome.out_ids.size());
     std::print(stderr, "request: the client hung up; stopped after {:d} generated ids\n", outcome.out_ids.size());
@@ -971,6 +957,37 @@ void Server::finish_request() {
     std::print(stderr, "b70-serve: request-end snapshot failed: {}\n", error.what());
   }
 }
+
+namespace {
+
+// llama.cpp server's per-request `timings` (llama-swap and similar front ends read their per-request rates from it):
+// the prompt ids this request read (the prompt minus what the prefix cache restored) over arrival to the first token,
+// queue wait and restore included, and the generated ids after the first over the time after it.
+nlohmann::json timings_of(double t_start, double t_first_token, size_t prompt, size_t cached, size_t out) {
+  const double t_end = steady_seconds();
+  const double t_first = t_first_token == 0 ? t_start : t_first_token;
+  const size_t read = prompt - std::min(cached, prompt);
+  const double prompt_ms = 1e3 * (t_first - t_start), predicted_ms = 1e3 * (t_end - t_first);
+  const size_t decoded = out > 1 ? out - 1 : 0;
+  return {{"cache_n", prompt - read},
+          {"prompt_n", read},
+          {"prompt_ms", prompt_ms},
+          {"prompt_per_second", prompt_ms > 0 ? 1e3 * double(read) / prompt_ms : 0.0},
+          {"predicted_n", out},
+          {"predicted_ms", predicted_ms},
+          {"predicted_per_second", predicted_ms > 0 ? 1e3 * double(decoded) / predicted_ms : 0.0}};
+}
+
+// `body` (a JSON body, or one "data: {...}\n\n" stream frame) with `timings` added at its top level.
+std::string with_timings(const std::string& body, const nlohmann::json& timings) {
+  const bool frame = body.starts_with("data: ");
+  const std::string json = frame ? body.substr(6, body.size() - 6 - 2) : body;
+  nlohmann::json j = nlohmann::json::parse(json);
+  j["timings"] = timings;
+  return frame ? "data: " + j.dump() + "\n\n" : j.dump();
+}
+
+}  // namespace
 
 void Server::log_request(bool chat, const std::string& body, double t_start,
                          const Outcome& outcome) {
@@ -1359,9 +1376,10 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
       const auto* out_ids = parsed.return_token_ids ? &outcome.out_ids : nullptr;
       const std::string id = request_id(parsed.chat, ++impl_->next_id);
-      response.set_content(completion_body(parsed, id, unix_time(), outcome.text,
-                                           outcome.finish_reason, outcome.usage, prompt_ids, out_ids,
-                                           parsed.chat ? &outcome.parsed : nullptr),
+      response.set_content(with_timings(completion_body(parsed, id, unix_time(), outcome.text,
+                                                        outcome.finish_reason, outcome.usage, prompt_ids, out_ids,
+                                                        parsed.chat ? &outcome.parsed : nullptr),
+                                        timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())),
                            "application/json");
       finish_request();
     } catch (const BadRequest& error) {
@@ -1414,8 +1432,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
             }
           }, [&] { return !alive || closed(); });
           send_role();
-          (void)write(stream_frame_finish(parsed, id, created, outcome.finish_reason,
-                                          parsed.include_usage ? nullptr : &outcome.usage));
+          (void)write(with_timings(stream_frame_finish(parsed, id, created, outcome.finish_reason), timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())));
           if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
           log_request(parsed.chat, body, t_start, outcome);
           record_session(outcome);
@@ -1472,7 +1489,6 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
     store_request = std::make_shared<SessionLookup::Request>(opts_.session_lookup.get());
   auto run = std::make_shared<Run>();
   Outcome& outcome = run->out;
-  outcome.t_generate = steady_seconds();
   std::string prompt;
   std::vector<std::string> images;
   std::vector<uint32_t> ids;
@@ -1492,7 +1508,6 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
                      " tokens; max_model_len is " + std::to_string(max_len));
   }
   outcome.usage.prompt_tokens = static_cast<uint32_t>(outcome.prompt_ids.size());
-  outcome.usage.timings = opts_.request_timings;
   outcome.finish_reason = "length";
   // The deltas queue for the request's HTTP thread (the run owns its router: a raw pointer back, no cycle).
   run->text = std::make_unique<TextRouter>(
@@ -1548,9 +1563,6 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
       }
       o.usage.completion_tokens = static_cast<uint32_t>(o.out_ids.size());
       o.usage.cached_tokens = fin.cached_tokens;
-      set_timings(o.usage, o.t_generate, fin.queued_s, o.t_first_token, steady_seconds());
-      o.usage.draft_n = fin.spec_drafted;
-      o.usage.draft_n_accepted = fin.spec_accepted;
       o.session_lookup = fin.session_lookup;
     } catch (const std::exception& e) {
       rp->error = e.what();
@@ -1635,8 +1647,19 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
   // serial server reports it.
   std::shared_ptr<BatchedRun> run;
   std::string refused;
+  // received, not yet submitted: an idle pass engine holds a request submitted meanwhile for this one (prompts are
+  // rendered and tokenized one at a time)
+  const auto submit = [&] {
+    Scheduler* const sched = impl_->sched.get();
+    sched->incoming(1);
+    const struct Submitted {
+      Scheduler* s;
+      ~Submitted() { s->incoming(-1); }
+    } submitted{sched};
+    return submit_batched(parsed);
+  };
   try {
-    run = submit_batched(parsed);
+    run = submit();
   } catch (const Busy& error) {
     response.status = 503;
     response.set_content(error_body(error.what(), "server_overloaded"), "application/json");
@@ -1657,9 +1680,11 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
       const auto* out_ids = parsed.return_token_ids ? &outcome.out_ids : nullptr;
       const std::string id = request_id(parsed.chat, ++impl_->next_id);
-      response.set_content(completion_body(parsed, id, unix_time(), outcome.text, outcome.finish_reason,
-                                           outcome.usage, prompt_ids, out_ids,
-                                           parsed.chat ? &outcome.parsed : nullptr),
+      response.set_content(with_timings(completion_body(parsed, id, unix_time(), outcome.text, outcome.finish_reason,
+                                                        outcome.usage, prompt_ids, out_ids,
+                                                        parsed.chat ? &outcome.parsed : nullptr),
+                                        timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(),
+                                                   outcome.usage.cached_tokens, outcome.out_ids.size())),
                            "application/json");
     } catch (const std::exception& error) {
       response.status = 500;
@@ -1700,8 +1725,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
               return ok;
             }, closed);
             (void)send_role();
-            (void)write(stream_frame_finish(parsed, id, created, outcome.finish_reason,
-                                          parsed.include_usage ? nullptr : &outcome.usage));
+            (void)write(with_timings(stream_frame_finish(parsed, id, created, outcome.finish_reason), timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())));
             if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
             log_request(parsed.chat, body, t_start, outcome);
             record_session(outcome);

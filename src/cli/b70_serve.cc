@@ -1,5 +1,5 @@
-// b70-serve -- the OpenAI-compatible server over the replayed runtime::Engine (Qwen3.8,
-// Ornith) or runtime::kolibri::KolibriEngine
+// b70-serve -- the OpenAI-compatible server over the replayed runtime::Engine (Qwen3.8)
+// or runtime::kolibri::KolibriEngine
 // (Kolibri-1: two cards by default), picked by config.json's model_type; with --parallel pp
 // over runtime::PipelineEngine, the Qwen-family model split over two B70s
 // (cli/pipeline_serve.h has what it serves and refuses); with --parallel tp over runtime::TpEngine, Qwen3.8
@@ -27,6 +27,7 @@
 #include <nlohmann/json.hpp>
 
 #include "cli/dflash_args.h"    // --spec dflash
+#include "cli/dropped_models.h"
 #include "cli/flags.h"
 #include "cli/hardware_gate.h"
 #include "cli/inkling2_decode.h"   // Inkling 2 Mini's one-card plan and refusal
@@ -81,12 +82,15 @@
 #include "runtime/dflash/tp_dflash_drafter.h"
 #include "server/lookup_in_dflash.h"   // lookup inside DFlash's constants (the startup line)
 #include "server/server.h"
+#include "server/update_check.h"
 
 namespace cli {
-// One card's Qwen4 / Flash-Next requests on the KV page pool under cli::SlotsEngineT: a lone request is its own
-// adapter's (its own verify lists), a step of several rows one Qwen4ExpEngine::draft_rows list a draft step and one
-// verify_rows list (each request's 4 rows), the prompt pieces of several requests one pass
-// (Qwen4ExpEngine::prefill_runs). No DFlash drafter beside several requests here.
+// One card's (and pp's beside Qwen4-35B-A3B's drafter) Qwen4 / Flash-Next requests on the KV page pool under
+// cli::SlotsEngineT: a lone request is its own
+// adapter's (its own verify lists), a step of several rows one Qwen4ExpEngine::draft_rows list a draft step (MTP) or
+// the drafter's batched draft (Qwen4ExpEngine::draft_tap_rows), and one verify_rows list (each request's 4 rows: K <= 3
+// a request; beside the drafter two requests 8 rows each, K <= 7), the prompt pieces of several requests one pass (Qwen4ExpEngine::prefill_runs;
+// pp two, walked as a pair).
 template <> struct SlotsTraits<runtime::qwen4exp::Qwen4ExpEngine> {
   using E = runtime::qwen4exp::Qwen4ExpEngine;
   using Adapter = pp::PipelineEngineAdapterT<E>;
@@ -97,11 +101,11 @@ template <> struct SlotsTraits<runtime::qwen4exp::Qwen4ExpEngine> {
     return std::make_unique<Adapter>(e, vocab, e.vocab(), k, lookup, dflash);
   }
   static l0::Context& context(E& e) { return e.context(); }
-  static bool moe(E& e) { return !e.model().desc.dense(); }
   static uint32_t prefill_tail(E&) { return 0; }   // Qwen4ExpEngine::prefill's own cut
-  static uint32_t prefill_cap(E& e) { return e.model().pf_rows; }
+  // pp: a pair of chunks a cut (their overlap kept, as a request a thread cuts them)
+  static uint32_t prefill_cap(E& e) { return e.devices() * e.model().pf_rows; }
   static constexpr bool kPass = true;
-  static constexpr uint32_t kPasses = 1;
+  static uint32_t passes(E& e) { return e.devices(); }   // pp: two passes a call, as a request's cut is a pair
   static uint32_t pass_rows(E& e) { return e.model().pf_rows; }
   static uint32_t pending(E& e) { return e.pending(); }
   static uint32_t pending(E& e, Adapter&, const server::Sampling&) { return e.pending(); }
@@ -109,14 +113,68 @@ template <> struct SlotsTraits<runtime::qwen4exp::Qwen4ExpEngine> {
   static void rows(E& e, Adapter&, float* host, uint32_t r0, uint32_t n) { e.read_rows_logits_into(host, r0, n); }
   static void draft(E& e, Adapter&, float* host, uint32_t t) { e.read_draft_logits_into(host, t); }
   static void draft_row(E& e, Adapter&, float* host, uint32_t m) { e.read_draft_row_logits_into(host, m); }
-  static bool dflash(E&) { return false; }
-  [[noreturn]] static bool samples(E&) { throw std::logic_error("Qwen4ExpEngine: no DFlash beside several requests"); }
-  [[noreturn]] static void draft_rows(E&, const std::vector<SlotDraft>&, const std::vector<uint32_t>&) {
-    throw std::logic_error("Qwen4ExpEngine: no DFlash beside several requests");
+  // the drafter beside the row lists (build_rows built them for it)
+  static bool dflash(E& e) { return e.tap_drafter() != nullptr && e.rows_built(); }
+  static bool samples(E& e) { return e.tap_samples(); }
+  static void draft_rows(E& e, const std::vector<SlotDraft>& runs, const std::vector<uint32_t>&) {
+    std::vector<E::DraftRun> r;
+    for (const SlotDraft& d : runs) r.push_back({d.slot, d.k, d.temperature, d.seed});
+    e.draft_tap_rows(r);
   }
-  [[noreturn]] static const runtime::dflash::DFlashDraftOut& readback(E&, uint32_t) {
-    throw std::logic_error("Qwen4ExpEngine: no DFlash beside several requests");
+  static const runtime::dflash::DFlashDraftOut& readback(E& e, uint32_t slot) { return e.tap_readback(slot); }
+  // a row step's run of `n` verifies at most this many drafts (the row lists' 8 rows each of two, else 4)
+  static uint32_t row_k(E& e, uint32_t n) { return e.rows_max_k(n); }
+  static const uint32_t* verify_rows(E& e, const std::vector<Run>& runs, const std::vector<uint32_t>&,
+                                     const std::vector<std::vector<uint32_t>>&) {
+    e.verify_rows(runs);
+    return e.rows_ids();
   }
+  static void commit(E& e, Adapter&, uint32_t j, uint32_t next, bool defer) { e.commit(j, next, defer); }
+  static void seed_rng(Adapter& a, const server::Sampling& s) { a.seed_rng(s); }
+  static std::mt19937_64& rng(Adapter& a) { return a.rng; }
+  static void count(Adapter& a, uint32_t k, uint32_t accepted, uint32_t ids) {
+    if (k > 0) {
+      ++a.mtp_iters;
+      a.mtp_drafted += k;
+      a.mtp_accepted += accepted;
+    }
+    a.gen_tokens_ += ids;
+  }
+  static void count_k(Adapter& a, uint32_t k) { ++a.mtp_iters_at_k[k]; }
+};
+// tp's Qwen4-35B-A3B requests beside the DFlash 2 drafter under cli::SlotsEngineT: a lone request is its own adapter's
+// (its own verify lists), a step of several one batched split draft (Qwen4ExpTpEngine::draft_tap_rows) and one 16-row
+// verify a card (verify_rows: two requests 8 rows each, K <= 7; three or four 4 rows each, K <= 3), the prompt pieces of
+// several requests one call of up to kTpPfChunks passes in flight (Qwen4ExpTpEngine::prefill_runs). No MTP head here
+// (the drafter serves in its place).
+template <> struct SlotsTraits<runtime::qwen4exp::Qwen4ExpTpEngine> {
+  using E = runtime::qwen4exp::Qwen4ExpTpEngine;
+  using Adapter = pp::PipelineEngineAdapterT<E>;
+  using Run = E::Run;
+  static constexpr size_t V = model::Qwen35::kVocab;
+  static constexpr bool kMtp = false, kCommitTogether = false, kLookupInside = false;
+  static std::unique_ptr<Adapter> adapter(E& e, uint32_t vocab, uint32_t k, bool lookup, bool dflash) {
+    return std::make_unique<Adapter>(e, vocab, e.vocab(), k, lookup, dflash);
+  }
+  static l0::Context& context(E& e) { return e.context(); }
+  static uint32_t prefill_tail(E&) { return 0; }
+  // a group of chunks a cut (the cards' chunks in flight kept), as a request a thread cuts them
+  static uint32_t prefill_cap(E& e) { return runtime::qwen4exp::kTpPfChunks * e.model().pf_rows; }
+  static constexpr bool kPass = true;
+  static constexpr uint32_t kPasses = runtime::qwen4exp::kTpPfChunks;
+  static uint32_t pass_rows(E& e) { return e.model().pf_rows; }
+  static uint32_t pending(E& e) { return e.pending(); }
+  static uint32_t pending(E& e, Adapter&, const server::Sampling&) { return e.pending(); }
+  static void rows(E& e, Adapter&, float* host, uint32_t r0, uint32_t n) { e.read_rows_logits_into(host, r0, n); }
+  static bool dflash(E& e) { return e.tap_drafter() != nullptr && e.rows_built(); }
+  static bool samples(E& e) { return e.tap_samples(); }
+  static void draft_rows(E& e, const std::vector<SlotDraft>& runs, const std::vector<uint32_t>&) {
+    std::vector<E::DraftRun> r;
+    for (const SlotDraft& d : runs) r.push_back({d.slot, d.k, d.temperature, d.seed});
+    e.draft_tap_rows(r);
+  }
+  static const runtime::dflash::DFlashDraftOut& readback(E& e, uint32_t slot) { return e.tap_readback(slot); }
+  static uint32_t row_k(E& e, uint32_t n) { return e.rows_max_k(n); }
   static const uint32_t* verify_rows(E& e, const std::vector<Run>& runs, const std::vector<uint32_t>&,
                                      const std::vector<std::vector<uint32_t>>&) {
     e.verify_rows(runs);
@@ -156,13 +214,11 @@ using cli::flags::Hidden;
 using cli::flags::Section;
 struct Flags {
   [[=Help("S", "speculative decoding: auto, off, mtp, dflash. auto: the model's MTP head\n"
-               "(Qwen3.8, Qwen3.8-Flash-Next, Ornith); Qwen3.8's DFlash 2 drafter instead when it\n"
+               "(Qwen3.8, Qwen3.8-Flash-Next); Qwen3.8's DFlash 2 drafter instead when it\n"
                "is in the HF cache and a card serves at most 4 requests; Qwen3.8-Flash-Next's on\n"
-               "--parallel pp with one request; Qwen4-35B-A3B's with one request a card (one\n"
-               "card, pp, replica);\n"
-               "Inkling 2 Mini's DFlash 2\n"
-               "drafter when downloaded, else its DSpark drafter; off for Kolibri-1. The startup\n"
-               "log says which. dflash (Qwen3.8) runs the DFlash drafter and (one card, tp,\n"
+               "pp and tp; Qwen4-35B-A3B's on one card and replica, and with one request on pp\n"
+               "and tp; Inkling 2 Mini's DFlash 2 drafter when downloaded, else its DSpark\n"
+               "drafter; off for Kolibri-1. The startup log says which. dflash (Qwen3.8) runs the DFlash drafter and (one card, tp,\n"
                "replica) also copies earlier repeats (prompt lookup). Greedy output unchanged.")]]
   std::string spec = "auto";
   [[=Help("K", "the proposer's cap: 1..3 drafts (mtp), 1..7 (dflash).", "the most")]]
@@ -175,31 +231,31 @@ struct Flags {
                "int8 at load).")]]
   Arg<std::string> draft_model;
   [[=Help("N", "how many requests run at once (vLLM's flag); the context follows. 1:\n"
-               "one request at the largest context that fits. N > 1 (Qwen3.8, Ornith): the\n"
+               "one request at the largest context that fits. N > 1 (Qwen3.8): the\n"
                "requests share the card's KV cache pages, and any one may grow to all of them\n"
                "(up to the trained context or --max-len); one card up to 4, two cards (replica,\n"
                "a pool each) up to 8. A request that finds no page left finishes with \"length\"\n"
-               "and is logged. Qwen3.8-Flash-Next: 2 to 4, on pp or tp (the requests' KV on one\n"
-               "page pool a card, each request its own full context; on pp each card runs one\n"
-               "request's half of the layers while the other runs another's).")]]
+               "and is logged. Qwen3.8-Flash-Next: 2 to 4, on pp or tp; Qwen4-35B-A3B: up to 4 on\n"
+               "one card, pp or tp, up to 8 on replica (the requests' KV on one page pool a card;\n"
+               "on pp each card runs one request's half of the layers while the other runs another's).")]]
   Arg<uint32_t> max_num_seqs{1};   // (cli/pipeline_args.h)
   [[=Help("auto|L", "auto: the largest context that fits beside the weights (with\n"
                     "--max-num-seqs, the most one request may use), at most the trained one; L: exactly\n"
                     "L, any multiple of 256 up to the trained context, refused if it does not fit.")]]
   std::string max_len = "auto";
   [[=Help("P", "auto: Qwen3.8 on two cards runs tp at --max-num-seqs 1 with --max-len\n"
-               "auto and replica at --max-num-seqs above 1; Qwen3.8-Flash-Next on two\n"
-               "cards runs tp, and pp at --max-num-seqs above 1; otherwise one card when the model\n"
+               "auto and replica at --max-num-seqs above 1; Qwen3.8-Flash-Next and Qwen4-35B-A3B on\n"
+               "two cards run tp, and pp at --max-num-seqs above 1; otherwise one card when the model\n"
                "and the asked context fit it, else pp; 1: one card; pp: the\n"
                "layers split over two cards. Kolibri-1 runs on two cards by default\n"
                "(the model needs both).\n"
-               "replica (Qwen3.8, Ornith): the model on both cards, one engine each -\n"
-               "--max-num-seqs 2 to 8 (2 when not given: one request a card), each\n"
+               "replica (Qwen3.8, Qwen4-35B-A3B, Inkling 2 Mini): the model on both cards, one engine\n"
+               "each - --max-num-seqs 2 to 8 (2 when not given: one request a card), each\n"
                "exactly what it is alone; Qwen3.8's --spec dflash: a drafter on each card,\n"
                "--max-num-seqs 2.\n"
-               "tp (Qwen3.8, Qwen3.8-Flash-Next): every layer split over both cards (needs peer\n"
-               "access) - one request at a time, faster (Qwen3.8-Flash-Next: or --max-num-seqs\n"
-               "2 to 4); --spec auto / mtp / dflash.")]]
+               "tp (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini): every layer split\n"
+               "over both cards (needs peer access) - one request at a time, faster (the Qwen4\n"
+               "family: or --max-num-seqs 2 to 4); --spec auto / mtp / dflash.")]]
   std::string parallel = "auto";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N) (auto: the split whose heavier card\n"
                     "holds the fewest bytes). An override, for experiments; it implies pp.")]]
@@ -227,10 +283,6 @@ struct Flags {
               "step, so a thinking model's next turn is a prefix cache hit right there (agentic sessions;\n"
               "off for benchmarks and the golden gates).")]]
   bool prefix_split_last = false;
-  [[=Help("", "put the llama.cpp server's `timings` object in every completion response (prompt and\n"
-              "generation times and speeds, cached and draft counts): llama-swap's Activity page reads its\n"
-              "prefill and decode speeds from it. Off: the responses have no `timings`.")]]
-  bool request_timings = false;
   [[=Help("N|auto", "Qwen3.8-Flash-Next only: load its first N layers (development mode); without it\n"
                     "the whole model is served, the experts that do not fit the cards read from pinned\n"
                     "host memory. Its int8 n-gram table is <snapshot>/ple-int8/ (in our model repo) or <snapshot>-ple-int8/;\n"
@@ -305,8 +357,8 @@ void usage() {
              "usage: b70-serve <snapshot-or-repo> [--spec auto|off|mtp|dflash] [--max-num-seqs N]\n"
              "                 [--max-len auto|L] [--parallel auto|1|pp|replica|tp] [--host 0.0.0.0] [--port 8000]\n"
              "\n"
-             "  The model is chosen from the checkpoint's config.json (Qwen3.8, Ornith 1.5,\n"
-             "  Kolibri-1, Qwen3.8-Flash-Next) and served under its name\n"
+             "  The model is chosen from the checkpoint's config.json (Qwen3.8, Qwen3.8-Flash-Next,\n"
+             "  Qwen4-35B-A3B, Inkling 2 Mini, Kolibri-1) and served under its name\n"
              "  (the repo id, or the directory's). Everything else - the device memory the plan leaves free,\n"
              "  the int8 lm_head, the drafter's form, the speculative cost tables, the tokenizer, the chat\n"
              "  template and the generation defaults (the snapshot's) - the engine decides; what does not fit\n"
@@ -430,6 +482,7 @@ int listen_until_stopped(server::Server& server, const server::Options& options)
   std::signal(SIGINT, stop_server);
   if (g_loading != nullptr) g_loading->stop();
   g_loading = nullptr;
+  server::start_update_check();   // a background thread: one line when a newer release is out, else nothing
   const bool listened = server.listen();
   g_server = nullptr;
   if (!listened)
@@ -477,10 +530,11 @@ void measure_round_costs(std::optional<server::LiveCost>& live, Adapter& adapter
   options.mtp_adaptive.live = [&l = *live](uint32_t pos) { return l.at(pos); };
 }
 
-// Qwen4-35B-A3B on one card: the round costs are a fixed table (`c`, at every depth), not timed. Its verify lists
-// bind gemm_sm and its 16-row list the matrix engine, so a verify row is not bitwise the plain step's and the K a round
-// takes changes the text: with K chosen on measured times two runs of the same build and request parted (2 to 3 of
-// 47 served golden, tool-call and depth requests a pair of runs), with the table they write the same ids.
+// Qwen4-35B-A3B: the round costs are a fixed table (`c`, at every depth; `row_prior` for several requests' rows), not
+// timed - one a mode (one card, pp, tp). Its verify lists bind gemm_sm and its 16-row list the matrix engine, so a
+// verify row is not bitwise the plain step's and the K a round takes changes the text: with K chosen on measured times
+// two runs of the same build and request parted (one card: 2 to 3 of 47 served golden, tool-call and depth requests a
+// pair of runs), with the table they write the same ids.
 template <class Adapter>
 void fixed_round_costs(std::optional<server::LiveCost>& live, Adapter& adapter, server::Options& options,
                        const server::MtpCost& c, server::RowCost row_prior) {
@@ -494,6 +548,17 @@ void fixed_round_costs(std::optional<server::LiveCost>& live, Adapter& adapter, 
              "timing\n",
              c.verify[1], c.verify[2], c.verify[3], c.draft[0]);
   options.mtp_adaptive.live = [&l = *live](uint32_t pos) { return l.at(pos); };
+}
+
+// Qwen4-35B-A3B with the MTP head (`fixed`): its mode's fixed table (fixed_round_costs), every other model or a
+// DFlash drafter its measured costs (measure_round_costs).
+template <class Adapter>
+void q4_round_costs(bool fixed, std::optional<server::LiveCost>& live, Adapter& adapter, server::Options& options,
+                    const server::MtpCost& c, server::RowCost row_prior) {
+  if (fixed)
+    fixed_round_costs(live, adapter, options, c, row_prior);
+  else
+    measure_round_costs(live, adapter, options, row_prior);
 }
 
 int serve_kolibri(const KolibriServe& a, server::Options options) {
@@ -1120,6 +1185,9 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   const std::string tok_path = a.snapshot_dir + "tokenizer.json";
   cq::DecodeArgs da = a.args;
   if (!files) files.emplace(a.snapshot_dir, da);
+  // the fixed round-cost tables were measured on Qwen4-35B-A3B with the MTP head (fixed_round_costs); other models time
+  // their rounds
+  const bool fixed_costs = cq::model_name(a.snapshot_dir) == "Qwen4-35B-A3B" && a.mtp_k > 0 && !a.dflash.on;
   const auto& full = files->full;
   const auto& eos = files->eos;
   auto& tokenizer = files->tokenizer;
@@ -1140,7 +1208,10 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     cli::require_two_devices_for_replica(da.cards);
     da.seqs = (da.seqs + 1) / 2;   // each card's engine plans its half of the requests
   }
-  if (da.pipe.mode == cli::Parallel::Auto && da.seqs > 1) {
+  if (da.pipe.mode == cli::Parallel::Auto && da.seqs > 1 && da.cards == 1) {
+    da.pipe.mode = cli::Parallel::One;
+    std::print(stderr, "parallel: auto -> 1 (--max-num-seqs {:d} on the one card visible)\n", da.seqs);
+  } else if (da.pipe.mode == cli::Parallel::Auto && da.seqs > 1) {
     da.pipe.mode = cli::Parallel::Pp;
     da.pipe.devices = 2;
     std::print(stderr, "parallel: auto -> pp (--max-num-seqs {:d}: each card runs one request's half of the layers "
@@ -1203,6 +1274,41 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     engine.prepare_prefill();   // both cards' prefill scratch and the binaries' check at load, not in a request
     load_vision(engine.context(0));
     using Q4TpAdapter = cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpTpEngine>;
+    if (engine.seqs() > 1 && drafter && cq::Q4Drafter::rows_drafter(engine)) engine.build_rows();
+    if (engine.seqs() > 1 && engine.rows_built()) {
+      // beside the drafter: the scheduler over cli::SlotsEngineT - a lone request on its own verify lists, a step of
+      // several one batched draft and one verify a card over every request's rows
+      cq::chat_options(options, eos, files->model_type);
+      const std::unique_ptr<PinnedAlloc> prefix_alloc =
+          make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+      using Q4TpSlots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpTpEngine>;
+      Q4TpSlots slots(engine, tokenizer.vocab_used(), std::min(a.dflash.max_k, engine.max_draft()), /*lookup=*/false,
+                      options.prefix_cache_bytes != 0, runtime::qwen4exp::Qwen4ExpTpEngine::kMaxRows, true);
+      std::optional<server::LiveCost> live;   // the server's own round costs (the table is the prior)
+      measure_round_costs(live, slots.adapter(0), options, server::RowCost{.dflash = true, .v16 = 3.8});
+      slots.set_live_costs(&*live);
+      cli::InPlace in = g_in_place;
+      host_experts_switch(in, engine.cpu_experts(), da.host_experts);
+      in.set_proposer = [&slots](uint32_t k, bool on) { slots.set_spec(on ? k : 0); };
+      options.reconfigure = cli::reconfigure<Flags>(std::move(in), options);
+      std::print(stderr, "experts: the host-memory experts read once on both cards in {:.0f} ms\n",
+                 engine.read_host_experts());
+      options.parallel_desc = "tp - every layer split over 2 cards, " + std::to_string(engine.seqs()) +
+                              " requests on one KV page pool a card (a step of several requests is one batched draft "
+                              "and one verify over all their rows)";
+      server::Server server({tokenizer, chat_template, slots.adapter(0)}, options, &slots);
+      std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos ", options.served_model.c_str(),
+                 options.host.c_str(), options.port, s.max_len);
+      print_eos(eos);
+      std::print(stderr, ", {} ({} chat format), --parallel tp: {:d} requests in flight on {:d} KV pages of {:d} "
+                 "positions a card, prefill backend {} (chunk {:d}, a group at a time), dflash {} (a drafter session "
+                 "a request; a step of two K <= {}, of more K <= {}), lm_head {}, kv cache {}\n",
+                 cq::model_name(a.snapshot_dir), options.chat_format.name(), engine.seqs(), engine.kv_pool_pages(),
+                 runtime::kKvPage, da.pf_int8() ? "l0-int8" : "l0", engine.model().pf_rows,
+                 std::min(a.dflash.max_k, engine.max_draft()), engine.rows_max_k(2), engine.rows_max_k(3),
+                 loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16");
+      return listen_until_stopped(server, options);
+    }
     if (engine.seqs() > 1) {   // several requests on both cards' KV page pools: an adapter a request, its own thread
       std::vector<std::unique_ptr<Q4TpAdapter>> adapters;
       for (uint32_t r = 0; r < engine.seqs(); ++r) {
@@ -1215,7 +1321,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       engine.select(0);
       std::optional<server::LiveCost> live;   // every request times its rounds into one (the table is the prior)
       if (a.mtp_k > 0 || a.dflash.on) {
-        measure_round_costs(live, *adapters[0], options, server::RowCost{.dflash = a.dflash.on, .v16 = 3.8});
+        q4_round_costs(fixed_costs, live, *adapters[0], options, server::MtpCost::qwen4_35b_tp(),
+                       server::RowCost{.dflash = a.dflash.on, .v16 = 3.8});
         for (auto& ad : adapters) ad->set_live_costs(&*live);
       }
       q4_mtp_lookup(options, adapters[0]->mtp_lookup(), a.mtp_k);
@@ -1258,7 +1365,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     // the 16-row list's prior until a lookup verify times it: its measured cost, 3.8 plain steps (the list 3.84 / 3.67
     // at 4k / 32k)
     if (a.mtp_k > 0 || a.dflash.on)
-      measure_round_costs(live, engine_adapter, options, server::RowCost{.dflash = a.dflash.on, .v16 = 3.8});
+      q4_round_costs(fixed_costs, live, engine_adapter, options, server::MtpCost::qwen4_35b_tp(),
+                     server::RowCost{.dflash = a.dflash.on, .v16 = 3.8});
     q4_mtp_lookup(options, engine_adapter.mtp_lookup(), a.mtp_k);
     cq::chat_options(options, eos, files->model_type);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
@@ -1332,10 +1440,10 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     const uint32_t per = engine.seqs();   // each card's requests: one, or several on its KV page pool
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
         make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
-    // several requests a card with the rows lists (MTP): each card its one-card scheduler (cli::SlotsEngineT) - a step
-    // of the card's requests one verify over all their rows, their prompt pieces one pass - else a request a thread
-    // (DFlash: a drafter session a request, the requests taking turns on their card)
-    if (per > 1 && !a.dflash.on)
+    // several requests a card with the rows lists (MTP or the drafter): each card its one-card scheduler
+    // (cli::SlotsEngineT) - a step of the card's requests one draft and one verify over all their rows, their prompt
+    // pieces one pass - else a request a thread (the requests taking turns on their card)
+    if (per > 1)
       for (runtime::qwen4exp::Qwen4ExpEngine* e : engines) e->build_rows();
     const bool rows = per > 1 && engine.rows_built() && engine1.rows_built();
     using Q4Slots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpEngine>;
@@ -1346,8 +1454,9 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     for (uint32_t g = 0; g < 2; ++g) {
       runtime::qwen4exp::Qwen4ExpEngine& e = *engines[g];
       if (rows) {
-        slots.push_back(std::make_unique<Q4Slots>(e, tokenizer.vocab_used(), a.mtp_k, /*lookup=*/false,
-                                                  options.prefix_cache_bytes != 0));
+        slots.push_back(std::make_unique<Q4Slots>(e, tokenizer.vocab_used(), a.dflash.on ? a.dflash.max_k : a.mtp_k,
+                                                  /*lookup=*/false, options.prefix_cache_bytes != 0, runtime::qwen4exp::Qwen4ExpEngine::kMaxRows,
+                                                  a.dflash.on));
         cards.push_back({nullptr, e.model().pf_rows, slots.back().get()});
         continue;
       }
@@ -1365,7 +1474,9 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     auto& first = rows ? slots[0]->adapter(0) : *adapters[0];
     std::optional<server::LiveCost> live;   // every request times its rounds into one (the table is the prior)
     if (a.mtp_k > 0 || a.dflash.on) {
-      measure_round_costs(live, first, options, server::RowCost{.dflash = a.dflash.on, .v16 = 4.2});
+      q4_round_costs(fixed_costs, live, first, options, server::MtpCost::qwen4_35b_one_card(),
+                     fixed_costs ? server::RowCost::qwen4_35b_one_card()
+                                 : server::RowCost{.dflash = a.dflash.on, .v16 = 4.2});
       for (auto& ad : adapters) ad->set_live_costs(&*live);
       for (auto& sl : slots) sl->set_live_costs(&*live);
     }
@@ -1382,8 +1493,10 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                engine.read_host_experts(), engine1.read_host_experts());
     options.parallel_desc = "replica - the model on each of 2 cards, " + std::to_string(per) + " request" +
                             (per > 1 ? "s on its KV page pool" : "") + " a card" +
-                            (rows ? " (a step of a card's requests one verify over their rows, their prompt pieces one "
-                                    "pass)" : "");
+                            (rows ? std::string(" (a step of a card's requests ") +
+                                        (a.dflash.on ? "one batched draft and " : "") +
+                                        "one verify over their rows, their prompt pieces one pass)"
+                                  : std::string());
     server::Server server({tokenizer, chat_template, first}, options, &requests);
     std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos ", options.served_model.c_str(),
                options.host.c_str(), options.port, s.max_len);
@@ -1400,19 +1513,29 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                da.kv8 ? "int8" : "bf16");
     return listen_until_stopped(server, options);
   }
-  if (engine.seqs() > 1 && devs == 1 && !a.dflash.on) engine.build_rows();
-  if (engine.seqs() > 1 && devs == 1 && engine.rows_built() && !a.dflash.on) {
-    // one card: the scheduler over cli::SlotsEngineT - a lone request on its own verify lists, a step of several in
-    // one verify list over every request's rows, several requests' prompt pieces in one pass
+  // pp beside Qwen4-35B-A3B's drafter from 3 requests: the same shared step, a list a card over the rows' hand-off. At
+  // --max-num-seqs 4 it beat a request a thread (served, both DFlash: tool calls x1.07, code x1.04); at 2 it lost (tool
+  // calls x0.84, code x0.93), so two requests keep a thread each. (Qwen3.8-Flash-Next keeps a request a thread: its
+  // shared step is not measured.)
+  const bool pp_rows =
+      devs == 2 && a.dflash.on && cq::model_name(a.snapshot_dir) == "Qwen4-35B-A3B" && engine.seqs() > 2;
+  if (engine.seqs() > 1 && (devs == 1 || pp_rows)) engine.build_rows();
+  if (engine.seqs() > 1 && (devs == 1 || pp_rows) && engine.rows_built()) {
+    // one card (and pp beside the drafter): the scheduler over cli::SlotsEngineT - a lone request on its own verify
+    // lists, a step of several in one verify list over every request's rows (beside the drafter: their blocks in one
+    // batched draft first), several requests' prompt pieces in one pass (pp: two, walked as a pair)
     cq::chat_options(options, eos, files->model_type);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/false);
-    cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpEngine> slots(engine, tokenizer.vocab_used(), a.mtp_k,
-                                                               /*lookup=*/false, options.prefix_cache_bytes != 0);
+        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/devs == 2);
+    using Q4Slots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpEngine>;
+    Q4Slots slots(engine, tokenizer.vocab_used(), a.dflash.on ? a.dflash.max_k : a.mtp_k, /*lookup=*/false,
+                  options.prefix_cache_bytes != 0, runtime::qwen4exp::Qwen4ExpEngine::kMaxRows, a.dflash.on);
     q4_mtp_lookup(options, slots.adapter(0).mtp_lookup(), a.mtp_k);
     std::optional<server::LiveCost> live;   // the server's own round costs (the table is the prior)
-    if (a.mtp_k > 0) {
-      measure_round_costs(live, slots.adapter(0), options, server::RowCost{.dflash = false, .v16 = 4.2});
+    if (a.mtp_k > 0 || a.dflash.on) {
+      q4_round_costs(fixed_costs, live, slots.adapter(0), options, server::MtpCost::qwen4_35b_one_card(),
+                     fixed_costs ? server::RowCost::qwen4_35b_one_card()
+                                 : server::RowCost{.dflash = a.dflash.on, .v16 = 4.2});
       slots.set_live_costs(&*live);
     }
     cli::InPlace in = g_in_place;
@@ -1420,18 +1543,27 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     in.set_proposer = [&slots](uint32_t k, bool on) { slots.set_spec(on ? k : 0); };
     options.reconfigure = cli::reconfigure<Flags>(std::move(in), options);
     std::print(stderr, "experts: the host-memory experts read once in {:.0f} ms\n", engine.read_host_experts());
-    options.parallel_desc = "1 - one card, " + std::to_string(engine.seqs()) +
-                            " requests on one KV page pool (a step of several requests is one verify over all their "
-                            "rows, their prompt pieces one pass)";
+    options.parallel_desc = (devs == 2 ? "pp - the layers split over 2 cards, " + std::to_string(engine.seqs()) +
+                                             " requests on one KV page pool a card"
+                                       : "1 - one card, " + std::to_string(engine.seqs()) +
+                                             " requests on one KV page pool") +
+                            " (a step of several requests is " + (a.dflash.on ? "one batched draft and " : "") +
+                            "one verify over all their rows, their prompt pieces one pass)";
     server::Server server({tokenizer, chat_template, slots.adapter(0)}, options, &slots);
     std::print(stderr, "b70-serve: {} on http://{}:{:d}, max_len {:d}, eos ", options.served_model.c_str(),
                options.host.c_str(), options.port, s.max_len);
     print_eos(eos);
-    std::print(stderr, ", {} ({} chat format), --parallel 1: {:d} requests in flight on {:d} KV pages of {:d} "
-               "positions, prefill backend {} (chunk {:d}, one pass for every request's piece), mtp {:d}, lm_head {}, "
+    std::print(stderr, ", {} ({} chat format), {}: {:d} requests in flight on {:d} KV pages of {:d} "
+               "positions, prefill backend {} (chunk {:d}, one pass for every request's piece), {}, lm_head {}, "
                "kv cache {}\n",
-               cq::model_name(a.snapshot_dir), options.chat_format.name(), engine.seqs(), engine.kv_pool_pages(),
-               runtime::kKvPage, da.pf_int8() ? "l0-int8" : "l0", engine.model().pf_rows, a.mtp_k,
+               cq::model_name(a.snapshot_dir), options.chat_format.name(),
+               devs == 2 ? "--parallel pp (split " + std::to_string(engine.split()) + ")" : std::string("--parallel 1"),
+               engine.seqs(), engine.kv_pool_pages(),
+               runtime::kKvPage, da.pf_int8() ? "l0-int8" : "l0", engine.model().pf_rows,
+               a.dflash.on ? "dflash " + std::to_string(a.dflash.max_k) + " (a drafter session a request; a step of " +
+                                 "two K <= " + std::to_string(engine.rows_max_k(2)) + " a request, of more K <= " +
+                                 std::to_string(engine.rows_max_k(3)) + ")"
+                           : "mtp " + std::to_string(a.mtp_k),
                loader::lm_head_form_name(da.lm_head), da.kv8 ? "int8" : "bf16");
     return listen_until_stopped(server, options);
   }
@@ -1446,7 +1578,9 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     engine.select(0);
     std::optional<server::LiveCost> live;   // every request times its rounds into one (the table is the prior)
     if (a.mtp_k > 0 || a.dflash.on) {
-      measure_round_costs(live, *adapters[0], options, server::RowCost{.dflash = a.dflash.on, .v16 = 4.2});
+      q4_round_costs(fixed_costs, live, *adapters[0], options,
+                     devs == 2 ? server::MtpCost::qwen4_35b_pp() : server::MtpCost::qwen4_35b_one_card(),
+                     server::RowCost{.dflash = a.dflash.on, .v16 = 4.2});
       for (auto& ad : adapters) ad->set_live_costs(&*live);
     }
     q4_mtp_lookup(options, adapters[0]->mtp_lookup(), a.mtp_k);
@@ -1499,11 +1633,10 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   engine_adapter.set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
   std::optional<server::LiveCost> live;   // the server measures its own round costs (the table is the prior)
   // the 16-row list's prior until a lookup verify times it: 4.0 / 4.4 plain steps at 4k / 32k (pp)
-  if (devs == 1 && a.mtp_k > 0 && !a.dflash.on)
-    fixed_round_costs(live, engine_adapter, options, server::MtpCost::qwen4_35b_one_card(),
-                      server::RowCost{.dflash = false, .v16 = 4.2});
-  else if (a.mtp_k > 0 || a.dflash.on)
-    measure_round_costs(live, engine_adapter, options, server::RowCost{.dflash = a.dflash.on, .v16 = 4.2});
+  if (a.mtp_k > 0 || a.dflash.on)
+    q4_round_costs(fixed_costs, live, engine_adapter, options,
+                   devs == 2 ? server::MtpCost::qwen4_35b_pp() : server::MtpCost::qwen4_35b_one_card(),
+                   server::RowCost{.dflash = a.dflash.on, .v16 = 4.2});
   q4_mtp_lookup(options, engine_adapter.mtp_lookup(), a.mtp_k);
   cq::chat_options(options, eos, files->model_type);
   // Pinned host memory of the one context both cards share: either device's copies reach it.
@@ -1553,16 +1686,10 @@ void print_cost_table(const server::MtpCost& c) {
 
 // The speculative proposer's startup lines (auto policy) -
 // one card's and --parallel pp's.
-void print_proposer(const server::Options& options, bool mtp_auto, bool moe_default_costs,
-                    const std::string& model_name) {
+void print_proposer(const server::Options& options, bool mtp_auto) {
   if (mtp_auto) {
     std::print(stderr, "mtp auto: ");
     print_cost_table(options.mtp_adaptive.cost);
-    // A MoE model's verify at M rows touches up to top_k x M distinct experts, so its costs differ from Qwen3.8's;
-    // Ornith's measured table (the benchmark record) was 6-10 % slower in the speed A/B than Qwen3.8's, so it keeps these.
-    if (moe_default_costs)
-      std::print(stderr, "mtp auto: {} runs on Qwen3.8's table (its own measured one decoded slower)\n",
-                 model_name.c_str());
   }
 }
 
@@ -1574,7 +1701,7 @@ void print_proposer(const server::Options& options, bool mtp_auto, bool moe_defa
 // embedding replica and buffers on device 1; the prefix cache's block shadows when the cache
 // may be on - cli/pipeline_settle.h), then placed, then the two-card prefill prepared before
 // the first request. --parallel's refusals ran before this (cli/pipeline_serve.h).
-// --vision on the Qwen3.8 / Ornith serve paths: the checkpoint whose tower and image processor run (empty: no images),
+// --vision on the Qwen3.8 serve path: the checkpoint whose tower and image processor run (empty: no images),
 // the largest and the smallest image, and the tower's bytes on card 0 (cli::VisionSide::planned_bytes) - kept off
 // card 0 by every plan.
 struct QwenVision {
@@ -1632,7 +1759,6 @@ int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options,
     return loader::load(d0, a.snapshot_dir, cli::load_len(a.max_len_arg, a.trained),
                         /*mtp=*/a.mtp_k > 0, a.lm_head);
   }();
-  model::require_prefill(*full.desc);   // as on one card
   // the drafter's planner term, read off its checkpoint against the whole target (it loads onto device 1
   // after the placement, beside lm_head and the embedding replica).
   runtime::DrafterPlan drafter_plan;
@@ -1649,10 +1775,9 @@ int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options,
   extras.vision = a.vision.bytes;   // card 0's tower, before the split and the length
   // the chunk cap, planned on both devices: Qwen3.8 at 4096 - --max-len auto sizes the context for it, an explicit
   // --max-len takes it when both devices hold it beside (runtime::pp_chunk_cap_that_fits) - and a prompt runs 4096-row
-  // chunks from 32k on (runtime::PipelineEngine::chunk_rows); a MoE model keeps 2048.
+  // chunks from 32k on (runtime::PipelineEngine::chunk_rows).
   runtime::PrefillPath pf = a.pp_path;
-  pf.chunk_cap = a.max_len_arg.is_auto && !d.is_moe() ? runtime::PrefillScratchDims::kCMax
-                                                      : runtime::PrefillScratchDims::kCDefault;
+  pf.chunk_cap = a.max_len_arg.is_auto ? runtime::PrefillScratchDims::kCMax : runtime::PrefillScratchDims::kCDefault;
   const cli::PpSettled settled = cli::pp_settle(d, w, dev, a.max_len_arg, full.trained_max_len,
                                                 a.mem_reserve, a.kv_cache, pf, extras, a.pipe);
   if (!a.max_len_arg.is_auto)
@@ -1714,7 +1839,7 @@ int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options,
              engine.mtp() ? " (the head on device 1)" : engine.has_drafter() ? " (dflash: the drafter on device 1)" : "",
              loader::lm_head_form_name(a.lm_head),
              runtime::kv_cache_name(engine.kv_cache()));
-  print_proposer(options, a.mtp_auto, served.is_moe(), served.name);
+  print_proposer(options, a.mtp_auto);
   cli::notice_int8_prefill(engine.prefill_backend(), served);
   if (drafter) {   // the drafter's policy line, as on one card
     std::print(stderr, "spec dflash (--parallel pp, device 1): {} drafter, K <= {:d}, ",
@@ -1923,12 +2048,12 @@ int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
              : engine.has_drafter() ? ", DFlash drafter split over both cards"
                                      : "",
              loader::lm_head_form_name(a.lm_head), runtime::kv_cache_name(engine.kv_cache()));
-  print_proposer(options, a.mtp_auto, false, card.name);
+  print_proposer(options, a.mtp_auto);
   cli::notice_int8_prefill(engine.prefill_backend(), card);
   return listen_until_stopped(server, options);
 }
 
-// b70-serve --parallel replica - Qwen3.8 or Ornith (its slots too) on
+// b70-serve --parallel replica - Qwen3.8 (its slots too) on
 // both cards, one runtime::Engine each (each
 // card's own plan: its --max-len auto, its prefill chunk cap, MTP / lookup per --spec), behind cli::ReplicaEngine and
 // server::Scheduler: two requests at once, each bitwise what it is alone on its card. Both cards are views of ONE
@@ -1981,9 +2106,8 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
     // on each card, as on one card: the head's 2-bit copy the greedy verify lists scan (without it a
     // card's verify ranked the head otherwise, and replica's ids differed from one card's).
     cli::dflash::main_candidate_head(c, model, a.mtp_k > 0);
-    model::require_prefill(*model.desc);
     if (!cli::replica_architecture(model.desc->architecture))   // run() read config.json; the loader is the truth
-      throw std::runtime_error("--parallel replica serves Qwen3.8 and Ornith only; this checkpoint loads as " +
+      throw std::runtime_error("--parallel replica serves Qwen3.8 only; this checkpoint loads as " +
                                model.desc->name);
     // on this card: the drafter beside the target, before the card's plan.
     std::unique_ptr<cli::dflash::Loaded> drafter_load;
@@ -2026,7 +2150,6 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
     if (drafter) drafter->attach(*engine);
     if (a.have_pp_backend) engine->set_prefill_backend(a.pp_backend);
     engine->set_prefill_chunk_cap(chunk_cap);
-    engine->set_prefill_dense_bf16(settled.dense_bf16);
     engine->prepare_prefill();
     std::print(stderr, "card {:d}: max_len {:d}, prefill chunk {:d}, {}\n", i, max_len, chunk_cap,
                engine->memory_line().c_str());
@@ -2070,8 +2193,7 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
   cli::ReplicaEngine replica(cards, hooked, /*wide_stride=*/true);
   std::optional<server::LiveCost> live;   // replica: both cards time their rounds into one (the table is the prior)
   if (a.mtp_k > 0 || a.dflash.on) {
-    const server::RowCost rp = engines[0]->model().desc->is_moe() ? server::RowCost::ornith()
-                                                                  : server::RowCost{a.dflash.on};
+    const server::RowCost rp{a.dflash.on};
     EngineAdapter& meas = adapters.empty() ? slots_engines[0]->adapter(0) : *adapters[0];
     measure_round_costs(live, meas, options, rp);
     for (auto& a : adapters) a->set_live_costs(&*live);
@@ -2099,7 +2221,7 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
   std::print(stderr, ", prefill backend {}, mtp {}{:d}, lm_head {}, kv cache {}\n",
              runtime::prefill_backend_name(engines[0]->prefill_backend()), a.mtp_auto ? "auto, max " : "", a.mtp_k,
              loader::lm_head_form_name(a.lm_head), runtime::kv_cache_name(engines[0]->kv_cache()));
-  print_proposer(options, a.mtp_auto, engines[0]->model().desc->is_moe(), engines[0]->model().desc->name);
+  print_proposer(options, a.mtp_auto);
   cli::notice_int8_prefill(engines[0]->prefill_backend(), *engines[0]->model().desc);
   if (options.spec_mtp_lookup)   // MTP prompt lookup on each card, one card's lines
     std::print(stderr,
@@ -2124,6 +2246,7 @@ int run(int argc, char** argv) {
     usage();
     return 0;
   }
+  cli::refuse_dropped_model(path);
   // The compiled device binaries: the compiled-in directory (the Docker image, a build tree) or, in an extracted
   // release tarball, the one beside this executable - resolved once here, so a missing one fails at startup.
   (void)kernels::kernel_dir();
@@ -2133,7 +2256,6 @@ int run(int argc, char** argv) {
   options.port = static_cast<int>(f.port);
   options.log_requests_dir = f.log_requests;
   options.prefix_split_last = f.prefix_split_last;
-  options.request_timings = f.request_timings;
   options.mtp_adaptive.fixed = f.spec_fixed_k;
   options.prefill_chunk = f.prefill_chunk.value;
   cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len);
@@ -2261,7 +2383,7 @@ int run(int argc, char** argv) {
   // Flash-Next's several requests: two in flight on pp (each card runs one request's half of the layers while the other
   // card runs the other's); its own rule, before the Qwen family's.
   const bool is_q4 = cli::qwen4exp::is_qwen4exp(path);
-  // --vision: the Qwen family's one tower (runtime/vision/vision_tower.h: Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next,
+  // --vision: the Qwen family's one tower (runtime/vision/vision_tower.h: Qwen3.8-27B, Qwen3.8-Flash-Next,
   // Qwen4-35B-A3B; Inkling 2 Mini's own is serve_inkling's). Kolibri-1 has none.
   const bool no_tower = !is_q4 && cli::kolibri::is_kolibri(path);
   if (no_tower && (f.vision != "off" || f.vision_max_pixels.given || f.vision_min_pixels.given))
@@ -2303,7 +2425,7 @@ int run(int argc, char** argv) {
   const bool q4_seqs = max_num_seqs > 1 && is_q4;
   if (q4_seqs) cli::qwen4exp::check_seqs(pipe, max_num_seqs, cli::qwen4exp::model_name(path));
   else max_num_seqs = cli::check_max_num_seqs(pipe, max_num_seqs, have_max_num_seqs);
-  // --max-num-seqs above 1: Qwen3.8 and Ornith only (tp: Qwen3.8), by name, before any device or
+  // --max-num-seqs above 1: Qwen3.8 only, by name, before any device or
   // weight file.
   std::string architecture, name;
   bool config_read = false;
@@ -2336,7 +2458,7 @@ int run(int argc, char** argv) {
     } else if (pipe.tp()) {
       if (!is_q4) cli::check_tp_model(architecture, name);   // Flash-Next's tp: its own flow
     } else if (!cli::slots_architecture(architecture))
-      throw std::runtime_error("--max-num-seqs above 1 is built for Qwen3.8 and Ornith (their sequence slots); " +
+      throw std::runtime_error("--max-num-seqs above 1 is built for Qwen3.8 (its sequence slots); " +
                                (name.empty() ? std::string("this checkpoint (no readable config.json)") : name) +
                                " serves one request at a time - drop --max-num-seqs");
   }
@@ -2418,7 +2540,7 @@ int run(int argc, char** argv) {
     auto eos = eos_ids(snap);
     const uint32_t trained = loader::trained_context(snap);
     cli::check_before_load(max_len_arg, trained, /*require_quantum=*/true);
-    const auto& desc = loader::check_checkpoint(snap, cli::load_len(max_len_arg, trained), true, pipe.tp());
+    const auto& desc = loader::check_checkpoint(snap, cli::load_len(max_len_arg, trained), pipe.tp());
     if (pipe.on() && !pipe.split_auto) runtime::require_split(desc, pipe.split);
     qwen_files.emplace(snap, std::move(eos), trained, desc);
   };
@@ -2459,15 +2581,15 @@ int run(int argc, char** argv) {
   }
   if (spec_arg == "auto" && is_q4 && !dflash.have_model) {
     // each model's own drafter (cached_drafter looks per model: Flash-Next's is hidden 2560, Qwen4-35B-A3B's 2048).
-    // Qwen4-35B-A3B takes its drafter with one request a card on one card, pp and replica (served against MTP, same
-    // text, cli::qwen4exp::auto_keeps_head); --parallel auto on two cards stays tp with the head.
+    // Qwen4-35B-A3B takes its drafter with any count in every mode (cli::qwen4exp::auto_keeps_head); --parallel auto
+    // on two cards is tp (pp with several requests).
     const std::string q4_name = cli::qwen4exp::model_name(path);
     const bool flash_next = q4_name == "Qwen3.8-Flash-Next";
     const bool q4_moe = q4_name == "Qwen4-35B-A3B";
     const std::string drafter = flash_next || q4_moe ? cli::qwen4exp::cached_drafter(q4_name) : "";
     cli::Parallel q4_mode = pipe.mode;
     if (pipe.mode == cli::Parallel::Auto && q4_seqs) {
-      q4_mode = cli::Parallel::Pp;
+      q4_mode = get_hardware().cards == 2 ? cli::Parallel::Pp : cli::Parallel::One;
     } else if (q4_moe && pipe.mode == cli::Parallel::Auto) {
       q4_mode = get_hardware().cards == 2 ? cli::Parallel::Tp : cli::Parallel::One;
     } else if (pipe.mode == cli::Parallel::Auto && !have_q4_layers && !drafter.empty()) {
@@ -2477,7 +2599,7 @@ int run(int argc, char** argv) {
       q4_files.emplace(loader::resolve_snapshot(path), qa);
       if (get_hardware().cards == 2) q4_mode = cli::Parallel::Tp;
     }
-    const std::string why = cli::qwen4exp::auto_keeps_head(drafter, q4_mode, q4_name, max_num_seqs);
+    const std::string why = cli::qwen4exp::auto_keeps_head(drafter, q4_mode, q4_name);
     auto_dflash = why.empty();
     if (auto_dflash) {
       dflash.model = drafter;
@@ -2533,14 +2655,20 @@ int run(int argc, char** argv) {
   cli::dflash::check_flags(dflash);
   // bf16 KV, attention v2; pipeline parallel.
   cli::dflash::check_engine(dflash, pipe.on(), kv_cache, /*pipeline_served=*/true);
-  // --spec dflash serves up to kDflashSlots requests a card (above it MTP is faster).
+  // --spec dflash serves up to kDflashSlots requests a card (above it MTP is faster); Qwen4-35B-A3B's two cards share
+  // 2 kDflashSlots under pp and tp too (its engine's two groups of drafter sessions and row lists).
+  if (is_q4 && cli::qwen4exp::model_name(path) == "Qwen4-35B-A3B" &&
+      (pipe.mode == cli::Parallel::Pp || pipe.mode == cli::Parallel::Tp ||
+       (pipe.mode == cli::Parallel::Auto && get_hardware().cards == 2)))
+    per_card = (max_num_seqs + 1) / 2;
   if (dflash.on && per_card > cli::dflash::kDflashSlots &&
       !(pipe.mode == cli::Parallel::Auto && !is_q4 && !is_kol && max_num_seqs <= 2 * cli::dflash::kDflashSlots))
     throw std::runtime_error("--max-num-seqs " + std::to_string(max_num_seqs) + " gives a card " +
                              std::to_string(per_card) + " requests at once; --spec dflash serves up to " +
                              std::to_string(cli::dflash::kDflashSlots) +
                              " a card (more are faster with MTP) - use --spec mtp, or --max-num-seqs " +
-                             std::to_string(pipe.replica() ? 2 * cli::dflash::kDflashSlots : cli::dflash::kDflashSlots));
+                             std::to_string(per_card < max_num_seqs ? 2 * cli::dflash::kDflashSlots
+                                                                    : cli::dflash::kDflashSlots));
   // MTP chooses K per iteration from each request's own acceptance, over the int8 head's measured
   // cost table (the Qwen family) or Qwen3.8-Flash-Next's own (its verify rows read their own experts).
   if (mtp_on && spec.adaptive) {
@@ -2603,7 +2731,7 @@ int run(int argc, char** argv) {
       qa.vision_bytes = cli::VisionSide::planned_bytes(qs.vision_dir, qs.vision_max_pixels, qs.vision_min_pixels);
     return serve_qwen4exp(qs, options, hardware, q4_files, explain_q4_auto);
   }
-  // --vision on Qwen3.8 and Ornith: the tower's VRAM kept off card 0 by every plan below, then loaded beside the engine
+  // --vision on Qwen3.8: the tower's VRAM kept off card 0 by every plan below, then loaded beside the engine
   QwenVision qwen_vision{vision_dir, f.vision_max_pixels.value, f.vision_min_pixels.value, 0};
   if (!vision_dir.empty()) {
     qwen_vision.bytes = cli::VisionSide::planned_bytes(vision_dir, qwen_vision.max_pixels, qwen_vision.min_pixels);
@@ -2808,7 +2936,6 @@ int run(int argc, char** argv) {
   if (drafter) drafter->attach(engine);
   if (have_pp_backend) engine.set_prefill_backend(pp_backend);
   engine.set_prefill_chunk_cap(settled.chunk_cap);
-  engine.set_prefill_dense_bf16(settled.dense_bf16);
   // Prefill setup at load, not in the first request: on l0-int8 this is the
   // one-time rotated column-scale pass.
   engine.prepare_prefill();
@@ -2816,9 +2943,7 @@ int run(int argc, char** argv) {
   attach_vision(options, context, snapshot_dir, qwen_vision);
   // the sampler masks at the tokenizer's count, the greedy argmax at the
   // descriptor's vocab_used (argmax.cl VOCAB_USED). They agree on every model served:
-  // Qwen3.8 248077 and Ornith 248077 - the int4 checkpoint's tokenizer.json
-  // defines Qwen3.8's ids (the base checkpoint's stopped at </think>, 248070,
-  // which the descriptor masked from between 11ab54f and a later descriptor fix). A checkpoint whose
+  // Qwen3.8 248077. A checkpoint whose
   // tokenizer.json and descriptor disagree is said once at startup
   // rather than discovered as an undecodable id.
   const model::ModelDesc& served = *engine.model().desc;
@@ -2849,7 +2974,7 @@ int run(int argc, char** argv) {
   }
   std::optional<server::LiveCost> live;   // the server measures its own round costs (the table is the prior)
   if (mtp_on || dflash.on) {
-    const server::RowCost rp = served.is_moe() ? server::RowCost::ornith() : server::RowCost{dflash.on};
+    const server::RowCost rp{dflash.on};
     if (slots_engine) {
       measure_round_costs(live, slots_engine->adapter(0), options, rp);
       slots_engine->set_live_costs(&*live);
@@ -2874,7 +2999,7 @@ int run(int argc, char** argv) {
              runtime::prefill_backend_name(engine.prefill_backend()), mtp_on && spec.adaptive ? "auto, max " : "",
              mtp_k, loader::lm_head_form_name(lm_head),
              runtime::kv_cache_name(engine.kv_cache()));
-  print_proposer(options, mtp_on && spec.adaptive, served.is_moe(), served.name);
+  print_proposer(options, mtp_on && spec.adaptive);
   cli::notice_int8_prefill(engine.prefill_backend(), served);
   if (options.spec_mtp_lookup)
     std::print(stderr,

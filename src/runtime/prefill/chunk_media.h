@@ -10,7 +10,7 @@
 #include "runtime/prompt_media.h"
 #include "runtime/qwen4exp/qwen4exp_media.h"
 
-// A request's images (runtime::PromptMedia) as one prompt chunk of runtime::Engine's models (Qwen3.8-27B, Ornith 1.5)
+// A request's images (runtime::PromptMedia) as one prompt chunk of runtime::Engine's models (Qwen3.8-27B)
 // reads them - qwen4exp_media.h's staging and rules, the positions' (t, h, w) table from the group start (a multiple of
 // kMediaBlock) before the chunk. Device-free beside the host allocations.
 namespace runtime::prefill {

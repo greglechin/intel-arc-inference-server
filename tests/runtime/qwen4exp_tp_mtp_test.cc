@@ -9,8 +9,12 @@
 //              M = 1 step's arithmetic)
 //          (2) greedy loop at K = 1..3 (draft k, verify, accept the drafts equal to the verify's argmax,
 //              commit): the n ids equal the plain run's; acceptance printed
-//          (3) a snapshot at the prompt's end restored into a reset engine, then the loop at K 3: the same ids
-//          (4) the prompt PREFILLED (the head's pass on card 1), then the loop at K 3: the plain run's prefilled ids
+//          (3) a snapshot at the prompt's end restored into a reset engine, then the loop at K 3: the same ids;
+//              (3b) the same snapshot restored over another prompt's state (2100 ids prefilled, 16 generated) with no
+//              reset between, as the prefix cache restores: the same ids
+//          (4) the prompt PREFILLED (the head's pass on card 1), then the loop at K 3: the plain run's prefilled ids;
+//              (4b) a snapshot saved right after that prefill under a block hook (the server's deferred prompt-end
+//              store), restored as (3b): the same ids
 //   plain also writes each prompt's n greedy ids after a prefill (after the ingest ones)
 //   cost tp with the head, <ids file> unused: after the 2100-id prompt, a draft step
 //          and a verify at K = 0..3, ms (medians of 16 iterations, interleaved; the head's drafts are the same work at
@@ -416,6 +420,23 @@ int main(int argc, char** argv) {
     std::printf("tp-mtp: (3) prompt %zu, restored snapshot, K 3: %s (first difference at %zu), acceptance %.3f\n",
                 lens[i], f3 == n ? "the plain run's ids" : "DIFFER", f3, drafted ? double(accepted) / drafted : 0.0);
     bad += f3 != n;
+    // (3b) the same snapshot restored over another prompt's state, no reset between (the prefix cache's restore)
+    {
+      Ids other(2100);
+      for (size_t j = 0; j < other.size(); ++j) other[j] = src[(j + 7) % src.size()];
+      e.reset();
+      e.prefill(other);
+      e.generate(16);
+      e.load_state(st.data(), at);
+      e.load_kv(0, at, kv.data());
+      e.set_token(pend);
+      drafted = accepted = 0;
+      const Ids s3 = speculative(e, rq::kMaxDraft, n, drafted, accepted);
+      const size_t f3b = first_diff(s3, plain[i]);
+      std::printf("tp-mtp: (3b) prompt %zu, restored over another prompt's state, K 3: %s (first difference at %zu)\n",
+                  lens[i], f3b == n ? "the plain run's ids" : "DIFFER", f3b);
+      bad += f3b != n;
+    }
     // (4) prefilled
     e.reset();
     e.prefill(p);
@@ -425,6 +446,37 @@ int main(int argc, char** argv) {
     std::printf("tp-mtp: (4) prompt %zu, prefilled, K 3: %s (first difference at %zu), acceptance %.3f\n", lens[i],
                 f4 == n ? "the plain run's prefilled ids" : "DIFFER", f4, drafted ? double(accepted) / drafted : 0.0);
     bad += f4 != n;
+    // (4b) a snapshot right after the prefill (the server's prompt-end store), restored over another prompt's state
+    {
+      e.reset();
+      std::vector<uint8_t> logits_at_end;
+      e.set_block_hook([&](uint32_t end, bool) {   // the prefix cache's: the prompt end's hook (its store deferred)
+        if (end == p.size()) logits_at_end.assign(1, 1);
+      });
+      e.prefill(p);
+      e.set_block_hook({});
+      CHECK_EQ(logits_at_end.size(), size_t(1));
+      // in the driver's host memory, as b70-serve's prefix cache holds them on two cards (PinnedAlloc, plain Host)
+      l0::Mem st2(*rig.c0, l0::MemKind::Host, e.state_bytes(), size_t(64) << 10),
+          kv2(*rig.c0, l0::MemKind::Host, e.kv_bytes(uint32_t(p.size())), size_t(64) << 10);
+      const uint32_t at2 = e.pos(), pend2 = e.pending();
+      e.save_state(st2.ptr());
+      e.save_kv(0, at2, kv2.ptr());
+      Ids other(2100);
+      for (size_t j = 0; j < other.size(); ++j) other[j] = src[(j + 7) % src.size()];
+      e.reset();
+      e.prefill(other);
+      e.generate(16);
+      e.load_state(st2.ptr(), at2);
+      e.load_kv(0, at2, kv2.ptr());
+      e.set_token(pend2);
+      drafted = accepted = 0;
+      const Ids s4b = speculative(e, rq::kMaxDraft, n, drafted, accepted);
+      const size_t f4b = first_diff(s4b, plain_pf[i]);
+      std::printf("tp-mtp: (4b) prompt %zu, saved after the prefill, restored over another prompt's state, K 3: %s "
+                  "(first difference at %zu)\n", lens[i], f4b == n ? "the plain run's prefilled ids" : "DIFFER", f4b);
+      bad += f4b != n;
+    }
   }
   CHECK_EQ(bad, 0);
   std::printf("qwen4exp_tp_mtp_test OK\n");

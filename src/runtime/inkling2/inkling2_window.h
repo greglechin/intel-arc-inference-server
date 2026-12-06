@@ -1,6 +1,6 @@
 #pragma once
-// Inkling's draft window: how many DSpark drafts a round verifies, by expected ids per plain step of cost (the form
-// of basalt's draft policy). For K drafts the expected ids are E(K) = 1 + q1 + q1 q2 + ... + q1 ... qK, q_i the
+// Inkling's draft window: how many DSpark drafts a round verifies, by expected ids per plain step of cost. For K
+// drafts the expected ids are E(K) = 1 + q1 + q1 q2 + ... + q1 ... qK, q_i the
 // request's running acceptance at draft position i given the earlier drafts were accepted; the cost is the draft pass
 // plus the verify of K + 1 rows, both in plain steps from a measured table - a table, not the request's own timings,
 // so the same request makes the same rounds (verify rows are not the plain step's arithmetic). The K with the most ids

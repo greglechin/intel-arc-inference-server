@@ -43,11 +43,11 @@ struct Shape {
   uint32_t experts, top_k, hidden, inter, router_n;
   uint32_t slots() const { return top_k + 1; }
   uint32_t shared_block() const { return experts; }
-  // u32 words of one expert's gate||up / down layout-1 block (loader/moe_layout.h).
+  // u32 words of one expert's gate||up / down layout-1 block (the loader's expert layout).
   size_t gate_up_words() const { return size_t(2 * inter / 16) * (hidden / 64) * 136; }
   size_t down_words() const { return size_t(hidden / 16) * (inter / 64) * 136; }
 };
-inline Shape ornith_shape() { return {256, 8, 2048, 512, 272}; }
+inline Shape e256_shape() { return {256, 8, 2048, 512, 272}; }
 
 struct Route {
   uint32_t ids[8] = {};
