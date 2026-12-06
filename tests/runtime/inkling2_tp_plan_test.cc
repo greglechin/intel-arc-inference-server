@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "check.h"
+#include "cli/inkling2_decode.h"
+#include "cli/pipeline_args.h"
 #include "loader/lm_head_int8.h"
 #include "runtime/inkling2/inkling2_sizes.h"
 #include "runtime/inkling2/inkling2_tp_split.h"
@@ -192,5 +194,47 @@ int main(int argc, char** argv) {
         for (const auto& c : ink::tp_sizes(d, one, at, draft, ink::kPrefillRows, kv8, int8_pass))
           CHECK(c.memory().total() <= capacity - reserve);
     }
+  // Four cards, --parallel replica-tp: N in {1, 2, 4, 8, 16} requests as two pairs, each pair the tp plan above for
+  // ceil(N / 2) (N = 1 keeps the second pair idle): at --max-len auto every pass, KV form and drafter state starts -
+  // the DFlash 2 drafter up to kDraftSeqs a pair (refused beside more) - and 17 requests are refused.
+  for (const uint32_t total : {1u, 2u, 4u, 8u, 2 * ink::kMaxTpSeqs}) {
+    cli::PipelineArgs args;
+    cli::parse_parallel("replica-tp", args);
+    CHECK_EQ(cli::check_max_num_seqs(args, total, true), total);
+    const uint32_t per_pair = cli::per_pair_requests(total, cli::pair_count(4));
+    for (const auto& [kv8, int8_pass] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}})
+      for (const bool draft : {true, false}) {
+        bool refused = false;
+        try {
+          cli::inkling2::check_seqs("tp", per_pair, draft ? "dflash" : "off");
+        } catch (const std::runtime_error&) {
+          refused = true;
+        }
+        CHECK_EQ(refused, draft && per_pair > ink::kDraftSeqs);
+        if (refused) continue;
+        if (draft && per_pair > 1) continue;   // the DFlash 2 pools are inkling2_pool_plan_test's (it loads the drafter)
+        if (per_pair == 1) {
+          CHECK(ink::tp_max_len_that_fits(d, one, capacity, reserve, draft, ink::kPrefillRows, kv8, int8_pass) >= 65536);
+          continue;
+        }
+        const auto pool = cli::inkling2::served_tp_pool(d, one, capacity, reserve, cli::MaxLenArg{true, 0}, per_pair,
+                                                        draft, ink::kPrefillRows, kv8, int8_pass);
+        CHECK(pool.pages != 0 && pool.cap >= 65536);
+        for (uint32_t r = 0; r < 2; ++r)
+          CHECK(ink::tp_sizes(d, one, pool.cap, draft, ink::kPrefillRows, kv8, int8_pass)[r].memory().total() <=
+                capacity - reserve);
+      }
+  }
+  {
+    cli::PipelineArgs args;
+    cli::parse_parallel("replica-tp", args);
+    bool refused = false;
+    try {
+      cli::check_max_num_seqs(args, 2 * ink::kMaxTpSeqs + 1, true);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    CHECK(refused);
+  }
   std::printf("inkling2_tp_plan_test: PASS\n");
 }

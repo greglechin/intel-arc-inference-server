@@ -186,11 +186,11 @@ line. Without the flag nothing changes: no thread, no file, no check.
   it the space you can spare; `auto` takes half of the filesystem's free space at the start. The RAM tier sets how much
   of a session comes back at once: size `--prefix-cache-gb` for the longest session you want restored whole.
 - **What survives a restart.** Every entry whose file was complete, as long as the model (the snapshot path, so the
-  revision), `--kv-cache`, the drafter, `--prefill-backend`, whether the server runs `--parallel tp` (`pp` and
-  `replica` share one card's files) and the build (the executable and every compiled kernel, byte for byte) are the
-  ones that wrote it. A server started with another of them reads and writes another
-  subdirectory of `DIR` and never uses these files, so neither an upgrade nor a settings change needs a cleanup: the
-  files no server reads any more age out under the cap. A file that is damaged, truncated
+  revision), `--kv-cache`, the drafter, `--prefill-backend`, whether the server splits every layer over two cards
+  (`--parallel tp` and `replica-tp`; `pp`, `replica` and `replica-pp` share one card's files) and the build (the
+  executable and every compiled kernel, byte for byte) are the ones that wrote it. A server started with another of
+  them reads and writes another subdirectory of `DIR` and never uses these files, so neither an upgrade nor a settings
+  change needs a cleanup: the files no server reads any more age out under the cap. A file that is damaged, truncated
   or not complete is deleted at the start or when it is first read, and costs one earlier restore point. The write is to
   a temporary name, synced and renamed, so killing the server leaves no half file. Stop the server with `SIGTERM` to let
   it finish the writes it has queued: at most what the RAM tier holds, several GB right after a long prompt.
@@ -243,7 +243,9 @@ BMP decode; WebP, TIFF and AVIF are refused by name. Video and audio parts are r
   off card 0 before the context and the experts are sized (the startup chart counts it in card 0's reserve;
   `--vision-max-pixels` shrinks its scratch); without it none of it is held. Only card 0 runs the tower: one card,
   `pp`'s first card, `tp`'s card 0 and `replica`'s card 0 plan with it, `replica`'s card 1 plans as before; under `pp`
-  the split moves up to three layers to device 1. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test,
+  the split moves up to three layers to device 1. On four cards the tower is pair 0's first card's: under `replica-tp`
+  Qwen3.8-27B's other pair plans as before, while Inkling 2 Mini and the Qwen4 family plan both pairs alike, so each
+  pair keeps the tower's bytes off its first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test,
   the planner's 32.53 GB card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 152,064 positions become
   134,144; the full 262,144 fits today only with `--kv-cache int8`, and still does with it and no proposer (with MTP:
   246,528 positions with the tower, 243,456 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool
@@ -709,6 +711,30 @@ MTP in `b70-serve`:
   with 4-row lookup verifies (re-emitting 1.45-1.51x, quoting 1.12x, renaming 0.98-1.07x); tool calls 1.00x, code
   1.00x, prose 1.05x, every output identical but one 32k quoting prompt, which writes another text from its 14th
   token.
+
+### Four cards: two pairs behind one server
+
+With four B70s visible, `--parallel replica-tp` and `--parallel replica-pp` run the model on two pairs of cards, each
+pair `tp` or `pp` as on two cards, and split the requests over the pairs (`--max-num-seqs N` up to twice what one pair
+takes, rounded up for the first pair). Each pair has its own KV page pool and its own drafter; the second pair's load
+reuses the first's host tables (the n-gram table, the embedding, the experts' host mirrors) and CPU expert pool, so host
+memory holds one copy of the model. A lone request runs on the first pair and leaves the second idle.
+
+```
+# Qwen4-35B-A3B and Qwen3.8-Flash-Next: two pp pairs (what --parallel auto picks from --max-num-seqs 2 up on four cards)
+./build/src/cli/b70-serve $Q4 --parallel replica-pp --max-num-seqs 8
+# the same with every layer split over each pair; Qwen3.8-27B and Inkling 2 Mini take only this form
+./build/src/cli/b70-serve $Q4 --parallel replica-tp --max-num-seqs 8
+```
+
+The gate picks the pairs from the cards' peer access and a bandwidth probe (the three ways to split four cards into two
+pairs; the pair with the better of its slower direction wins, canonical order within 2 %), and prints the pairing. With
+three visible cards it uses the best pair and says so; with more than four it refuses and names `ZE_AFFINITY_MASK`.
+`--parallel tp` across four cards is refused (use `replica-tp`). Kolibri-1 serves one request at a time and has no pair
+mode. Two pairs of cards have been checked on a two-card machine only, as two pairs on the same two cards one request
+at a time (tests `same_cards_replica_tp_test`, `same_cards_replica_q4_test`, `qwen4exp_shared_host_test`): two pairs
+running at once on the same two cards cannot be compared there, because their crossing kernels wait for partners on the
+other pair's busy card.
 
 ### Several requests at once: `--max-num-seqs N`
 

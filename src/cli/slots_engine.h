@@ -442,6 +442,11 @@ class SlotsEngineT : public server::BatchEngineIface {
     return active > mtp_active_max_ ? active : step_rows(active);
   }
   double row_cost(const std::vector<uint32_t>& ks) override {
+    // Qwen4 verifies four rows per request in each 16-row list even when the policy asks for fewer
+    // drafts. Deal those drafts round-robin: pricing by the requested rows can trade away drafts
+    // without saving the second verify.
+    if constexpr (requires { Traits::row_k(e_, 2u); })
+      if (df_ && ks.size() > 2) return 0;
     if constexpr (Traits::kLookupInside) {   // Inkling's 8-row lists: the costs it measures (the plain step the unit)
       if (!live_) return 0;
       server::RowCost c = live_->row_cost(live_pos_);

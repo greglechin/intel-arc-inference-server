@@ -300,7 +300,7 @@ median of 3). One card with one request, `tp` and `replica` (one request a card)
 | 8 requests, two cards `replica`, MTP | 372 | 327 | 248 | |
 | 8 requests, two cards `replica`, DFlash 2 | 876 (99-122 a request) | 456 (33-72) | 358 (18-157) | 562 (6k, total) |
 | 4 requests, two cards `tp`, DFlash 2 | 432 (97-123 a request) | 245 (46-83) | 162 (20-120) | 254 (6k, total) |
-| 4 requests, two cards `pp`, DFlash 2 | 467 (106-128 a request) | 232 (50-67) | 170 (17-123) | 250 (6k, total) |
+| 4 requests, two cards `pp`, DFlash 2 | 472 | 276 | 180 | 250 (6k, total) |
 
 The drafter against MTP on the same server and text (served golden and tool-call sets, one request at a time, the
 DFlash 2 drafter's t/s over MTP's): `pp` code 337 against 220 (x1.53), prose 153 against 151 (x1.01), tool calls x1.04
@@ -316,10 +316,11 @@ several requests (up to 4 a card, 8 on two cards).
 Under `pp` with `--spec dflash` a step of 3-4 requests runs the same batched draft and one 16-row verify, a list a
 card over the rows' hand-off; two requests keep a request a thread (each its own draft and verify). The shared step
 against a request a thread, both drafting: 4 requests code x1.04, prose x0.96, tool calls x1.07; 2 requests code
-x0.93, prose x0.90, tool calls x0.84. The drafter against MTP under `pp` (the shared step): 4 requests code x1.46,
-prose x0.91, tool calls x0.84; 2 requests code x1.57, prose x0.97, tool calls x0.76. With 8 requests (two groups of
-4, a batched draft and a 16-row verify each, one after the other) against MTP taking turns: code x1.28, prose x0.65,
-cjk x0.68, tool calls x0.55 (33 of 36 on the same text) - taking turns keeps both cards busy, the shared step does not.
+x0.93, prose x0.90, tool calls x0.84. The drafter against MTP under `pp` at 4 requests is code x1.42,
+prose x0.90 and tool calls x0.90 (28 of 36 on the same text). At 2 requests it is code x1.57, prose x0.97 and
+tool calls x0.76. With 8 requests, the drafter batches drafts in two groups of 4 and overlaps their verify halves across
+the cards. Against MTP taking turns, code is x1.55, prose x0.92, cjk x0.99 and tool calls x0.85 (29 of 36 on the same
+text).
 Under `tp` a step of 2-4 requests is one batched draft (the split draft's two lists over every request's
 block) and one 16-row verify a card over row cards of their own; the drafter against MTP under `tp` (same golden and
 tool-call sets): 4 requests tool calls x1.46 (29 of 36 on the same text), code x1.91; 2 requests tool calls x1.09, code

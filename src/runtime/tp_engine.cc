@@ -990,6 +990,7 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) const {
   tp::KvSplit ks{};
   if (mtp_) ks = tp::kv_split(d.fa_layers, model::kTpSize * d.fa_kv_heads, cd(0).mtp->kv_lay.kv_heads, kv_, n);
   const size_t out_tensor = 2 * tensor + ks.head_tensor();
+  std::vector<uint8_t> staged;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     const PersistentBuffers& p = cd(r).persist;
     size_t at = 0;   // in the card's own layout
@@ -997,9 +998,15 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) const {
       const size_t t = at / tensor, in = at % tensor;
       const size_t unit = in < rows ? p.kv_lay.row_bytes() : p.kv_lay.scale_row_bytes();
       uint8_t* dst = h + t * out_tensor + 2 * in + (in < rows ? 0 : ks.rows_head) + r * unit;
-      // a card's K (V) is at most 16 layers x 262144 positions (the trained context; a pool's too) x 1 KiB = 4 GiB
-      contract_assert(run.end <= kCopyRowsReach);
-      copy_rows(snap_copy(r), dst, 2 * unit, run.dev, unit, unit, run.bytes / unit);
+      if (run.end <= kCopyRowsReach) {
+        copy_rows(snap_copy(r), dst, 2 * unit, run.dev, unit, unit, run.bytes / unit);
+      } else {   // past 4 GiB (a page pool of several requests, 645,120 positions at --max-num-seqs 4): a plain copy
+                 // to the host, then the rows to their places, as load_kv writes them
+        staged.resize(run.bytes);
+        snap_copy(r).copy(staged.data(), run.dev, run.bytes);
+        snap_copy(r).host_synchronize();
+        for (size_t i = 0; i < run.bytes / unit; ++i) std::memcpy(dst + i * 2 * unit, staged.data() + i * unit, unit);
+      }
       at += run.bytes;
     }
   }

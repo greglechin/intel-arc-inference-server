@@ -32,14 +32,17 @@
 #include <stdexcept>
 #include <string>
 
+#include "cli/pcie_link.h"
+
 #include "runtime/buffer_sizes.h"
 #include "runtime/pipeline_plan.h"
 #include "runtime/prefill_backend.h"
 
 namespace cli {
 
-// The parallel mode as given; `devices` is the resolved device count (1 or 2).
-enum class Parallel { Auto, One, Pp, Replica, Tp };
+// The parallel mode as given; `devices` is the resolved device count (1 or 2). ReplicaTp and ReplicaPp are four
+// cards as two pairs behind one router: each pair runs the model tensor parallel (tp) or pipeline parallel (pp).
+enum class Parallel { Auto, One, Pp, Replica, Tp, ReplicaTp, ReplicaPp };
 
 struct PipelineArgs {
   Parallel mode = Parallel::Auto;
@@ -50,6 +53,7 @@ struct PipelineArgs {
   bool on() const { return devices > 1; }   // pipeline parallel (replica keeps devices 1: one engine per card)
   bool replica() const { return mode == Parallel::Replica; }
   bool tp() const { return mode == Parallel::Tp; }   // (devices stays 1: on() is pipeline parallel's)
+  bool pairs() const { return mode == Parallel::ReplicaTp || mode == Parallel::ReplicaPp; }   // two pairs of cards
   // The mode was named (1 or pp) - each family's default applies otherwise.
   bool given() const { return mode != Parallel::Auto; }
 };
@@ -70,8 +74,14 @@ inline void parse_parallel(const std::string& v, PipelineArgs& a) {
   } else if (v == "tp") {   // tensor parallel (b70-decode, Qwen3.8)
     a.mode = Parallel::Tp;
     a.devices = 1;
+  } else if (v == "replica-tp") {   // two tensor-parallel pairs (b70-serve, four cards)
+    a.mode = Parallel::ReplicaTp;
+    a.devices = 1;
+  } else if (v == "replica-pp") {   // two pipeline-parallel pairs (b70-serve, four cards: Qwen4 family)
+    a.mode = Parallel::ReplicaPp;
+    a.devices = 1;
   } else {
-    throw std::runtime_error("--parallel expects auto, 1, pp, replica or tp, got '" + v + "'");
+    throw std::runtime_error("--parallel expects auto, 1, pp, replica, replica-tp, replica-pp or tp, got '" + v + "'");
   }
 }
 
@@ -110,6 +120,35 @@ inline void require_two_devices_for_tp(uint32_t gpus) {
   if (gpus < 2)
     throw std::runtime_error("--parallel tp needs two GPUs and Level Zero shows " + std::to_string(gpus) +
                              " - is ZE_AFFINITY_MASK hiding the second card (docs/01-hardware.md)?");
+}
+
+// --parallel tp across four visible cards is refused (the model runs on one pair: --parallel replica-tp / replica-pp
+// use all four); the text names PCIe 3.0 when the cards' slots train at 8 GT/s (cli/pcie_link.h).
+inline void require_not_four_for_tp(uint32_t gpus) {
+  if (gpus == 4) throw std::runtime_error(tp_four_cards_message(slowest_card_link_gts()));
+}
+
+// Four cards make two pairs behind one router, any other count one; a request count splits over the pairs.
+inline uint32_t pair_count(uint32_t cards) { return cards == 4 ? 2u : 1u; }
+inline uint32_t per_pair_requests(uint32_t n, uint32_t pairs) { return (n + pairs - 1) / pairs; }
+
+// --parallel replica-tp / replica-pp: four visible cards, the model each pair serves, before anything is loaded.
+inline void require_four_devices_for_pairs(const PipelineArgs& a, uint32_t cards) {
+  if (cards != 4)
+    throw std::runtime_error(std::string("--parallel ") + (a.mode == Parallel::ReplicaTp ? "replica-tp" : "replica-pp") +
+                             " runs two pairs of cards and needs four GPUs; " + std::to_string(cards) +
+                             " usable - --parallel auto picks the mode for them");
+}
+// `kolibri`, `inkling` and `qwen4` name the family; the pair modes each family has.
+inline void check_pairs_model(const PipelineArgs& a, bool kolibri, bool inkling, bool qwen4) {
+  if (!a.pairs()) return;
+  if (kolibri)
+    throw std::runtime_error("--parallel replica-tp / replica-pp: Kolibri-1 serves one request at a time (pp), no "
+                             "second pair to feed - --parallel auto or pp");
+  if (a.mode == Parallel::ReplicaPp && !qwen4)
+    throw std::runtime_error(std::string("--parallel replica-pp serves Qwen4-35B-A3B and Qwen3.8-Flash-Next (their pp "
+                                         "engine); ") + (inkling ? "Inkling 2 Mini" : "this model") +
+                             " runs --parallel replica-tp");
 }
 
 // The override flag under --parallel auto means pipeline parallel (it has no meaning on one card).
@@ -210,6 +249,13 @@ inline void require_two_devices_for_replica(uint32_t gpus) {
 inline constexpr uint32_t kSlotsPerCard = runtime::SlotDims::kMaxSeqs;
 inline constexpr uint32_t kTpSlots = runtime::SlotDims::kMaxTpSeqs;
 inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) {
+  if (a.mode == Parallel::ReplicaTp) {
+    if (n > 2 * kTpSlots)
+      throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": --parallel replica-tp runs at most " +
+                               std::to_string(2 * kTpSlots) + " requests at once (" + std::to_string(kTpSlots) +
+                               " a pair)");
+    return;
+  }
   if (a.tp()) {
     if (n > kTpSlots)
       throw std::runtime_error("--max-num-seqs " + std::to_string(n) + ": --parallel tp runs at most " +
@@ -229,6 +275,10 @@ inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) 
 // Before the device: --parallel tp takes 1 to kTpSlots and pp runs one request; replica runs a request on each card,
 // so N is 2 to 8 there and 2 (one slot a card) when not given. Returns N.
 inline uint32_t check_max_num_seqs(const PipelineArgs& a, uint32_t n, bool given) {
+  if (a.mode == Parallel::ReplicaTp) {   // one request keeps the second pair idle
+    check_slot_limit(a, n, 4);
+    return n;
+  }
   if (a.replica()) {
     if (!given) return 2;
     if (n < 2)
@@ -245,12 +295,12 @@ inline uint32_t check_max_num_seqs(const PipelineArgs& a, uint32_t n, bool given
                              "(--parallel 1)");
   return n;
 }
-// After the hardware gate (`cards` visible): --parallel auto with N > 1 is replica on two cards, one card's slots on
-// one; then the limit - kSlotsPerCard a card.
+// After the hardware gate (`cards` visible): --parallel auto with N > 1 is replica on two cards, two tp pairs on four,
+// one card's slots on one; then the limit - kSlotsPerCard a card, kTpSlots a pair.
 inline void resolve_max_num_seqs(PipelineArgs& a, uint32_t n, uint32_t cards) {
   if (n <= 1) return;
   if (a.mode == Parallel::Auto) {
-    a.mode = cards >= 2 ? Parallel::Replica : Parallel::One;
+    a.mode = cards == 4 ? Parallel::ReplicaTp : cards >= 2 ? Parallel::Replica : Parallel::One;
     a.devices = 1;
   }
   check_slot_limit(a, n, cards);

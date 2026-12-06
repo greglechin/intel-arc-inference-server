@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <print>
 #include <ranges>
@@ -192,7 +193,20 @@ void PrefixSlots::store(uint32_t slot, uint32_t end) {
 struct Scheduler::Impl {
   mutable std::mutex mu;
   std::condition_variable cv;
-  std::deque<std::shared_ptr<Job>> waiting;   // mu
+  std::deque<std::shared_ptr<Job>> waiting;   // mu: arrived; with several pairs, until a pair's queue takes it
+  // several pairs (BatchEngineIface::pairs): the requests placed on a pair, in arrival order (a paused one first); mu
+  uint32_t n_pairs = 1;
+  std::vector<std::deque<std::shared_ptr<Job>>> pair_waiting;
+  template <class F>
+  void each_queue(F f) {   // mu
+    f(waiting);
+    for (auto& q : pair_waiting) f(q);
+  }
+  size_t queued() {   // mu
+    size_t n = 0;
+    each_queue([&](auto& q) { n += q.size(); });
+    return n;
+  }
   size_t active = 0;                          // mu: slots held
   uint64_t next_order = 0;                    // mu
   uint64_t wake = 0;                          // mu: bumped by submit, cancel and incoming()
@@ -266,6 +280,12 @@ Scheduler::Scheduler(BatchEngineIface& engine, SchedulerOptions opts, SlotCacheI
   }
   impl_->ended.assign(impl_->n_slots, 0);
   impl_->media.assign(impl_->n_slots, false);
+  impl_->n_pairs = std::max<uint32_t>(engine_.pairs(), 1);
+  if (impl_->n_pairs > 1) {
+    impl_->pair_waiting.resize(impl_->n_pairs);
+    for (uint32_t s = 0; s < impl_->n_slots; ++s)
+      if (pair_of(s) >= impl_->n_pairs) throw std::invalid_argument("Scheduler: a slot's pool group is not below the engine's pairs");
+  }
   if (opts_.lookup) {   // server.cc's refusals for external lookup, per engine
     if (engine_.verify_k() == 0)
       throw std::invalid_argument("external prompt-lookup drafts: this engine cannot verify them");
@@ -341,7 +361,7 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const size_t free = impl_->n_slots - impl_->active;
-    if (impl_->waiting.size() >= free + opts_.queue_depth) return nullptr;
+    if (impl_->queued() >= free + opts_.queue_depth * impl_->n_pairs) return nullptr;
     job->arrived = now();
     job->order = impl_->next_order++;
     impl_->waiting.push_back(job);
@@ -372,7 +392,7 @@ void Scheduler::cancel(const std::shared_ptr<Job>& job) {
 
 size_t Scheduler::waiting() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
-  return impl_->waiting.size();
+  return impl_->queued();
 }
 
 size_t Scheduler::active() const {
@@ -397,9 +417,13 @@ double Scheduler::hold_s() const { return opts_.admission == Admission::Batched 
 double Scheduler::hold_remaining() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   const size_t free = impl_->n_slots - impl_->active;
-  if (!holds() || impl_->waiting.empty() || free == 0 || impl_->waiting.size() >= free)
-    return -1;
-  return std::max(0.0, hold_s() - (now() - impl_->waiting.front()->arrived));
+  const size_t queued = impl_->queued();
+  if (!holds() || queued == 0 || free == 0 || queued >= free) return -1;
+  double first = std::numeric_limits<double>::max();
+  impl_->each_queue([&](auto& q) {
+    if (!q.empty()) first = std::min(first, q.front()->arrived);
+  });
+  return std::max(0.0, hold_s() - (now() - first));
 }
 
 // Replica x slots: a card is busy while one of its slots has a chunk in flight that has not finished - any call on
@@ -426,30 +450,35 @@ bool Scheduler::card_busy(uint32_t card) const {
 // with it, so requests sent together prefilled one card after the other: a free slot there counts by
 // its match and its card's running requests only, and when it would win on those the request waits
 // for the next tick; on a tie the idle card takes it.
-int Scheduler::pick_slot(const Job& job) const {
+// `avoid`: a slot whose pool is left out (-1: none) - the request's prefix pool had no room for it. `only`: the one
+// pair whose slots are looked at (-1: all). Several pairs (BatchEngineIface::pairs): the running requests and the
+// free slots are counted per pair (pair_of), not per card - a pair's cards are requests of one engine.
+int Scheduler::pick_slot(const Job& job, int avoid, int only) const {
   int best = -1;
   uint32_t best_match = 0, best_held = 0, best_free = 0, best_running = 0;
   uint32_t busy_match = 0, busy_running = UINT32_MAX;
   const size_t need = job.req.prompt.size() + 1;
-  std::vector<uint32_t> free_on(impl_->n_cards, 0), running_on(impl_->n_cards, 0);
-  for (uint32_t s = 0; s < impl_->n_slots; ++s) ++(impl_->slots[s] ? running_on : free_on)[impl_->slot_card[s]];
+  std::vector<uint32_t> free_on(std::max(impl_->n_cards, impl_->n_pairs), 0), running_on(free_on);
+  for (uint32_t s = 0; s < impl_->n_slots; ++s) ++(impl_->slots[s] ? running_on : free_on)[pair_of(s)];
   std::vector<bool> busy(impl_->n_cards, false);
   for (uint32_t c = 0; c < impl_->n_cards; ++c) busy[c] = card_busy(c);
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
     if (impl_->slots[s] || impl_->slot_len[s] < need) continue;
+    if (avoid >= 0 && same_pool(s, static_cast<uint32_t>(avoid))) continue;
+    if (only >= 0 && pair_of(s) != static_cast<uint32_t>(only)) continue;
     uint32_t m = cache_ ? cache_->match(s, cache_ids(job)) : 0;
     // in a pool only a match that continues the slot's session counts - a shorter one (a shared first id)
     // would drop that session from the card for nothing, while a slot holding no pages is free.
     if (pooled(s) && m < cache_held(s)) m = 0;
     if (busy[impl_->slot_card[s]]) {
       busy_match = std::max(busy_match, m);
-      busy_running = std::min(busy_running, running_on[impl_->slot_card[s]]);
+      busy_running = std::min(busy_running, running_on[pair_of(s)]);
       continue;
     }
     const uint32_t h = pooled(s) ? engine_.pages_held(s) : cache_ ? cache_->held(s) : 0;   // pages held
     // with a pool a card's room is its free pages, not its free slots.
-    const uint32_t f = pooled(s) ? engine_.card_pages_free(impl_->slot_card[s]) : free_on[impl_->slot_card[s]];
-    const uint32_t r = running_on[impl_->slot_card[s]];
+    const uint32_t f = pooled(s) ? engine_.card_pages_free(impl_->slot_card[s]) : free_on[pair_of(s)];
+    const uint32_t r = running_on[pair_of(s)];
     const bool better = best < 0 || m > best_match ||
                         (m == best_match && (m == 0 && r != best_running ? r < best_running
                                              : m == 0 && f != best_free  ? f > best_free
@@ -1110,7 +1139,7 @@ bool Scheduler::spec_cards() {
   bool queued = false;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
-    queued = !impl_->waiting.empty();
+    queued = impl_->queued() != 0;
   }
   std::vector<bool> prefilling(impl_->n_cards, false), room(impl_->n_cards, false);
   for (uint32_t s = 0; s < impl_->n_slots; ++s) {
@@ -1323,6 +1352,103 @@ bool Scheduler::same_pool(uint32_t a, uint32_t b) const {
   return impl_->pool_group.empty() ? ca == cb : impl_->pool_group[ca] == impl_->pool_group[cb];
 }
 
+// What a slot's request counts against: with several pairs the pair (its card's pool group), else its card.
+uint32_t Scheduler::pair_of(uint32_t slot) const {
+  const uint32_t card = impl_->slot_card[slot];
+  return impl_->n_pairs > 1 && !impl_->pool_group.empty() ? impl_->pool_group[card] : card;
+}
+
+// Several pairs: the pair a new request queues on (-1: every pair's queue is full), `queued` the requests each pair's
+// queue holds. A pair with a free slot beyond its queued requests starts the request now; among those the one holding
+// the longest prefix of it, else the fewest running and queued requests, then the most free pages (a request granted
+// this tick has taken no pages yet, so the count of requests comes first). With no such pair the request waits: on the
+// pair holding its prefix if that queue has room, else on the least loaded one.
+int Scheduler::pick_pair(const Job& job, const std::vector<size_t>& queued) const {
+  const uint32_t np = impl_->n_pairs;
+  const size_t need = job.req.prompt.size() + 1;
+  std::vector<uint32_t> match(np, 0), running(np, 0), pages(np, 0);
+  std::vector<size_t> free_fit(np, 0), free_all(np, 0);   // free slots (the prompt fits), free slots
+  std::vector<bool> fits(np, false);
+  for (uint32_t s = 0; s < impl_->n_slots; ++s) {
+    const uint32_t p = pair_of(s);
+    fits[p] = fits[p] || impl_->slot_len[s] >= need;
+    if (impl_->slots[s]) {
+      ++running[p];
+      continue;
+    }
+    ++free_all[p];
+    if (impl_->slot_len[s] < need) continue;
+    ++free_fit[p];
+    uint32_t m = cache_ ? cache_->match(s, cache_ids(job)) : 0;
+    if (pooled(s) && m < cache_held(s)) m = 0;
+    match[p] = std::max(match[p], m);
+    if (pooled(s) && !card_busy(impl_->slot_card[s]))
+      pages[p] = std::max(pages[p], engine_.card_pages_free(impl_->slot_card[s]));
+  }
+  int best = -1;
+  const auto better = [&](uint32_t p) {
+    if (best < 0) return true;
+    const uint32_t b = static_cast<uint32_t>(best);
+    if (match[p] != match[b]) return match[p] > match[b];
+    if (running[p] + queued[p] != running[b] + queued[b]) return running[p] + queued[p] < running[b] + queued[b];
+    return pages[p] > pages[b];
+  };
+  for (const bool start : {true, false}) {
+    for (uint32_t p = 0; p < np; ++p) {
+      const bool ok = start ? free_fit[p] > queued[p] : fits[p] && queued[p] < free_all[p] + opts_.queue_depth;
+      if (ok && better(p)) best = static_cast<int>(p);
+    }
+    if (best >= 0) break;
+  }
+  return best;
+}
+
+// Several pairs: up to `n` requests from the queues of pairs with no free slot, for `pair`, which has free slots left
+// after its own queue: it would wait for a running request there (every session of that pair is running), and starts
+// now on this pair, cold.
+void Scheduler::steal(uint32_t pair, size_t n, std::vector<std::shared_ptr<Job>>& into) {
+  std::vector<uint32_t> free_on(impl_->n_pairs, 0);
+  for (uint32_t s = 0; s < impl_->n_slots; ++s) free_on[pair_of(s)] += !impl_->slots[s];
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  for (uint32_t o = 0; o < impl_->n_pairs && n != 0; ++o) {
+    if (o == pair || free_on[o] != 0) continue;
+    auto& q = impl_->pair_waiting[o];
+    while (n != 0 && !q.empty()) {
+      into.push_back(q.front());
+      q.pop_front();
+      --n;
+    }
+  }
+}
+
+// Several pairs: the arrived requests, in order, each to a pair's queue (pick_pair); one every queue is full for stays
+// at the head of the arrivals.
+void Scheduler::place_waiting() {
+  std::vector<std::shared_ptr<Job>> arrived;
+  std::vector<size_t> queued(impl_->n_pairs, 0);
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    arrived.assign(impl_->waiting.begin(), impl_->waiting.end());
+    impl_->waiting.clear();
+    for (uint32_t p = 0; p < impl_->n_pairs; ++p) queued[p] = impl_->pair_waiting[p].size();
+  }
+  std::vector<std::vector<std::shared_ptr<Job>>> placed(impl_->n_pairs);
+  std::vector<std::shared_ptr<Job>> left;
+  for (const auto& j : arrived) {
+    const int p = pick_pair(*j, queued);
+    if (p < 0) {
+      left.push_back(j);
+      continue;
+    }
+    ++queued[static_cast<uint32_t>(p)];
+    placed[static_cast<uint32_t>(p)].push_back(j);
+  }
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  for (uint32_t p = 0; p < impl_->n_pairs; ++p)
+    impl_->pair_waiting[p].insert(impl_->pair_waiting[p].end(), placed[p].begin(), placed[p].end());
+  impl_->waiting.insert(impl_->waiting.begin(), left.begin(), left.end());
+}
+
 // The positions the slot's resident session holds by the prefix cache's view (0 without a cache).
 uint32_t Scheduler::cache_held(uint32_t slot) const { return cache_ ? cache_->held(slot) : 0; }
 
@@ -1442,7 +1568,7 @@ bool Scheduler::pause(uint32_t slot) {
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     --impl_->active;
-    impl_->waiting.push_front(newest);
+    (impl_->n_pairs > 1 ? impl_->pair_waiting[pair_of(s)] : impl_->waiting).push_front(newest);
   }
   std::print(stderr, "scheduler: kv pool full with no idle session - slot {:d}'s request (the newest) paused: {:d} KV "
                      "pages back to the pool, its {:d} positions to {} when it resumes; it waits at the head of the "
@@ -1457,15 +1583,16 @@ bool Scheduler::tick() {
   std::vector<std::shared_ptr<Job>> dropped;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
-    auto& q = impl_->waiting;
-    for (auto it = q.begin(); it != q.end();) {
-      if ((*it)->cancelled_) {
-        dropped.push_back(*it);
-        it = q.erase(it);
-      } else {
-        ++it;
+    impl_->each_queue([&](auto& q) {
+      for (auto it = q.begin(); it != q.end();) {
+        if ((*it)->cancelled_) {
+          dropped.push_back(*it);
+          it = q.erase(it);
+        } else {
+          ++it;
+        }
       }
-    }
+    });
   }
   for (const auto& j : dropped) finish(j, Finish::Cancelled);
   did = !dropped.empty();
@@ -1478,35 +1605,56 @@ bool Scheduler::tick() {
   }
 
   // 2. Grants, in arrival order; a request no free slot fits (per-slot lengths)
-  // goes back to the head of the queue.
-  std::vector<std::shared_ptr<Job>> granted;
-  {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    auto& q = impl_->waiting;
-    const size_t free = impl_->n_slots - impl_->active;
-    if (free != 0 && !q.empty()) {
-      const bool go = !holds() || q.size() >= free || now() - q.front()->arrived >= hold_s();
-      while (go && granted.size() < free && !q.empty()) {
-        granted.push_back(q.front());
-        q.pop_front();
+  // goes back to the head of the queue. Several pairs: each pair grants from its own queue, so a pair with no
+  // room never holds back a request waiting for another.
+  if (impl_->n_pairs > 1) place_waiting();
+  for (uint32_t p = 0; p < impl_->n_pairs; ++p) {
+    const bool pairs = impl_->n_pairs > 1;
+    std::vector<std::shared_ptr<Job>> granted;
+    size_t steal_n = 0;
+    {
+      std::lock_guard<std::mutex> lock(impl_->mu);
+      auto& q = pairs ? impl_->pair_waiting[p] : impl_->waiting;
+      size_t free = impl_->n_slots - impl_->active;
+      if (pairs) {
+        free = 0;
+        for (uint32_t s = 0; s < impl_->n_slots; ++s) free += !impl_->slots[s] && pair_of(s) == p;
       }
+      if (free != 0 && !q.empty()) {
+        const bool go = !holds() || q.size() >= free || now() - q.front()->arrived >= hold_s();
+        while (go && granted.size() < free && !q.empty()) {
+          granted.push_back(q.front());
+          q.pop_front();
+        }
+      }
+      if (pairs && granted.size() < free && q.empty()) steal_n = free - granted.size();
     }
-  }
-  std::vector<std::shared_ptr<Job>> back;
-  for (const auto& j : granted) {
-    const int slot = pick_slot(*j);
-    // the pool must cover the reservation - idle sessions leave the card for it, else the request waits.
-    if (slot < 0 ||
-        (pooled(uint32_t(slot)) && !make_room(static_cast<uint32_t>(slot), reserve_upto(*j, static_cast<uint32_t>(slot))))) {
-      back.push_back(j);
-      continue;
+    if (steal_n != 0) steal(p, steal_n, granted);
+    std::vector<std::shared_ptr<Job>> back;
+    for (const auto& j : granted) {
+      int slot = pick_slot(*j, -1, pairs ? static_cast<int>(p) : -1);
+      // the pool must cover the reservation - idle sessions leave the card for it, else the request waits; a pool of
+      // another pair of cards that has room takes it cold before it waits.
+      const auto room = [&](int sl) {
+        return sl >= 0 && (!pooled(uint32_t(sl)) || make_room(uint32_t(sl), reserve_upto(*j, uint32_t(sl))));
+      };
+      bool ok = room(slot);
+      if (!ok && slot >= 0 && impl_->pool_group.size() > 1) {
+        slot = pick_slot(*j, slot);
+        ok = room(slot);
+      }
+      if (!ok) {
+        back.push_back(j);
+        continue;
+      }
+      grant(j, static_cast<uint32_t>(slot));
+      did = true;
     }
-    grant(j, static_cast<uint32_t>(slot));
-    did = true;
-  }
-  if (!back.empty()) {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    for (auto it = back.rbegin(); it != back.rend(); ++it) impl_->waiting.push_front(*it);
+    if (!back.empty()) {
+      std::lock_guard<std::mutex> lock(impl_->mu);
+      auto& q = pairs ? impl_->pair_waiting[p] : impl_->waiting;
+      for (auto it = back.rbegin(); it != back.rend(); ++it) q.push_front(*it);
+    }
   }
 
   // 3. At most one prefill call; 4. one decode step. With overlaps_prefill() (one card

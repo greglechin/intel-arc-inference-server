@@ -1444,7 +1444,7 @@ b70_cli_reject(cli_reject_flag_layers_zero ${B70_NO_MODEL} --ids ${B70_OK_IDS} -
 b70_cli_reject(cli_reject_flag_kv_value ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --kv-cache fp8
   EXPECT "--kv-cache / B70_KV_CACHE fp8: expected bf16 or int8")
 b70_cli_reject(cli_reject_flag_parallel_value ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --parallel 3
-  EXPECT "--parallel expects auto, 1, pp, replica or tp, got '3'")
+  EXPECT "--parallel expects auto, 1, pp, replica, replica-tp, replica-pp or tp, got '3'")
 b70_cli_reject(cli_accept_flags_ids ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --prefill --max-len auto --kv-cache bf16
   --parallel 1 --spec off --prefill-chunk 256 --prefill-backend l0 EXPECT "not a directory and not an <org>/<name> repo id")
 b70_cli_reject(cli_accept_flags_bench ${B70_NO_MODEL} --bench --tg 8 --prefill-length 64 --prefill-chunk 64
@@ -2244,6 +2244,14 @@ target_include_directories(pipeline_args_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(pipeline_args_test PRIVATE b70_plan)
 add_test(NAME pipeline_args_test COMMAND pipeline_args_test)
 
+add_executable(hardware_pair_test cli/hardware_pair_test.cc)
+target_include_directories(hardware_pair_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(hardware_pair_test PRIVATE b70_l0)
+add_test(NAME hardware_pair_test COMMAND hardware_pair_test)
+add_executable(pcie_link_test cli/pcie_link_test.cc)
+target_include_directories(pcie_link_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+add_test(NAME pcie_link_test COMMAND pcie_link_test)
+
 # On the test machine, both cards and the checkpoint; SKIP (77) with fewer than two GPUs or without
 # peer access. P1 (pp_decode_test): ingest + 64 greedy ids and a restore at 4395,
 # --parallel pp, the auto split and the cuts at 5 and 62 - ids, logits,
@@ -2275,7 +2283,7 @@ endif()
 # card: with ZE_AFFINITY_MASK=0 the driver shows one GPU and --parallel pp must stop with the
 # count, before the load (the model path does not exist).
 b70_cli_reject(cli_reject_pipeline_value ${B70_NO_MODEL} --ids ${B70_OK_IDS} --n 4 --parallel 3
-  EXPECT "--parallel expects auto, 1, pp, replica or tp")
+  EXPECT "--parallel expects auto, 1, pp, replica, replica-tp, replica-pp or tp")
 # (The pp prefill block lifted this block's two prefill refusals; what it refuses is in its own block below.
 # The pp integration block lifted the --spec mtp one, cli_reject_pipeline_mtp: --parallel pp --spec mtp runs.)
 # two requests at once is b70-serve's.
@@ -2470,12 +2478,25 @@ add_dependencies(tp_slots_test ${TP_TARGETS})
 add_test(NAME tp_slots_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT})
 set_tests_properties(tp_slots_test PROPERTIES
   LABELS "checkpoint;tp" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+add_test(NAME tp_slots_far_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} far)
+set_tests_properties(tp_slots_far_test PROPERTIES
+  LABELS "checkpoint;tp" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 if(B70_KV8)
   add_test(NAME tp_slots_kv8_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT})
   set_tests_properties(tp_slots_kv8_test PROPERTIES
     LABELS "checkpoint;tp;kv8" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600
     ENVIRONMENT "B70_KV_CACHE=int8")
 endif()
+# Two tp pairs behind the replica engine and the scheduler, both on cards 0 and 1 (four cards' stand-in): every request's
+# ids bitwise one pair's alone, both pairs serving, one request leaving the second idle.
+add_executable(same_cards_replica_tp_test server/same_cards_replica_tp_test.cc)
+target_include_directories(same_cards_replica_tp_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(same_cards_replica_tp_test PRIVATE b70_server b70_prefill_host b70_runtime b70_loader b70_l0 b70_model b70_dflash_runtime)
+b70_target_kernel_dir(same_cards_replica_tp_test)
+add_dependencies(same_cards_replica_tp_test ${TP_TARGETS} ${B70_PREFILL_KERNELS})
+add_test(NAME same_cards_replica_tp_test COMMAND same_cards_replica_tp_test ${B70_TEST_SNAPSHOT})
+set_tests_properties(same_cards_replica_tp_test PROPERTIES
+  LABELS "checkpoint;tp" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600)
 # several slots' prompt rows in one call of two passes (TpEngine::prefill_runs): P-R1..P-R3 (the runs mode).
 add_test(NAME tp_slots_runs_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} runs)
 add_test(NAME tp_slots_runs_int8_test COMMAND tp_slots_test ${B70_TEST_SNAPSHOT} runs int8)
@@ -2654,7 +2675,7 @@ endif()
 # tests/model/kolibri1 (config.json only), the rest before the snapshot is resolved (the model path does not exist).
 if(TARGET b70-serve AND COMMAND b70_serve_reject)
   b70_serve_reject(cli_reject_serve_pp_value ${B70_NO_MODEL} --parallel 4096
-    EXPECT "--parallel expects auto, 1, pp, replica or tp")
+    EXPECT "--parallel expects auto, 1, pp, replica, replica-tp, replica-pp or tp")
   b70_serve_reject(cli_reject_serve_pp_split_alone ${B70_NO_MODEL} --parallel 1 --pipeline-split 20
     EXPECT "--pipeline-split belongs to --parallel pp")
   b70_serve_reject(cli_reject_serve_pp_handoff_removed ${B70_NO_MODEL} --parallel pp --pipeline-handoff copy
@@ -3322,6 +3343,15 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
         TIMEOUT 3600)
     endforeach()
     set_tests_properties(qwen4exp_tp_tp_test PROPERTIES DEPENDS qwen4exp_tp_pp_test)
+    add_executable(qwen4exp_shared_host_test runtime/qwen4exp_shared_host_test.cc)
+    target_include_directories(qwen4exp_shared_host_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+      ${CMAKE_SOURCE_DIR}/tests/runtime)
+    target_link_libraries(qwen4exp_shared_host_test PRIVATE b70_qwen4exp_prefill b70_l0)
+    add_dependencies(qwen4exp_shared_host_test qwen4exp_tp_test)
+    add_test(NAME qwen4exp_shared_host_test COMMAND qwen4exp_shared_host_test ${B70_Q4EXP_SNAPSHOT}
+      ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids)
+    set_tests_properties(qwen4exp_shared_host_test PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77
+      TIMEOUT 3600)
   endif()
 endif()
 # b70-decode's model_type dispatch and this family's refusals, before the device: tests/model/qwen4exp/ holds only a
@@ -3546,6 +3576,20 @@ if(B70_Q4EXP AND B70_TP)
   if(TARGET qwen4exp_tp_test)   # its forcepf: rows prefill
     add_dependencies(qwen4exp_tp_test ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS})
   endif()
+  # Qwen4 as two pairs (tp, pp) behind the replica engine and the scheduler, on cards 0 and 1 (four cards' stand-in), the
+  # second pair over the first's host tables: ids bitwise one pair's alone, both pairs serving, one request leaving the
+  # second idle.
+  add_executable(same_cards_replica_q4_test server/same_cards_replica_q4_test.cc)
+  target_include_directories(same_cards_replica_q4_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
+    ${CMAKE_SOURCE_DIR}/tests/runtime)
+  target_link_libraries(same_cards_replica_q4_test PRIVATE b70_server b70_qwen4exp_prefill b70_qwen4exp_runtime b70_l0)
+  b70_target_kernel_dir(same_cards_replica_q4_test)
+  add_dependencies(same_cards_replica_q4_test qwen4exp_tp_test ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS})
+  foreach(mode tp pp)
+    add_test(NAME same_cards_replica_q4_${mode}_test COMMAND same_cards_replica_q4_test ${B70_QWEN4_MOE_SNAPSHOT} ${mode})
+    set_tests_properties(same_cards_replica_q4_${mode}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  endforeach()
   foreach(mode pp tp)
     add_test(NAME qwen4exp_tp_prefill_${mode}_test COMMAND qwen4exp_tp_prefill_test ${B70_Q4EXP_SNAPSHOT}
       ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_pf_rows.f32)
@@ -4991,8 +5035,8 @@ endif()
 
 # `--parallel tp`'s placement and plan (host, the snapshot's headers).
 add_executable(inkling2_tp_plan_test runtime/inkling2_tp_plan_test.cc)
-target_include_directories(inkling2_tp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(inkling2_tp_plan_test PRIVATE b70_inkling2_plan)
+target_include_directories(inkling2_tp_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(inkling2_tp_plan_test PRIVATE b70_inkling2_plan b70_runtime)
 if(B70_INKLING_SNAPSHOT)
   add_test(NAME inkling2_tp_plan_test COMMAND inkling2_tp_plan_test "${B70_INKLING_SNAPSHOT}")
 endif()

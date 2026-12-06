@@ -1529,7 +1529,7 @@ int run(int argc, char** argv) {
     return cli::run_pipeline_decode<StdoutToStderr>(pa);
   }
 
-  l0::Context ctx(0u);
+  l0::Context ctx(cli::active_pair[0]);
 
   loader::LoadedModel model = [&] {
     StdoutToStderr redirect;

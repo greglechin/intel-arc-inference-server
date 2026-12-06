@@ -128,11 +128,14 @@ class ReplicaEngine : public server::BatchEngineIface {
   };
   // `hooked`: the prefix cache is on (the serial server then hooks its engine, which cuts every chunk at a stride
   // end); `wide_stride`: the model's prefill passes it to runtime::prefill_chunk_rows (Qwen3.8: yes).
-  ReplicaEngine(std::vector<Card> cards, bool hooked, bool wide_stride, std::optional<SharedPool> shared = std::nullopt)
+  // `pairs`: the cards are that many pairs of cards (four cards: 2), each pair's cards one pool group, numbered from 0.
+  ReplicaEngine(std::vector<Card> cards, bool hooked, bool wide_stride, std::optional<SharedPool> shared = std::nullopt,
+                uint32_t pairs = 1)
       : ReplicaEngine(std::move(cards), hooked, wide_stride,
-                      shared ? std::vector<SharedPool>{std::move(*shared)} : std::vector<SharedPool>{}) {}
-  ReplicaEngine(std::vector<Card> cards, bool hooked, bool wide_stride, std::vector<SharedPool> pools)
-      : cards_(std::move(cards)), hooked_(hooked), wide_(wide_stride), pools_(std::move(pools)) {
+                      shared ? std::vector<SharedPool>{std::move(*shared)} : std::vector<SharedPool>{}, pairs) {}
+  ReplicaEngine(std::vector<Card> cards, bool hooked, bool wide_stride, std::vector<SharedPool> pools,
+                uint32_t pairs = 1)
+      : cards_(std::move(cards)), hooked_(hooked), wide_(wide_stride), pools_(std::move(pools)), pairs_(pairs) {
     if (cards_.size() < 2) throw std::invalid_argument("ReplicaEngine: two cards or more");
     for (const Card& c : cards_)
       if ((c.engine == nullptr) == (c.slots == nullptr))
@@ -530,6 +533,7 @@ class ReplicaEngine : public server::BatchEngineIface {
   }
   bool pool_shared() override { return pools_.size() == 1; }
   uint32_t pool_group(uint32_t card) override { return pools_.empty() ? card : cards_.at(card).pool; }
+  uint32_t pairs() override { return pairs_; }
   uint32_t pages_held(uint32_t slot) override {
     if (!pools_.empty()) return pools_[cards_.at(slot_card_.at(slot)).pool].held(slot_card_.at(slot));
     uint32_t n = 0;
@@ -740,6 +744,7 @@ class ReplicaEngine : public server::BatchEngineIface {
   std::vector<Card> cards_;
   bool hooked_, wide_;
   std::vector<SharedPool> pools_;   // empty: each card its own pool (or none)
+  uint32_t pairs_ = 1;
   std::mutex step_done_mu_;
   std::function<void()> step_done_;   // set_step_done
   std::vector<Facts> facts_;
