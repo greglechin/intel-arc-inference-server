@@ -677,7 +677,8 @@ ZE_AFFINITY_MASK=0,1 ./build/src/cli/b70-serve $O --layers 37 --parallel pp --sp
   both modes: generation and prefill within 2 % of bf16, the most likely next token the same as the fp32 reference's
   at every judged position. `--max-len auto` picks 65,536 with either cache; on `pp`, `--max-len 131072 --kv-cache
   int8` fits and decodes as fast as bf16 at 65,536.
-- `reasoning_effort` is not forwarded to the template, as for Qwen3.8.
+- `reasoning_effort` is not forwarded to the template, as for Qwen3.8; `"none"` is `enable_thinking` false, as vLLM
+  makes it (a `chat_template_kwargs.enable_thinking` in the request wins).
 - No `--profile`. Context is capped at the trained 262,144.
 
 Variables for tests and timing only:
