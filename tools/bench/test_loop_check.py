@@ -71,8 +71,10 @@ class LoopCheck(unittest.TestCase):
     def setUp(self):
         Fake.state = {"spec": "dflash", "prefix-cache-gb": "8", "log": [], "bodies": [], "captures": {
             "a": ({"messages": [{"role": "user", "content": "hi"}]}, sse("", PROSE)),
-            "b": ({"messages": [{"role": "user", "content": "write it"}], "stream": True, "max_completion_tokens": 9,
-                   "temperature": 1.0}, sse(LOOP, "")),
+            "b": ({"messages": [{"role": "user", "content": "write it"},
+                                {"role": "assistant", "content": "", "reasoning_content": "I should look first."},
+                                {"role": "assistant", "content": "ok"}],
+                   "stream": True, "max_completion_tokens": 9, "temperature": 1.0}, sse(LOOP, "")),
             "c": ({"prompt": "not a chat"}, sse(LOOP, LOOP)),
         }}
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
@@ -94,6 +96,7 @@ class LoopCheck(unittest.TestCase):
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn('"temperature": 1.0', out.stdout)
+        self.assertIn("assistant turns: 2, 1 with their reasoning sent back (20 chars)", out.stdout)
         self.assertIn("looped: as-sent 2 of 2, spec-off 0 of 2, cache-off 2 of 2, presence-1 0 of 2", out.stdout)
         s = Fake.state
         # each switch is put back to what the server had

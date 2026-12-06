@@ -109,6 +109,11 @@ def describe(req, ans):
     fields = {k: req[k] for k in SAMPLING if k in req}
     print(f"request: {len(req.get('messages', []))} messages, tools {len(req.get('tools') or [])}, "
           f"{len(json.dumps(req)) // 1000} kB, {json.dumps(fields)}")
+    # the earlier turns' thinking the client sent back (Qwen4's template keeps it in the prompt by default)
+    turns = [m for m in req.get("messages", []) if m.get("role") == "assistant"]
+    back = [m.get("reasoning_content") or m.get("reasoning") or "" for m in turns]
+    print(f"assistant turns: {len(turns)}, {sum(map(bool, back))} with their reasoning sent back "
+          f"({sum(map(len, back))} chars)")
     if ans is not None:
         reasoning, content, finish = ans
         print(f"captured answer: finish {finish}, reasoning {len(reasoning)} chars (repeated "
