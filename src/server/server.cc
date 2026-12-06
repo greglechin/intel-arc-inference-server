@@ -487,7 +487,9 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
                                 : r.enable_thinking;
       prompt = deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, r.messages), r.tools, thinking, kwargs);
     } else {
-      prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking);
+      // vLLM turns a top-level reasoning_effort "none" into enable_thinking false, unless the request's kwargs name it
+      const bool none = r.reasoning_effort == "none" && !r.template_kwargs.contains("enable_thinking");
+      prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking && !none);
     }
     // a chat template writes one pad an image part, every message's parts in order (the Qwen family's templates;
     // Qwen4's encoder returned its own above)

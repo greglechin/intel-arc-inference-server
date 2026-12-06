@@ -124,7 +124,7 @@ B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -
 # context
 $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel 1 --prefix-split-last
 # --kv-cache int8 for 524,288 tokens; --prefill-backend l0-int8 for the faster prompt pass (opt-in); --parallel pp
-# (the drafter) or tp (MTP) on two cards. Reasoning effort per request (reasoning_effort): xhigh, high (the default), low or off; earlier
+# (the drafter) or tp (MTP) on two cards. Reasoning effort per request (reasoning_effort): xhigh, high (the default), low or off (none is off); earlier
 # turns' reasoning is kept in the prompt unless chat_template_kwargs.preserve_thinking is false
 
 # Qwen3.8-Flash-Next on two cards: every layer split over both, the experts in host RAM computed on the CPU (the

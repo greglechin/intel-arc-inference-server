@@ -9,7 +9,8 @@
 //
 //   reasoning effort   xhigh | high | low | off, written as the first system turn "Reasoning effort is set to <e>.";
 //                      default high; off pre-fills the generation's "<think></think>". The request's
-//                      chat_template_kwargs.reasoning_effort, else its top-level reasoning_effort;
+//                      chat_template_kwargs.reasoning_effort, else its top-level reasoning_effort, whose "none" is off
+//                      (as vLLM, which turns it into thinking off);
 //                      chat_template_kwargs.enable_thinking false alone is off; enable_thinking true with off, and
 //                      false with any other effort, are refused (std::invalid_argument naming both).
 //   preserve_thinking  chat_template_kwargs.preserve_thinking (default true, the release's): false drops the
