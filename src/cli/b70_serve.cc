@@ -423,6 +423,14 @@ std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix
   return prefix_alloc;
 }
 
+// --parallel tp as resolved (Flash-Next's auto may pick it): every layer's sums are split over the two cards, so tp
+// computes other numbers for the same ids than one card while its entries keep one card's layout - the disk tier
+// keys them apart. pp and replica run each layer whole on one card, bit for bit one card's, and share its entries.
+// --host-experts is not keyed: the CPU route is bit for bit the card's (cpu/expert_q4.h), whichever way auto splits.
+void disk_namespace_tp(server::Options& options) {
+  if (!options.prefix_disk.dir.empty()) options.prefix_disk.model += " parallel tp";
+}
+
 int listen_until_stopped(server::Server& server, const server::Options& options) {
   g_server = &server;
   std::signal(SIGTERM, stop_server);
@@ -785,6 +793,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   const auto two_cards = [&]<class E>(std::type_identity<E>) {
     constexpr bool is_tp = std::is_same_v<E, ri::TpEngine>;
     const char* mode = is_tp ? "tp" : "pp";
+    if (is_tp) disk_namespace_tp(options);
     if (is_tp && draft)
       options.mtp_adaptive.cost =
           checkpoint.dflash() ? server::MtpCost::inkling_dflash2_tp() : server::MtpCost::inkling_dspark_tp();
@@ -1196,6 +1205,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     options.vision = std::move(side);
   };
   if (da.pipe.tp()) {   // tensor parallel - every layer's half on each card (Qwen4ExpTpEngine)
+    disk_namespace_tp(options);
     runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len, {}, da.host_experts,
                                                drafter ? &drafter->d : nullptr);
     if (drafter) drafter->attach(engine, ctx, s.max_len);
@@ -1753,6 +1763,7 @@ struct TpServe {
 
 int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
              TemplateAdapter& chat_template) {
+  disk_namespace_tp(options);
   cli::require_two_devices_for_tp(l0::Context::gpu_count());
   l0::Context d0(0u);
   l0::Context d1(d0, 1u);
