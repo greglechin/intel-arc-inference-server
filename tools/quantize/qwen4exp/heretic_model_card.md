@@ -2,7 +2,7 @@
 license: apache-2.0
 base_model: aimeri/Qwen4-35B-A3B-heretic
 base_model_relation: quantized
-pipeline_tag: text-generation
+pipeline_tag: image-text-to-text
 tags:
   - heretic
   - uncensored
@@ -73,6 +73,11 @@ b70-serve <this directory> --spec dflash --draft-model <RadixArk/Qwen4-35B-A3B-D
 ```
 
 The engine names the served model after the directory.
+
+Images: Qwen4's vision tower is in the checkpoint unchanged (333 `model.visual.*` tensors, untouched by the edit).
+The [greglechin fork](https://github.com/greglechin/intel-arc-inference-server) of the engine reads images with
+`--vision on` (off by default: the tower takes card memory from the KV cache); `--vision-min-pixels 524288` scales
+small images up as vLLM's `min_pixels` does.
 
 ## License
 
