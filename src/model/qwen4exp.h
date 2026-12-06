@@ -157,6 +157,10 @@ struct Qwen4ExpDesc {
   // Not the checkpoint's either: the prompt pass's backend (`--prefill-backend l0-int8`): true = the four int4 dense
   // linears on the rotated int8 walk (runtime::qwen4exp::pf_int8_bytes), everything else as l0.
   bool pf_int8 = false;
+  // Not the checkpoint's either: the QSA indexer's form (B70_QSA_BF16=1 at load): false = int4 x int4 scores after the
+  // Hadamard (q4_qsa.cl QSA_I4H, a 72 B key slot); true = bf16 queries and keys (the source's form without QSA_I4H,
+  // a 256 B key slot). One card only (validate refuses two devices).
+  bool idx_bf16 = false;
   // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until sweep - copied from Qwen3.8's measured map
   // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1

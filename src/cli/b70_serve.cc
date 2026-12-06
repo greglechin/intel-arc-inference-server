@@ -1197,6 +1197,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   // their rounds
   const bool fixed_costs = cq::model_name(a.snapshot_dir) == "Qwen4-35B-A3B" && a.mtp_k > 0 && !a.dflash.on;
   const auto& full = files->full;
+  if (!options.prefix_disk.dir.empty()) options.prefix_disk.model += runtime::qwen4exp::disk_identity(full);
   const auto& eos = files->eos;
   auto& tokenizer = files->tokenizer;
   auto& chat_template = *files->chat_template;

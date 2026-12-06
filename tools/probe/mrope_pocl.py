@@ -34,7 +34,9 @@ The numpy model spells the kernels' arithmetic (the work-group's tree sum, 1 / s
 rounds, the product plus fma of the RoPE) with fp32 / fp64 numpy; cos / sin are the engine's fp32 table (computed in
 double, rounded once), so a case is expected to match bit for bit or to a few fp32 ulps (the max error is printed).
 The indexer's int4 form (`_I4H`) is only run for identity; its 3D case runs the same source without QSA_I4H (the rope
-and the compressed key are the shared code; the model has no int4 packer). Exit 1 on any failure.
+and the compressed key are the shared code; the model has no int4 packer): the bf16 indexer's own binary
+(B70_QSA_BF16=1, the name without _I4H) where one is built, its -D set checked equal to the int4 twin's without
+QSA_I4H. Exit 1 on any failure.
 Nothing here needs Intel-only extensions: the kernels build as they are under PoCL's OpenCL 3.0.
 """
 import argparse
@@ -447,6 +449,23 @@ def model_norm_rope(x, w, cos, sin):
     return o
 
 
+def bf16_build(c, rep, tag, variant):
+    """The bf16 indexer's binary of int4 binary `variant` (B70_QSA_BF16=1: the name without _I4H) where it is built, its
+    -D set held to the int4 twin's without QSA_I4H; else the int4 binary's options without QSA_I4H."""
+    plain = c.build(variant, drop=("-DQSA_I4H=1",))
+    bf = variant.replace("_I4H", "")
+    if f" -output {bf} " not in c.ninja:
+        return plain
+    own = c.build(bf)
+
+    def spelled(d):   # q4_qsa.cl's prompt-pass pitch default (IDX_LD 768): some blocks write it out, some leave it
+        return {**d, "IDX_LD": d.get("IDX_LD", "768")} if "QSA_PF" in d and "QSA_IDX_LD" not in d else d
+    a, b = spelled(own[1]), spelled(plain[1])
+    rep.row(f"{tag} {bf} defines", a == b, "the int4 twin's without QSA_I4H" if a == b else
+            f"differs: {sorted(set(a.items()) ^ set(b.items()))}")
+    return own
+
+
 def run_qsa(c, rep, base, mr, m_rows, pos, rpos, shift, rng, tag, pf, i4h_identity=True):
     max_len = 1024
     table = rope_table(max_len)
@@ -457,7 +476,7 @@ def run_qsa(c, rep, base, mr, m_rows, pos, rpos, shift, rng, tag, pf, i4h_identi
     results = {}
     for variant, i4h, rp, sh in ((base, False, None, None), (mr, False, rpos, shift), (base, True, None, None),
                                  (mr, True, "ident", 0)):
-        prog, defs = c.build(variant, drop=() if i4h else ("-DQSA_I4H=1",))
+        prog, defs = c.build(variant) if i4h else bf16_build(c, rep, tag, variant)
         ctrl = np.zeros(208, np.uint32)
         ctrl[int(defs["CTRL_POS"])] = pos
         ctrl[int(defs["CTRL_NACT"])] = m_rows

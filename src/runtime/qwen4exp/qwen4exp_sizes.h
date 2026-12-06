@@ -89,7 +89,8 @@ size_t kv_bytes_per_pos(const model::Qwen4ExpDesc& d);
 // One position's K (or V) row over the kv heads - bf16 1024 B, int8 512 B - and its scales (int8: 4 B; bf16: 0).
 size_t kv_row_bytes(const model::Qwen4ExpDesc& d);
 size_t kv_scale_row_bytes(const model::Qwen4ExpDesc& d);
-// A compressed key's slot in the indexer cache: the packed int4 key alone (nibbles, then two fp32 scales: 72 B).
+// A compressed key's slot in the indexer cache: the packed int4 key alone (nibbles, then two fp32 scales: 72 B), or
+// with d.idx_bf16 the bf16 key (256 B).
 size_t idx_key_slot_bytes(const model::Qwen4ExpDesc& d);
 size_t gdn_state_bytes_per_layer(const model::Qwen4ExpDesc& d);   // 3,145,728
 size_t conv_ring_bytes_per_layer(const model::Qwen4ExpDesc& d);   // 327,680
@@ -660,6 +661,10 @@ size_t state_snapshot_bytes(const model::Qwen4ExpDesc& d, bool mtp);
 // `begin` a multiple of 4 (the prefix cache's begin is a multiple of kBlock 2048): KV rows of [begin, end) and the
 // keys of the complete blocks [begin / 4, floor(end / 4)).
 size_t kv_snapshot_bytes(const model::Qwen4ExpDesc& d, uint32_t begin, uint32_t end, bool mtp);
+// The disk tier's namespace part (server::DiskConfig::model) for what d computes beyond the checkpoint and the build:
+// " indexer bf16" under B70_QSA_BF16=1 (d.idx_bf16: other key bytes, 256 B a block instead of 72), so an entry one
+// indexer form wrote is never read by the other; "" otherwise, the namespace as it was.
+std::string disk_identity(const model::Qwen4ExpDesc& d);
 // Throws unless pos <= max_len (state) / 4 | begin <= end <= max_len (kv).
 std::vector<SnapRun> state_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, bool mtp);
 std::vector<SnapRun> kv_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t max_len,

@@ -59,6 +59,10 @@
 //       keeps every card an expert cache: the tower's bytes come off device 0, every plan builds and fits what is
 //       left, the tier sized without the tower would not fit; the experts moved to the host tier, the projected
 //       decode and the context lost are printed per mode.
+//   19. B70_QSA_BF16=1 (the bf16 indexer, Qwen4-35B-A3B on one card): a key block 256 B, the plan and a prefix
+//       snapshot exactly the keys' bytes larger (printed at 262144), every pass, KV form, 1 / 2 / 4 requests, the
+//       MTP head or the DFlash drafter, and the vision tower on or off at 65536 and the longest auto plan and fit; pp,
+//       tp and Flash-Next refused.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -1351,6 +1355,92 @@ int main(int argc, char** argv) {
           }
     std::printf("Qwen4-35B-A3B with its DFlash 2 drafter: %zu configurations (one card, pp, tp; l0 / l0-int8; kv bf16 / "
                 "int8; 1, 2, 4 and 8 requests; 65536 and the longest auto) planned and fit\n", df_cases);
+    // --- 19. B70_QSA_BF16=1 (Qwen4ExpDesc::idx_bf16: the bf16 indexer, Qwen4-35B-A3B on one card): a key block is
+    // 256 B, the plan's kv and a prefix snapshot grow by exactly the keys' bytes; one card x l0 / l0-int8 x kv bf16 /
+    // int8 x 1, 2, 4 requests x the MTP head / the DFlash drafter x the vision tower's 1.2 GB off device 0 or not
+    // (rq::less_vision, as section 17), at 65536 and the longest auto keeps an expert cache at: the plan builds and
+    // fits with the tier; pp, tp and another model's shapes are refused naming the switch
+    {
+      Qwen4ExpDesc bf = m;
+      bf.idx_bf16 = true;
+      CHECK_EQ(rq::idx_key_slot_bytes(m), size_t(72));
+      CHECK_EQ(rq::idx_key_slot_bytes(bf), size_t(256));
+      const size_t qsa = m.qsa_before(m.layers), extra = 256 - 72;
+      CHECK_EQ(qsa, size_t(10));
+      CHECK_EQ(rq::kv_bytes_per_pos(bf) - rq::kv_bytes_per_pos(m), qsa * extra / m.idx_compress);
+      const uint32_t L = 262144, blocks = L / m.idx_compress;
+      const auto at = [&](const Qwen4ExpDesc& d) {
+        return rq::plan(d, Q4Placement::one(d), L, true, false, false, true, rq::kPfC, &qd, i8)[0];
+      };
+      const rq::DevicePlan p0 = at(m), p1 = at(bf);
+      CHECK_EQ(p1.kv - p0.kv, qsa * blocks * extra);
+      CHECK_EQ(p1.total() - p0.total(), qsa * blocks * extra);
+      CHECK_EQ(rq::kv_snapshot_bytes(bf, 0, L, false) - rq::kv_snapshot_bytes(m, 0, L, false), qsa * blocks * extra);
+      // the disk tier keys the indexer form apart (rq::disk_identity in DiskConfig::model); switched off, as it was
+      CHECK(rq::disk_identity(m).empty());
+      CHECK(rq::disk_identity(bf) == " indexer bf16");
+      std::printf("B70_QSA_BF16: a key block 256 B (int4: 72), %zu B a position more; at %u positions on one card with "
+                  "the drafter the plan's kv %zu -> %zu B (+%zu B), total %zu -> %zu B\n",
+                  qsa * extra / m.idx_compress, L, p0.kv, p1.kv, p1.kv - p0.kv, p0.total(), p1.total());
+      throws_naming("B70_QSA_BF16=1", [&] { rq::plan(bf, Q4Placement::two(bf, bf.layers / 2), 65536, true, true); });
+      throws_naming("B70_QSA_BF16=1",
+                    [&] { rq::tp_plan(bf, Q4Placement::tp2(bf, model::Q4TpEnds::Split), 65536, true, true); });
+      Qwen4ExpDesc fn_bf = ours;
+      fn_bf.idx_bf16 = true;
+      throws_naming("Qwen4-35B-A3B's shapes only",
+                    [&] { rq::plan(fn_bf, Q4Placement::one(fn_bf), 65536, true, true); });
+      size_t bf_cases = 0;
+      uint32_t bf_longest = 0;
+      for (const size_t vision : {size_t(0), size_t(1200000000)})
+        for (const bool dflash : {false, true})
+          for (const bool pf_int8 : {false, true})
+            for (const bool kv8 : {false, true})
+              for (const uint32_t n : {1u, 2u, 4u}) {
+                const std::array<size_t, runtime::kPpDevices> vcaps = rq::less_vision(caps, vision);
+                Qwen4ExpDesc d = bf;
+                d.pf_int8 = pf_int8;
+                d.kv8 = kv8;
+                d.seqs = n;
+                const model::DFlashDesc* df = dflash ? &qd : nullptr;
+                const auto budget = [&](uint32_t len) {
+                  return rq::expert_budget(d, Q4Placement::one(d), len, true, !dflash, true, vcaps, kReserve, rq::kPfC,
+                                           df, i8);
+                };
+                uint32_t longest = 65536;
+                for (uint32_t len = 131072; len <= d.trained_max_len; len *= 2) {
+                  try {
+                    if (budget(len).cache[0] == 0) break;
+                  } catch (const std::exception&) {
+                    break;
+                  }
+                  longest = len;
+                }
+                bf_longest = std::max(bf_longest, longest);
+                for (const uint32_t len : {65536u, longest}) {
+                  const std::string what =
+                      std::format("Qwen4-35B-A3B, B70_QSA_BF16=1, {} request(s), {}, kv {}, {}, tower {} B, at {}", n,
+                                  pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", dflash ? "DFlash" : "MTP", vision,
+                                  len);
+                  try {
+                    std::vector<rq::DevicePlan> pd =
+                        rq::plan(d, Q4Placement::one(d), len, true, !dflash, false, true, rq::kPfC, df, i8);
+                    if (n > 1) {
+                      const rq::PoolSizes ps = rq::pool_sizes(d, Q4Placement::one(d), 0, len, dflash ? nullptr : &d);
+                      CHECK(pd[0].kv >= ps.kv + ps.idx_keys + (dflash ? 0 : ps.mtp_kv));
+                    }
+                    rq::apply_tier(pd, d, rq::fill_tier(d, budget(len), nullptr));
+                    CHECK(rq::fits(pd, vcaps, kReserve));
+                    ++bf_cases;
+                  } catch (const std::exception& e) {
+                    std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
+                    CHECK(false);
+                  }
+                }
+              }
+      std::printf("B70_QSA_BF16: %zu Qwen4-35B-A3B configurations (one card; l0 / l0-int8; kv bf16 / int8; 1, 2 and 4 "
+                  "requests; MTP and DFlash; vision off and on; 65536 and the longest auto, up to %u) planned and fit; "
+                  "pp, tp and Flash-Next refused\n", bf_cases, bf_longest);
+    }
   }
   // --- 17. The vision tower's bytes on device 0 (Qwen4-35B-A3B's images) - every mode, pass and KV form ---------------
   // 1.2 GB (the tower's weights + scratch) come off device 0 (rq::less_vision) before the KV, the expert cache and the

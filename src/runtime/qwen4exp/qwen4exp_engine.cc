@@ -208,8 +208,8 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
       }
       // The 16-row verify list, where its binaries are built (B70_VERIFY_M8): one marker names the block.
       // (a shape set's own; none for a dense model, whose MLP has no 16-row form)
-      wide_ = !d.dense() &&
-              std::ifstream(kernels::path(kernels::qwen4exp::wide_qsa_variant(kWideRows, kernels::qwen4exp::shapes(d)))).good();
+      wide_ = !d.dense() && std::ifstream(kernels::path(kernels::qwen4exp::wide_qsa_variant(
+                                                kWideRows, kernels::qwen4exp::shapes(d), d.idx_bf16))).good();
       for (uint32_t i = 0; wide_ && i < p.devices; ++i) {
         ListSpec ls;
         ls.kind = ListKind::Wide;
