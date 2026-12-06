@@ -289,7 +289,8 @@ a new export directory: every other file hardlinked, `ple-int8/` a symlink to th
 edited linear rewritten, and `heretic_export.json` with the inputs and the sha256 of every rewritten tensor and file.
 It refuses a base that is not AutoRound int4 g64, a base not made from `--official`'s weights, and an edit that changes
 nothing or another number of linears than `--expect-edited`. Tests: `qwen4exp/test_heretic_export.py` (torch and
-safetensors only, synthetic tensors).
+safetensors only, synthetic tensors). `qwen4exp/heretic_model_card.md` is the Hugging Face model card for the export
+built from aimeri/Qwen4-35B-A3B-heretic (its README.md once copied in).
 
 ```
 python3 tools/quantize/qwen4exp/heretic_export.py --base <int4 export> --out <new dir> --expect-edited 31 \
