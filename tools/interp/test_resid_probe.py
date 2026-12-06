@@ -83,6 +83,8 @@ class Probe(unittest.TestCase):
             runs = [write_run(d, f"stuck{i}", True, 1200, rng, direction, 1, 400, w[THINK_END]) for i in range(3)]
             runs += [write_run(d, f"clean{i}", False, 500 + 50 * i, rng, direction, 1, 400, w[THINK_END])
                      for i in range(4)]
+            # a recovered run (a spiral that broke out): scored, never a label, so the accuracies stay as they are
+            runs.append(dict(write_run(d, "recov0", False, 600, rng, direction, 1, 400, w[THINK_END]), recovered=True))
             with open(os.path.join(d, "index.json"), "w") as f:
                 json.dump({"runs": runs, "special": {"think_end": [THINK_END], "para": [PARA], "newline": [8]}}, f)
             write_model(os.path.join(d, "model"), w)
@@ -98,7 +100,8 @@ class Probe(unittest.TestCase):
             self.assertIn("best layer by difference of means (leave-one-run-out): 1", out.stdout)
             # every stuck run crosses before its end, no clean run does
             self.assertIn("stuck runs with a sustained crossing: 3 of 3", out.stdout)
-            self.assertIn("clean runs with one (false alarms): 0 of 4", out.stdout)
+            self.assertIn("recovered runs with one: 0 of 1; clean runs with one (false alarms): 0 of 4", out.stdout)
+            self.assertIn("8 runs (3 stuck, 1 recovered, 4 clean)", out.stdout)
             # the planted region starts 400 tokens before the end: found within the 16-row window (16 x stride 2)
             early = [int(x) for x in re.findall(r"(-?\d+) before the region", out.stdout)]
             self.assertEqual(len(early), 3)

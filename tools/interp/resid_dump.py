@@ -3,11 +3,12 @@
 
     python3 tools/interp/resid_dump.py --url http://127.0.0.1:8010 --body ~/loop-capture.json \\
         --runs ~/loop-check/20261206-202006 [--runs DIR ...] --out /mnt/kvcache/resid-dumps \\
-        [--clean 12] [--stride 4] [--layers 0,4,...,40] [--dry-run]
+        [--clean 12] [--recovered 0.15] [--stride 4] [--layers 0,4,...,40] [--dry-run]
 
 --runs names loop_check save directories (<arm>-seed<N>.json: arm, seed, finish, ids, repeated, reasoning, content).
-A run is stuck when it ended `finish length` (at loop_check's --max-tokens cap), else clean. The default selection is
-every stuck run plus the first --clean clean runs by seed. Each selected run's prompt is the capture's chat prompt
+A run is stuck when it ended `finish length` (at loop_check's --max-tokens cap), recovered when it finished otherwise
+with a repeated share of at least --recovered (a spiral that broke out), else clean. The selection is every stuck and
+every recovered run plus the first --clean clean runs by seed. Each selected run's prompt is the capture's chat prompt
 exactly as /v1/chat/completions renders it - the ids /tokenize gives for its messages, tools, chat_template_kwargs and
 reasoning_effort, held to usage.prompt_tokens of one real chat call (max_tokens 1) - which ends with the template's
 assistant opening "<|im_start|>assistant\\n<think>", then "\\n" (the newline after <think> the reasoning parser drops)
@@ -67,11 +68,19 @@ def load_runs(dirs):
     return runs
 
 
-def select(runs, clean):
-    """every stuck run, then the first `clean` clean runs by seed"""
+def select(runs, clean, recovered):
+    """every stuck run, every recovered one (not stuck, repeated share >= `recovered`), then the first `clean` clean
+    runs by seed"""
+    for r in runs:
+        r["recovered"] = not r["stuck"] and (r.get("repeated") or 0) >= recovered
     stuck = [r for r in runs if r["stuck"]]
-    ok = sorted((r for r in runs if not r["stuck"]), key=lambda r: (r["seed"], r["dir"]))
-    return stuck + ok[:clean]
+    rec = sorted((r for r in runs if r["recovered"]), key=lambda r: (r["seed"], r["dir"]))
+    ok = sorted((r for r in runs if not r["stuck"] and not r["recovered"]), key=lambda r: (r["seed"], r["dir"]))
+    return stuck + rec + ok[:clean]
+
+
+def kind(r):
+    return "stuck" if r["stuck"] else "recovered" if r["recovered"] else "clean"
 
 
 def first_dumped(start, end, stride):
@@ -95,6 +104,8 @@ def main():
     p.add_argument("--runs", action="append", required=True, help="a loop_check --save directory (repeatable)")
     p.add_argument("--out", required=True, help="the server's --resid-dump directory as this machine sees it")
     p.add_argument("--clean", type=int, default=12, help="clean runs beside every stuck one, by seed")
+    p.add_argument("--recovered", type=float, default=0.15,
+                   help="a run that finished with at least this repeated share is kept as recovered")
     p.add_argument("--stride", type=int, default=4, help="dump every k-th reasoning position")
     p.add_argument("--layers", help="comma-separated layer indices (default: the server's - every 4th, the last, "
                                     "and the last layer's output)")
@@ -105,8 +116,9 @@ def main():
     with open(a.body, "rb") as f:
         raw = f.read()
     body = json.loads(raw)
-    runs = select(load_runs(a.runs), a.clean)
-    print(f"{len(runs)} runs: {sum(r['stuck'] for r in runs)} stuck, {sum(not r['stuck'] for r in runs)} clean")
+    runs = select(load_runs(a.runs), a.clean, a.recovered)
+    print(f"{len(runs)} runs: {sum(r['stuck'] for r in runs)} stuck, {sum(r['recovered'] for r in runs)} recovered, "
+          f"{sum(kind(r) == 'clean' for r in runs)} clean")
 
     # the chat prompt exactly as the chat route renders it, held to a real chat call's prompt_tokens
     render = {k: body[k] for k in RENDER_KEYS if k in body}
@@ -153,9 +165,10 @@ def main():
         frm = first_dumped(start, end, a.stride)
         n = (end - 1 - frm) // a.stride + 1
         label = {k: r.get(k) for k in ("arm", "seed", "finish", "ids", "repeated")}
-        label.update(run_dir=r["dir"], stuck=r["stuck"], reasoning_start=start, reasoning_tokens=end - start)
+        label.update(run_dir=r["dir"], stuck=r["stuck"], recovered=r["recovered"], reasoning_start=start,
+                     reasoning_tokens=end - start)
         if a.dry_run:
-            print(f"  {r['name']}: {'stuck' if r['stuck'] else 'clean'}, reasoning {end - start} ids, {n} positions")
+            print(f"  {r['name']}: {kind(r)}, reasoning {end - start} ids, {n} positions")
             continue
         if per_position:   # the space it needs, from the first run's size a position
             free = shutil.disk_usage(a.out).free
@@ -177,7 +190,7 @@ def main():
             sys.exit(f"STOP: {r['name']}: the server prefilled {out['usage']['prompt_tokens']} ids, /tokenize gave "
                      f"{end}")
         per_position = dumped["bytes"] / dumped["positions"]
-        print(f"  {r['name']}: {'stuck' if r['stuck'] else 'clean'}, {dumped['positions']} positions, "
+        print(f"  {r['name']}: {kind(r)}, {dumped['positions']} positions, "
               f"{dumped['bytes'] / 1e9:.2f} GB, {time.monotonic() - t0:.0f} s", flush=True)
         index["runs"] = [x for x in index["runs"] if x["name"] != r["name"]]
         index["runs"].append(dict(label, name=r["name"], prompt_tokens=end, positions=dumped["positions"]))

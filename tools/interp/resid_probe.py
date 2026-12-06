@@ -8,7 +8,8 @@ Reads what tools/interp/resid_dump.py and b70-serve --resid-dump wrote (index.js
 [layers][n][hc][hidden] and <run>.final.npy [n][hidden], bfloat16 bits as uint16). A row is one dumped reasoning
 position; its features at a layer are all hc hyper-connection streams side by side (hc x hidden values). Labels: a stuck
 run's spiral region is its last --tail reasoning tokens (label 1), a clean run's whole reasoning is label 0, a stuck
-run's earlier positions are unlabelled (only scored).
+run's earlier positions and every recovered run (a spiral that broke out: resid_dump.py --recovered) are unlabelled
+(only scored).
 
   (a) per layer, the difference-of-means direction u = mean(stuck spiral) - mean(clean) with its midpoint threshold
   (b) per layer, leave-one-run-out accuracy: the direction and threshold fit on the other runs, scored on the held-out
@@ -56,7 +57,8 @@ def load(dir_):
         pos = side["from"] + side["stride"] * np.arange(side["n"])
         start = r["reasoning_start"]
         end = start + r["reasoning_tokens"]
-        runs.append(dict(name=r["name"], stuck=bool(r["stuck"]), side=side, pos=pos, start=start, end=end,
+        runs.append(dict(name=r["name"], stuck=bool(r["stuck"]), recovered=bool(r.get("recovered")), side=side,
+                         pos=pos, start=start, end=end,
                          ids=np.asarray(side["ids"]),
                          resid=np.load(os.path.join(dir_, side["files"]["resid"]["file"]), mmap_mode="r"),
                          final=np.load(os.path.join(dir_, side["files"]["final"]["file"]), mmap_mode="r")))
@@ -67,7 +69,9 @@ def load(dir_):
 
 
 def labels(r, tail):
-    """1 for a stuck run's spiral region, 0 for a clean run, -1 unlabelled"""
+    """1 for a stuck run's spiral region, 0 for a clean run, -1 unlabelled (a recovered run, a stuck run's start)"""
+    if r["recovered"]:
+        return np.full(len(r["pos"]), -1, dtype=np.int8)
     if not r["stuck"]:
         return np.zeros(len(r["pos"]), dtype=np.int8)
     return np.where(r["end"] - r["pos"] <= tail, 1, -1).astype(np.int8)
@@ -225,8 +229,10 @@ def main():
         print(s, flush=True)
         lines.append(s)
 
-    nst, ncl = sum(r["stuck"] for r in runs), sum(not r["stuck"] for r in runs)
-    say(f"{len(runs)} runs ({nst} stuck, {ncl} clean), layers {layers}, stride {runs[0]['side']['stride']}, "
+    nst, nrc = sum(r["stuck"] for r in runs), sum(r["recovered"] for r in runs)
+    ncl = len(runs) - nst - nrc
+    say(f"{len(runs)} runs ({nst} stuck, {nrc} recovered, {ncl} clean), layers {layers}, "
+        f"stride {runs[0]['side']['stride']}, "
         f"spiral region: a stuck run's last {a.tail} reasoning tokens")
     if nst < 2 or ncl < 2:
         sys.exit("STOP: leave-one-run-out needs at least 2 stuck and 2 clean runs")
@@ -285,7 +291,7 @@ def main():
     say(f"\nscores at layer {layers[best]} along each run's reasoning (start -> end; ' ' low .. '@' high; > 0 is the "
         "stuck side); 'from': the earliest position from which the mean of the next 16 rows stays above 0, in tokens "
         "before the end (and before the spiral region)")
-    early_s, early_c = [], []
+    early_s, early_r, early_c = [], [], []
     for r, sc in zip(runs, scores):
         e = earliest(sc, r["pos_p"])
         if e is None:
@@ -293,12 +299,14 @@ def main():
         else:
             before = r["end"] - e
             where = f"from: {before} before the end" + (f", {before - a.tail} before the region" if r["stuck"] else "")
-            (early_s if r["stuck"] else early_c).append(before)
-        say(f"  {'STUCK' if r['stuck'] else 'clean'} {r['name'][-28:]:28s} {r['end'] - r['start']:6d} ids "
+            (early_s if r["stuck"] else early_r if r["recovered"] else early_c).append(before)
+        tag = "STUCK" if r["stuck"] else "RECOV" if r["recovered"] else "clean"
+        say(f"  {tag} {r['name'][-28:]:28s} {r['end'] - r['start']:6d} ids "
             f"|{spark(sc, lo, hi)}| {where}")
     say(f"stuck runs with a sustained crossing: {len(early_s)} of {nst}"
         + (f", median {int(np.median(early_s))} tokens before the end" if early_s else "")
-        + f"; clean runs with one (false alarms): {len(early_c)} of {ncl}")
+        + f"; recovered runs with one: {len(early_r)} of {nrc}; clean runs with one (false alarms): {len(early_c)} "
+        f"of {ncl}")
     del X
 
     # (d): the next token from the final mixer's output
@@ -339,11 +347,13 @@ def main():
                     w.writerow([r["name"], int(r["stuck"]), pp, pp - r["start"], r["end"] - 1 - pp, int(spiral),
                                 int(boundary), f"{out_['te'][0]:.4f}", f"{out_['te'][1]:.4f}",
                                 f"{out_['para'][0]:.4f}", f"{out_['para'][1]:.4f}", int(arg[q])])
-                    group = "stuck spiral" if spiral else "stuck before" if r["stuck"] else "clean"
-                    recs.append((group, boundary, out_["te"][0], out_["para"][0], arg[q] == te, j == k[-1], r["stuck"]))
+                    group = ("stuck spiral" if spiral else "stuck before" if r["stuck"] else
+                             "recovered" if r["recovered"] else "clean")
+                    recs.append((group, boundary, out_["te"][0], out_["para"][0], arg[q] == te, j == k[-1],
+                                 group != "clean"))
         say("group          rows  log p(</think>) median  p90   share argmax | at boundaries: rows  median  p90 | "
             "log p(\\n\\n) median")
-        for g in ("stuck spiral", "stuck before", "clean"):
+        for g in ("stuck spiral", "stuck before", "recovered", "clean"):
             x = [t for t in recs if t[0] == g]
             if not x:
                 continue

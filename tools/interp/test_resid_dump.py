@@ -54,10 +54,10 @@ class Fake(http.server.BaseHTTPRequestHandler):
                     "resid_dump": {"files": files, "positions": n, "bytes": n * 100}})
 
 
-def save(d, arm, seed, finish, reasoning):
+def save(d, arm, seed, finish, reasoning, repeated=0.1):
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, f"{arm}-seed{seed}.json"), "w") as f:
-        json.dump({"arm": arm, "seed": seed, "finish": finish, "ids": len(reasoning), "repeated": 0.1,
+        json.dump({"arm": arm, "seed": seed, "finish": finish, "ids": len(reasoning), "repeated": repeated,
                    "reasoning": reasoning, "content": ""}, f)
 
 
@@ -81,6 +81,7 @@ class ResidDump(unittest.TestCase):
         save(self.a, "as-sent", 3, "stop", "x" * 40)
         save(self.b, "as-sent", 1, "stop", "another clean one")
         save(self.b, "as-sent", 4, "length", "OK, final. Two calls. " * 4)
+        save(self.b, "as-sent", 5, "tool_calls", "Here goes. Actually, let me reconsider. Here goes.", repeated=0.2)
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -97,9 +98,12 @@ class ResidDump(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
         dumps = [b for p, b in Fake.state["log"] if p == "/v1/completions"]
         names = [d["resid_dump"]["name"] for d in dumps]
-        # every stuck run, then the two clean runs lowest by seed (both seed 1)
+        # every stuck run, every recovered one (finished, repeated share >= 0.15), then the two clean runs lowest by
+        # seed (both seed 1)
         self.assertEqual(names, ["20261206-202006__as-sent-seed2", "int4-collect__as-sent-seed4",
-                                 "20261206-202006__as-sent-seed1", "int4-collect__as-sent-seed1"])
+                                 "int4-collect__as-sent-seed5", "20261206-202006__as-sent-seed1",
+                                 "int4-collect__as-sent-seed1"])
+        self.assertEqual([d["resid_dump"]["labels"]["recovered"] for d in dumps], [False, False, True, False, False])
         for d in dumps:
             f = d["resid_dump"]
             self.assertTrue(d["prompt"].startswith(CHAT + "\n"))   # the newline the parser drops after <think>
@@ -116,7 +120,7 @@ class ResidDump(unittest.TestCase):
         self.assertNotIn("stream", chat[0])
         with open(os.path.join(self.out, "index.json")) as f:
             index = json.load(f)
-        self.assertEqual(len(index["runs"]), 4)
+        self.assertEqual(len(index["runs"]), 5)
         self.assertEqual(index["chat_prompt_tokens"], len(CHAT))
         self.assertEqual(index["special"]["think_end"], [ord(c) for c in "</think>"])
         # a second run resumes: nothing dumped again
@@ -124,7 +128,7 @@ class ResidDump(unittest.TestCase):
         again = self.run_tool("--clean", "2")
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertFalse([p for p, _ in Fake.state["log"] if p == "/v1/completions"])
-        self.assertEqual(again.stdout.count("already in"), 4)
+        self.assertEqual(again.stdout.count("already in"), 5)
 
     def test_stops_when_tokenize_is_not_the_chat_route(self):
         Fake.state["chat_off_by"] = 1

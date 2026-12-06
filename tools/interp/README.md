@@ -57,11 +57,13 @@ reasoning tokens 0.15 GB; at `--stride 1` four times that.
 `resid_dump.py` (stdlib) renders the capture's chat prompt through `/tokenize` exactly as `/v1/chat/completions`
 does (held to `usage.prompt_tokens` of one real chat call), appends `"\n"` (the newline after `<think>` the reasoning
 parser drops) and a run's saved reasoning, and sends it to `/v1/completions` with the dump field over the reasoning's
-positions (every `--stride`-th, the last one kept). By default every stuck run (`finish length`) and the first 12 clean
+positions (every `--stride`-th, the last one kept). By default every stuck run (`finish length`), every recovered run
+(it finished, but with a repeated share of at least `--recovered` 0.15: a spiral that broke out) and the first 12 clean
 runs by seed. Prints per run positions, bytes and seconds; keeps `index.json` in `--out` and skips runs already there.
 
 `resid_probe.py` (numpy) per layer fits the difference-of-means direction between the stuck runs' spiral region (their
-last `--tail` 3,000 reasoning tokens) and the clean runs' reasoning, scores it leave-one-run-out (and a ridge probe on
+last `--tail` 3,000 reasoning tokens) and the clean runs' reasoning (recovered runs are scored, never fitted on), scores
+it leave-one-run-out (and a ridge probe on
 the top principal components the same way; 0.5 balanced accuracy is chance), plots each run's score along its reasoning
 at the best layer with the direction fit without that run, and with `--model` reads `lm_head` from the checkpoint to
 give `log p(</think>)` and `log p("\n\n")` along the runs, also at sentence and line ends. It needs numpy; on ai.lan run
