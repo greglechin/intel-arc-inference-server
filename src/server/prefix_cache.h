@@ -168,7 +168,7 @@ class PrefixCache {
   void pin(Entry* e);
   // the disk tier
   void reap();                           // the writer's finished writes and the pruner's deletions, into the tree
-  void maybe_write(Entry* e);            // queues a committed entry that has no file
+  void maybe_write(Entry* e, bool past_queue = false);   // queues a committed entry that has no file
   void touch(Entry* e);
   DiskMeta meta_of(const Entry& e) const;
   bool map_in(Entry* e);                 // gives a stub its memory

@@ -263,7 +263,8 @@ std::vector<PrefixDisk::File> PrefixDisk::scan() {
   return out;
 }
 
-bool PrefixDisk::write(const std::string& name, const DiskMeta& meta, const void* state, const void* kv, void* token) {
+bool PrefixDisk::write(const std::string& name, const DiskMeta& meta, const void* state, const void* kv, void* token,
+                       bool past_queue) {
   const size_t bytes = sizeof(FileHeader) + sizeof(uint32_t) * meta.ids.size() + meta.state_bytes + meta.kv_bytes;
   if (bytes > cap_) {
     note_once(said_big_, std::format("an entry of {:.1f} MB is larger than the whole cap ({:.1f} GB); entries that size "
@@ -272,7 +273,8 @@ bool PrefixDisk::write(const std::string& name, const DiskMeta& meta, const void
   }
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (queued_writes_ >= cfg_.queue_writes || (queued_bytes_ != 0 && queued_bytes_ + bytes > kMaxQueuedBytes)) {
+    if (!past_queue &&
+        (queued_writes_ >= cfg_.queue_writes || (queued_bytes_ != 0 && queued_bytes_ + bytes > kMaxQueuedBytes))) {
       note_once(said_queue_, "the write queue is full (the disk is slower than the stores); entries that do not fit are "
                              "skipped and stay in RAM only");
       return false;
@@ -285,9 +287,12 @@ bool PrefixDisk::write(const std::string& name, const DiskMeta& meta, const void
     t.kv = kv;
     t.token = token;
     t.bytes = bytes;
+    t.counted = !past_queue;
     tasks_.push_back(std::move(t));
-    ++queued_writes_;
-    queued_bytes_ += bytes;
+    if (!past_queue) {
+      ++queued_writes_;
+      queued_bytes_ += bytes;
+    }
   }
   writer_cv_.notify_one();
   return true;
@@ -385,8 +390,10 @@ void PrefixDisk::run_writer() {
     lock.lock();
     busy_ = false;
     if (t.is_write) {
-      --queued_writes_;
-      queued_bytes_ -= t.bytes;
+      if (t.counted) {
+        --queued_writes_;
+        queued_bytes_ -= t.bytes;
+      }
       done_.push_back({t.token, ok});
       if (ok && held_.fetch_add(t.bytes) + t.bytes > cap_) {
         prune_wanted_ = true;

@@ -585,7 +585,7 @@ void PrefixCache::reap() {
   reap_dead();
 }
 
-void PrefixCache::maybe_write(Entry* e) {
+void PrefixCache::maybe_write(Entry* e, bool past_queue) {
   if (!disk_ || !e->ready || !e->resident || e->on_disk || e->writing || e->dead) return;
   if (holding_) {
     held_.push_back(e);   // twice is harmless: the second maybe_write() finds it writing
@@ -593,7 +593,7 @@ void PrefixCache::maybe_write(Entry* e) {
   }
   const DiskMeta m = meta_of(*e);
   const std::string name = disk_file_name(m);
-  if (!disk_->write(name, m, e->state, e->kv, e)) return;
+  if (!disk_->write(name, m, e->state, e->kv, e, past_queue)) return;
   e->writing = true;
   e->file = name;
   by_file_[name] = e;
@@ -602,7 +602,7 @@ void PrefixCache::maybe_write(Entry* e) {
 void PrefixCache::hold_writes(bool hold) {
   holding_ = hold;
   if (!hold)
-    for (Entry* e : std::exchange(held_, {})) maybe_write(e);
+    for (Entry* e : std::exchange(held_, {})) maybe_write(e, true);
 }
 
 void PrefixCache::touch(Entry* e) {
