@@ -440,8 +440,9 @@ int main() {
               R"("usage":{"completion_tokens":2,"prompt_tokens":3,"total_tokens":5}})" "\n\n"},
              {server::error_body("bad \"x\"", "invalid_request_error"),
               R"({"error":{"code":null,"message":"bad \"x\"","param":null,"type":"invalid_request_error"}})"},
-             {server::models_body("served", 9),
-              R"({"data":[{"created":9,"id":"served","object":"model","owned_by":"b70"}],"object":"list"})"},
+             {server::models_body("served", 9, 4096),
+              R"({"data":[{"created":9,"id":"served","max_model_len":4096,"object":"model","owned_by":"b70"}],)"
+              R"("object":"list"})"},
          }) {
       if (got != want) std::fprintf(stderr, "got  %s\nwant %s\n", got.c_str(), want.c_str());
       CHECK(got == want);

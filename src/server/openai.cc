@@ -470,17 +470,20 @@ std::string stream_frame_usage(const Request& r, const std::string& id, uint64_t
   return frame(body);
 }
 
-std::string models_body(const std::string& served_name, uint64_t created) {
+std::string models_body(const std::string& served_name, uint64_t created, uint32_t max_len) {
+  // max_model_len as vLLM lists it: llama-swap copies it into its own listing's context_length, and clients size their
+  // context (and when they compact) from that.
   struct Model {
     std::string id, object;
     uint64_t created;
     std::string owned_by;
+    uint32_t max_model_len;
   };
   struct Models {
     std::string object;
     std::vector<Model> data;
   };
-  return json_struct::write(Models{"list", {{served_name, "model", created, "b70"}}}).dump();
+  return json_struct::write(Models{"list", {{served_name, "model", created, "b70", max_len}}}).dump();
 }
 
 }  // namespace server

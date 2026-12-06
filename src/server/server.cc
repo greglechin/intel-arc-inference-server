@@ -233,7 +233,8 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
                     handle(request, response, false);
                   });
   impl_->svr.Get(kModelsRoute, [this](const httplib::Request&, httplib::Response& response) {
-    response.set_content(models_body(opts_.served_model, impl_->created), "application/json");
+    const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
+    response.set_content(models_body(opts_.served_model, impl_->created, max_len), "application/json");
   });
   impl_->svr.Post(kTokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
     you_make_me_wanna_meow(request, response);   // /tokenize

@@ -131,6 +131,7 @@ void case_models() {
   CHECK_EQ(response->status, 200);
   const json body = json::parse(response->body);
   CHECK_EQ(body.at("data").at(0).at("id"), std::string("mock-model"));
+  CHECK_EQ(body.at("data").at(0).at("max_model_len").get<uint32_t>(), 1024U);
 }
 
 // Issue 4: GET /health is 503 {"status":"loading"} from the LoadingListener b70-serve runs during the load (and every
