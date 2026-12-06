@@ -325,7 +325,10 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   // launch more than the GEMV)
   // (l0-int8: the routed gate||up as W4A8 - the quantiser and the int8 gather, and its GEMM beside the shared bf16 one)
   // A dense model: gate||up's slabs (pf_gemm with the SiLU epilogue) and down's (the int8 pass is not built for it).
-  const size_t moe = d.dense() ? lin(2 * d.dense_inter) + lin(d.hidden) : 10 + (d.pf_int8 ? 2 : 0) - (pf_moe_aix(d, C) ? 1 : 0);
+  // A bf16 shared expert beside the grouped GEMMs: its gate||up slab + the SiLU GEMM, and down's slabs.
+  const size_t shb = !d.dense() && d.forms.shared == model::Q4Form::Bf16 ? 2 + lin(d.hidden) : 0;
+  const size_t moe =
+      d.dense() ? lin(2 * d.dense_inter) + lin(d.hidden) : 10 + (d.pf_int8 ? 2 : 0) - (pf_moe_aix(d, C) ? 1 : 0) + shb;
   const size_t gdn =
       2 * hc + dense_lin(d.qkvz_n()) + 2 + gdn_chunk_q4_launches() + dense_lin(d.linear(model::Q4LinearId::GdnOut).shape.N) + moe;
   size_t qsa =
@@ -1315,7 +1318,9 @@ size_t wide_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placeme
                             bool head) {
   if (M != kWideRows && (M <= kVerifyRows || M > kDfRows))
     throw std::invalid_argument("qwen4exp::wide_device_launches: M = " + std::to_string(M));
-  size_t n = device_launches(d, p, dev, false) + 2 * p.count(dev);      // the MoE's plan and finish a layer
+  // the MoE's plan and finish a layer (a bf16 shared expert: q4_moe.cl's per-row block, its two as decode's)
+  const bool shb = d.forms.shared == model::Q4Form::Bf16;
+  size_t n = device_launches(d, p, dev, false) + (shb ? 0 : 2 * p.count(dev));
   if (d.ple_layer >= p.first(dev) && d.ple_layer < p.end(dev)) n += 1;   // q4_pf_ple's gate and conv for the block
   if (head && dev + 1 == p.devices) n += 10 + M;                         // the head's KV pass
   return n;

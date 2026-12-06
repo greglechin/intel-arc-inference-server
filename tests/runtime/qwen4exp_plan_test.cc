@@ -1492,6 +1492,23 @@ int main(int argc, char** argv) {
       CHECK_EQ(w_bf16 - w_int4, gap);
       CHECK(rq::disk_identity(m).empty());
       CHECK(rq::disk_identity(pf) == " dense bf16 shared bf16");
+      // the lists' launch counts the capture checks: the bf16 shared expert runs q4_moe.cl's per-row block in the 8-
+      // and 16-row lists (no union plan / finish: 2 a layer fewer); decode and the 2..4-row verifies are unchanged
+      // (gemv_bf16 for gemv / gemm_sm, the per-row MoE's two for the union read's two); the prompt pass adds the shared
+      // expert's gate||up slab + SiLU GEMM and down's two slab + GEMM pairs (6 a layer)
+      {
+        const Q4Placement o1 = Q4Placement::one(m), op = Q4Placement::one(pf);
+        CHECK_EQ(rq::device_launches(pf, op, 0), rq::device_launches(m, o1, 0));
+        for (uint32_t M = 1; M <= rq::kVerifyRows; ++M)
+          CHECK_EQ(rq::verify_device_launches(pf, op, 0, M), rq::verify_device_launches(m, o1, 0, M));
+        for (const uint32_t M : {5u, 6u, 7u, 8u, uint32_t(rq::kWideRows)})
+          for (const bool head : {false, true})
+            CHECK_EQ(rq::wide_device_launches(pf, op, 0, M, head) + 2 * m.layers,
+                     rq::wide_device_launches(m, o1, 0, M, head));
+        for (const uint32_t C : {64u, 2048u, 4096u})
+          CHECK_EQ(rq::prefill_device_launches(pf, op, 0, 0, C, false, false),
+                   rq::prefill_device_launches(m, o1, 0, 0, C, false, false) + 6 * m.layers);
+      }
       std::printf("bf16 dense and shared (palmfuture): one card's weights %zu -> %zu B (+%zu B)\n", w_int4, w_bf16,
                   w_bf16 - w_int4);
       throws_naming("--parallel 1", [&] { rq::plan(pf, Q4Placement::two(pf, pf.layers / 2), 65536, true, false); });
