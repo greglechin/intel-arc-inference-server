@@ -101,7 +101,10 @@ conversation the model answers with a tool call must not open one once `logit_bi
 and sampled with both penalties and `min_p`, with N requests at once. `tools/bench/mode_matrix.py` starts the server in
 every mode in turn (MTP and DFlash 2, one card, `pp`, `tp` and `replica`, one request and the most each takes) and runs
 such a check against each.
-
+`tools/bench/loop_check.py --url http://localhost:8000 --llama-swap http://<host>:<port>` replays a request whose
+answer repeated itself (the one llama-swap captured, or `--body FILE`) a few times with the server as it is, with
+`--spec off`, with the prefix cache off (both switched in place and back) and with `presence_penalty` 1.0, and counts
+the answers that loop in each: a loop that stays with every switch but goes with the penalty is the model's.
 The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model loads and 200
 `{"status":"ok","model":"<id>"}` once requests are served (the default readiness check of llama-swap and similar);
 until then every other route but `GET /version` answers 503. `POST /tokenize` (a `prompt`, or chat `messages`
