@@ -23,7 +23,12 @@ void* locked_pages(size_t bytes, size_t align, size_t& mapped) {
   auto* p = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(lo) + align - 1) / align * align);
   if (p > lo) munmap(lo, size_t(p - lo));
   munmap(p + mapped, size_t(lo + align - p));
-  madvise(p, mapped, MADV_HUGEPAGE);   // 2 MiB pages where the kernel has them: fewer to lock and for the device to map
+  // Small pages: with MADV_HUGEPAGE every 2 MiB fault compacted memory first wherever free memory was short (a box
+  // whose RAM is page cache). On ai.lan (189 GiB, 94 available, vLLM beside it) the 32 GiB prefix cache took 282-379 s
+  // to lock that way and 14.3 s with small pages, and a prefix restore copied 1.47 GB to the card in 66.3 ms against
+  // 65.2 ms; elsewhere 1 GiB took 5.7 s with 838 compaction stalls (half the faults fell back to small pages anyway)
+  // against 1.1 s.
+  madvise(p, mapped, MADV_NOHUGEPAGE);
   if (mlock(p, mapped) != 0) {
     munmap(p, mapped);
     return nullptr;
