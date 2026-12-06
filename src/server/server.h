@@ -11,6 +11,7 @@
 #include "server/adaptive_k.h"
 #include "server/chat_format.h"
 #include "server/deps.h"
+#include "server/loop_guard.h"
 #include "server/openai.h"
 #include "server/prefix_cache.h"
 #include "server/session_lookup.h"
@@ -124,6 +125,13 @@ struct Options {
   // call gives one request and the rows of a prompt pass, a multiple of 64 up to the engine's planned width; 0 = the
   // engine's own.
   uint32_t prefill_chunk = 0;
+  // B70_LOOP_GUARD (on unless it says off): a chat request whose ids cycle verbatim (server/loop_guard.h) has its reasoning ended, or in the answer
+  // is stopped with "length". Not for a request with ignore_eos (a fixed-length run, where the model may write new
+  // turns). false: nothing is checked.
+  bool loop_guard = true;
+  // --reasoning-budget: the most ids of reasoning a chat request writes before the server ends it; a request's own
+  // budget (Request::reasoning_budget) wins. < 0: none, 0: none at all.
+  int64_t reasoning_budget = -1;
 };
 
 struct BatchEngineIface;
@@ -178,6 +186,8 @@ class Server {
     int slot = -1;         // the slot (card) that served it under the scheduler; -1 on the serial path
     SessionLookupCounts session_lookup;
     bool cancelled = false;   // the client hung up: generation stopped early
+    // What the loop guard and the thinking budget did, in order: logged with the request's id once it has one.
+    std::vector<GuardVerdict> guard_notes;
   };
   struct Impl;
   struct TextRouter;
@@ -230,6 +240,12 @@ class Server {
   // the per-step draft choice) - at construction and after a reconfigure.
   void configure_spec();
   void log_request(bool chat, const std::string& body, double t_start, const Outcome& outcome);
+  // The loop guard's and the thinking budget's lines for the request `id`.
+  static void log_guard(const std::string& id, const Outcome& outcome);
+  // The ids of the model's close-of-reasoning text, tokenised once on first use (GuardTags::close_text).
+  const std::vector<uint32_t>& guard_close_ids(const std::string& close_text);
+  // The guard of one chat request (null when neither the loop guard nor a budget applies to it).
+  std::unique_ptr<LoopGuard> make_guard(const Request& r, const std::string& prompt) const;
   // --session-record: the request's record on its own thread, after the response (beside log_request).
   void record_session(const Outcome& outcome);
   void finish_request();   // the request-end snapshot, after the last frame

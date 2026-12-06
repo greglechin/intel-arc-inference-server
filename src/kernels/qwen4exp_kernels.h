@@ -720,7 +720,7 @@ inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, uns
       pf_gate_q4_variant(sh),
       pf_int4_slab_variant(sh.hidden, sh.qkvz_n(), wide),
       pf_int4_slab_variant(sh.hidden, sh.qkvg_n(), wide),
-      pf_int4_slab_variant(sh.z_n(), sh.hidden),
+      pf_int4_slab_variant(sh.z_n(), sh.hidden, wide),   // Qwen4-35B-A3B's 2048: whole slabs, a _BS form
       // a chunk of at most kPfSmallMaxRows rows: the dense GEMMs as pf_gemm_small (runtime/prefill/gemm_l0.cc
       // pf_small_tile: up to 896 rows, then up to 1024)
       pf_gemm_small_variant(2, 2, 4, false),

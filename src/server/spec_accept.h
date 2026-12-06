@@ -38,9 +38,11 @@ struct FilteredProbs {
   double prob(uint32_t id) const;
 };
 //
-// With Sampling::repetition_penalty != 1 the penalty (apply_repetition_penalty below) goes onto a copy of the row first,
-// over `s.seen` and `tail` - the ids consumed after the ones `s.seen` holds, i.e. the pending id and the drafts before
-// this row in a speculative iteration. A penalty of 1: the row as given, nothing copied.
+// With Sampling::repetition_penalty != 1, presence_penalty or frequency_penalty != 0 the penalties (apply_repetition_penalty,
+// then apply_additive_penalties below) go onto a copy of the row first, over `s.seen` and `tail` - the ids consumed
+// after the ones `s.seen` holds, i.e. the pending id and the drafts before this row in a speculative iteration. No
+// penalty: the row as given, nothing copied. Sampling::min_p then drops the candidates under min_p x the top
+// probability, after temperature and before top-p (vLLM's order).
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail = {});
 
@@ -50,6 +52,13 @@ FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampl
 // first and scattered after, as HF does, so an id listed twice is penalised once. Ids at or above `vocab_used` are
 // ignored. A penalty of 1.0 returns without touching the row.
 void apply_repetition_penalty(float* logits, uint32_t vocab_used, const std::vector<uint32_t>& ids, float penalty);
+
+// OpenAI's presence and frequency penalties on the host logits row: logit[t] -= presence * (count[t] > 0) + frequency *
+// count[t], count[t] being the occurrences of t among the generated ids `seen` counted (SeenIds::add_output) and `tail`
+// (generated ids not yet added). The prompt is not counted. Ids at or above `vocab_used` are ignored; both 0 returns
+// without touching the row.
+void apply_additive_penalties(float* logits, uint32_t vocab_used, const SeenIds* seen, std::span<const uint32_t> tail,
+                              float presence, float frequency);
 
 // One draw from the filtered distribution (what `sample()` returns).
 uint32_t draw(const FilteredProbs& f, std::mt19937_64& rng);
@@ -91,7 +100,7 @@ AcceptResult accept_point_mass(const float* p_rows /*[k+1][row_stride]*/, const 
                                uint32_t k, uint32_t vocab_used, size_t row_stride,
                                const Sampling& s, std::mt19937_64& rng, std::span<const uint32_t> history = {});
 
-// With a repetition penalty, `history` is {x, d_1 .. d_k} (the pending id, then the drafts): row i's penalty covers
+// With a penalty, `history` is {x, d_1 .. d_k} (the pending id, then the drafts): row i's penalty covers
 // s.seen and history[0 .. i], the ids consumed before the row's own - what a plain step at that position would use.
 // Empty history (no penalty): rows are filtered as they are.
 

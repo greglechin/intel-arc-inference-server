@@ -135,6 +135,12 @@ target_link_libraries(toolcall_test PRIVATE b70_server)
 add_test(NAME toolcall_test COMMAND toolcall_test ${CMAKE_SOURCE_DIR}/tests/server/toolcall_expected.json
   ${CMAKE_SOURCE_DIR}/tests/golden/toolcall)
 
+# the repetition-loop guard and the thinking budget: the detector and the server over scripted and batched mock engines.
+add_executable(loop_guard_test server/loop_guard_test.cc)
+target_include_directories(loop_guard_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(loop_guard_test PRIVATE b70_server)
+add_test(NAME loop_guard_test COMMAND loop_guard_test)
+
 # the prefix cache store and plan, and the request path over a mock.
 add_executable(prefix_cache_test server/prefix_cache_test.cc)
 target_include_directories(prefix_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -5175,6 +5181,16 @@ target_include_directories(inkling2_slots_test PRIVATE ${CMAKE_SOURCE_DIR}/src $
 target_link_libraries(inkling2_slots_test PRIVATE b70_inkling2_runtime b70_runtime b70_server b70_l0)
 add_test(NAME inkling2_slots_test COMMAND inkling2_slots_test)
 set_tests_properties(inkling2_slots_test PROPERTIES LABELS inkling)
+
+# cli::SlotsEngineT's batched DFlash step with sampled requests over a mock pool engine (the real per-request adapter,
+# a mock drafter that walks like df_select.cl): each request's ids follow its own filtered rows (chi-square) - four
+# requests of different temperatures, top-k / top-p and a greedy one in one row step, and one alone; every walk at
+# its request's temperature with a seed of its own. A Level Zero context for the pinned rows, no kernel.
+add_executable(dflash_sampled_slots_test cli/dflash_sampled_slots_test.cc)
+target_include_directories(dflash_sampled_slots_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(dflash_sampled_slots_test PRIVATE b70_inkling2_runtime b70_runtime b70_server b70_l0)
+add_test(NAME dflash_sampled_slots_test COMMAND dflash_sampled_slots_test)
+set_tests_properties(dflash_sampled_slots_test PROPERTIES LABELS dflash TIMEOUT 900)
 
 # `--parallel tp` against itself where the order is kept (two cards; skipped, 77, with one); its ids against the f32
 # judge are inkling2_tp_decode_test / inkling2_tp_draft_test.

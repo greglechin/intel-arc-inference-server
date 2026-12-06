@@ -164,6 +164,13 @@ struct SchedRequest {
   // Tick thread, in order: every id the request keeps (an EOS that ends it is not passed).
   // Return false to end the request with Stop (a stop string found in the text).
   std::function<bool(uint32_t)> on_token;
+  // The loop guard / thinking budget (server/loop_guard.h): after an id on_token kept, force_due() true means the
+  // request's reasoning is to end here. The scheduler hands back the slot's unconsumed ids, calls take_forced(room) - the
+  // ids to write, at most `room`, none when they do not fit - feeds them through the slot's decode replay
+  // (a Chunk::replay) and passes each to on_token as a generated id. With the budget 0 it is asked before the first
+  // id too. Unset: never.
+  std::function<bool()> force_due;
+  std::function<std::vector<uint32_t>(uint32_t room)> take_forced;
   std::function<void(const Finish&)> on_done;   // exactly once, after the last on_token
 };
 
@@ -330,6 +337,9 @@ class Scheduler {
   void pack_pass(PrefillCall& call);   // a pass engine's call over call.jobs (oldest first)
   void prefill_done(PrefillCall& call, std::exception_ptr error);
   void peek_first(const std::shared_ptr<Job>& job);
+  // The guard's close of the reasoning for requests whose on_token left force_due() true, after their step's runs are
+  // consumed: `at_start` before the first id (budget 0).
+  void force(const std::shared_ptr<Job>& job, bool at_start = false);
   bool overlapped_prefills(bool after_step);   // join the finished chunks, start the next ones
   bool card_busy(uint32_t card) const;         // replica x slots: a chunk still runs on the card
   std::vector<bool> chunk_on_card() const;     // replica x slots: a chunk not yet joined on the card

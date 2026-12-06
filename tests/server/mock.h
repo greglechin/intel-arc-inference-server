@@ -114,7 +114,10 @@ struct MockEngine : server::EngineIface {
   std::atomic<int> max_active{0};
 
   size_t load_resets = 0;   // reset_to_load calls
-  void reset() override { at = 0; }
+  void reset() override {
+    at = 0;
+    extra = 0;
+  }
   void reset_to_load() override {
     ++load_resets;
     reset();
@@ -136,7 +139,21 @@ struct MockEngine : server::EngineIface {
   }
 
   uint32_t max_len() override { return 1024; }
-  uint32_t pos() override { return static_cast<uint32_t>(last_prompt.size() + at); }
+  uint32_t pos() override { return static_cast<uint32_t>(last_prompt.size() + extra + at); }
+  // ids the server wrote itself (the guard's close of the reasoning) through ingest(): recorded per call, counted in
+  // pos(); with `after_ingest` set the script goes on with it from there (the model's answer to the close).
+  size_t extra = 0;
+  std::vector<std::vector<uint32_t>> ingested;
+  std::vector<uint32_t> after_ingest;
+  void ingest(const std::vector<uint32_t>& ids) override {
+    ingested.push_back(ids);
+    if (!after_ingest.empty()) {
+      extra += at;
+      script = after_ingest;
+      at = 0;
+    }
+    extra += ids.size();
+  }
   // the pending id is the script's next id; `peek` false is an engine that cannot say (the server's older
   // path: the first id comes back from the first decode call).
   bool peek = true;
@@ -174,7 +191,7 @@ struct MockEngine : server::EngineIface {
   }
   void truncate_to(uint32_t p) override {
     truncations.push_back(p);
-    at = p - last_prompt.size();
+    at = p - last_prompt.size() - extra;
     if (ring.size() > p) ring.resize(p);
   }
 
@@ -475,6 +492,9 @@ struct MockBatchEngine : server::BatchEngineIface {
   uint32_t eos = 248046;
   // A session whose first id is `key` generates EOS as its n-th generated id (n >= 1).
   std::map<uint32_t, uint32_t> eos_at;
+  // A session whose second id is the key generates these ids (its forced ids, a replay chunk of several ids, take
+  // positions of their own), then EOS.
+  std::map<uint32_t, std::vector<uint32_t>> scripts;
   uint32_t bad_id = 0xFFFFFFFFu;   // prefill throws when it meets it
   double clock = 0, step_cost = 1, prefill_rate = 32;
   int step_us = 0;                 // wall-clock sleep per step (threaded tests)
@@ -517,6 +537,10 @@ struct MockBatchEngine : server::BatchEngineIface {
     const uint32_t generated = s.p - s.prompt_end + 1;   // the pending id's index, 1-based
     const auto it = eos_at.find(s.kv[0]);
     if (it != eos_at.end() && generated == it->second) return eos;
+    if (s.p > 1) {   // a scripted request: keyed by the prompt's second id, EOS past its end
+      const auto sc = scripts.find(s.kv[1]);
+      if (sc != scripts.end()) return generated <= sc->second.size() ? sc->second[generated - 1] : eos;
+    }
     if (echo != 0 && s.p >= echo) return s.kv[s.p - echo];   // a predictable continuation
     uint64_t h = s.state;
     for (uint32_t i = 0; i < s.p; ++i) h = StateMockEngine::mix(h, s.kv[i]);
@@ -692,7 +716,6 @@ struct MockBatchEngine : server::BatchEngineIface {
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
       const Chunk& c = chunks[ci];
       if (c.n == 0) throw std::runtime_error("mock: empty chunk");
-      if (c.replay && c.n != 1) throw std::logic_error("mock: a replay chunk of more than one id");
       if (fail_prefill && fails(c.slot)) {
         errors[ci] = "mock: slot " + std::to_string(c.slot) + "'s card failed";
         any_failed = true;
@@ -710,7 +733,7 @@ struct MockBatchEngine : server::BatchEngineIface {
       }
       total += c.n;
       if (c.last) {
-        s.prompt_end = s.p;
+        if (!(c.replay && c.n > 1)) s.prompt_end = s.p;   // a replay of several ids is the guard's close: the request goes on
         s.cur = next(s);
         s.pending = true;
         if (sample_first && c.sampling != nullptr && !c.sampling->greedy && s.cur != eos) s.cur = first_draw(*c.sampling);

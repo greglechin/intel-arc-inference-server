@@ -392,8 +392,22 @@ The server is OpenAI-compatible. `src/server/` provides `/v1/models`, `/v1/chat/
 them with 503 while the model loads), including OpenAI-shaped errors and SSE streaming, against the interfaces `TokIface`,
 `TemplateIface` and `EngineIface`. `b70-serve` wires those interfaces to the checkpoint's real tokenizer and template
 and to the engine its run mode needs. The one intentional parsing deviation is that an absent `temperature` means
-greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`
-and `stream_options.include_usage`
+greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`,
+`stream_options.include_usage` and, for the thinking budget, `reasoning_budget_tokens` (alias `thinking_budget_tokens`; vLLM's
+`thinking_token_budget` too).
+
+The sampling fields are `temperature`, `top_k`, `top_p`, `seed` and the penalties and filters below, all applied on the
+host to the logits row in vLLM's order: `repetition_penalty` (Hugging Face's, over the prompt and the output, 1.0 is
+none; finite, above 0), then `presence_penalty` and `frequency_penalty` (OpenAI's, each in [-2, 2], 0 is none; over the
+ids generated so far in the request only, never the prompt: `logit[t] -= presence_penalty * (count[t] > 0) +
+frequency_penalty * count[t]`), then temperature, then `min_p` (in [0, 1], 0 is off: drop the candidates whose
+probability is below `min_p` times the top candidate's), then top-k and top-p on what is left. Out-of-range values
+get a 400; null is the same as absent. A greedy request with a penalty is decoded as top-k 1 on the host, since the
+device argmax knows nothing of the penalty; `min_p` never drops the top candidate, so it leaves a greedy request
+alone. The request keeps one count per generated id (`SeenIds::add_output`), updated as each id is consumed; in a
+speculative iteration row i is filtered with the counts of the ids consumed before it, exactly as a plain step at that
+position, so every acceptance path stays exact. The DFlash drafter's walk samples at the request's temperature
+without the penalties or `min_p`: the accept rule corrects it to the filtered target row.
 
 With one request at a time (`--max-num-seqs 1`, the default; one card, `tp` or `pp`), requests share one engine
 through a bounded FIFO queue, and requests beyond its waiting depth of 4 receive 503. `Engine::prefill` runs every

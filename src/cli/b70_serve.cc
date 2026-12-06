@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <csignal>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -277,6 +278,10 @@ struct Flags {
               "step, so a thinking model's next turn is a prefix cache hit right there (agentic sessions;\n"
               "off for benchmarks and the golden gates).")]]
   bool prefix_split_last = false;
+  [[=Help("N", "chat requests: the most tokens of reasoning before the server writes its close and the model\n"
+               "answers (llama.cpp's flag; a request's reasoning_budget_tokens, thinking_budget_tokens or\n"
+               "thinking_token_budget wins). -1: no cap, 0: no reasoning at all.")]]
+  std::string reasoning_budget = "-1";
   [[=Help("N|auto", "Qwen3.8-Flash-Next only: load its first N layers (development mode); without it\n"
                     "the whole model is served, the experts that do not fit the cards read from pinned\n"
                     "host memory. Its int8 n-gram table is <snapshot>/ple-int8/ (in our model repo) or <snapshot>-ple-int8/;\n"
@@ -2326,6 +2331,19 @@ int run(int argc, char** argv) {
   options.port = static_cast<int>(f.port);
   options.log_requests_dir = f.log_requests;
   options.prefix_split_last = f.prefix_split_last;
+  if (const char* v = std::getenv("B70_LOOP_GUARD")) {   // an experiment switch: the guard is always on otherwise
+    const std::string guard = v;
+    if (guard != "on" && guard != "off") throw std::runtime_error("B70_LOOP_GUARD=" + guard + ": on or off");
+    options.loop_guard = guard == "on";
+  }
+  {
+    const std::string& v = f.reasoning_budget;
+    const size_t digits = v.rfind('-', 0) == 0 ? 1 : 0;
+    if (v.size() == digits || v.size() > 10 || v.find_first_not_of("0123456789", digits) != std::string::npos ||
+        std::stoll(v) < -1)
+      throw std::runtime_error("--reasoning-budget expects -1 or a non-negative integer, got '" + v + "'");
+    options.reasoning_budget = std::stoll(v);
+  }
   options.mtp_adaptive.fixed = f.spec_fixed_k;
   options.prefill_chunk = f.prefill_chunk.value;
   cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len);

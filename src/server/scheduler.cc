@@ -835,6 +835,10 @@ void Scheduler::prefill_done(PrefillCall& call, std::exception_ptr error) {
 // as before (fed, counted), so the engine and the cache get the same calls in the same order. An id that ends the
 // request still waits for that step: the slot holds it, as the serial server's session does.
 void Scheduler::peek_first(const std::shared_ptr<Job>& j) {
+  if (j->req.force_due && j->req.force_due()) {   // thinking budget 0: the close of the reasoning comes first
+    force(j, /*at_start=*/true);
+    if (j->finished_ || j->state != Job::State::Decoding) return;
+  }
   try {
     j->first = engine_.pending_id(static_cast<uint32_t>(j->slot), j->req.sampling);
     if (!j->first) return;
@@ -849,6 +853,43 @@ void Scheduler::peek_first(const std::shared_ptr<Job>& j) {
     if (j->req.on_token && !j->req.on_token(id)) j->first_ends = Finish::Stop;
     else if (j->max_tokens <= 1) j->first_ends = Finish::Length;
   } catch (const std::exception& error) {
+    finish(j, Finish::Error, error.what());
+  }
+}
+
+// The guard's close of the reasoning (SchedRequest::force_due): the slot holds exactly the ids the request consumed,
+// the close's ids go through its decode replay - the --prefix-split-last path - leaving the next id pending (the
+// one sampled before the close is dropped), and each passes the per-id rules as a generated id.
+void Scheduler::force(const std::shared_ptr<Job>& j, bool at_start) {
+  if (j->finished_ || j->state != Job::State::Decoding || j->slot < 0) return;
+  const uint32_t slot = static_cast<uint32_t>(j->slot);
+  try {
+    const std::vector<uint32_t> ids = j->req.take_forced(j->steps < j->max_tokens ? j->max_tokens - j->steps : 0);
+    if (ids.empty()) return;
+    const uint32_t n = static_cast<uint32_t>(ids.size());
+    if (pooled(slot) && !grow(j, engine_.pos(slot) + n, /*end=*/false)) {
+      finish(j, Finish::Length);
+      return;
+    }
+    engine_.prefill({BatchEngineIface::Chunk{slot, ids.data(), n, true, true, &j->req.sampling}});
+    (void)engine_.pending_id(slot, j->req.sampling);   // a sampled request draws its next id from the replay's row now
+    // before the first id the peek that follows is the first step: the steps taken before it grow with the close
+    if (at_start) j->granted_steps += n;
+    for (uint32_t id : ids) {
+      if (cache_) cache_->fed(slot, id);
+      if ((impl_->lookup || impl_->inside)) impl_->matchers[slot]->append(id);
+      ++j->steps;
+      ++j->fin.completion_tokens;
+      if (impl_->lookup && opts_.lookup_history != 0) j->out.push_back(id);
+      if (impl_->pool) j->kept.push_back(id);
+      if (j->req.on_token && !j->req.on_token(id)) {
+        finish(j, Finish::Stop);
+        return;
+      }
+    }
+    if (j->steps >= j->max_tokens) finish(j, Finish::Length);
+  } catch (const std::exception& error) {
+    if (cache_) cache_->fail(slot);
     finish(j, Finish::Error, error.what());
   }
 }
@@ -1009,6 +1050,7 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
     std::string error;
   };
   std::vector<Ended> ends;
+  std::vector<std::shared_ptr<Job>> forces;   // the guard's close of the reasoning, after every row's truncation
   for (size_t i = 0; i < jobs.size(); ++i) {
     const auto& j = jobs[i];
     const uint32_t slot = rows[i].slot, k = rows[i].k;
@@ -1034,10 +1076,10 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
       ++j->fin.spec_iters;
       j->fin.spec_drafted += own ? j->proposed : std::min(k, j->drafted);
       // server.cc's per-id rules over the run; `end` = the reason, at the id that ends the request.
-      bool ended = false;
+      bool ended = false, forced = false;
       Finish::Reason reason = Finish::Length;
       size_t used = 0;
-      for (; used < run.size() && !ended;) {
+      for (; used < run.size() && !ended && !forced;) {
         const uint32_t id = run[used++];
         if ((impl_->lookup || impl_->inside) && (used > 1 || !j->head_indexed))
           impl_->matchers[slot]->append(id);
@@ -1050,30 +1092,31 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
             reason = *j->first_ends;
             break;
           }
-          continue;
+        } else {
+          const bool is_eos = impl_->eos.contains(id);
+          if (is_eos && !j->req.ignore_eos && j->fin.completion_tokens >= j->req.min_tokens) {
+            ended = true;
+            reason = Finish::Stop;
+            break;
+          }
+          ++j->fin.completion_tokens;
+          if (impl_->lookup && opts_.lookup_history != 0) j->out.push_back(id);
+          if (impl_->pool) j->kept.push_back(id);
+          if (j->req.on_token && !j->req.on_token(id)) {
+            ended = true;
+            reason = Finish::Stop;
+            break;
+          }
+          if (j->steps >= j->max_tokens) {
+            ended = true;
+            reason = Finish::Length;
+            break;
+          }
         }
-        const bool is_eos = impl_->eos.contains(id);
-        if (is_eos && !j->req.ignore_eos && j->fin.completion_tokens >= j->req.min_tokens) {
-          ended = true;
-          reason = Finish::Stop;
-          break;
-        }
-        ++j->fin.completion_tokens;
-        if (impl_->lookup && opts_.lookup_history != 0) j->out.push_back(id);
-        if (impl_->pool) j->kept.push_back(id);
-        if (j->req.on_token && !j->req.on_token(id)) {
-          ended = true;
-          reason = Finish::Stop;
-          break;
-        }
-        if (j->steps >= j->max_tokens) {
-          ended = true;
-          reason = Finish::Length;
-          break;
-        }
+        forced = j->req.force_due && j->req.force_due();   // the rest of the run is dropped, the close takes its place
       }
       j->fin.spec_accepted += static_cast<uint32_t>(used - 1);
-      if (!ended) continue;
+      if (!ended && !forced) continue;
       if (used < run.size()) {
         try {   // the slot keeps exactly the ids consumed; then the request-end snapshot (finish)
           engine_.truncate_to(slot, engine_.pos(slot) - static_cast<uint32_t>(run.size() - used));
@@ -1083,13 +1126,15 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
           continue;
         }
       }
-      ends.push_back({j, reason, {}});
+      if (forced) forces.push_back(j);
+      else ends.push_back({j, reason, {}});
     } catch (const std::exception& error) {
       if (cache_) cache_->fail(slot);   // the ids after the throw were never consumed by the request
       ends.push_back({j, Finish::Error, error.what()});
     }
   }
   for (auto& e : ends) finish(e.job, e.reason, std::move(e.error));
+  for (const auto& j : forces) force(j);
 }
 
 
@@ -1198,6 +1243,7 @@ bool Scheduler::decode_round() {
     return true;
   }
   // server.cc's per-id rules, per row: the id is consumed (fed) whatever happens next.
+  std::vector<std::shared_ptr<Job>> forces;   // the guard's close of the reasoning, once every row's id is in
   for (size_t i = 0; i < jobs.size(); ++i) {
     const auto& j = jobs[i];
     if (!failed[i].empty()) {
@@ -1211,6 +1257,7 @@ bool Scheduler::decode_round() {
       if (j->steps == j->granted_steps + 1 && j->first) {   // peeked - its rules have run
         if (id != *j->first) throw std::logic_error("BatchEngineIface::pending_id: the first step returned another id");
         if (j->first_ends) finish(j, *j->first_ends);
+        else if (j->req.force_due && j->req.force_due()) forces.push_back(j);
         continue;
       }
       const bool is_eos = impl_->eos.contains(id);
@@ -1225,10 +1272,12 @@ bool Scheduler::decode_round() {
         continue;
       }
       if (j->steps >= j->max_tokens) finish(j, Finish::Length);
+      else if (j->req.force_due && j->req.force_due()) forces.push_back(j);
     } catch (const std::exception& error) {
       finish(j, Finish::Error, error.what());
     }
   }
+  for (const auto& j : forces) force(j);
   return true;
 }
 

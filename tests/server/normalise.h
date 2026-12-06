@@ -1,6 +1,6 @@
 #pragma once
-// The mock-server tests' reply in a comparable form: tool-call ids to call_X and the "created" stamp dropped, from
-// the JSON body or (sse) from every SSE data frame.
+// The mock-server tests' reply in a comparable form: tool-call ids to call_X and the "created" stamp and the per-request
+// "timings" (wall-clock rates) dropped, from the JSON body or (sse) from every SSE data frame.
 #include <regex>
 #include <string>
 
@@ -12,6 +12,7 @@ inline std::string normalise(const std::string& raw, bool sse) {
   if (!sse) {
     json j = json::parse(body);
     j.erase("created");
+    j.erase("timings");
     return j.dump();
   }
   std::string out;
@@ -24,6 +25,7 @@ inline std::string normalise(const std::string& raw, bool sse) {
     if (frame.rfind("data: {", 0) == 0) {
       json j = json::parse(frame.substr(6));
       j.erase("created");
+      j.erase("timings");
       frame = "data: " + j.dump();
     }
     out += frame + "\n";

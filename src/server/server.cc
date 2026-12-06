@@ -23,6 +23,7 @@
 #include "server/batch_engine.h"
 #include "server/chat_qwen4.h"
 #include "server/json_struct.h"
+#include "server/loop_guard.h"
 #include "server/lookup_in_dflash.h"
 #include "server/prompt_lookup.h"
 #include "server/scheduler.h"
@@ -180,6 +181,9 @@ struct Server::Impl {
   // reports the head's probabilities - one calibration for the server (the head's, not a request's).
   bool step_k = false;
   DraftCalib draft_calib;
+  // GuardTags::close_text tokenised (under prompt_mutex, on first use).
+  std::string guard_close_text;
+  std::vector<uint32_t> guard_close;
 };
 
 Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
@@ -538,6 +542,39 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   return outcome;
 }
 
+std::unique_ptr<LoopGuard> Server::make_guard(const Request& r, const std::string& prompt) const {
+  if (!r.chat) return nullptr;
+  const int64_t budget = r.reasoning_budget.value_or(opts_.reasoning_budget);
+  // A request with ignore_eos is a fixed-length run (the repo's benches): the model may legitimately write new turns, so
+  // no loop check - its explicit budget still holds.
+  const bool detect = opts_.loop_guard && !r.ignore_eos;
+  if (!detect && budget < 0) return nullptr;
+  return std::make_unique<LoopGuard>(guard_tags(opts_.chat_format, prompt), detect, budget);
+}
+
+const std::vector<uint32_t>& Server::guard_close_ids(const std::string& close_text) {
+  std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
+  if (impl_->guard_close_text != close_text || impl_->guard_close.empty()) {
+    impl_->guard_close = deps_.tok.encode(close_text);
+    impl_->guard_close_text = close_text;
+  }
+  return impl_->guard_close;
+}
+
+void Server::log_guard(const std::string& id, const Outcome& outcome) {
+  for (const GuardVerdict& v : outcome.guard_notes) {
+    if (v.kind == GuardVerdict::StopLoop)
+      std::print(stderr, "loop guard: request {} stopped a {:d}-id cycle repeated {:d} times at {:d} of its output\n", id,
+                 v.period, v.repeats, v.at);
+    else if (v.budget)
+      std::print(stderr, "thinking budget: request {} ended its thinking at {:d} of its output\n", id, v.at);
+    else
+      std::print(stderr, "loop guard: request {} ended its thinking: a {:d}-id cycle repeated {:d} times at {:d} of its output\n",
+                 id, v.period, v.repeats, v.at);
+  }
+  if (!outcome.guard_notes.empty()) std::fflush(stderr);
+}
+
 // One request's text rules, the serial loop's and the scheduler's alike: each id's text through the streamer and the
 // chat format's tool-call parser, content held back by the longest stop string less one byte, the stop
 // strings, and the end-of-text rules. Every delta goes to `emit` in order.
@@ -549,6 +586,9 @@ struct Server::TextRouter {
   std::function<void(const Delta&)> emit;
   std::string pending;   // content not yet emitted
   size_t hold = 0;
+  // The loop guard / thinking budget of a chat request (null: none) and its verdict on the last id pushed.
+  std::unique_ptr<LoopGuard> guard;
+  GuardVerdict verdict;
 
   TextRouter(Outcome& o, std::unique_ptr<StreamerIface> s, std::unique_ptr<OutputParser> p,
              std::vector<std::string> stop, std::function<void(const Delta&)> e)
@@ -590,8 +630,17 @@ struct Server::TextRouter {
     else pending += text;
   }
   // One generated id (already in out.out_ids): its text, then the stop strings. True when one ended the request.
-  bool push_id(uint32_t id, bool is_eos) {
-    if (!is_eos) add_text(streamer->push(id));
+  // `forced`: an id the server wrote (the close of the reasoning), which the guard reads for its markers only.
+  bool push_id(uint32_t id, bool is_eos, bool forced = false) {
+    verdict = GuardVerdict{};
+    if (!is_eos) {
+      const std::string piece = streamer->push(id);
+      add_text(piece);
+      if (guard) {
+        if (forced) guard->push_forced(id, piece);
+        else verdict = guard->push(id, piece);
+      }
+    }
     for (const std::string& stop : stops) {
       const size_t at = pending.find(stop);
       if (at != std::string::npos) {
@@ -617,11 +666,11 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
                            const std::shared_ptr<SessionStore>& store, Outcome& outcome, const std::function<void(const Delta&)>& emit,
                            const std::function<bool()>& gone) {
   PrefixSession& session = *impl_->prefix;
-  // A request with a repetition penalty carries the distinct ids of its prompt and of every id consumed so far, for the
-  // host sampler (before temperature / top-k / top-p).
+  // A request with a repetition, presence or frequency penalty carries the distinct ids of its prompt and of every id
+  // consumed so far (and the counts of the generated ones), for the host sampler (before temperature / top-k / top-p).
   SeenIds seen;
   Sampling sampling = r.sampling;
-  const bool penalised = sampling.repetition_penalty != 1.0f;
+  const bool penalised = sampling.penalised();
   if (penalised) {
     for (uint32_t id : outcome.prompt_ids) seen.add(id);
     sampling.penalise(seen);
@@ -631,6 +680,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   TextRouter text(outcome, deps_.tok.streamer(),
                   r.chat ? make_output_parser(opts_.chat_format, prompt, r.template_kwargs, r.tools) : nullptr, r.stop,
                   emit);
+  text.guard = make_guard(r, prompt);
 
   outcome.finish_reason = "length";
   bool eos_stop = false;
@@ -812,15 +862,65 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       return true;
     }
     outcome.out_ids.push_back(id);
-    return text.push_id(id, is_eos);
+    if (text.push_id(id, is_eos)) return true;
+    if (text.verdict.kind == GuardVerdict::StopLoop) {   // the answer cycles: stop as truncated (finish_reason stays "length")
+      outcome.guard_notes.push_back(text.verdict);
+      return true;
+    }
+    return false;
   };
+  // The reasoning ends here (a loop, or the thinking budget): the speculative run's ids the loop has not consumed go
+  // back, the close text the model writes there goes through the decode replay - the path the prefix cache's last-id
+  // replay takes, which every engine, drafter and card layout has - and its ids pass the text rules as the model's own.
+  // The engine's pending id (sampled before the close) is dropped: the replay leaves the next one. The ids count against
+  // max_tokens; a close that does not fit is left out. True when a stop string ended the request on the close.
+  uint32_t forced_total = 0;
+  const auto force_close = [&]() -> bool {
+    const GuardVerdict why = text.verdict;
+    text.verdict = GuardVerdict{};
+    const std::vector<uint32_t>& ids = guard_close_ids(text.guard->tags().close_text);
+    if (ids.empty() || outcome.out_ids.size() + ids.size() > max_tokens) {
+      text.guard->give_up();
+      return false;
+    }
+    if (burst_at < burst.size())
+      deps_.engine.truncate_to(deps_.engine.pos() - static_cast<uint32_t>(burst.size() - burst_at));
+    burst.clear();
+    burst_at = 0;
+    burst_head_indexed = false;
+    deps_.engine.ingest(ids);
+    (void)deps_.engine.pending_id(sampling);   // a sampled request draws its next id from the replay's row now
+    outcome.guard_notes.push_back(why);
+    forced_total += static_cast<uint32_t>(ids.size());
+    bool ended = false;
+    for (uint32_t id : ids) {
+      session.fed(id);
+      if (penalised) seen.add_output(id);
+      if (lookup || dflash_lookup || mtp_lookup) matcher.append(id);
+      outcome.out_ids.push_back(id);
+      if (text.push_id(id, false, /*forced=*/true)) {
+        ended = true;
+        break;
+      }
+    }
+    text.guard->end_forced();
+    return ended;
+  };
+  // Thinking budget 0 on a model whose output opens in its reasoning: the close comes before the first id.
+  bool done = false;
+  if (text.guard && text.guard->close_due_at_start() && max_tokens > 0 && !gone()) {
+    text.verdict.kind = GuardVerdict::EndThinking;
+    text.verdict.budget = true;
+    done = force_close();
+    if (outcome.t_first_token == 0) outcome.t_first_token = steady_seconds();
+  }
   // the prefill left the first id pending. It goes through the text rules - and out to a streaming client -
   // before the first decode step or proposer iteration runs; that call returns it first and the loop consumes it as
   // before, so the engine, the prefix session and the penalty's seen ids get the same calls in the same order. An id
   // that ends the request still runs that one call, as before: the session holds it.
   std::optional<uint32_t> first;
   bool first_ends = false;
-  if (max_tokens > 0 && !gone()) {
+  if (max_tokens > 0 && !done && !gone()) {
     first = deps_.engine.pending_id(sampling);
     if (first) {
       outcome.t_first_token = steady_seconds();
@@ -830,24 +930,28 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   }
   outcome.prefix.deferred_store_ms = session.store_deferred();
   outcome.prefix.store_ms += outcome.prefix.deferred_store_ms;
-  for (uint32_t generated = 0; generated < max_tokens; ++generated) {
+  uint32_t generated = 0;
+  for (; !done && generated + forced_total < max_tokens; ++generated) {
     if (gone()) {   // the client hung up: stop here, the engine's state is every id fed so far
       outcome.cancelled = true;
       break;
     }
     const uint32_t id = next_id();
     session.fed(id);
-    if (penalised) seen.add(id);
+    if (penalised) seen.add_output(id);
+    bool taken = false;   // the peeked first id went through the text rules before the loop
     if (generated == 0) {
       t_decode = steady_seconds();
       if (first) {
         if (id != *first) throw std::logic_error("EngineIface::pending_id: the first decode call returned another id");
         if (first_ends) break;
-        continue;
+        taken = true;
+      } else {
+        outcome.t_first_token = t_decode;
       }
-      outcome.t_first_token = t_decode;
     }
-    if (take(id)) break;
+    if (!taken && take(id)) break;
+    if (text.verdict.kind == GuardVerdict::EndThinking && force_close()) break;
   }
   if (dflash_lookup || mtp_lookup) outcome.session_lookup = impl_->lookup_in_dflash->session_counts;
   if (burst_at < burst.size())
@@ -1272,6 +1376,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
       const auto* out_ids = parsed.return_token_ids ? &outcome.out_ids : nullptr;
       const std::string id = request_id(parsed.chat, ++impl_->next_id);
+      log_guard(id, outcome);
       response.set_content(with_timings(completion_body(parsed, id, unix_time(), outcome.text,
                                                         outcome.finish_reason, outcome.usage, prompt_ids, out_ids,
                                                         parsed.chat ? &outcome.parsed : nullptr),
@@ -1330,6 +1435,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
           send_role();
           (void)write(with_timings(stream_frame_finish(parsed, id, created, outcome.finish_reason), timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())));
           if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
+          log_guard(id, outcome);
           log_request(parsed.chat, body, t_start, outcome);
           record_session(outcome);
           ok = true;
@@ -1369,7 +1475,8 @@ struct Server::BatchedRun {
     Finish fin;
     SeenIds seen;
     std::unique_ptr<TextRouter> text;
-    bool stopped = false;   // a stop string ended it
+    bool stopped = false;   // a stop string (or the loop guard) ended it
+    uint32_t forced_left = 0;   // the close of the reasoning the scheduler is feeding: its ids still to come back
     std::string error;      // the end-of-request text rules threw (on_done): the request fails with it
     const char* kind = "none";   // the slot's prefix plan, read on the tick thread (PrefixSlots::last_kind)
     // The scheduler's Job holds the callbacks, which hold this run: a weak reference back, no cycle.
@@ -1409,6 +1516,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
         rp->deltas.push_back(d);
         rp->cv.notify_all();
       });
+  run->text->guard = make_guard(r, prompt);
 
   SchedRequest sr;
   sr.prompt = outcome.prompt_ids;
@@ -1418,7 +1526,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   sr.split_last = r.chat && opts_.prefix_split_last;
   sr.sampling = r.sampling;
   if (store_request) sr.session_store = store_request->store();
-  const bool penalised = sr.sampling.repetition_penalty != 1.0f;
+  const bool penalised = sr.sampling.penalised();
   if (penalised) {
     for (uint32_t id : outcome.prompt_ids) run->seen.add(id);
     sr.sampling.penalise(run->seen);
@@ -1427,12 +1535,41 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   const std::set<uint32_t>* eos = &impl_->eos;
   sr.on_token = [rp, eos, penalised](uint32_t id) {
     Outcome& o = rp->out;
-    if (penalised) rp->seen.add(id);
+    if (penalised) rp->seen.add_output(id);
     if (o.out_ids.empty() && o.t_first_token == 0) o.t_first_token = steady_seconds();
     const bool is_eos = eos->count(id) != 0;
     o.out_ids.push_back(id);
-    rp->stopped = rp->text->push_id(id, is_eos);
+    const bool forced = rp->forced_left > 0;
+    rp->stopped = rp->text->push_id(id, is_eos, forced);
+    if (forced && --rp->forced_left == 0 && rp->text->guard) rp->text->guard->end_forced();
+    if (!rp->stopped && rp->text->verdict.kind == GuardVerdict::StopLoop) {   // the answer cycles: stop as truncated
+      o.guard_notes.push_back(rp->text->verdict);
+      rp->stopped = true;
+    }
     return !rp->stopped;
+  };
+  // The reasoning is to end (a loop, or the thinking budget; before the first id with budget 0): the scheduler asks
+  // for the close's ids, feeds them through the slot's decode replay and passes each to on_token above.
+  sr.force_due = [rp] {
+    const TextRouter& t = *rp->text;
+    return t.guard && (t.verdict.kind == GuardVerdict::EndThinking || t.guard->close_due_at_start());
+  };
+  sr.take_forced = [this, rp](uint32_t room) -> std::vector<uint32_t> {
+    TextRouter& t = *rp->text;
+    GuardVerdict why = t.verdict;
+    t.verdict = GuardVerdict{};
+    if (why.kind != GuardVerdict::EndThinking) {
+      why.kind = GuardVerdict::EndThinking;
+      why.budget = true;
+    }
+    const std::vector<uint32_t>& ids = guard_close_ids(t.guard->tags().close_text);
+    if (ids.empty() || ids.size() > room) {
+      t.guard->give_up();
+      return {};
+    }
+    rp->out.guard_notes.push_back(why);
+    rp->forced_left = static_cast<uint32_t>(ids.size());
+    return ids;
   };
   PrefixSlots* const slot_cache = impl_->slot_cache.get();
   sr.on_done = [rp, slot_cache, store_request = std::move(store_request)](const Finish& fin) mutable {
@@ -1568,6 +1705,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
       const auto* out_ids = parsed.return_token_ids ? &outcome.out_ids : nullptr;
       const std::string id = request_id(parsed.chat, ++impl_->next_id);
+      log_guard(id, outcome);
       response.set_content(with_timings(completion_body(parsed, id, unix_time(), outcome.text, outcome.finish_reason,
                                                         outcome.usage, prompt_ids, out_ids,
                                                         parsed.chat ? &outcome.parsed : nullptr),
@@ -1615,6 +1753,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
             (void)send_role();
             (void)write(with_timings(stream_frame_finish(parsed, id, created, outcome.finish_reason), timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())));
             if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
+            log_guard(id, outcome);
             log_request(parsed.chat, body, t_start, outcome);
             record_session(outcome);
           } catch (const std::exception& error) {

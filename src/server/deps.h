@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -79,10 +80,22 @@ class SeenIds {
   }
   bool contains(uint32_t id) const { return id / 64 < bits_.size() && (bits_[id / 64] >> (id % 64) & 1) != 0; }
   const std::vector<uint32_t>& distinct() const { return list_; }
+  // An id the request generated: seen, and counted for the presence and frequency penalties (which, as in vLLM, cover
+  // the generated ids only - the prompt's go through add()). One map update per id, never a rescan of the output.
+  void add_output(uint32_t id) {
+    add(id);
+    ++counts_[id];
+  }
+  uint32_t output_count(uint32_t id) const {
+    const auto it = counts_.find(id);
+    return it == counts_.end() ? 0 : it->second;
+  }
+  const std::unordered_map<uint32_t, uint32_t>& output_counts() const { return counts_; }
 
  private:
   std::vector<uint64_t> bits_;
   std::vector<uint32_t> list_;
+  std::unordered_map<uint32_t, uint32_t> counts_;
 };
 
 struct Sampling {
@@ -103,7 +116,16 @@ struct Sampling {
   // the distinct ids of the request's prompt and of every id the server has consumed so far (null when the penalty is 1) -
   // and, in a step or a speculative iteration, the pending id and drafts not yet consumed (server::filter_probs' `tail`).
   float repetition_penalty = 1.0f;
+  // OpenAI's presence and frequency penalties (0: none), applied to the same host row after the repetition penalty and
+  // before temperature: logit[t] -= presence_penalty * (count[t] > 0) + frequency_penalty * count[t], count over the ids
+  // the request generated (SeenIds::output_count, plus the pending id and drafts in `tail`), never its prompt.
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  // vLLM's min_p (0: off): after temperature, a candidate whose probability is below min_p x the top candidate's is
+  // dropped, before top-p. It never drops the top candidate, so it does not make a greedy request sampled.
+  float min_p = 0.0f;
   const SeenIds* seen = nullptr;
+  bool penalised() const { return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f; }
   // A request with a penalty: `ids` are its seen ids, and a greedy one becomes the same choice taken on the host - top-k
   // 1 over the penalised row - since the device argmax knows nothing of the penalty.
   void penalise(const SeenIds& ids) {

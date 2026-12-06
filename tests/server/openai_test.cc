@@ -31,7 +31,37 @@ nlohmann::json chat_request() {
 
 }  // namespace
 
+// The thinking budget's field under the names llama.cpp and vLLM use: the first the body carries, -1 and null leave it to
+// the server's flag, below -1 or not an integer is the client's error.
+void reasoning_budget_fields() {
+  const auto parse = [](const char* field, nlohmann::json value) {
+    nlohmann::json b = chat_request();
+    if (field != nullptr) b[field] = std::move(value);
+    return server::parse_request(b.dump(), true).reasoning_budget;
+  };
+  CHECK(!parse(nullptr, nullptr).has_value());
+  CHECK_EQ(*parse("reasoning_budget_tokens", 64), int64_t(64));
+  CHECK_EQ(*parse("thinking_budget_tokens", 0), int64_t(0));
+  CHECK_EQ(*parse("thinking_token_budget", 7), int64_t(7));
+  CHECK(!parse("reasoning_budget_tokens", -1).has_value());
+  CHECK(!parse("thinking_token_budget", nullptr).has_value());
+  nlohmann::json both = chat_request();
+  both["thinking_token_budget"] = 9;
+  both["reasoning_budget_tokens"] = 3;
+  CHECK_EQ(*server::parse_request(both.dump(), true).reasoning_budget, int64_t(3));   // llama.cpp's name first
+  for (const char* field : {"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_token_budget"}) {
+    nlohmann::json b = chat_request();
+    b[field] = -2;
+    CHECK(rejects(b.dump(), true));
+    b[field] = 1.5;
+    CHECK(rejects(b.dump(), true));
+    b[field] = "5";
+    CHECK(rejects(b.dump(), true));
+  }
+}
+
 int main() {
+  reasoning_budget_fields();
   nlohmann::json body = chat_request();
   body["max_tokens"] = 5;
   body["stop"] = nlohmann::json::array({"\n"});
@@ -247,6 +277,11 @@ int main() {
            {R"({"prompt":"p","top_p":"1"})", false, "top_p must be a number"},
            {R"({"prompt":"p","repetition_penalty":0})", false, "repetition_penalty must be a finite number > 0"},
            {R"({"prompt":"p","repetition_penalty":"2"})", false, "repetition_penalty must be a finite number > 0"},
+           {R"({"prompt":"p","presence_penalty":2.5})", false, "presence_penalty must be a number in [-2, 2]"},
+           {R"({"prompt":"p","presence_penalty":"1"})", false, "presence_penalty must be a number in [-2, 2]"},
+           {R"({"prompt":"p","frequency_penalty":-2.01})", false, "frequency_penalty must be a number in [-2, 2]"},
+           {R"({"prompt":"p","min_p":-0.1})", false, "min_p must be a number in [0, 1]"},
+           {R"({"prompt":"p","min_p":1.5})", false, "min_p must be a number in [0, 1]"},
            {R"({"prompt":"p","seed":-1})", false, "seed must be a non-negative integer"},
            {R"({"prompt":"p","seed":1.5})", false, "seed must be a non-negative integer"},
            // Two faults: the first in the order the fields are checked.
@@ -314,6 +349,15 @@ int main() {
     const std::string got = dump(server::parse_request(body, chat));
     if (got != want) std::fprintf(stderr, "body %s:\n got  %s\n want %s\n", body.c_str(), got.c_str(), want.c_str());
     CHECK(got == want);
+  }
+  {
+    // presence_penalty, frequency_penalty and min_p: absent and null are off, the bounds are allowed.
+    const server::Sampling off = server::parse_request(R"({"prompt":"p","presence_penalty":null,"min_p":null})", false).sampling;
+    CHECK(off.presence_penalty == 0.0f && off.frequency_penalty == 0.0f && off.min_p == 0.0f && !off.penalised());
+    const server::Sampling on = server::parse_request(
+        R"({"prompt":"p","presence_penalty":-2,"frequency_penalty":1.5,"min_p":1,"temperature":0.7})", false).sampling;
+    CHECK(on.presence_penalty == -2.0f && on.frequency_penalty == 1.5f && on.min_p == 1.0f && on.penalised());
+    CHECK(on.temperature == 0.7f && !on.greedy);
   }
   {
     // The model's sampling defaults reach a request that names none; a seed is the request's alone.
