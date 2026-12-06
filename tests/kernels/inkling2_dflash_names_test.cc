@@ -10,6 +10,7 @@
 #include <string>
 
 #include "check.h"
+#include "kernel_manifest.h"
 #include "kernels/dflash_kernels.h"
 #include "kernels/inkling2_kernels.h"
 #include "kernels/kernels.h"
@@ -18,8 +19,8 @@ int main() {
   namespace kd = kernels::dflash;
   size_t n = 0;
   auto built = [&](const std::string& v) {
-    if (!std::ifstream(kernels::path(v)).good()) {
-      std::fprintf(stderr, "not compiled: %s (%s)\n", v.c_str(), kernels::path(v).c_str());
+    if (!kernel_declared(v)) {
+      std::fprintf(stderr, "not declared by CMake: %s\n", v.c_str());
       std::exit(1);
     }
     ++n;

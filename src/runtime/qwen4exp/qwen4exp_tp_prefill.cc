@@ -187,6 +187,7 @@ void Qwen4ExpTpEngine::prepare_prefill() {
     ps->dev[r]->hidden = d.hidden;
     ps->dev[r]->cx.set_phase_waits(false);   // a wavefront: a phase wait would wait on the other card's unappended units
     ps->dev[r]->ring = make_pf_ring(q().cards[r]->ctx, model_.parts[r], q().cards[r]->desc);
+    prepare_mixer_slabs(q().cards[r]->ctx, ps->dev[r]->cx, ps->dev[r]->kc, model_.parts[r], model_.mixer_slab_bytes[r]);
     ps->dev[r]->kc.silu_table(ps->dev[r]->cx);   // the expert gate||up's SiLU table, written once outside any chunk
     if (d.pf_int8) {
       Q4TpPrefillState::Dev& D = *ps->dev[r];

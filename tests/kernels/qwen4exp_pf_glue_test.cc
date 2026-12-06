@@ -372,6 +372,28 @@ void gather_gate_up(Dev& d, const Sorted& s, const l0::Mem& x, bool timing) {
                     [&](l0::CmdList& l) { l.launch(db.k, NG / wgn, ib); },
                     [&](l0::CmdList& l) { l.launch(n.k, NG / wgn, ib); });
       }
+      // the _AIX binary (one card only): every row from x through row_tok, no gather; the whole h bitwise the gathered form
+      if (!tp) {
+        K ix(d, vo + "_AIX", "pf_moe_q4gemm", 128);
+        if (tbl) ix.k.indirect_host();
+        l0::Mem hi = d.filled(size_t(R) * inter * 2, 0u);
+        const void* ia[7] = {s.items.ptr(), x.ptr(), W.w(tbl), W.shared.ptr(), hi.ptr(), s.row_tok.ptr(), d.sig()};
+        for (uint32_t i = 0; i < 7; ++i) ix.k.arg_ptr(i, ia[i]);
+        d.run([&](l0::CmdList& l) { l.launch(ix.k, NG / 256, ib); });
+        const std::vector<uint16_t> c = d.read<uint16_t>(hi, size_t(Rs + C) * inter);
+        size_t bad_ix = 0;
+        for (size_t r = 0; r < size_t(Rs) + C; ++r) bad_ix += std::memcmp(&a[r * inter], &c[r * inter], inter * 2) != 0;
+        std::printf("   %s_AIX: %zu of %u rows differ from %s; spill %u B\n", vo.c_str(), bad_ix, Rs + C, vo.c_str(), ix.spill());
+        CHECK_EQ(bad_ix, size_t(0));
+        if (timing) {
+          time_pair(d, (card + " gather + _SHX vs _AIX").c_str(),
+                    [&](l0::CmdList& l) {
+                      if (!tbl) l.launch(g_new.k, R);
+                      l.launch(n.k, NG / wgn, ib);
+                    },
+                    [&](l0::CmdList& l) { l.launch(ix.k, NG / 256, ib); });
+        }
+      }
       if (timing && !tbl) {
         const std::string what = card + " gather + gate||up";
         time_pair(d, what.c_str(),
@@ -391,6 +413,50 @@ void gather_gate_up(Dev& d, const Sorted& s, const l0::Mem& x, bool timing) {
   if (timing)
     time_pair(d, "gather C 2048 (all rows -> routed rows)", [&](l0::CmdList& l) { l.launch(g_old.k, R); },
               [&](l0::CmdList& l) { l.launch(g_new.k, R); });
+}
+
+// The _AIX gate||up at the wide chunk (4096 rows: the routes and x of the 2048 repeated), direct experts: the gathered
+// form's h on every row bitwise, and the gather + _SHX against it.
+void gate_up_wide(Dev& d, const std::vector<uint32_t>& routes, const std::vector<uint16_t>& xh) {
+  constexpr uint32_t C = 2 * kC;
+  const uint32_t T = tmax_of(C), R = T * kTm, ib = items_of(C), NG = 2 * qk::kInter, wgn = kernels::pf_moe::kQ4WgN;
+  std::vector<uint32_t> r2(routes);
+  r2.insert(r2.end(), routes.begin(), routes.end());
+  std::vector<uint16_t> x2(xh);
+  x2.insert(x2.end(), xh.begin(), xh.end());
+  const l0::Mem rt = d.up(r2), x = d.up(x2);
+  const Sorted s = sort(d, rt, C);
+  const Weights W(d, kD, NG, 200);
+  const std::string pv = qk::pf_moe_variant();
+  K g(d, pv, "q4_pf_gather_routed", qk::kPfGatherWg), gu(d, qk::pf_moe_gu_variant(false), "pf_moe_q4gemm", wgn / 2),
+      ix(d, kernels::pf_moe_q4gemm_variant(kD, NG, true, false) + "_AIX", "pf_moe_q4gemm", 128);
+  l0::Mem xg = d.filled(size_t(R) * kD * 2, 0u), ha = d.filled(size_t(R) * qk::kInter * 2, 0u),
+          hb = d.filled(size_t(R) * qk::kInter * 2, 0u);
+  g.k.arg_ptr(0, x.ptr());
+  g.k.arg_ptr(1, s.hdr.ptr());
+  g.k.arg_ptr(2, s.row_tok.ptr());
+  g.k.arg_ptr(3, xg.ptr());
+  const void* na[8] = {s.items.ptr(), xg.ptr(), W.w(false), W.shared.ptr(), ha.ptr(), x.ptr(), s.hdr.ptr(), d.sig()};
+  for (uint32_t i = 0; i < 8; ++i) gu.k.arg_ptr(i, na[i]);
+  const void* ia[7] = {s.items.ptr(), x.ptr(), W.w(false), W.shared.ptr(), hb.ptr(), s.row_tok.ptr(), d.sig()};
+  for (uint32_t i = 0; i < 7; ++i) ix.k.arg_ptr(i, ia[i]);
+  d.run([&](l0::CmdList& l) {
+    l.launch(g.k, R);
+    l.launch(gu.k, NG / wgn, ib);
+  });
+  d.run([&](l0::CmdList& l) { l.launch(ix.k, NG / 256, ib); });
+  const uint32_t Rs = s.h[qk::pf_hdr::kSharedRow], inter = qk::kInter;
+  const std::vector<uint16_t> a = d.read<uint16_t>(ha, size_t(Rs + C) * inter), b = d.read<uint16_t>(hb, size_t(Rs + C) * inter);
+  size_t bad = 0;
+  for (size_t r = 0; r < size_t(Rs) + C; ++r) bad += std::memcmp(&a[r * inter], &b[r * inter], inter * 2) != 0;
+  std::printf("   _AIX at C %u: %zu of %u rows differ from the gathered form\n", C, bad, Rs + C);
+  CHECK_EQ(bad, size_t(0));
+  time_pair(d, "one card C 4096 gather + _SHX vs _AIX",
+            [&](l0::CmdList& l) {
+              l.launch(g.k, R);
+              l.launch(gu.k, NG / wgn, ib);
+            },
+            [&](l0::CmdList& l) { l.launch(ix.k, NG / 256, ib); });
 }
 
 // ---- 3. the combines ---------------------------------------------------------------------------------------------
@@ -505,6 +571,7 @@ int main(int argc, char** argv) {
   const l0::Mem rt = d.up(routes), x = d.up(random_bf16(size_t(kC) * kD, -0.5f, 0.5f, 600));
   const Sorted s = sort(d, rt, kC);
   gather_gate_up(d, s, x, timing);
+  if (timing) gate_up_wide(d, routes, d.read<uint16_t>(x, size_t(kC) * kD));
   combines(d, rt, s, timing);
   downs(d, s, timing);
   std::printf("qwen4exp_pf_glue_test OK\n");

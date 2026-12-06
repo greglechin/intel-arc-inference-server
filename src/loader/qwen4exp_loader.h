@@ -1,8 +1,10 @@
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "l0/context.h"
@@ -56,6 +58,8 @@ struct Q4Layer {                                   // one decoder layer on its d
 
 struct Q4DevicePart {
   uint32_t device = 0, first = 0, end = 0;         // layers [first, end) live here
+  std::unique_ptr<l0::Mem> mixer_slab;
+  std::unordered_map<const DeviceWeight*, const uint16_t*> mixer_weights;
   std::vector<Q4Layer> layers;                     // index = layer - first
   std::shared_ptr<l0::Mem> embed;                  // device 0 only (shared with a second pair's load)
   std::unique_ptr<l0::Mem> rope;                   // every device with a QSA layer (or the MTP head's)
@@ -84,6 +88,7 @@ struct Q4LoadedModel {
   Q4PleTable ple;                                  // host USM, device-visible from every device of the context
   std::shared_ptr<Q4PleReader> ple_reader;         // --n-gram-location ssd: the q rows' reader (null: they are in `ple`)
   uint32_t ple_device = 0;                         // whose context allocated it and holds its pointer table
+  std::array<size_t, runtime::kPpDevices> mixer_slab_bytes{};
   uint32_t max_len = 0, checkpoint_layers = 0;
   uint32_t pf_rows = runtime::qwen4exp::kPfC;      // the engines' prefill chunk rows (the planner's, settle / pf_rows)
   bool int8_head = false, mtp = false;

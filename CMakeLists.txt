@@ -9,7 +9,7 @@ if(NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   endif()
   set(CMAKE_CXX_COMPILER ${B70_GXX})
 endif()
-project(b70_inference_server VERSION 1.5.2 LANGUAGES CXX)
+project(b70_inference_server VERSION 1.5.3 LANGUAGES CXX)
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
   message(FATAL_ERROR "${CMAKE_CXX_COMPILER} is ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}: this build "
                       "needs GCC 16 (C++26 with -freflection), e.g. ${B70_GXX}")
@@ -105,3 +105,17 @@ add_subdirectory(tools/probe)
 # every compiled device binary.
 add_subdirectory(src/cli)
 add_subdirectory(tests)
+
+# Every binary this configuration declares, one name a line: the names tests ask this file, not the kernel directory
+# (an incremental build directory keeps the .bin of a line that was removed).
+get_property(_kernel_names GLOBAL PROPERTY B70_KERNEL_NAMES)
+list(REMOVE_DUPLICATES _kernel_names)
+list(SORT _kernel_names)
+list(JOIN _kernel_names "\n" _kernel_manifest)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/kernel_manifest.txt" CONTENT "${_kernel_manifest}\n")
+# Every build drops the binaries the manifest does not name (cmake/prune_kernels.cmake), so this directory matches a
+# clean build's.
+add_custom_target(prune_stale_kernels ALL
+  COMMAND ${CMAKE_COMMAND} -DDIR=${B70_KERNEL_DIR} -DMANIFEST=${CMAKE_BINARY_DIR}/kernel_manifest.txt
+          -P ${CMAKE_SOURCE_DIR}/cmake/prune_kernels.cmake
+  VERBATIM)

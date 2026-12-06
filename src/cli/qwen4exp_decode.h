@@ -259,6 +259,7 @@ struct Settled {
                                                        // none: every expert resident (or B70_Q4_RESIDENT's, the loader)
   std::optional<runtime::qwen4exp::ExpertTier> tier1;  // --parallel tp: card 1's (`tier` is card 0's)
   uint32_t pf_rows = runtime::qwen4exp::kPfC;          // the prefill scratch's chunk rows (runtime::qwen4exp::pf_chunk_choice)
+  std::array<size_t, runtime::kPpDevices> mixer_slab_bytes{};
   bool ple_ssd = false;                                // --n-gram-location resolved: the q rows read from the SSD
 };
 
@@ -354,6 +355,13 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     std::print(stderr, "{}", runtime::vram_host_line({{"experts", experts}, {"n-gram table", ple},
                                                       {"embedding", loader::q4_embed_bytes(s.desc)}}));
   };
+  const auto mixer_slabs = [&](std::vector<rq::DevicePlan>& pl, const model::Q4Placement& placement) {
+    s.mixer_slab_bytes = rq::reserve_mixer_slabs(s.desc, placement, pl, dev, a.reserve);
+    for (const rq::DevicePlan& dp : pl)
+      if (s.mixer_slab_bytes[dp.device])
+        std::print(stderr, "card {:d}: resident bf16 mixer slabs {:.3f} GB at context {:d}\n",
+                   dp.device, s.mixer_slab_bytes[dp.device] / 1e9, s.max_len);
+  };
   if (a.pipe.tp()) {   // every layer's half on each card, the embedding in host RAM (both cards read it)
     s.desc = a.layers ? rq::truncated(full, a.layers) : full;
     const model::Qwen4ExpDesc& d = s.desc;
@@ -429,7 +437,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.tier = tier(b, 0);
       s.tier1 = tier(b, 1);
     }
-    const std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
+    std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
+    mixer_slabs(pl, s.placement);
     if (!s.tier) rq::require_fits(pl, dev, a.reserve);   // every expert resident: the whole plan must fit
     const size_t mirror = s.tier ? s.tier->host_bytes(card) + s.tier1->host_bytes(card) : 0;
     std::print(stderr, "layers: {} {:d}, each card half of every layer (--parallel tp); max_len {:d}\n",
@@ -518,6 +527,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                prof.empty() ? "" : (" (" + prof_path + ")").c_str());
     std::vector<rq::DevicePlan> pl = rq::plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
     rq::apply_tier(pl, d, *s.tier);
+    mixer_slabs(pl, s.placement);
     rq::require_fits(pl, dev, a.reserve);
     host_line(s.tier->host_bytes(d), "", loader::q4_embed_bytes(d));
     std::print(stderr, "{}\n", rq::describe(pl, s.placement, s.max_len, dev, a.reserve).c_str());
@@ -561,7 +571,9 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   if (pf && widest >= rq::kPfCWide && rq::fits(rq::plan(d, p, len, int8, hd, false, pf, rq::kPfCWide), dev, a.reserve))
     s.pf_rows = rq::kPfCWide;
   if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
-  const std::vector<rq::DevicePlan> pl = rq::plan(d, p, len, int8, hd, false, pf, s.pf_rows);
+  std::vector<rq::DevicePlan> pl = rq::plan(d, p, len, int8, hd, false, pf, s.pf_rows);
+  s.max_len = len;
+  mixer_slabs(pl, p);
   rq::require_fits(pl, dev, a.reserve);
   const char* forced_l = std::getenv("B70_Q4_RESIDENT");
   host_line(0, forced_l && *forced_l ? " (B70_Q4_RESIDENT's mirrors are checked at load)" : "", loader::q4_embed_bytes(d));
@@ -571,7 +583,6 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   std::print(stderr, "{}\n", rq::describe(pl, p, len, dev, a.reserve).c_str());
   bars(pl, 0);
   s.placement = p;
-  s.max_len = len;
   return s;
 }
 
@@ -726,6 +737,7 @@ int run_decode(DecodeArgs a) {
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
                                  nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
   }();
+  model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   if (model.desc.layers < model.checkpoint_layers)
     std::print(stderr, "layers: {:d} of the checkpoint's {:d} (--layers: development mode; the final mixer reads layer "
@@ -746,10 +758,16 @@ int run_decode(DecodeArgs a) {
   const uint32_t chunk = a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(ids.size());
   if (a.prefills()) {
     eng.prepare_prefill();
+    const bool fold_moe = devs == 1 || ids.size() <= chunk;
+    size_t launches = runtime::qwen4exp::prefill_chunk_launches(eng.model().desc, eng.model().placement, 0, chunk,
+                                                               false, false, fold_moe);
+    for (const loader::Q4DevicePart& part : eng.model().parts)
+      if (part.mixer_slab)
+        launches -= runtime::qwen4exp::mixer_slab_plan(eng.model().desc, part.first, part.end).launches;
     std::print(stderr, "prefill: {} backend, chunk {:d}, flash attention, {:d} launches for a chunk of {:d} at "
                "pos 0 ({}; they depend on its dense / sparse rows) + {:d} for the head{}\n", a.pf_int8() ? "l0-int8" : "l0",
                chunk,
-               runtime::qwen4exp::prefill_chunk_launches(eng.model().desc, eng.model().placement, 0, chunk), chunk,
+               launches, chunk,
                devs == 2 ? "both cards" : "one card", runtime::qwen4exp::kPrefillHeadLaunches,
                devs == 2 ? "; each chunk crosses by copy, card 0 running the next chunk while card 1 finishes this one" : "");
   }
@@ -874,6 +892,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
                                  s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
   }();
+  model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   runtime::qwen4exp::Qwen4ExpTpEngine eng(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench

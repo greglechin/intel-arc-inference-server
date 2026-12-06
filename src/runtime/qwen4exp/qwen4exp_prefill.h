@@ -79,6 +79,8 @@ struct Qwen4ExpPrefillScratch {
   prefill::Int8State* i8 = nullptr;
   size_t bytes() const;
 };
+void prepare_mixer_slabs(l0::Context& ctx, prefill::Context& cx, prefill::KernelCache& kc,
+                         loader::Q4DevicePart& part, size_t bytes);
 // The int8 walk's state for device `part`'s layers at the scratch's rows, with every one of its four int4 dense linears'
 // column scales computed now (pf_colmax_rot, one wait each: outside any chunk).
 std::unique_ptr<prefill::Int8State> prepare_pf_int8(l0::Context& ctx, prefill::Context& cx, prefill::KernelCache& kc,

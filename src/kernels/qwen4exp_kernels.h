@@ -669,10 +669,16 @@ inline std::string pf_gemm_dn_variant(const Q4Shapes& sh = kFlashNext) { return 
 inline std::string pf_moe_gu_variant(bool table, const Q4Shapes& sh = kFlashNext) {
   return pf_moe_q4gemm_variant(sh.hidden, 2 * sh.inter, true, table) + "_SHX";
 }
-// the walk's gate||up with every row read from x through row_tok (A_IDX, no gather): built at hidden 2048 / 256 experts / inter 512, q4m's
-// ("pf_moe_q4gemm_K2048_N1024_SILU[_TBL]_AIX"); its work-group spans all of N, and Flash-Next's 1280 would take 40
-// sub-groups
-inline bool pf_moe_gu_aix(const Q4Shapes& sh) { return sh.experts == 256 && sh.hidden == 2048 && sh.inter == 512; }
+// the walk's gate||up with every row read from x through row_tok (A_IDX, no gather): built at hidden 2048 / 256 experts /
+// inter 512, q4m's ("pf_moe_q4gemm_K2048_N1024_SILU[_TBL]_AIX": its work-group spans all of N) and at Flash-Next's
+// ("pf_moe_q4gemm_K2560_N1280_SILU[_TBL]_AIX": 256 columns a work-group, WGN 8 - all of 1280 would take 40 sub-groups)
+inline bool pf_moe_gu_aix(const Q4Shapes& sh) {
+  return (sh.experts == 256 && sh.hidden == 2048 && sh.inter == 512) ||
+         (sh.experts == 512 && sh.hidden == 2560 && sh.inter == 640);
+}
+inline unsigned pf_moe_gu_aix_cols(const Q4Shapes& sh) {
+  return sh.experts == 256 ? kernels::pf_moe::kQ4AixWgN : kernels::pf_moe::kQ4WgN;
+}
 inline std::string pf_moe_gu_aix_variant(bool table, const Q4Shapes& sh) {
   return pf_moe_q4gemm_variant(sh.hidden, 2 * sh.inter, true, table) + "_AIX";
 }
@@ -738,6 +744,8 @@ inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, uns
              pf_moe_gu_variant(true, sh),                    // the expert tier's table form
              pf_moe_q4gemm_variant(sh.inter, sh.hidden, false, true)})
       v.push_back(n);
+  if (sh.experts)
+    v.push_back(pf_hc_combine_norm_variant(HcSrc::Y, true, C, sh) + "_MOE");
   if (pf_moe_gu_aix(sh))   // from kQ4AixMinRows rows: no gather
     for (bool table : {false, true}) v.push_back(pf_moe_gu_aix_variant(table, sh));
   if (sh.ple_heads)
@@ -1174,6 +1182,17 @@ inline std::vector<std::string> draft_variants(bool int8_head, const Q4Shapes& s
     for (const std::string& n : {hc_combine_norm_variant(1, HcSrc::Y, 0, true, sh), router_variant(sh), route_variant(1, sh),
                                  moe_variant(1, true, false, false, false, sh)})
       v.push_back(n);
+  return v;
+}
+// Every binary a draft step over several requests binds at M rows (Qwen4ExpCapture::draft_rows_step, M = 2..
+// kMtpVerifyRows): the head layer's walk at M rows - the verify list's linears, hyper-connection sources and head at
+// M, the head's bf16 o projection and its bf16-shared MoE - and each request's attention alone at M = 1.
+inline std::vector<std::string> draft_rows_variants(unsigned M, bool int8_head, LinearKind k, const Q4Shapes& sh = kFlashNext) {
+  std::vector<std::string> v = draft_variants(int8_head, sh);
+  for (const std::string& n : verify_variants(M, int8_head, true, k, sh)) v.push_back(n);
+  for (const std::string& n : {bf16_m_variant(M, sh.z_n(), sh.hidden), hc_combine_norm_variant(M, HcSrc::Slices, 1, true, sh),
+                               moe_variant(M, true, false, false, false, sh)})
+    v.push_back(n);
   return v;
 }
 // Every binary the prefill's head pass binds (the last device, a chunk).

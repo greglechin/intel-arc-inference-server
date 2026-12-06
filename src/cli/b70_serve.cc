@@ -1234,6 +1234,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
                                    s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
                                    s.ple_ssd, da.pf_int8(), da.weights_cache, g ? &engines[0]->model() : nullptr);
     }();
+    model.mixer_slab_bytes = s.mixer_slab_bytes;
     model.desc.seqs = s.desc.seqs;
     cq::Q4Drafter* drafter = nullptr;
     if (a.dflash.on) {
@@ -1423,6 +1424,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                                  s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
                                  s.ple_ssd, da.pf_int8(), da.weights_cache);
   }();
+  model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   // the DFlash 2 drafter (cli/qwen4exp_dflash.h): its weights on the last card (tp: card 0)
   std::optional<cq::Q4Drafter> drafter;
@@ -1587,6 +1589,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                                    s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
                                    s.ple_ssd, da.pf_int8(), da.weights_cache);
     }();
+    model1.mixer_slab_bytes = s.mixer_slab_bytes;
     model1.desc.seqs = s.desc.seqs;
     std::optional<cq::Q4Drafter> drafter1;   // card 1's own drafter (weights, ring, sessions), as card 0's
     if (a.dflash.on) {
