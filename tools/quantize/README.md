@@ -278,6 +278,25 @@ stand-in, with its ~39 GiB tuning state overflowing the card); here ~13 GiB of s
 block, 40 blocks: ~10-17 h on one card. RAM: the meta skeleton reads one block at a time (~1.6 GB bf16) plus the
 calibration activations (128 x 2048 x 4 streams x 2048 fp32 = 8.6 GB, twice); the cap is 100 GB.
 
+### A weight edit in the int4 export (`qwen4exp/heretic_export.py`)
+
+Heretic edits the BF16 `mlp.shared_expert.down_proj`, `linear_attn.out_proj` and `self_attn.o_proj` of the main model
+(31 of the 80 for aimeri/Qwen4-35B-A3B-heretic). The edit is a low-rank change of 6-37% of a weight's norm, not a
+projection of it, and as large as the int4 error, so it cannot be dropped in as BF16 (the engine takes every dense
+linear as int4 g64) or added to the integers (that kept 87% of it). `heretic_export.py` rounds each edited weight to
+nearest on the base export's own scales (a group the edit pushes past 8.5 steps takes the engine's RTN scale) and writes
+a new export directory: every other file hardlinked, `ple-int8/` a symlink to the same place, only the shards with an
+edited linear rewritten, and `heretic_export.json` with the inputs and the sha256 of every rewritten tensor and file.
+It refuses a base that is not AutoRound int4 g64, a base not made from `--official`'s weights, and an edit that changes
+nothing or another number of linears than `--expect-edited`. Tests: `qwen4exp/test_heretic_export.py` (torch and
+safetensors only, synthetic tensors).
+
+```
+python3 tools/quantize/qwen4exp/heretic_export.py --base <int4 export> --out <new dir> --expect-edited 31 \
+  --edited hf:aimeri/Qwen4-35B-A3B-heretic@589cbbc5b9ca330aaed92a76742048c4614c4059 \
+  --official hf:Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920
+```
+
 ## Qwen3.8-Flash-Next: our AutoRound export (`tools/quantize/quantize_qwen4exp.sh`)
 
 The rulings (2026-11-12): our own export of the bf16 original `Qwen/Qwen3.8-Flash-Next` (360 GB), int4 g64
