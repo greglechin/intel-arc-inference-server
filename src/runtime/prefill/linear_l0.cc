@@ -37,8 +37,7 @@ l0::Kernel& dequant_kernel(KernelCache& kc, PrefillScratch& s, const loader::Dev
 // a chunk wider than 2048 rows walks with the block-store conversion and the
 // N-fastest GEMM order - both bit-identical to the plain pair, which a 2048-row chunk keeps (past
 // one wave of work-groups a slab, the plain order reads each row block of x once a wave instead
-// of once a slab). Ornith's 4096-row chunk too (research 2026-11-18): its x of 16.8 MB (K 2048)
-// or 33.5 MB (K 4096) does not stay in the L2 across the two waves.
+// of once a slab).
 bool wide_chunk(uint32_t M) { return pad256(M) > PrefillScratchDims::kCDefault; }
 }  // namespace
 
@@ -66,15 +65,6 @@ void linear_l0(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::De
     return;
   }
   const bool wide = wide_chunk(M);
-  // a linear make_dense_slabs unpacked at load - the same slabs, one after another, so no dequant.
-  if (const l0::Mem* r = s.find_gemm_slab(w.mem.ptr())) {
-    for (uint32_t n0 = 0; n0 < sh.N; n0 += kNs) {
-      const GemmBatch b{M, sh.K, kNs, 1, sh.K, kNs, sh.N, 0, 0, 0};
-      gemm_l0(cx, kc, b, x, r->as<uint16_t>() + size_t(n0) * sh.K, at_col(n0), /*transB=*/false, wide, bf16_out);
-      profile_wait(cx, Phase::kSlabGemm);
-    }
-    return;
-  }
   l0::Kernel& dq = dequant_kernel(kc, s, w, wide);
   l0::Mem& slab = s.slab_buffer();
   for (uint32_t n0 = 0; n0 < sh.N; n0 += kNs) {
@@ -124,26 +114,5 @@ void linear_l0_silu(Context& cx, KernelCache& kc, PrefillScratch& s,
   }
 }
 
-void make_dense_slabs(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m) {
-  const model::ModelDesc& d = *m.desc;
-  if (!d.is_moe()) return;
-  const model::LinearId gdn[] = {model::LinearId::QkvZ, model::LinearId::OutProj},
-                        fa[] = {model::LinearId::Qkv, model::LinearId::OProj};
-  for (const model::LayerDesc& L : d.layer_descs())
-    for (const model::LinearId id : L.kind == model::LayerKind::GDN ? gdn : fa) {
-      const loader::DeviceWeight& w = m.linears.at({L.index, id});
-      const model::GemvShape& sh = w.shape;
-      check_linear(s, w, 1);
-      bool fresh = false;
-      l0::Mem& r = s.gemm_slab(w.mem.ptr(), size_t(sh.K) * sh.N * 2, fresh);
-      if (!fresh) continue;
-      // linear_l0's dequant of each 1024-column slab, written at slab n0 / 1024 of the K x N copy.
-      l0::Kernel& dq = kc(kernels::pf_dequant_slab_variant(sh.K, sh.N, sh.layout, false), "pf_dequant_slab");
-      const void* scales = sh.layout == 0 ? w.scales->ptr() : nullptr;
-      for (uint32_t n0 = 0; n0 < sh.N; n0 += kNs)
-        cx.launch(dq, kNs / 16, sh.K / 64, 1,
-                  {PtrArg(w.mem.ptr()), PtrArg(scales), PtrArg(r.as<uint16_t>() + size_t(n0) * sh.K), arg_val(n0)});
-    }
-}
 
 }  // namespace runtime::prefill

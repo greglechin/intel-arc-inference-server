@@ -394,10 +394,6 @@ void test_deal_by_cost() {
   CHECK((server::deal_by_cost({0.8, 0.8, 0.8, 0.8}, {3, 3, 3, 3}, 32, cost(mtp)) == std::vector<uint32_t>{3, 3, 3, 3}));
   // nothing asked: plain rows
   CHECK((server::deal_by_cost({0.9, 0.9}, {0, 0}, 32, cost(df)) == std::vector<uint32_t>{0, 0}));
-  // Ornith's table: four at 0.8 asking K 3 still the 16-row list; at 0.5 the 8-row step (K 1 each) pays more
-  const server::RowCost orn = server::RowCost::ornith();
-  CHECK((server::deal_by_cost({0.8, 0.8, 0.8, 0.8}, {3, 3, 3, 3}, 32, cost(orn)) == std::vector<uint32_t>{3, 3, 3, 3}));
-  CHECK(rows(server::deal_by_cost({0.5, 0.5, 0.5, 0.5}, {3, 3, 3, 3}, 32, cost(orn))) <= 8);
   std::printf("deal_by_cost: K 7 x 4 at 0.85 (32 rows), three low-acceptance rows cut to %u rows, three at 0.6 in %u rows OK\n",
               rows(low), rows(mid));
 }

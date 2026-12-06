@@ -1,12 +1,12 @@
 #pragma once
-// `--spec mtp` with auto K (Qwen3.8, Ornith) - the drafts of every iteration chosen as they are made,
+// `--spec mtp` with auto K (Qwen3.8) - the drafts of every iteration chosen as they are made,
 // from the MTP head's own confidence in each, instead of one K per request (server::AdaptiveK). Pure host code,
 // unit-tested by tests/server/step_k_test.cc.
 //
 // After draft j (1-based) the head has said how sure it is of it - its softmax probability p_j at the drafted id
 // (runtime::Engine::draft's `more`, draft_prob.cl). DraftCalib turns p_j into q_j, the odds that the main model
 // accepts that draft: decayed counts of accepted / tested drafts per draft position and probability bin, the stated
-// probability as the prior (basalt's draft_policy). The expected ids of an iteration that verifies K drafts are
+// probability as the prior. The expected ids of an iteration that verifies K drafts are
 //   E(K) = 1 + q_1 + q_1 q_2 + ... + q_1 ... q_K,
 // its cost (in plain steps, MtpCost) verify[K] + draft[d - 1] when d drafts were made. After each draft StepK either
 // stops - verifying the K <= j with the most E(K) per cost - or drafts another, when some deeper K (the drafts not

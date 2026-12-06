@@ -71,7 +71,7 @@
 #if SILU_EPI && TRANSB
 #error "pf_gemm: the SiLU epilogue belongs to the gate||up slab GEMM, whose B is [K][N]"
 #endif
-// C_BF16 1: C is bf16, rne_bf16 of each fp32 sum - Ornith's qkv||z, whose every reader (pf_gdn_front,
+// C_BF16 1: C is bf16, rne_bf16 of each fp32 sum - a qkv||z, whose every reader (pf_gdn_front,
 // pf_gated_head) rounds the fp32 partial to that word first; `C_base` carries the bf16 C and `ldc` its pitch in
 // elements. Unlike S2(b) below, the bytes saved are the readers', not this epilogue's.
 #ifndef C_BF16

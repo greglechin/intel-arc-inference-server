@@ -43,6 +43,7 @@
 
 #include "cli/bench_prompt.h"
 #include "cli/dflash_args.h"   // --spec dflash
+#include "cli/dropped_models.h"
 #include "cli/flags.h"
 #include "cli/hardware_gate.h"
 #include "cli/ids_before_bench.h"
@@ -113,7 +114,7 @@ struct Flags {
   [[=Help("<N>", "ids to generate, greedily; t/s on stderr")]] Arg<uint32_t> n;
   [[=Help("", "run the prompt through the engine's prefill instead of one decode replay per id")]] bool prefill = false;
   [[=Help("S", "off, mtp (the MTP head for --ids, adaptive K <= --spec-max 1..3;\n"
-               "Qwen3.8, Ornith) or dflash (Qwen3.8's DFlash drafter, K <= --spec-max\n"
+               "Qwen3.8) or dflash (Qwen3.8's DFlash drafter, K <= --spec-max\n"
                "1..7, one card; --draft-model PATH, required). Inkling accepts mtp or auto\n"
                "for its built-in DSpark drafter in --ids and --bench, and dflash with\n"
                "--draft-model for the DFlash 2 drafter.")]]
@@ -1163,6 +1164,7 @@ int run(int argc, char** argv) {
     usage();
     return 0;
   }
+  cli::refuse_dropped_model(path);
   // The compiled device binaries: the compiled-in directory (the Docker image, a build tree) or, in an extracted
   // release tarball, the one beside this executable - resolved once here, so a missing one fails at startup.
   (void)kernels::kernel_dir();
@@ -1452,7 +1454,7 @@ int run(int argc, char** argv) {
     check_len(trained);
   }
   const model::ModelDesc& desc =
-      loader::check_checkpoint(snapshot_dir, cli::load_len(max_len_arg, trained), have_prefill_len || prefill, pipe.tp());
+      loader::check_checkpoint(snapshot_dir, cli::load_len(max_len_arg, trained), pipe.tp());
   if (pipe.on() && !pipe.split_auto) runtime::require_split(desc, pipe.split);
   const uint32_t asked_cap = have_prefill_len || prefill ? runtime::prefill_chunk_cap_for(pp_chunk, desc) : 0;
   if (dflash.on) cli::dflash::resolve_format(dflash, &desc);
@@ -1541,7 +1543,7 @@ int run(int argc, char** argv) {
     StdoutToStderr redirect;
     drafter_load = std::make_unique<cli::dflash::Loaded>(cli::dflash::load(ctx, dflash, model));
   }
-  // the chunk cap --prefill-chunk needs (Ornith above 2048 refused by name), planned.
+  // the chunk cap --prefill-chunk needs, planned.
   if (pp_path.prefill)   // decode-only: no cap read
     pp_path.chunk_cap = cli::planned_chunk_cap(asked_cap, *model.desc, max_len_arg);
   // auto plans and re-tables the model; an explicit length is held to the
@@ -1585,7 +1587,6 @@ int run(int argc, char** argv) {
   if (have_prefill_len || prefill) {
     if (have_pp_backend) eng.set_prefill_backend(pp_backend);
     eng.set_prefill_chunk_cap(settled.chunk_cap);   // the cap the plan counted
-    eng.set_prefill_dense_bf16(settled.dense_bf16);   // likewise
     std::print(stderr, "prefill backend: {}\n", runtime::prefill_backend_name(eng.prefill_backend()));
     cli::notice_int8_prefill(eng.prefill_backend(), *eng.model().desc);
     eng.prepare_prefill();

@@ -64,7 +64,7 @@ void gemm_q4(Context& cx, KernelCache& kc, const PfSmallTile& t, uint32_t layout
 // `raster` (untransposed only): pf_gemm_T0_R, the work-groups numbered N-fastest -
 // the same tiles, bit-identical; linear_l0's walk takes it for chunks wider than 2048 rows.
 // `bf16_c`: C holds bf16 (rne of each fp32 sum; `ldc` in bf16 elements) - pf_gemm_T0_B16, an untransposed
-// L = 1 problem of more than kPfSmallMaxRows rows only (Ornith's qkv||z, linear_l0's `bf16_out`).
+// L = 1 problem of more than kPfSmallMaxRows rows only (Qwen3.8's qkv||z, linear_l0's `bf16_out`).
 void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
              const uint16_t* B, float* C, bool transB, bool raster = false, bool bf16_c = false);
 
@@ -78,7 +78,7 @@ void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A
 void gemm_l0_silu(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
                   const uint16_t* B, uint16_t* X, uint32_t ldx, bool raster = false);
 
-// a bf16 GEMV weight in gemv_bf16's tiled layout, N rows of K (the MoE router || shared gate, the
+// a bf16 GEMV weight in gemv_bf16's tiled layout, N rows of K (a MoE router, the
 // GDN a||b), as a dense GEMM. route_slab launches pf_route_slab: the weight re-laid into `slab`, bf16 [K][P],
 // P = kernels::pf_route_slab_pitch(N), columns past N zero. tiled_slab is that slab per weight, made on the first
 // call (on cx's list, no host wait) and kept in the scratch for the session (runtime::route_slab_bytes counts it;

@@ -106,7 +106,7 @@ using golden::read_ids;
 constexpr uint32_t kMaxLen = 16384;
 constexpr uint32_t kGen = 32;
 // The loaded model's widths (set from the descriptor right after the load -
-// 5120 and 48 x 128 x 128 on Qwen3.8, 2048 and 32 x 128 x 128 on Ornith).
+// 5120 and 48 x 128 x 128 on Qwen3.8).
 uint32_t kHid = 0;
 size_t kGdnElems = 0;
 // True when the FFN folds into the residual inside its own layer (a MoE
@@ -141,7 +141,7 @@ struct Verdict {
 }  // namespace
 
 int main(int argc, char** argv) {
-  // Ornith (golden_common.h): `--judge=<f32 dir>` - the gate judges
+  // golden_common.h's `--judge=<f32 dir>`: the gate judges
   // against the f32 teacher-forced reference; the bf16 golden is printed beside it.
   const std::string judge_dir = golden::take_judge(argc, argv);
   const golden::AcceptList accept = golden::take_accept(argc, argv);   // known rows (2026-10-23)
@@ -182,9 +182,8 @@ int main(int argc, char** argv) {
   runtime::Engine eng(ctx, std::move(model), kMaxLen, /*debug_resid=*/true);
   CHECK(eng.debug_resid());
   // The decode list is 12 launches per layer + 6 at the boundary: 774 on Qwen3.8
-  // (645 + lever L1's 129); 13 per MoE
-  // layer, 526 on Ornith's 40 - runtime::decode_launches.
-  CHECK_EQ(eng.step().kernel_count, (desc.is_moe() ? size_t(13) : size_t(12)) * kLayers + 6);
+  // (645 + lever L1's 129) - runtime::decode_launches.
+  CHECK_EQ(eng.step().kernel_count, size_t(12) * kLayers + 6);
   CHECK_EQ(eng.step().kernel_count, runtime::decode_launches(desc));
   l0::CmdList imm = l0::CmdList::immediate(ctx);
 

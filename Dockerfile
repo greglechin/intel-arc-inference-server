@@ -50,6 +50,7 @@ ARG RUST_VERSION
 # 26.40.40196.15 (ocloc and the Level Zero driver, which pull in the matching IGC) and Level Zero loader 1.34.0.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         software-properties-common ca-certificates curl git cmake ninja-build pkg-config python3 build-essential ccache \
+        libssl-dev \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         intel-ocloc=26.40.40196.15-1~26.04~ppa1 \
@@ -73,8 +74,10 @@ RUN --mount=type=cache,id=b70-ccache,target=/root/.cache/ccache \
 
 # ---- Runtime -------------------------------------------------------------------------------------------------------
 FROM ${UBUNTU} AS runtime
+# libssl3t64 (libssl.so.3) and ca-certificates: b70-serve's new-version check (HTTPS to api.github.com, verified
+# against the system CA store). ca-certificates already pulls libssl3t64 in through openssl; named so it stays.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        software-properties-common ca-certificates \
+        software-properties-common ca-certificates libssl3t64 \
     && add-apt-repository -y ppa:kobuk-team/intel-graphics \
     && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libze-intel-gpu1=26.40.40196.15-1~26.04~ppa1 \

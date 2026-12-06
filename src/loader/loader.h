@@ -48,39 +48,20 @@ struct SmallTensors {          // per layer: everything that is not a GEMV weigh
                                // Offsets: loader/small_layout.h (one place).
 };
 
-// one mixture-of-experts layer on the card (loader/moe_layout.h has the
-// layouts, the sizes and the checkpoint naming). The decode list binds `router` with
-// gemv_bf16 and the two expert block arrays with src/kernels/moe.cl.
-struct MoeLayer {
-  DeviceWeight router;   // bf16 {K hidden, N router_n, S 1, layout 0}: router || shared gate
-  l0::Mem gate_up;       // int4 layout-1 [blocks][hidden x 2 I], shared expert last
-  l0::Mem down;          // int4 layout-1 [blocks][I x hidden]
-};
-
 // the checkpoint's multi-token-prediction head, loaded only when asked
 // (`load(..., mtp = true)`). Its linears are bf16, in gemv_bf16's tiled layout
 // (common::repack_bf16_tiled), [N][K] logically, S = 1, layout 0 (a filler for bf16).
 // It shares `embed` and the `lm_head` linear with the main model.
-//
-// The FFN is the descriptor's (model::ModelDesc::mtp_head_moe): a dense head's bf16
-// gate||up and down (Qwen3.8), or one MoE layer of the main model's
-// shape in exactly the main layers' device form (MoeLayer, loader/moe_layout.h), so
-// moe.cl runs the head's block as it runs layer l's. The other pair is null.
 struct MtpHead {
-  // Shapes from the descriptor; Qwen3.8's in the comments, then
-  // Ornith's.
-  DeviceWeight fc;        // K 2 x hidden 10240 -> N 5120, over cat(pre_fc_norm_embedding(e), pre_fc_norm_hidden(h)); Ornith 4096 -> 2048
-  DeviceWeight qkv;       // K 5120 -> N fa_qkv_n 14336: q_proj (q||gate per head) || k_proj || v_proj; Ornith 2048 -> 9216
-  DeviceWeight o;         // K fa_value_dim 6144 -> N 5120; Ornith 4096 -> 2048
-  // Dense head only: K 5120 -> N 2 x mtp_intermediate 34816, gate/up in alternating
+  // Shapes from the descriptor; Qwen3.8's in the comments.
+  DeviceWeight fc;        // K 2 x hidden 10240 -> N 5120, over cat(pre_fc_norm_embedding(e), pre_fc_norm_hidden(h))
+  DeviceWeight qkv;       // K 5120 -> N fa_qkv_n 14336: q_proj (q||gate per head) || k_proj || v_proj
+  DeviceWeight o;         // K fa_value_dim 6144 -> N 5120
+  // K 5120 -> N 2 x mtp_intermediate 34816, gate/up in alternating
   // 16-column blocks; down K mtp_intermediate 17408 -> N 5120.
   std::unique_ptr<DeviceWeight> gate_up, down;
   l0::Mem norms;          // fp32 (1 + w) [5][hidden], mtp_norm_off below
   l0::Mem fa;             // q_norm || k_norm fp32 (1 + w), the FA block (small_layout.h)
-  // MoE head only: router || shared gate, the experts + 1 int4 g64 blocks of
-  // gate||up and down. A bf16 expert (the published checkpoint's) is quantised at load to
-  // int4 g64 sym, round to nearest (loader/rtn.h); an int4 one is repacked as shipped.
-  std::unique_ptr<MoeLayer> moe;
 };
 // The five RMSNorms inside MtpHead::norms, in row order; row i sits at byte
 // i x hidden x 4 (hidden is the descriptor's, 5120 on Qwen3.8).
@@ -98,9 +79,8 @@ inline size_t mtp_norm_off(const model::ModelDesc& d, MtpNorm n) {
 inline size_t mtp_norms_bytes(const model::ModelDesc& d) {
   return size_t(kMtpNormCount) * d.hidden * 4;
 }
-// A dense MTP head's tensor count; its bf16 bytes are ModelDesc::mtp_checkpoint_bytes()
-// (849,398,784 on Qwen3.8, docs/03: 0.849 GB). A MoE head's count is
-// ModelDesc::mtp_checkpoint_tensors() when every tensor is bf16 (Ornith 785).
+// The MTP head's tensor count; its bf16 bytes are ModelDesc::mtp_checkpoint_bytes()
+// (849,398,784 on Qwen3.8, docs/03: 0.849 GB).
 constexpr size_t kMtpTensors = 15;
 
 struct LoadReport {            // printed by load(); asserted by the checkpoint test
@@ -121,12 +101,8 @@ struct LoadReport {            // printed by load(); asserted by the checkpoint 
                                     // from an all-bf16 head
   size_t mtp_tensors = 0;           // mtp.* tensors consumed (desc.mtp_checkpoint_tensors() when
                                     // all bf16; an int4 linear counts its qweight and scales)
-  // a MoE head's bf16 experts quantised at load (loader/rtn.h): how many
-  // linears, and the host time. 0 for a dense head or an int4-shipped one.
-  size_t mtp_rtn_linears = 0;
-  double mtp_rtn_seconds = 0;
-  size_t total() const;             // the eight byte fields above, + moe_bytes,
-                                    // ab_prefill_bytes and cand_head_bytes below
+  size_t total() const;             // the eight byte fields above, + ab_prefill_bytes
+                                    // and cand_head_bytes below
   // **`W`, as this load actually measured it** - the bytes a decode step
   // streams: everything in total() except `embed_tokens` (gathered one row per
   // token) and the RoPE table (~256 B per token). It is a FIELD rather than a
@@ -144,11 +120,6 @@ struct LoadReport {            // printed by load(); asserted by the checkpoint 
   // the host quantisation of an int8 `lm_head` (0 unless LmHeadForm::Int8).
   double lm_head_quant_seconds = 0;
   double seconds = 0;
-  // every MoE layer's device bytes (loader::moe_bytes(desc): routers, all
-  // routed experts and the shared experts), in total(); 0 on a dense model. Only the
-  // per-token share (MoeLayerBytes::per_token) is in read_per_token.
-  size_t moe_bytes = 0;
-  double moe_repack_seconds = 0;
   // an int4 a||b's bf16 copy for prefill (LoadedModel::ab_prefill, loader/ab.h):
   // resident, in total(), NOT in read_per_token - decode never reads it. 0 when the
   // checkpoint ships a||b bf16 (prefill then reads the decode weight itself).
@@ -171,11 +142,7 @@ struct LoadedModel {
   // the model this checkpoint is, chosen from config.json's
   // architectures[0] (model::desc_for_architecture). A process-lifetime singleton.
   const model::ModelDesc* desc = nullptr;
-  // a MoE model's layers, indexed by layer (every layer of Ornith); empty
-  // on a dense model. For a MoE model the table's GateUp / Down rows (the shared
-  // expert) are NOT in `linears`: the shared expert is the last block here.
-  std::vector<MoeLayer> moe;
-  // when the checkpoint ships a||b int4 (the published Ornith export), the
+  // when the checkpoint ships a||b int4, the
   // linears' (layer, AB) weight is that int4 row (decode binds gemv.cl) and this holds, per
   // GDN layer index, its bf16 copy dequantised once at load by the prefill dequant's
   // arithmetic (loader/ab.h) - what prefill's pf_ab_proj reads. Empty when a||b is bf16.
@@ -195,7 +162,7 @@ inline const DeviceWeight& prefill_ab(const LoadedModel& m, uint32_t layer) {
 }
 
 // Refuse bad configuration or missing model files before the CLI enumerates GPUs.
-const model::ModelDesc& check_checkpoint(const std::string& snapshot_dir, uint32_t max_len, bool prefill, bool tp);
+const model::ModelDesc& check_checkpoint(const std::string& snapshot_dir, uint32_t max_len, bool tp);
 
 // Loads the qwen3_5 checkpoint at `snapshot_or_repo` (resolve_snapshot rules)
 // into ctx's device. Skips model.visual.* and (v1) mtp.*. Strips the

@@ -86,9 +86,7 @@ DecodeScratch::DecodeScratch(l0::Context& ctx, const DecodeScratchSizes& s)
       attn_part(ctx, l0::MemKind::Device, s.attn_part),
       attn_out(ctx, l0::MemKind::Device, s.attn_out),
       logits(ctx, l0::MemKind::Device, s.logits),
-      argmax_part(ctx, l0::MemKind::Device, s.argmax_part),
-      // sized by moe_scratch_layout (0 bytes, so no allocation, when dense).
-      moe(s.moe ? std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, s.moe) : nullptr) {}
+      argmax_part(ctx, l0::MemKind::Device, s.argmax_part) {}
 
 size_t DecodeScratch::bytes() const { return gs::buffer_bytes<l0::Mem, DecodeScratchSizes>(*this); }
 
@@ -132,9 +130,6 @@ PrefillScratch::PrefillScratch(l0::Context& ctx, uint32_t max_len, const model::
   // Nothing is zero-filled: no prefill kernel reads scratch it has not first
   // written, and the prefill determinism gate is the standing proof of that -
   // the same rule, and the same reason, Engine::reset() gives for decode.
-  // a MoE model's prefill MoE scratch (runtime::moe_prefill_layout), one
-  // allocation, eager like the rest; none on a dense model.
-  if (s.moe) moe = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, s.moe);
 }
 
 size_t PrefillScratch::bytes() const { return gs::buffer_bytes<l0::Mem, PrefillScratchSizes>(*this); }
@@ -266,7 +261,6 @@ DecodeBuffers::DecodeBuffers(l0::Context& ctx, uint32_t max_len, const model::Mo
       attn_out(own_s_->attn_out),
       logits(own_s_->logits),
       argmax_part(own_s_->argmax_part),
-      moe(own_s_->moe.get()),
       max_len(max_len),
       kv_lay(own_p_->kv_lay) {}
 
@@ -288,7 +282,6 @@ DecodeBuffers::DecodeBuffers(PersistentBuffers& p, DecodeScratch& s)
       attn_out(s.attn_out),
       logits(s.logits),
       argmax_part(s.argmax_part),
-      moe(s.moe.get()),
       max_len(p.max_len),
       kv_lay(p.kv_lay) {}
 
@@ -299,6 +292,6 @@ size_t DecodeBuffers::persistent_bytes() const {
 size_t DecodeBuffers::scratch_bytes() const {
   return resid.size() + x.size() + partials.size() + ab_out.size() + norm_sumsq.size() +
          gdn_o.size() + attn_q.size() + attn_gate.size() + attn_part.size() + attn_out.size() +
-         logits.size() + argmax_part.size() + (moe ? moe->size() : 0);
+         logits.size() + argmax_part.size();
 }
 }  // namespace runtime

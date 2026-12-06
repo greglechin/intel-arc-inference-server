@@ -9,7 +9,7 @@
 //   kol_pf_dequant_dn(w_dn, w_sh_dn, hdr, out, b0, b1)                grid (D / 16, I / 64, b1 - b0), WG 16
 //   kol_pf_moe_combine(route, hdr, pair_row, y, mo, C)               grid (D / 256, C), WG 256
 //
-// Why not Ornith's pf_moe.cl at Kolibri's defines - the three things this file
+// Why not prefill/pf_moe.cl at Kolibri's defines - the three things this file
 // changes, the design (the sorted layout, the header, the tmax bound, the determinism argument) being
 // theirs, restated below:
 //

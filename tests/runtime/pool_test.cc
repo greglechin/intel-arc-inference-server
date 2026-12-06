@@ -48,8 +48,6 @@
 //   P3  a request grows past 32768 while the others are empty, the same ids in sequence 3 as in sequence 0.
 //   P4  with no page free, max_verify_k() stops at the page's end and a verify that needs the next page is refused
 //       with nothing of the sequence written; it then continues as an uninterrupted request does.
-// ornith_pool_test: the same cases on Ornith (its MoE layers and MoE MTP head; the KV form
-// B70_KV_CACHE's - ornith_pool_kv8_test / ornith_pool_pages_kv8_test: int8), the S4 tag `ornith_pool_`.
 // `--one-slot` adds S0: S1's session in a one-request engine of 16384 positions first (loaded, run and freed before the
 // pool's engine) - slot 0's session of the pool's engine gives its ids bitwise (the lists differ: the one-request
 // engine's deferred delta-net rows and contiguous KV against the slots' state slots and pages).
@@ -998,7 +996,7 @@ int main(int argc, char** argv) {
   ok &= s1(c, p1, one_slot ? &one : nullptr);
   ok &= s2(c, p1, p2, p3);
   ok &= s3(c, p_deep, p1, p2, p3);
-  const std::string tag = std::string(e.model().desc->is_moe() ? "ornith_pool_" : "pool_") +
+  const std::string tag = std::string("pool_") +
                           runtime::kv_cache_name(e.kv_cache()) + (e.mtp() ? "" : "_nomtp");
   Alone alone;
   ok &= s4(c, {p_deep, p1, p2, p3}, tag, alone);

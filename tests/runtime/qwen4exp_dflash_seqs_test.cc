@@ -5,8 +5,16 @@
 // its rounds alone: the same ids AND the same drafts a round (greedy verify keeps the ids whatever the drafts are, so
 // the drafts are what shows a session's ring or taps written by the other request). Request 1 starts from a snapshot
 // of request 0's (the prefix cache's hit: the state and the drafter's ring moved between sessions), restored while
-// request 0 decodes. The drafter's sessions take the plan's bytes (dflash_seqs_bytes).
-//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|pp|tp [weights-cache-dir]
+// request 0 decodes. The drafter's sessions take the plan's bytes (dflash_seqs_bytes). One card (and pp beside
+// Qwen4-35B-A3B's drafter: a list a card over the rows' hand-off; tp beside it: a list a card over row cards of their
+// own) also runs b70-serve's step of several requests (Qwen4ExpEngine / Qwen4ExpTpEngine::build_rows): both requests' blocks in one batched draft
+// (draft_tap_rows), one verify over their rows (verify_rows), each commit, at K 3 (4 rows each) and at two requests'
+// deepest K 7 (8 rows each); each request's ids are its ids alone at that K (the drafts may differ: the batched
+// draft's attention sums in another order). On tp at K 3 alone verifies on the narrow form and the row list on the wide
+// one, so there the ids are reported up to where they part. With seqs:N (N > 2, two cards up to 8: past 4 the drafter's
+// lists and the row lists two groups of requests) a step of all N requests, each its own prompt, at K 3 against each
+// alone the same way.
+//   qwen4exp_dflash_seqs_test <checkpoint> <drafter> <prompt.ids> one|pp|tp [weights-cache-dir] [seqs:N]
 // The real checkpoint and drafter (the drafter taps target layers 5..45, so no synthetic checkpoint carries it), planned
 // and loaded as b70-serve does (cli::qwen4exp::settle with the drafter, max_len 16384, --host-experts gpu). One card
 // runs the same engine as pp (Qwen4ExpEngine; Flash-Next does not fit one card, Qwen4-35B-A3B does). SKIP 77 without
@@ -15,11 +23,13 @@
 #include <array>
 #include <barrier>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -42,10 +52,11 @@ struct Run {
   Ids ids, drafts;
 };
 
-// a greedy round at the deepest K: draft, verify, the accepted prefix, the deferred commit (b70-serve's adapter's order)
+// a greedy round at the deepest K (or `kk`): draft, verify, the accepted prefix, the deferred commit (b70-serve's
+// adapter's order)
 template <class E>
-void round(E& e, Run& run) {
-  const uint32_t k = std::min(e.max_draft(), e.max_verify_k());
+void round(E& e, Run& run, uint32_t kk = 0) {
+  const uint32_t k = std::min({e.max_draft(), e.max_verify_k(), kk ? kk : e.max_draft()});
   const runtime::dflash::DFlashDraftOut& o = e.draft_tap(k, 0.0f, 0);
   e.verify(k);
   const uint32_t* v = e.verify_ids();
@@ -57,9 +68,35 @@ void round(E& e, Run& run) {
 }
 
 template <class E>
-void rounds(E& e, Run& run) {
+void rounds(E& e, Run& run, uint32_t kk = 0) {
   run.ids.push_back(e.pending());
-  for (uint32_t i = 0; i < kRounds; ++i) round(e, run);
+  for (uint32_t i = 0; i < kRounds; ++i) round(e, run, kk);
+}
+
+// a step of both requests on the row lists (b70-serve's several-request step): one batched draft, one verify over
+// their rows, each request's accepted prefix and deferred commit
+template <class E>
+void rows_round(E& e, Run* run, uint32_t n, uint32_t k) {
+  std::vector<typename E::DraftRun> d;
+  std::vector<typename E::Run> v;
+  for (uint32_t r = 0; r < n; ++r) {
+    d.push_back({r, k, 0.0f, 0});
+    v.push_back({r, k});
+  }
+  e.draft_tap_rows(d);
+  std::vector<Ids> drafts(n);
+  for (uint32_t r = 0; r < n; ++r) drafts[r].assign(e.tap_readback(r).ids, e.tap_readback(r).ids + k);
+  e.verify_rows(v);
+  const Ids ids(e.rows_ids(), e.rows_ids() + n * (k + 1));
+  for (uint32_t r = 0; r < n; ++r) {
+    const uint32_t* x = ids.data() + r * (k + 1);
+    uint32_t j = 0;
+    while (j < k && drafts[r][j] == x[j]) ++j;
+    run[r].drafts.insert(run[r].drafts.end(), drafts[r].begin(), drafts[r].end());
+    run[r].ids.insert(run[r].ids.end(), x, x + j + 1);
+    e.select(r);
+    e.commit(j, x[j], true);
+  }
 }
 
 struct Snapshot {
@@ -77,6 +114,37 @@ void restore(E& e, const Snapshot& s, const Ids& prompt) {
 
 const char* differs(const Run& a, const Run& b) {
   return a.ids != b.ids ? "ids" : a.drafts != b.drafts ? "drafts" : nullptr;
+}
+
+// the row lists' step's requests against each alone at K `k`: the number that differ
+template <class E>
+int compare(const Run* rows, const Run* alone_k, uint32_t requests, uint32_t k) {
+  int bad = 0;
+  for (uint32_t r = 0; r < requests; ++r) {
+    const size_t n = std::min(rows[r].ids.size(), alone_k[r].ids.size());
+    const bool same = std::equal(rows[r].ids.begin(), rows[r].ids.begin() + n, alone_k[r].ids.begin());
+    size_t kept = 0;
+    for (size_t i = 0; i < rows[r].drafts.size() && i < alone_k[r].drafts.size(); ++i)
+      kept += rows[r].drafts[i] == alone_k[r].drafts[i];
+    std::printf("dflash seqs: request %u of %u in the row lists' step (K %u, %zu ids, %zu alone): %s; drafts the same "
+                "as alone %zu of %zu\n",
+                r, requests, k, rows[r].ids.size(), alone_k[r].ids.size(),
+                same && n > kRounds ? "its ids alone" : "DIFFERS from its ids alone", kept, rows[r].drafts.size());
+    // tp at 4 rows a run: alone verifies on the narrow form (gemv, the union MoE), the row list on the wide form
+    // (gemm_sm, the per-row MoE) - not the same sums, so its ids are compared up to where they part. At 8 rows
+    // both are the wide form: bitwise.
+    const bool form = std::is_same_v<E, rq::Qwen4ExpTpEngine> && k <= rq::kMaxDraft;
+    if (form && !same) {
+      size_t at = 0;
+      while (at < n && rows[r].ids[at] == alone_k[r].ids[at]) ++at;
+      std::printf("dflash seqs: request %u at K %u on tp: the narrow and wide forms part at id %zu of %zu\n", r, k, at,
+                  n);
+    } else if (!same || n <= kRounds) {
+      std::fprintf(stderr, "dflash seqs: request %u in the row lists' step at K %u: its ids differ from alone\n", r, k);
+      ++bad;
+    }
+  }
+  return bad;
 }
 
 template <class E>
@@ -168,6 +236,91 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
       }
     }
   }
+  // both requests' prompts in one prompt pass (prefill_runs), each head after it: each request bitwise itself alone
+  // (its prompt prefilled alone, at one chunk), its drafts too - the drafter's taps of its rows into its own ring
+  {
+    const uint32_t L = 1500;
+    const auto prompt = [&](uint32_t r) { return Ids(base.begin() + r * 256, base.begin() + r * 256 + L); };
+    if (2 * L > e.model().pf_rows) {
+      std::printf("dflash seqs: the prompt pass needs %u rows a pass, the scratch has %u: not run\n", 2 * L,
+                  e.model().pf_rows);
+    } else {
+      Run alone_p[2], pass[2];
+      for (uint32_t r = 0; r < 2; ++r) {
+        e.select(r);
+        e.reset();
+        e.prefill(prompt(r));
+        rounds(e, alone_p[r]);
+        e.reset();
+      }
+      const Ids p[2] = {prompt(0), prompt(1)};
+      std::vector<typename E::PrefillRunIn> in;
+      for (uint32_t r = 0; r < 2; ++r) in.push_back({r, p[r].data(), L, true});
+      e.prefill_runs(in);
+      for (uint32_t r = 0; r < 2; ++r) e.prefill_head(r);
+      for (uint32_t r = 0; r < 2; ++r) {
+        e.select(r);
+        rounds(e, pass[r]);
+      }
+      reset_both();
+      e.select(0);
+      for (uint32_t r = 0; r < 2; ++r) {
+        const char* w = differs(pass[r], alone_p[r]);
+        std::printf("dflash seqs: request %u's prompt in one pass with the other's: %s\n", r,
+                    w ? "DIFFERS from itself alone" : "bitwise itself alone");
+        if (w) {
+          std::fprintf(stderr, "dflash seqs: request %u's prompt in one pass: its %s differ\n", r, w);
+          ++bad;
+        }
+      }
+    }
+  }
+  if constexpr (requires { e.rows_built(); })
+    if (e.rows_built()) {   // the step of several requests against each alone at the row lists' K
+      for (const uint32_t k : {3u, e.rows_max_k(2)}) {
+        Run alone_k[2], rows[2];
+        for (uint32_t r = 0; r < 2; ++r) {
+          e.select(r);
+          start(r);
+          rounds(e, alone_k[r], k);
+          e.reset();
+        }
+        for (uint32_t r = 0; r < 2; ++r) {
+          e.select(r);
+          start(r);
+          rows[r].ids.push_back(e.pending());
+        }
+        for (uint32_t i = 0; i < kRounds; ++i) rows_round(e, rows, 2, k);
+        reset_both();
+        e.select(0);
+        bad += compare<E>(rows, alone_k, 2, k);
+      }
+      // all N requests in one step at K 3, each its own prompt
+      const uint32_t n = e.seqs();
+      if (n > 2) {
+        const auto prompt = [&](uint32_t r) { return Ids(base.begin() + r * 256, base.begin() + r * 256 + 1500); };
+        std::vector<Run> alone_n(n), rows_n(n);
+        for (uint32_t r = 0; r < n; ++r) {
+          e.select(r);
+          e.reset();
+          e.prefill(prompt(r));
+          rounds(e, alone_n[r], 3);
+          e.reset();
+        }
+        for (uint32_t r = 0; r < n; ++r) {
+          e.select(r);
+          e.prefill(prompt(r));
+          rows_n[r].ids.push_back(e.pending());
+        }
+        for (uint32_t i = 0; i < kRounds; ++i) rows_round(e, rows_n.data(), n, 3);
+        for (uint32_t r = 0; r < n; ++r) {
+          e.select(r);
+          e.reset();
+        }
+        e.select(0);
+        bad += compare<E>(rows_n.data(), alone_n.data(), n, 3);
+      }
+    }
   std::printf("dflash seqs %s\n", bad ? "FAILED" : "OK");
   return bad;
 }
@@ -175,7 +328,8 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
 
 int main(int argc, char** argv) {
   if (argc < 5) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> one|pp|tp [weights-cache-dir]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> one|pp|tp [weights-cache-dir] [seqs:N]\n",
+                 argv[0]);
     return 2;
   }
   namespace cq = cli::qwen4exp;
@@ -205,13 +359,19 @@ int main(int argc, char** argv) {
   a.seqs = 2;
   a.max_len = cli::MaxLenArg{false, 16384};
   a.host_experts = rq::CpuExperts::Mode::Off;
-  if (argc > 5) a.weights_cache = argv[5];
+  for (int i = 5; i < argc; ++i) {
+    const std::string x = argv[i];
+    if (x.rfind("seqs:", 0) == 0)
+      a.seqs = uint32_t(std::atoi(x.c_str() + 5));
+    else
+      a.weights_cache = x;
+  }
   const model::Qwen4ExpDesc full = cq::checkpoint_desc(a.path, a.kv8, a.pf_int8());
   loader::flash_next::check(*ck, {full.name, full.layers, full.hidden, full.vocab});
   a.dflash = ck->desc();
   a.df_format = f;
   const Ids base = qwen4exp_rig::read_ids(argv[3], full.vocab);
-  CHECK(base.size() >= 3000);
+  CHECK(base.size() >= std::max<size_t>(3000, a.seqs * 256 + 1500));
   const loader::Q4PleHost ple(loader::q4_ple_dir(snap));
   a.cards = mode == "one" ? 1 : cli::hardware_gate().cards;
   if (a.cards < 2 && mode != "one") {
@@ -228,7 +388,7 @@ int main(int argc, char** argv) {
       ctx, a.path, s.max_len, s.placement, a.lm_head, 0, false, s.tier ? &*s.tier : nullptr,
       s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
   model.desc.seqs = s.desc.seqs;
-  CHECK(model.desc.seqs == 2);
+  CHECK(model.desc.seqs == a.seqs);
   const model::DFlashTargetShape shape{full.name, full.layers, full.hidden, full.vocab};
   cq::Q4Drafter drafter(ctx, model, a.pipe.tp(),
                         loader::load_drafter(cq::Q4Drafter::card(ctx, a.pipe.tp()), argv[2], shape,
@@ -239,12 +399,20 @@ int main(int argc, char** argv) {
   if (mode == "tp") {
     rq::Qwen4ExpTpEngine e(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts, &drafter.d);
     drafter.attach(e, ctx, s.max_len);
+    if (full.name == "qwen4-35b-a3b") {   // b70-serve's several requests on tp beside Qwen4-35B-A3B's drafter
+      e.build_rows();
+      CHECK(e.rows_built());
+    }
     e.prepare_prefill();
     return run(e, drafter.d, ck->desc(), f, base) ? 1 : 0;
   }
   runtime::PipelineOptions opt;
   rq::Qwen4ExpEngine e(ctx, std::move(model), s.max_len, false, opt, {}, a.host_experts, &drafter.d);
   drafter.attach(e, ctx, s.max_len);
+  if (mode == "one" || full.name == "qwen4-35b-a3b") {   // b70-serve's several requests on one card, and on pp
+    e.build_rows();                                       // beside Qwen4-35B-A3B's drafter
+    CHECK(e.rows_built());
+  }
   e.prepare_prefill();
   return run(e, drafter.d, ck->desc(), f, base) ? 1 : 0;
 }

@@ -61,24 +61,19 @@ using runtime::prefill::pad256;
 using runtime::prefill::PtrArg;
 
 constexpr uint32_t kHD = 256;
-// Qwen3.8's 24 / 4 heads, or (--heads 16x2) Ornith's: set once in main before anything reads them.
-uint32_t kQH = 24, kKvH = 4, kQRow = kQH * kHD, kKvRow = kKvH * kHD;
+// Qwen3.8's 24 / 4 heads.
+constexpr uint32_t kQH = 24, kKvH = 4, kQRow = kQH * kHD, kKvRow = kKvH * kHD;
 constexpr double kPeakTflops = 183.45;   // bf16 DPAS peak
 
 // The arms. Same list as tools/probe/CMakeLists.txt's PFA foreach; nothing checks the two
 // against each other, a missing binary is reported by name and skipped.
 struct Arm {
   uint32_t kt, rpw, hpw, qreg;
-  bool orn = false;   // phase 3: Ornith's heads (16 / 2) and today's exp2 (pfao_*)
   std::string name() const {
-    return std::string(orn ? "pfao_KT" : "pfa_KT") + std::to_string(kt) + "_R" + std::to_string(rpw) + "_H" +
+    return std::string("pfa_KT") + std::to_string(kt) + "_R" + std::to_string(rpw) + "_H" +
            std::to_string(hpw) + "_Q" + std::to_string(qreg);
   }
 };
-// today's tile (R8 Q0 - the same text as pf_flash_attn, so it must be bitwise the control), Q held in
-// registers (R8 Q1) and the 16 / 32-row work-groups with and without it, at Ornith's GQA group of 8.
-const Arm kArmsO[] = {{64, 8, 8, 0, true},  {64, 8, 8, 1, true},  {64, 16, 8, 0, true},
-                      {64, 16, 8, 1, true}, {64, 32, 8, 0, true}, {64, 32, 8, 1, true}};
 const Arm kArms[] = {{32, 16, 6, 1}, {32, 32, 6, 1}, {64, 16, 6, 1}, {32, 16, 3, 1},
                      {32, 16, 1, 1}, {32, 16, 6, 0}, {64, 16, 6, 0}, {32, 32, 3, 1}};
 
@@ -115,14 +110,14 @@ int main(int argc, char** argv) {
     if (argc < 3) {
       std::fprintf(stderr,
                    "usage: probe_flash_attn <pos> <C> [--arms all|none|<name>[,...]] "
-                   "[--qscale S] [--bar B] [--time] [--heads 24x4|16x2]\n");
+                   "[--qscale S] [--bar B] [--time]\n");
       return 2;
     }
     const uint32_t pos = uint32_t(std::stoul(argv[1]));
     const uint32_t C = uint32_t(std::stoul(argv[2]));
     std::string arms_arg = "all";
     double qscale = 1.0, bar = 0.99999;
-    bool timing = false, ornith = false;
+    bool timing = false;
     for (int i = 3; i < argc; ++i) {
       const std::string a = argv[i];
       auto val = [&]() -> std::string {
@@ -133,17 +128,9 @@ int main(int argc, char** argv) {
       else if (a == "--qscale") qscale = std::stod(val());
       else if (a == "--bar") bar = std::stod(val());
       else if (a == "--time") timing = true;
-      else if (a == "--heads") {
-        const std::string v = val();
-        if (v == "16x2") ornith = true;
-        else if (v != "24x4") throw std::runtime_error("--heads: 24x4 or 16x2");
-      }
       else throw std::runtime_error("unknown argument " + a);
     }
     if (C == 0 || C > PrefillScratchDims::kCMax) throw std::runtime_error("C must be in (0, 4096]");
-    if (ornith) { kQH = 16; kKvH = 2; }
-    kQRow = kQH * kHD;
-    kKvRow = kKvH * kHD;
     const uint32_t gqa = kQH / kKvH;
     const uint32_t depth = pos + C;
     const uint32_t rows = pad256(C);
@@ -151,8 +138,7 @@ int main(int argc, char** argv) {
 
     std::vector<Arm> arms;
     if (arms_arg == "all") {
-      if (ornith) arms.assign(std::begin(kArmsO), std::end(kArmsO));
-      else arms.assign(std::begin(kArms), std::end(kArms));
+      arms.assign(std::begin(kArms), std::end(kArms));
     } else if (arms_arg != "none") {
       size_t st = 0;
       while (st <= arms_arg.size()) {
@@ -160,8 +146,6 @@ int main(int argc, char** argv) {
         const std::string nm = arms_arg.substr(st, e - st);
         bool found = false;
         for (const Arm& a : kArms)
-          if (a.name() == nm) { arms.push_back(a); found = true; }
-        for (const Arm& a : kArmsO)
           if (a.name() == nm) { arms.push_back(a); found = true; }
         if (!found) throw std::runtime_error("unknown arm " + nm);
         st = e + 1;
@@ -185,16 +169,12 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < size_t(depth) * kKvRow; ++i) kc[i] = common::f32_to_bf16(nd(rng));
     for (size_t i = 0; i < size_t(depth) * kKvRow; ++i) vc[i] = common::f32_to_bf16(nd(rng));
 
-    // Ornith's control is the production kernel launched on buffers of this probe's own; only the 24 / 4 composed
-    // control needs the Qwen3.8 scratch (whose score buffers grow with the depth).
-    std::unique_ptr<PrefillScratch> sp;
-    if (!ornith)
-      sp = std::make_unique<PrefillScratch>(ctx, max_len, model::qwen38(),
-                                            C > PrefillScratchDims::kCDefault ? PrefillScratchDims::kCMax : PrefillScratchDims::kCDefault);
-    l0::Mem dq_own(ctx, l0::MemKind::Device, ornith ? q.size() * 2 : 64);
-    l0::Mem dctl_own(ctx, l0::MemKind::Device, ornith ? size_t(kQH) * rows * kHD * 4 : 64);
-    void* const q_ptr = ornith ? dq_own.ptr() : sp->pf_q.ptr();
-    void* const ctl_ptr = ornith ? dctl_own.ptr() : sp->pf_o.ptr();
+    // the composed control runs in the Qwen3.8 scratch (whose score buffers grow with the depth).
+    const auto sp = std::make_unique<PrefillScratch>(
+        ctx, max_len, model::qwen38(),
+        C > PrefillScratchDims::kCDefault ? PrefillScratchDims::kCMax : PrefillScratchDims::kCDefault);
+    void* const q_ptr = sp->pf_q.ptr();
+    void* const ctl_ptr = sp->pf_o.ptr();
     l0::Mem dk(ctx, l0::MemKind::Device, kc.size() * 2);
     l0::Mem dv(ctx, l0::MemKind::Device, vc.size() * 2);
     const size_t o_elems = size_t(kQH) * rows * kHD;
@@ -291,15 +271,7 @@ int main(int argc, char** argv) {
     };
 
     // --- the composed control ---------------------------------------------------
-    // Ornith: TODAY's pf_flash_attn (KT 64 RPW 8 HPW 8 QREG 0 EXP2 1, its Q16KV2 binary) on this probe's inputs.
-    l0::Kernel* k_today = ornith ? &kcache(kernels::pf_flash_attn_variant(16, 2), "pf_flash_attn") : nullptr;
     auto run_control = [&]() {
-      if (ornith) {
-        cx.launch(*k_today, (C + 7) / 8, kKvH, 1,
-                  {PtrArg(q_ptr), PtrArg(dk.ptr()), PtrArg(dv.ptr()), PtrArg(ctl_ptr), arg_val(pos), arg_val(C),
-                   arg_val(rows)});
-        return;
-      }
       runtime::prefill::attn_chunk(cx, kcache, *sp, pos, C, static_cast<const uint16_t*>(q_ptr),
                                    dk.as<uint16_t>(), dv.as<uint16_t>(), PrefillBackend::L0);
     };
@@ -314,7 +286,7 @@ int main(int argc, char** argv) {
     }
     const std::vector<float> ctl_out = out;   // the control's rows, for the bitwise column
     std::printf("%s: worst cos %.9f at (h %u, m %u), max abs %.3e, non-finite %zu\n",
-                ornith ? "today's pf_flash_attn" : "composed", cc.worst_cos, cc.wh, cc.wm, cc.max_abs, cc.nonfinite);
+                "composed", cc.worst_cos, cc.wh, cc.wm, cc.max_abs, cc.nonfinite);
     std::fflush(stdout);
 
     // --- the arms -----------------------------------------------------------------
@@ -354,7 +326,7 @@ int main(int argc, char** argv) {
       std::printf("%s: worst cos %.9f at (h %u, m %u), max abs %.3e, non-finite %zu, "
                   "pad rows non-finite %zu, o words differing from %s: %zu of %zu -- %s\n",
                   nm.c_str(), c.worst_cos, c.wh, c.wm, c.max_abs, c.nonfinite, c.pad_nonfinite,
-                  ornith ? "today's" : "the control's", differ, size_t(kQH) * C * kHD, ok ? "PASS" : "FAIL");
+                  "the control's", differ, size_t(kQH) * C * kHD, ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       if (!ok) { any_fail = true; continue; }
       live.push_back({a, &k, differ});
@@ -411,7 +383,7 @@ int main(int argc, char** argv) {
       std::printf("| path | median ms | min .. max | paired ratio composed / arm (median) | "
                   "range | TFLOP/s (derived) | %% of 183.45 |\n|---|---:|---:|---:|---:|---:|---:|\n");
       std::printf("| %s | %.3f | %.3f .. %.3f | 1 | | %.1f | %.1f |\n",
-                  ornith ? "today's pf_flash_attn" : "composed attn_chunk (L0)", med(tc), lo(tc), hi(tc),
+                  "composed attn_chunk (L0)", med(tc), lo(tc), hi(tc),
                   gflop / med(tc), 100.0 * gflop / med(tc) / kPeakTflops);
       for (size_t i = 0; i < runs.size(); ++i) {
         const double mt = med(ta[i]);

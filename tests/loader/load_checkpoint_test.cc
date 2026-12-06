@@ -302,7 +302,7 @@ void check_mtp(l0::Context& ctx, const std::string& arg) {
   CHECK_EQ(m.report.mtp_bytes, size_t(424673280) * 2 + 5 * 5120 * 4 + loader::kFaBlockBytes);
   CHECK_EQ(m.report.unconsumed, size_t(0));
   const loader::MtpHead& h = *m.mtp;
-  CHECK(h.gate_up && h.down && !h.moe);   // a dense head's FFN
+  CHECK(h.gate_up && h.down);   // the head's FFN
   struct Row { const loader::DeviceWeight* w; uint32_t K, N; };
   for (const Row& r : {Row{&h.fc, 10240, 5120}, Row{&h.qkv, 5120, 14336}, Row{&h.o, 6144, 5120},
                        Row{h.gate_up.get(), 5120, 34816}, Row{h.down.get(), 17408, 5120}}) {

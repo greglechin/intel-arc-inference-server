@@ -109,7 +109,7 @@ inline constexpr const char* kDSparkArchitecture = "DSparkDraftModel";
 // its hidden size must be the target's and its vocab_size the target's head rows (`target_vocab_rows`); every tap
 // layer must exist (target_layer_ids[i] < target.layers - the residual after the last layer is the pre-final-norm
 // hidden, a legal tap); a declared num_target_layers must equal target.layers; the mask id must be a row of the shared
-// embedding (< target_vocab_rows; Ornith's drafter masks with a padded row). Throws naming the key.
+// embedding (< target_vocab_rows; a padded row is legal). Throws naming the key.
 void check_dflash_target(const DFlashDesc& d, const ModelDesc& target, uint32_t target_vocab_rows);
 // The same rules against a target given by its parts (Kolibri DSpark: Kolibri-1).
 void check_dflash_target(const DFlashDesc& d, const DFlashTargetShape& target);

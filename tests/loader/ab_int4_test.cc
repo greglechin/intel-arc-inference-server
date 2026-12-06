@@ -1,19 +1,18 @@
 // the GDN a||b projection in the form the checkpoint ships it (loader/ab.h),
 // host-only.
 //
-// The published Ornith int4 checkpoint (urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ)
-// quantised linear_attn.in_proj_a / in_proj_b - int4 g64 sym, qweight [256][32], f16 scales
-// [32][32] per layer - where Qwen3.8's exports keep them bf16. The test WRITES a
-// one-layer safetensors fixture at Ornith's real a/b shape (K 2048, 32 + 32 columns) in both
+// An int4 export may quantise linear_attn.in_proj_a / in_proj_b - int4 g64 sym, qweight [K/8][48], f16 scales
+// [K/64][48] per layer - where Qwen3.8's own exports keep them bf16. The test WRITES a
+// one-layer safetensors fixture at Qwen3.8's a/b shape (K 5120, 48 + 48 columns) in both
 // forms, reads it back through loader::SafetensorsSet and LinearSrc::classify exactly as the
 // loader does, and checks:
 //
-//   1. the row choice: an int4 in_proj_a selects ModelDesc::ab(Int4) (K 2048, N 128, S 1,
-//      layout 1, pad_n 64); a bf16 one selects the table's AB row ITSELF (the same object as
-//      desc.linear(AB): the bf16 a||b path is untouched), on Ornith and on Qwen3.8;
+//   1. the row choice: an int4 in_proj_a selects ModelDesc::ab(Int4) (K 5120, N 128, S 1,
+//      layout 1, pad_n 96); a bf16 one selects the table's AB row ITSELF (the same object as
+//      desc.linear(AB): the bf16 a||b path is untouched);
 //   2. the int4 repack, layout 1 (the row's) and layout 0: every nibble and every f16 scale
-//      of the device tiles is its source column's - a at [0, 32), b at [32, 64) - and every
-//      padded column [64, 128) is the int4 zero (nibble 8, scale +0), so the device
+//      of the device tiles is its source column's - a at [0, 48), b at [48, 96) - and every
+//      padded column [96, 128) is the int4 zero (nibble 8, scale +0), so the device
 //      dequant scale x (q - 8) equals the source's EXACTLY on every weight (fp32), and is
 //      exactly 0 on the padding. The scales include negative, subnormal and zero values (the
 //      real checkpoint's a/b scales are signed, and it has subnormal ones);
@@ -160,8 +159,8 @@ void check_columns(const model::GemvShape& sh, const Packed& a, const Packed& b,
 
 void check_int4(const fs::path& root) {
   std::mt19937 rng(20261005);
-  const model::ModelDesc& o = model::ornith();
-  const uint32_t H = o.hidden, V = o.gdn_v_heads;   // 2048, 32
+  const model::ModelDesc& o = model::qwen38();
+  const uint32_t H = o.hidden, V = o.gdn_v_heads;   // 5120, 48
   const Packed a = random_packed(H, V, rng), b = random_packed(H, V, rng);
   std::map<std::string, Tensor> ts;
   add_packed(ts, kA, a);
@@ -193,7 +192,7 @@ void check_int4(const fs::path& root) {
   loader::Int4Pad pad;
   const std::vector<common::ColSource> cols = loader::int4_row_cols(row, {sa, sb}, pad, "AB");
   CHECK_EQ(cols.size(), size_t(128));
-  CHECK_EQ(pad.N, uint32_t(64));
+  CHECK_EQ(pad.N, 128 - 2 * V);
   const model::GemvShape& sh = row.shape;
   std::vector<uint32_t> l1(size_t(sh.N / 16) * (sh.K / 64) * 136);
   common::repack_int4_layout1_cols(sh.K, sh.N, cols, l1.data());
@@ -225,7 +224,7 @@ void check_int4(const fs::path& root) {
       }
     }
   CHECK(nonzero > size_t(sh.K) * 2 * V / 2);   // the fixture is not degenerate
-  std::printf("  prefill copy: 64 x %u rne_bf16 weights equal, 64 zero rows\n", sh.K);
+  std::printf("  prefill copy: %u x %u rne_bf16 weights equal, %u zero rows\n", 2 * V, sh.K, sh.N - 2 * V);
 
   // 5. The same a / b written as compressed-tensors pack-quantized (weight_packed
   // [N][K/8], weight_scale [N][K/64], weight_shape) go through the same classify - the one
@@ -275,7 +274,7 @@ void check_bf16(const fs::path& root) {
   const loader::LinearSrc sa = loader::LinearSrc::classify(set, kA);
   CHECK(sa.kind == loader::WKind::Bf16);
   // 1. the bf16 row is the table's own AB row - the object load_linear always took.
-  for (const model::ModelDesc* d : {&model::ornith(), &model::qwen38()}) {
+  for (const model::ModelDesc* d : {&model::qwen38()}) {
     const model::FusedLinear& row = loader::ab_row_for(*d, sa.kind);
     CHECK(&row == &d->linear(LinearId::AB));
     CHECK(row.kind == WeightKind::Bf16);
@@ -290,13 +289,13 @@ void check_bf16(const fs::path& root) {
   bool threw = false;
   try {
     loader::Int4Pad pad;
-    (void)loader::int4_row_cols(model::ornith().ab(WeightKind::Int4),
+    (void)loader::int4_row_cols(model::qwen38().ab(WeightKind::Int4),
                                 {sa, loader::LinearSrc::classify(set, kB)}, pad, "AB");
   } catch (const std::runtime_error&) {
     threw = true;
   }
   CHECK(threw);
-  std::printf("  bf16 a||b: the table row itself on Ornith and Qwen3.8\n");
+  std::printf("  bf16 a||b: the table row itself on Qwen3.8\n");
 }
 
 void check_refusals() {
@@ -337,7 +336,7 @@ int main() {
   check_int4(root);
   check_bf16(root);
   check_refusals();
-  for (const char* sub : {"int4", "ct", "bf16"}) {   // file by file, as ornith_repack_test
+  for (const char* sub : {"int4", "ct", "bf16"}) {   // file by file
     fs::remove(root / sub / "model-00001-of-00001.safetensors");
     fs::remove(root / sub / "model.safetensors.index.json");
     fs::remove(root / sub);

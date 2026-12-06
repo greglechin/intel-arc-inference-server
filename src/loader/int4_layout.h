@@ -3,8 +3,8 @@
 #include <cstdint>
 
 // The int4 g64 GEMV layouts' byte counts (common/repack.h, src/kernels/gemv.cl) - ONE formula each, shared by
-// every model's layout header (moe_layout.h, kolibri1_layout.h, ...; moved here from
-// moe_layout.h / kolibri1_layout.h unchanged - kolibri1_layout.h static_asserts its aliases byte-identical).
+// every model's layout header (kolibri1_layout.h, ...; kolibri1_layout.h static_asserts its aliases
+// byte-identical).
 //
 //   layout 0  GPTQ-native: words u32 [K/8][N] (8 nibbles of k along a word) + a separate f16 scales [K/64][N]
 //   layout 1  subgroup tiles: (N / 16) x (K / 64) tiles of 136 u32 (128 nibble words + 8 scale words)

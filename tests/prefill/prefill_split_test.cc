@@ -28,7 +28,8 @@
 // The same bars hold against M = 1 decode (a different chain: recurrent GDN, fp32 q).
 //
 // **The f32 judge.** With B70_SPLIT_REFS=<f32 dump>,<bf16 dump> (the f32
-// reference, split: ornith_ref.py run --lean --dump-kv of ids[0, N), in f32 and in bf16) every engine run - the one
+// reference's logits, KV and GDN state of ids[0, N), in f32 and in bf16; no tool in the tree writes them today) every
+// engine run - the one
 // call, each split, decode - is held to "no further from f32 than the bf16 reference". Round 2 of the
 // 2026-10-31 rulings: by the near-miss gates' rule (forced_judge.h), not five strict metrics against one bf16 sample
 // - the last-row logits and the all-(layer, row) median, each a cosine distance to f32 at most kCosSlack (2) times
@@ -72,8 +73,7 @@ using Ids = std::vector<uint32_t>;
 using model::Qwen35;
 constexpr uint32_t kMaxLen = 16384;   // a compiled decode max_len (src/kernels/CMakeLists.txt)
 // the loaded model's FA / GDN layer counts (16 / 48 Qwen3.8), set from the descriptor when each engine is built. And its widths -
-// one position of one FA layer's K (or V) (kv-heads x 256: 1024 on Qwen3.8, 512 on
-// Ornith), one GDN layer's state (v-heads x 128 x 128) and one conv ring slot (bf16
+// one position of one FA layer's K (or V) (kv-heads x 256: 1024 on Qwen3.8), one GDN layer's state (v-heads x 128 x 128) and one conv ring slot (bf16
 // [conv dim]).
 uint32_t kFa = 0, kGdn = 0;
 size_t kRow = 0, kGdnLayer = 0, kRingSlot = 0;
@@ -219,7 +219,6 @@ Snap ref_snap(const std::string& path, uint32_t n) {
 }
 // The judge's rule (header, round 2): the last-row logits' and the all-rows median's cosine
 // distance to f32 each at most kCosSlack times the bf16 reference's; the one-row metrics printed with their ratios.
-bool g_diagnostic = false;   // l0-int8 on a MoE model: printed, not gated
 bool no_further(const Result& r, const Result& b) {
   using golden::cos_dist_ratio;
   const double rl = cos_dist_ratio(r.logits, b.logits), rm = cos_dist_ratio(r.median, b.median);
@@ -228,8 +227,8 @@ bool no_further(const Result& r, const Result& b) {
               "(gated, slack %.1f); fa0-%u worst x%.2f, p01 x%.2f, gdn L0 x%.2f (printed)%s\n", rl, rm,
               golden::kCosSlack, kShallow - 1, cos_dist_ratio(r.shallow, b.shallow), cos_dist_ratio(r.p01, b.p01),
               cos_dist_ratio(r.gdn0, b.gdn0),
-              pass ? "" : g_diagnostic ? "  (DIAGNOSTIC: l0-int8 on a MoE model - not gated)" : "  ** FAIL **");
-  return pass || g_diagnostic;
+              pass ? "" : "  ** FAIL **");
+  return pass;
 }
 
 std::vector<uint32_t> parse_list(const std::string& s) {
@@ -317,8 +316,7 @@ int main(int argc, char** argv) {
   CHECK(all.size() >= N && N + 1 <= kMaxLen);
   const Ids ids(all.begin(), all.begin() + N);
   // a checkpoint that is not on this machine is a SKIP (77) - which only the
-  // registrations that declare SKIP_RETURN_CODE 77 (Ornith's: no int4 Ornith exists yet)
-  // accept; for every other one 77 is a failure, exactly as the load failure was.
+  // registrations that declare SKIP_RETURN_CODE 77 accept; for every other one 77 is a failure, exactly as the load failure was.
   try {
     (void)loader::resolve_snapshot(snapdir);
   } catch (const std::exception& e) {
@@ -333,11 +331,9 @@ int main(int argc, char** argv) {
   e.prepare_prefill();
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   const bool int8 = backend == runtime::PrefillBackend::L0Int8;
-  g_diagnostic = int8 && e.model().desc->is_moe();
-  std::printf("prefill_split_test: backend %s, attention %s, N %u%s\n",
+  std::printf("prefill_split_test: backend %s, attention %s, N %u\n",
               runtime::prefill_backend_name(backend),
-              runtime::prefill::attn_mode_name(runtime::prefill::attn_mode()), N,
-              g_diagnostic ? " - DIAGNOSTIC: l0-int8 on a MoE model, the f32 judge's verdicts not gated (2026-10-31)" : "");
+              runtime::prefill::attn_mode_name(runtime::prefill::attn_mode()), N);
 
   // Measured worst over splits 1..2049 (and, second, decode), long32k[0, 2600):
   //   l0       logits 0.999882 / 0.999911, fa0-3 0.999764 / 0.999810, median 0.99994 /
@@ -424,7 +420,7 @@ int main(int argc, char** argv) {
     std::snprintf(what, sizeof what, "split %u:", s);
     // on a dense model's l0-int8 a chunk of at most kInt8Bf16MlpMaxRows rows runs its MLP on the bf16
     // walk, so where the chunks fall changes the bytes - such a split is judged like any other.
-    if (s % 64 == 0 && !(int8 && !e.model().desc->is_moe())) {
+    if (s % 64 == 0 && !int8) {
       // The GDN chunks fall where the one-call run's do: nothing may differ.
       const bool same = bitwise(two);
       std::printf("  %-14s %s\n", what, same ? "bitwise equal (a multiple of 64)"

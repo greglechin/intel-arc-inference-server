@@ -9,7 +9,8 @@
 //      columns) exact; the HC down through pf_gemm_T0 at pitch 512 within cosine 0.99999 of fp64;
 //   2. HC at M = 2048: combine _E / _S1 / _Y / _X / _Y_NN and the up-mix at pitch 512 bitwise q4ref's;
 //   3. the indexer over chunks (q4_qsa_prep _PF + q4_qsa_ring: q, the compressed keys, the tail ring == decode's) and
-//      score + select at M = 2048 over a sparse chunk - bitwise;
+//      score + select at M = 2048 over a sparse chunk - bitwise; the deep select of 16-row chunks (q4_qsa_cand +
+//      q4_qsa_select_cand) == q4_qsa_select across its threshold and at 1M;
 //   4. the PLE over a chunk: q4_ple_gather _PF (the tables in device memory behind the pointer table) ids / rows,
 //      and gate / conv / ring == q4pf::ple_chunk bitwise, through chunks 5, 16, 17, 40;
 //   5. the router over the chunk (pf_ab_proj rows bitwise decode's gemv_bf16) and decode's q4_route on grid (1, C):
@@ -315,8 +316,42 @@ void indexer(Dev& dv) {
     CHECK_EQ(ld[size_t(m) * kListRow + kCountW], sel.count());
     CHECK(std::equal(sel.list.begin(), sel.list.end(), ld.begin() + size_t(m) * kListRow));
   }
+  // the deep select of a short chunk (q4_qsa_cand + q4_qsa_select_cand) == q4_qsa_select, list and diag, over 16 rows
+  // across its threshold (the first rows below kSelDeep blocks) and 16 rows at 1M; random and coarse (tied) scores
+  for (const uint32_t n : {kq::kSelDeep + 2, 262144u})
+    for (const bool coarse : {false, true}) {
+      const uint32_t R = 16, st = n + 4, q0 = 4 * n - R;
+      std::vector<float> s(size_t(R) * st);
+      Rng r(60 + n + coarse);
+      for (float& v : s) v = coarse ? 0.25f * float(r.u32() % 4096) : r.uni(0.f, 8.f);   // relu'd: never negative
+      l0::Mem ds = dv.up(s), cand = dv.zeros(size_t(R) * kq::kSelCandRow * 4);
+      std::vector<std::vector<uint32_t>> l(2);
+      std::vector<std::vector<float>> g(2);
+      for (const bool deep : {false, true}) {
+        l0::Mem dl = dv.zeros(size_t(R) * kListRow * 4), dg = dv.zeros(size_t(R) * 8);
+        dv.set_ctl(q0, R);
+        if (deep) {
+          dv.go(kq::pf_qsa_variant(kq::kPfC, true), "q4_qsa_cand", kq::kSelG, R, 1,
+                {PtrArg(dv.ctrl.ptr()), PtrArg(ds.ptr()), arg_val(st), PtrArg(cand.ptr())});
+          dv.go(kq::pf_qsa_variant(kq::kPfC, true), "q4_qsa_select_cand", 1, R, 1,
+                {PtrArg(dv.ctrl.ptr()), PtrArg(ds.ptr()), arg_val(st), PtrArg(cand.ptr()), PtrArg(dl.ptr()),
+                 PtrArg(dg.ptr())});
+        } else {
+          dv.go(kq::pf_qsa_variant(kq::kPfC, true), "q4_qsa_select", 1, R, 1,
+                {PtrArg(dv.ctrl.ptr()), PtrArg(ds.ptr()), arg_val(st), PtrArg(dl.ptr()), PtrArg(dg.ptr())});
+        }
+        l[deep] = dv.rd<uint32_t>(dl, size_t(R) * kListRow);
+        g[deep] = dv.rd<float>(dg, size_t(R) * 2);
+      }
+      CHECK(l[0] == l[1]);
+      for (size_t i = 0; i < g[0].size(); ++i) CHECK_EQ(qr::as_u32(g[0][i]), qr::as_u32(g[1][i]));
+      const qr::Selection sel = qr::qsa_select(s.data() + size_t(R - 1) * st, q0 + R - 1);
+      CHECK_EQ(l[1][size_t(R - 1) * kListRow + kCountW], sel.count());
+      CHECK(std::equal(sel.list.begin(), sel.list.end(), l[1].begin() + size_t(R - 1) * kListRow));
+    }
   std::printf("3. the indexer over chunks 9, 2048, 1, 2, 300, 2048 (q, keys, the tail ring == decode's) and score + "
-              "select at M = %u over 2360..4407: bitwise\n", kC);
+              "select at M = %u over 2360..4407: bitwise; the deep select of 16-row chunks == q4_qsa_select at %u "
+              "and 262144 blocks\n", kC, kq::kSelDeep + 2);
 }
 
 // ---- 4. the PLE over a chunk -----------------------------------------------------------------------------------------

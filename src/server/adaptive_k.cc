@@ -66,6 +66,31 @@ MtpCost MtpCost::qwen4_35b_one_card() {
   return c;
 }
 
+// Qwen4-35B-A3B on one card, several requests' rows in one verify (2026-12-05, card 1, 4 requests over served golden,
+// tool-call and prompt-set requests): the 16-row step 28.78 ms against the 7.40 ms plain step (3.89); 8 rows 1.86 as
+// the load measures them (served 8-row steps carry the requests' prompt pieces); 32 rows on the line through 8 and 16;
+// a draft step over the rows 0.13.
+RowCost RowCost::qwen4_35b_one_card() { return {.mtp_draft = 0.13, .v8 = 1.86, .v16 = 3.89, .v32 = 7.95}; }
+
+// Qwen4-35B-A3B on --parallel pp, the MTP head on card 1: the server's timed costs over served golden, tool-call and
+// depth prompts (2026-12-05, 4.1k rounds at 4096 positions): the plain step 7.35 ms, a verify of 2 / 3 / 4 rows 8.82 /
+// 10.37 / 11.50 ms, a draft 0.93 ms.
+MtpCost MtpCost::qwen4_35b_pp() {
+  MtpCost c;
+  c.verify = {1.00, 1.20, 1.41, 1.56};
+  c.draft = {0.13, 0.25, 0.38};
+  return c;
+}
+
+// Qwen4-35B-A3B on --parallel tp, the same way (4.5k rounds): a verify of 2 / 3 / 4 rows 8.83 / 11.63 / 12.15 ms, a
+// draft 0.57 ms, in the plain step of 9.46 ms the load measured (no served round runs it: tp always drafts).
+MtpCost MtpCost::qwen4_35b_tp() {
+  MtpCost c;
+  c.verify = {1.00, 0.93, 1.23, 1.28};
+  c.draft = {0.06, 0.12, 0.18};
+  return c;
+}
+
 // Qwen3.8-Flash-Next with the DFlash 2 drafter, --parallel pp: b70-serve's load-time measurement (depth 4096, 2026-11-29,
 // a 23.1 ms plain step): 2..4 rows in the 4-row lists, 5..8 in the 8-row lists, the draft pass 0.087.
 MtpCost MtpCost::flash_next_dflash() {

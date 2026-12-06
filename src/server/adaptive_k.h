@@ -2,6 +2,7 @@
 // `b70-serve --spec mtp` - per request, choose the iteration's draft count K
 // from the request's own acceptance so far. Pure host code, unit-tested by
 // tests/server/adaptive_k_test.cc; the server keeps one AdaptiveK per request.
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -38,6 +39,10 @@ struct MtpCost {
   // Qwen4-35B-A3B on one card (the MTP head): b70-serve's fixed table - its ids depend on K, so its rounds are not
   // timed (b70_serve.cc fixed_round_costs).
   static MtpCost qwen4_35b_one_card();
+  // Qwen4-35B-A3B on two cards, the same way: --parallel pp (the head on card 1) and --parallel tp (its plain step and
+  // verify rows split over both cards), each in its mode's plain steps.
+  static MtpCost qwen4_35b_pp();
+  static MtpCost qwen4_35b_tp();
   // Qwen3.8-Flash-Next with its DFlash 2 drafter on --parallel pp or one card: the verify rows (the 4-row lists, then
   // the 8-row ones) and one drafter pass whatever K, as b70-serve measures them at load; the prior only: the server
   // serves on its own measured costs (LiveCost).
@@ -104,17 +109,16 @@ struct MtpCost {
 // step a draft index over the rows drafting that far (`mtp_draft`, the int8 head's draft[0]); the DFlash drafter one
 // batched pass of its 8 rows or its four blocks (`dflash8`, `dflash32`: the packed int4 drafter, 4.55 / 7.20 ms against
 // the lone K 7 draft's 4.49 ms = 0.217 plain - dflash_pool_test T, card 0, the other card busy, 2026-11-22).
-// `v8` / `v16` / `v32` the verify at 8 / 16 / 32 rows (Qwen3.8's above); ornith() Ornith's table.
+// `v8` / `v16` / `v32` the verify at 8 / 16 / 32 rows (Qwen3.8's above).
 struct RowCost {
   bool dflash = false;
   double mtp_draft = 0.13, dflash8 = 0.22, dflash32 = 0.35;
   double v8 = 1.44, v16 = 1.74, v32 = 2.13;
   double verify(uint32_t rows) const;
   double step(const std::vector<uint32_t>& ks) const;   // one entry a row: its drafts
-  // Ornith (MTP, its MoE head): measured 2026-11-23 at depth 4096, four sequences, int8 KV and head, card 0 beside the
-  // other card's quantisation (probe_pool_speed --wide, the union-read MoE): 2.28 / 3.03 / 4.49 plain steps at 8 / 16
-  // / 32 rows; the head's draft over four rows 1.81 ms against the 7.85 ms plain step.
-  static RowCost ornith() { return {.mtp_draft = 0.23, .v8 = 2.28, .v16 = 3.03, .v32 = 4.49}; }
+  // Qwen4-35B-A3B on one card, several requests' rows in one verify (b70-serve's fixed table: its ids depend on the rows
+  // a step takes, so they are not timed)
+  static RowCost qwen4_35b_one_card();
 };
 
 // the scheduler's deal over a cost table: the drafts go one at a time to the row whose next draft is
@@ -154,6 +158,24 @@ struct AdaptiveKOptions {
   std::vector<std::pair<uint32_t, MtpCost>> by_depth;
   // The costs the server measures as it serves (LiveCost::at), in place of cost and by_depth when set.
   std::function<MtpCost(uint32_t pos)> live;
+};
+
+// A load-time cost measurement's timings, taken by their median (LiveCost::seed's input): one stall from another job
+// on the machine moves a mean, and a width the stall prices too high is not chosen, so no round retimes it (Qwen4-35B-A3B
+// on one card beside other jobs: a 2-row verify seeded at 2.87 plain steps, mean of 8, and the server verified 7 drafts
+// in 99 % of its rounds).
+class TimingMedian {
+ public:
+  void add(double ms) { ms_.push_back(ms); }
+  double get() const {
+    if (ms_.empty()) return 0.0;
+    std::vector<double> v = ms_;
+    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+    return v[v.size() / 2];
+  }
+
+ private:
+  std::vector<double> ms_;
 };
 
 // A speculative round's costs as the server measures them (Inkling 2 Mini): the wall time of each verify width (1..8

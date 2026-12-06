@@ -248,6 +248,10 @@ CPU queue, one run each:
 | two cards `replica`, 8 requests: before / one pass a card | 121.7 / 59.0 -> 100.8 / **405.9** | 10.93 / 18.52 s -> 13.43 / 13.62 s |
 | Inkling 2 Mini one card, 4 requests: before / one pass | 175.8 / 83.2 -> 143.4 / **257.0** | 3.77 / 5.66 s -> 5.49 / 5.45 s |
 | Inkling 2 Mini two cards `tp`, 8 requests: before / one pass | 113.6 / 94.1 -> 113.7 / **170.2** | 5.18 / 9.26 s -> 9.43 / 9.86 s |
+| Qwen4-35B-A3B one card, 4 requests (DFlash 2): before / one pass | 175.0 / 123.1 -> 177.9 / **288.2** | 2.24 / 3.61 s -> 3.50 / 3.52 s |
+| Qwen4-35B-A3B two cards `pp`, 4 requests (DFlash 2): before / two passes walked as a pair | 191.3 / 124.4 -> 192.0 / **249.9** | 2.15 / 3.45 s -> 3.64 / 3.69 s |
+| Qwen4-35B-A3B two cards `tp`, 4 requests (DFlash 2): before / up to four passes in flight | 209.8 / 133.2 -> 188.8 / **254.1** | 1.86 / 2.93 s -> 2.66 / 2.68 s |
+| Qwen3.8-Flash-Next two cards `tp`, 4 requests (DFlash 2): a request a thread, no shared pass | 111.3 / 54.2 | 4.56 / 6.62 s |
 
 The 1-request figures are different book texts of llama-benchy's (it draws its prompt at random). Sharing the pass
 moves every first token to the end of the burst (the mean rises) and brings the last one earlier; the tool-call set of
@@ -255,30 +259,17 @@ moves every first token to the end of the burst (the mean rises) and brings the 
 33 of 36 on the same text; on `tp` at 8 requests x1.46 (36 of 36 on the same text), code x1.30, prose x1.08; `replica` at 8 x1.11, code x1.08,
 prose x1.18; Inkling `tp` at 8 x1.18, code x1.15, prose x1.05, one card at 4 x1.08.
 
+Qwen4-35B-A3B (quiet box, `--spec auto`): beside the drafter each request's taps of its own rows go to its own drafter
+session, and an idle server holds the first request while it still renders others it received (prompts are rendered
+one at a time: four 6k-id prompts sent within 3 ms reach the scheduler 15-25 ms apart; granted alone, the first took a
+whole call on `pp` / `tp` and decoded alone while the others' prompts ran). A request alone keeps its first token
+(0.92 s one card, 0.78 s `tp`). `served_bench.py --concurrency 4` against main, all 49 requests on the same text: one
+card code x1.08, prose x1.10; `pp` code x1.08, prose x1.11; `tp` code x1.06, prose x1.19; tool calls valid in 100 of
+144 answers on both sides (their stream speeds are not readable: a call's arguments arrive in one or two chunks).
+Qwen3.8-Flash-Next's several requests have no shared step (its drafter's batched draft is not built, its experts run on
+the CPU), so `tp` keeps a request a thread and its prompts are not shared.
+
 Sampled at the model's own settings (each model's generation_config.json: temperature 1.0, top_p 0.95, top_k 20; 8 seeds a prompt, 256 tokens): DFlash, one card code 132 / prose 60 / tool calls 90-176 t/s, two cards `tp` 152 / 82 / 107-178.
-
-### Ornith 1.5 35B-A3B
-
-Prefill, t/s:
-
-| setup | 4k prompt | 16k prompt | 32k prompt | 64k prompt | 128k prompt | 262k prompt |
-|---|---:|---:|---:|---:|---:|---:|
-| one card, served (llama-benchy, cold) | 10,810 | | | | | |
-| one card, the prompt pass alone (`b70-decode --bench`) | 11,223 | 8,800 | 7,420 | 5,428 | 3,544 | 2,096 |
-| two cards `replica`, 2 requests (total) | **19,117** | **13,728** | - | - | - | - |
-
-Generation with MTP, t/s (llama-benchy as above):
-
-| setup | code | prose | tool calls | llama-benchy |
-|---|---:|---:|---:|---:|
-| 1 request, one card | 225 (221-228) | 192 (180-208) | 225 (164-372) | **196** / 126 / 62 |
-| 2 requests, two cards `replica` (total) | **581** | **605** | **453** | |
-| 4 requests, one card | ~430 | | | |
-
-The one-card tool calls end at the model's end of answer (36 answers of 26-187 ids, none too short to time, none
-left out as a loop); the other tables' tool-call figures still time 256 ids each.
-
-Sampled at the model's own settings (generation_config.json: temperature 1.0, top_p 0.95, top_k 20; 8 seeds a prompt, 256 tokens): MTP, one card code 236 / prose 169 / tool calls 187-269 t/s.
 
 ### Qwen4-35B-A3B
 
@@ -289,9 +280,10 @@ Prefill, t/s:
 | one card, served (llama-benchy, cold), DFlash 2 | 7,132 | 7,889 |
 | one card, served (llama-benchy, cold), MTP | 7,881 | 7,912 |
 | one card, served, `--prefill-backend l0-int8` (opt-in) | 7,651 | 8,050 |
+| two cards `tp`, served (llama-benchy, cold), DFlash 2 | 7,569 | 9,898 |
 
 Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k / 128k tokens of context,
-median of 3). One card with one request and `replica` (one request a card) run the DFlash 2 drafter (`--spec auto` once
+median of 3). One card with one request, `tp` and `replica` (one request a card) run the DFlash 2 drafter (`--spec auto` once
 `RadixArk/Qwen4-35B-A3B-Dflash2` is downloaded); the other rows, and either without the drafter, run MTP. Code is
 3 of its 5 tasks on both proposers (code-queue and code-cli repeat themselves and are left out):
 
@@ -299,18 +291,42 @@ median of 3). One card with one request and `replica` (one request a card) run t
 |---|---:|---:|---:|---:|
 | 1 request, one card, DFlash 2 | 289 (248-335) | 179 (163-190) | 191 (111-298) | 197 / 182 / 162 |
 | 1 request, one card, MTP | 164 (159-167) | 142 (128-154) | 191 (154-275) | 176 / 157 / 137 |
+| 1 request, two cards `tp`, DFlash 2 | 303 (262-352) | 179 (156-210) | 206 (130-339) | 206 / 219 / 181 |
 | 4 requests, one card, MTP | 274 | 226 | 160 | |
 | 2 requests, two cards `replica` (one a card), DFlash 2 | 579 (252-337 a request) | 355 (159-191) | 359 (108-290) | 340 (4k); prefill 12,967 at 4k (6,569 a request) |
 | 8 requests, two cards `replica`, MTP | 372 | 327 | 248 | |
+| 8 requests, two cards `replica`, DFlash 2 | 876 (99-122 a request) | 456 (33-72) | | |
+| 4 requests, two cards `tp`, DFlash 2 | 432 (97-123 a request) | 245 (46-83) | | 254 (6k, total) |
+| 4 requests, two cards `pp`, DFlash 2 | 467 (106-128 a request) | 232 (50-67) | | 250 (6k, total) |
 
 The drafter against MTP on the same server and text (served golden and tool-call sets, one request at a time, the
 DFlash 2 drafter's t/s over MTP's): `pp` code 337 against 220 (x1.53), prose 153 against 151 (x1.01), tool calls x1.04
 (geomean of 36); `replica` (one request a card) code 345 against 201 (x1.71), prose 151 against 146 (x1.03), tool calls
-x1.02 (the golden code answer repeats its Python and Go programs, which favours the drafter; tool calls are the
-plainer measure). `--spec auto` takes the drafter there; under `tp` (up to 3 drafts a round: no 8-row verify lists at a `tp`
-card's widths) and with several requests a card it keeps MTP.
+x1.02; `tp` (up to 7 drafts a round) code 392 against 198 (x1.98), prose x0.97, tool calls x1.16 (32 of 36 on the
+same text) - the golden code answer repeats its Python and Go programs, which favours the drafter; tool calls are the
+plainer measure. `--spec auto` takes the drafter there. With several requests on one card a step drafts every
+request's block in one batched draft and verifies them in one 16-row list (8 rows each at 2 requests, 4 at 3-4), and
+the drafter against MTP on one card (same golden and tool-call sets, all requests sent together, a request's t/s):
+2 requests code x1.85, prose x1.17, tool calls x0.99 (8 rows each; 4 rows each: code x1.44, prose x1.09, tool calls
+x1.02); 4 requests code x1.36, prose x1.11, tool calls x1.03 - `--spec auto` takes the drafter in every mode with
+several requests (up to 4 a card, 8 on two cards).
+Under `pp` with `--spec dflash` a step of 3-4 requests runs the same batched draft and one 16-row verify, a list a
+card over the rows' hand-off; two requests keep a request a thread (each its own draft and verify). The shared step
+against a request a thread, both drafting: 4 requests code x1.04, prose x0.96, tool calls x1.07; 2 requests code
+x0.93, prose x0.90, tool calls x0.84. The drafter against MTP under `pp` (the shared step): 4 requests code x1.46,
+prose x0.91, tool calls x0.84; 2 requests code x1.57, prose x0.97, tool calls x0.76. With 8 requests (two groups of
+4, a batched draft and a 16-row verify each, one after the other) against MTP taking turns: code x1.28, prose x0.65,
+cjk x0.68, tool calls x0.55 (33 of 36 on the same text) - taking turns keeps both cards busy, the shared step does not.
+Under `tp` a step of 2-4 requests is one batched draft (the split draft's two lists over every request's
+block) and one 16-row verify a card over row cards of their own; the drafter against MTP under `tp` (same golden and
+tool-call sets): 4 requests tool calls x1.46 (29 of 36 on the same text), code x1.91; 2 requests tool calls x1.09, code
+x1.67; 8 requests (two groups of 4) tool calls x1.17 (30 of 36 on the same text), code x1.94 (prose and cjk wrote
+different text from id 8-9, not compared). `replica` with several requests a card, the drafter against MTP: 4 requests code x1.48, prose x1.02, tool calls
+x1.02; 8 requests code x1.30, prose x0.88, tool calls x0.92.
 
-The next ids with MTP off (`b70-decode`, one card, 4k prompt): 144 t/s with the bf16 cache. Four requests sent
+The next ids with MTP off (`b70-decode`, one card, 4k prompt): 144 t/s with the bf16 cache; 132 t/s after a 128k
+prompt (bf16 cache) and 125 t/s after a 512k one (`--kv-cache int8`). Two cards `tp` with `--kv-cache int8` find a
+passkey in a 1,039,547-token prompt at 5 %, 50 % and 95 % of its depth: prompt 5,980 t/s, then 113 t/s. Four requests sent
 together on one card (`--max-num-seqs 4`) write 1.12x the total of the same four sent one at a time.
 
 At `--max-len auto` one card plans 262,144 tokens with the bf16 cache and 524,288 with `--kv-cache int8`; at 262,144
@@ -338,8 +354,15 @@ B70):
 | Inkling 2 Mini, two cards | `thinkingmachines/Inkling-2-Mini --parallel tp` | prefill on `--parallel pp` with `--prefill-backend l0-int8 --kv-cache int8` | 32768 |
 | Qwen3.8-27B, one card | `urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel 1 --spec dflash --draft-model urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` | `--prefill-backend l0-int8` | 4096 |
 | Qwen3.8-27B, two cards `tp` | the same with `--parallel tp` | `--prefill-backend l0-int8` | 4096 |
-| Ornith 1.5 35B-A3B | `urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ --parallel 1` | - | 4096 |
-| Qwen4-35B-A3B, one card | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel 1` | `--prefill-backend l0-int8` | 4096 |
+| Qwen4-35B-A3B, one card | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel 1` | - | 32768 |
+| Qwen4-35B-A3B, two cards `tp` | the same with `--parallel tp` | - | 32768 |
+| Qwen4-35B-A3B, two cards `replica`, 2 requests | the same with `--parallel replica` | - | 4096 |
+| Qwen4-35B-A3B, two cards `replica`, 8 requests, DFlash 2 | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel replica --max-num-seqs 8` | - | - |
+| Qwen4-35B-A3B, two cards `pp`, 4 requests, DFlash 2 | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel pp --max-num-seqs 4` | - | - |
+| Qwen4-35B-A3B, two cards `tp`, 4 requests, DFlash 2 | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel tp --max-num-seqs 4` | - | - |
+| Qwen4-35B-A3B, two cards `tp`, 8 requests, DFlash 2 | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel tp --max-num-seqs 8` | - | - |
+| Inkling 2 Mini, two cards `tp`, 8 requests | `thinkingmachines/Inkling-2-Mini --parallel tp --max-num-seqs 8` | - | - |
+| Qwen3.8-27B, two cards `tp`, 8 requests, MTP | `urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel tp --max-num-seqs 8` | - | - |
 | Qwen3.8-Flash-Next, `pp` | `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ --parallel pp` | `--prefill-backend l0-int8 --kv-cache int8` | 32768 |
 | Qwen3.8-Flash-Next, `tp` | `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ --parallel tp` | `--prefill-backend l0-int8 --kv-cache int8` | 32768 |
 
@@ -347,6 +370,8 @@ Everything else stays at its default: `--spec auto` (it takes the DFlash 2 draft
 startup line `spec: ...` names the proposer), `--max-len auto`, `--max-num-seqs 1`, `--kv-cache bf16` and
 `--prefill-backend l0` unless the row adds them. The projected row is a projection for other hardware, not a
 measurement.
+
+The 4- and 8-request rows run the same command with `--concurrency 4` or `--concurrency 8` and without `--server-log` (all the requests together, timed from the stream; the cell is a request's geometric mean times the requests). Their tool-call cells stay empty: a call's arguments arrive in one or two stream chunks, so with several requests the stream cannot time them.
 
 Code, prose and tool calls (one request at a time, greedy, at most 256 ids each; from a checkout of this repository):
 

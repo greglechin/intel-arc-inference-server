@@ -54,12 +54,13 @@ inline std::string attn_dpas_variant(const Shape& s = kQwen38, unsigned ks = 1) 
   return name("attn_dpas", {s.NH, ks, s.NH == 4 * s.NKV ? 0u : s.NKV});
 }
 // the batched draft's row-table part (df_attn_dpas.cl SEQS, KS 1, 256 GRF) and its reduce.
-// A TP card's half (16 q heads) is keyed by its heads, the whole drafter's by none.
+// A TP card's half (16 q heads) is keyed by its heads, the whole drafter's by none; a drafter whose kv head serves
+// other than 4 q heads (kQwen4Moe's 16 / 2, its reduce causal) by its kv heads too.
 inline std::string attn_seqs_part_variant(const Shape& s = kQwen38) {
-  return name("attn_seqs_part", {s.M, s.NH == kQwen38.NH ? 0u : s.NH});
+  return name("attn_seqs_part", {s.M, s.NH == kQwen38.NH ? 0u : s.NH, s.NH == 4 * s.NKV ? 0u : s.NKV});
 }
 inline std::string attn_seqs_reduce_variant(const Shape& s = kQwen38) {
-  return name("attn_seqs_reduce", {s.M, s.NH == kQwen38.NH ? 0u : s.NH});
+  return name("attn_seqs_reduce", {s.M, s.NH == kQwen38.NH ? 0u : s.NH, s.NH == 4 * s.NKV ? 0u : s.NKV});
 }
 // The context projection at prefill width (df_proj_wide.cl; runtime::dflash::DFlashDrafter::project_wide).
 inline std::string proj_wide_variant(const Shape& s = kQwen38) { return name("proj_wide", {s.H, s.NKV}); }
@@ -87,18 +88,21 @@ inline std::string select_variant(bool v2, const Shape& s = kQwen38, bool split 
                                   unsigned cap = 0) {
   return v2 ? name("select", {s.vocab, split, cap, M}) : name("select_v1");
 }
-// `heads` a TP card's half's q heads (16), 0 the whole drafter's.
-inline std::string prep_seqs_variant(unsigned M, bool split, unsigned heads = 0) {
-  return name("prep_seqs", {M, split, heads});
+// `heads` a TP card's half's q heads (16), 0 the whole drafter's; `H` a drafter of another hidden size (kQwen4Moe's
+// 2048, with its heads), 0 Qwen3.8's.
+inline std::string prep_seqs_variant(unsigned M, bool split, unsigned heads = 0, unsigned H = 0) {
+  return name("prep_seqs", {M, split, heads, H});
 }
 inline std::string select_seqs_variant(unsigned M, bool split) { return name("select_seqs", {M, split}); }
 // the batched draft's block-aware binaries at `M` rows (kM or kSeqsRows; `split` the int4 drafter's
-// FOLD forms) - the prep, the DPAS part and its reduce, the selector walk.
-inline std::vector<std::string> seqs_variants(unsigned M, bool split) {
-  Shape w = kQwen38;
+// FOLD forms) - the prep, the DPAS part and its reduce, the selector walk - at the drafter's shapes `s` (Qwen3.8's, or
+// kQwen4Moe's at kM).
+inline std::vector<std::string> seqs_variants(unsigned M, bool split, const Shape& s = kQwen38) {
+  Shape w = s;
   w.M = M;
-  return {prep_seqs_variant(M, split), attn_seqs_part_variant(w), attn_seqs_reduce_variant(w),
-          select_seqs_variant(M, split)};
+  const bool other = s.H != kQwen38.H;
+  return {prep_seqs_variant(M, split, other ? s.NH : 0, other ? s.H : 0), attn_seqs_part_variant(w),
+          attn_seqs_reduce_variant(w), select_seqs_variant(M, split)};
 }
 
 // The drafter's linears at the block's M rows, in their form (`int8`: gemm_sm_i8w at kSmallMTuning's row of the shape
@@ -340,6 +344,8 @@ inline std::vector<std::string> qwen4_moe_draft_variants() {
   v.push_back(proj_wide_variant(s));
   return v;
 }
+// Several requests' batched draft on one card (the int8 drafter, 8 rows: the blocks packed): its SEQS forms.
+inline std::vector<std::string> qwen4_moe_seqs_variants() { return seqs_variants(kM, false, kQwen4Moe); }
 
 // Several requests' batched draft (the packed int4 drafter): its SEQS forms, Qwen3.8's attention SEQS part and reduce
 // at 32 rows, the int4 linears at 32 rows (the head's 2-bit pass at 31 is kernels::gemm_sm_variant's name).

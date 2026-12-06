@@ -33,7 +33,7 @@ earlier in it) is a loop, not work a user would read: it is printed with a warni
 says how many were left out. A speculative proposer accepts a loop almost whole, so one loop would inflate a figure.
 --concurrency N sends N copies of the set together, a server serving several requests at once (b70-serve
 --max-num-seqs): N clients, each walking the set in order on its own, so N requests are in flight for the whole run;
-each request's speed is its own as above, and the table adds the total - every request's answer ids over the run's
+each request's speed is its own as above (with --server-log its record is found by its body after the run), and the table adds the total - every request's answer ids over the run's
 wall time (its first request sent to its last answer's end), what the server gives all its clients together.
 --temperature T samples (T > 0, the request's seed its copy and prompt index) instead of the greedy run.
 Prints one line a request, then the table: code, prose and tool calls each as the geometric mean over its requests
@@ -55,8 +55,8 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SETS = ("code", "prose", "toolcall")
 REPEAT_N = 16        # tokens a window (a word or one punctuation mark each)
-REPEAT_LIMIT = 0.3   # share of an answer's windows seen earlier in it above which the answer is a loop: on Ornith
-                     # and Qwen3.8-27B the code and prose answers read 0.00, tool calls that loop 0.32-0.88
+REPEAT_LIMIT = 0.3   # share of an answer's windows seen earlier in it above which the answer is a loop: on
+                     # Qwen3.8-27B the code and prose answers read 0.00, tool calls that loop 0.32-0.88
 MIN_TIMED_IDS = 8    # answers shorter than this are not timed
 REASONING_LIMIT = 8192   # the most reasoning ids a request is let write before its answer
 
@@ -247,6 +247,7 @@ def run(a):
     url = base + "/v1/chat/completions"
     post_stream(url, request_body(model, prompts[0][0], prompts[0][2], 16), a.timeout)   # warm-up: the first request after a load pays once
     n = max(1, a.concurrency)
+    before_run = set(glob.glob(os.path.join(a.server_log, "*.json"))) if a.server_log else set()
     lock = threading.Lock()
     copies = [[] for _ in range(n)]
     start = time.monotonic()
@@ -266,12 +267,31 @@ def run(a):
             t.join()
     wall = time.monotonic() - start
     records = [r for c in copies for r in c]
+    if a.server_log and n > 1:
+        record_by_body(records, sorted(set(glob.glob(os.path.join(a.server_log, "*.json"))) - before_run))
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
             f.writelines(json.dumps(r) + "\n" for r in records)
     print(table(records, wall, n))
     return 0 if len(records) == n * len(prompts) and all(r["gen_tps"] or too_short(r["completion_tokens"])
                                                           for r in records) else 1
+
+
+def body_key(body):
+    """What identifies a request in b70-serve's --log-requests record: its messages, tools and max_tokens."""
+    return json.dumps([body.get("messages"), body.get("tools"), body.get("max_tokens")], sort_keys=True)
+
+
+def record_by_body(records, paths):
+    """With --concurrency, each request's gen_tps from the server record of its final body (copies of one greedy
+    prompt share a body; any of their records serves, the set's t/s are the same multiset)."""
+    pool = {}
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
+            pool.setdefault(body_key(json.load(f).get("request", {})), []).append(path)
+    for rec in records:
+        hits = pool.get(body_key(rec.pop("_body")))
+        rec["gen_tps"] = server_record_tps(hits.pop()) if hits else None
 
 
 def one(a, url, model, sname, name, extra, copy, index, lock):
@@ -303,7 +323,9 @@ def one(a, url, model, sname, name, extra, copy, index, lock):
     if a.concurrency > 1:
         rec["copy"] = copy
     rec["gen_tps"] = rec["stream_tps"]
-    if a.server_log:   # (one request at a time: the newest record is this request's)
+    if a.server_log and a.concurrency > 1:   # matched to its record by its body after the run (record_by_body)
+        rec["_body"] = body
+    elif a.server_log:   # (one request at a time: the newest record is this request's)
         new = sorted(set(glob.glob(os.path.join(a.server_log, "*.json"))) - before)
         rec["gen_tps"] = server_record_tps(new[-1]) if new else None
     fmt = lambda v: "-" if v is None else f"{v:.1f}"   # noqa: E731
@@ -334,8 +356,6 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=0.0, help="sample at T (a seed a request) instead of greedy")
     ap.add_argument("--root", default=ROOT, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
-    if a.server_log and a.concurrency > 1:
-        ap.error("--server-log times one request at a time; with --concurrency the stream's times are the requests'")
     if a.table:
         with open(a.table, encoding="utf-8") as f:
             print(table([json.loads(line) for line in f if line.strip()]))

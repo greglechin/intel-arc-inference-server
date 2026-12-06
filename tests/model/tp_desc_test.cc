@@ -3,7 +3,7 @@
 //   desc    model::tp_card_desc(qwen38, crossing) against the per-card table: heads, widths, every
 //           linear's K / N / S / layout (the row-parallel S halved under slices, kept under folded), a||b's padding,
 //           the head's 124160 rows, the small blocks' offsets (gdn_step's NEGA_OFF / DTBIAS_OFF in the CMake block),
-//           the suffixes that name the per-card binaries; Ornith refused by name.
+//           the suffixes that name the per-card binaries; another architecture refused by name.
 //   plan    a card's KV and GDN state are half one card's at every max_len and KV form; the crossing's bytes; the
 //           list's launches (774 + 128); --max-len auto under TP is limited by the tighter card.
 //   names   kernels::tp_cross_variant / tp_argmax_variant: the CMake block's names.
@@ -184,7 +184,11 @@ int main() {
     std::printf("%s: --max-len auto at 11 GB of weights a card: %u (32 + 32 GB), %u (32 + 24 GB)\n", d.name.c_str(),
                 both, tight);
   }
-  CHECK(throws([] { model::tp_card_desc(model::ornith(), model::TpCrossing::Slices); }, "built for Qwen3.8 only"));
+  CHECK(throws([] {
+          model::ModelDesc other = model::qwen38();
+          other.architecture = "LlamaForCausalLM";
+          model::tp_card_desc(other, model::TpCrossing::Slices);
+        }, "built for Qwen3.8 only"));
 
   // The binaries the CMake block builds.
   CHECK_EQ(kernels::tp_cross_variant(1, 5120, 20, 2, false, 0), std::string("tp_cross_M1_K5120_G20_S2_X_R0"));

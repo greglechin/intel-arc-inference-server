@@ -589,13 +589,13 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
   const uint pg0p = live0 ? pages[pg0v] : 0u;
 #endif
 #else
-  uint rp[M], rs[M], rb[M];   // attn_v2.cl's BATCH_ROWS build, line for line
+  // attn_v2.cl's BATCH_ROWS build, but every row's words read from the table where used: the owners' row is
+  // sgid-dependent, so no register array of them (an array indexed at run time sits in private memory)
+#define ROWW(m, w) rows[(m) * BROW_WORDS + (w)]
   bool live = false;
-  for (uint m = 0; m < M; ++m) {
-    rp[m] = m < n_act ? rows[m * BROW_WORDS + BROW_POS] : 0u;
-    rs[m] = m < n_act ? rows[m * BROW_WORDS + BROW_SLOT] : 0u;
-    rb[m] = m < n_act ? rows[m * BROW_WORDS + BROW_KVB] : 0u;
-    if (m < n_act && blk * v2_ppw(rp[m] + 1) <= rp[m]) live = true;
+  for (uint m = 0; m < n_act; ++m) {
+    const uint rp = ROWW(m, BROW_POS);
+    if (blk * v2_ppw(rp + 1) <= rp) live = true;
   }
   if (!live) return;
 #endif
@@ -632,12 +632,12 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
     const uint end = pos + mhi;
 #else
   for (uint mlo = 0, mhi = 0; mlo < n_act; mlo = mhi) {
-    const uint s = v2_ppw(rp[mlo] + 1);
+    const uint s = v2_ppw(ROWW(mlo, BROW_POS) + 1);
     mhi = mlo + 1;
-    while (mhi < n_act && rs[mhi] == rs[mlo] && v2_ppw(rp[mhi] + 1) == s) ++mhi;
-    const uint end = rp[mhi - 1] + 1;
+    while (mhi < n_act && ROWW(mhi, BROW_SLOT) == ROWW(mlo, BROW_SLOT) && v2_ppw(ROWW(mhi, BROW_POS) + 1) == s) ++mhi;
+    const uint end = ROWW(mhi - 1, BROW_POS) + 1;
 #ifndef KV_PAGED
-    const size_t r0 = (size_t)rb[mlo] * KV_HEADS;   // the slot's first (position, kv head) row
+    const size_t r0 = (size_t)ROWW(mlo, BROW_KVB) * KV_HEADS;   // the slot's first (position, kv head) row
     __global const char* restrict kv_k = kv_k_all + r0 * HD;
     __global const ushort* restrict k_scale = k_scale_all + r0;
     __global const char* restrict kv_v = kv_v_all + r0 * HD;
@@ -647,7 +647,7 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
     __global const ushort* restrict k_scale = k_scale_all;
     __global const char* restrict kv_v = kv_v_all;
     __global const ushort* restrict v_scale = v_scale_all;
-    const uint pgo = rb[mlo] / KV_PAGED;   // the slot's first page in the table
+    const uint pgo = ROWW(mlo, BROW_KVB) / KV_PAGED;   // the slot's first page in the table
 #endif
 #endif
     const uint bstart = blk * s;
@@ -743,7 +743,7 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
 #ifndef BATCH_ROWS
         const uint bound = pos + m;
 #else
-        const uint bound = rp[m];
+        const uint bound = ROWW(m, BROW_POS);
 #endif
 #if DOT_SLM
         // The shuffle tree's sums (stride 8, 4, 2, 1 into lane 0) in this lane, for position lane.
@@ -1023,7 +1023,7 @@ __kernel void kv8_widen(__global const char* restrict K,
 // KV8_I8S (above): Q is int8 with QS [C][q-heads] fp32 beside it, Kc kv8_widen's int8 rows; each K tile is 8 int8
 // DPAS (32 dims) a row block and key atom into an int32 sum, then times the row's q scale; the rest is the form above.
 // With KV_PAGED the rows are the widened sequence's own and only the scales are read by page (the bf16-score
-// pair too, Ornith's slots; bitwise the paged RPW 8 raw form as the unpaged pair is the unpaged one).
+// pair too; bitwise the paged RPW 8 raw form as the unpaged pair is the unpaged one).
 #if !KV8_RAW || KV8_SPLIT || KT != 64 || RPW != 16 || QREG
 #error "pf_flash_attn_kv8 KV8_PAIR: KV8_RAW, KT 64, RPW 16, no KV8_SPLIT / QREG"
 #endif

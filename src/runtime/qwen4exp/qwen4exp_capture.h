@@ -92,10 +92,13 @@ namespace runtime::qwen4exp {
 enum class ListKind { Decode, Verify, Draft, GdnFlush, Wide, WideCommit };
 struct MtpBinding;
 // A request's rows in a verify over several requests (ListSpec::runs): its buffers (Control, state, KV through its page
-// table, its own verify scratch) and its head's.
+// table, its own verify scratch) and its head's. `rows`: kVerifyRows, or beside the drafter kDfRows - the run's own
+// parts then the 8-row list's wide forms (no ring slot written: its commit list writes them; its indexer rows through
+// its buffers' wide rows, its ids in its Control's wide_cur).
 struct RowRun {
   Qwen4ExpBuffers* b = nullptr;
   const MtpBinding* mtp = nullptr;
+  uint32_t rows = kVerifyRows;
 };
 struct ListSpec {
   ListKind kind = ListKind::Decode;

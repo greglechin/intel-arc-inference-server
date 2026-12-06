@@ -67,7 +67,7 @@
 
 // another model's heads come in as -DFA_Q_HEADS / -DFA_KV_HEADS (the binary
 // is `_Q<q>KV<kv>`, kernels::fa_suffix); unset, the five lines below are Qwen3.8's,
-// token for token. Ornith 16 / 2: GQA 8, so NPR = 8 x M (q, row) pairs per wave and
+// token for token. At 16 / 2: GQA 8, so NPR = 8 x M (q, row) pairs per wave and
 // 8 KB x M of SLM for qpack.
 #ifndef FA_Q_HEADS
 #define Q_HEADS 24
@@ -218,12 +218,13 @@ __kernel void attn_decode_v2(__global const uint* restrict ctrl,
 #else
   // The rows' positions, slots and KV bases; the block is live for a row when it starts at or before the row's
   // position at the row's stride (a group is live iff its last row is).
-  uint rp[M], rs[M], rb[M];
+  // rp is read at constant rows only (the unrolled loops); a row picked at run time (the groups' mlo / mhi) reads the
+  // table itself - a register array indexed at run time sits in private memory (576-1536 B a thread at M = 3..8).
+#define ROWW(m, w) rows[(m) * BROW_WORDS + (w)]
+  uint rp[M];
   bool live = false;
   for (uint m = 0; m < M; ++m) {
-    rp[m] = m < n_act ? rows[m * BROW_WORDS + BROW_POS] : 0u;
-    rs[m] = m < n_act ? rows[m * BROW_WORDS + BROW_SLOT] : 0u;
-    rb[m] = m < n_act ? rows[m * BROW_WORDS + BROW_KVB] : 0u;
+    rp[m] = m < n_act ? ROWW(m, BROW_POS) : 0u;
     if (m < n_act && blk * v2_ppw(rp[m] + 1) <= rp[m]) live = true;
   }
   if (!live) return;
@@ -251,17 +252,17 @@ __kernel void attn_decode_v2(__global const uint* restrict ctrl,
 #else
   for (uint mlo = 0, mhi = 0; mlo < n_act; mlo = mhi) {
     // The group: rows of mlo's slot at mlo's stride (header, BATCH_ROWS); its keys are its slot's [0, end).
-    const uint s = v2_ppw(rp[mlo] + 1);
+    const uint s = v2_ppw(ROWW(mlo, BROW_POS) + 1);
     mhi = mlo + 1;
-    while (mhi < n_act && rs[mhi] == rs[mlo] && v2_ppw(rp[mhi] + 1) == s) ++mhi;
-    const uint end = rp[mhi - 1] + 1;
+    while (mhi < n_act && ROWW(mhi, BROW_SLOT) == ROWW(mlo, BROW_SLOT) && v2_ppw(ROWW(mhi, BROW_POS) + 1) == s) ++mhi;
+    const uint end = ROWW(mhi - 1, BROW_POS) + 1;
 #ifndef KV_PAGED
-    __global const ushort* restrict kv_k = kv_k_all + (size_t)rb[mlo] * KV_HEADS * HD;
-    __global const ushort* restrict kv_v = kv_v_all + (size_t)rb[mlo] * KV_HEADS * HD;
+    __global const ushort* restrict kv_k = kv_k_all + (size_t)ROWW(mlo, BROW_KVB) * KV_HEADS * HD;
+    __global const ushort* restrict kv_v = kv_v_all + (size_t)ROWW(mlo, BROW_KVB) * KV_HEADS * HD;
 #else
     __global const ushort* restrict kv_k = kv_k_all;
     __global const ushort* restrict kv_v = kv_v_all;
-    const uint pgo = rb[mlo] / KV_PAGED;      // the slot's first page in the table
+    const uint pgo = ROWW(mlo, BROW_KVB) / KV_PAGED;   // the slot's first page in the table
 #endif
 #endif
     const uint bstart = blk * s;

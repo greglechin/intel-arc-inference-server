@@ -12,9 +12,8 @@
 // it on any host over a synthetic checkpoint. loader::load uploads what these produce.
 //
 // **a||b's kind is the checkpoint's, like lm_head's** (model/model_desc.h `ab()`). Qwen3.8's
-// exports keep in_proj_a / in_proj_b bf16 (their `dynamic` exclusion rules); the
-// published Ornith int4 checkpoint (`urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ`) quantises
-// them, int4 g64 sym, like every other GDN linear. The loader classifies the first GDN
+// exports keep in_proj_a / in_proj_b bf16 (their `dynamic` exclusion rules); an export that quantises
+// them, int4 g64 sym, like every other GDN linear, loads too. The loader classifies the first GDN
 // layer's in_proj_a by content (LinearSrc::kind_of: `.qweight`, compressed-tensors'
 // `.weight_packed`, or `.weight`) and loads every GDN layer with that row through
 // LinearSrc::classify - the one conversion point, so a compressed-tensors int4 a||b repacks to
@@ -52,7 +51,7 @@ struct Int4Pad {
 const model::FusedLinear& ab_row_for(const model::ModelDesc& d, WKind in_proj_a_kind);
 
 // The output-column map of an int4 fused row over its classified parts: Fuse::Concat or
-// Fuse::Interleave16, then - for a row whose pad_n is set (a||b's 64 -> 128 on Ornith) - the
+// Fuse::Interleave16, then - for a row whose pad_n is set (a||b's 64 -> 128 at 32 v-heads) - the
 // zero columns up to shape.N, built into `pad`. Concat only: an interleaved row is never
 // padded. Throws naming `id` when the parts do not fill the row.
 std::vector<common::ColSource> int4_row_cols(const model::FusedLinear& fl,

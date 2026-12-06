@@ -40,23 +40,13 @@ constexpr uint32_t kTile = 64;   // pf_flash_attn's KT: spans are whole tiles
 constexpr uint32_t kSplitMaxRows = 128;
 constexpr uint32_t kSplitMinPos = 1024;
 constexpr uint32_t kSplitMinSpan = 256;
-// Ornith's 16 / 2 heads (flash_split_test --ornith --time, 10 FA layers, card 0, against the pair form with
-// the gate fused that its walk ran before). Half Qwen3.8's kv-heads, so twice the spans for the same work-groups:
-// n = max(128 / row blocks, 32), within pf_o's room and cut to whole waves of kOrnithWave work-groups (the card holds
-// 128 of these 128-lane 256-GRF work-groups at once - 32 Xe cores x 4): a partial last wave costs a whole one, 64
-// rows at 128k keys 33.8 ms at 24 spans vs 38.8 at the room's 27. 16 rows at 128k keys 130.7 -> 10.5 ms (the shared
-// rule's 32 spans: 11.8), 64 rows 130.7 -> 33.8; a span under 512 keys loses from 64 rows up (64 rows at 8192 keys:
-// 3.47 ms at 256, 2.62 at 512). Chunks to 256 rows split too (6 spans at 256 rows): 157.6 -> 121.6 ms at 128k, 315.4
-// -> 242.2 at 262k, 9.58 -> 8.32 at 8192 keys - but not below 8192 keys (4096: 4.67 -> 4.73).
-constexpr uint32_t kOrnithSplitMaxRows = 256;
-constexpr uint32_t kOrnithWideMinPos = 8192;     // chunks over kSplitMaxRows
-constexpr uint32_t kOrnithMinSpan = 512;         // chunks over 32 rows
-constexpr uint32_t kOrnithWave = 128;
-// Follow-up (flash_split_test --time, 16 FA layers, card 0, bf16): Qwen3.8's 24 / 4 heads at C > 32 take
-// pf_o's room cut to whole waves of kOrnithWave work-groups too - 64 rows at 128k keys 98.6 -> 82.8 ms (16 -> 24
+// The card holds 128 of the split's 256-GRF work-groups at once (32 Xe cores x 4), so a partial last wave costs a
+// whole one (flash_split_test --time, 16 FA layers, card 0, bf16): Qwen3.8's 24 / 4 heads at C > 32 take
+// pf_o's room cut to whole waves of kWave work-groups - 64 rows at 128k keys 98.6 -> 82.8 ms (16 -> 24
 // spans), 128 rows 180.0 -> 166.5 (13 -> 12) and at 64k 92.5 -> 87.4; shallower than kQwenWaveMinPos the old rule
 // stays (8192 keys: 7.1 ms at 16 or 10 spans alike).
 constexpr uint32_t kQwenWaveMinPos = 16384;
+constexpr uint32_t kWave = 128;
 // int8 KV: up to this many rows the split reads the int8 rows in place (no kv8_widen of pos + C rows - the
 // widening alone is ~1 ms a layer at 32k); above it, kv8_widen + the raw split (its tiles convert nothing).
 constexpr uint32_t kSplitInPlaceMaxRows = 64;
@@ -111,25 +101,22 @@ void set_flash_split_for_test(FlashSplit m) { g_split.store(int(m)); }
 
 uint32_t flash_split_span(const model::ModelDesc& d, uint32_t pos, uint32_t C) {
   const FlashSplit mode = flash_split_mode();
-  const bool built = (d.fa_q_heads == 24 && d.fa_kv_heads == 4) || (d.fa_q_heads == 12 && d.fa_kv_heads == 2) ||
-                     (d.fa_q_heads == 16 && d.fa_kv_heads == 2);
-  const bool ornith = d.fa_q_heads == 16 && d.fa_kv_heads == 2;
-  if (mode == FlashSplit::Off || !built || pos < kTile || C > (ornith ? kOrnithSplitMaxRows : kSplitMaxRows)) return 0;
-  if (mode == FlashSplit::Auto && (pos < kSplitMinPos || (C > kSplitMaxRows && pos < kOrnithWideMinPos))) return 0;
+  const bool built = (d.fa_q_heads == 24 && d.fa_kv_heads == 4) || (d.fa_q_heads == 12 && d.fa_kv_heads == 2);
+  if (mode == FlashSplit::Off || !built || pos < kTile || C > kSplitMaxRows) return 0;
+  if (mode == FlashSplit::Auto && pos < kSplitMinPos) return 0;
   // The spans' partials live in pf_o past its `rows` rows: n x c8 x (256 + 2) floats a head, within
   // the smallest chunk cap's (PrefillScratchDims::kCDefault) spare rows.
   const uint32_t c8 = (C + 7u) & ~7u, rows = attn_rows(C, PrefillBackend::L0);
   const uint32_t room = uint32_t(uint64_t(PrefillScratchDims::kCDefault - rows) * kHeadDim / (uint64_t(c8) * (kHeadDim + 2)));
-  uint32_t n = ornith ? std::max(128u / (c8 / 8u), 32u) : std::max(64u / (c8 / 8u), 16u);
-  // Qwen3.8 one card, C > 32 deep in the cache: Ornith's whole-wave cut over pf_o's room (kQwenWaveMinPos).
-  const bool qwen_waves = d.fa_q_heads == 24 && d.fa_kv_heads == 4 && C > 32 && pos >= kQwenWaveMinPos;
-  if (qwen_waves) n = room;
-  if (ornith || qwen_waves) {   // whole waves: n x (row blocks x kv-heads) work-groups
-    n = std::min(n, room);
-    const uint32_t q = kOrnithWave / std::gcd(kOrnithWave, c8 / 8u * d.fa_kv_heads);
+  uint32_t n = std::max(64u / (c8 / 8u), 16u);
+  // Qwen3.8 one card, C > 32 deep in the cache: the whole-wave cut over pf_o's room (kQwenWaveMinPos).
+  if (d.fa_q_heads == 24 && d.fa_kv_heads == 4 && C > 32 && pos >= kQwenWaveMinPos) {
+    // whole waves: n x (row blocks x kv-heads) work-groups
+    n = room;
+    const uint32_t q = kWave / std::gcd(kWave, c8 / 8u * d.fa_kv_heads);
     if (n >= q) n -= n % q;
   }
-  const uint32_t min_span = mode == FlashSplit::On ? kTile : ornith && C > 32 ? kOrnithMinSpan : kSplitMinSpan;
+  const uint32_t min_span = mode == FlashSplit::On ? kTile : kSplitMinSpan;
   uint32_t span = std::max(min_span, ((pos + n - 1) / n + kTile - 1) / kTile * kTile);
   while (flash_split_count(pos, span) > room) span += kTile;
   return flash_split_count(pos, span) > 1 || mode == FlashSplit::On ? span : 0;
@@ -164,9 +151,9 @@ void attn_prep_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C
              PtrArg(s.pf_q.ptr()), PtrArg(nullptr), PtrArg(kv_k), PtrArg(kv_v)});
 }
 
-bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
+void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                 const uint16_t* q, const uint16_t* kv_k, const uint16_t* kv_v,
-                PrefillBackend backend, const float* gate_src, uint16_t* gate_out, const void* pages) {
+                PrefillBackend backend, const void* pages) {
   require(C > 0 && C <= s.chunk_cap(), "C = " + std::to_string(C) + " is outside (0, " + std::to_string(s.chunk_cap()) + "], the scratch's chunk cap");
   // the head counts are the descriptor's (Qwen3.8: 24 q-heads, 4 kv-heads,
   // groups of 6). Row pitches, named so a GemmBatch field says which buffer it
@@ -188,7 +175,7 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
     // composed path's ([24][rows][256], stride rows * 256, rows = pad256(C)), so
     // pf_attn_gate is unchanged. The kernel reads the cache rows [0, pos + C) only and masks
     // past `depth` itself, so neither max_len's padding nor stale cache rows can reach it.
-    // RPW 8, grid (ceil(C / 8), 4, 1); RPW 32 for Ornith below.
+    // RPW 8, grid (ceil(C / 8), 4, 1).
     // The WG size comes from the kernel's reqd_work_group_size (Context::launch).
     const uint32_t rows = attn_rows(C, backend);
     require(s.pf_o.size() >= size_t(q_heads) * rows * kHeadDim * sizeof(float),
@@ -204,73 +191,44 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
         cx.launch(kc(kernels::pf_flash_attn_split_variant(q_heads, kv_heads), "pf_flash_attn"), (C + 7u) / 8u, kv_heads,
                   a.n, {PtrArg(q), PtrArg(kv_k), PtrArg(kv_v), PtrArg(a.part), arg_val(pos), arg_val(C), arg_val(rows),
                         PtrArg(a.ml), arg_val(span)});
-      // Ornith's walk: the merge gates as it folds (bitwise pf_attn_gate on the merged pf_o).
-      if (gate_out && q_heads == 16) {
-        require(gate_src != nullptr, "the fused gate needs qkv_partials");
-        cx.launch(kc(kernels::pf_flash_mergeg_variant(q_heads, kv_heads), "pf_flash_merge"), C, q_heads, 1,
-                  {PtrArg(a.part), PtrArg(a.ml), PtrArg(s.pf_o.ptr()), arg_val(C), arg_val(rows), arg_val(a.n),
-                   PtrArg(gate_src), PtrArg(gate_out)});
-        profile_wait(cx, Phase::kAttnFlash);
-        return true;
-      }
       launch_merge(cx, kc, s, C, rows, a);
       profile_wait(cx, Phase::kAttnFlash);
-      return false;
+      return;
     }
     // The pair form (two sub-groups share 16 rows of a head, kPfFlashPairHeads heads a work-group) on Qwen3.8's 24 / 4
-    // and Ornith's 16 / 2 heads - bitwise the RPW 8 binary, which a paged KV and the TP card's 12 / 2 keep.
-    const bool pair = !pages && ((q_heads == 24 && kv_heads == 4) || (q_heads == 16 && kv_heads == 2));
-    const size_t qkv_n = size_t(2 * q_heads + 2 * kv_heads) * kHeadDim;   // a gate source row (pf_flash_attn's QKV_N)
+    // heads - bitwise the RPW 8 binary, which a paged KV and the TP card's 12 / 2 keep.
+    const bool pair = !pages && q_heads == 24 && kv_heads == 4;
     if (pages) {   // a slot's paged KV
-      require((q_heads == 24 && kv_heads == 4) || (q_heads == 16 && kv_heads == 2) || (q_heads == 12 && kv_heads == 2),
-              "a paged KV (sequence slots) is Qwen3.8's, a tp card's of it or Ornith's: no other paged flash is built");
-      // Ornith's slots gate in the 8-row form's epilogue (bitwise the one-slot walk's pairg).
-      const bool gated = gate_out && q_heads == 16;
-      require(!gated || gate_src != nullptr, "the fused gate needs qkv_partials");
+      require((q_heads == 24 && kv_heads == 4) || (q_heads == 12 && kv_heads == 2),
+              "a paged KV (sequence slots) is Qwen3.8's or a tp card's of it: no other paged flash is built");
       for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // launched as the pair form is (attn_chunk_launches)
         const uint32_t c = std::min(kPairLaunchRows, C - r);
-        if (gated)
-          cx.launch(kc(kernels::kv_paged(kernels::pf_flash_attn_g_variant(q_heads, kv_heads)), "pf_flash_attn"),
-                    (c + 7u) / 8u, kv_heads, 1,
-                    {PtrArg(q + r * q_row), PtrArg(kv_k), PtrArg(kv_v), PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim),
-                     arg_val(pos + r), arg_val(c), arg_val(rows), PtrArg(gate_src + r * qkv_n),
-                     PtrArg(gate_out + r * q_row), PtrArg(pages)});
-        else
-          cx.launch(kc(kernels::kv_paged(kernels::pf_flash_attn_variant(q_heads, kv_heads)), "pf_flash_attn"),
-                    (c + 7u) / 8u, kv_heads, 1,
-                    {PtrArg(q + r * q_row), PtrArg(kv_k), PtrArg(kv_v), PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim),
-                     arg_val(pos + r), arg_val(c), arg_val(rows), PtrArg(pages)});
+        cx.launch(kc(kernels::kv_paged(kernels::pf_flash_attn_variant(q_heads, kv_heads)), "pf_flash_attn"),
+                  (c + 7u) / 8u, kv_heads, 1,
+                  {PtrArg(q + r * q_row), PtrArg(kv_k), PtrArg(kv_v), PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim),
+                   arg_val(pos + r), arg_val(c), arg_val(rows), PtrArg(pages)});
       }
       profile_wait(cx, Phase::kAttnFlash);
-      return gated;
+      return;
     }
     if (!pair) {
       cx.launch(kc(kernels::pf_flash_attn_variant(q_heads, kv_heads), "pf_flash_attn"), (C + 7u) / 8u, kv_heads, 1,
                 {PtrArg(q), PtrArg(kv_k), PtrArg(kv_v), PtrArg(s.pf_o.ptr()), arg_val(pos), arg_val(C),
                  arg_val(rows)});
       profile_wait(cx, Phase::kAttnFlash);
-      return false;
+      return;
     }
     const uint32_t gz = q_heads / kv_heads / kernels::kPfFlashPairHeads;
-    // Phase 3: Ornith's walk passes the gate's source and target; its pair launch then gates in the epilogue (bitwise
-    // pf_attn_gate).
-    const bool gated = gate_out && q_heads == 16;
-    require(!gated || gate_src != nullptr, "the fused gate needs qkv_partials");
     for (uint32_t r = 0; r < C; r += kPairLaunchRows) {
       const uint32_t c = std::min(kPairLaunchRows, C - r);
       const uint32_t gx = (c + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows;
       float* const o = s.pf_o.as<float>() + size_t(r) * kHeadDim;
-      if (gated)
-        cx.launch(kc(kernels::pf_flash_attn_pairg_variant(q_heads, kv_heads), "pf_flash_attn"), gx, kv_heads, gz,
-                  {PtrArg(q + r * q_row), PtrArg(kv_k), PtrArg(kv_v), PtrArg(o), arg_val(pos + r), arg_val(c),
-                   arg_val(rows), PtrArg(gate_src + r * qkv_n), PtrArg(gate_out + r * q_row)});
-      else
-        cx.launch(kc(kernels::pf_flash_attn_pair_variant(q_heads, kv_heads), "pf_flash_attn"), gx, kv_heads, gz,
-                  {PtrArg(q + r * q_row), PtrArg(kv_k), PtrArg(kv_v), PtrArg(o), arg_val(pos + r), arg_val(c),
-                   arg_val(rows)});
+      cx.launch(kc(kernels::pf_flash_attn_pair_variant(q_heads, kv_heads), "pf_flash_attn"), gx, kv_heads, gz,
+                {PtrArg(q + r * q_row), PtrArg(kv_k), PtrArg(kv_v), PtrArg(o), arg_val(pos + r), arg_val(c),
+                 arg_val(rows)});
     }
     profile_wait(cx, Phase::kAttnFlash);
-    return gated;
+    return;
   }
   require(!pages, "a paged KV (sequence slots) prefills through the flash attention only");
   // the depth pads to 256 -- pf_gemm's tile -- and every per-head slot is
@@ -369,7 +327,6 @@ bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
     gemm_l0(cx, kc, pv, P, vj, oj, /*transB=*/false);
     profile_wait(cx, Phase::kAttnPv);
   }
-  return false;
 }
 
 void attn_gate_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, uint32_t rows,
@@ -534,10 +491,8 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
     profile_wait(cx, Phase::kAttnFlash);
     return;
   }
-  // Ornith's 16 / 2 heads take the pair over a slot's paged KV too (its scales by page; bitwise the paged raw
-  // binary); Qwen3.8's slots keep the 8-row raw form.
-  const bool ornith = q_heads == 16 && kv_heads == 2;
-  if (pages && !ornith)
+  // Qwen3.8's slots keep the 8-row raw form.
+  if (pages)
     for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // launched as the pair form is (attn_chunk_launches)
       const uint32_t c = std::min(kPairLaunchRows, C - r);
       cx.launch(kc(variant, "pf_flash_attn_kv8"), (c + 7u) / 8u, kv_heads, 1,
@@ -545,21 +500,15 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
                  PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim), arg_val(pos + r), arg_val(c), arg_val(rows),
                  PtrArg(pages)});
     }
-  else if ((q_heads == 24 && kv_heads == 4) || ornith)   // the pair form (bitwise the raw binary), as attn_chunk's
+  else if (q_heads == 24 && kv_heads == 4)   // the pair form (bitwise the raw binary), as attn_chunk's
     for (uint32_t r = 0; r < C; r += kPairLaunchRows) {   // whole chunks and launched as it: kPairLaunchRows at a time
       const uint32_t c = std::min(kPairLaunchRows, C - r);
       l0::Kernel& kk = kc(pg(kernels::pf_flash_attn_kv8_raw_pair_variant(q_heads, kv_heads)), "pf_flash_attn_kv8");
       const uint32_t gx = (c + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows,
                      gz = q_heads / kv_heads / kernels::kPfFlashPairHeads;
-      if (pages)
-        cx.launch(kk, gx, kv_heads, gz,
-                  {PtrArg(q + size_t(r) * q_heads * kHeadDim), PtrArg(k), PtrArg(kv.ks), PtrArg(v), PtrArg(kv.vs),
-                   PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim), arg_val(pos + r), arg_val(c), arg_val(rows),
-                   PtrArg(pages)});
-      else
-        cx.launch(kk, gx, kv_heads, gz,
-                  {PtrArg(q + size_t(r) * q_heads * kHeadDim), PtrArg(k), PtrArg(kv.ks), PtrArg(v), PtrArg(kv.vs),
-                   PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim), arg_val(pos + r), arg_val(c), arg_val(rows)});
+      cx.launch(kk, gx, kv_heads, gz,
+                {PtrArg(q + size_t(r) * q_heads * kHeadDim), PtrArg(k), PtrArg(kv.ks), PtrArg(v), PtrArg(kv.vs),
+                 PtrArg(s.pf_o.as<float>() + size_t(r) * kHeadDim), arg_val(pos + r), arg_val(c), arg_val(rows)});
     }
   else
     cx.launch(kc(variant, "pf_flash_attn_kv8"),

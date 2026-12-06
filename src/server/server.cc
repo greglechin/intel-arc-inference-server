@@ -71,6 +71,7 @@ constexpr auto kClientPoll = std::chrono::milliseconds(200);
 constexpr const char* kChatRoute = "/v1/chat/completions";
 constexpr const char* kCompletionsRoute = "/v1/completions";
 constexpr const char* kModelsRoute = "/v1/models";
+constexpr const char* kModelRoute = R"(/v1/models/(.+))";   // one model by id (ids may hold a slash)
 constexpr const char* kTokenizeRoute = "/tokenize";
 constexpr const char* kDetokenizeRoute = "/detokenize";
 constexpr const char* kHealthRoute = "/health";
@@ -123,6 +124,7 @@ LoadingListener::LoadingListener(const Options& opts) : impl_(std::make_unique<I
   impl_->svr.Post(kReconfigureRoute, loading);
   impl_->svr.Post(kResetRoute, loading);
   impl_->svr.Get(kModelsRoute, loading);
+  impl_->svr.Get(kModelRoute, loading);
   impl_->svr.Get(kHealthRoute, [](const httplib::Request&, httplib::Response& response) {
     response.status = 503;
     response.set_content(R"({"status":"loading"})", "application/json");
@@ -225,7 +227,19 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
                     handle(request, response, false);
                   });
   impl_->svr.Get(kModelsRoute, [this](const httplib::Request&, httplib::Response& response) {
-    response.set_content(models_body(opts_.served_model, impl_->created), "application/json");
+    const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
+    response.set_content(models_body(opts_.served_model, impl_->created, max_len), "application/json");
+  });
+  impl_->svr.Get(kModelRoute, [this](const httplib::Request& request, httplib::Response& response) {
+    if (request.matches[1] != opts_.served_model) {
+      response.status = 404;
+      response.set_content(error_body("The model '" + std::string(request.matches[1]) + "' does not exist",
+                                      "invalid_request_error"),
+                           "application/json");
+      return;
+    }
+    const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
+    response.set_content(model_body(opts_.served_model, impl_->created, max_len), "application/json");
   });
   impl_->svr.Post(kTokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
     you_make_me_wanna_meow(request, response);   // /tokenize
@@ -1489,8 +1503,19 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
   // serial server reports it.
   std::shared_ptr<BatchedRun> run;
   std::string refused;
+  // received, not yet submitted: an idle pass engine holds a request submitted meanwhile for this one (prompts are
+  // rendered and tokenized one at a time)
+  const auto submit = [&] {
+    Scheduler* const sched = impl_->sched.get();
+    sched->incoming(1);
+    const struct Submitted {
+      Scheduler* s;
+      ~Submitted() { s->incoming(-1); }
+    } submitted{sched};
+    return submit_batched(parsed);
+  };
   try {
-    run = submit_batched(parsed);
+    run = submit();
   } catch (const Busy& error) {
     response.status = 503;
     response.set_content(error_body(error.what(), "server_overloaded"), "application/json");

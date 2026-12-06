@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "loader/moe_layout.h"
+#include "loader/mtp_layout.h"
 #include "runtime/buffer_sizes.h"
 
 namespace runtime {
@@ -40,10 +40,6 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
   // the decode scratch at the deep verify lists' 64 rows only where they can be built.
   p.decode_state = ps.total() - p.kv +
                    DecodeScratchDims::sizes(max_len, desc, DecodeScratchDims::rows(desc, mtp, kv, 1)).total();
-  // the MoE split (both already counted above - model_bytes is the loaded total,
-  // DecodeScratchSizes::moe is in decode_state).
-  p.moe_weights = loader::moe_bytes(desc);
-  p.moe_scratch = moe_scratch_layout(desc).total;
   if (mtp) {
     p.mtp_buffers = MtpDims::sizes(max_len, desc, kv).total();
     // Allocated on the first prefill of an engine with the head (engine_prefill.cc).
@@ -53,12 +49,11 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
 
   if (path.prefill) {
     const PrefillScratchSizes s = PrefillScratchDims::sizes(max_len, desc, path.chunk_cap);
-    // linear_l0 walks the slab for every int4 linear; on l0-int8 a MoE model's mixer linears (
-    // l0_int8_bf16_linear), a dense model's short chunks and the MTP head's bf16 linears do (step_mtp_kv).
+    // linear_l0 walks the slab for every int4 linear; on l0-int8 the short chunks and the MTP head's bf16 linears do
+    // (step_mtp_kv).
     p.prefill_lazy += s.slab;
-    // a MoE model's router / a||b B slabs, made by Engine::prepare_prefill (both backends).
+    // the a||b B slabs, made by Engine::prepare_prefill (both backends).
     p.prefill_lazy += route_slab_bytes(desc, 0, desc.layers);
-    if (path.dense_bf16) p.prefill_lazy += dense_slab_bytes(desc);   // 0 when dense
     if (kv == KvCache::Int8) p.prefill_lazy += s.kv8_raw;
     p.prefill_scratch = s.eager() + p.prefill_lazy;
     // without the MTP head, a prompt pass's ending runs keep their normed head rows (Engine::prefill_runs)
@@ -67,7 +62,6 @@ MemoryPlan plan(const model::ModelDesc& desc, uint32_t max_len, bool mtp, size_t
     // h8 linear's rotated column scales, all before the first chunk.
     if (path.backend == PrefillBackend::L0Int8)
       p.int8 = int8_scratch_sizes(prefill_int8_max_k(desc), path.chunk_cap).total() + int8_scale_bytes(desc);
-    p.moe_prefill = s.moe;   // inside s.eager(), 0 when dense
   }
   // the deferred GDN rows (with either proposer: a drafter's too) and
   // the deep lists' chain scratch - Engine's own (EngineSizes), as the engine allocates them.
@@ -241,14 +235,6 @@ std::string describe(const MemoryPlan& p, size_t device_bytes, size_t reserve_by
   s += buf;
   if (p.mtp) {
     buf = std::format(", MTP {:.3f} GB in decode state", (p.mtp_buffers + p.mtp_hidden + p.deep) / gb);
-    s += buf;
-  }
-  if (p.moe_weights != 0) {
-    buf = std::format(", MoE experts {:.3f} GB in model", p.moe_weights / gb);
-    s += buf;
-  }
-  if (p.moe_prefill != 0) {
-    buf = std::format(", MoE prefill {:.3f} GB in prefill scratch", p.moe_prefill / gb);
     s += buf;
   }
   if (p.prefill_lazy != 0) {

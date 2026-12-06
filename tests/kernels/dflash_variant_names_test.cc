@@ -109,6 +109,7 @@ int main(int argc, char** argv) {
     for (const auto& v : kd::flash_next_draft_variants(int8)) all.insert(v);
   for (const auto& v : kd::flash_next_draft_variants(true, true)) all.insert(v);
   for (const auto& v : kd::qwen4_moe_draft_variants()) all.insert(v);
+  for (const auto& v : kd::qwen4_moe_seqs_variants()) all.insert(v);   // its batched draft (several requests)
   for (bool int4 : {false, true})
     for (const auto& v : kd::inkling_dflash2_variants(int4)) all.insert(v);
   for (const auto& v : kd::inkling_dflash2_seqs_variants()) all.insert(v);

@@ -74,14 +74,12 @@ std::vector<uint32_t> checked_slots(const loader::LoadedModel& m, uint32_t max_l
                              std::to_string(SlotDims::kMaxSeqs));
   if (slots.size() > 1) {
     // The row builds bake one whole-model GDN state and ring of Qwen3.8's shape (src/kernels/CMakeLists.txt,
-    // BR_GDN_QWEN) or Ornith's (BR_GDN_ORNITH), and the paged attention at their heads.
+    // BR_GDN_QWEN), and the paged attention at its heads.
     const model::ModelDesc& d = *m.desc;
-    const bool qwen38 = !d.is_moe() && d.gdn_layers == 48 && d.gdn_k_heads == 16 && d.gdn_v_heads == 48 &&
-                        d.fa_q_heads == 24 && d.fa_kv_heads == 4;
-    const bool ornith = d.is_moe() && d.gdn_layers == 30 && d.gdn_k_heads == 16 && d.gdn_v_heads == 32 &&
-                        d.fa_q_heads == 16 && d.fa_kv_heads == 2;
-    if (!qwen38 && !ornith)
-      throw std::runtime_error("runtime::Engine: sequence slots are built for Qwen3.8 and Ornith; " + d.name +
+    const bool qwen38 = d.gdn_layers == 48 && d.gdn_k_heads == 16 && d.gdn_v_heads == 48 && d.fa_q_heads == 24 &&
+                        d.fa_kv_heads == 4;
+    if (!qwen38)
+      throw std::runtime_error("runtime::Engine: sequence slots are built for Qwen3.8; " + d.name +
                                " serves one sequence");
   }
   return slots;
@@ -146,7 +144,7 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
   }
   setup_slots(lens, pool_pages);
   {
-    // One slot with a proposer on a DEFERRED build's shapes (Ornith's too) - EngineSizes::gdn_pend
+    // One slot with a proposer on a DEFERRED build's shapes - EngineSizes::gdn_pend
     // with the MTP head every slot of several, each its own slice (a lone request's verify lists the one-slot
     // engine's; a row step flushes them first, verify_rows).
     if (es.gdn_pend) {
@@ -159,8 +157,7 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
         s.flush = std::make_unique<CapturedStep>(build_gdn_flush(ctx, model_, buffers_, s.bind));
       }
       if (slots() == 1) seqs_[0].tv.gdn_pend = own_.gdn_pend.get();
-      // several slots' row lists bind the deferred row build over the same pending rows (every shape
-      // with gdn_pend: Qwen3.8's and, Ornith's).
+      // several slots' row lists bind the deferred row build over the same pending rows.
       if (slots() > 1) rows_bind_.pend = own_.gdn_pend->ptr();
     }
   }
@@ -203,18 +200,14 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
   // slot 0 of several has its own paged plain list too (step_ stays the one-slot engine's).
   if (slots() > 1) seqs_[0].plain.push_back(build(ctx, model_, buffers_, nullptr, nullptr, 1, {}, seqs_[0].bind));
   for (uint32_t q = 1; q < slots(); ++q) capture_slot(q);
-  // the 16- and 32-row lists - the MTP head's sequences on Qwen3.8 (and Ornith) with their
+  // the 16- and 32-row lists - the MTP head's sequences on Qwen3.8 with their
   // pending delta-net rows, the int8 head (gemm_sm_i8w's wide rows) and a decode scratch of kMaxWideRows rows,
   // and a drafter's whose batched draft takes that many rows (its rows projection the same).
   const bool wide = slots() > 1 && (mtp_ || (drafter_ && drafter_->draft_rows_max() >= kMaxWideRows)) &&
                     rows_bind_.pend && decode_scratch_.logits.size() >= size_t(kMaxWideRows) * Qwen35::kVocab * 4 &&
                     model_.linears.at({loader::kTopLevel, model::LinearId::LmHead}).kind == model::WeightKind::Int8;
   if (slots() > 1) {
-    // Ornith's 2..8-row lists keep the slot build (every row its state; main's binaries) - its deferred row
-    // build ran the 8-row step at 20.10 ms against 19.32 (4 sequences x K 1, int8 KV, A B A B); only its 16- and
-    // 32-row lists defer.
     BatchRowsBind nb = rows_bind_;
-    if (model_.desc->is_moe()) nb.pend = nullptr;
     // beside the wide lists the 2..8-row lists' attention runs on their DPAS row build too: attn_v2's row build read
     // a run's keys once a row - 8.00 of the 8-row step's 41.15 ms (2 sequences x 4 rows, depth 4096, DFlash).
     if (wide) {
@@ -223,7 +216,7 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
     }
     for (uint32_t M = 2; M <= kMaxRows; ++M) rows_steps_.push_back(build_rows(ctx, model_, buffers_, nb, M));
   }
-  if (wide) build_rows_wide(model_.desc->is_moe());
+  if (wide) build_rows_wide();
   if (slots() > 1 && mtp_)
     for (uint32_t M = 2; M <= std::min(slots(), kMaxDraftRows); ++M)
       draft_rows_steps_.push_back(build_draft_rows(ctx, model_, buffers_, *mtp_, draft_bind_, M));
@@ -235,15 +228,9 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
 
 // --- sequence slots ----------------------------------------------------------------------------------------
 
-void Engine::probe_rows_moe_union(bool on) {
-  if (!rows_wide_[1]) throw std::logic_error("runtime::Engine::probe_rows_moe_union: this engine has no 16- / 32-row lists");
-  build_rows_wide(on);
-}
-
-void Engine::build_rows_wide(bool moe_union) {
+void Engine::build_rows_wide() {
   BatchRowsBind b = rows_bind_;
   b.attn_blocks = kRowsAttnBlocks;
-  b.moe_union = moe_union;
   rows_wide_[0] = std::make_unique<CapturedStep>(build_rows(ctx_, model_, buffers_, b, 16));
   rows_wide_[1] = std::make_unique<CapturedStep>(build_rows(ctx_, model_, buffers_, b, kMaxWideRows));
 }
@@ -509,20 +496,14 @@ void Engine::need_pages(uint32_t slot, uint32_t from, uint32_t upto, const char*
 void Engine::verify_rows(const std::vector<Run>& runs) {
   flush_projection();   // the rows' tap buffer is rewritten below
   RowRuns rr;
-  // The list's width first (below): whether this step's delta-net rows defer (Ornith's narrow lists do not).
-  uint32_t M = 0, k_states = 0;
-  for (const Run& r : runs) {
-    const Seq& s = seqs_.at(r.slot);
-    M += r.k + 1;
-    k_states = std::max(k_states, r.k + 1 > s.states ? 1u : 0u);
-  }
+  // The list's width first (below).
+  uint32_t M = 0;
+  for (const Run& r : runs) M += r.k + 1;
   // an 8-row step stays on its own list at any depth: its attention is the 16-row list's DPAS row build (beside the
-  // wide lists), its linears narrower - 36.3 against 43.0 ms at depth 8000 (2 sequences x 4 rows, DFlash). An Ornith
-  // step with a run past its sequence's states goes to the 16-row list (its narrow lists write every row's state).
-  const bool moe = model_.desc->is_moe();
-  const bool on16 = rows_wide_[0] && (rows_wide_from_ ? M >= rows_wide_from_ : moe && k_states);
+  // wide lists), its linears narrower - 36.3 against 43.0 ms at depth 8000 (2 sequences x 4 rows, DFlash).
+  const bool on16 = rows_wide_[0] && rows_wide_from_ && M >= rows_wide_from_;
   const uint32_t W = M <= kMaxRows && !on16 ? M : M <= 16 ? 16 : kMaxWideRows;
-  const bool defer = rows_bind_.pend && (W > kMaxRows || !moe);
+  const bool defer = rows_bind_.pend != nullptr;
   rows_defer_ = defer;
   M = 0;
   for (const Run& r : runs) {
@@ -722,14 +703,11 @@ void Engine::capture_verify(uint32_t M, const CaptureOptions& opt) {
 }
 
 // the wide list where it is built - one slot with the deferred GDN rows, the bf16 KV cache, the int8 head
-// (gemm_sm_i8w's 16-row build; the bf16 head has none) and Qwen3.8's attention heads (or Ornith's). One list
+// (gemm_sm_i8w's 16-row build; the bf16 head has none) and Qwen3.8's attention heads. One list
 // for every depth: the 16-row attention is DPAS from the first key (runtime/verify_attn.h).
 static_assert(MtpDims::kGdnPendParity == kernels::kGdnPendParityBytes &&
                   MtpDims::kGdnConvXLayer == kernels::kGdnConvXLayerBytes,
               "MtpDims' deep terms are the kernels' pending rows and conv scratch");
-static_assert(MtpDims::kGdnPendParityOrnith == kernels::gdn_pend_parity_bytes(30, 16, 32) &&
-                  MtpDims::kGdnConvXLayerOrnith == kernels::gdn_conv_x_layer_bytes(8192),
-              "MtpDims' Ornith pending rows and conv scratch are the kernels'");
 void Engine::capture_wide(const CaptureOptions& opt) {
   const model::ModelDesc& d = *model_.desc;
   if (!own_.gdn_pend || !wide_lists(model_, kv_cache(), slots())) return;
@@ -739,7 +717,7 @@ void Engine::capture_wide(const CaptureOptions& opt) {
       build_verify(ctx_, model_, buffers_, *mtp_, DecodeScratchDims::kWideM, prof(16), opt, seqs_[0].bind));
   // the 32- and 64-row lists, their chain scratch and the ring copy (allocated once; a recapture reuses them).
   if (!own_.gdn_x) {
-    // the ring copy at the model's conv channels (Qwen3.8 10240, Ornith 8192)
+    // the ring copy at the model's conv channels (Qwen3.8 10240)
     const uint32_t conv = d.gdn_conv_dim();
     const EngineSizes es = EngineDims::sizes(d, kv_cache(), 1, true, false);   // wide_lists: one slot, the head
     own_.gdn_x = std::make_unique<l0::Mem>(ctx_, l0::MemKind::Device, es.gdn_x);
@@ -1169,7 +1147,7 @@ size_t Engine::state_bytes() const {
 }
 
 size_t Engine::kv_bytes(uint32_t n_pos) const {
-  const size_t fa = model_.desc->fa_layers;   // 16 on Qwen3.8, 10 on Ornith
+  const size_t fa = model_.desc->fa_layers;   // 16 on Qwen3.8
   // One position of one layer: the rows, and at int8 their scales.
   return 2 * persist_.kv_lay.pos_bytes() * (fa + (mtp_ ? 1 : 0)) * n_pos;   // K and V
 }

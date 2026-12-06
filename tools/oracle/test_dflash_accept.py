@@ -71,7 +71,7 @@ def _check_batch_equals_reference(d, n_ctx, anchors_pos, label):
 def test_batch_equals_draft_block():
     d2 = T.make(T.v2_dict(window=6))                               # 2 sliding non-causal layers
     w2 = _check_batch_equals_reference(d2, 20, [1, 2, 5, 9, 13, 16], "v2")
-    d1 = T.make(T.v1_dict(window=4, is_causal=None))                # Ornith-like: causal sliding + full
+    d1 = T.make(T.v1_dict(window=4, is_causal=None))                # v1: causal sliding + full
     w1 = _check_batch_equals_reference(d1, 20, [0, 3, 7, 12, 15], "v1")
     print(f"batched drafts == draft_block per anchor (v2, v1 causal+full), K = 1..max; hidden within "
           f"{max(w1, w2):.1e}")

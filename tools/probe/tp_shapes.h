@@ -69,7 +69,6 @@ inline Shapes tp_shapes(const model::ModelDesc& d, uint32_t tp_rank, uint32_t tp
   using model::LinearId;
   need(tp_size >= 1, d, "tp_size must be >= 1");
   need(tp_rank < tp_size, d, "tp_rank " + std::to_string(tp_rank) + " >= tp_size " + std::to_string(tp_size));
-  need(!d.is_moe(), d, "a MoE model is not split this way; dense GDN hybrids only");
   const uint32_t t = tp_size;
   need(d.gdn_k_heads % t == 0 && d.gdn_v_heads % t == 0, d, "GDN heads do not split evenly");
   need(d.fa_q_heads % t == 0 && d.fa_kv_heads % t == 0, d, "FA heads do not split evenly");

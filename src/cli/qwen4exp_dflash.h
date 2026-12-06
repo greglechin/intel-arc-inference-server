@@ -74,7 +74,7 @@ struct Q4Drafter {
     t.vocab_used = m.desc.vocab_used;
     return t;
   }
-  // one card / pp: each request's draft list over its last device's Control
+  // one card / pp: each request's draft list over its last device's Control, and their batched draft
   void attach(runtime::qwen4exp::Qwen4ExpEngine& e, const std::vector<l0::Context*>& ctx, uint32_t max_len) {
     const uint32_t last = e.devices() - 1;
     e.select(0);
@@ -87,9 +87,15 @@ struct Q4Drafter {
       }
       e.select(0);
       d.attach_sessions(*ctx.back(), target(e.model()), more);
+      more.insert(more.begin(), &e.control_block(last));   // the batched draft (beside the row lists)
+      d.attach_rows(*ctx.back(), target(e.model()), more);
     }
   }
-  // tp: each request's layers' list over its card 0 Control, its head's over its card 1 Control
+  // tp: whether the batched draft (and with it the row lists, Qwen4ExpTpEngine::build_rows) serves several requests
+  static bool rows_drafter(const runtime::qwen4exp::Qwen4ExpTpEngine& e) {
+    return e.model().desc.name == "qwen4-35b-a3b";
+  }
+  // tp: each request's layers' list over its card 0 Control, its head's over its card 1 Control, and their batched draft
   void attach(runtime::qwen4exp::Qwen4ExpTpEngine& e, const std::vector<l0::Context*>& ctx, uint32_t max_len) {
     std::vector<const l0::Mem*> layers, heads;
     for (uint32_t r = 0; r < e.seqs(); ++r) {
@@ -99,6 +105,9 @@ struct Q4Drafter {
     }
     e.select(0);
     d.attach_split(*ctx[0], *ctx[1], target(e.model()), layers, heads, max_len);
+    // the batched draft: built for Qwen4-35B-A3B's drafter at a TP card's shapes (dflash_capture.cc's draft_seqs);
+    // Qwen3.8-Flash-Next's requests each draft their own block
+    if (e.seqs() > 1 && rows_drafter(e)) d.attach_split_rows(*ctx[0], *ctx[1], target(e.model()), layers, heads);
   }
 
   std::unique_ptr<loader::DeviceWeight> head;   // tp: card 1's whole int8 head

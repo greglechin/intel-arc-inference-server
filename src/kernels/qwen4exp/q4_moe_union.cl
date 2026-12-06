@@ -308,6 +308,7 @@ inline void tile_dot_dpas(const __global uint* restrict tile, const __global ush
                           uint n, uint g0, uint g1, uint lane, __local const uint* restrict lut,
                           __private float* acc) {
   float8 c0 = (float8)(0.f), c1 = (float8)(0.f);
+#if M <= 5 || (M > 8 && !PL_ROWS)
   for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
     uint wv[8];
     load_tile8(tile, lane, wv);
@@ -337,6 +338,38 @@ inline void tile_dot_dpas(const __global uint* restrict tile, const __global ush
     c0 += s0 * scale;
     c1 += s1 * scale;
   }
+#else
+  // 6..8 rows (and the rows list's 8-row chunks): each k16 step's rows read where the DPAS takes them (a lane's element
+  // d of the 4-wide block read is step d's) - holding all four spilled at 128 GRF a thread (q4m's 896 / 1856 B at 7 /
+  // 8 rows, Flash-Next's 512 / 1408 / 2368 at 6..8); q4m's 8-row block 227 -> 204 us, its tp card's 124 -> 112
+  // (qwen4exp_moe_plan_test --time). At 16 rows this form spilled more and ran slower.
+  for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
+    uint wv[8];
+    load_tile8(tile, lane, wv);
+    const float scale = vload_half(lane, (const __global half*)(tile + 128));
+    float8 s0 = (float8)(0.f), s1 = (float8)(0.f);
+    #pragma unroll
+    for (uint d = 0; d < 4; ++d) {
+      uint p[8];
+      #pragma unroll
+      for (uint i = 0; i < 8; ++i) p[i] = lut[(wv[2 * d + i / 4] >> (8 * (i % 4))) & 255u];
+      const int8 b = as_int8(vload8(0, p));
+      short xa[16];
+      #pragma unroll
+      for (uint r = 0; r < 16; ++r)
+        xa[r] = r < M && r < n ? as_short(intel_sub_group_block_read_us(x + xo[r < M ? r : 0] + g * GROUP + d * SG))
+                               : (short)0;
+      const short8 a = (short8)(xa[0], xa[1], xa[2], xa[3], xa[4], xa[5], xa[6], xa[7]);
+      s0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, s0);
+      if (n > 8) {   // uniform across the sub-group
+        const short8 a1 = (short8)(xa[8], xa[9], xa[10], xa[11], xa[12], xa[13], xa[14], xa[15]);
+        s1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b, s1);
+      }
+    }
+    c0 += s0 * scale;
+    c1 += s1 * scale;
+  }
+#endif
   float cv[16];
   vstore8(c0, 0, cv);
   vstore8(c1, 1, cv);
@@ -794,14 +827,18 @@ __kernel void q4_moe_down(__global const uint* restrict plan, __global const ush
       rs[r] = plan[PL_PAIRS + off + base + min(r, n - 1)];
       xo[r] = rs[r] * INTER;
     }
+    // Three row counts, not tile_dot_rows' nine: its chain kept v, xo and rs in private memory (scratch: 1152-1536 B a
+    // thread at 6..8 rows, 2048 at 16). Rows n..M-1 of the M form repeat the last pair's row and are not stored; a
+    // row's chain is the same at any count, so the partials are bitwise (q4m 16-row block 528 -> 394 us).
     float v[DN_KS][M];
     for (uint q = 0; q < DN_KS; ++q) {   // K slice q: q4_moe_down's sub-group (slot, q) chain
-      const uint g0 = q * (G_DN / DN_KS);
-      if (!shared)
-        tile_dot_rows(Q4_EXPERT_DN(w, e) + ((size_t)n_tile * G_DN + g0) * TILE_U32, h, xo, n, g0, g0 + G_DN / DN_KS,
-                      lane, v[q]);
-      else
-        tile_dot_rows(w_sh + ((size_t)n_tile * G_DN + g0) * TILE_U32, h, xo, n, g0, g0 + G_DN / DN_KS, lane, v[q]);
+      const uint g0 = q * (G_DN / DN_KS), g1 = g0 + G_DN / DN_KS;
+      const __global uint* restrict wt = (shared ? w_sh : Q4_EXPERT_DN(w, e)) + ((size_t)n_tile * G_DN + g0) * TILE_U32;
+      #pragma unroll
+      for (uint r = 0; r < M; ++r) v[q][r] = 0.f;
+      if (n == 1) tile_dot_nr(wt, h, xo, 1, g0, g1, lane, v[q]);
+      else if (n == 2) tile_dot_nr(wt, h, xo, 2, g0, g1, lane, v[q]);
+      else tile_dot_nr(wt, h, xo, M, g0, g1, lane, v[q]);
     }
     for (uint stride = DN_KS / 2; stride > 0; stride >>= 1)   // the K-slice tree, the form above's order
       for (uint k = 0; k < stride; ++k)

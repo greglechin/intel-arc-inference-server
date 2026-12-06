@@ -666,3 +666,176 @@ __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const f
     diag[m * 2 + 1] = all_ties > need ? as_float(T) : as_float(cnt[0]);
   }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// **The deep select in two launches** (decode and verify rows; the prompt pass keeps q4_qsa_select):
+//   q4_qsa_cand(ctrl, scores, stride, cand)                    grid (SEL_G, M), WG SEL_WG
+//   q4_qsa_select_cand(ctrl, scores, stride, cand, list, diag) grid (1, M),     WG SEL_WG
+// One work-group reading a row's n scores ~8 times is the decode cost deep in the cache: 127 us at 131072 positions,
+// 809 us at 1048576 a layer (kernels test --bench-qsa-i4 deep), the card's other cores idle. From n >= SEL_DEEP blocks
+// q4_qsa_cand cuts the row into SEL_G slices [g n / SEL_G, (g + 1) n / SEL_G) (each >= SEL_K blocks) and keeps each
+// slice's SEL_K = TOPB + 1 largest by (score desc, block asc), written in ascending block order: cand [M][SEL_G x
+// SEL_K] keys, then [M][SEL_G x SEL_K] their blocks. q4_qsa_select_cand runs q4_qsa_select's rule over those
+// SEL_G x SEL_K candidates - ascending in block, so "the lowest-index ties" is the same rule - and writes the blocks
+// they name. The same lists and diag: the row's top TOPB by (score desc, block asc) are in the union of the slices' top
+// TOPB, and its (TOPB + 1)th (the diagnostic's 513th, a tie or the largest below T) in the union of their top TOPB + 1.
+// Below SEL_DEEP blocks q4_qsa_cand exits and q4_qsa_select_cand is q4_qsa_select.
+#ifndef SEL_G
+#define SEL_G 16
+#endif
+#define SEL_K (TOPB + 1)
+#define SEL_DEEP (2 * SEL_G * SEL_K)
+#define SEL_CAND_ROW (2 * SEL_G * SEL_K)   // a row's cand words: the keys, then their blocks
+
+// The top-`top` threshold of keys [b0, b1): the `top`-th largest key T and `need`, how many keys equal to T are
+// taken (q4_qsa_select's MSB-first radix select over a range).
+inline void sel_threshold(__global const uint* restrict key, uint b0, uint b1, uint top, __local uint* hist,
+                          __local uint* sh, __local uint* sgt, uint* T, uint* need_out) {
+  const uint lid = get_local_id(0);
+  uint prefix = 0u, mask = 0u, need = top;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (uint d = lid; d < 256; d += SEL_WG) hist[d] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint b = b0 + lid; b < b1; b += SEL_WG) {
+      const uint k = key[b];
+      if ((k & mask) == prefix) atomic_inc(&hist[(k >> shift) & 255u]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint hv = lid < 256 ? hist[255 - lid] : 0u;
+    uint all = 0u;
+    const uint above = sel_scan(hv, sgt, &all);
+    if (lid == 0) {
+      sh[0] = prefix | (255u << shift);
+      sh[1] = need - all;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 256 && above < need && above + hv >= need) {
+      sh[0] = prefix | ((255u - lid) << shift);
+      sh[1] = need - above;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    prefix = sh[0];
+    need = sh[1];
+    mask |= 255u << shift;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  *T = prefix;
+  *need_out = need;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(SEL_WG, 1, 1)))
+__kernel void q4_qsa_cand(__global const uint* restrict ctrl, __global const float* restrict scores, uint stride,
+                          __global uint* restrict cand) {
+  const uint g = get_group_id(0), m = get_group_id(1), lid = get_local_id(0);
+  if (m >= n_rows(ctrl)) return;   // uniform
+  const uint n = (ctrl[CTRL_POS] + m + 1) / BLK;
+  if (n < SEL_DEEP) return;   // uniform: q4_qsa_select_cand reads the scores
+  __global const uint* restrict key = (__global const uint*)(scores + (size_t)m * stride);
+  __local uint hist[256];
+  __local uint sh[4];
+  __local uint sgt[SEL_WG / 16 + 1];
+  const uint s0 = (uint)((ulong)g * n / SEL_G), s1 = (uint)((ulong)(g + 1) * n / SEL_G);
+  uint T = 0u, need = 0u;
+  sel_threshold(key, s0, s1, SEL_K, hist, sh, sgt, &T, &need);
+  // contiguous chunks per lane, the ties before each, the taken keys written ascending
+  const uint chunk = (s1 - s0 + SEL_WG - 1) / SEL_WG;
+  const uint b0 = min(s0 + lid * chunk, s1), b1 = min(b0 + chunk, s1);
+  uint ties = 0u;
+  for (uint b = b0; b < b1; ++b) ties += key[b] == T ? 1u : 0u;
+  uint all_ties = 0u;
+  const uint tie_before = sel_scan(ties, sgt, &all_ties);
+  uint sel = 0u, t_seen = tie_before;
+  for (uint b = b0; b < b1; ++b) {
+    const uint k = key[b];
+    if (k > T) ++sel;
+    else if (k == T && t_seen++ < need) ++sel;
+  }
+  uint n_sel = 0u;
+  uint at = sel_scan(sel, sgt, &n_sel);
+  __global uint* restrict ck = cand + (size_t)m * SEL_CAND_ROW + g * SEL_K;
+  __global uint* restrict cb = ck + SEL_G * SEL_K;
+  t_seen = tie_before;
+  for (uint b = b0; b < b1; ++b) {
+    const uint k = key[b];
+    if (k > T || (k == T && t_seen++ < need)) {
+      ck[at] = k;
+      cb[at] = b;
+      ++at;
+    }
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(SEL_WG, 1, 1)))
+__kernel void q4_qsa_select_cand(__global const uint* restrict ctrl, __global const float* restrict scores, uint stride,
+                                 __global const uint* restrict cand, __global uint* restrict list,
+                                 __global float* restrict diag) {
+  const uint m = get_group_id(1);
+  const uint lid = get_local_id(0);
+  if (m >= n_rows(ctrl)) return;   // uniform
+  const uint p = ctrl[CTRL_POS] + m;
+  const uint n = (p + 1) / BLK;
+  __global uint* restrict row = list + (size_t)m * LIST_ROW;
+  if (n <= TOPB) {   // every visible position: the identity list
+    for (uint q = lid; q <= p; q += SEL_WG) row[q] = q;
+    if (lid == 0) {
+      row[COUNT_W] = p + 1;
+      diag[m * 2] = INFINITY;
+      diag[m * 2 + 1] = -INFINITY;
+    }
+    return;
+  }
+  const bool deep = n >= SEL_DEEP;   // uniform
+  __global const uint* restrict key =
+      deep ? cand + (size_t)m * SEL_CAND_ROW : (__global const uint*)(scores + (size_t)m * stride);
+  __global const uint* restrict blk = cand + (size_t)m * SEL_CAND_ROW + SEL_G * SEL_K;   // deep only
+  const uint nk = deep ? SEL_G * SEL_K : n;
+  __local uint hist[256];
+  __local uint sh[4];
+  __local uint cnt[SEL_WG];
+  __local uint sgt[SEL_WG / 16 + 1];
+  uint T = 0u, need = 0u;
+  sel_threshold(key, 0u, nk, TOPB, hist, sh, sgt, &T, &need);
+  const uint chunk = (nk + SEL_WG - 1) / SEL_WG;
+  const uint b0 = min(lid * chunk, nk), b1 = min(b0 + chunk, nk);
+  uint ties = 0u;
+  for (uint b = b0; b < b1; ++b) ties += key[b] == T ? 1u : 0u;
+  uint all_ties = 0u;
+  const uint tie_before = sel_scan(ties, sgt, &all_ties);
+  uint sel = 0u, t_seen = tie_before;
+  for (uint b = b0; b < b1; ++b) {
+    const uint k = key[b];
+    if (k > T) ++sel;
+    else if (k == T && t_seen++ < need) ++sel;
+  }
+  uint n_sel = 0u;
+  uint at = sel_scan(sel, sgt, &n_sel) * BLK;
+  t_seen = tie_before;
+  for (uint b = b0; b < b1; ++b) {
+    const uint k = key[b];
+    if (k > T || (k == T && t_seen++ < need)) {
+      const uint bb = deep ? blk[b] : b;
+      for (uint j = 0; j < BLK; ++j) row[at + j] = bb * BLK + j;
+      at += BLK;
+    }
+  }
+  const uint tail0 = n * BLK, ntail = p + 1 - tail0;
+  if (lid < ntail) row[TOPB * BLK + lid] = tail0 + lid;
+  uint below = 0u;
+  for (uint b = lid; b < nk; b += SEL_WG) {
+    const uint k = key[b];
+    if (k < T) below = max(below, k);
+  }
+  cnt[lid] = below;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint s = SEL_WG / 2; s > 0; s >>= 1) {
+    if (lid < s) cnt[lid] = max(cnt[lid], cnt[lid + s]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (lid == 0) {
+    row[COUNT_W] = TOPB * BLK + ntail;
+    diag[m * 2] = as_float(T);
+    diag[m * 2 + 1] = all_ties > need ? as_float(T) : as_float(cnt[0]);
+  }
+}

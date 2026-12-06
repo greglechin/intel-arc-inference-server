@@ -68,7 +68,8 @@ CapturedStep build_dflash_draft(l0::Context& ctx, const loader::DFlashWeights& w
 // 2-bit candidate head, its head at the kSeqsRows - 1 rows past row 0; the scratch sized for it, DFlashBuffers::draft_rows).
 CapturedStep build_dflash_draft_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                      DFlashBuffers& b, const std::vector<const void*>& controls,
-                                     const CaptureOptions& opt = {}, uint32_t rows = kernels::dflash::kM);
+                                     const CaptureOptions& opt = {}, uint32_t rows = kernels::dflash::kM,
+                                     uint32_t z0 = 0);
 // the rows projection: build_dflash_project's walk over DFlashBuffers::rows_taps (the row lists' taps), its
 // ring store in the SEQS form - each row of DFlashBuffers::proj_seqs' slots committed into that slot's session ring.
 // `rows`: kM, or kSeqsRows (the int4 drafter's) - the row steps' rows it projects.
@@ -105,6 +106,15 @@ CapturedStep build_dflash_draft_layers(l0::Context& ctx, const loader::DFlashWei
 CapturedStep build_dflash_draft_head(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                      DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,
                                      uint32_t session = 0, const CaptureOptions& opt = {});
+// the split draft's batched form (several requests: their blocks in the row table, DFlashBuffers::seqs): the layers'
+// list over the slots' Controls on the layers' card, the head's over theirs on the head's card. `z0`: the first session
+// (past kSeqs sessions a list a group of kSeqs: block z is session z0 + z)
+CapturedStep build_dflash_draft_layers_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                            DFlashBuffers& b, const std::vector<const void*>& controls,
+                                            const DFlashHeadSide& hs, const CaptureOptions& opt = {}, uint32_t z0 = 0);
+CapturedStep build_dflash_draft_head_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                          DFlashBuffers& b, const std::vector<const void*>& controls,
+                                          const DFlashHeadSide& hs, const CaptureOptions& opt = {}, uint32_t z0 = 0);
 
 // a `--parallel tp` card's half of the drafter (runtime::dflash::TpDFlashDrafter; `w` loaded with
 // load_drafter's tp_rank, `b` at its descriptor with host candidates, `t` the card's target: the whole embedding, its

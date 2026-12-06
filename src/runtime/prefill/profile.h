@@ -55,7 +55,7 @@ enum class Phase : uint32_t {
   kAttnGate,    // pf_attn_gate
   kAttnFlash,   // pf_flash_attn, in place of QK^T + softmax + PV
   kHead,        // step_head: final norm, lm_head, both argmax stages
-  // a MoE layer's FFN on the prefill path (runtime/prefill/moe.cc).
+  // a MoE layer's FFN on the prefill path (Qwen3.8-Flash-Next, Qwen4-35B-A3B, Kolibri-1).
   kMoeRoute,    // the router || shared-gate GEMV over the chunk + moe_route
   kMoeSort,     // pf_moe_sort_mw: histogram, prefix, scatter, tile table
   kMoeGather,   // pf_moe_gather (bf16) / pf_moe_gather_i8g (+ the W4A8 quantiser)

@@ -341,7 +341,7 @@ BufHashes buf_hashes(Ctx& c) {
   add("resid", &b.resid), add("x", &b.x), add("partials", &b.partials), add("ab_out", &b.ab_out);
   add("norm_sumsq", &b.norm_sumsq), add("gdn_o", &b.gdn_o), add("attn_q", &b.attn_q), add("attn_gate", &b.attn_gate);
   add("attn_part", &b.attn_part), add("attn_out", &b.attn_out), add("logits", &b.logits);
-  add("argmax_part", &b.argmax_part), add("moe", b.moe);
+  add("argmax_part", &b.argmax_part);
   if (runtime::MtpBuffers* m = c.e.mtp_buffers()) {
     add("mtp.hctl", &m->hctl), add("mtp.gdn_spec", &m->gdn_spec), add("mtp.kv_k", &m->kv_k), add("mtp.kv_v", &m->kv_v);
     add("mtp.hh", &m->hh), add("mtp.dh", &m->dh), add("mtp.logits", &m->logits);
@@ -353,7 +353,7 @@ BufHashes buf_hashes(Ctx& c) {
 void zero_scratch(Ctx& c) {
   runtime::DecodeBuffers& b = c.e.buffers();
   for (l0::Mem* m : {&b.resid, &b.x, &b.partials, &b.ab_out, &b.norm_sumsq, &b.gdn_o, &b.attn_q, &b.attn_gate,
-                     &b.attn_part, &b.attn_out, &b.logits, &b.argmax_part, b.moe})
+                     &b.attn_part, &b.attn_out, &b.logits, &b.argmax_part})
     if (m && m->size()) c.imm.fill(m->ptr(), 0u, m->size());
   if (runtime::MtpBuffers* m = c.e.mtp_buffers()) {
     const size_t row = size_t(c.e.model().desc->hidden) * 2;
@@ -453,8 +453,7 @@ bool w_deep(Ctx& c, const Snap& s0, uint32_t W) {
     const auto to_j = [&](bool deep_arm) {   // pos = S0 + j + 1, the pending id g[j + 1]
       if (deep_arm) {
         deep(K);
-        // g[j + 1], as the 16-row arm commits: row j's own argmax is the 16-row list's (a), and on Ornith that may
-        // differ from the plain step's at a near-tie (W16 rows are judged, not bitwise, against plain steps there)
+        // g[j + 1], as the 16-row arm commits: row j's own argmax is the 16-row list's (a)
         c.e.commit(j, g[j + 1]);
         return;
       }
@@ -469,7 +468,7 @@ bool w_deep(Ctx& c, const Snap& s0, uint32_t W) {
     // What a snapshot carries that the session reads again: the GDN state, the conv ring's window (the 3 positions
     // before pos; a deep commit copies only those of its rows 16.. into the ring, so older slots may hold other
     // rows than plain steps leave - never read) and the head's hidden row.
-    const model::ModelDesc& md = *c.e.model().desc;   // Ornith's widths too
+    const model::ModelDesc& md = *c.e.model().desc;
     const size_t ring_row = size_t(md.gdn_conv_dim()) * 2, layers = md.gdn_layers;
     // the KV rows [0, pos) too, and each half's ids on its own line's verdict
     struct Probe {
@@ -641,8 +640,7 @@ int main(int argc, char** argv) {
 
   // Sizes with the head: +hh0 in the state, a 17th KV layer.
   // Qwen3.8: 166723584 + 10240 and 134217728 / 16 x 17 (the gdn_state + conv ring of
-  // 48 GDN layers; 2048 positions of 16 FA layers' K and V). At the loaded model's widths (Ornith's wide and
-  // deep lists run here too).
+  // 48 GDN layers; 2048 positions of 16 FA layers' K and V), at the loaded model's widths.
   CHECK_EQ(e.state_bytes(), kGdnBytes + gdn_layers * 32 * md.gdn_conv_dim() * 2 + md.hidden * 2);   // the ring 32 deep
   // kv heads x 256 x 2 B per layer and position at bf16, kv heads x (256 + 2) B at int8.
   CHECK_EQ(e.kv_bytes(2048), size_t(2048) * 2 * (fa_layers + 1) * md.fa_kv_heads *

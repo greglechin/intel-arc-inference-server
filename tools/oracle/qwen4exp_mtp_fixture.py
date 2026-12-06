@@ -14,7 +14,7 @@ pre-mixer H and the previous step's argmax, attending step 0's selection (the ru
 the engine runs after one prefilled id with R_0 replaced (Qwen4ExpEngine::write_mtp_R) and draft(3).
 
 The head is the ENGINE's: its routed experts are the checkpoint's bf16 experts RTN-quantised to int4 g64 at load
-(loader::rtn_int4_g64, rule) - here quantised and dequantised the same way (ornith_ref.rtn_int4_g64's
+(loader::rtn_int4_g64, rule) - here quantised and dequantised the same way (the
 formula: per output row and 64-group, s16 = f16(2 amax / 15), q = clamp(rint(w / s16) + 8, 0, 15)); its dense and
 shared arms stay bf16 (loader::q4_mtp_desc).
 

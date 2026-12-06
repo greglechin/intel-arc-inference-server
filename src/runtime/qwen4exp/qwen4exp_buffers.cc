@@ -151,9 +151,31 @@ size_t Qwen4ExpBuffers::bytes(gs::Group g) const {
   return gs::buffer_bytes<l0::Mem, PersistentSizes, ScratchSizes, VerifySizes>(*this, g);
 }
 
-void Qwen4ExpBuffers::zero(l0::CmdList& imm) {
-  gs::zero<l0::Mem, PersistentSizes, ScratchSizes, VerifySizes>(*this,
-                                                                [&](l0::Mem& m) { imm.fill(m.ptr(), 0u, m.size()); });
+namespace {
+// rows [0, end) of a K half and its V half (`all` rows a half, `row` bytes a row), whole words (as zero_rows)
+void zero_kv_rows(l0::CmdList& imm, void* k, size_t row, size_t all, uint32_t end) {
+  if (row == 0 || end == 0) return;
+  const size_t bytes = (end * row + 3) / 4 * 4;
+  imm.fill(k, 0u, bytes);
+  imm.fill(static_cast<uint8_t*>(k) + all * row, 0u, bytes);
+}
+}  // namespace
+
+void Qwen4ExpBuffers::zero(l0::CmdList& imm, uint32_t kv_end) {
+  // a reset after a short request: the KV is max_len rows (5.3 GB at 262,144 with the bf16 cache), its written rows
+  // a few thousand
+  const bool rows = !pool && kv_end < max_len;
+  gs::zero<l0::Mem, PersistentSizes, ScratchSizes, VerifySizes>(*this, [&](l0::Mem& m) {
+    if (!rows || (&m != &kv && &m != &kv_scale && &m != &idx_keys)) imm.fill(m.ptr(), 0u, m.size());
+  });
+  if (!rows) return;
+  const uint32_t nb = (kv_end + desc.idx_compress - 1) / desc.idx_compress;
+  for (uint32_t l = placement.first(device); l < placement.end(device); ++l) {
+    if (!desc.is_qsa(l)) continue;
+    zero_kv_rows(imm, k_layer(l), kv_row_bytes(desc), max_len, kv_end);
+    zero_kv_rows(imm, k_scale_layer(l), kv_scale_row_bytes(desc), max_len, kv_end);
+    imm.fill(idx_keys_layer(l), 0u, size_t(nb) * idx_key_slot_bytes(desc));
+  }
 }
 
 const l0::Mem* snap_mem(const Qwen4ExpBuffers& b, const Qwen4ExpMtpBuffers* mtp, SnapTensor t) {
@@ -202,8 +224,15 @@ size_t Qwen4ExpMtpBuffers::bytes() const {
 }
 size_t Qwen4ExpMtpBuffers::bytes(gs::Group g) const { return gs::buffer_bytes<l0::Mem, MtpSizes>(*this, g); }
 
-void Qwen4ExpMtpBuffers::zero(l0::CmdList& imm) {
-  gs::zero<l0::Mem, MtpSizes>(*this, [&](l0::Mem& m) { imm.fill(m.ptr(), 0u, m.size()); });
+void Qwen4ExpMtpBuffers::zero(l0::CmdList& imm, uint32_t kv_end) {
+  const bool rows = !pool && kv_end < max_len;
+  gs::zero<l0::Mem, MtpSizes>(*this, [&](l0::Mem& m) {
+    if (!rows || (&m != &kv && &m != &kv_scale && &m != &idx_keys)) imm.fill(m.ptr(), 0u, m.size());
+  });
+  if (!rows) return;
+  zero_kv_rows(imm, kv.ptr(), kv_row_bytes(desc), max_len, kv_end);
+  zero_kv_rows(imm, kv_scale.ptr(), kv_scale_row_bytes(desc), max_len, kv_end);
+  imm.fill(idx_keys.ptr(), 0u, size_t((kv_end + desc.idx_compress - 1) / desc.idx_compress) * idx_key_slot_bytes(desc));
 }
 
 // --- the KV page pool (several requests) ---------------------------------------------------------------------

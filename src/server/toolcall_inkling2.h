@@ -21,7 +21,7 @@
 //     arguments are repaired (server::escape_raw_controls), and an argument the tool's schema types as a string but
 //     written as another JSON value becomes its JSON text (server::parse_json_call's rules). A body that is not such
 //     a call is content: NAME, the marker and the body verbatim;
-//   - the drift the model shows (basalt's reading): text outside any block is content as it is; a header followed by
+//   - the drift the model shows: text outside any block is content as it is; a header followed by
 //     another marker (not one of the above) opens a content block holding that marker; a NAME closed by
 //     <|end_message|> with no call marker is content; a stray <|content_model_end_sampling|> between blocks is
 //     dropped;

@@ -10,15 +10,13 @@
 //      hh rows and the row lists' (MtpDims::hh_rows), SlotDims' control blocks and the page table - and its total to
 //      the printed precision. Int8 prefill's raw widening scratch is at the cap in both (3j: one sequence prefills
 //      at a time, so the engine sizes it at PrefillScratch::kv8_len; 3e had it at the pool's positions);
-//   3. the pool (plan_pool, pool_that_fits): check_pool's comment;
-//   4. Ornith's pool: check_ornith's comment.
+//   3. the pool (plan_pool, pool_that_fits): check_pool's comment.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
 #include "check.h"
-#include "loader/moe_layout.h"
 #include "model/model_desc.h"
 #include "model/qwen35.h"
 #include "runtime/batch_rows.h"
@@ -32,9 +30,6 @@ using runtime::KvCache;
 constexpr size_t kLmBf16 = 2542796800ull, kLmInt8 = 1271398400ull + 993280ull;
 constexpr size_t kQwenInt8Weights = 18086971392ull - 4194304ull - kLmBf16 + kLmInt8;   // 16,812,371,968
 constexpr size_t kMtpWeights = 424673280ull * 2 + 5ull * 5120 * 4 + 2048;               // 849,451,008
-// memory_plan_test.cc's Ornith with the int8 head (the int4 checkpoint's a||b), the MTP head apart.
-constexpr size_t kOrnithInt8Weights = 30ull * 18637312 + 10ull * 14501888 + 40ull * 430604288 +
-                                      1017118720ull + 509552640ull + 8192;   // 19,454,989,312
 constexpr size_t kDevice = 32530000000ull;
 constexpr size_t kReserve = size_t(runtime::kDefaultReserveGb * 1e9);
 constexpr double kGB = 1e9;
@@ -155,38 +150,12 @@ void check_pool() {
   CHECK_EQ(capped.cap, 32768u);
   CHECK_EQ(capped.pages, 2u * 16);
 }
-// Ornith's pool - bf16 KV, MTP (its MoE head). A further sequence's state: its four GDN states
-// and its conv ring; the pools at 2..4 requests are printed (the startup lines' numbers).
-void check_ornith() {
-  const model::ModelDesc& o = model::ornith();
-  const size_t w = kOrnithInt8Weights + loader::mtp_head_bytes(o);
-  constexpr uint32_t kTrained = 262144, P = runtime::kKvPage;
-  // A further sequence: its four GDN states (30 x 32 x 128 x 128 fp32 each) and its conv ring (30 x 32 x 8192 bf16).
-  const runtime::PoolShape four{4, 256, kTrained};
-  const runtime::MemoryPlan p = runtime::plan_pool(o, four, true, w, {}, KvCache::Bf16);
-  const runtime::SlotSizes ss = runtime::SlotDims::sizes(o, 4, true, runtime::pool_table_pages(four));
-  CHECK_EQ(ss.rings, size_t{3} * 15728640);
-  CHECK_EQ(runtime::MtpDims::sizes(p.max_len, o, KvCache::Bf16, runtime::MtpDims::kSlots, 4).gdn_spec -
-               runtime::MtpDims::sizes(p.max_len, o, KvCache::Bf16).gdn_spec,
-           size_t{3} * 4 * 62914560);
-  std::printf("Ornith 4 up to 262144 in 524288 positions, MTP: %s\n", runtime::describe(p, kDevice, kReserve).c_str());
-  std::printf("| Ornith --max-num-seqs | pool (MTP, bf16, --max-len auto) | one request up to | total GB |\n");
-  for (uint32_t seqs = 2; seqs <= runtime::SlotDims::kMaxSeqs; ++seqs) {
-    const runtime::PoolShape ps = runtime::pool_that_fits(o, seqs, true, w, kDevice, kReserve, kTrained, {}, KvCache::Bf16);
-    CHECK(ps.pages != 0 && ps.cap == std::min<uint32_t>(ps.pages * P, kTrained));
-    const runtime::MemoryPlan pp = runtime::plan_pool(o, ps, true, w, {}, KvCache::Bf16);
-    CHECK(pp.total() + kReserve <= kDevice);
-    std::printf("| %u | %u pages of %u = %llu positions | %u | %.3f |\n", seqs, ps.pages, P,
-                static_cast<unsigned long long>(ps.positions()), ps.cap, pp.total() / kGB);
-  }
-}
 }  // namespace
 
 int main() {
   check_one_sequence();
   check_decided_layout();
   check_pool();
-  check_ornith();
   std::printf("pool_plan_test OK\n");
   return 0;
 }

@@ -166,6 +166,25 @@ class TapDrafter : public TapSink {
     uint64_t seed = 0;
   };
   virtual void draft_rows(Engine& e, const std::vector<DraftRun>& runs) = 0;
+  // the same beside a target that is not runtime::Engine (Qwen4ExpEngine's requests, after attach_rows): `at(slot)`
+  // gives a run's request's pos, its positions and its pending id, `replay` runs the list (its Controls pushed before,
+  // pulled after).
+  struct SlotAt {
+    uint32_t pos = 0, len = 0, anchor = 0;
+  };
+  virtual void draft_rows_with(const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
+                               const std::function<void(l0::CmdList&)>& replay) {
+    (void)runs, (void)at, (void)replay;
+    throw std::logic_error("runtime::TapDrafter: this drafter has no batched draft beside this target");
+  }
+  // the same split over two cards (split(), after attach_split_rows): `layers` runs the layers' list, then `head` the
+  // head's, each waiting for it
+  virtual void draft_rows_with(const std::vector<DraftRun>& runs, const std::function<SlotAt(uint32_t)>& at,
+                               const std::function<void(l0::CmdList&)>& layers,
+                               const std::function<void(l0::CmdList&)>& head) {
+    (void)runs, (void)at, (void)layers, (void)head;
+    throw std::logic_error("runtime::TapDrafter: this drafter has no split batched draft");
+  }
   virtual uint32_t draft_rows_max() const = 0;
   virtual const dflash::DFlashDraftOut& readback(uint32_t slot) = 0;
 };

@@ -4,9 +4,8 @@
     python3 tools/toolcall/test_oracle_batched.py [test_name ...]     (b70-oracle: torch,
                                                                       transformers 5.24, g++ / ninja)
 
-Tiny random checkpoints in each reference's real format - Ornith (Qwen3.5-MoE, int4 GPTQ, layer-
-streamed, experts on demand: tools/oracle/test_ornith_ref.py's) and Kolibri-1 (bf16, sliding + full layers: test_kolibri_ref.py's) -
-are loaded through oracle_generate.moe_runner exactly as the A4 run loads the real ones. Five
+A tiny random checkpoint in the reference's real format - Kolibri-1 (bf16, sliding + full layers:
+test_kolibri_ref.py's) - is loaded through oracle_generate.moe_runner exactly as the A4 run loads the real one. Five
 ragged prompts (1..17 ids), a different new-id cap per prompt, and an EOS set picked from the
 free-running continuations so that the sequences stop at different points (by EOS at different
 lengths, and by their caps). The sequential path (runner.generate, one scenario at a time) is the
@@ -16,10 +15,10 @@ ids AND every logits row the greedy loop read, torch.equal. The streamed weight 
 generated id are counted both ways (what batching saves).
 
 test_qwen4exp does the same on a tiny Qwen3.8-Flash-Next in our export's form (int4 g64 experts and
-dense rows, 3 GDN layers and a QSA layer, the PLE in bf16): qwen4exp_ref.py and Ornith's layer_major both need transformers 5.24 (each refuses another); test_qwen4exp says
+dense rows, 3 GDN layers and a QSA layer, the PLE in bf16): qwen4exp_ref.py needs transformers 5.24 (it refuses another); test_qwen4exp says
 SKIP under another version.
 
-test_cli_resume runs oracle_generate.py's main on a tiny Ornith set: --batch 1 into one directory,
+test_cli_resume runs oracle_generate.py's main on a tiny Kolibri-1 set: --batch 1 into one directory,
 --batch 3 into another with one scenario already present (skipped, untouched), the .ids / .txt
 files equal; and --batch auto prints the memory plan.
 """
@@ -49,7 +48,6 @@ def _load(path: str, name: str):
     return mod
 
 
-TO = _load(os.path.join(ORACLE, "test_ornith_ref.py"), "tb_test_ornith_ref")
 TL = _load(os.path.join(ORACLE, "test_kolibri_ref.py"), "tb_test_kolibri_ref")
 
 LENS = [9, 3, 17, 1, 12]
@@ -58,11 +56,6 @@ CAPS = [7, 10, 5, 8, 12]
 
 # --------------------------------------------------------------------------------------------
 # the tiny checkpoints
-
-def ornith_snapshot(tmp: str):
-    TO.make_checkpoint(tmp, seed=3)
-    return "qwen3_5_moe", 512
-
 
 def kolibri_snapshot(tmp: str):
     d, c, sd = TL.tiny(seed=22)
@@ -82,7 +75,7 @@ class SkipTiny(Exception):
     pass
 
 
-SNAPSHOTS = {"ornith": ornith_snapshot, "kolibri": kolibri_snapshot, "qwen4exp": qwen4exp_snapshot}
+SNAPSHOTS = {"kolibri": kolibri_snapshot, "qwen4exp": qwen4exp_snapshot}
 
 
 # --------------------------------------------------------------------------------------------
@@ -136,7 +129,7 @@ class Counter:
 
     def __init__(self, runner, mtype: str):
         self.layers = self.experts = 0
-        if mtype == "qwen3_5_moe" or mtype in OG.Q4_TYPES:
+        if mtype in OG.Q4_TYPES:
             pf = runner.pf
             orig = pf.layer_sd
 
@@ -227,10 +220,6 @@ def check(model: str) -> None:
                   f"{k1[0] - k0[0]} layer loads, {k1[1] - k0[1]} expert dequants")
 
 
-def test_ornith():
-    check("ornith")
-
-
 def test_kolibri():
     check("kolibri")
 
@@ -285,7 +274,7 @@ def test_cli_resume():
     with tempfile.TemporaryDirectory() as tmp:
         snap = os.path.join(tmp, "snap")
         os.makedirs(snap)
-        mtype, vocab = ornith_snapshot(snap)
+        mtype, vocab = kolibri_snapshot(snap)
         write_tokenizer(os.path.join(snap, "tokenizer.json"), vocab)
         prompts = prompts_for(vocab, seed=6)
         # EOS from a free run, so that the CLI's sequences stop at different points too
@@ -330,26 +319,7 @@ def test_cli_resume():
               f"prompts {lens}\n    {plan}")
 
 
-def test_plan_real_configs():
-    """The memory plan on a real config (Ornith's text config as published): the per-sequence and base
-    terms in the expected range, auto within the cap."""
-    lens = [960, 1036, 2998, 2200, 2737, 2899, 1144, 2905, 2748, 2816]
-    ornith = {"text_config": dict(num_hidden_layers=40, hidden_size=2048, vocab_size=248320, full_attention_interval=4,
-                                  linear_num_key_heads=16, linear_key_head_dim=128, linear_num_value_heads=32,
-                                  linear_value_head_dim=128, linear_conv_kernel_dim=4, num_experts=256,
-                                  moe_intermediate_size=512, shared_expert_intermediate_size=512,
-                                  num_attention_heads=16, num_key_value_heads=2, head_dim=256)}
-    for cap in (28, 60):
-        p = OG.batch_plan("qwen3_5_moe", ornith, lens, 192, cap * OG.GiB, "auto", "auto")
-        print(f"  Ornith at {cap} GiB: {p['text']}")
-    mo = OG.mem_model("qwen3_5_moe", ornith)
-    per = mo["per_seq"](3190)
-    assert 0.1 * OG.GiB < per < 0.2 * OG.GiB, per / OG.GiB          # 63 MiB GDN state + 10 layers' bf16 KV
-    assert 2.5 * OG.GiB < sum(mo["dense"]) < 3.5 * OG.GiB              # ~2.8 GB a step re-dequantises
-    assert abs(mo["experts"][0] - 1.61e9) < 0.01e9                     # 1.61 GB per layer (ornith_ref.py)
-
-
-TESTS = [test_plan_real_configs, test_ornith, test_kolibri, test_cli_resume, test_qwen4exp]
+TESTS = [test_kolibri, test_cli_resume, test_qwen4exp]
 
 
 def main() -> None:

@@ -101,8 +101,10 @@ struct Qwen4ExpBuffers {
   size_t diag_off(uint32_t qsa_index) const { return diag_at_r(qsa_index, rows); }
   // The allocated bytes of the buffers in gpu_state group g (memory_line's kv, decode state's state / scratch).
   size_t bytes(gs::Group g) const;
-  // Every zero_on_reset buffer (control, then n_active = 1 is the caller's; the KV, keys, tails, GDN state, rings).
-  void zero(l0::CmdList& imm);
+  // Every zero_on_reset buffer (control, then n_active = 1 is the caller's; the KV, keys, tails, GDN state, rings);
+  // the KV, its scales and the indexer keys at the positions [0, kv_end) only (above them still zero), whole from
+  // max_len on.
+  void zero(l0::CmdList& imm, uint32_t kv_end);
   // Several requests: what an idle request's buffers lend to the expert tier (Q4LendState::add_request), largest first -
   // its GDN state and conv rings, the verify's pending GDN rows and the decode scratch's working rows; not its Control,
   // routes, logits, selection rows, PLE ids or hash constants (read after a step, or written once at construction).
@@ -138,7 +140,8 @@ struct Qwen4ExpMtpBuffers {
   void* hh_row(uint32_t r) const { return static_cast<uint8_t*>(hh.ptr()) + size_t(r) * desc.hc_n() * 2; }
   size_t bytes() const;
   size_t bytes(gs::Group g) const;
-  void zero(l0::CmdList& imm);   // every zero_on_reset buffer: the head's Control, KV, keys, tail, R rows
+  void zero(l0::CmdList& imm, uint32_t kv_end);   // every zero_on_reset buffer (Control, KV, keys, tail, R rows), the
+                                                  // KV and keys at [0, kv_end) only, as Qwen4ExpBuffers::zero
 };
 
 static_assert(gs::buffers_problem<l0::Mem, Qwen4ExpBuffers, PersistentSizes, ScratchSizes, VerifySizes>().empty(),

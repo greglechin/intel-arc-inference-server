@@ -6,8 +6,8 @@
 // combine are moe_ref's, so "prefill and decode combine by one rule" is a comparison
 // between two functions of this directory (pf_moe_ref_test.cc), not a claim.
 //
-//   tmax()          the padded tile count of a C-row chunk (runtime::moe_prefill_tiles's
-//                   formula, which src/runtime/buffer_sizes.cc owns for the host)
+//   tmax()          the padded tile count of a C-row chunk (the formula
+//                   runtime::qwen4exp::pf_tiles computes for the host)
 //   sort()          pf_moe_sort: per-expert counts, the TM-padded tile table, the sorted
 //                   rows (expert-major, ascending token within an expert, the shared expert
 //                   last with its C tokens in order), pair_row, the header
@@ -168,7 +168,7 @@ std::vector<T> gather(const Sorted& st, const T* x, uint32_t width) {
   return g;
 }
 
-// One layout-1 int4 block (K x N, loader/moe_layout.h) as bf16 [K][N]: pf_dequant_slab's
+// One layout-1 int4 block (K x N, the loader's expert layout) as bf16 [K][N]: pf_dequant_slab's
 // rne((q - 8) x scale).
 inline std::vector<uint16_t> dequant_block(const uint32_t* blk, uint32_t K, uint32_t N) {
   std::vector<uint16_t> out(size_t(K) * N);

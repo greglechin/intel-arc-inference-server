@@ -190,7 +190,8 @@ struct Scheduler::Impl {
   std::deque<std::shared_ptr<Job>> waiting;   // mu
   size_t active = 0;                          // mu: slots held
   uint64_t next_order = 0;                    // mu
-  uint64_t wake = 0;                          // mu: bumped by submit and cancel
+  uint64_t wake = 0;                          // mu: bumped by submit, cancel and incoming()
+  int incoming = 0;                           // mu: requests received and not yet submitted (incoming())
   bool stopping = false;                      // mu
   std::thread thread;
   // Tick thread only.
@@ -343,6 +344,15 @@ std::shared_ptr<Job> Scheduler::submit(SchedRequest r) {
   return job;
 }
 
+void Scheduler::incoming(int delta) {
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->incoming += delta;
+    ++impl_->wake;
+  }
+  impl_->cv.notify_all();
+}
+
 void Scheduler::cancel(const std::shared_ptr<Job>& job) {
   if (!job) return;
   job->cancelled_ = true;
@@ -363,13 +373,26 @@ size_t Scheduler::active() const {
   return impl_->active;
 }
 
+// Batched admission holds a burst up to burst_hold_s. An engine with prompt passes, while no request holds a slot,
+// holds the first while other requests the server has received are still being rendered and tokenized (incoming(),
+// one at a time: 6k-id prompts reach submit 15-25 ms apart though sent within 3 ms), up to kPassGatherS: they are
+// granted together and share one pass from the first. Granted alone, the first took a whole call of up to passes x
+// pass_rows rows - on pp and tp its whole 6k prompt - and then decoded alone while the others' prompts ran
+// (Qwen4-35B-A3B pp, 4 requests: 119.6 t/s in total against one alone's 196.9). A request with none behind it, or
+// beside running ones, is granted at once. Under impl_->mu.
+bool Scheduler::holds() const {
+  return opts_.admission == Admission::Batched ||
+         (engine_.pass_rows() != 0 && impl_->active == 0 && impl_->incoming > 0);
+}
+
+double Scheduler::hold_s() const { return opts_.admission == Admission::Batched ? opts_.burst_hold_s : kPassGatherS; }
+
 double Scheduler::hold_remaining() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   const size_t free = impl_->n_slots - impl_->active;
-  if (opts_.admission != Admission::Batched || impl_->waiting.empty() || free == 0 ||
-      impl_->waiting.size() >= free)
+  if (!holds() || impl_->waiting.empty() || free == 0 || impl_->waiting.size() >= free)
     return -1;
-  return std::max(0.0, opts_.burst_hold_s - (now() - impl_->waiting.front()->arrived));
+  return std::max(0.0, hold_s() - (now() - impl_->waiting.front()->arrived));
 }
 
 // Replica x slots: a card is busy while one of its slots has a chunk in flight that has not finished - any call on
@@ -1451,8 +1474,7 @@ bool Scheduler::tick() {
     auto& q = impl_->waiting;
     const size_t free = impl_->n_slots - impl_->active;
     if (free != 0 && !q.empty()) {
-      const bool go = opts_.admission == Admission::Interleave || q.size() >= free ||
-                      now() - q.front()->arrived >= opts_.burst_hold_s;
+      const bool go = !holds() || q.size() >= free || now() - q.front()->arrived >= hold_s();
       while (go && granted.size() < free && !q.empty()) {
         granted.push_back(q.front());
         q.pop_front();

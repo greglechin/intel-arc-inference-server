@@ -110,7 +110,7 @@ decode (generating one token at a time) and prefill (reading the whole prompt at
 |---|---|---|
 | Decode | bf16 (W4A16) | Bandwidth-bound. The multiply is not the cost and the activations are one vector, so quantising them buys nothing |
 | Prefill, default | bf16 (W4A16) | Compute-bound. The obvious W4A8 candidate was built and measured, and lost (below) |
-| Prefill, opt-in `--prefill-backend l0-int8` | int8 | The int4 weights are widened to int8 and the activations Hadamard-rotated before quantising (W8A8, [16-int8-prefill.md](16-int8-prefill.md)); MoE experts run W4A8 there. Faster on Qwen3.8, slower on Ornith |
+| Prefill, opt-in `--prefill-backend l0-int8` | int8 | The int4 weights are widened to int8 and the activations Hadamard-rotated before quantising (W8A8, [16-int8-prefill.md](16-int8-prefill.md)); MoE experts run W4A8 there. Faster on Qwen3.8 |
 
 W4A8 was the natural candidate for dense prefill linears, and it lost. Battlemage does have a native mixed int8 x int4 DPAS
 with no upconversion, gated only on the int4 matrix having no zero points, which `sym: true` satisfies. But the
@@ -144,8 +144,18 @@ size your kernels' tile geometry wants.
 
 ## What the engine serves
 
-Every supported model runs from an int4 checkpoint in this one format family: AutoRound, GPTQ packing,
-symmetric, group 64, re-quantised by us (Qwen3.8, Qwen3.8-Flash-Next, Ornith, Kolibri-1).
+Every Qwen-family model runs from an int4 checkpoint in this one format family: AutoRound, GPTQ packing,
+symmetric, group 64, re-quantised by us (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Kolibri-1). The
+exception is Inkling 2 Mini, which runs the release itself: its experts stay in the block-scaled formats they ship in
+(NVFP4: 4-bit codes with a scale per 16 values; MXFP8: 8-bit codes with a scale per 32), read by the expert kernels
+in their own tile layouts (`src/kernels/expert_fp.h`), so its output is the release's exactly. Inkling's other
+linears are int4 g64 as above.
+
+Qwen3.8-Flash-Next and Qwen4-35B-A3B keep a few tensors in other forms. The hyper-connection mixers (the residual's
+down, inject and up rows) are quantised to int8 at load with a scale every 32 values; the sparse-attention indexer
+scores in int4 x int4 after a 128-point Hadamard rotation; the routed experts, shared experts and dense projections are
+int4 g64, and the MTP head's layer stays bf16 apart from its routed experts. Their n-gram embedding table is int8 rows
+with per-row scales, kept in host memory.
 
 On top of that format, three choices are made per run, not per file. The output head (`lm_head`) is quantised at
 load to int8 with one scale per row. The KV cache, the stored keys and values of every earlier token, is bf16 or,
@@ -154,5 +164,6 @@ with `--kv-cache int8`, a rotated int8 form. And the prefill linears are bf16 or
 from the same int4 file. On Qwen3.8 the int8 prefill runs on the int8 KV cache, which it turns on, and scores the
 prompt's attention in int8 too.
 
-MXFP4 and FP8 stay rejected for the reasons above. Beyond GPTQ-packed AutoRound and symmetric compressed-tensors,
-no other quantisation format is supported.
+MXFP4 and FP8 stay rejected as formats for the models we quantise, for the reasons above; Inkling's NVFP4 and MXFP8
+experts are read as shipped. Beyond GPTQ-packed AutoRound and symmetric compressed-tensors, and Inkling's release
+formats, no other quantisation format is supported.

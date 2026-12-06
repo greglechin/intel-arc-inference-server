@@ -27,7 +27,7 @@
 #include "l0/cmdlist.h"
 #include "loader/ab.h"
 #include "loader/load_hash.h"
-#include "loader/moe.h"
+#include "loader/mtp_layout.h"
 #include "loader/safetensors.h"
 #include "loader/small_layout.h"
 #include "loader/trained_context.h"
@@ -530,46 +530,23 @@ SmallTensors load_small(Uploader& up, const SafetensorsSet& set,
           up.upload(kind.data(), kind.size())};
 }
 
-// one MoE layer's host copy (loader/moe.h) onto the card as three allocations
-// (loader/moe_layout.h) - the main layers' and the MTP head's.
-MoeLayer upload_moe_layer(Uploader& up, const model::ModelDesc& desc,
-                          const MoeHost& host) {
-  const MoeLayerBytes b = moe_layer_bytes(desc);
-  if (host.router.size() * 2 != b.router || host.gate_up.size() * 4 != b.gate_up() ||
-      host.down.size() * 4 != b.down())
-    throw std::logic_error("loader: the MoE host copy is not the moe_layer_bytes() layout");
-  return MoeLayer{{up.upload(host.router.data(), b.router), nullptr,
-                   model::GemvShape{desc.hidden, desc.moe.router_n(), 1, 0},
-                   model::WeightKind::Bf16},
-                  up.upload(host.gate_up.data(), b.gate_up()),
-                  up.upload(host.down.data(), b.down())};
-}
-
 // the MTP head. The published checkpoint ships exactly 15 bf16
 // `mtp.*` tensors (docs/03-models.md); anything else (the RTN checkpoint's 29,
 // 8 of them int4) is refused by name rather than half-loaded. The linears are
 // laid out for gemv_bf16 (common::repack_bf16_tiled) with the main model's
 // fusions: q||k||v concatenated like the FA layers' Qkv, gate/up interleaved in
 // 16-column blocks like GateUp (prep_silu_mul's gflat/uflat).
-//
-// a MoE head (ModelDesc::mtp_head_moe - Ornith's 785 bf16 tensors) has the
-// same fc, attention and norms, and as its FFN one MoE layer of the main model's shape:
-// `mtp.layers.0.mlp.{gate, shared_expert_gate, experts.E.*, shared_expert.*}`, repacked
-// into the main layers' device form by loader::repack_moe_layer with its bf16 experts
-// quantised at load (loader/rtn.h; an int4-shipped expert is repacked as shipped). Every
-// name it reads is marked consumed, so an extra head tensor shows up in `unconsumed`.
 std::unique_ptr<MtpHead> load_mtp(Uploader& up, const SafetensorsSet& set,
                                   NameView& view, const model::ModelDesc& desc, LoadReport& rep,
                                   Widen& widen) {
-  const bool moe_head = desc.mtp_head_moe();
-  if (desc.mtp_intermediate == 0 && !moe_head)
+  if (desc.mtp_intermediate == 0)
     throw std::runtime_error(desc.name + ": the descriptor names no MTP head FFN");
   size_t n_mtp = 0;
   for (const auto& [name, info] : set.tensors()) {
     (void)info;
     n_mtp += starts_with(name, "mtp.");
   }
-  if (!moe_head && n_mtp != kMtpTensors)
+  if (n_mtp != kMtpTensors)
     throw std::runtime_error("the MTP head must be the published checkpoint's " +
                              std::to_string(kMtpTensors) + " bf16 mtp.* tensors; this one has " +
                              std::to_string(n_mtp));
@@ -629,45 +606,13 @@ std::unique_ptr<MtpHead> load_mtp(Uploader& up, const SafetensorsSet& set,
                             {desc.fa_q_proj_n(), KV, KV}, H, false);        // 12288, 1024, 1024
   DeviceWeight o =
       linear({L + "self_attn.o_proj.weight"}, {H}, desc.fa_value_dim(), false);   // K 6144
-  std::unique_ptr<DeviceWeight> gate_up, down;
-  std::unique_ptr<MoeLayer> moe;
-  if (!moe_head) {
-    gate_up = std::make_unique<DeviceWeight>(
-        linear({L + "mlp.gate_proj.weight", L + "mlp.up_proj.weight"}, {I, I}, H, true));  // 17408
-    down = std::make_unique<DeviceWeight>(linear({L + "mlp.down_proj.weight"}, {H}, I, false));
-  } else {
-    // the MoE layer, by the main layers' MoeSource binding with the head's
-    // prefix (`mtp.` names are not under model.language_model., and are already engine
-    // names in the view), counting what it reads into the head's report fields.
-    MoeSource src;
-    src.has = [&](const std::string& part) {
-      for (const std::string& m : LinearSrc::marker_suffixes())
-        if (view.names.contains(L + part + m)) return true;
-      return false;
-    };
-    src.linear = [&](const std::string& part) {
-      const std::string eng = L + part;
-      LinearSrc s = LinearSrc::classify(set, eng);
-      for (const std::string& suffix : s.suffixes()) {
-        const TensorInfo info = take(view, set, eng + suffix);
-        rep.mtp_checkpoint_bytes += set.bytes(info);
-        ++rep.mtp_tensors;
-      }
-      return s;
-    };
-    const auto r0 = std::chrono::steady_clock::now();
-    MoeHost host;
-    repack_moe_layer(desc, src, host, "the MTP head", /*rtn_bf16_experts=*/true);
-    rep.mtp_rtn_linears = host.rtn_linears;
-    rep.mtp_rtn_seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
-    moe = std::make_unique<MoeLayer>(upload_moe_layer(up, desc, host));
-    rep.mtp_bytes += moe_layer_bytes(desc).total();
-  }
+  auto gate_up = std::make_unique<DeviceWeight>(
+      linear({L + "mlp.gate_proj.weight", L + "mlp.up_proj.weight"}, {I, I}, H, true));  // 17408
+  auto down = std::make_unique<DeviceWeight>(linear({L + "mlp.down_proj.weight"}, {H}, I, false));
   auto h = std::make_unique<MtpHead>(MtpHead{
       std::move(fc), std::move(qkv), std::move(o), std::move(gate_up), std::move(down),
       l0::Mem(up.ctx(), l0::MemKind::Device, mtp_norms_bytes(desc)),
-      l0::Mem(up.ctx(), l0::MemKind::Device, kFaBlockBytes), std::move(moe)});
+      l0::Mem(up.ctx(), l0::MemKind::Device, kFaBlockBytes)});
   // The RMSNorms, baked like every other (1 + w) fp32 norm.
   std::vector<uint8_t> norms(mtp_norms_bytes(desc)), fa(kFaBlockBytes);
   const std::pair<const char*, MtpNorm> nrm[] = {
@@ -694,12 +639,9 @@ std::unique_ptr<MtpHead> load_mtp(Uploader& up, const SafetensorsSet& set,
   up.copy(h->norms.ptr(), norms.data(), norms.size());
   up.copy(h->fa.ptr(), fa.data(), fa.size());
   rep.mtp_bytes += norms.size() + fa.size();
-  // What was read: a dense head is exactly the 15 bf16 tensors; a MoE head is held to the
-  // all-bf16 figures when every expert linear arrived bf16 (the published checkpoint), and
-  // otherwise to "every head tensor consumed" (load()'s unconsumed check).
-  const bool all_bf16 = !moe_head || rep.mtp_rtn_linears == 3 * size_t(desc.moe.blocks());
-  if (all_bf16 && (rep.mtp_tensors != desc.mtp_checkpoint_tensors() ||
-                   rep.mtp_checkpoint_bytes != desc.mtp_checkpoint_bytes()))
+  // What was read: exactly the 15 bf16 tensors.
+  if (rep.mtp_tensors != desc.mtp_checkpoint_tensors() ||
+      rep.mtp_checkpoint_bytes != desc.mtp_checkpoint_bytes())
     throw std::runtime_error("the MTP head consumed " + std::to_string(rep.mtp_tensors) +
                              " tensors / " + std::to_string(rep.mtp_checkpoint_bytes) +
                              " B, expected " + std::to_string(desc.mtp_checkpoint_tensors()) +
@@ -709,32 +651,6 @@ std::unique_ptr<MtpHead> load_mtp(Uploader& up, const SafetensorsSet& set,
                            " B, not the " + std::to_string(mtp_head_bytes(desc)) +
                            " B loader::mtp_head_bytes() plans");
   return h;
-}
-
-// one MoE layer - the router || shared gate, every routed expert and the
-// shared expert - repacked on the host (loader/moe.h, reusing `host` across layers)
-// and uploaded as three allocations (loader/moe_layout.h). Every name it reads is
-// marked consumed, so a checkpoint that ships an expert tensor this does not read
-// shows up in `unconsumed` by name.
-MoeLayer load_moe_layer(Uploader& up, const SafetensorsSet& set,
-                        NameView& view, const model::ModelDesc& desc, uint32_t layer,
-                        MoeHost& host, LoadReport& rep) {
-  const std::string lp = Qwen35::layer_prefix(layer);
-  MoeSource src;
-  src.has = [&](const std::string& part) {
-    for (const std::string& m : LinearSrc::marker_suffixes())
-      if (view.names.contains(lp + part + m)) return true;
-    return false;
-  };
-  src.linear = [&](const std::string& part) {
-    LinearSrc s = LinearSrc::classify(set, ckpt_name(lp + part));
-    for (const std::string& suffix : s.suffixes()) view.consumed.insert(lp + part + suffix);
-    return s;
-  };
-  repack_moe_layer(desc, src, host, "layer " + std::to_string(layer));
-  MoeLayer ml = upload_moe_layer(up, desc, host);
-  rep.moe_bytes += moe_layer_bytes(desc).total();
-  return ml;
 }
 
 // cos/sin[p][0..1][i] for the 64 rotary dims (partial_rotary_factor 0.25 of
@@ -983,7 +899,7 @@ std::vector<uint32_t> tp_small_elems(const model::ModelDesc& one, const std::str
 
 size_t LoadReport::total() const {
   return int4_bytes + scale_bytes + bf16_linear_bytes + embed_bytes + lm_head_bytes + small_bytes +
-         pad_bytes + mtp_bytes + moe_bytes + ab_prefill_bytes + cand_head_bytes;
+         pad_bytes + mtp_bytes + ab_prefill_bytes + cand_head_bytes;
 }
 
 namespace {
@@ -1003,19 +919,12 @@ void print_load_hash(l0::Context& ctx, const LoadedModel& m) {
     h.mem(imm, &s.norms);
     h.mem(imm, &s.gdn);
   }
-  const auto moe = [&](const MoeLayer& L) {
-    h.weight(imm, &L.router);
-    h.mem(imm, &L.gate_up);
-    h.mem(imm, &L.down);
-  };
-  for (const MoeLayer& L : m.moe) moe(L);
   for (const auto& [layer, w] : m.ab_prefill) h.weight(imm, &w);
   if (m.mtp) {
     for (const DeviceWeight* w : {&m.mtp->fc, &m.mtp->qkv, &m.mtp->o, m.mtp->gate_up.get(), m.mtp->down.get()})
       h.weight(imm, w);
     h.mem(imm, &m.mtp->norms);
     h.mem(imm, &m.mtp->fa);
-    if (m.mtp->moe) moe(*m.mtp->moe);
   }
   std::print("  hash        {}; {:.1f} s\n", h.done(),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -1039,10 +948,8 @@ CheckpointConfig read_checkpoint_config(const std::string& snap) {
   if (!archs || !archs->is_array() || archs->arr().empty() || !archs->arr()[0].is_string())
     throw std::runtime_error(snap + "config.json has no architectures[0] string");
   const model::ModelDesc& one = model::desc_for_architecture(archs->arr()[0].str());
-  // a described model the engine cannot run yet (Ornith: "MoE not
-  // implemented") stops here, before a byte is read - and before the
-  // quantisation config is parsed, so a bf16-only checkpoint (Ornith ships no
-  // quantization_config) gets this message rather than the quant parser's.
+  // a described model the engine cannot run stops here, before a byte is read - and before the
+  // quantisation config is parsed.
   model::require_loadable(one);
   const QuantConfig qc = QuantConfig::parse(config);
   // the trained context bounds max_len; whether it fits on the card is the
@@ -1150,7 +1057,6 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
                 nullptr,
                 &desc,
                 {},
-                {},
                 nullptr};
   const double checks_s = since(t0);
   // the checkpoint is read straight from the disk into its mapping (SafetensorsSet::read_mapped), the layers
@@ -1176,7 +1082,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   const std::vector<model::LayerDesc> layers = desc.layer_descs();
   // a||b's kind is the checkpoint's too (loader/ab.h), classified by content
   // from the first GDN layer's in_proj_a: the table's bf16 row, or the descriptor's int4
-  // row when the checkpoint quantised it (the published Ornith export). Every GDN layer
+  // row when the checkpoint quantised it. Every GDN layer
   // loads with that row; one in the other form throws in load_linear by name.
   const model::FusedLinear* ab_row = &desc.linear(model::LinearId::AB);
   WKind ab_kind = WKind::Bf16;
@@ -1215,18 +1121,11 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   }
 
   m.layer_small.reserve(layers.size());
-  // a MoE model's FFN is the MoE block - its GateUp / Down table rows (the
-  // shared expert) go into the expert blocks' last slot, not into `linears`.
-  MoeHost moe_host;
-  double moe_s = 0;
   LayerReadAhead ahead(set, kLmPrefix, uint32_t(layers.size()));
   for (const model::LayerDesc& ld : layers) {
     ahead.before(ld.index);
     const std::string lp = Qwen35::layer_prefix(ld.index);
     for (const model::FusedLinear& fl : ld.linears) {
-      if (desc.is_moe() &&
-          (fl.id == model::LinearId::GateUp || fl.id == model::LinearId::Down))
-        continue;
       const model::FusedLinear& row = fl.id == model::LinearId::AB ? *ab_row : fl;
       if (tp) {   // the card's slice of the one-card row
         const model::FusedLinear& row1 = fl.id == model::LinearId::AB ? ab_row_for(one, ab_kind) : one.linear(fl.id);
@@ -1241,17 +1140,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
     }
     m.layer_small.push_back(tp ? load_small_tp(up, set, view, one, desc, ld, tp->rank, m.report, widen)
                                : load_small(up, set, view, desc, ld, m.report, widen));
-    if (desc.is_moe()) {
-      const auto r0 = std::chrono::steady_clock::now();
-      m.moe.push_back(load_moe_layer(up, set, view, desc, ld.index, moe_host, m.report));
-      moe_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count();
-    }
   }
-  m.report.moe_repack_seconds = moe_s;
-  if (m.report.moe_bytes != moe_bytes(desc))
-    throw std::logic_error("loader: the MoE layers allocated " + std::to_string(m.report.moe_bytes) +
-                           " B, not the " + std::to_string(moe_bytes(desc)) +
-                           " B loader::moe_bytes() plans");
   const double layers_s = since(t0) - checks_s - embed_s;
   std::vector<const TensorInfo*> head, head_mtp;
   for (const auto& [name, t] : set.tensors()) {
@@ -1302,12 +1191,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   std::string mtp_buf;
   mtp_buf = std::format("MTP head: {:d} tensors, {:.3f} GB in the checkpoint",
  r.mtp_tensors, r.mtp_checkpoint_bytes / 1e9);
-  std::string mtp_line = mtp_buf;
-  if (r.mtp_rtn_linears != 0) {   // a MoE head's bf16 experts, int4 g64 RTN at load
-    mtp_buf = std::format("; {:d} expert linears int4 g64 RTN at load in {:.1f} s",
-   r.mtp_rtn_linears, r.mtp_rtn_seconds);
-    mtp_line += mtp_buf;
-  }
+  const std::string mtp_line = mtp_buf;
   // The two vocabularies print as one line, naming whichever one this
   // checkpoint spoke - a report that always said "dynamic exclusion rules"
   // would be silently wrong about an auto-round config.
@@ -1330,12 +1214,8 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
   // and outside `small` in the printout - but inside total(), because the
   // seven buckets must account for every byte allocated.
   const size_t small_resident = r.small_bytes - rope_bytes;
-  // a MoE layer is read in part - the router, top_k experts and the shared
-  // expert (MoeLayerBytes::per_token, derived); the other experts are resident only.
-  const size_t moe_per_token =
-      desc.is_moe() ? size_t(desc.layers) * moe_layer_bytes(desc).per_token(desc.moe.top_k) : 0;
   const size_t per_token = r.int4_bytes + r.scale_bytes + r.bf16_linear_bytes + r.pad_bytes +
-                           r.lm_head_bytes + small_resident + moe_per_token;
+                           r.lm_head_bytes + small_resident;
   m.report.read_per_token = per_token;
   // doc-03's W measured a bf16 lm_head. A packed one is an itemised term on the
   // expected side, exactly like the padding and the fp32 widening - the check
@@ -1345,15 +1225,7 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
       : lm_int8 ? double(lm_head_int8_bytes(lm_row.shape.K, lm_row.shape.N)) -
                       double(lm_head_bf16_bytes(desc))
                 : 0.0;
-  // a MoE layer's router GEMV runs over router_n rows, the checkpoint ships
-  // experts + 1 (the router and the shared gate): the zero rows (15 per layer on Ornith)
-  // are the one more itemised device term; 0 on a dense model.
-  const double router_pad =
-      desc.is_moe() ? double(desc.layers) * (desc.moe.router_n() - desc.moe.experts - 1) *
-                          desc.hidden * 2
-                    : 0.0;
-  const double expected =
-      desc.doc_w + double(r.pad_bytes) + double(widen.total()) + lm_adjust + router_pad;
+  const double expected = desc.doc_w + double(r.pad_bytes) + double(widen.total()) + lm_adjust;
   // An int4 a||b's zero columns are in pad_bytes; the bf16_linear line's "with padding"
   // is the bf16 rows' alone.
   const size_t ab_pad_elems =
@@ -1408,19 +1280,6 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
       delta * 100.0, have_w ? "" : "   (void: no measured W for this model)", m.report.seconds, checks_s, embed_s,
       layers_s, head_s, mtp_s, finish_s, up.busy(), up.waited(), ahead.line().c_str());
 
-  if (desc.is_moe()) {
-    const MoeLayerBytes mb = moe_layer_bytes(desc);
-    std::print("  moe       {:13d} B  {:7.3f} GB   ({:d} layers x [router||gate {:d} + {:d} x (gate||up {:d}"
-               " + down {:d})], per-expert {}; {:.3f} GB read per token: top-{:d} + shared; repacked"
-               " in {:.1f} s; all of it in total, the per-token share in read/token)\n",
-               r.moe_bytes, r.moe_bytes / gb, desc.layers, mb.router, mb.blocks,
-               mb.gate_up_block, mb.down_block,
-               moe_host.fused_gate_up ? "gate_up_proj" : "gate_proj / up_proj",
-               moe_per_token / gb, desc.moe.top_k, r.moe_repack_seconds);
-    std::print("  W check   {:+.6f} GB of it is the routers' zero rows ({:d} layers x {:d} rows), on the"
-               " expected side above\n",
-               router_pad / gb, desc.layers, desc.moe.router_n() - desc.moe.experts - 1);
-  }
   // a checkpoint's int4 a||b (only then: a bf16 one prints nothing new).
   if (ab_int4)
     std::print("  a‖b       int4 g64, the checkpoint's: {:d} real columns in int4/scales, {:d} B of"
@@ -1442,12 +1301,11 @@ LoadedModel load_impl(l0::Context& ctx, const std::string& snapshot_or_repo, uin
 
 }  // namespace
 
-const model::ModelDesc& check_checkpoint(const std::string& snapshot_dir, uint32_t max_len, bool prefill, bool tp) {
+const model::ModelDesc& check_checkpoint(const std::string& snapshot_dir, uint32_t max_len, bool tp) {
   const auto [desc, quant, trained] = read_checkpoint_config(snapshot_dir);
   if (tp) (void)model::tp_card_desc(desc, model::TpCrossing::Folded);
   check_max_len(desc, max_len, trained);
   const SafetensorsSet set(snapshot_dir);
-  if (prefill) model::require_prefill(desc);
   return desc;
 }
 

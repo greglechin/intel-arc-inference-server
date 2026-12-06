@@ -1,6 +1,6 @@
 #!/bin/bash
 # tools/toolcall/a4_ref.sh - the A4 tool-call set and its CPU reference run for a MoE model
-# (Ornith; Kolibri-1;
+# (Kolibri-1;
 # Qwen3.8-Flash-Next) - and for Qwen3.8 itself - from the repo (or worktree) root.
 #
 #   tools/toolcall/a4_ref.sh qwen set|ref|status    Qwen3.8's own A4 reference (the one r11.a4 / r75.gates score
@@ -14,7 +14,7 @@
 #                                                   GEMMs rounded to bf16 (cpu_bf16.py), HF generate, 384 new ids,
 #                                                   one scenario at a time -> $OUT/<name>.bf16.{ids,txt}
 #                                                   (resumable; no .gap). OUT default $B70_DATA/oracle-out/qwen38/a4.
-#   tools/toolcall/a4_ref.sh <ornith|kolibri|qwen4exp> set   the model's set: make_set.py --from
+#   tools/toolcall/a4_ref.sh <kolibri|qwen4exp> set   the model's set: make_set.py --from
 #                                                   tests/golden/toolcall (the 36 conversations of
 #                                                   Qwen3.8's set, re-rendered and re-tokenised by
 #                                                   the checkpoint's own template) -> $OUT/set;
@@ -32,9 +32,9 @@
 #                                                   to Qwen3.8's, so a scenario's ids differ only where
 #                                                   the split does - the log (and $OUT/set/SAME) says
 #                                                   how many of the 36 are Qwen3.8's ids exactly
-#   tools/toolcall/a4_ref.sh <ornith|qwen4exp> ref     the reference: oracle_generate.py over $OUT/set
+#   tools/toolcall/a4_ref.sh <kolibri|qwen4exp> ref     the reference: oracle_generate.py over $OUT/set
 #                                                   -> $OUT/<name>.bf16.{ids,txt} (resumable)
-#   tools/toolcall/a4_ref.sh <ornith|qwen> status     what is done
+#   tools/toolcall/a4_ref.sh <model> status          what is done
 #   tools/toolcall/a4_ref.sh inkling set|ref|status   Inkling 2 Mini: `set` is make_set.py --from the 36 of
 #                                                   tests/golden/toolcall, re-rendered by the checkpoint's
 #                                                   own template (KWARGS default {"reasoning_effort": "none"},
@@ -49,8 +49,6 @@
 #                                                   OUT default $B70_DATA/oracle-out/inkling/a4.
 #
 # The references (tools/toolcall/oracle_generate.py, by config.json's model_type):
-#   ornith  tools/oracle/ornith_ref.py's layer-streamed Qwen3_5MoeForCausalLM on the INT4
-#           checkpoint dequantised (the engine's own weights), 384 new ids;
 #   kolibri tools/oracle/kolibri_ref.py's KolibriRef in bf16 mode (`--model kolibri`) on the 156 GB
 #           bf16 SOURCE (Aleph-Alpha/Kolibri-1-BF16 - the KL4 reference; it runs wherever the int4 export runs,
 #           MODEL_DIR, DEVICE=cuda|xpu where there is one), 384 new ids (the set renders
@@ -72,15 +70,15 @@
 #            `ref` is DETACHED (docker run -d, name a4-ref-<model>): poll with `status`. Refuses
 #            while another container of that image runs (the Mac holds one 28 GB oracle at a
 #            time) unless FORCE=1. The checkpoint must be complete in the HF cache:
-#              uvx --from huggingface_hub hf download urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ
+#              uvx --from huggingface_hub hf download <repo>
 #   Linux    tools/oracle/run_in_container.sh (ORACLE_IMAGE), in the foreground (run it detached
 #            yourself): r16.a4_ref.
 # Batched (BATCH, default auto; BATCH=1 is the old one-scenario-at-a-time run): oracle_generate.py
 # --batch runs up to BATCH scenarios through each layer together (layer-major), each layer's
 # weights dequantised once per pass for all of them, a finished scenario's slot refilled at once;
 # every sequence's arithmetic stays its own (no op sees two sequences), so the ids are bitwise the
-# sequential run's (tools/toolcall/test_oracle_batched.py: ids and every logits row, tiny Ornith /
-# Kolibri, ragged prompts, different EOS points). RESIDENT (default auto; none = off) keeps
+# sequential run's (tools/toolcall/test_oracle_batched.py: ids and every logits row, tiny Kolibri /
+# Flash-Next, ragged prompts, different EOS points). RESIDENT (default auto; none = off) keeps
 # dequantised weights resident once read - every layer's dense part, then whole layers of
 # experts - in what the cap leaves (also bitwise: the same values, read from RAM instead of
 # re-dequantised). The memory plan (estimates, from config.json and the container's cap - MEM)
@@ -88,17 +86,7 @@
 # runs just those scenarios (the cross-check);
 # NAME the container (a4-ref-<model>).
 #
-# Time: `set` minutes. `ref`, Ornith sequential MEASURED on the Mac (2026-10-08, 6 of 36, 12
-# threads): 920-2694 s a scenario, ~29 min mean, ~18 h the set; derived from two scenarios of
-# near-equal prompt length, a ~2800-id prompt forward ~1900 s and a decode step ~6 s (~8.7 s in
-# py-spy's window). py-spy over 800 s of it: a decode step is 38% routed-expert dequant + copy
-# (per layer and expert; a batch shares only the experts its rows have in common, ~6% fewer at 4
-# rows), 23% the GDN's bf16 depthwise conv1d (76 ms a call, per sequence), 13% grouped_mm, 9%
-# linears, 6% attention, 5% GDN - per sequence - and 1% the dense layers' (prefetched) dequant.
-# So for Ornith (ESTIMATED): batching alone ~5%; with RESIDENT=auto at MEM=60g (26 of 40 expert
-# layers resident) ~1.25x - ~14 h for 36, ~11.5 h for the 29 left. Each scenario's seconds,
-# and every prompt pass's (and every 25th pass's) seconds, are in $OUT/ref.log. Ornith batched
-# needs transformers 5.24 (b70-oracle:latest; ornith_ref.layer_major refuses another version).
+# Time: `set` minutes. `ref`:
 # Qwen3.8 (qwen, ESTIMATED from the test machine's fp32 rate and memory bandwidth, not measured): a prompt pass
 # (960-2990 ids, mean ~1900) ~2-4 min, a decode step ~5-8 s (10 of 64 layers re-read, every bf16
 # weight upcast to fp32 per call), up to 384 steps a scenario - ~10-16 h the set, one scenario at a
@@ -116,7 +104,6 @@ m=${1:-}
 step=${2:-}
 case "$m" in
   qwen) repo=Qwen/Qwen3.8-27B; new=${NEW_TOKENS:-384}; set_dir=qwen38/a4 ;;   # the bf16 original (MODEL_DIR for another snapshot)
-  ornith) repo=urakozz/Ornith-1.5-35B-A3B-W4A16-AutoRound-GPTQ; new=${NEW_TOKENS:-384}; set_dir=ornith/a4 ;;
   kolibri) repo=Aleph-Alpha/Kolibri-1-BF16; new=${NEW_TOKENS:-384}; set_dir=kolibri/a4 ;;
   inkling) repo=thinkingmachines/Inkling-2-Mini; new=${NEW_TOKENS:-384}; set_dir=inkling/a4 ;;
   qwen4exp) repo=urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ; new=${NEW_TOKENS:-384}; set_dir=flash-next/a4-ours ;;

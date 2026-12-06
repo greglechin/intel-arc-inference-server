@@ -51,7 +51,7 @@
 #endif
 // Unset FA_Q_HEADS / FA_KV_HEADS (every Qwen3.8 and Agnes command line): Qwen3.8's 24 q /
 // 4 kv heads, GQA 6, token for token. Another model's heads, named
-// `_Q<q>KV<kv>` (Ornith 16 / 2: GQA 8, built at HPW 8 so grid.z stays 1).
+// `_Q<q>KV<kv>` (16 / 2: GQA 8, built at HPW 8 so grid.z stays 1).
 #ifndef FA_Q_HEADS
 #define FA_QH 24
 #define FA_KVH 4
@@ -109,7 +109,7 @@
 // pages[p / KV_PAGED] x KV_PAGED + p % KV_PAGED. A tile of KT keys starts at a multiple of KT and KT divides
 // KV_PAGED, so a tile is in one page: its K and V reads take that page as the surface (rows to the page's end or to
 // `depth`, the zeros past it as before). Every value and order is the contiguous kernel's. The r8 form
-// with GATE_EPI too (Ornith's slots).
+// with GATE_EPI too.
 #if defined(KV_PAGED) && (KV_PAGED % KT != 0 || (GATE_EPI && SPLIT) || FLASH_MERGE)
 #error "pf_flash_attn KV_PAGED: whole tiles a page; the r8 (gated or not) / split forms only"
 #endif
@@ -556,7 +556,7 @@ __kernel void pf_flash_attn(__global const ushort* restrict Q, __global const us
 #endif  // !FLASH_MERGE
 
 #if FLASH_MERGE
-// pf_flash_merge(Op, ML, O, C, rows, n): grid (C, q-heads), one work-item a dim. GATE_EPI (Ornith): pf_attn_gate's
+// pf_flash_merge(Op, ML, O, C, rows, n): grid (C, q-heads), one work-item a dim. GATE_EPI: pf_attn_gate's
 // statement on the merged value, into the o_proj input row Out [C][OUT_N]; O is not written.
 __attribute__((reqd_work_group_size(HD, 1, 1)))
 __kernel void pf_flash_merge(__global const float* restrict Op, __global const float* restrict ML,

@@ -17,7 +17,7 @@ The repository is read from this script's tree (/ws in the reference
 container); the prompts call it /work. Run inside the reference container
 (tools/oracle/run_in_container.sh) so the tokenizer is the pinned one.
 
---from with another model's checkpoint (Ornith) renders the SAME
+--from with another model's checkpoint (Flash-Next) renders the SAME
 conversations with that checkpoint's template and tokenizer. `--kwargs JSON` passes
 template variables (chat_template_kwargs) to every render and records them in each
 <name>.json as "chat_template_kwargs" (serve_client.py sends them with the request).

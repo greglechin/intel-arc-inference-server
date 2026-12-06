@@ -214,6 +214,11 @@ struct PipelineEngineAdapterT : server::EngineIface {
         std::print(stderr, ", K 4/5/6/7: {:d}/{:d}/{:d}/{:d}", (unsigned long long)mtp_iters_at_k[4],
                    (unsigned long long)mtp_iters_at_k[5], (unsigned long long)mtp_iters_at_k[6],
                    (unsigned long long)mtp_iters_at_k[7]);
+      if (df_) {   // per draft position: kept / verified (the earlier drafts kept), DFlash's acceptance by depth
+        std::print(stderr, ", kept by draft position:");
+        for (uint32_t i = 0; i < kMaxIterK && pos_tested_[i] > 0; ++i)
+          std::print(stderr, " {:d}/{:d}", (unsigned long long)pos_kept_[i], (unsigned long long)pos_tested_[i]);
+      }
       if (dflash_lookup_ || lk_iters_ > 0)   // the lookup iterations (not in the counts above) and the ids they produced
         std::print(stderr, "; lookup: {:d} iterations ({:d} of them 16 rows wide), {:d}/{:d} drafts accepted, {:d} of "
                    "{:d} ids", (unsigned long long)lk_iters_, (unsigned long long)lk_wide_,
@@ -224,6 +229,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     mtp_iters = mtp_drafted = mtp_accepted = 0;
     lk_iters_ = lk_drafted_ = lk_accepted_ = lk_ids_ = lk_wide_ = 0;
     for (auto& n : mtp_iters_at_k) n = 0;
+    for (uint32_t i = 0; i < kMaxIterK; ++i) pos_tested_[i] = pos_kept_[i] = 0;
     gen_tokens_ = 0;
     flush_commit();
   }
@@ -392,6 +398,10 @@ struct PipelineEngineAdapterT : server::EngineIface {
       ++mtp_iters;
       mtp_drafted += k;
       mtp_accepted += a.accepted;
+      for (uint32_t i = 0; i < k && i <= a.accepted; ++i) {
+        ++pos_tested_[i];
+        pos_kept_[i] += i < a.accepted;
+      }
     }
     return out;
   }
@@ -727,6 +737,8 @@ struct PipelineEngineAdapterT : server::EngineIface {
     eng.prefill(ids);
     std::array<double, server::LiveCost::kRows> ms{};
     double draft_ms = 0;
+    std::array<server::TimingMedian, server::LiveCost::kRows> med;   // each width's timings
+    server::TimingMedian draft_med;
     const auto since = [](auto t) {
       return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     };
@@ -738,9 +750,10 @@ struct PipelineEngineAdapterT : server::EngineIface {
         const auto t = std::chrono::steady_clock::now();
         eng.verify(k);
         eng.commit(0, cli::kBenchPrompt[i % cli::kBenchPromptLen]);   // one id: the round's commit
-        if (i) ms[rows - 1] += since(t) / kTimed;
+        if (i) med[rows - 1].add(since(t));
       }
     }
+    for (uint32_t r = 0; r < kMeas; ++r) ms[r] = med[r].get();
     for (uint32_t rows = kMeas + 1; rows <= server::LiveCost::kRows; ++rows)   // no list that wide: extrapolate
       ms[rows - 1] = ms[kMeas - 1] + (ms[kMeas - 1] - ms[kMeas - 2]) * (rows - kMeas);
     for (uint32_t i = 0; k_ > 0 && i <= kTimed; ++i) {
@@ -754,12 +767,13 @@ struct PipelineEngineAdapterT : server::EngineIface {
       } else {
         eng.draft(kd);
       }
-      if (i) draft_ms += since(t) / kTimed;
+      if (i) draft_med.add(since(t));
       if (tap) {   // the block's tail rides in the next verify, which the next draft_tap requires first (untimed)
         eng.verify(kd);
         eng.commit(0, cli::kBenchPrompt[i % cli::kBenchPromptLen]);
       }
     }
+    draft_ms = draft_med.get();
     reset();
     // lists narrower than 8 rows: the 8-row cost above is a line through the widest two, too noisy to rescale the
     // 16-row prior by (Qwen3.8-Flash-Next's 4-row lists: 1.50 -> 1.80 plain steps between two loads moved the 16-row
@@ -882,6 +896,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   uint32_t pending_pos_ = 0, pending_j_ = 0, pending_next_ = 0;
   std::vector<uint32_t> pending_drafts_;
   uint64_t mtp_iters = 0, mtp_drafted = 0, mtp_accepted = 0;
+  uint64_t pos_tested_[kMaxIterK] = {}, pos_kept_[kMaxIterK] = {};   // since the last prefill, by draft position
   uint64_t mtp_iters_at_k[kMaxIterK + 1] = {};
   // The round costs this adapter times into `live_` (server::LiveCost) as the server serves (EngineAdapter's).
   server::LiveCost* live_ = nullptr;

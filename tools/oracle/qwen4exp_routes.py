@@ -16,7 +16,7 @@ def validate_trace(trace, layers, prompt, gen, head, ple, used, vocab):
 
 
 def judge_route(logits, reference, engine):
-    """0 exact, 1 admissible boundary swap, 2 rejected. Window is Ornith's logit bf16 ulp.
+    """0 exact, 1 admissible boundary swap, 2 rejected. Window is one bf16 ulp of the cut's router logit.
 
     Check the actual exchanged experts, including multiway cut ties. A small adjacent gap must not
     license a distant replacement or dropping an unambiguous high-score expert.

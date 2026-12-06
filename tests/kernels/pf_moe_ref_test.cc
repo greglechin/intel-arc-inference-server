@@ -135,7 +135,7 @@ void check_sorted(const pf_moe_ref::Sorted& st, const std::vector<std::vector<ui
 }
 
 void test_sort() {
-  const moe_ref::Shape s = moe_ref::ornith_shape();
+  const moe_ref::Shape s = moe_ref::e256_shape();
   for (uint32_t C : {1u, 7u, 31u, 32u, 33u, 64u, 100u, 777u, 2048u}) {
     const auto ids = random_ids(C, s, 100 + C);
     const auto rr = route_rows(ids);
@@ -280,7 +280,7 @@ void test_row_independence() {
 
 // --- 4: the combine is decode's -------------------------------------------------------
 void test_combine_is_decode() {
-  const moe_ref::Shape s = moe_ref::ornith_shape();
+  const moe_ref::Shape s = moe_ref::e256_shape();
   // One token, one column: rows 0..top_k-1 its routed terms, row top_k its shared one.
   pf_moe_ref::Sorted st;
   st.hdr.assign(hk::hdr_words(s.experts), 0);
@@ -437,11 +437,11 @@ void test_chunk_vs_decode() {
   std::puts("  chunk boundary: 70 tokens as one chunk and as 37 + 33, bitwise equal");
 }
 
-// The blocked walk (pf_moe_sort_mw.cl's) == the serial one, every buffer, at Ornith's
+// The blocked walk (pf_moe_sort_mw.cl's) == the serial one, every buffer, at 256 experts (top 8)
 // shape and Flash-Next's (512 experts, top 10): random routes, every token on the same top_k experts, one-row
 // experts (the tile bound's adversary), and C = 1 / 37 / 2048 / 4096 / 16384.
 void test_sort_blocked() {
-  const moe_ref::Shape shapes[] = {moe_ref::ornith_shape(), moe_ref::Shape{512, 10, 2560, 640, 528}};
+  const moe_ref::Shape shapes[] = {moe_ref::e256_shape(), moe_ref::Shape{512, 10, 2560, 640, 528}};
   size_t runs = 0;
   for (const moe_ref::Shape& sh : shapes)
     for (uint32_t C : {1u, 37u, 2048u, 4096u, 16384u})

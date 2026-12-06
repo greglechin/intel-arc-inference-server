@@ -122,9 +122,9 @@
 //
 // Heads: Qwen3.8's 24 q / 4 kv (Agnes shares them), or a tensor-parallel card's half, 12 q / 2 kv - the
 // same groups of 6, so a work-group's walk, operands and order are the 24 / 4 build's for those heads (property R:
-// row for row bitwise the one-card kernel's heads 12 r .. 12 r + 11); the grid is (2, TGT). Ornith's 16 q /
-// 2 kv (groups of 8, GQA 8) in its wide lookup verify lists only - an M 8 build in row chunks (RCHUNK 16 / 32 / 64),
-// since 16 rows of 8 heads would need the whole 128 KB of SLM for q alone. And its row lists of 16 / 32 rows
+// row for row bitwise the one-card kernel's heads 12 r .. 12 r + 11); the grid is (2, TGT). 16 q /
+// 2 kv (groups of 8, GQA 8) in wide lookup verify lists only - an M 8 build in row chunks (RCHUNK 16 / 32 / 64),
+// since 16 rows of 8 heads would need the whole 128 KB of SLM for q alone. And row lists of 16 / 32 rows
 // across sequences (BATCH_ROWS, runs of up to 8 rows). Another model's heads keep v2 (the rule).
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -159,10 +159,10 @@
 #error "attn_verify_dpas: FA_Q_HEADS and FA_KV_HEADS come together"
 #endif
 #if defined(FA_Q_HEADS) && !(FA_Q_HEADS == 12 && FA_KV_HEADS == 2) && !(FA_Q_HEADS == 16 && FA_KV_HEADS == 2)
-#error "attn_verify_dpas: Qwen3.8's 24 / 4, a TP card's 12 / 2 or Ornith's 16 / 2 heads; others keep attn_v2"
+#error "attn_verify_dpas: Qwen3.8's 24 / 4, a TP card's 12 / 2 or 16 / 2 heads; others keep attn_v2"
 #endif
 #if defined(FA_Q_HEADS) && FA_Q_HEADS == 16 && (M != 8 || !(defined(RCHUNK) || defined(BATCH_ROWS)))
-#error "attn_verify_dpas: Ornith's 16 / 2 heads are an M 8 build in row chunks (RCHUNK) or runs (BATCH_ROWS)"
+#error "attn_verify_dpas: 16 / 2 heads are an M 8 build in row chunks (RCHUNK) or runs (BATCH_ROWS)"
 #endif
 #if !((M >= 2 && M <= 8) || M == 16)
 #error "attn_verify_dpas: M is 2..8 (16 for the probe's record)"
@@ -173,12 +173,12 @@
 // for the other chunks - is exactly the 16-row kernel's work-group (j, blk) launched at pos + 16 c with
 // rows 16 c .. 16 c + 15 - the same walk, operands and order (property R), so each row is bitwise the 16-row list's
 // row at the same key count. It reads q rows 16 c .. and writes the partials of a list of RCHUNK rows
-// ([24][TGT][RCHUNK][258]). At Ornith's 16 / 2 heads the build is M 8 (chunks of 8 rows) and RCHUNK 16, 32 or
-// 64 - every Ornith wide list, the 16-row one too.
+// ([24][TGT][RCHUNK][258]). At 16 / 2 heads the build is M 8 (chunks of 8 rows) and RCHUNK 16, 32 or
+// 64 - every wide list, the 16-row one too.
 #ifdef RCHUNK
 #if EAGER || !((M == 16 && (RCHUNK == 32 || RCHUNK == 64)) || \
                (M == 8 && defined(FA_Q_HEADS) && (RCHUNK == 16 || RCHUNK == 32 || RCHUNK == 64)))
-#error "attn_verify_dpas RCHUNK: an M 16 DPAS build, 32 or 64 rows (Ornith's heads: M 8, 16, 32 or 64 rows)"
+#error "attn_verify_dpas RCHUNK: an M 16 DPAS build, 32 or 64 rows (16 / 2 heads: M 8, 16, 32 or 64 rows)"
 #endif
 #define PROWS RCHUNK
 #if M == 16

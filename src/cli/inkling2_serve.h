@@ -57,8 +57,8 @@
 
 namespace cli::inkling2 {
 
-// The prefix cache's root for Inkling (PrefixCache's kv_form): "INKLING\0", the int8 cache "INKLING\1". Qwen3.8 /
-// Ornith keep 0 / 1 and Kolibri "KOLIBRI\0", so no chain crosses models or KV forms.
+// The prefix cache's root for Inkling (PrefixCache's kv_form): "INKLING\0", the int8 cache "INKLING\1". Qwen3.8
+// keeps 0 / 1 and Kolibri "KOLIBRI\0", so no chain crosses models or KV forms.
 inline constexpr uint64_t kInkling2StoreKey = 0x494E4B4C494E4700ull;
 // The DFlash 2 drafter's repositories, in b70-serve's --spec auto order: our packed int4 export (L2) when it
 // is downloaded, else the bf16 release (its linears int8 at load).
@@ -85,7 +85,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
   // The round's costs measured before the server takes requests: a 4,096-id prompt (the bench prompt cycled), each
   // verify width 1..8 with its commit (a round's verify and its deferred commit; the greedy plain step's append is
   // both in one submission) and the draft pass (K 7) timed kTimed times after one untimed, into `live` (LiveCost::seed), the
-  // engine reset after. Returns the mean times in ms: the widths', then the draft pass's.
+  // engine reset after. Returns the median times in ms: the widths', then the draft pass's.
   std::pair<std::array<double, kMaxK + 1>, double> measure_costs(server::LiveCost& live) {
     constexpr uint32_t kDepth = server::LiveCost::kFirstDepth, kTimed = 8;
     std::vector<uint32_t> ids(kDepth);
@@ -94,6 +94,8 @@ struct Inkling2EngineAdapterT : server::EngineIface {
     prefill(ids);
     std::array<double, kMaxK + 1> ms{};
     double draft_ms = 0;
+    std::array<server::TimingMedian, kMaxK + 1> med;   // each width's timings
+    server::TimingMedian draft_med;
     const auto since = [](auto t) {
       return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     };
@@ -104,13 +106,15 @@ struct Inkling2EngineAdapterT : server::EngineIface {
         const auto t = std::chrono::steady_clock::now();
         eng.verify({input.data(), rows});
         eng.commit(1);
-        if (i) ms[rows - 1] += since(t) / kTimed;
+        if (i) med[rows - 1].add(since(t));
       }
+    for (uint32_t r = 0; r <= kMaxK; ++r) ms[r] = med[r].get();
     for (uint32_t i = 0; k_ > 0 && i <= kTimed; ++i) {
       const auto t = std::chrono::steady_clock::now();
       (void)eng.propose(kBenchPrompt[i % kBenchPromptLen], kMaxK);
-      if (i) draft_ms += since(t) / kTimed;
+      if (i) draft_med.add(since(t));
     }
+    draft_ms = draft_med.get();
     reset();
     gen_tokens_ = 0;
     if (k_ > 0) live.seed(kDepth, ms, draft_ms);

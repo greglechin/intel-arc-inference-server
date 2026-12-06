@@ -74,7 +74,7 @@
 #define WG_GATE 256
 
 // Unset FA_Q_HEADS / FA_KV_HEADS: Qwen3.8's, token for token. another
-// model's heads, named `_Q<q>KV<kv>` (Ornith 16 / 2: q||k||v 9216, o_proj input 4096).
+// model's heads, named `_Q<q>KV<kv>` (16 / 2: q||k||v 9216, o_proj input 4096).
 #ifndef FA_Q_HEADS
 #define Q_HEADS 24
 #define HD 256

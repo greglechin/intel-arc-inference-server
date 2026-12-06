@@ -445,17 +445,25 @@ std::string stream_frame_usage(const Request& r, const std::string& id, uint64_t
   return frame(body);
 }
 
-std::string models_body(const std::string& served_name, uint64_t created) {
-  struct Model {
-    std::string id, object;
-    uint64_t created;
-    std::string owned_by;
-  };
+// One model's object, as GET /v1/models lists it and GET /v1/models/<id> returns it: max_model_len is the context the
+// server runs with (vLLM's field; agent harnesses read it to size their history).
+struct ModelEntry {
+  std::string id, object;
+  uint64_t created;
+  std::string owned_by;
+  uint32_t max_model_len;
+};
+
+std::string models_body(const std::string& served_name, uint64_t created, uint32_t max_model_len) {
   struct Models {
     std::string object;
-    std::vector<Model> data;
+    std::vector<ModelEntry> data;
   };
-  return json_struct::write(Models{"list", {{served_name, "model", created, "b70"}}}).dump();
+  return json_struct::write(Models{"list", {{served_name, "model", created, "b70", max_model_len}}}).dump();
+}
+
+std::string model_body(const std::string& served_name, uint64_t created, uint32_t max_model_len) {
+  return json_struct::write(ModelEntry{served_name, "model", created, "b70", max_model_len}).dump();
 }
 
 }  // namespace server

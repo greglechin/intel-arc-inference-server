@@ -27,8 +27,8 @@
 //
 //   tmax(C) = floor((C x TOP_K + EXPERTS x (TM - 1)) / TM) + ceil(C / TM)
 //
-// (Σ_e ceil(c_e / TM) <= (Σ c_e + EXPERTS (TM - 1)) / TM with Σ c_e = C x TOP_K; the host's
-// runtime::moe_prefill_tiles is the one home of the formula and passes it here.)
+// (Σ_e ceil(c_e / TM) <= (Σ c_e + EXPERTS (TM - 1)) / TM with Σ c_e = C x TOP_K; the host
+// computes it - runtime::qwen4exp::pf_tiles for Flash-Next - and passes it here.)
 //
 // The header (u32, kernels::pf_moe), written by the sort, read by everything after it:
 //   [H_TILES]       tiles used (<= tmax)          [H_SHARED_ROW]  Rs, the shared expert's row 0
@@ -130,7 +130,7 @@ __kernel void pf_moe_gather_i8(__global const uint4* restrict xq, __global const
 
 // ---------------------------------------------------------------------------
 // pf_moe_dequant_gu / pf_moe_dequant_dn - the bf16 B operand of pf_moe_gemm.cl's bf16 form:
-// weight blocks [b0, b0 + grid.z) of one layer (loader/moe_layout.h: layout-1 int4 g64,
+// weight blocks [b0, b0 + grid.z) of one layer (layout-1 int4 g64,
 // block b at b x stride) into out[b - b0] = bf16 [K][N] row-major. pf_dequant_slab.cl's
 // arithmetic, statement for statement (the same xor, sign-extension shift and single RNE),
 // with the scale read by vload_half (the same f16 -> f32 conversion as as_half). A routed

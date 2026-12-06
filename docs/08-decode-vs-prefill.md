@@ -84,7 +84,8 @@ it, because otherwise speculation costs a full weight read for every row it chec
 
 The engine has that kernel. Speculative decoding (the model's MTP head, a DFlash draft model, prompt lookup) makes
 `M` 2..8 on every verify step, and those steps run a small-batch DPAS GEMM, `gemm_sm`
-([12-kernels.md](12-kernels.md)), that reads each weight tile once for all `M` rows. Verifying 8 rows went from the
+([12-kernels.md](12-kernels.md)), that reads each weight tile once for all `M` rows. Longer lists (16 rows and more,
+for a long copied run or a step over several requests) are the same idea at a wider `M`. Verifying 8 rows went from the
 cost of 3.17 plain decode steps to 1.57 (measured on a busy machine).
 `M = 1` keeps the GEMV, bit for bit.
 

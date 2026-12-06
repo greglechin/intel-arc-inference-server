@@ -136,7 +136,7 @@ inline std::string gemv_i8w_variant(unsigned M, unsigned K, unsigned N) {
 // The M a row is built at (`mset`): the CMake block builds exactly these (gemm_sm_built_m).
 enum : unsigned char { kSmAll = 0, kSmVerify4 = 1, kSmDraft8 = 2, kSmDraft7 = 3, kSmVerify8 = 4, kSmDraft8W = 5,
                        kSmDraft7W = 6, kSmVerify16 = 7, kSmWide16 = 8, kSmRows16 = 9, kSmVerify8D31 = 10,
-                       kSmTpRows = 11, kSmTpWide32 = 12, kSmTpWide16 = 13 };
+                       kSmTpRows = 11, kSmTpWide32 = 12 };
 // an int4 row's gemm_sm_wide shape past 16 rows (src/kernels/gemm_sm_wide.cl; both were measured):
 // kWideRc32 - row chunks of 32 a sub-group, a weight prefetch one group ahead, 256 GRF; kWideSwap - one sub-group for
 // every row, the prefetch two groups ahead, 128 GRF. The 64-row list: kWideRc32U - kWideRc32 with the K walk unrolled
@@ -155,7 +155,6 @@ struct SmallMTuning {
   // kSmVerify8D31: 2..8 and 31 (Inkling's 2-bit candidate head: the verify rows and the batched draft's four heads).
   // kSmTpRows: 2..8, 16 and 32 (a tp card's verify rows and its row steps of 16 and 32 rows across requests).
   // kSmTpWide32: 32 (a tp card's 32-row step alone, kernels::tp_gate_up_s).
-  // kSmTpWide16: 16 (a tp card's 16-row lookup verify alone: a model without a drafter's 8-row lists).
   unsigned char mset = kSmAll;
   // from this M on the variant carries 256 GRF (0: never; grf256 already means every M). GRF changes who
   // holds a value, not the value, so it is the one knob that may vary with M (property R).
@@ -221,7 +220,7 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2560, 248320, 1, 3, false, true, false, false, kSmDraft7},
     // Qwen4-35B-A3B's DFlash 2 drafter loaded as int8 (its bf16 release quantised at load) at its block's 8 rows -
     // q||k||v, o, gate||up, down, fc over the five taps and the selector's; the in-work-group split-K, as z-lab's
-    // drafter's int8 rows (its conv kernel projections and the context's k||v are 2048 x 512: Ornith's rescore row below)
+    // drafter's int8 rows (its conv kernel projections and the context's k||v are 2048 x 512: the K 2048 rescore row below)
     {2048, 2560, 1, 2, true, false, false, false, kSmDraft8},
     {2048, 2048, 1, 2, true, false, false, false, kSmDraft8},
     {2048, 12288, 1, 2, true, false, false, false, kSmDraft8},
@@ -239,15 +238,10 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
                                                                                    // slice, SiLU at S 1; the 2D read)
     {17408, 5120, 4, 0, false, true, false, true, kSmAll, 0, kWideRc32, kWideRc32U},   // down
     {5120, 248320, 1, 2, true, false, false, false, kSmAll, 32},  // the int8 lm_head (gemm_sm_i8w at 32 and 64 too)
-    // Ornith 1.5 35B-A3B's dense projections (added with the small-M tuning, 2026-11-01) at its verify
-    // lists' M = 2..4 and its sequence slots' row lists' 5..8 - gemv's PROVISIONAL S / layout, magic
-    // dequant, no lever swept; the routed experts (moe.cl) and the bf16 router stay as they are. Also at the wide lookup verify lists' 16 / 32 / 64 rows - at 32 / 64 the int4 rows take gemm_sm_wide with the
-    // arms of Qwen3.8's row of the same form, the head 256 GRF from 32 rows (PROVISIONAL, not swept at Ornith's shapes)
-    {2048, 12288, 1, 1, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},   // qkv||z
-    {4096, 2048, 4, 0, false, true, false, false, kSmAll, 0, kWideSwap, kWideRc32U},    // out_proj, o_proj
-    {2048, 9216, 2, 0, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},    // q||k||v
-    {2048, 128, 1, 1, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},     // a||b (the int4
-                                                                                                // checkpoint's)
+    // hidden 2048 (Qwen4-35B-A3B, q4m): its q||gate||k||v and heads at its verify lists' M - gemv's S / layout,
+    // magic dequant, no lever swept; at 32 / 64 rows the int4 row takes gemm_sm_wide with the arms of Qwen3.8's row
+    // of the same form, the head 256 GRF from 32 rows
+    {2048, 9216, 2, 0, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},    // q||gate||k||v
     {2048, 248320, 1, 2, false, false, false, false, kSmAll, 32},                       // the int8 lm_head
     {2048, 248320, 1, 3, false, false, false, false, kSmVerify8},   // the head's 2-bit candidate pass
     {2048, 512, 1, 2, false, false, false, false, kSmVerify8},      // and the exact rescore (the full head's knobs)
@@ -298,7 +292,7 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {6144, 2560, 8, 0, false, true, false, false, kSmVerify16},      // GDN out_proj, QSA o_proj (S8)
     // the qwen4_exp shape sets' (kernels::qwen4exp::kShapeSets) int4 linears that no other model's row covers, at
     // Flash-Next's lists' M and its knobs: q4d's qkv||z and out_proj / o_proj (Qwen3.8-27B's rows are layout 1 / S4),
-    // q4m's (Ornith's: layout 1 / S4); their q||gate||k||v, dense MLP and heads are Qwen3.8-27B's and Ornith's rows
+    // q4m's (layout 0 / S1, S8); their q||gate||k||v, dense MLP and heads are Qwen3.8-27B's and the hidden-2048 rows
     {5120, 16384, 1, 0, false, true, false, false, kSmVerify16},     // q4d GDN qkv||z
     {6144, 5120, 8, 0, false, true, false, false, kSmVerify16},      // q4d GDN out_proj, QSA o_proj (S8)
     {2048, 12288, 1, 0, false, true, false, false, kSmVerify16},     // q4m GDN qkv||z
@@ -308,10 +302,10 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2560, 8192, 1, 0, false, true, false, false, kSmWide16},        // GDN qkv||z, the card's heads
     {2560, 6656, 2, 0, false, true, false, false, kSmWide16},        // QSA q||gate||k||v, the card's heads
     {3072, 2560, 4, 0, true, true, false, false, kSmWide16},         // GDN out_proj, QSA o_proj (bound as its _tp build)
-    // q4m's card (Qwen4-35B-A3B under tp), its 16-row list (no 8-row lists: no drafter); the same knobs
-    {2048, 6144, 1, 0, false, true, false, false, kSmTpWide16},      // q4m GDN qkv||z, the card's heads
-    {2048, 4608, 2, 0, false, true, false, false, kSmTpWide16},      // q4m QSA q||gate||k||v, the card's heads
-    {2048, 2048, 4, 0, true, true, false, false, kSmTpWide16},       // q4m GDN out_proj, QSA o_proj (its _tp build)
+    // q4m's card (Qwen4-35B-A3B under tp), its 16-row list and its drafter's 8-row lists; the same knobs
+    {2048, 6144, 1, 0, false, true, false, false, kSmWide16},        // q4m GDN qkv||z, the card's heads
+    {2048, 4608, 2, 0, false, true, false, false, kSmWide16},        // q4m QSA q||gate||k||v, the card's heads
+    {2048, 2048, 4, 0, true, true, false, false, kSmWide16},         // q4m GDN out_proj, QSA o_proj (its _tp build)
     // a tensor-parallel card's shapes (model::tp_card_desc, the folded crossing) at its verify lists'
     // M = 2..4 - each the one-card row's knobs for the per-card cell (gemv's S / layout, magic dequant, the 2D read
     // where the one-card cell has it); gate||up at gemv's grid S 8 (its SiLU the S 8 build), the int8 head's
@@ -364,7 +358,7 @@ inline constexpr bool small_m_table_ok() {
     // wg writes one slice: only where gemv's S is 1, Qwen3.8's gate||up (the SiLU has an _S1 build) or a
     // tp card's 16-row out_proj / o_proj (Flash-Next's, q4m's: its crossing sums the one slice)
     if (t.wg && t.S != 1 && !(t.layout == 0 && t.K == 5120 && t.N == 2 * 17408) &&
-        !(t.layout == 0 && (t.mset == kSmWide16 || t.mset == kSmTpWide16)))
+        !(t.layout == 0 && t.mset == kSmWide16))
       return false;
     if (t.layout == 2 && (t.S != 1 || t.magic || t.blk2d)) return false;
     if (t.blk2d && t.layout != 0) return false;
@@ -400,7 +394,7 @@ inline std::string gemm_sm_variant(unsigned M, const SmallMTuning& t) {
   return "gemm_sm" + mk + "_S" + std::to_string(gemm_sm_out_s(t)) + "_L" + std::to_string(t.layout) + knobs;
 }
 // The M each row is built at (src/kernels/CMakeLists.txt's block; gemm_sm_names_test holds the two
-// together): 2..8 and 16 for Qwen3.8's linears and head; Ornith's at 2..8 (its verify lists, its slots' row lists),
+// together): 2..8 and 16 for Qwen3.8's linears and head; the hidden-2048 rows at 2..8,
 // Flash-Next's at its verify lists' 2..8 and 16; the DFlash drafter's linears at its block's 8 and its draft heads at 7
 inline std::vector<unsigned> gemm_sm_built_m(const SmallMTuning& t) {
   switch (t.mset) {
@@ -416,7 +410,6 @@ inline std::vector<unsigned> gemm_sm_built_m(const SmallMTuning& t) {
     case kSmVerify8D31: return {2, 3, 4, 5, 6, 7, 8, 31};
     case kSmTpRows: return {2, 3, 4, 5, 6, 7, 8, 16, 32};
     case kSmTpWide32: return {32};
-    case kSmTpWide16: return {16};
     default: return {2, 3, 4, 5, 6, 7, 8, 16, 32, 64};   // 32 / 64: deep verify lists
   }
 }
@@ -609,8 +602,8 @@ inline std::string attn_verify_dpas_variant(unsigned M, unsigned T, bool kv8, un
          (kv8 ? "_KV8" : "");
 }
 // The rows of one work-group's chunk where a list's DPAS attention runs in row chunks (attn_verify_dpas.cl, RCHUNK):
-// 16 at groups of 6 heads (Qwen3.8's deep lists), 8 at Ornith's groups of 8 (every wide list, 16 rows too).
-inline constexpr unsigned attn_verify_chunk_rows(unsigned q, unsigned kv) { return q == 16 && kv == 2 ? 8 : 16; }
+// 16 at groups of 6 heads (Qwen3.8's deep lists).
+inline constexpr unsigned attn_verify_chunk_rows(unsigned, unsigned) { return 16; }
 // SPEC_SLOT_STRIDE (one slot of MtpBuffers::gdn_spec, gdn_layers x 48 x 128 x 128
 // floats) is baked, so a model with another GDN layer count is another binary:
 // Qwen3.8's 48 keeps the historical name, any other count is `_G<gdn_layers>`; the
@@ -620,8 +613,6 @@ inline constexpr unsigned attn_verify_chunk_rows(unsigned q, unsigned kv) { retu
 // binds the 8-slot build, `_N8` (runtime::MtpBuffers::slots).
 // verify-cost-m8: gdn_step.cl's DEFERRED build at M rows (M = 1..8), Qwen3.8's 48 GDN layers and heads only - the
 // pending rows' parity stride is baked: kGdnPendParityBytes = 48 layers x kGdnPendLayerBytes.
-// Ornith's (30 layers, 16 / 32 heads, M = 1..4) too, `_G30_GK16V32` - one layer's rows at its heads
-// (gdn_pend_layer_bytes), its parity stride baked as Ornith's PEND_PAR.
 inline constexpr size_t gdn_pend_layer_bytes(unsigned gdn_k, unsigned gdn_v) {
   return size_t{64} * (gdn_k + gdn_v) * 128 * 2 + size_t{64} * gdn_v * 2 * 4;   // PR = 64 rows
 }
@@ -631,13 +622,10 @@ inline constexpr size_t gdn_pend_parity_bytes(unsigned gdn_layers, unsigned gdn_
 inline constexpr size_t kGdnPendLayerBytes = gdn_pend_layer_bytes(16, 48);
 inline constexpr size_t kGdnPendParityBytes = gdn_pend_parity_bytes(48, 16, 48);
 static_assert(kGdnPendParityBytes == 51511296, "src/kernels/CMakeLists.txt's PEND_PAR");
-static_assert(gdn_pend_parity_bytes(30, 16, 32) == 24084480, "src/kernels/CMakeLists.txt's Ornith PEND_PAR");
 static_assert(gdn_pend_parity_bytes(48, 8, 24) == 25755648, "src/kernels/CMakeLists.txt's tp card PEND_PAR");
-// The shapes a DEFERRED build exists for: Qwen3.8's, a Qwen3.8 tp card's (the row steps' wide build and the flush) and
-// Ornith's.
+// The shapes a DEFERRED build exists for: Qwen3.8's and a Qwen3.8 tp card's (the row steps' wide build and the flush).
 inline constexpr bool gdn_defer_built(unsigned gdn_layers, unsigned gdn_k, unsigned gdn_v) {
-  return (gdn_layers == 48 && gdn_k == 16 && gdn_v == 48) || (gdn_layers == 48 && gdn_k == 8 && gdn_v == 24) ||
-         (gdn_layers == 30 && gdn_k == 16 && gdn_v == 32);
+  return (gdn_layers == 48 && gdn_k == 16 && gdn_v == 48) || (gdn_layers == 48 && gdn_k == 8 && gdn_v == 24);
 }
 inline std::string gdn_step_defer_variant(unsigned M, unsigned gdn_layers = 48, unsigned gdn_k = kRefGdnKHeads,
                                           unsigned gdn_v = kRefGdnVHeads) {
@@ -646,8 +634,7 @@ inline std::string gdn_step_defer_variant(unsigned M, unsigned gdn_layers = 48, 
 }
 // a link of the 32- / 64-row lists' chain (gdn_step.cl, ROW0) and its scratch: the conv rows 16.. of a list,
 // [48 GDN layers][48 rows][10240] bf16; the ring copy (gdn_ring_commit.cl) moves the committed ones into the ring.
-// Ornith's links are its 16-row DEFERRED build's name with `_R<row0>`, its conv scratch at its 8192 channels
-// and its ring copy `gdn_ring_commit_C8192` (CONV_ROWS); Qwen3.8's names are unchanged.
+// A link is the 16-row DEFERRED build's name with `_R<row0>`.
 inline std::string gdn_step_chain_variant(unsigned row0, unsigned gdn_layers = 48, unsigned gdn_k = kRefGdnKHeads,
                                           unsigned gdn_v = kRefGdnVHeads) {
   return gdn_step_defer_variant(16, gdn_layers, gdn_k, gdn_v) + "_R" + std::to_string(row0);

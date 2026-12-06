@@ -12,15 +12,15 @@ head copies (~28 GiB on Qwen3.8), the card holds the f32 head and one logits blo
 171 s on the CPU.
 
 A context is tests/golden/forced_judge.h's dump: <key>.prompt.ids and <key>.force.ids (B70_DUMP_FORCED). Its judge
-is <out>/<key>.golden.safetensors in ornith_ref.py --lean's format: `logits` f32 [1 + gen][V] (row 0 = the prompt's
+is <out>/<key>.golden.safetensors: `logits` f32 [1 + gen][V] (row 0 = the prompt's
 last position, row j = the position that consumed forced id j - 1: row j decides forced id j) and `tokens` int32
 [gen], the forced ids. The model is Qwen3.8 in float32 throughout: the int4 checkpoint dequantised as dump.py
 dequantises it (int4 x f16 scale, one bf16 rounding - every oracle's weights), every weight upcast to f32 and every
 activation, GEMM, attention, GDN recurrence and norm in f32; the head is the checkpoint's bf16 lm_head upcast, or -
 for the keys --i8head-re matches (the tests that load LmHeadForm::Int8) - the engine's per-row int8 head
-(int8_sim.int8_head_weight, as ornith_ref.py --lm-head int8), written to --out-i8head.
+(int8_sim.int8_head_weight), written to --out-i8head.
 
---pfi8-re (the l0-int8 tests' judges - ornith_ref.py --sim-int8-prefill's rule on
+--pfi8-re (the l0-int8 tests' judges on
 Qwen3.8): for the keys it matches (PFI8_RE: every mtp_gpu_ key - mtp_gpu_test and its twins run `l0-int8`) the
 positions of the TEST'S OWN prompt (tests/golden/prompts or tests/golden/toolcall <name>.ids, checked to be the key's
 prefix - the dumped context's prompt also holds the ids decoded before the divergence) take int8 prefill
@@ -38,7 +38,7 @@ src/common/kv8.h's codes and scales: tests/common/kv8_sim_test.cc). Every positi
 prefill's flash and the decode / verify attention all read the int8 rows. The rest (q, scores, softmax, GDN) stays
 f32. A whole run is one KV form - its outputs go to their own dirs (f32_refs.sh forced-qwen-kv8 / -pfi8-kv8).
 
-Why not one teacher-forced run per context (f32_ref_job.sh / ornith_ref.py): the spec tests' ~250 contexts are
+Why not one teacher-forced run per context: the spec tests' ~250 contexts are
 ~450k ids, but they are a few prompts each continued a few ways - a token TRIE of all of them holds ~48k distinct
 positions. So the contexts are merged into one trie and ONE layer-major forward computes every distinct position
 once: per decoder layer (streamed, stream.py via dump.stream_weights), the token-parallel parts (norms, every linear,

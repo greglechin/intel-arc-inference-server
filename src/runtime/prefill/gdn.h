@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 
+#include "loader/loader.h"
 #include "runtime/buffers.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
@@ -45,35 +46,34 @@ namespace runtime::prefill {
 // At most ten launches per call (gdn_chunk_launches), in the order `gdn.cc` lists them. `C` must be in
 // (0, s.chunk_cap()]; anything else throws.
 //
-// `backend` (phase 2): on a MoE model the l0 backend binds the one-launch intra-chunk kernel; l0-int8 keeps the
-// four launches. `one_card`: Qwen3.8's one-card walk and a pipeline stage (its rings are one card's,
-// bitwise) bind it on both backends; the tp card keeps the four.
+// `one_card`: Qwen3.8's one-card walk and a pipeline stage (its rings are one card's, bitwise) bind the one-launch
+// intra-chunk kernel on both backends; the tp card keeps the four launches.
 void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                const void* qkvz_partials, const float* ab_out, float* gdn_state,
-               uint16_t* conv_ring, const void* small, uint16_t* y,
-               PrefillBackend backend = PrefillBackend::L0, bool partials_bf16 = false, bool one_card = false);
+               uint16_t* conv_ring, const void* small, uint16_t* y, bool partials_bf16 = false,
+               bool one_card = false);
 
 // What one `gdn_chunk` call appends to the L0 list. Asserted through
 // `Context::launches()` rather than restated in prose; launch
 // arithmetic reads it.
 inline constexpr size_t kGdnChunkLaunches = 10;
 
-// MoE-model prefill phase 2: a MoE model's
-// gdn_chunk (Ornith) runs the conv + l2norm as one launch (pf_gdn_front, bitwise) and, on the l0 backend, A / T /
-// w, u / A2 as one launch (pf_gdn_intra, judged). Qwen3.8 runs the front too (nine launches), and on one card the
-// one-launch intra as well (six); its TP card keeps the ten.
-// The launches one gdn_chunk call appends for `d` on backend `b`.
-size_t gdn_chunk_launches(const model::ModelDesc& d, PrefillBackend b, bool one_card);
+// Qwen3.8's gdn_chunk runs the conv + l2norm as one launch (pf_gdn_front, bitwise; nine launches), and on one card
+// A / T / w, u / A2 as one launch as well (pf_gdn_intra, judged; six); its TP card keeps the ten.
+// The launches one gdn_chunk call appends for `d`.
+size_t gdn_chunk_launches(const model::ModelDesc& d, bool one_card);
 
-// on a MoE model the a||b runs as the dense GEMM (tiled_gemm on its B slab, made once by
-// make_route_slabs - still one launch) into rows at pitch pf_route_slab_pitch(128) = 256 in the MoE scratch's
-// GEMM region, and gdn_chunk's pf_gdn_gate reads that pitch (pf_gdn_conv _AB256). On both backends since
-// the Ornith l0-int8 change (l0-int8's GEMV form left Ornith's served tool-call row on a 0.05-ulp tie the f32 judge rejects). Qwen3.8 at
-// its one-card heads (runtime::prefill_ab_on_gemm) the same, into ab_out at pitch 256 (judged, not bitwise: 47 ms of
-// GEMV at 4k); a tensor-parallel card: one pf_ab_proj launch into ab_out.
+// Qwen3.8 at its one-card heads (runtime::prefill_ab_on_gemm): the a||b runs as the dense GEMM (tiled_gemm on its
+// B slab, made once by make_route_slabs - still one launch) into ab_out at pitch pf_route_slab_pitch(N), which
+// gdn_chunk's pf_gdn_gate reads (judged, not bitwise: 47 ms of GEMV at 4k), on both backends; a tensor-parallel
+// card: one pf_ab_proj launch into ab_out.
 bool ab_on_gemm(const model::ModelDesc& d);
+// the a||b B slabs of the GDN layers in [first, last) (tiled_slab), made on cx's list before the first chunk, so no
+// chunk makes one. `m` is the walk's model (a stage's on two cards). Nothing where ab_on_gemm is false.
+void make_route_slabs(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t first,
+                      uint32_t last);
 
-// A MoE model's (Ornith) and Qwen3.8's at 16 / 48 heads (one card, a pipeline stage) qkv||z partials at a chunk of
+// Qwen3.8's at 16 / 48 heads (one card, a pipeline stage) qkv||z partials at a chunk of
 // more than kPfSmallMaxRows rows (pf_gemm, pf_gemm_i8): stored as the bf16
 // words pf_gdn_front and pf_gated_head round them to (linear_l0's `bf16_out`, gdn_chunk's `partials_bf16`) -
 // bitwise, half the bytes. Shorter chunks keep fp32 (pf_gemm_q4 / pf_gemm_small have no bf16 C).

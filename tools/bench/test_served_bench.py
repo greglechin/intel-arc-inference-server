@@ -34,7 +34,7 @@ RECORDS = [
     {"set": "toolcall", "name": "t8_read-box", "completion_tokens": MIN_TIMED_IDS, "gen_tps": 135.0},
 ]
 
-# Ornith's greedy continuation of the old raw prose prompt: one sentence for all 256 ids.
+# A greedy continuation of the old raw prose prompt that loops: one sentence for all 256 ids.
 LOOP = "\n" + "The morning sun crept over the rooftops, and the harbour came alive with the sound of seagulls and " \
     "the creaking of ropes.\n" * 8 + "The morning sun crept over the"
 PARAGRAPH = ("The harbour at dawn was quiet enough to hear the ropes creak against the bollards. Gulls traded places "
@@ -78,7 +78,7 @@ class Table(unittest.TestCase):
 
 
 class Loops(unittest.TestCase):
-    def test_ornith_loop(self):
+    def test_prose_loop(self):
         self.assertGreater(repeated_share(LOOP), 0.8)
         self.assertGreater(repeated_share(LOOP), REPEAT_LIMIT)
 
@@ -259,9 +259,20 @@ class Run(unittest.TestCase):
         self.assertIn("total: 3 requests at once, " + str(3 * (256 + 30)) + " answer ids", printed)
         self.assertTrue(math.isclose(served_bench.total_tps(recs, 2.0), 3 * (256 + 30) / 2.0))
 
-    def test_server_log_with_concurrency_refused(self):
-        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
-            served_bench.main(["--server-log", "/tmp", "--concurrency", "2"])
+    def test_server_log_with_concurrency_matches_by_body(self):
+        a_body = {"messages": [{"role": "user", "content": "a"}], "max_tokens": 64}
+        b_body = {"messages": [{"role": "user", "content": "b"}], "max_tokens": 64}
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i, (body, end) in enumerate([(b_body, 12.5), (a_body, 11.5)]):
+                paths.append(os.path.join(d, f"{i}.json"))
+                with open(paths[-1], "w") as f:
+                    json.dump({"request": dict(body, stream=True), "t_first_token": 10.5, "t_end": end,
+                               "out_ids": list(range(101))}, f)
+            recs = [{"_body": dict(a_body, stream=True)}, {"_body": dict(b_body, stream=True)}]
+            served_bench.record_by_body(recs, paths)
+        self.assertEqual([r["gen_tps"] for r in recs], [100.0, 50.0])
+        self.assertNotIn("_body", recs[0])
 
 
 class Prompts(unittest.TestCase):

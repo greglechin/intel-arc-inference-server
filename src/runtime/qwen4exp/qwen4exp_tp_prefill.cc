@@ -145,6 +145,8 @@ struct Q4TpPrefillState {
   // with a block hook (host, lazy): the state at a snapshot point, save_state's image; a set has up to two points and
   // its hooks run beside the next set, which writes the next two
   std::unique_ptr<l0::Mem> shadow[4];
+  // prefill_runs' Controls a card (host, lazy): a part's and its head's a part
+  [[=gs::Outside("host memory: the passes' parts' Controls")]] std::unique_ptr<l0::Mem> run_ctl[2];
 };
 // the state's own allocation, host memory outside the plan, written at a snapshot point before its hook reads it
 struct TpPfStateSizes {
@@ -439,6 +441,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   const model::Qwen4ExpDesc& d = model_.desc;
   if (q().broken) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
   require(!ids.empty(), "no ids");
+  q().rows_at = kNoRows;   // its head's logits are its own cards'
   if (chunk == 0) chunk = prefill_chunk(ids.size());
   const uint32_t wide = chunk <= kPfC ? 0 : chunk <= kPfCWide ? 1 : 2;   // the walk width (Dev::tp)
   require(chunk <= model_.pf_rows, "chunk " + std::to_string(chunk) + " exceeds the prefill scratch's " +
@@ -860,6 +863,328 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   }
   for (auto& D : P.dev)   // the scratch is idle until the next prefill: lend it to the tier
     if (D->lend) D->lend->fill();
+}
+
+void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
+  const model::Qwen4ExpDesc& d = model_.desc;
+  const auto bad = [](const std::string& what) {
+    throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine::prefill_runs: " + what);
+  };
+  if (runs.empty() || runs.size() > seqs()) bad(std::to_string(runs.size()) + " runs");
+  if (block_hook_) bad("a block hook is set (each run ends at its snapshot point; the caller stores after the call)");
+  if (!pass_heads_.empty()) bad("the last call's heads have not all run (prefill_head)");
+  const uint32_t K = uint32_t(runs.size()), cap = model_.pf_rows;
+  uint32_t total = 0;
+  for (uint32_t k = 0; k < K; ++k) {
+    if (runs[k].slot >= seqs() || runs[k].n == 0 || !runs[k].ids) bad("a run's slot or ids");
+    for (uint32_t j = 0; j < k; ++j)
+      if (runs[j].slot == runs[k].slot) bad("slot " + std::to_string(runs[k].slot) + " has two runs");
+    for (uint32_t i = 0; i < runs[k].n; ++i)
+      if (runs[k].ids[i] >= d.vocab) bad("id " + std::to_string(runs[k].ids[i]) + " is outside the vocabulary");
+    total += runs[k].n;
+  }
+  if (total > kTpPfChunks * cap)
+    bad(std::to_string(total) + " rows exceed " + std::to_string(kTpPfChunks) + " passes of " + std::to_string(cap));
+  // each run's calls act on its request: bound on this thread for the call, as bind() binds a request's own thread
+  const struct Bound {
+    uint64_t serial;
+    uint32_t seq;
+    ~Bound() {
+      bound_serial_ = serial;
+      bound_seq_ = seq;
+    }
+  } was{bound_serial_, bound_seq_};
+  const auto use = [&](uint32_t slot) {
+    bound_serial_ = serial_;
+    bound_seq_ = slot;
+  };
+  if (K == 1) {   // one run: prefill() of its ids, its head with it
+    use(runs[0].slot);
+    prefill(std::vector<uint32_t>(runs[0].ids, runs[0].ids + runs[0].n));
+    if (runs[0].last) pass_heads_.push_back({runs[0].slot, 0, kHeadRan, 0});
+    return;
+  }
+  const std::lock_guard running(run_mu_);   // another request's lists are not on the cards
+  std::vector<uint32_t> base(K);
+  for (uint32_t k = 0; k < K; ++k) {   // what prefill() does before its chunks, on the run's request
+    use(runs[k].slot);
+    if (q().broken) throw std::runtime_error("tensor parallel: a crossing failed earlier in this session; reset() first");
+    q().rows_at = kNoRows;
+    claim();
+    base[k] = q().cards[0]->ctl->pos;
+    if (size_t(base[k]) + runs[k].n > max_len_)
+      bad("pos " + std::to_string(base[k]) + " + " + std::to_string(runs[k].n) + " ids exceeds max_len " +
+          std::to_string(max_len_));
+    for (uint32_t r = 0; r < 2; ++r) {
+      Card& c = *q().cards[r];
+      if (c.pending && !c.fence.wait_for(uint64_t(opt_.timeout_ms) * 1000000ull))
+        fail("card " + std::to_string(r) + "'s last decode step is still running");
+      c.pending = false;
+    }
+    if (spec_on()) {
+      flush_gdn();
+      q().verify_k = kNoVerify;
+    }
+    flush_projection();
+    need_pages(base[k] + runs[k].n, "a prompt");
+  }
+  // The passes: the runs in order, each pass up to cap rows (a run that does not fit leads the next with its rest).
+  struct Part {
+    uint32_t k, pos, rows, row0;
+  };
+  std::array<std::vector<Part>, kTpPfChunks> parts;
+  uint32_t fill[kTpPfChunks] = {}, n = 1;
+  for (uint32_t k = 0; k < K; ++k)
+    for (uint32_t pos = base[k], left = runs[k].n; left != 0;) {
+      if (fill[n - 1] == cap) ++n;
+      const uint32_t a = std::min(left, cap - fill[n - 1]);
+      parts[n - 1].push_back({k, pos, a, fill[n - 1]});
+      fill[n - 1] += a;
+      pos += a;
+      left -= a;
+    }
+  const uint32_t wmax = *std::max_element(fill, fill + n);
+  const uint32_t wide = wmax <= kPfC ? 0 : wmax <= kPfCWide ? 1 : 2;
+  prepare_prefill();
+  Q4TpPrefillState& P = *pf_;
+  const uint64_t tmo = P.timeout_ns;
+  use(runs[0].slot);
+  for (uint32_t r = 0; r < 2; ++r)   // the walk's card descriptor: the requests' (one copy a card)
+    for (auto& per_width : P.dev[r]->tp)
+      for (Q4TpPrefill& t : per_width) t.card = &q().cards[r]->desc;
+  const bool staged = total >= kPfRingMinRows;
+  for (uint32_t r = 0; r < 2; ++r)
+    if (Q4LendState* L = P.dev[r]->lend.get()) {
+      const uint32_t lv = L->level_;
+      L->reclaim(staged, P.dev[r]->tp[wide][0].rows);
+      if (lv != L->level_)
+        for (const std::unique_ptr<Seq>& sq : seqs_)
+          if (sq->cpu) sq->cpu->set_rows(r, L->rows());
+      P.dev[r]->ring->use_level(L->level_);
+    }
+  std::vector<Part> all;
+  for (uint32_t h = 0; h < n; ++h) all.insert(all.end(), parts[h].begin(), parts[h].end());
+  for (uint32_t r = 0; r < 2; ++r)
+    if (!P.run_ctl[r])
+      P.run_ctl[r] = std::make_unique<l0::Mem>(q().cards[r]->ctx, l0::MemKind::Host,
+                                               2 * (size_t(seqs()) + kTpPfChunks) * sizeof(Control));
+  // --n-gram-location ssd: each part's rows at its rows of its pass's slot (host; both cards read it)
+  constexpr uint32_t kPleSlots = 2 * kTpPfChunks;
+  if (q().ple && ple_chunks_.empty())
+    for (uint32_t k = 0; k < kPleSlots; ++k)
+      ple_chunks_.push_back(std::make_unique<l0::Mem>(q().cards[0]->ctx, l0::MemKind::Host,
+                                                      size_t(model_.pf_rows) * Q4PleStage::row_bytes(d)));
+  // the drafter (card 1): each run's rows inside its window of its end, staged run after run
+  std::vector<uint32_t> df_from(K, 0), stage0(K, 0);
+  const size_t tap_row = drafter_ ? drafter_->tap_layers().size() * size_t(d.hidden) * 2 : 0;
+  if (drafter_) {
+    const uint64_t w = drafter_->window();
+    uint32_t at = 0;
+    for (uint32_t k = 0; k < K; ++k) {
+      const uint64_t end = uint64_t(base[k]) + runs[k].n;
+      df_from[k] = uint32_t(end > w ? std::max<uint64_t>(base[k], end - w) : base[k]);
+      stage0[k] = at;
+      at += uint32_t(end - df_from[k]);
+    }
+    if (size_t(at) + 256 > df_staging_->size() / tap_row)
+      bad("the runs' tapped rows (" + std::to_string(at) + ") exceed the drafter's staging");
+  }
+  P.reset_events();
+  std::vector<Qwen4ExpMtpPrefill> mp(all.size());
+  std::vector<Q4PfTaps> taps(all.size());
+  std::array<std::array<std::vector<Q4PfRun>, 2>, kTpPfChunks> pr;
+  for (uint32_t h = 0, j = 0; h < n; ++h)
+    for (const Part& t : parts[h]) {
+      const PrefillRunIn& in = runs[t.k];
+      use(in.slot);
+      const void* ple = nullptr;
+      if (q().ple) {
+        uint8_t* dst = ple_chunks_[h]->as<uint8_t>() + size_t(t.row0) * Q4PleStage::row_bytes(d);
+        q().ple->collect(q().ple->chunk(base[t.k], in.ids, t.pos, t.rows, dst));
+        ple = dst;
+      }
+      Q4PfTaps* tp = nullptr;
+      if (drafter_ && t.pos + t.rows > df_from[t.k]) {
+        Q4PfTaps& x = taps[j];
+        x.r0 = df_from[t.k] > t.pos ? df_from[t.k] - t.pos : 0;
+        x.dst = df_staging_->as<uint8_t>() + (size_t(stage0[t.k]) + t.pos + x.r0 - df_from[t.k]) * tap_row;
+        x.stride = uint32_t(drafter_->tap_layers().size()) * d.hidden;
+        x.layers = &drafter_->tap_layers();
+        tp = &x;
+      }
+      if (q().mtp) {   // the head's pass covers positions pos - 1 .. pos + rows - 2 (from 0 at pos 0), on card 1
+        Q4TpPrefillState::Dev& D = *P.dev[1];
+        Control* hc = P.run_ctl[1]->as<Control>() + 2 * j + 1;
+        *hc = *q().mtp->hctl.as<Control>();
+        hc->pos = t.pos == 0 ? 0 : t.pos - 1;
+        hc->n_active = mtp_prefill_rows(t.pos, t.rows);
+        mp[j] = {};
+        mp[j].bufs = q().mtp.get();
+        mp[j].R = D.mtp_R.get();
+        mp[j].embed = q().mtp_bind.embed;
+        mp[j].hctl = hc;
+        mp[j].partials = D.mtp_part.get();
+        mp[j].q16 = D.mtp_q16.get();
+      }
+      for (uint32_t r = 0; r < 2; ++r) {
+        Q4TpPrefillState::Dev& D = *P.dev[r];
+        std::memcpy(D.ids_at(h) + t.row0, in.ids + (t.pos - base[t.k]), size_t(t.rows) * 4);
+        Control* c = P.run_ctl[r]->as<Control>() + 2 * j;
+        *c = *q().cards[r]->ctl;
+        c->pos = t.pos;
+        c->n_active = t.rows;
+        pr[h][r].push_back({t.row0, t.pos, t.rows, &q().cards[r]->buffers, c, D.ids_at(h) + t.row0, ple,
+                            q().mtp && r == 1 ? &mp[j] : nullptr, drafter_ && r == 1 ? tp : nullptr});
+      }
+      ++j;
+    }
+  // the passes in flight: each a chunk of prefill_pair_tp, its Control the first part's at the pass's rows
+  uint32_t pos[kTpPfChunks], C[kTpPfChunks], rest = 0;
+  for (uint32_t h = 1; h < n; ++h) rest += fill[h];
+  const bool ring = n >= 2 && pf_ring_staged(fill[0], rest);
+  const bool defer = P.dev[0]->bcs && P.dev[1]->bcs && fill[0] >= kPfCLong;
+  std::array<std::array<Q4TpChunk, 2>, kTpPfChunks> k{};
+  std::array<std::array<Q4PfRing, 2>, kTpPfChunks> rv{};
+  for (uint32_t h = 0; h < n; ++h) {
+    pos[h] = parts[h][0].pos;
+    C[h] = fill[h];
+    for (uint32_t r = 0; r < 2; ++r) {
+      Q4TpPrefillState::Dev& D = *P.dev[r];
+      D.tp[wide][h].card = &seqs_[runs[parts[h][0].k].slot]->cards[r]->desc;   // the walk's: its first run's request's
+      if (D.ring && ring) rv[h][r] = D.ring->view(h == 0, h + 1 == n, defer);
+      const Q4PfRun& r0 = pr[h][r][0];
+      Control* c = D.ctl_at(h);
+      *c = *r0.ctl;
+      c->n_active = fill[h];
+      k[h][r] = {&D.cx, &D.kc, &D.s, &model_.parts[r], r0.b, c, D.ids_at(h), &D.tp[wide][h], r0.mtp,
+                 D.ring && ring ? &rv[h][r] : nullptr, nullptr, r0.ple_stage};
+      k[h][r].runs = pr[h][r];
+    }
+  }
+  try {
+    prefill_pair_tp(model_, k, pos, C, n);
+  } catch (...) {   // a walk's own error (a missing binary, a shape check): release what waits, then throw
+    P.release();
+    for (auto& dv : P.dev) dv->cx.wait_for(tmo);
+    q().broken = true;
+    throw;
+  }
+  for (uint32_t r = 0; r < 2; ++r)
+    if (!P.dev[r]->cx.wait_for(tmo)) {
+      P.release();
+      P.dev[1 - r]->cx.wait_for(tmo);
+      P.dev[r]->cx.wait_for(tmo);
+      fail("card " + std::to_string(r) + "'s prefill of " + std::to_string(K) + " runs (" + std::to_string(total) +
+           " rows) did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
+    }
+  // each run's tapped rows into its session's ring: card 1's staged rows into card 0's finished pass scratch by card
+  // 1's copy engine, then at prefill width there (the rows the heads read are not touched), else 8 rows a replay
+  if (drafter_) {
+    Q4TpPrefillState::Dev& D = *P.dev[0];
+    uint8_t* const local = D.s.xg.as<uint8_t>();
+    for (uint32_t kk = 0; kk < K; ++kk) {
+      const uint32_t end = base[kk] + runs[kk].n, rows = end - df_from[kk];
+      if (rows == 0) continue;
+      use(runs[kk].slot);
+      const auto df = df_use();
+      flush_projection();
+      if (prefill_sizes(q().cards[0]->desc, max_len_, D.tp[wide][0].rows).xg < size_t(prefill::pad256(rows)) * tap_row)
+        bad("the pass scratch holds fewer than the drafter's tapped rows");
+      const uint8_t* staging = df_staging_->as<uint8_t>() + size_t(stage0[kk]) * tap_row;
+      if (ze_command_list_handle_t b = P.dev[1]->bcs) {
+        ZE_CHECK(zeCommandListAppendMemoryCopy(b, local, staging, size_t(rows) * tap_row, nullptr, 0, nullptr));
+        if (zeCommandListHostSynchronize(b, tmo) != ZE_RESULT_SUCCESS)
+          fail("card 1's copy of the drafter's taps did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
+      } else {
+        q().cards[0]->imm.copy(local, staging, size_t(rows) * tap_row);
+      }
+      if (!q4_project_wide(*drafter_, D.cx, D.kc, D.s, q().cards[0]->desc, max_len_, D.tp[wide][0].rows, local,
+                           df_from[kk], rows)) {
+        drafter_project(local, df_from[kk], rows);
+        continue;
+      }
+      if (!D.cx.wait_for(tmo))
+        fail("card 0's drafter projection at " + std::to_string(df_from[kk]) + " did not finish within " +
+             std::to_string(opt_.timeout_ms) + " ms");
+    }
+  }
+  for (uint32_t j = 0; j < all.size() && q().mtp; ++j) {   // the head's Control as the run's last part left it
+    use(runs[all[j].k].slot);
+    q().mtp->hctl.as<Control>()->pos = mp[j].hctl->pos;
+    q().mtp->hctl.as<Control>()->n_active = mp[j].hctl->n_active;
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> last_at(K);   // each run's last part: its pass, its last row there
+  for (uint32_t h = 0; h < n; ++h)
+    for (const Part& t : parts[h]) last_at[t.k] = {h, t.row0 + t.rows - 1};
+  pass_w_ = wide;
+  for (uint32_t kk = 0; kk < K; ++kk) {
+    const PrefillRunIn& in = runs[kk];
+    use(in.slot);
+    if (q().ple) q().ple->note(base[kk], in.ids, in.n);
+    const uint32_t end = base[kk] + in.n;
+    if (in.last) {
+      pass_heads_.push_back({in.slot, last_at[kk].first, last_at[kk].second, end});
+    } else {   // where prefill()'s head leaves the request
+      for (auto& c : q().cards) {
+        c->ctl->pos = end;
+        c->ctl->n_active = 1;
+      }
+    }
+  }
+  if (pass_heads_.empty())   // no head reads the scratch: lend it to the tier
+    for (auto& D : P.dev)
+      if (D->lend) D->lend->fill();
+}
+
+void Qwen4ExpTpEngine::prefill_head(uint32_t slot) {
+  const auto it = std::find_if(pass_heads_.begin(), pass_heads_.end(), [&](const PassHead& h) { return h.slot == slot; });
+  if (it == pass_heads_.end())
+    throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine::prefill_head: slot " + std::to_string(slot) +
+                             " has no ending run in the last call");
+  const PassHead h = *it;
+  pass_heads_.erase(it);
+  if (h.row == kHeadRan) return;   // prefill() ran it
+  const struct Bound {
+    uint64_t serial;
+    uint32_t seq;
+    ~Bound() {
+      bound_serial_ = serial;
+      bound_seq_ = seq;
+    }
+  } was{bound_serial_, bound_seq_};
+  bound_serial_ = serial_;
+  bound_seq_ = slot;
+  const std::lock_guard running(run_mu_);
+  Q4TpPrefillState& P = *pf_;
+  for (auto& c : q().cards) {   // the head reads and writes the card's Control (device memory): the host's in
+    c->ctl->pos = h.end - 1;
+    c->ctl->n_active = 1;
+    c->imm.copy(c->buffers.control.ptr(), c->ctl_host.ptr(), sizeof(Control));
+  }
+  const uint32_t last_slot = (P.units - 1) & 1u;
+  for (uint32_t r = 0; r < 2; ++r) {
+    Q4TpPrefillState::Dev& D = *P.dev[r];
+    const Q4TpPrefill& t = D.tp[pass_w_][h.pass];
+    // with the MTP head its pass left the run's last R row in the head's hh row 0
+    const void* R_last = q().mtp && r == 1 ? q().mtp->hh_row(0) : nullptr;
+    prefill_head_tp(D.cx, D.kc, D.s, model_, model_.parts[r], q().cards[r]->buffers, h.row, t.fold[last_slot], t.rows,
+                    r, q().cards[r]->desc, t.H, t.inj, R_last);
+  }
+  for (uint32_t r = 0; r < 2; ++r)
+    if (!P.dev[r]->cx.wait_for(P.timeout_ns)) {
+      P.release();
+      P.dev[1 - r]->cx.wait_for(P.timeout_ns);
+      fail("card " + std::to_string(r) + "'s prefill head of request " + std::to_string(slot) +
+           " did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
+    }
+  for (auto& c : q().cards) {   // its outputs (the head's ids and values, the crossing state) back
+    c->imm.copy(c->ctl_host.ptr(), c->buffers.control.ptr(), sizeof(Control));
+    c->imm.copy(c->state_host.ptr(), c->state.ptr(), c->state.size());
+  }
+  merge_heads();
+  if (pass_heads_.empty())
+    for (auto& D : P.dev)
+      if (D->lend) D->lend->fill();
 }
 
 }  // namespace runtime::qwen4exp

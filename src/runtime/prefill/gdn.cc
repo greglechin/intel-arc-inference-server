@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "kernels/prefill/pf_kernels.h"
+#include "loader/loader.h"
 #include "loader/small_layout.h"
 #include "model/qwen35.h"
 #include "runtime/buffer_sizes.h"
@@ -61,7 +62,7 @@ void require(bool ok, const std::string& what) {
 
 // probes only: B70_PF_GDN_DUMP=<dir> writes the intra-chunk stages' REAL inputs - the
 // l2normed xb [C][conv rows] bf16, g_cum and beta [C][v-heads] fp32 - of the process's gdn_chunk calls
-// 0, 9 and 21 (Ornith's layers 0, 12 and 28 in the first chunk) as <dir>/gdn<call>_{xb,g,beta}.bin and
+// 0, 9 and 21 as <dir>/gdn<call>_{xb,g,beta}.bin and
 // a one-line <dir>/gdn<call>.txt (C, k-heads, v-heads, conv rows). It waits on the host: never in a timed run.
 void dump_gdn_inputs(Context& cx, const PrefillScratch& s, uint32_t C) {
   static const char* const dir = std::getenv("B70_PF_GDN_DUMP");
@@ -154,30 +155,38 @@ static const char* gdn_a2_entry() { return "pf_gdn_A2_hilo"; }
 // writer stores the same entry, so the value read is unchanged.
 static std::atomic<const char*> g_scan_launched{nullptr};
 
-// Qwen3.8 on one card (a dense model at the reference 16 / 48 heads) runs Ornith's bitwise GDN forms: the conv +
+// Qwen3.8 on one card (the reference 16 / 48 heads) runs the bundled GDN forms: the conv +
 // l2norm as one launch (pf_gdn_front_PL), the scan writing o as bf16 words (pf_gdn_scan_OB) and the sub-group head
 // reading them (pf_gated_head_OB), and pf_gdn_wu staging vb / kb as bf16 words (pf_gdn_wy_WB). A tensor-parallel
 // card's 8 / 24 heads keep the plain binaries.
 static bool dense_bundle(const model::ModelDesc& d) {
-  return !d.is_moe() && d.gdn_k_heads == kernels::kRefGdnKHeads && d.gdn_v_heads == kernels::kRefGdnVHeads;
+  return d.gdn_k_heads == kernels::kRefGdnKHeads && d.gdn_v_heads == kernels::kRefGdnVHeads;
 }
 // Qwen3.8's tensor-parallel card (8 / 24 heads): the scan at 16 state columns a work-group (_OB_V16: 192 work-groups a
 // chunk, 96 left part of the card idle) on the one-card scan's bf16 o, which the sub-group head reads (_OB) - bitwise
 // the plain scan and head.
 static bool tp_scan_v16(const model::ModelDesc& d) {
-  return !d.is_moe() && d.gdn_k_heads * 2 == kernels::kRefGdnKHeads && d.gdn_v_heads * 2 == kernels::kRefGdnVHeads;
+  return d.gdn_k_heads * 2 == kernels::kRefGdnKHeads && d.gdn_v_heads * 2 == kernels::kRefGdnVHeads;
 }
-// Phase 2: a MoE model's launches 2-3 are one and, on l0, 5-8 one. Qwen3.8's one-card
-// walk (not a pipeline stage's) binds the same one-launch 5-8 (pf_gdn_intra at 16 / 48 heads) on both backends.
-static bool intra_one_launch(const model::ModelDesc& d, PrefillBackend b, bool one_card) {
-  return d.is_moe() ? b == PrefillBackend::L0 : dense_bundle(d) && one_card;
-}
-size_t gdn_chunk_launches(const model::ModelDesc& d, PrefillBackend b, bool one_card) {
-  return kGdnChunkLaunches - (d.is_moe() || dense_bundle(d) ? 1 : 0) - (intra_one_launch(d, b, one_card) ? 3 : 0);
+// Qwen3.8's one-card walk (not a pipeline stage's) binds launches 5-8 as one (pf_gdn_intra at 16 / 48 heads) on
+// both backends.
+static bool intra_one_launch(const model::ModelDesc& d, bool one_card) { return dense_bundle(d) && one_card; }
+size_t gdn_chunk_launches(const model::ModelDesc& d, bool one_card) {
+  return kGdnChunkLaunches - (dense_bundle(d) ? 1 : 0) - (intra_one_launch(d, one_card) ? 3 : 0);
 }
 bool ab_on_gemm(const model::ModelDesc& d) { return runtime::prefill_ab_on_gemm(d); }
+void make_route_slabs(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t first,
+                      uint32_t last) {
+  const model::ModelDesc& d = *m.desc;
+  if (!ab_on_gemm(d)) return;
+  for (const model::LayerDesc& L : d.layer_descs()) {
+    if (L.index < first || L.index >= last || L.kind != model::LayerKind::GDN) continue;
+    const loader::DeviceWeight& ab = loader::prefill_ab(m, L.index);
+    tiled_slab(cx, kc, s, ab.mem.ptr(), ab.shape.N, d.hidden);
+  }
+}
 bool qkvz_bf16(const model::ModelDesc& d, uint32_t C) {
-  return (d.is_moe() || dense_bundle(d)) && C > kPfSmallMaxRows;
+  return dense_bundle(d) && C > kPfSmallMaxRows;
 }
 
 const char* gdn_scan_entry_name() { return gdn_scan_entry(); }
@@ -191,10 +200,9 @@ static const char* gdn_solve_entry() { return "pf_gdn_solve"; }
 
 void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                const void* qkvz_partials, const float* ab_out, float* gdn_state,
-               uint16_t* conv_ring, const void* small, uint16_t* y, PrefillBackend backend,
-               bool partials_bf16, bool one_card) {
-  require(!partials_bf16 || s.desc().is_moe() || dense_bundle(s.desc()),
-          "bf16 qkv||z partials are read by pf_gdn_front: a MoE model's or Qwen3.8's 16 / 48 heads");
+               uint16_t* conv_ring, const void* small, uint16_t* y, bool partials_bf16, bool one_card) {
+  require(!partials_bf16 || dense_bundle(s.desc()),
+          "bf16 qkv||z partials are read by pf_gdn_front: Qwen3.8's 16 / 48 heads");
   require(C > 0, "C must be > 0");
   require(C <= s.chunk_cap(),
           "C = " + std::to_string(C) + " exceeds the scratch's chunk cap " +
@@ -231,11 +239,11 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
   cx.launch(kc(conv, "pf_gdn_seed"), conv_groups, 1, 1,
             {PtrArg(conv_ring), PtrArg(p_seed), arg_val(pos)});
   profile_wait(cx, Phase::kGdnSeed);
-  if (d.is_moe() || dense) {
+  if (dense) {
     //  2-3 - the conv1d + SiLU and the q / k l2norm in one launch (pf_gdn_front.cl),
     //      bitwise the pair below; FB = 32 positions a work-group.
     const std::string front =
-        kernels::pf_gdn_front_variant(k_heads, heads) + (partials_bf16 ? "_PB" : dense ? "_PL" : "");
+        kernels::pf_gdn_front_variant(k_heads, heads) + (partials_bf16 ? "_PB" : "_PL");
     cx.launch(kc(front, "pf_gdn_front"), conv_groups, (C + 31) / 32, 1,
               {PtrArg(qkvz_partials), PtrArg(p_seed), PtrArg(small), PtrArg(p_xb), PtrArg(conv_ring),
                arg_val(pos), arg_val(C)});
@@ -262,11 +270,10 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
             {PtrArg(ab_out), PtrArg(small), PtrArg(p_g), PtrArg(p_beta), arg_val(C)});
   profile_wait(cx, Phase::kGdnGate);
   dump_gdn_inputs(cx, s, C);
-  if (intra_one_launch(d, backend, one_card)) {
+  if (intra_one_launch(d, one_card)) {
     //  5-8 - A, T, w / u and A2 in one launch: pf_gdn_intra.cl, one work-group per
     //      (v-head, sub-chunk), the scan's inputs in its layouts. Judged, not bitwise: DPAS dots, a blocked
-    //      solve, T as hi / lo limbs (Q1-Q4 bf16 as before). A MoE model: l0 only (on l0-int8 it flips a
-    //      determined row of prefill_gate_ornith_l0-int8, 2026-11-12 record). Qwen3.8: the one-card walk
+    //      solve, T as hi / lo limbs (Q1-Q4 bf16 as before). Qwen3.8: the one-card walk
     //      on both backends at 16 / 48 heads (INTRA_WU2).
     cx.launch(kc(kernels::pf_gdn_intra_variant(k_heads, heads), "pf_gdn_intra"), heads, nch, 1,
               {PtrArg(p_xb), PtrArg(p_g), PtrArg(p_beta), PtrArg(p_w), PtrArg(p_u), PtrArg(p_A2),
@@ -306,11 +313,10 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
              PtrArg(gdn_state), PtrArg(p_o), arg_val(C)});
   g_scan_launched.store(scan_entry);     // the dispatch proof, after the append
   profile_wait(cx, Phase::kGdnScan);
-  // 10 - the gated head. It belongs to the mixer, not to the caller. A MoE model's (Ornith) and Qwen3.8's
-  //      one-card walk run one sub-group a (position, head), 8 heads a work-group, on the bf16 o the scan wrote
-  //      (pf_gated_head.cl).
-  if (d.is_moe() || dense || v16)
-    cx.launch(kc.get(kernels::pf_gated_head_variant(k_heads, heads) + (partials_bf16 ? "_PB" : dense || v16 ? "_OB" : ""),
+  // 10 - the gated head. It belongs to the mixer, not to the caller. Qwen3.8's one-card walk and its tp card run
+  //      one sub-group a (position, head), 8 heads a work-group, on the bf16 o the scan wrote (pf_gated_head.cl).
+  if (dense || v16)
+    cx.launch(kc.get(kernels::pf_gated_head_variant(k_heads, heads) + (partials_bf16 ? "_PB" : "_OB"),
                      "pf_gated_head_sg"),
               heads / 8, C, 1,
               {PtrArg(qkvz_partials), PtrArg(p_o), PtrArg(gated_w), PtrArg(y), arg_val(C)});

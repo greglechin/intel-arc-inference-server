@@ -66,30 +66,40 @@ class Walk {
 
   // the head side of a split draft (build_dflash_draft_head): the exact rerank of the candidates the layers' list
   // copied over, the selector's projection and the walk - on the head's card, over its copies of the rows
-  CapturedStep head(const DFlashTarget& t, const l0::Mem& control) {
+  CapturedStep head(const DFlashTarget& t, const void* control, size_t control_bytes) {
     check_common();
     require(hs_ && w_.candidate_head && t.head && t.head->kind == model::WeightKind::Int8 && !tp_ &&
-                t.head->shape.N == d_.vocab && control.size() >= sizeof(Control),
+                t.head->shape.N == d_.vocab && control_bytes >= sizeof(Control),
             "the split head is the candidate head's path over a full int8 target head");
-    for (const std::string& v : {kd::rerank_variant(w_.candidates, d_.hidden), kd::select_variant(d_.v2(), sh_, fold())})
+    for (const std::string& v : {kd::rerank_variant(w_.candidates, d_.hidden),
+                                 ctrls_ ? kd::select_seqs_variant(M_, int4()) : kd::select_variant(d_.v2(), sh_, fold())})
       require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
     rerank(t, hs_->x->ptr(), hs_->candidate->ptr(), hs_->cand->ptr(), hs_->unary->ptr());
     if (d_.v2()) gemv(*w_.sel_proj, hs_->x->ptr(), hs_->hid->ptr());
-    select(control.ptr(), hs_->cand->ptr(), hs_->unary->ptr(), d_.v2() ? hs_->hid->ptr() : hs_->unary->ptr());
+    select(control, hs_->cand->ptr(), hs_->unary->ptr(), d_.v2() ? hs_->hid->ptr() : hs_->unary->ptr());
     return finish(head_launches(d_), "split head");
+  }
+  // the batched draft's head side (build_dflash_draft_head_seqs): head()'s over the row table, each block's drafts
+  // into its slot's Control ctrls[z] and its session's readback
+  CapturedStep head_seqs(const DFlashTarget& t, const std::vector<const void*>& ctrls) {
+    require(ctrls.size() >= 2 && ctrls.size() <= kd::kSeqs && b_.seqs && group_fits(ctrls.size()),
+            "the batched split head is built for 2..4 slots, a Control a session");
+    ctrls_ = &ctrls;
+    return head(t, ctrls[0], sizeof(Control));
   }
 
   CapturedStep draft(const DFlashTarget& t, const l0::Mem& control) { return draft(t, control.ptr(), control.size()); }
   // the batched draft - the same walk over the row table (DFlashBuffers::seqs), block z the engine's slot
-  // z: its Control ctrls[z], its session z's ring and readback. Only the block-aware launches change binary.
+  // z0_ + z: its Control ctrls[z], its session z0_ + z's ring and readback. Only the block-aware launches change binary.
   // On a TP card (`tp_`) the half's walk up to its candidates (draft()'s TP form), four blocks of kM rows: the
   // all-reduces at the list's rows on the link's landing (the target's 32-row one).
   CapturedStep draft_seqs(const DFlashTarget& t, const std::vector<const void*>& ctrls, uint32_t rows) {
-    require(ctrls.size() >= 2 && ctrls.size() <= kd::kSeqs && b_.seqs && b_.sessions.size() + 1 == ctrls.size() &&
-                opt_.dflash_attn_dpas && sh_.NH == (tp_ ? kd::kQwen38Tp.NH : kd::kQwen38.NH) && d_.v2() &&
-                (!tp_ || rows == kd::kSeqsRows),
-            "the batched draft is built for 2..4 slots, one card (or a TP card's half at four blocks), DFlash 2 with "
-            "the DPAS attention");
+    require(ctrls.size() >= 2 && ctrls.size() <= kd::kSeqs && b_.seqs && group_fits(ctrls.size()) &&
+                opt_.dflash_attn_dpas && d_.v2() &&
+                (tp_ ? sh_.NH == kd::kQwen38Tp.NH && rows == kd::kSeqsRows
+                     : &sh_ == &kd::kQwen38 || (&sh_ == &kd::kQwen4Moe && rows == kd::kM)),
+            "the batched draft is built for 2..4 slots, one card (Qwen3.8's drafter, or Qwen4-35B-A3B's at kM rows) or "
+            "a TP card's half at four blocks, DFlash 2 with the DPAS attention");
     // four blocks of kM rows - the int4 drafter with the 2-bit candidate head (its binaries).
     require(rows == kd::kM || (rows == kd::kSeqsRows && b_.draft_rows >= rows && int4() && w_.candidate_head &&
                                w_.candidate_bits == 2),
@@ -131,7 +141,7 @@ class Walk {
                                  w_.candidate_bits, w_.candidates, sh_);
     std::vector<std::string> need = variants;
     if (ctrls_)
-      for (const std::string& v : kd::seqs_variants(M_, int4())) need.push_back(v);
+      for (const std::string& v : kd::seqs_variants(M_, int4(), sh_)) need.push_back(v);
     if (M_ != kd::kM && !tp_) {   // the wide forms (the linears' are gemm_sm's names at M_)
       need = kd::seqs_variants(M_, int4());
       need.push_back(kernels::gemm_sm_variant(M_ - 1, *kernels::small_m_tuning(d_.hidden, N, 1, 3)));
@@ -143,8 +153,8 @@ class Walk {
     for (const std::string& v : need)
       require(std::ifstream(kernels::path(v)).good(),
               v + " is not compiled (" + kernels::path(v) + "): build with B70_DFLASH=ON");
-    require(!hs_ || (w_.candidate_head && !tp_ && !ctrls_ && M_ == kd::kM),
-            "the split draft is one block of the candidate head's path on one card's shapes");
+    require(!hs_ || (w_.candidate_head && !tp_ && M_ == kd::kM),
+            "the split draft is the 8 rows of the candidate head's path on one card's shapes");
     const uint32_t M = M_, H = d_.hidden;
 
     layer_ = -1;
@@ -189,7 +199,7 @@ class Walk {
         k.arg_ptr(0, b_.seqs->ptr());
         k.arg_ptr(1, b_.q.ptr());
         for (uint32_t z = 0; z < kd::kSeqs; ++z) {
-          const DFlashBuffers::Session x = b_.session(z < ctrls_->size() ? z : 0);
+          const DFlashBuffers::Session x = b_.session(z0_ + (z < ctrls_->size() ? z : 0));
           k.arg_ptr(2 + z, at(x.ring_k->ptr(), l * ring_layer));
           k.arg_ptr(6 + z, at(x.ring_v->ptr(), l * ring_layer));
         }
@@ -358,11 +368,11 @@ class Walk {
       k.arg_ptr(0, b_.seqs->ptr());
       for (uint32_t z = 0; z < kd::kSeqs; ++z) {
         k.arg_ptr(1 + z, (*ctrls_)[z < ctrls_->size() ? z : 0]);
-        k.arg_ptr(10 + z, b_.session(z < ctrls_->size() ? z : 0).out->ptr());
+        k.arg_ptr(10 + z, b_.session(z0_ + (z < ctrls_->size() ? z : 0)).out->ptr());
       }
-      k.arg_ptr(5, b_.cand.ptr());
-      k.arg_ptr(6, b_.unary.ptr());
-      k.arg_ptr(7, b_.hid->ptr());
+      k.arg_ptr(5, cand);
+      k.arg_ptr(6, unary);
+      k.arg_ptr(7, hid);
       k.arg_ptr(8, w_.pred->ptr());
       k.arg_ptr(9, w_.succ->ptr());
       launch(k, uint32_t(ctrls_->size()));
@@ -465,8 +475,7 @@ class Walk {
   // The kernels' shapes are z-lab/Qwen3.8-27B-DFlash2's beside Qwen3.8 (kernels::dflash::kQwen38),
   // incoai/Qwen3.8-Flash-Next-DFlash2's beside Flash-Next (kFlashNext) or RadixArk/Qwen4-35B-A3B-Dflash2's beside
   // Qwen4-35B-A3B (kQwen4Moe, causal inside the block); another drafter's config is refused here by
-  // name before a command is appended (its binaries are its stage's: Ornith's v1 drafter
-  // has a full-attention layer and a 16-row block).
+  // name before a command is appended.
   void check_common() {
     const kd::Shape& s = sh_;
     require(d_.hidden == s.H && d_.inter == s.I && d_.q_heads == s.NH && d_.kv_heads == s.NKV && d_.head_dim == s.HD &&
@@ -557,13 +566,16 @@ class Walk {
   }
   // The block-aware prep kernels' binary: the SEQS form in the batched draft.
   // A TP card's half: its heads' build (kernels::dflash::prep_seqs_variant's `heads`).
-  std::string seqs_prep() const {
-    return ctrls_ ? kd::prep_seqs_variant(M_, int4(), tp_ ? sh_.NH : 0) : kd::prep_variant(sh_, fold());
+  std::string seqs_prep() const { return ctrls_ ? prep_seqs() : kd::prep_variant(sh_, fold()); }
+  // the SEQS prep at the list's rows: a TP card's half by its heads, kQwen4Moe's drafter by its heads and hidden
+  std::string prep_seqs() const {
+    const bool other = &sh_ == &kd::kQwen4Moe;
+    return kd::prep_seqs_variant(M_, int4(), tp_ || other ? sh_.NH : 0, other ? sh_.H : 0);
   }
   // The row-wise prep kernels' binary: the block's, or the wide list's SEQS build - FOLD's strides
   // are its M.
   std::string prep() const {
-    return M_ == kd::kM ? kd::prep_variant(sh_, fold()) : kd::prep_seqs_variant(M_, int4(), tp_ ? sh_.NH : 0);
+    return M_ == kd::kM ? kd::prep_variant(sh_, fold()) : prep_seqs();
   }
   kd::Shape wsh() const {   // the attention's shape at the list's rows
     kd::Shape w = sh_;
@@ -681,12 +693,26 @@ class Walk {
     return std::move(step_);
   }
 
+  // the batched forms over sessions z0_ .. z0_ + n - 1: every session of the buffers, or past kSeqs sessions a group of
+  // them (DFlashDrafter's two groups)
+  bool group_fits(size_t n) const {
+    const size_t all = b_.sessions.size() + 1;
+    return z0_ + n <= all && (all > kd::kSeqs || n == all);
+  }
+
+ public:
+  Walk& group(uint32_t z0) {
+    z0_ = z0;
+    return *this;
+  }
+
+ private:
   // the sessions whose control block and readback the list reads or writes: the batched lists' slots, else its own
   std::vector<DFlashBuffers::Session> list_sessions() const {
     const uint32_t n = ctrls_ ? uint32_t(ctrls_->size()) : rows_;
     if (n == 0) return {s_};
     std::vector<DFlashBuffers::Session> v;
-    for (uint32_t z = 0; z < n; ++z) v.push_back(b_.session(z));
+    for (uint32_t z = 0; z < n; ++z) v.push_back(b_.session(z0_ + z));
     return v;
   }
 
@@ -696,6 +722,7 @@ class Walk {
   DFlashBuffers& b_;
   const DFlashBuffers::Session s_;   // the session the list binds (0: the buffers' own)
   const std::vector<const void*>* ctrls_ = nullptr;   // the batched draft's slot Controls
+  uint32_t z0_ = 0;   // the batched draft's first session: block z is session z0_ + z (a group of kSeqs sessions)
   uint32_t rows_ = 0;                                  // the rows projection's slots (0: one session's)
   uint32_t M_ = kd::kM;                                // the list's rows (kSeqsRows: four blocks)
   const CaptureOptions opt_;
@@ -737,8 +764,8 @@ CapturedStep build_dflash_draft(l0::Context& ctx, const loader::DFlashWeights& w
 
 CapturedStep build_dflash_draft_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                      DFlashBuffers& b, const std::vector<const void*>& controls,
-                                     const CaptureOptions& opt, uint32_t rows) {
-  return Walk(ctx, w, b, opt).draft_seqs(t, controls, rows);
+                                     const CaptureOptions& opt, uint32_t rows, uint32_t z0) {
+  return Walk(ctx, w, b, opt).group(z0).draft_seqs(t, controls, rows);
 }
 
 CapturedStep build_dflash_project_rows(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b,
@@ -760,7 +787,19 @@ CapturedStep build_dflash_draft_layers(l0::Context& ctx, const loader::DFlashWei
 CapturedStep build_dflash_draft_head(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                      DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,
                                      uint32_t session, const CaptureOptions& opt) {
-  return Walk(ctx, w, b, opt, nullptr, session, &hs).head(t, control);
+  return Walk(ctx, w, b, opt, nullptr, session, &hs).head(t, control.ptr(), control.size());
+}
+
+CapturedStep build_dflash_draft_layers_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                            DFlashBuffers& b, const std::vector<const void*>& controls,
+                                            const DFlashHeadSide& hs, const CaptureOptions& opt, uint32_t z0) {
+  return Walk(ctx, w, b, opt, nullptr, 0, &hs).group(z0).draft_seqs(t, controls, kernels::dflash::kM);
+}
+
+CapturedStep build_dflash_draft_head_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
+                                          DFlashBuffers& b, const std::vector<const void*>& controls,
+                                          const DFlashHeadSide& hs, const CaptureOptions& opt, uint32_t z0) {
+  return Walk(ctx, w, b, opt, nullptr, 0, &hs).group(z0).head_seqs(t, controls);
 }
 
 CapturedStep build_dflash_draft_tp(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,

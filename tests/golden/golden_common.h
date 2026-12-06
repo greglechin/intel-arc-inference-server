@@ -280,13 +280,13 @@ std::vector<uint32_t> read_ids(const std::string& path) {
 }
 bool exists(const std::string& p) { return std::ifstream(p).good(); }
 
-// ---- the f32 judge (Ornith) -----------------------------------
-// The bf16 golden rounds where HF's bf16 model rounds; on Ornith its own determined rows
-// disagree with exact arithmetic on the same weights (card run 2026-10-23: Ornith prose 18, cjk 14,
-// code 3), and the engine took exact arithmetic's token at the rows it "failed". So
-// its token gates JUDGE against the f32 teacher-forced reference - the same weights in
-// float32, every generated step forced to the bf16 golden's token (ornith_ref.py --dtype f32
-// --force; tools/oracle/ornith_ref.py), so its logits rows
+// ---- the f32 judge ---------------------------------------------
+// The bf16 golden rounds where HF's bf16 model rounds; on a MoE model its own determined rows
+// can disagree with exact arithmetic on the same weights (card run 2026-10-23: prose 18, cjk 14,
+// code 3 rows), and the engine took exact arithmetic's token at the rows it "failed". So
+// such a model's token gates JUDGE against the f32 teacher-forced reference - the same weights in
+// float32, every generated step forced to the bf16 golden's token (the model's reference script,
+// e.g. tools/oracle/kolibri_ref.py), so its logits rows
 // are the bf16 golden's contexts row for row - with the tie rule applied to ITS logits, widened
 // by the second ruling of the day to a top-2 gap within one bf16 ulp (judge_row
 // below). The bf16 golden stays a printed diagnostic beside it. Qwen3.8's
@@ -316,15 +316,7 @@ std::string take_judge(int& argc, char** argv) { return take_flag(argc, argv, "-
 // 2026-10-26. Such a row, if it fails, prints kAcceptNote with its gap and does not fail the test;
 // any other failing row still does; an accepted row that passes prints "accepted row now passes -
 // remove it". Set per registration in tests/CMakeLists.txt, holding exactly the rows that failed
-// on 2026-10-23. The rows and what is known (card 0, 2026-10-23; judge gap / bf16 ulp):
-//   golden_gate_ornith_i8head code 3 (0.138 / 0.125), cjk 15 (0.125 / 0.0625).
-//   prefill_gate_ornith_l0-int8 prose 22 (0.469), cjk 15 (0.118): the same kernels at chunk 16 pass
-//     both; the GDN state is as far from the pfi8 judge at chunk 2048 as at 16 (0.99476 / 0.99484
-//     prose), and the failing run's row-22 logits are the closer to the judge (cos 0.99709 / 0.99534).
-//   prefill_gate_ornith_l0_c16 (bf16) prose 18 (0.447), cjk 15: chunk widths 2048 / 64 / 32 / 16 / 8
-//     leave the state's distance to f32 flat (0.996 prose) and flip the rows non-monotonically
-//     (prose 18 wrong at 32 and 16, right at 8 and 2048) - chunk-boundary rounding of the GDN scan.
-//   cjk 15 is a 3-4-way f32 near tie (four ids within 0.31) that different variants resolve differently.
+// on 2026-10-23.
 // An entry may name the engine's id too, `prompt:step=id` (item 30 (4),  `cjk:15=99737`): it
 // then accepts that id at that row only; without `=id` any id.
 constexpr const char* kAcceptNote = "ACCEPTED (known divergence, 2026-10-23, debug 2026-10-26)";
@@ -377,7 +369,7 @@ double bf16_ulp_at(float v) {
   std::frexp(std::fabs(v), &e);
   return std::ldexp(1.0, e - 8);
 }
-// The MoE gates' near-tie (Ornith's ruling; the qwen4_exp golden test's too): the top_k-th and (top_k + 1)-th router
+// The MoE gates' near-tie (the qwen4_exp golden test's): the top_k-th and (top_k + 1)-th router
 // logits within one bf16 ulp of the former - the engine rounds the logits to bf16 before the softmax, so either expert
 // may take the last slot. `lg` holds at least the top_k + 1 largest logits of the row (any order).
 bool ulp_near_tie(const std::vector<float>& lg, uint32_t experts, uint32_t top_k) {
@@ -466,7 +458,7 @@ Judge open_judge(const std::string& dir, const std::string& prompt, const int32_
   Judge j;
   const std::string path = dir + "/" + prompt + ".golden.safetensors";
   if (!exists(path)) {
-    std::printf("SKIP: the f32 judge %s is absent (tools/oracle/ornith_ref.py)\n", path.c_str());
+    std::printf("SKIP: the f32 judge %s is absent (the model's reference script writes it)\n", path.c_str());
     std::exit(77);
   }
   j.g = std::make_unique<Golden>(path);

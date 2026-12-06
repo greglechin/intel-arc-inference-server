@@ -8,7 +8,8 @@
 //   1. cancellations: a cancelled request leaves the queue or frees its slot (a client
 //      disconnect never stalls the others: its row is simply not in the next step);
 //   2. grants: waiting requests take free slots in arrival order (Admission::Batched holds
-//      them up to `burst_hold_s` after the first arrival, or until they fill the free slots);
+//      them up to `burst_hold_s` after the first arrival, or until they fill the free slots; an idle engine with
+//      prompt passes holds them while the server still renders other received requests, up to kPassGatherS);
 //   3. at most one prefill call:
 //        Admission::Interleave (the default) - one chunk of the oldest prefilling request,
 //          at most `chunk` ids while other rows are decoding (the whole rest otherwise);
@@ -94,6 +95,8 @@ enum class Admission { Interleave, Batched };
 // which a pass full of minimum runs pays at most 5 % of the pass in per-run costs (a further run's own GDN chains
 // and attention ~3.7 ms on Qwen3.8 one card, 352 launches; a 2,048-row pass 1,094 ms: 10 runs of 192, 3.0 %).
 inline constexpr uint32_t kPassRowAlign = 64, kMinPassRun = 192;
+// The longest an idle pass engine holds a waiting request for others still being rendered (Scheduler::holds).
+inline constexpr double kPassGatherS = 0.25;
 
 struct SchedulerOptions {
   Admission admission = Admission::Interleave;
@@ -303,8 +306,13 @@ class Scheduler {
   size_t active() const;     // holding a slot (tick thread's view, read under the lock)
   // The seconds until a held burst is admitted; < 0 when nothing is held.
   double hold_remaining() const;
+  // The server's requests received and not yet submitted: +1 on receipt, -1 once submitted or refused. An idle
+  // engine with prompt passes holds its grants while any are, so requests sent together share the first pass.
+  void incoming(int delta);
 
  private:
+  bool holds() const;    // grants hold the waiting requests (Batched admission; an idle pass engine with incoming ones)
+  double hold_s() const;  // ... up to this long after the first arrival
   struct Impl;
   struct PrefillCall;   // one prefill call's requests and chunks
   void grant(const std::shared_ptr<Job>& job, uint32_t slot);

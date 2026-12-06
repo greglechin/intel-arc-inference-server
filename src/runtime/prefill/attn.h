@@ -75,8 +75,8 @@ const char* attn_mode_name(AttnMode m);
 // 0 runs today's one-pass launch (bitwise as before); otherwise the key range [0, pos) is cut
 // into flash_split_count(pos, span) spans of `span` keys (a multiple of the 64-key tile), one
 // work-group each per 8 rows and kv head, folded by pf_flash_merge (attn.cc has the measurement
-// behind the rule). Built at Qwen3.8's heads (24 / 4), a tensor-parallel card's (12 / 2) and Ornith's
-// (16 / 2, whose prefill walk gates in the merge); any other model keeps today's launch. Auto is the
+// behind the rule). Built at Qwen3.8's heads (24 / 4) and a tensor-parallel card's (12 / 2); any other model
+// keeps today's launch. Auto is the
 // engine's; Off / On are a test seam (the timing pairs and the f32 judge's two runs): On splits whenever
 // a split is possible (pos >= 64).
 enum class FlashSplit { Auto, Off, On };
@@ -111,12 +111,9 @@ void attn_prep_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C
 //     pf_gemm per QK^T ROW BLOCK (spec S3), one softmax, one P·V, and no wait --
 //     `attn_chunk_launches(C, backend)` below, the one term of the prefill
 //     launch arithmetic that depends on C.
-//     MoE prefill phase 3: with `gate_src` / `gate_out` given and attn_gate_fused(), the flash launch also does
-//     (3) below in its epilogue and writes `gate_out` instead of pf_o; it returns whether it did.
-bool attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
+void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                 const uint16_t* q, const uint16_t* kv_k, const uint16_t* kv_v,
-                PrefillBackend backend, const float* gate_src = nullptr, uint16_t* gate_out = nullptr,
-                const void* pages = nullptr);
+                PrefillBackend backend, const void* pages = nullptr);
 
 // (3) The output gate: `out[m][h*256+d] =
 //     rne_bf16(f32(rne_bf16(o)) . sigmoid(f32(rne_bf16(gate))))`, with the gate
@@ -175,16 +172,16 @@ inline size_t attn_chunk_launches_composed(const model::ModelDesc& d, uint32_t C
 // q and the outputs offset by r: every row's walk, value and order is the one launch's, bitwise). One 4096-row
 // launch keeps three times the work-groups of the card in flight that drift apart over the long causal walk;
 // tools/probe/probe_pf_attn_long --sub, card 0, ratio to the 8-row kernel, one 4096-row launch -> 2048-row launches:
-// Qwen3.8 at 64k keys 0.733 -> 0.668, 128k 0.706 -> 0.677; Ornith at 128k 0.704 -> 0.606-0.618. 1024-row launches
-// time as 2048 (Ornith 128k 0.617, Qwen3.8 C 2048 at 128k 0.616 vs 0.626 whole), 512 lose (0.804): too few work-groups.
+// Qwen3.8 at 64k keys 0.733 -> 0.668, 128k 0.706 -> 0.677. 1024-row launches
+// time as 2048 (Qwen3.8 C 2048 at 128k 0.616 vs 0.626 whole), 512 lose (0.804): too few work-groups.
 constexpr uint32_t kPairLaunchRows = 2048;
-// A split chunk (flash_split_span at `pos`) adds the merge. A whole chunk on Qwen3.8's or Ornith's heads (pair
+// A split chunk (flash_split_span at `pos`) adds the merge. A whole chunk on Qwen3.8's heads (pair
 // form, paged or int8 cache alike) is ceil(C / kPairLaunchRows) launches, any other chunk one.
 inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, PrefillBackend b,
                                   AttnMode mode, uint32_t pos = 0, KvCache kv = KvCache::Bf16) {
   if (mode != AttnMode::Flash) return attn_chunk_launches_composed(d, C, b);
   if (flash_split_span(d, pos, C)) return 2;
-  const bool rowed = (d.fa_q_heads == 24 && d.fa_kv_heads == 4) || (d.fa_q_heads == 16 && d.fa_kv_heads == 2) ||
+  const bool rowed = (d.fa_q_heads == 24 && d.fa_kv_heads == 4) ||
                      (d.fa_q_heads == 12 && d.fa_kv_heads == 2 && kv == KvCache::Int8 &&
                       b == PrefillBackend::L0Int8);   // the int8-score pair on a tp card
   return rowed ? (C + kPairLaunchRows - 1) / kPairLaunchRows : 1;
@@ -192,14 +189,6 @@ inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, Prefill
 inline size_t attn_chunk_launches(const model::ModelDesc& d, uint32_t C, PrefillBackend b, uint32_t pos = 0,
                                   KvCache kv = KvCache::Bf16) {
   return attn_chunk_launches(d, C, b, attn_mode(), pos, kv);
-}
-// MoE prefill phase 3: Ornith's 16 / 2 heads gate inside the pair flash launch on a bf16 cache (the prefill walk), or
-// inside the merge of a split chunk, so the walk's gate launch is 0 there; the int8 cache keeps pf_attn_gate_kv8.
-inline bool attn_gate_fused(const model::ModelDesc& d, KvCache kv) {
-  return kv == KvCache::Bf16 && attn_mode() == AttnMode::Flash && d.fa_q_heads == 16 && d.fa_kv_heads == 2;
-}
-inline size_t attn_gate_launches(const model::ModelDesc& d, KvCache kv) {
-  return attn_gate_fused(d, kv) ? 0 : kAttnGateLaunches;
 }
 
 }  // namespace runtime::prefill

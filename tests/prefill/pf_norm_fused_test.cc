@@ -1,7 +1,7 @@
 // pf_norm_fused.cl's
 // pf_res_norm - the residual fold and the RMSNorm in one launch - against the two-launch walk it replaces
 // (pf_res_fold + pf_norm_finish), every byte of the residual and of x, at the hidden size given on the command line
-// (Ornith 2048, Qwen3.8 5120), S_PREV 0 and 1, M = 2048 (a chunk) and M = 37 (a ragged tail), on random rows of a
+// (Qwen4-35B-A3B 2048, Qwen3.8 5120), S_PREV 0 and 1, M = 2048 (a chunk) and M = 37 (a ragged tail), on random rows of a
 // residual stream's magnitudes.
 //
 // with `mtp` after the hidden size (the MTP head's prompt-pass forms, built with the head): the ZERO_RESID

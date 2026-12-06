@@ -16,7 +16,7 @@
 //                               by P2P writes; needs peer access both ways. Prefill by the
 //                               wavefront, --spec mtp / auto / lookup with the MTP head whole
 //                               on each card, b70-serve with the prefix cache; no l0-int8 prefill (refused by name).
-//                               replica (b70-serve, Qwen3.8 and Ornith): the
+//                               replica (b70-serve, Qwen3.8): the
 //                               model on both cards, one engine each, two requests served at once
 //                               (each bitwise what it is alone on its card); every other model and
 //                               b70-decode refuse it by name, one visible card is refused.
@@ -101,11 +101,6 @@ inline void check_tp(const PipelineArgs& a, const TpContext& c) {
 // descriptor is the one built, model::tp_card_desc).
 inline void check_tp_model(const std::string& architecture, const std::string& model) {
   if (architecture == "Qwen3_5ForConditionalGeneration") return;
-  if (architecture == "Qwen3_5MoeForConditionalGeneration")   // Ornith: ~3B active parameters a token
-    throw std::runtime_error("--parallel tp is not built for " + (model.empty() ? std::string("Qwen3.5-MoE") : model) +
-                             ": its active weights are too small to split - two cards would synchronise every layer "
-                             "over PCIe and decode slower than one. Use --parallel replica (a copy per card) to speed "
-                             "up parallel requests");
   throw std::runtime_error("--parallel tp supports Qwen3.8-27B only; " +
                            (model.empty() ? std::string("this checkpoint (no readable config.json)") : model) +
                            " runs --parallel auto, 1 or pp");
@@ -172,17 +167,16 @@ inline void check_pipeline(const PipelineArgs& a, const PipelineContext& c) {
 }
 
 // --parallel replica's refusals that need no device.
-// The architectures (config.json's architectures[0]) with sequence slots - several requests on one card (
-// Ornith too) - and with a replica engine: runtime::Engine's models, one engine per card.
+// The architectures (config.json's architectures[0]) with sequence slots - several requests on one card - and with
+// a replica engine: runtime::Engine's models, one engine per card.
 inline bool slots_architecture(const std::string& architecture) {
-  return architecture == "Qwen3_5ForConditionalGeneration" ||      // Qwen3.8 (model::qwen38)
-         architecture == "Qwen3_5MoeForConditionalGeneration";     // Ornith (model::ornith)
+  return architecture == "Qwen3_5ForConditionalGeneration";   // Qwen3.8 (model::qwen38)
 }
 inline bool replica_architecture(const std::string& architecture) { return slots_architecture(architecture); }
 // `model` names the checkpoint in the refusal ("" when its config.json could not be read).
 inline void check_replica_model(const std::string& architecture, const std::string& model) {
   if (replica_architecture(architecture)) return;
-  throw std::runtime_error("--parallel replica serves Qwen3.8 and Ornith only (one engine per card, its requests "
+  throw std::runtime_error("--parallel replica serves Qwen3.8 only (one engine per card, its requests "
                            "sharing the card); " +
                            (model.empty() ? std::string("this checkpoint (no readable config.json)") : model) +
                            " has no replica engine - --parallel auto, 1 or pp");
@@ -210,8 +204,8 @@ inline void require_two_devices_for_replica(uint32_t gpus) {
 
 // --max-num-seqs N (vLLM's flag, the same meaning): how many requests run at once - the user's
 // choice, and the context follows (the card's KV page pool, shared by its requests: cli::settle_pool). N = 1 (the default): one slot. N > 1: two cards run replica, each card its slots (card 0 the
-// odd one), one card its slots; at most kSlotsPerCard slots a card. Several slots a card are Qwen3.8's and
-// Ornith's (b70_serve.cc refuses the others by config.json). --parallel tp takes up to kTpSlots: one model copy over
+// odd one), one card its slots; at most kSlotsPerCard slots a card. Several slots a card are Qwen3.8's
+// (b70_serve.cc refuses the others by config.json). --parallel tp takes up to kTpSlots: one model copy over
 // both cards, the requests on one KV page pool split by heads over them (Qwen3.8).
 inline constexpr uint32_t kSlotsPerCard = runtime::SlotDims::kMaxSeqs;
 inline constexpr uint32_t kTpSlots = runtime::SlotDims::kMaxTpSeqs;

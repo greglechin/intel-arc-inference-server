@@ -5,8 +5,10 @@
 #include <mutex>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -99,6 +101,14 @@
 // once (each pair's crossings spin on the other card): a step, a draft chain and a prompt hold run_mu_, so requests on
 // their own threads take turns a step at a time; reset and the snapshot calls hold it too (reset releases a waiting
 // prompt list, the snapshots share the copy lists), so they never run beside another request's prompt.
+//
+// Several requests beside the drafter (build_rows; b70-serve under cli::SlotsEngineT): a step of 2..4 requests is one
+// batched draft (the split draft's two lists over every request's block: draft_tap_rows) and one verify of their rows
+// (verify_rows) - a list a card over a pair of row cards of their own at 16 rows: the embedding, the linears, the MoE,
+// the two crossings and the head's half once over all rows in the 16-row list's form; each request's PLE block, GDN
+// step (4-row runs: one launch for all, gdn_step's RUNS build) and attention on its own card's rows (4 a request, or 8
+// each of two - the 8-row lists' form); each request's argmaxes into its own Controls, which the host merges as its
+// own verify's. Its 4-row runs are the 16-row list's form, not the narrow verify lists' bits (as the 8-row lists are).
 namespace runtime::qwen4exp {
 
 struct Q4TpPrefillState;   // runtime/qwen4exp/qwen4exp_tp_prefill.cc
@@ -167,6 +177,40 @@ class Qwen4ExpTpEngine {
   // replayed `replays` times beside the other card's (Control as verify(k) left it); each launch's mean device time in
   // us, walk order, and its labels into `labels`.
   std::vector<double> profile_verify(uint32_t card, uint32_t k, uint32_t replays, std::vector<std::string>* labels);
+  // --- several requests (see the header) ---------------------------------------------------------
+  // cli::SlotsEngineT's names for the requests and their rows
+  static constexpr uint32_t kMaxRows = kWideRows;
+  uint32_t slots() const { return seqs(); }
+  uint32_t slot_len(uint32_t) const { return max_len_; }
+  uint32_t max_rows() const { return (group1_ ? 2 : 1) * kWideRows; }   // two row groups past 4 requests
+  bool share_page(uint32_t, uint32_t, uint32_t) { return false; }   // no prefix pages shared between requests
+  l0::Context& context() const;   // card 0's
+  // The row cards and a list a card for each set of 2..4 requests of a group (beside the drafter, without the CPU
+  // experts route, where the 16-row list's and the GDN step's RUNS binaries are built); a no-op otherwise.
+  void build_rows();
+  bool rows_built() const { return groups_[0].cards[0] != nullptr; }
+  // the drafts a run of a verify over `n` requests takes: two requests 8 rows each, more 4 rows each
+  uint32_t rows_max_k(uint32_t n) const { return n == 2 && !groups_[0].lists8[0].empty() ? kDfRows - 1 : kMaxDraft; }
+  // Qwen4ExpEngine::verify_rows' contract: run i is request `slot` with its pending id and k drafts in its Controls;
+  // afterwards each request is as after its own verify(k) (verify_ids(), read_logits_into(), commit() act on its rows),
+  // rows_ids() holds every run's k + 1 argmaxes back to back. A lone run, or one without room for its rows, takes its
+  // own verify(k).
+  struct Run {
+    uint32_t slot, k;
+  };
+  void verify_rows(const std::vector<Run>& runs);
+  const uint32_t* rows_ids() const { return rows_ids_.data(); }
+  void read_rows_logits_into(float* host, uint32_t r0, uint32_t n);
+  // Qwen4ExpEngine::draft_tap_rows' contract over the split draft: the layers' list on card 0, then the head's on card
+  // 1, each run's drafts into both of its Controls' cur_token[1..k].
+  struct DraftRun {
+    uint32_t slot = 0, k = 0;
+    float temperature = 0.0f;
+    uint64_t seed = 0;
+  };
+  void draft_tap_rows(const std::vector<DraftRun>& runs);
+  const dflash::DFlashDraftOut& tap_readback(uint32_t slot) const { return drafter_->readback(slot); }
+
   // The expert tier's device read-back at construction: block words read through each card's table.
   size_t expert_words_checked() const { return words_checked_; }
   // --n-gram-location ssd: Qwen4ExpEngine's (one staging both cards read, card 0's ids compared).
@@ -181,6 +225,26 @@ class Qwen4ExpTpEngine {
   // finish within the bound releases both lists, throws naming the card and the chunk, and the engine stays failed
   // until reset().
   void prefill(const std::vector<uint32_t>& ids, uint32_t chunk = 0);
+  // Several requests' prompt pieces in one call of up to kTpPfChunks passes in flight (prefill_pair_tp, a pass in place
+  // of each chunk): run i is request runs[i].slot's next runs[i].n ids from its pos, `last` when they end its prompt.
+  // The runs fill the passes in order, each at most model().pf_rows rows (a run that does not fit leads the next with
+  // its rest). Per run what prefill() does first (its buffers claimed, its pages taken, its GDN rows flushed, its
+  // pending verify and projection dropped / run), then the passes - each run's own state, MTP head pass and DFlash
+  // taps on its buffers (the taps of its rows inside the drafter's window of its end, projected into its session's
+  // ring after the call) - and each run's state as prefill() leaves it (a run that does not end its prompt: pos + n).
+  // An ending run's head runs at prefill_head(slot), before the next call. One run is prefill() of its ids (its head
+  // run there): bitwise and launch for launch. Each slot at most once; no block hook (the caller cuts each run at its
+  // snapshot points and stores after the call).
+  struct PrefillRunIn {
+    uint32_t slot = 0;
+    const uint32_t* ids = nullptr;
+    uint32_t n = 0;
+    bool last = false;
+  };
+  void prefill_runs(std::span<const PrefillRunIn> runs);
+  // The head of slot `slot`'s ending run of the last prefill_runs: both cards' heads on its last row, merged into its
+  // Controls (pos = the prompt's end, the first id pending), as after prefill().
+  void prefill_head(uint32_t slot);
   // The chunk rows a prompt of n ids takes: up to kTpPfChunks x kPfC ids (one group in flight) kPfC, whose walk leaves
   // a wider scratch's lent tails in place; under kPfLongFrom ids kPfCWide (at most model().pf_rows), whose walk
   // leaves the far tails in place; longer prompts a quarter of n rounded up to whole kPfC, at least kPfCWide and at most
@@ -207,12 +271,12 @@ class Qwen4ExpTpEngine {
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
 
   // --- the server's calls (cli::pp::PipelineEngineAdapterT) --------------------------------------
-  // snapshots in the ONE-CARD host layouts (runtime/qwen4exp/qwen4exp_sizes.h's state_runs / kv_runs over
-  // Q4Placement::one: an entry is the same bytes whichever of --parallel 1 / pp / tp wrote it). Each one-card run is
-  // cut into the cards' pieces: a GDN layer's state is card 0's v-heads then card 1's; a conv ring row's channels q |
-  // k | v, each card 0's part then card 1's; a K / V row's two kv heads card 0's then card 1's (int8: a scale row's
-  // two scales the same way); the replicated tensors
-  // (the indexer keys and tails, the PLE state) are card 0's on save and both cards' on load.
+  // snapshots in the one-card runs and sizes (runtime/qwen4exp/qwen4exp_sizes.h's state_runs / kv_runs over
+  // Q4Placement::one). Each one-card run is cut into the cards' pieces: a GDN layer's state is card 0's v-heads then
+  // card 1's; a conv ring row's channels q | k | v, each card 0's part then card 1's; a K / V run (int8: a scale run)
+  // card 0's rows of its kv head, then card 1's - one contiguous copy a card, so its K / V bytes are not the one-card
+  // engine's; the replicated tensors (the indexer keys and tails, the PLE state) are card 0's on save and both cards'
+  // on load.
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t n_pos) const;
   KvCache kv_cache() const { return model_.desc.kv8 ? KvCache::Int8 : KvCache::Bf16; }
@@ -293,6 +357,10 @@ class Qwen4ExpTpEngine {
   [[noreturn]] void fail(const std::string& what);
   // Both cards' crossing state words after `what` finished: a failed wait throws (fail) naming it.
   void check_crossings(const std::string& what);
+  // card r's failed crossing in `c`'s state words as a sentence (empty: none)
+  static std::string crossing_error(const Card& c, uint32_t r, const std::string& what);
+  // the crossings and bindings of a pair of cards (`wide`: the wide-form lists' too)
+  void wire(std::array<std::unique_ptr<Card>, 2>& cards, bool wide);
   void ple_init();
   void expert_check();
   CapturedStep build_card(uint32_t r, ProfileEvents* prof, const CpuExperts* cpu = nullptr);
@@ -316,7 +384,7 @@ class Qwen4ExpTpEngine {
   std::vector<std::unique_ptr<Qwen4ExpPool>> pools_;
   std::optional<KvPool> pool_;
   mutable std::mutex pool_mu_;
-  static constexpr uint32_t kNoVerify = ~0u;
+  static constexpr uint32_t kNoVerify = ~0u, kNoRows = ~0u;
   // A request: its cards, the head's buffers, binding and draft event, the iteration's bookkeeping.
   struct Seq {
     uint32_t index = 0;    // its sequence in the KV page pool
@@ -324,7 +392,8 @@ class Qwen4ExpTpEngine {
     // lends nothing), and whether they hold lent experts now (from its reset until its next call that uses them)
     std::vector<uint32_t> lend_group;
     bool lent = false;
-    uint32_t kv_end = 0;   // several requests: the positions [0, kv_end) it may have written since its reset
+    uint32_t kv_end = 0xFFFFFFFFu;   // the positions [0, kv_end) it may have written since its reset (all before the
+                                     // first)
     // before cards - their lists wait on its events and read its host buffers, so it is destroyed after them.
     std::unique_ptr<CpuExperts> cpu;
     // --n-gram-location ssd: the staged PLE rows both cards' gathers read (before cards: destroyed after their lists)
@@ -337,12 +406,28 @@ class Qwen4ExpTpEngine {
     MtpBinding mtp_bind;
     std::unique_ptr<l0::SyncEvent> draft_ev;
     uint32_t verify_k = kNoVerify, verify_pos = 0, last_verify_m = 0;
+    uint32_t rows_at = kNoRows;   // its first row in the last verify_rows' lists while its logits are read from there
+    uint32_t rows_g = 0;          // ... of its group's row cards
     bool rings = false;       // the last verify was a wide-form list: its commit runs the commit list
     uint32_t wide_x0 = 0;     // its row 0 id (the commit list's PLE ring reads wide_cur[0])
     l0::CmdList* df_pending = nullptr;   // a deferred commit's projection list
     [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows;
   };
   std::vector<std::unique_ptr<Seq>> seqs_;
+  // verify_rows: a group of up to 4 requests' row cards (16 rows, their own crossings), each card's lists by the set of
+  // the group's requests (slot order; lists8: two requests at 8 rows each) and its rows of the drafter's row taps.
+  // Up to 4 requests one group; past 4 (two cards' 8) two, requests group1_.. the second's: a step's verify a list a
+  // group (the Qwen4 verify lists are built up to 16 rows), each group's logits on its own row cards.
+  struct RowGroup {
+    std::array<std::unique_ptr<Card>, 2> cards;
+    std::array<std::map<std::vector<uint32_t>, CapturedStep>, 2> lists, lists8;
+  };
+  std::array<RowGroup, 2> groups_;
+  uint32_t group1_ = 0;   // the second group's first request (0: one group)
+  uint32_t group_of(uint32_t slot) const { return group1_ != 0 && slot >= group1_ ? 1 : 0; }
+  void verify_group(uint32_t g, const std::vector<Run>& runs);   // verify_rows' runs of one group
+  std::vector<Run> rows_runs_;          // the last verify_rows' runs, its argmaxes back to back
+  std::vector<uint32_t> rows_ids_;
   uint32_t seq_ = 0;   // the selected request
   Seq& q() const { return *seqs_[bound_serial_ == serial_ ? bound_seq_ : seq_]; }
   // bind()'s, a thread each: the engine by a serial no later engine reuses (an address can be: a thread that bound a
@@ -369,6 +454,14 @@ class Qwen4ExpTpEngine {
   size_t words_checked_ = 0;
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0;
   BlockHook block_hook_;
+  // prefill_runs' ending runs whose head is still to run: the slot, its pass and last row there, its prompt's end (row
+  // kHeadRan: prefill() ran it); the call's walk width (Q4TpPrefillState::Dev::tp)
+  struct PassHead {
+    uint32_t slot, pass, row, end;
+  };
+  static constexpr uint32_t kHeadRan = ~0u;
+  std::vector<PassHead> pass_heads_;
+  uint32_t pass_w_ = 0;
   bool wide_ = false;        // the 16-row list is built
   bool eight_ = false;       // the 8-row lists are built
   TapDrafter* drafter_ = nullptr;      // split over the cards (layers on card 0), borrowed
@@ -402,8 +495,7 @@ class Qwen4ExpTpEngine {
   // inside such a hook: each card's crossing list (the copy engine), save_kv's copies appended after the crossings
   // already on it and not waited for - the prefill waits for both lists before it returns
   std::array<ze_command_list_handle_t, 2> pf_kv_{};
-  // each card's copy-engine list: save_kv / load_kv's 2D copies between the cards' kv-head rows and the one-card host
-  // rows (lazy)
+  // each card's copy-engine list: save_kv / load_kv's copies (lazy)
   std::vector<l0::CmdList> snap_copy_;
   l0::CmdList& snap_copy(uint32_t card);
   // releases a prefill list waiting on a crossing that will not come and waits (bounded) for both

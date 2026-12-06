@@ -31,7 +31,7 @@ decided each design.
 
 | | |
 |---|---|
-| [12-kernels.md](12-kernels.md) | every GPU kernel of Qwen3.8 and Ornith's MoE prompt pass: what it computes, its layout decisions and its measured rate |
+| [12-kernels.md](12-kernels.md) | every GPU kernel of Qwen3.8 and the MoE prompt pass: what it computes, its layout decisions and its measured rate |
 | [15-step-anatomy.md](15-step-anatomy.md) | one decode step and one prompt chunk, launch by launch, in each run mode |
 | [16-int8-prefill.md](16-int8-prefill.md) | the opt-in int8 prompt pass: what runs in int8, what it gains, where it fails |
 

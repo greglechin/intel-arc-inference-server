@@ -16,6 +16,11 @@ Where a license is marked "unverified", the author has not checked it against th
      License: MIT.
      Source: the PPA's source package "level-zero", upstream https://github.com/oneapi-src/level-zero
 
+   OpenSSL 3 libssl.so.3 and libcrypto.so.3, package libssl3t64, from Ubuntu 26.04 (b70-serve's new-version
+   check). Docker image only, not in the tarball.
+     License: Apache-2.0.
+     Source: the Ubuntu source package "openssl" (apt source openssl), upstream https://www.openssl.org/
+
    GCC 16.2.0 runtime libraries libstdc++.so.6 and libgcc_s.so.1. In the Docker image and the tarball.
      License: GPL-3.0-or-later with the GCC Runtime Library Exception, version 3.1.
      Source: https://ftp.gnu.org/gnu/gcc/gcc-16.2.0/ (the Dockerfile builds from this tarball), upstream https://gcc.gnu.org/

@@ -2,7 +2,7 @@
 # DFlash 2 tap forms: the forced fp32 pass with every row recorded (card 0), then the offline acceptance (CPU)
 set -u
 T=$HOME/b70/trees/qwen4-quality; A=$HOME/b70/oracle-out/qwen4/a4-35b; R=$HOME/b70/oracle-out/qwen4/tapform; PY=$HOME/auto-round/.venv/bin/python
-TE=$(ls -d ~/b70/quant/qwen4-35b-a3b-tuned-current/export/*-w4g64)
+TE=$(ls -d ~/.cache/huggingface/hub/models--urakozz--Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ/snapshots/*)
 DR=$(ls -d ~/.cache/huggingface/hub/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots/*)
 export HF_HUB_OFFLINE=1 B70_DATA=$HOME/b70 PYTHONUNBUFFERED=1
 cd $T || exit 2

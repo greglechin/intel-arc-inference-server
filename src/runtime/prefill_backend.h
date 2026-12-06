@@ -10,9 +10,8 @@ namespace runtime {
 
 enum class PrefillBackend {
   L0,        // every GEMM on the Level Zero list, no host waits (the default)
-  L0Int8,    // L0, with the int4 linears on the h8 int8 path (opt-in); on a dense model every prompt linear
-             // (since 2026-11-21 the mixer linears too); a MoE model: W4A8 routed experts
-             // only, its mixer linears bf16 (runtime::l0_int8_bf16_linear)
+  L0Int8,    // L0, with the int4 linears on the h8 int8 path (opt-in): every prompt linear
+             // (since 2026-11-21 the mixer linears too)
 };
 
 inline const char* prefill_backend_name(PrefillBackend b) {

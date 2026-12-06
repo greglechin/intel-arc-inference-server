@@ -6,6 +6,10 @@ target_link_libraries(probe_bw PRIVATE b70_l0)
 b70_target_kernel_dir(probe_bw)
 add_dependencies(probe_bw kernel_bw_sum kernel_bw_sum_sweep kernel_bw_sum_lsc)
 
+# zeCommandListAppendMemoryCopyRegion between a device allocation and host memory, below and past 4 GiB into it
+add_executable(probe_copy_region probe_copy_region.cc)
+target_include_directories(probe_copy_region PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(probe_copy_region PRIVATE b70_l0)
 add_executable(probe_replay probe_replay.cc)
 target_include_directories(probe_replay PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(probe_replay PRIVATE b70_l0)
@@ -483,20 +487,6 @@ foreach(arm "32 16 6 1" "32 32 6 1" "64 16 6 1" "32 16 3 1" "32 16 1 1" "32 16 6
                    DEFINES KT=${KT} RPW=${R} HPW=${H} QREG=${QR} OPTIONS -cl-intel-256-GRF-per-thread)
   list(APPEND PFA_TARGETS kernel_pfa_KT${KT}_R${R}_H${H}_Q${QR})
 endforeach()
-
-# Ornith, `--heads 16x2`: today's tile text (KT 64, HPW 8 = the GQA group, EXP2 1) at RPW 8 / 16 / 32
-# with and without Q held in registers; the R8 Q0 arm is pf_flash_attn's own source line for line and must be bitwise it.
-if(B70_ORNITH)
-  foreach(arm "8 0" "8 1" "16 0" "16 1" "32 0" "32 1")
-    separate_arguments(f UNIX_COMMAND "${arm}")
-    list(GET f 0 R)
-    list(GET f 1 QR)
-    add_ocloc_kernel(pfao_KT64_R${R}_H8_Q${QR} SOURCE ${PFA_CL}
-                     DEFINES KT=64 RPW=${R} HPW=8 QREG=${QR} EXP2=1 FA_Q_HEADS=16 FA_KV_HEADS=2
-                     OPTIONS -cl-intel-256-GRF-per-thread)
-    list(APPEND PFA_TARGETS kernel_pfao_KT64_R${R}_H8_Q${QR})
-  endforeach()
-endif()
 
 add_executable(probe_flash_attn probe_flash_attn.cc)
 target_include_directories(probe_flash_attn PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -1122,6 +1112,34 @@ if(B70_VERIFY_M8 AND B70_KV8)
       list(APPEND PVD_TARGETS kernel_vdpas_${_tag}_M${MM}${_sfx})
     endforeach()
   endforeach()
+  # bf16 SOLO at the 8-row line's 8 key blocks and the row lists' 4 (`vdpas_solo_M8_T<T>`, probe_kv8_decode under
+  # PKD_BLOCKS=<T>)
+  foreach(TT 4 8)
+    add_ocloc_kernel(vdpas_solo_M8_T${TT} SOURCE ${PVD_CL}
+                     DEFINES CTRL_POS=0 CTRL_NACT=1 M=8 TGT=${TT} KT=32 PACK_H=0 KS=4 DSPLIT=256 QSPLIT=1 PSPLIT=1
+                             PAIR=1 PVX=2 SRB=2 KV8=0
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    list(APPEND PVD_TARGETS kernel_vdpas_solo_M8_T${TT})
+  endforeach()
+endif()
+# bf16 / int8 SOLO at a tensor-parallel card's 12 / 2 heads, 5..8 rows (`vdpas_solo_M<M>_T<T>_Q12KV2[_KV8]`,
+# probe_kv8_decode under PKD_TP=1, PKD_BLOCKS=<T>)
+if(B70_VERIFY_M8 AND B70_TP)
+  foreach(_arm "5;32" "6;32" "7;32" "8;8")
+    list(GET _arm 0 MM)
+    list(GET _arm 1 TT)
+    foreach(_kv 0 1)
+      set(_sfx "")
+      if(_kv)
+        set(_sfx _KV8)
+      endif()
+      add_ocloc_kernel(vdpas_solo_M${MM}_T${TT}_Q12KV2${_sfx} SOURCE ${PVD_CL}
+                       DEFINES CTRL_POS=0 CTRL_NACT=1 M=${MM} TGT=${TT} KT=32 PACK_H=0 KS=4 DSPLIT=256 QSPLIT=1 PSPLIT=1
+                               PAIR=1 PVX=${_solo_pvx_${MM}} SRB=2 KV8=${_kv} FA_Q_HEADS=12 FA_KV_HEADS=2
+                       OPTIONS -cl-intel-256-GRF-per-thread)
+      list(APPEND PVD_TARGETS kernel_vdpas_solo_M${MM}_T${TT}_Q12KV2${_sfx})
+    endforeach()
+  endforeach()
 endif()
 add_custom_target(pvd_kernels DEPENDS ${PVD_TARGETS})
 add_executable(probe_verify_attn probe_verify_attn.cc)
@@ -1410,8 +1428,8 @@ endif()
 # multi-work-group sort on real routes. `probe_moe_prefill.cl`
 # is a PROBE kernel: no runtime path binds `pmp_gemm`; the control runs the production binaries. PMP_ARMS is
 # "FORM NA NB WGM WGN CVT XSG OPT", the same list in the same order as kArms in probe_moe_prefill.cc; each arm is built
-# at Ornith's and Flash-Next's gate||up (SiLU epilogue) and down shapes, FORM 3 also with EPI 2 (the fp32 check).
-if(B70_ORNITH AND B70_Q4EXP)
+# at Flash-Next's gate||up (SiLU epilogue) and down shapes, FORM 3 also with EPI 2 (the fp32 check).
+if(B70_Q4EXP)
   set(PMP_CL ${CMAKE_CURRENT_SOURCE_DIR}/probe_moe_prefill.cl)
   set(PMP_ARMS "1 4 4 1 4 0 0 0" "1 4 4 1 4 2 0 0" "1 4 4 1 4 2 0 1" "2 4 4 4 4 2 0 0" "2 4 4 4 4 2 0 1"
                "2 4 4 4 4 2 0 2" "2 4 4 4 4 2 0 3" "2 4 4 8 4 2 0 3" "2 4 4 2 4 2 0 3" "3 4 4 1 4 0 0 0"
@@ -1422,7 +1440,7 @@ if(B70_ORNITH AND B70_Q4EXP)
                "1 4 2 1 8 4 0 1" "1 4 4 1 4 4 0 1" "1 8 2 1 8 2 0 9"
                "1 4 2 1 8 2 0 49" "1 4 2 1 8 9 0 49" "1 4 2 1 8 2 0 53"
                "1 4 2 1 8 2 0 17" "1 4 2 1 8 9 0 17" "1 4 2 1 8 2 0 21")
-  set(PMP_SHAPES "2048 1024 1" "512 2048 0" "2560 1280 1" "640 2560 0")
+  set(PMP_SHAPES "2560 1280 1" "640 2560 0")
   set(PMP_TARGETS "")
   foreach(arm ${PMP_ARMS})
     separate_arguments(a UNIX_COMMAND "${arm}")
@@ -1457,28 +1475,6 @@ if(B70_ORNITH AND B70_Q4EXP)
         list(APPEND PMP_TARGETS kernel_${_n})
       endforeach()
     endforeach()
-  endforeach()
-  # arm `shd`: the shared expert's two linears (block E, layout 1) through the production slab dequant
-  # and pf_gemm, at Ornith's shapes: gate||up K 2048 N 1024, down K 512 N 2048
-  foreach(shd "2048 1024" "512 2048")
-    separate_arguments(s UNIX_COMMAND "${shd}")
-    list(GET s 0 K)
-    list(GET s 1 N)
-    add_ocloc_kernel(pmp_shd_slab_K${K}_N${N}_L1 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_dequant_slab.cl
-                     DEFINES K=${K} N=${N} LAYOUT=1)
-    list(APPEND PMP_TARGETS kernel_pmp_shd_slab_K${K}_N${N}_L1)
-  endforeach()
-  # E1 (research 2026-11-18): the production pf_moe_q4gemm.cl with its register-plan defines, at Ornith's two shapes;
-  # the probe's q4.<tag> arms, checked against and timed beside the production binaries. PMQ_ARMS is "tag defines".
-  set(PMQ_ARMS "a NODB=1" "b NODB=1 PF_W=2 PF_A=1" "c NODB=1 PF_W=2 PF_A=1 AK16=1")
-  foreach(arm ${PMQ_ARMS})
-    separate_arguments(a UNIX_COMMAND "${arm}")
-    list(POP_FRONT a tag)
-    add_ocloc_kernel(pmq_${tag}_K2048_N1024_SILU SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_moe_q4gemm.cl
-                     DEFINES K=2048 N=1024 EXPERTS=256 SILU_EPI=1 ${a} OPTIONS -cl-intel-256-GRF-per-thread)
-    add_ocloc_kernel(pmq_${tag}_K512_N2048 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_moe_q4gemm.cl
-                     DEFINES K=512 N=2048 EXPERTS=256 ${a} OPTIONS -cl-intel-256-GRF-per-thread)
-    list(APPEND PMP_TARGETS kernel_pmq_${tag}_K2048_N1024_SILU kernel_pmq_${tag}_K512_N2048)
   endforeach()
   add_executable(probe_moe_prefill probe_moe_prefill.cc)
   target_include_directories(probe_moe_prefill PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests
@@ -1516,105 +1512,31 @@ if(B70_Q4EXP AND B70_TP)
                    kernel_pf_moe_q4gemm_K320_N2560)
 endif()
 
-# --- probe_gdn_intra: the GDN intra-chunk stages on real inputs (Ornith) ---------
+# --- probe_gdn_intra: the GDN intra-chunk stages on real inputs ---------
 # Control: today's pf_gdn_wy entries; D-a: pf_gdn_intra (src/kernels/prefill/pf_gdn_intra.cl), and its
 # INTRA_DBG build (A and T written out for the per-stage error). 
-if(B70_ORNITH)
-  add_ocloc_kernel(pf_gdn_intra_dbg_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_intra.cl
-                   DEFINES INTRA_DBG=1 GDN_K_HEADS=16 GDN_V_HEADS=32)
-  add_executable(probe_gdn_intra probe_gdn_intra.cc)
-  target_include_directories(probe_gdn_intra PRIVATE ${CMAKE_SOURCE_DIR}/src)
-  target_link_libraries(probe_gdn_intra PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
-  b70_target_kernel_dir(probe_gdn_intra)
-  add_dependencies(probe_gdn_intra kernel_pf_gdn_intra_dbg_GK16V32 kernel_pf_gdn_intra_GK16V32
-                   kernel_pf_gdn_wy_GK16V32 kernel_pf_gdn_scan_GK16V32)
-  # Qwen3.8's 16 / 48 heads (a dump of the one-card walk)
-  add_ocloc_kernel(pf_gdn_intra_dbg SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_intra.cl DEFINES INTRA_DBG=1)
-  add_dependencies(probe_gdn_intra kernel_pf_gdn_intra_dbg kernel_pf_gdn_intra kernel_pf_gdn_wy kernel_pf_gdn_scan)
-  # Qwen3.8-Flash-Next's tensor-parallel card at 8 / 24 heads (--synth 8,24,C; its one card is the 16 / 48 above)
-  if(B70_Q4EXP AND B70_TP)
-    add_ocloc_kernel(pf_gdn_intra_dbg_GK8V24 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_intra.cl
-                     DEFINES INTRA_DBG=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
-    add_dependencies(probe_gdn_intra kernel_pf_gdn_intra_dbg_GK8V24 kernel_pf_gdn_intra_GK8V24 kernel_pf_gdn_wy_GK8V24
-                     kernel_pf_gdn_scan_GK8V24)
-  endif()
+add_executable(probe_gdn_intra probe_gdn_intra.cc)
+target_include_directories(probe_gdn_intra PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(probe_gdn_intra PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
+b70_target_kernel_dir(probe_gdn_intra)
+# Qwen3.8's 16 / 48 heads (a dump of the one-card walk)
+add_ocloc_kernel(pf_gdn_intra_dbg SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_intra.cl DEFINES INTRA_DBG=1)
+add_dependencies(probe_gdn_intra kernel_pf_gdn_intra_dbg kernel_pf_gdn_intra kernel_pf_gdn_wy kernel_pf_gdn_scan)
+# Qwen3.8-Flash-Next's tensor-parallel card at 8 / 24 heads (--synth 8,24,C; its one card is the 16 / 48 above)
+if(B70_Q4EXP AND B70_TP)
+  add_ocloc_kernel(pf_gdn_intra_dbg_GK8V24 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_intra.cl
+                   DEFINES INTRA_DBG=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
+  add_dependencies(probe_gdn_intra kernel_pf_gdn_intra_dbg_GK8V24 kernel_pf_gdn_intra_GK8V24 kernel_pf_gdn_wy_GK8V24
+                   kernel_pf_gdn_scan_GK8V24)
 endif()
 
-# --- probe_gdn_arms: Ornith's GDN scan / intra against candidate builds of the same entries, real inputs, bitwise ---
-if(B70_ORNITH)
-  set(_pga_gdn GDN_K_HEADS=16 GDN_V_HEADS=32)
-  add_ocloc_kernel(pf_gdn_scan_pf1_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_scan.cl
-                   DEFINES ${_pga_gdn} SCAN_PF=1)
-  add_ocloc_kernel(pf_gdn_scan_pf2_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_scan.cl
-                   DEFINES ${_pga_gdn} SCAN_PF=2)
-  add_ocloc_kernel(pf_gdn_scan_cvt_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_scan.cl
-                   DEFINES ${_pga_gdn} GDN_CVT=1)
-  add_ocloc_kernel(pf_gdn_intra_cvt_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_intra.cl
-                   DEFINES ${_pga_gdn} GDN_CVT=1)
-  add_ocloc_kernel(pf_gdn_front_pl_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_front.cl
-                   DEFINES ${_pga_gdn} FRONT_PRELOAD=1)
-  add_ocloc_kernel(pf_gated_head_sg_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gated_head.cl
-                   DEFINES ${_pga_gdn} HEAD_SG=1)
-  add_ocloc_kernel(pf_gated_head_sgo_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gated_head.cl
-                   DEFINES ${_pga_gdn} HEAD_SG=1 HEAD_OBF16=1)
-  add_ocloc_kernel(pf_gdn_scan_obf_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_scan.cl
-                   DEFINES ${_pga_gdn} SCAN_OBF16=1)
-  list(APPEND _pga_diag kernel_pf_gated_head_sgo_GK16V32 kernel_pf_gdn_scan_obf_GK16V32)
-  add_ocloc_kernel(pf_gdn_intra_wu2_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_intra.cl
-                   DEFINES ${_pga_gdn} INTRA_WU2=1)
-  list(APPEND _pga_diag kernel_pf_gdn_intra_wu2_GK16V32)
-  foreach(qs 1 2)
-    add_ocloc_kernel(pf_gdn_scan_qs${qs}_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_scan.cl
-                     DEFINES ${_pga_gdn} SCAN_OBF16=1 SCAN_QS1=${qs})
-    list(APPEND _pga_diag kernel_pf_gdn_scan_qs${qs}_GK16V32)
-    add_ocloc_kernel(pf_gdn_scan_fold${qs}_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_scan.cl
-                     DEFINES ${_pga_gdn} SCAN_OBF16=1 SCAN_QS1=${qs} SCAN_FOLD=1)
-    list(APPEND _pga_diag kernel_pf_gdn_scan_fold${qs}_GK16V32)
-  endforeach()
-  list(APPEND _pga_diag kernel_pf_gdn_front_pl_GK16V32 kernel_pf_gated_head_sg_GK16V32 kernel_pf_gdn_front_GK16V32
-       kernel_pf_gated_head_GK16V32)
-  # DIAGNOSTIC: the scan without its o stage (1), its state update (2), its w.S (4)
-  foreach(dg 1 2 4 3)
-    add_ocloc_kernel(pf_gdn_scan_diag${dg}_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_scan.cl
-                     DEFINES ${_pga_gdn} SCAN_DIAG=${dg})
-    list(APPEND _pga_diag kernel_pf_gdn_scan_diag${dg}_GK16V32)
-  endforeach()
-  # DIAGNOSTIC: pf_gdn_intra stopped after stage 1 (A, A2) / 2 (T's diagonal blocks) / 3 (all of T) / 4 (T's hi / lo)
-  foreach(st 1 2 3 4)
-    add_ocloc_kernel(pf_gdn_intra_stop${st}_GK16V32 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_gdn_intra.cl
-                     DEFINES ${_pga_gdn} INTRA_STOP=${st})
-    list(APPEND _pga_diag kernel_pf_gdn_intra_stop${st}_GK16V32)
-  endforeach()
-  add_executable(probe_gdn_arms probe_gdn_arms.cc)
-  target_include_directories(probe_gdn_arms PRIVATE ${CMAKE_SOURCE_DIR}/src)
-  target_link_libraries(probe_gdn_arms PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
-  b70_target_kernel_dir(probe_gdn_arms)
-  add_dependencies(probe_gdn_arms kernel_pf_gdn_scan_pf1_GK16V32 kernel_pf_gdn_scan_pf2_GK16V32
-                   kernel_pf_gdn_scan_cvt_GK16V32 kernel_pf_gdn_intra_cvt_GK16V32 kernel_pf_gdn_intra_GK16V32
-                   kernel_pf_gdn_scan_GK16V32 ${_pga_diag} kernel_pf_gdn_scan kernel_pf_gdn_scan_OB kernel_pf_gdn_wy
-                   kernel_pf_gated_head kernel_pf_gated_head_OB kernel_pf_gdn_wy_WB)
-endif()
-
-# --- probe_route: pf_route.cl's tilings against pf_ab_proj (bitwise, then time); + the
-# dense pf_gemm arm ---------------
-if(B70_ORNITH)
-  set(_pfr_targets)
-  foreach(N 272 128)
-    foreach(cfg "16 2" "32 1" "32 2" "16 4" "64 1")
-      separate_arguments(c UNIX_COMMAND "${cfg}")
-      list(GET c 0 MT)
-      list(GET c 1 TC)
-      add_ocloc_kernel(pfr_K2048_N${N}_MT${MT}_TC${TC} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_route.cl
-                       DEFINES K=2048 N=${N} MT=${MT} TC=${TC})
-      list(APPEND _pfr_targets kernel_pfr_K2048_N${N}_MT${MT}_TC${TC})
-    endforeach()
-  endforeach()
-  add_executable(probe_route probe_route.cc)
-  target_include_directories(probe_route PRIVATE ${CMAKE_SOURCE_DIR}/src)
-  target_link_libraries(probe_route PRIVATE b70_prefill_host b70_l0)
-  b70_target_kernel_dir(probe_route)
-  add_dependencies(probe_route ${_pfr_targets} kernel_pf_moe_router_K2048_N272 kernel_pf_ab_proj_D2048 kernel_pf_gemm_T0)
-endif()
+# --- probe_gdn_arms: Qwen3.8's GDN scan / W-U / gated head against candidate builds of the same entries, bitwise ---
+add_executable(probe_gdn_arms probe_gdn_arms.cc)
+target_include_directories(probe_gdn_arms PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(probe_gdn_arms PRIVATE b70_prefill_host b70_runtime b70_loader b70_l0 b70_model)
+b70_target_kernel_dir(probe_gdn_arms)
+add_dependencies(probe_gdn_arms kernel_pf_gdn_scan kernel_pf_gdn_scan_OB kernel_pf_gdn_wy kernel_pf_gated_head
+                 kernel_pf_gated_head_OB kernel_pf_gdn_wy_WB)
 
 # --- probe_qwen_pf_gemm: Qwen3.8's bf16 slab walk at a full chunk, candidate arms -----------------------
 # Arms built from the production sources with one extra
@@ -1669,14 +1591,8 @@ b70_target_kernel_dir(probe_gdn_slots)
 add_dependencies(probe_gdn_slots kernel_probe_gdn_plain_M8 kernel_gdn_step_slots_M1_N8 kernel_gdn_step_slots_M8_N8
                  kernel_probe_gdn_plain_M16 kernel_probe_gdn_slots_M16_N16)
 
-# one served context's row on a MoE model, per prefill backend.
-add_executable(probe_moe_int8_replay probe_moe_int8_replay.cc)
-target_include_directories(probe_moe_int8_replay PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(probe_moe_int8_replay PRIVATE b70_prefill_host b70_runtime b70_loader b70_model b70_l0)
-b70_target_kernel_dir(probe_moe_int8_replay)
-
 # --- probe_pf_attn_long: the full-chunk prefill attention deep in the cache, today's binary against PAIR ---------
-# `pfal_H<hpw>[_Q16KV2]` is src/kernels/prefill/pf_flash_attn.cl's PAIR form (two sub-groups share 16 rows of a head) at
+# `pfal_H<hpw>` is src/kernels/prefill/pf_flash_attn.cl's PAIR form (two sub-groups share 16 rows of a head) at
 # HPW q-heads a work-group. No production binary binds these.
 set(PFAL_TARGETS "")
 foreach(H 1 2 3 6)
@@ -1684,14 +1600,6 @@ foreach(H 1 2 3 6)
                    DEFINES KT=64 RPW=16 HPW=${H} QREG=0 EXP2=1 PAIR=1 OPTIONS -cl-intel-256-GRF-per-thread)
   list(APPEND PFAL_TARGETS kernel_pfal_H${H})
 endforeach()
-if(B70_ORNITH)
-  foreach(H 1 2 4 8)
-    add_ocloc_kernel(pfal_H${H}_Q16KV2 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_flash_attn.cl
-                     DEFINES KT=64 RPW=16 HPW=${H} QREG=0 EXP2=1 PAIR=1 FA_Q_HEADS=16 FA_KV_HEADS=2
-                     OPTIONS -cl-intel-256-GRF-per-thread)
-    list(APPEND PFAL_TARGETS kernel_pfal_H${H}_Q16KV2)
-  endforeach()
-endif()
 # `pfal_kv8_H<hpw>` (--kv8): src/kernels/kv8.cl's KV8_PAIR form over the widened int8 rows at HPW q-heads a work-group.
 if(B70_KV8)
   foreach(H 1 2 3 6)

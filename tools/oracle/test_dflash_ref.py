@@ -55,16 +55,6 @@ QWEN38_DFLASH2 = {  # z-lab/Qwen3.8-27B-DFlash2 config.json (2026-10-05), trimme
     "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"}, "sliding_window": 2048,
     "tie_word_embeddings": False, "use_sliding_window": True, "vocab_size": 248320}
 
-ORNITH_DFLASH = {  # ornith-ai/Ornith-1.5-35B-A3B-DFlash config.json (2026-10-05), trimmed
-    "architectures": ["DFlashDraftModel"], "attention_bias": False,
-    "dflash_config": {"block_size": 16, "mask_token_id": 248077,
-                      "target_layer_ids": [1, 6, 11, 16, 22, 27, 32, 37]},
-    "head_dim": 128, "hidden_act": "silu", "hidden_size": 2048, "intermediate_size": 6144,
-    "layer_types": ["sliding_attention"] * 5 + ["full_attention"], "num_attention_heads": 32,
-    "num_hidden_layers": 6, "num_key_value_heads": 8, "rms_norm_eps": 1e-06,
-    "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"}, "sliding_window": 4096,
-    "tie_word_embeddings": False, "use_sliding_window": True, "vocab_size": 248320}
-
 VOCAB, HID, HT = 300, 64, 48      # HT: the target's hidden (fc input per tap) != drafter hidden
 
 
@@ -162,11 +152,7 @@ def test_real_configs():
     assert (q.hidden, q.n_heads, q.n_kv_heads, q.head_dim, q.ffn, q.vocab) == (5120, 32, 8, 128, 17408, 248320)
     assert (q.conv_group_size, q.conv_kernel_size, q.selector_rank, q.selector_top_k) == (16, 2, 256, 16)
     assert q.mask_token_id == 248070 and q.rope_theta == 1e7 and q.neox
-    o = ref.config_from_dict(ORNITH_DFLASH)
-    assert o.version == 1 and o.max_k == 15 and len(o.target_layer_ids) == 8
-    # vLLM's rule: no is_causal -> layer_types decides, sliding layers are CAUSAL, full is not
-    assert o.windows == [4096] * 5 + [None] and o.causal == [True] * 5 + [False]
-    print("real configs: DFlash2 all-sliding non-causal; Ornith 5 causal sliding + 1 full")
+    print("real configs: DFlash2 all-sliding non-causal")
 
 
 def test_shapes_and_determinism():

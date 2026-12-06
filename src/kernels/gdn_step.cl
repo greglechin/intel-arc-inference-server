@@ -155,7 +155,7 @@
 // The model's dimensions (model::ModelDesc). Unset GDN_K_HEADS / GDN_V_HEADS (every
 // Qwen3.8 and Agnes command line, unchanged) they are Qwen3.8's, spelled token for
 // token as they always were. Another model's heads come in as
-// -DGDN_K_HEADS / -DGDN_V_HEADS and the widths follow from them (Ornith 16 / 32:
+// -DGDN_K_HEADS / -DGDN_V_HEADS and the widths follow from them (16 / 32:
 // conv rows 8192, qkv||z 12288, b at column 32, 2 v-heads per k-head) - the binary is
 // named `_GK<k>V<v>` (kernels::gdn_suffix).
 #ifndef GDN_V_HEADS
@@ -365,6 +365,18 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 #endif
 
+// RUNS (with DEFERRED, not BATCH_ROWS): the one-sequence DEFERRED step of up to RUNS requests in one launch, grid
+// dimension 2 the request. Request z's rows are rows z M .. z M + M - 1 of the partials, a||b and gdn_o (the row lists'
+// kVerifyRows rows a request, back to back), its Control, conv ring, state and pending rows the z-th of the pointer
+// arguments (request 0 the plain arguments, 1.. the RUNS - 1 after them). A work-group runs exactly the one-sequence
+// kernel's code on its request's buffers, so every request is bitwise its own launch; the requests' work-groups share
+// nothing. One launch a layer in place of one a request: q4m's row list ran 4 x 30 launches of 192 work-groups.
+#ifdef RUNS
+#if !defined(DEFERRED) || defined(BATCH_ROWS) || defined(ROW0) || RUNS < 2 || RUNS > 4
+#error "gdn_step RUNS: the one-sequence DEFERRED build, 2..4 requests"
+#endif
+#endif
+
 // GDN_PREP (with WIDE_ROWS): the 16- and 32-row steps in two launches. gdn_rows_prep - a work-group a (k-head, row) -
 // runs section 1's conv1d + SiLU for the row's channels of that k-head (its q, its k, its V_PER_K heads' v), the conv
 // ring's write, the row's two l2norms (section 3a's terms, tree and rounding) and its heads' decay and beta, into
@@ -474,7 +486,26 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
 #ifdef ROW0
                        , __global float* restrict state_x, __global ushort* restrict conv_x
 #endif
+#ifdef RUNS   // requests 1..3 (header, RUNS): Control, conv ring, state, pending rows
+                       , __global const uint* restrict ctrl1, __global ushort* restrict conv_ring1,
+                       __global float* restrict state1, __global uchar* restrict pend1,
+                       __global const uint* restrict ctrl2, __global ushort* restrict conv_ring2,
+                       __global float* restrict state2, __global uchar* restrict pend2,
+                       __global const uint* restrict ctrl3, __global ushort* restrict conv_ring3,
+                       __global float* restrict state3, __global uchar* restrict pend3
+#endif
                        ) {
+#ifdef RUNS
+  {   // request z's buffers and rows (header, RUNS); uniform across the work-group
+    const uint z = get_group_id(2);
+    if (z == 1) ctrl = ctrl1, conv_ring = conv_ring1, state = state1, pend = pend1;
+    if (z == 2) ctrl = ctrl2, conv_ring = conv_ring2, state = state2, pend = pend2;
+    if (z == 3) ctrl = ctrl3, conv_ring = conv_ring3, state = state3, pend = pend3;
+    qkvz_partials += (size_t)z * M * QKVZ_N;   // QKVZ_S 1: the partials are [rows][QKVZ_N]
+    ab_out += (size_t)z * M * AB_STRIDE;
+    gdn_o += (size_t)z * M * HEADS * DIM;
+  }
+#endif
   const uint h = get_group_id(0);          // v-head
   const uint c = get_group_id(1);          // state-column chunk
   const uint lid = get_local_id(0);

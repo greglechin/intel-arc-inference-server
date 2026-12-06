@@ -30,10 +30,6 @@ The model follows config.json's model_type:
                     the 2026-11-03 decision for new references: the test machine's CPU has no bf16
                     units), HF generate, one scenario at a time (--batch is ignored). NOT bitwise
                     the pre-2026-11 torch-bf16 references (summation order); writes no .gap;
-  qwen3_5_moe       Ornith 1.5: tools/oracle/ornith_ref.py's layer-streamed
-                    Qwen3_5MoeForCausalLM on its INT4 checkpoint dequantised by the repo's one
-                    rule (the engine's own weights, so a mismatch is the engine's, not the
-                    quantisation's), greedy through its KV cache;
   kolibri1          Kolibri-1 (`--model kolibri` says so and checks it):
                     tools/oracle/kolibri_ref.py's KolibriRef, layer at a time, mode bf16, on the
                     checkpoint given - the 156 GB bf16 source (the KL4 reference, wherever the int4
@@ -169,7 +165,7 @@ GiB = 2 ** 30
 def mem_model(mtype: str, cfg: dict) -> dict:
     """The batched run's memory from config.json, in bytes - ESTIMATES, the dominant terms only:
       base           what stays whatever the batch: embed and head, the streamed layer and its
-                     prefetch, Ornith's shared expert buffers;
+                     prefetch, the shared expert buffers;
       transient(T)   the largest single-sequence forward's working set (a T-id prompt: the head's
                      [T, V] logits, eager attention's [heads, T, T] scores); sequences run one at
                      a time inside a pass, so one is live at a time;
@@ -177,29 +173,6 @@ def mem_model(mtype: str, cfg: dict) -> dict:
                      a pass carries;
       dense          [bytes per layer] of the dequantised non-expert weights (what --resident keeps);
       experts        [bytes per layer] of every routed expert dequantised (0: no experts there)."""
-    if mtype == "qwen3_5_moe":
-        c = cfg.get("text_config", cfg)
-        L, H, V = c["num_hidden_layers"], c["hidden_size"], c["vocab_size"]
-        types = c.get("layer_types") or ["full_attention" if (i + 1) % c.get("full_attention_interval", 4) == 0
-                                         else "linear_attention" for i in range(L)]
-        nf = types.count("full_attention")
-        nl = L - nf
-        hk, dk, hv, dv = (c["linear_num_key_heads"], c["linear_key_head_dim"], c["linear_num_value_heads"],
-                          c["linear_value_head_dim"])
-        conv = 2 * hk * dk + hv * dv
-        E, I, Is = c["num_experts"], c["moe_intermediate_size"], c.get("shared_expert_intermediate_size", 0)
-        heads, kvh, hd = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
-        common = 3 * H * Is + H + E * H
-        gdn = H * conv + H * hv * dv + 2 * H * hv + hv * dv * H
-        fa = H * 2 * heads * hd + 2 * H * kvh * hd + heads * hd * H
-        dense = [2 * (common + (fa if t == "full_attention" else gdn)) for t in types]
-        ex = E * 3 * I * H * 2
-        state = nl * (hv * dk * dv * 4 + conv * c.get("linear_conv_kernel_dim", 4) * 2)
-        return {"base": 2 * V * H * 2 + ex + 2 * max(dense),
-                "transient": lambda T: T * V * 2 + heads * T * T * 8 + 12 * hv * T * max(dk, dv) * 4,
-                "per_seq": lambda T: state + T * nf * 2 * kvh * hd * 2 + T * H * 2,
-                "dense": dense, "experts": [ex] * L,
-                "what": f"KV bf16 in {nf} full-attention layers + GDN state fp32 in {nl} ({state / 2**20:.0f} MiB)"}
     if mtype in Q4_TYPES:               # Qwen3.8-Flash-Next (qwen4exp_ref.py, bf16 dense, eager attention)
         c = cfg.get("text_config", cfg)
         L, H, V = c["num_hidden_layers"], c["hidden_size"], c["vocab_size"]
@@ -262,9 +235,9 @@ def mem_limit() -> int | None:
     return None
 
 
-# auto's most sequences in flight. Ornith's time is mostly per-sequence compute (a prompt forward
+# auto's most sequences in flight. A MoE reference's time is mostly per-sequence compute (a prompt forward
 # is minutes, and a pass of B prompts holds every other sequence for all B), so a few.
-MAX_AUTO_BATCH = {"qwen3_5_moe": 4, "kolibri1": 4, "qwen4_exp": 4, "qwen4_exp_text": 4}
+MAX_AUTO_BATCH = {"kolibri1": 4, "qwen4_exp": 4, "qwen4_exp_text": 4}
 
 
 def batch_plan(mtype: str, cfg: dict, lens: list[int], n: int, cap: int | None, want="auto",
@@ -318,12 +291,12 @@ def batch_plan(mtype: str, cfg: dict, lens: list[int], n: int, cap: int | None, 
 
 
 def moe_runner(snap: str, mtype: str, device: str = "cpu", keep: tuple[int, int] = (0, 0)):
-    """-> a namespace for Ornith (qwen3_5_moe) or Kolibri-1 (kolibri1;
+    """-> a namespace for Kolibri-1 (kolibri1;
     `device` is its reference's): generate(ids, n, eos[, on_row]) - the sequential path, one
     scenario at a time - and new_state() / step_many(items) - the layer-major batched path
     (greedy_batched); `ref` is the reference object (KolibriRef / the streamed model).
     keep = (dense layers, expert layers) resident once dequantised (batch_plan's counts: the
-    first that many layers; expert layers among those with experts); Ornith only."""
+    first that many layers; expert layers among those with experts); Flash-Next only."""
     import torch
     from types import SimpleNamespace
 
@@ -386,26 +359,6 @@ def moe_runner(snap: str, mtype: str, device: str = "cpu", keep: tuple[int, int]
             return [Q4.final_logits(model, R[-1:])[0].float() for R in major(items)]
         return SimpleNamespace(generate=generate, new_state=lambda: {"cache": None}, argmax=argmax,
                                step_many=step_many, lazy=lazy, ref=model, pf=pf)
-
-    OR = load("ornith_ref")
-    tc = OR.text_config(snap)
-    kd = range(min(keep[0], tc.num_hidden_layers))
-    ke = range(min(keep[1], tc.num_hidden_layers))
-    model, pf, lazy = OR.build_streamed(snap, tc, keep_dense=kd, keep_experts=ke)
-    print(f"Ornith reference: ornith_ref.py, {tc.num_hidden_layers} layers, int4 dequantised, streamed; "
-          f"resident once read: dense {len(kd)} layers, experts {len(ke)} layers", flush=True)
-
-    def generate(ids, n, eos, on_row=None):
-        state = {"cache": None}
-
-        def step(chunk, pos):
-            with torch.no_grad():
-                o = model(input_ids=torch.tensor([chunk]), cache=state["cache"], use_cache=True)
-            state["cache"] = o.cache
-            return o.logits[0, -1].float()
-        return greedy(step, ids, n, eos, watch(argmax, on_row))
-    return SimpleNamespace(generate=generate, new_state=lambda: {"cache": None}, argmax=argmax,
-                           step_many=OR.layer_major(model, pf), lazy=lazy, ref=model, pf=pf)
 
 
 def dense_keep(layer_bytes: list[int], resident: int, head: int, cap: int | None, keep="auto") -> dict:
@@ -493,7 +446,7 @@ def dense_build(snap: str, keep: str = "auto"):
     return model, tc, pf, plan
 
 
-MOE_TYPES = ("qwen3_5_moe", "kolibri1", "qwen4_exp", "qwen4_exp_text")
+MOE_TYPES = ("kolibri1", "qwen4_exp", "qwen4_exp_text")
 # --model NAME -> the model_type(s) it must be (qwen4exp - the checkpoints say qwen4_exp, a text-only
 # export qwen4_exp_text; qwen: Qwen3.8, the dense path)
 MODELS = {"qwen": ("qwen3_5",), "kolibri": ("kolibri1",), "qwen4exp": ("qwen4_exp", "qwen4_exp_text"),

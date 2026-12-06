@@ -92,6 +92,7 @@ std::string stream_frame_finish(const Request& r, const std::string& id, uint64_
 std::string stream_frame_usage(const Request& r, const std::string& id, uint64_t created,
                                Usage u);
 inline const char* kDone = "data: [DONE]\n\n";
-std::string models_body(const std::string& served_name, uint64_t created);
+std::string models_body(const std::string& served_name, uint64_t created, uint32_t max_model_len);
+std::string model_body(const std::string& served_name, uint64_t created, uint32_t max_model_len);
 
 }  // namespace server
