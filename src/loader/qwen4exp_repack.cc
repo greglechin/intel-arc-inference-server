@@ -122,7 +122,8 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
       else
         agree(st, lp + "mlp.shared_expert." + m, f.shared, "shared expert", s0.c_str());
   }
-  // The main model's routed experts: int4 g64 only.
+  // The main model's routed experts: int4 g64, or g128 (GPTQ without act-order): LinearSrc::classify gives both g64
+  // halves of a g128 group its scale, so they dequantise to the checkpoint's weights exactly.
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (ts.contains(lp + "mlp.experts.gate_up_proj"))
@@ -140,10 +141,10 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
         const auto sc = ts.find(b + ".scales");
         if (qw == ts.end() || sc == ts.end() || qw->second.shape.size() != 2 || sc->second.shape.empty()) continue;
         const uint64_t K = qw->second.shape[0] * 8, rows = sc->second.shape[0];
-        if (rows == 0 || K % rows != 0 || K / rows != 64)
+        if (rows == 0 || K % rows != 0 || (K / rows != 64 && K / rows != 128))
           throw std::runtime_error("load_qwen4exp: '" + b + ".scales' has " + std::to_string(rows) + " rows for K = " +
                                    std::to_string(K) + " - the routed experts are int4 g64 (" + std::to_string(K / 64) +
-                                   " rows)");
+                                   " rows) or g128 (" + std::to_string(K / 128) + " rows); re-export them at either");
       }
   }
   // The MTP head's experts (Bf16 when the checkpoint has no head).
@@ -270,7 +271,7 @@ void Q4Checkpoint::check_names(bool mtp) const {
   }
 }
 
-LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N) {
+LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N, bool g128) {
   LinearSrc s = LinearSrc::classify(set_, prefix);
   if (s.kind != WKind::Int4 || s.packing != Int4Packing::Gptq)
     throw std::runtime_error("load_qwen4exp: '" + prefix + "' is not an int4 GPTQ linear; " + d_.name +
@@ -278,7 +279,7 @@ LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N) 
   if (s.K != K || s.N != N)
     throw std::runtime_error("load_qwen4exp: '" + prefix + "' is K=" + std::to_string(s.K) + " N=" + std::to_string(s.N) +
                              ", the descriptor says K=" + std::to_string(K) + " N=" + std::to_string(N));
-  if (s.group != 64)
+  if (s.group != 64 && !(g128 && s.group == 128))
     throw std::runtime_error("load_qwen4exp: '" + prefix + ".scales' is g" + std::to_string(s.group) +
                              ", expected g64 (the export is int4 g64 everywhere)");
   for (const std::string& suffix : s.suffixes()) consumed_.insert(prefix + suffix);
@@ -475,7 +476,8 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
     src.reserve(E);
     for (uint32_t e = 0; e < E; ++e) {
       const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
-      src.push_back({int4(ep + "gate_proj", H, I), int4(ep + "up_proj", H, I), int4(ep + "down_proj", I, H)});
+      src.push_back({int4(ep + "gate_proj", H, I, true), int4(ep + "up_proj", H, I, true),
+                     int4(ep + "down_proj", I, H, true)});
       for (const LinearSrc& x : src.back()) L.src_int4_bytes += int4_src_bytes(x);
     }
     common::parallel_for(E, 0, [&](size_t e) {

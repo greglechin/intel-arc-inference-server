@@ -8,7 +8,7 @@
 // dense / shared / experts, with the MTP head (bf16 dense / shared / experts) - into a temporary directory, read back through loader::SafetensorsSet exactly as load_qwen4exp
 // does, every layer repacked and decoded back:
 //
-//   1. q4_forms per group; a mixed group, a bf16 dense or shared group, a g128 expert, a bf16 or fused routed
+//   1. q4_forms per group; a mixed group, a bf16 dense or shared group, a g32 expert, a bf16 or fused routed
 //      expert are each refused naming the first odd tensor (a names-only checkpoint);
 //   2. q4_expected_names == the file's names both ways (the tower and the PLE shards skipped by design);
 //      check_names refuses a missing and an extra tensor, each by name;
@@ -25,6 +25,8 @@
 //   9. skip_layers_from(2) consumes layers 2..3, skip_prefix the tower and the head; 0 unconsumed;
 //  10. the derived bytes: every host layer = q4_layer_bytes field by field; the real descriptor's formulas
 //      (experts a layer, HC a layer, the final mixer, the int8 head, a GDN / QSA layer, the MTP head) printed.
+//  11. GPTQ g128 routed experts (identity g_idx) repack byte for byte to the same weights written at g64; an
+//      act-order g_idx is refused (check_g128_experts; `qwen4exp_repack_test g128` runs it alone).
 #include <unistd.h>
 
 #include <cmath>
@@ -37,6 +39,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -164,11 +167,12 @@ Qwen4ExpDesc test_desc(const Q4Forms& f) {
   return d;
 }
 
-// The fixture: every name q4_expected_names lists, plus the tower and two PLE shards (skipped by design).
-Tensors fixture(const Qwen4ExpDesc& d, bool mtp) {
+// The fixture: every name q4_expected_names lists, plus the tower and two PLE shards (skipped by design). `g`: the
+// routed experts' group.
+Tensors fixture(const Qwen4ExpDesc& d, bool mtp, uint32_t g = 64) {
   Tensors ts;
   const bool dq = d.forms.dense == Q4Form::Int4, sq = d.forms.shared == Q4Form::Int4;
-  const uint32_t H = d.hidden, g = 64;
+  const uint32_t H = d.hidden;
   add_bf16(ts, d.prefix + "embed_tokens.weight", {d.vocab, H});
   add_bf16(ts, "lm_head.weight", {d.vocab, H}, 0.02f);
   hc(ts, d, d.prefix + "hyper_connection_mixer", false);
@@ -460,7 +464,7 @@ void check_forms_refusals() {
   const std::string l0s = Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.gate_proj";
   variant("bf16_shared", l0s + ".", {l0s + ".weight"}, {}, l0s + ".weight");
   const std::string e = Qwen4ExpDesc::layer_prefix(1) + "mlp.experts.6.up_proj";
-  variant("g128_expert", "@none", {}, {{e + ".scales", {d.hidden / 128, d.moe_inter}}}, e + ".scales");
+  variant("g32_expert", "@none", {}, {{e + ".scales", {d.hidden / 32, d.moe_inter}}}, e + ".scales");
   variant("bf16_expert", e + ".", {e + ".weight"}, {}, e + ".weight");
   const std::string fused = Qwen4ExpDesc::layer_prefix(2) + "mlp.experts.gate_up_proj";
   variant("fused", "@none", {fused}, {}, fused);
@@ -680,9 +684,85 @@ void check_form(const Q4Forms& want, bool mtp) {
               mtp ? ", the MTP head = rtn_int4_g64 of its bf16 experts" : "");
 }
 
+// GPTQ g128 routed experts in palmfuture/Qwen4-35B-A3B-GPTQ-Int4's form (`.scales` F16 [K/128][N], `.qzeros`
+// 0x77777777 [K/128][N/8], `.g_idx` I32 [K] = k / 128) against the same weights written at g64 (each g128 scale row
+// twice, no g_idx), through the loader's whole host path: the scan and the forms accept both, the names agree, and
+// every layer's expert blocks are byte for byte the g64 checkpoint's, every weight dequantised to the g128 source's
+// value; nothing unconsumed. A g_idx that is not k / 128 (act-order) is refused naming the tensor.
+void check_g128_experts() {
+  Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16});
+  d.layers = 1;   // the experts' repack is the same in every layer
+  const uint32_t H = d.hidden, I = d.moe_inter;
+  Tensors t128 = fixture(d, false, 128);
+  Tensors t64 = t128;
+  for (uint32_t e = 0; e < d.experts; ++e)
+    for (const char* m : {"gate_proj", "up_proj", "down_proj"}) {
+      const std::string p = Qwen4ExpDesc::layer_prefix(0) + "mlp.experts." + std::to_string(e) + "." + m;
+      const bool down = std::string(m) == "down_proj";
+      const uint32_t K = down ? I : H, N = down ? H : I;
+      Tensor gi{"I32", {K}, std::vector<uint8_t>(size_t(K) * 4)};
+      int32_t* v = reinterpret_cast<int32_t*>(gi.bytes.data());
+      for (uint32_t k = 0; k < K; ++k) v[k] = int32_t(k / 128);
+      t128[p + ".g_idx"] = std::move(gi);
+      const uint16_t* s = view<uint16_t>(t128, p + ".scales");
+      Tensor sc{"F16", {K / 64, N}, std::vector<uint8_t>(size_t(K / 64) * N * 2)};
+      for (uint32_t r = 0; r < K / 64; ++r)
+        std::memcpy(sc.bytes.data() + size_t(r) * N * 2, s + size_t(r / 2) * N, size_t(N) * 2);
+      t64[p + ".scales"] = std::move(sc);
+      t64[p + ".qzeros"] = Tensor{"I32", {K / 64, N / 8}, std::vector<uint8_t>(size_t(K / 64) * (N / 8) * 4, 0x77)};
+    }
+  const fs::path d128 = tmpdir("g128"), d64 = tmpdir("g64");
+  write_checkpoint(d128, t128);
+  write_checkpoint(d64, t64);
+  {
+    loader::SafetensorsSet s128(d128.string() + "/"), s64(d64.string() + "/");
+    CHECK_EQ(loader::assert_quant_invariants(s128).g_idx_tensors, size_t(3) * d.experts);
+    CHECK_EQ(loader::assert_quant_invariants(s64).g_idx_tensors, size_t(0));
+    const Q4Forms f = loader::q4_forms(s128, d);
+    CHECK(f.dense == Q4Form::Int4 && f.shared == Q4Form::Int4);
+    (void)loader::q4_forms(s64, d);
+    loader::Q4Checkpoint c128(d, s128), c64(d, s64);
+    c128.check_names(false);
+    c64.check_names(false);
+    loader::Q4HostLayer h128, h64;
+    c128.repack_layer(0, h128);
+    c64.repack_layer(0, h64);
+    CHECK(h128.gate_up == h64.gate_up && h128.down == h64.down);
+    check_experts(d, h128, t128, Qwen4ExpDesc::layer_prefix(0), 128);
+    CHECK(h128.src_int4_bytes < h64.src_int4_bytes);   // the checkpoint's own g128 scales were read
+    for (loader::Q4Checkpoint* c : {&c128, &c64}) {
+      (void)c->embed();
+      (void)c->lm_head();
+      (void)c->final_mixer();
+      c->skip_prefix("model.visual.");
+      std::string names;
+      const size_t left = c->unconsumed(&names);
+      if (left) std::fprintf(stderr, "unconsumed: %s\n", names.c_str());
+      CHECK_EQ(left, size_t(0));
+    }
+  }
+  fs::remove_all(d128);
+  fs::remove_all(d64);
+  // act-order: expert 3's up_proj g_idx with two columns of different groups swapped
+  const std::string gi = Qwen4ExpDesc::layer_prefix(0) + "mlp.experts.3.up_proj.g_idx";
+  int32_t* perm = reinterpret_cast<int32_t*>(t128[gi].bytes.data());
+  std::swap(perm[5], perm[200]);
+  const fs::path dp = tmpdir("g128_perm");
+  write_checkpoint(dp, t128);
+  {
+    loader::SafetensorsSet sp(dp.string() + "/");
+    throws_naming(gi + "[5]", [&] { (void)loader::assert_quant_invariants(sp); });
+  }
+  fs::remove_all(dp);
+  std::printf("  g128 experts (GPTQ, identity g_idx): %u experts' blocks byte for byte the g64 checkpoint's, every "
+              "weight the g128 source's; an act-order g_idx refused\n", d.experts);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  check_g128_experts();
+  if (argc > 1 && std::string(argv[1]) == "g128") return 0;   // qwen4exp_expert_g128_test: this check alone
   check_forms_refusals();
   check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16}, true);   // ours, with the MTP head
 

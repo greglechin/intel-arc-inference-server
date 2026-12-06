@@ -21,7 +21,9 @@
 // symmetric in the auto_round:auto_gptq packing (`.qweight` I32 [K/8, N], `.scales` F16 [K/64, N],
 // `.qzeros` 0x77777777 - proved by assert_quant_invariants, never read - no g_idx): the routed experts, the
 // dense projections and the shared experts. Everything AutoRound leaves bf16 stays bf16 (`.weight`). The forms
-// are read from the names, all-or-nothing per group (q4_forms).
+// are read from the names, all-or-nothing per group (q4_forms). The routed experts may also be GPTQ int4 g128
+// symmetric without act-order (`.scales` [K/128, N], `.g_idx` the identity k / 128 - both proved by
+// assert_quant_invariants): each g128 scale row serves both of its g64 rows, so they repack to the same g64 blocks.
 //
 // **The MTP head's bf16 experts** (when `mtp.*` ships them bf16) are quantised at load to int4 g64 by
 // loader::rtn_int4_g64: the head only drafts, the verify decides
@@ -42,8 +44,8 @@ inline constexpr int kRepackVersion = 1;
 // MLP rows are in it), the shared group from layer 0's mlp.shared_expert.gate_proj (a dense model: the dense group's) -
 // both int4, a bf16 one is refused - and the MTP head's experts from expert 0's gate_proj (Bf16 when the checkpoint has
 // no head). Every member of every group in every layer of `d` must agree, else throws naming the first tensor that
-// does not. A bf16, fused or non-g64 routed expert in the main model is refused by name (the bf16 original is the
-// reference's input, never the engine's).
+// does not. A bf16, fused, or neither g64 nor g128 routed expert in the main model is refused by name (the bf16
+// original is the reference's input, never the engine's).
 model::Q4Forms q4_forms(const SafetensorsSet& st, const model::Qwen4ExpDesc& d);
 
 // Every text-model tensor the checkpoint of `d` in forms `f` ships, by name (qwen4exp_ref.expected_names
@@ -123,7 +125,8 @@ class Q4Checkpoint {
   const model::Qwen4ExpDesc& desc() const { return d_; }
 
  private:
-  LinearSrc int4(const std::string& prefix, uint32_t K, uint32_t N);
+  // `g128`: a g128 linear is accepted too (the routed experts), its scales expanded to g64 by LinearSrc::classify.
+  LinearSrc int4(const std::string& prefix, uint32_t K, uint32_t N, bool g128 = false);
   LinearSrc bf16(const std::string& prefix, uint32_t K, uint32_t N);
   TensorInfo take(const std::string& name, uint64_t elems, const char* dtype = "BF16");
   void widen(const TensorInfo& t, float* dst) const;

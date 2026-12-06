@@ -110,7 +110,7 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // Loads the checkpoint (resolve_snapshot rules) onto `devices` (devices.size() == placement.devices; device 1 a
 // view of device 0's context). Before a byte is allocated: config.json held to model::qwen4exp() at its layer
 // count, max_len within the trained 262144, the quantisation invariants (assert_quant_invariants +
-// check_quant_scan; quantization_config.group_size 64, the experts' scales g64), the forms from
+// check_quant_scan; the routed experts' scales g64 or g128, everything else g64), the forms from
 // the names, every name accounted for both ways, the plan (runtime::qwen4exp::plan + require_fits at the
 // default 1.5 GB reserve - the full model is refused when it does not fit). `layers_limit` > 0 loads only layers
 // [0, layers_limit) (development mode; the later layers' tensors consumed by design, one note line). `mtp`
