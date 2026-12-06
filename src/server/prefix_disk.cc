@@ -214,7 +214,7 @@ PrefixDisk::PrefixDisk(const DiskConfig& cfg, const DiskIdentity& id) : cfg_(cfg
   std::memcpy(ns_id_ + 8, &hi, 8);
   ns_ = std::format("{:016x}{:016x}", lo, hi);
   ns_dir_ = cfg_.dir + "/" + ns_;
-  std::error_code ec;
+  std::error_code ec, gone;
   fs::create_directories(ns_dir_, ec);
   if (ec)
     throw std::runtime_error(std::format("--prefix-cache-disk: cannot create {} ({}); name a directory this user can "
@@ -226,7 +226,7 @@ PrefixDisk::PrefixDisk(const DiskConfig& cfg, const DiskIdentity& id) : cfg_(cfg
                                        id_.block);
   }
   for (fs::directory_iterator d(ns_dir_, ec), end; !ec && d != end; d.increment(ec))   // a crash's half-written files
-    if (ends_with(d->path().filename().string(), ".tmp")) fs::remove(d->path());
+    if (ends_with(d->path().filename().string(), ".tmp")) fs::remove(d->path(), gone);
   prune_wanted_ = true;   // the first look at the directory, from its own thread
   writer_ = std::thread([this] { run_writer(); });
   pruner_ = std::thread([this] { run_pruner(); });
@@ -277,7 +277,7 @@ bool PrefixDisk::read_header(int fd, uint64_t file_bytes, DiskMeta& m, uint64_t&
 
 std::vector<PrefixDisk::File> PrefixDisk::scan() {
   std::vector<File> out;
-  std::error_code ec, stat_ec;
+  std::error_code ec, stat_ec, gone;
   for (fs::directory_iterator d(ns_dir_, ec), end; !ec && d != end; d.increment(ec)) {
     const std::string name = d->path().filename().string();
     if (!ends_with(name, ".kv")) continue;
@@ -289,7 +289,7 @@ std::vector<PrefixDisk::File> PrefixDisk::scan() {
     const bool ok = fd >= 0 && !stat_ec && read_header(fd, f.bytes, f.meta, sum, at) && disk_file_name(f.meta) == name;
     if (fd >= 0) ::close(fd);
     if (ok) out.push_back(std::move(f));
-    else fs::remove(d->path());
+    else fs::remove(d->path(), gone);
   }
   return out;
 }
@@ -539,9 +539,9 @@ void PrefixDisk::forget() {
     std::unique_lock<std::mutex> lock(mu_);
     idle_cv_.wait(lock, [this] { return tasks_.empty() && !busy_; });
   }
-  std::error_code ec;
+  std::error_code ec, gone;
   for (fs::directory_iterator d(ns_dir_, ec), end; !ec && d != end; d.increment(ec))
-    if (ends_with(d->path().filename().string(), ".kv")) fs::remove(d->path());
+    if (ends_with(d->path().filename().string(), ".kv")) fs::remove(d->path(), gone);
   held_ = 0;
 }
 
