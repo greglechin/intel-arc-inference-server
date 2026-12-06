@@ -281,6 +281,9 @@ Prefill, t/s:
 | one card, served (llama-benchy, cold), MTP | 7,881 | 7,912 |
 | one card, served, `--prefill-backend l0-int8` (opt-in) | 7,651 | 8,050 |
 | two cards `tp`, served (llama-benchy, cold), DFlash 2 | 7,569 | 9,898 |
+| two cards `tp`, 4 prompts sent together (total), DFlash 2 | 8,762 | |
+| two cards `pp`, 4 prompts sent together (total), DFlash 2 | 6,502 | |
+| two cards `replica`, 8 prompts sent together (total), DFlash 2 | 12,047 | |
 
 Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k / 128k tokens of context,
 median of 3). One card with one request, `tp` and `replica` (one request a card) run the DFlash 2 drafter (`--spec auto` once
@@ -295,9 +298,9 @@ median of 3). One card with one request, `tp` and `replica` (one request a card)
 | 4 requests, one card, MTP | 274 | 226 | 160 | |
 | 2 requests, two cards `replica` (one a card), DFlash 2 | 579 (252-337 a request) | 355 (159-191) | 359 (108-290) | 340 (4k); prefill 12,967 at 4k (6,569 a request) |
 | 8 requests, two cards `replica`, MTP | 372 | 327 | 248 | |
-| 8 requests, two cards `replica`, DFlash 2 | 876 (99-122 a request) | 456 (33-72) | | |
-| 4 requests, two cards `tp`, DFlash 2 | 432 (97-123 a request) | 245 (46-83) | | 254 (6k, total) |
-| 4 requests, two cards `pp`, DFlash 2 | 467 (106-128 a request) | 232 (50-67) | | 250 (6k, total) |
+| 8 requests, two cards `replica`, DFlash 2 | 876 (99-122 a request) | 456 (33-72) | 358 (18-157) | 562 (6k, total) |
+| 4 requests, two cards `tp`, DFlash 2 | 432 (97-123 a request) | 245 (46-83) | 162 (20-120) | 254 (6k, total) |
+| 4 requests, two cards `pp`, DFlash 2 | 467 (106-128 a request) | 232 (50-67) | 170 (17-123) | 250 (6k, total) |
 
 The drafter against MTP on the same server and text (served golden and tool-call sets, one request at a time, the
 DFlash 2 drafter's t/s over MTP's): `pp` code 337 against 220 (x1.53), prose 153 against 151 (x1.01), tool calls x1.04
@@ -371,7 +374,7 @@ startup line `spec: ...` names the proposer), `--max-len auto`, `--max-num-seqs 
 `--prefill-backend l0` unless the row adds them. The projected row is a projection for other hardware, not a
 measurement.
 
-The 4- and 8-request rows run the same command with `--concurrency 4` or `--concurrency 8` and without `--server-log` (all the requests together, timed from the stream; the cell is a request's geometric mean times the requests). Their tool-call cells stay empty: a call's arguments arrive in one or two stream chunks, so with several requests the stream cannot time them.
+The 4- and 8-request rows run the same command with `--concurrency 4` or `--concurrency 8` (all the requests together; each request timed by its server record, found by its body; the cell is a request's geometric mean times the requests). Their prefill is N 4k prompts sent together: `benchy_n.py --concurrency N --pp 4096 --depth 0 --tg 16`, N x 4,096 over the prompt phase (the first request's start to the last first token); their llama-benchy cell is `benchy_n.py --concurrency N` (2k prompts after 4k of context), the total at N.
 
 Code, prose and tool calls (one request at a time, greedy, at most 256 ids each; from a checkout of this repository):
 

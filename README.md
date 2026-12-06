@@ -27,9 +27,9 @@ first-token times: [docs/benchmarks.md](docs/benchmarks.md).
 |---|---|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B | one card, DFlash 2 | 7,889 (32k) | 289 | 179 | 191 | 197 (4k) |
 | Qwen4-35B-A3B | two cards `tp`, DFlash 2 | 9,898 (32k) | 303 | 179 | 206 | 206 (4k) |
-| Qwen4-35B-A3B | two cards `replica`, 8 requests, DFlash 2 | | 876 | 456 | | |
-| Qwen4-35B-A3B | two cards `tp`, 4 requests, DFlash 2 | | 432 | 245 | | 254 (4k) |
-| Qwen4-35B-A3B | two cards `pp`, 4 requests, DFlash 2 | | 467 | 232 | | 250 (4k) |
+| Qwen4-35B-A3B | two cards `replica`, 8 requests, DFlash 2 | 12,047 (4k) | 876 | 456 | 358 | 562 (4k) |
+| Qwen4-35B-A3B | two cards `tp`, 4 requests, DFlash 2 | 8,762 (4k) | 432 | 245 | 162 | 254 (4k) |
+| Qwen4-35B-A3B | two cards `pp`, 4 requests, DFlash 2 | 6,502 (4k) | 467 | 232 | 170 | 250 (4k) |
 
 ### Other models
 
