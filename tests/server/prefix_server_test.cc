@@ -304,8 +304,9 @@ void test_small_budget() {
 }
 
 // A restarted server (a new Server over the same disk directory) restores turn 2 of a conversation from the files its
-// first life wrote, and answers as a server with no cache does.
-void test_disk_restart() {
+// first life wrote, and answers as a server with no cache does. `late_kv`: the first life's engine lands the block
+// hooks' KV copies only as its prefill returns, so a file written before then would hold bytes that never were KV.
+void test_disk_restart(bool late_kv) {
   const char* tmp = std::getenv("TMPDIR");
   std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/prefix_server_disk.XXXXXX";
   CHECK(::mkdtemp(dir.data()) != nullptr);
@@ -314,6 +315,7 @@ void test_disk_restart() {
   Fixture::Reply r1;
   {
     Fixture first(size_t(1) << 20, true, dir);
+    first.engine.late_kv = late_kv;
     r1 = first.chat(conv, 9);
     CHECK_EQ(r1.cached, 0u);
   }
@@ -327,8 +329,8 @@ void test_disk_restart() {
   CHECK_EQ(r2.cached, uint32_t(r1.prompt_ids.size() + 9));
   CHECK_EQ(second.engine.state_loads, size_t(1));
   std::filesystem::remove_all(dir);
-  std::printf("disk restart: a new server over the directory restores turn 2 at %u ids from disk, the reply a cache-off "
-              "server's\n", r2.cached);
+  std::printf("disk restart%s: a new server over the directory restores turn 2 at %u ids from disk, the reply a "
+              "cache-off server's\n", late_kv ? " (KV copies landing as the prefill returns)" : "", r2.cached);
 }
 
 }  // namespace
@@ -342,7 +344,8 @@ int main() {
   test_completions_unsplit();
   test_chat_unsplit();
   test_small_budget();
-  test_disk_restart();
+  test_disk_restart(false);
+  test_disk_restart(true);
   std::printf("prefix_server_test OK\n");
   return 0;
 }

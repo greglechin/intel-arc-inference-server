@@ -304,6 +304,8 @@ void PrefixCache::commit(const Slot& slot) {
 }
 
 void PrefixCache::release() {
+  holding_ = false;
+  held_.clear();
   for (Entry* e : pinned_) --e->pins;
   pinned_.clear();
   // Reserved and never committed (the engine threw while filling): drop, deepest first.
@@ -585,12 +587,22 @@ void PrefixCache::reap() {
 
 void PrefixCache::maybe_write(Entry* e) {
   if (!disk_ || !e->ready || !e->resident || e->on_disk || e->writing || e->dead) return;
+  if (holding_) {
+    held_.push_back(e);   // twice is harmless: the second maybe_write() finds it writing
+    return;
+  }
   const DiskMeta m = meta_of(*e);
   const std::string name = disk_file_name(m);
   if (!disk_->write(name, m, e->state, e->kv, e)) return;
   e->writing = true;
   e->file = name;
   by_file_[name] = e;
+}
+
+void PrefixCache::hold_writes(bool hold) {
+  holding_ = hold;
+  if (!hold)
+    for (Entry* e : std::exchange(held_, {})) maybe_write(e);
 }
 
 void PrefixCache::touch(Entry* e) {
@@ -797,7 +809,9 @@ PrefixSession::Report PrefixSession::begin(const std::vector<uint32_t>& prompt,
       prompt_ = &prompt;
       head_at_ = split_last ? 0 : end;
       defer_ = defer_prompt_end && !split_last;
+      cache_->hold_writes(true);
       engine_.prefill(std::vector<uint32_t>(prompt.begin() + plan.restart, prompt.begin() + end));
+      cache_->hold_writes(false);
       defer_ = false;
       prompt_ = nullptr;
     }

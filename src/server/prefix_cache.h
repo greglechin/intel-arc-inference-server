@@ -111,6 +111,11 @@ class PrefixCache {
   // at `end` is kept as it is.
   Slot reserve(const std::vector<uint32_t>& ids, uint32_t end, bool is_block_end, bool head = false);
   void commit(const Slot& slot);         // after the engine has filled it
+  // An engine may land a block hook's copies only as its prefill returns (Qwen4ExpEngine puts save_kv's copies on the
+  // prefill's own lists and waits for them at its end), so the entries committed meanwhile get no file until then:
+  // hold_writes(true) before the prefill, hold_writes(false) after it returns queues what was held. release() drops
+  // what is still held (a prefill that threw).
+  void hold_writes(bool hold);
 
   struct Plan {
     enum Kind { Cold, Continue, Restore } kind = Cold;
@@ -188,6 +193,8 @@ class PrefixCache {
   size_t n_resident_ = 0, n_dead_ = 0;
   std::unique_ptr<PrefixDisk> disk_;
   std::map<std::string, Entry*> by_file_;   // file name -> the entry it belongs to
+  bool holding_ = false;                 // hold_writes(true): maybe_write() keeps the entry in held_
+  std::vector<Entry*> held_;             // pinned (reserve() and plan() pinned them) until release()
   uint32_t promoted_ = 0;                // the current plan()'s reads from disk
   size_t promoted_bytes_ = 0;
   double promoted_ms_ = 0;
