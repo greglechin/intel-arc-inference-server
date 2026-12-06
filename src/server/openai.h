@@ -74,6 +74,16 @@ struct Usage {
   // chat: usage.completion_tokens_details.reasoning_tokens - the generated ids up to the last one whose text was
   // reasoning (0 when none was); the answer is the ids after them.
   uint32_t reasoning_tokens = 0;
+  // The llama.cpp server's `timings` object (--request-timings), in the response where it puts it: the counts follow
+  // from the ones above (prompt_n = prompt_tokens - cached_tokens, cache_n = cached_tokens, predicted_n =
+  // completion_tokens). prompt_ms: the start of the request's work to its first generated id - template, tokenizing,
+  // image encoding, prefix-cache restore and prefill - without the time it queued behind other requests;
+  // predicted_ms: the first generated id to the last. Without `timings` the response has none.
+  bool timings = false;
+  double prompt_ms = 0, predicted_ms = 0;
+  // Drafts the speculative proposers (MTP, DFlash, prompt lookup) made, and the ones kept; `timings` leaves both out
+  // when none were made, as llama.cpp does.
+  uint32_t draft_n = 0, draft_n_accepted = 0;
 };
 
 std::string completion_body(const Request& r, const std::string& id, uint64_t created,
@@ -88,8 +98,10 @@ std::string stream_frame_reasoning(const Request& r, const std::string& id, uint
                                    const std::string& text);
 std::string stream_frame_tool_call(const Request& r, const std::string& id, uint64_t created,
                                    const ToolCall& call, uint32_t index);
+// `timings`: the request's usage when this is the last frame (no usage chunk follows): its `timings`, if it has them,
+// go in this frame.
 std::string stream_frame_finish(const Request& r, const std::string& id, uint64_t created,
-                                const std::string& finish_reason);
+                                const std::string& finish_reason, const Usage* timings = nullptr);
 std::string stream_frame_usage(const Request& r, const std::string& id, uint64_t created,
                                Usage u);
 inline const char* kDone = "data: [DONE]\n\n";

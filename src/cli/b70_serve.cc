@@ -227,6 +227,10 @@ struct Flags {
               "step, so a thinking model's next turn is a prefix cache hit right there (agentic sessions;\n"
               "off for benchmarks and the golden gates).")]]
   bool prefix_split_last = false;
+  [[=Help("", "put the llama.cpp server's `timings` object in every completion response (prompt and\n"
+              "generation times and speeds, cached and draft counts): llama-swap's Activity page reads its\n"
+              "prefill and decode speeds from it. Off: the responses have no `timings`.")]]
+  bool request_timings = false;
   [[=Help("N|auto", "Qwen3.8-Flash-Next only: load its first N layers (development mode); without it\n"
                     "the whole model is served, the experts that do not fit the cards read from pinned\n"
                     "host memory. Its int8 n-gram table is <snapshot>/ple-int8/ (in our model repo) or <snapshot>-ple-int8/;\n"
@@ -2116,6 +2120,7 @@ int run(int argc, char** argv) {
   options.port = static_cast<int>(f.port);
   options.log_requests_dir = f.log_requests;
   options.prefix_split_last = f.prefix_split_last;
+  options.request_timings = f.request_timings;
   options.mtp_adaptive.fixed = f.spec_fixed_k;
   options.prefill_chunk = f.prefill_chunk.value;
   cli::MaxLenArg max_len_arg = cli::parse_max_len(f.max_len);

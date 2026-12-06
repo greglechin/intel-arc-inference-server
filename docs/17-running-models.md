@@ -40,6 +40,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefix-cache-disk DIR` | off | also keep the prefix cache's entries in `DIR`: they outlive their eviction from RAM and a restart, and a long session pushed out of RAM comes back from the disk instead of being read again. Needs the RAM cache (not `--prefix-cache-gb 0`); see [the disk tier](#the-disk-tier) |
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, refused below 1 GiB |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
+| `--request-timings` | off | put the llama.cpp server's `timings` object in every completion response (chat and completions; on a stream, in the last chunk), so llama-swap's Activity page shows prefill and decode speed, cached tokens and draft acceptance. See [connecting a client](#connecting-a-client) |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
@@ -98,7 +99,9 @@ alone. A request that sets a bias or a penalty (see docs/04-architecture.md) is 
 The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model loads and 200
 `{"status":"ok","model":"<id>"}` once requests are served (the default readiness check of llama-swap and similar);
 until then every other route but `GET /version` answers 503. `POST /tokenize` (a `prompt`, or chat `messages`
-rendered as a chat request's) and `POST /detokenize` (`tokens`) follow vLLM's.
+rendered as a chat request's) and `POST /detokenize` (`tokens`) follow vLLM's. With `--request-timings` every completion
+response carries llama.cpp's `timings` object (a stream: in its last chunk), which llama-swap's Activity page turns into
+prefill and decode speed, cached tokens and draft acceptance for this server; without it those columns stay empty.
 
 ### Switching settings without a reload
 

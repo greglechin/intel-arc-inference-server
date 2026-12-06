@@ -452,6 +452,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
   impl_->slots[slot] = job;
   job->slot = static_cast<int>(slot);
   job->fin.slot = job->slot;
+  if (!job->resumed) job->fin.queued_s = now() - job->arrived;
   job->state = Job::State::Prefilling;
   // a resumed request's prompt holds the ids it kept: the steps it took count against its room as before
   job->max_tokens = std::min(job->max_tokens,

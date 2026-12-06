@@ -292,6 +292,11 @@ add_executable(protocol_test server/protocol_test.cc)
 target_include_directories(protocol_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(protocol_test PRIVATE b70_server)
 add_test(NAME protocol_test COMMAND protocol_test)
+# the llama.cpp-style `timings` of every completion response, serial and batched, host only.
+add_executable(timings_server_test server/timings_server_test.cc)
+target_include_directories(timings_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(timings_server_test PRIVATE b70_server)
+add_test(NAME timings_server_test COMMAND timings_server_test)
 
 # P3 is raw Level Zero/OpenCL C only: it requires a B70 and its kernels.
 add_executable(dequant_test prefill/dequant_test.cc)
@@ -2588,7 +2593,8 @@ fi
   b70_serve_reject(cli_reject_serve_missing_snapshot ${B70_NO_MODEL} --port 0
     EXPECT "not a directory and not an <org>/<name> repo id")
   b70_serve_reject(cli_accept_serve_flags ${B70_NO_MODEL} --host 127.0.0.1 --port 8001 --max-len 8192 --max-num-seqs 1
-    --log-requests /nonexistent/log --prefix-cache-gb 0 --prefix-split-last --spec mtp --spec-max 2 --prefill-backend l0
+    --log-requests /nonexistent/log --prefix-cache-gb 0 --prefix-split-last --request-timings --spec mtp --spec-max 2
+    --prefill-backend l0
     --kv-cache bf16 --parallel 1 EXPECT "cannot create directories: Permission denied [/nonexistent/log]")
   b70_serve_reject(cli_accept_serve_flags_draft ${B70_NO_MODEL} --spec dflash --draft-model /nonexistent/drafter
     --prefix-cache-gb auto --parallel auto --max-len auto
@@ -2600,7 +2606,7 @@ out=$("$bin" --help 2>&1) || { echo "cli_serve_help: --help did not exit 0" >&2;
 for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_help: --help does not name $f" >&2; exit 1; }; done
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --pipeline-split --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb
-    --prefix-split-last --layers --kv-cache
+    --prefix-split-last --request-timings --layers --kv-cache
     --prefill-backend --vision --vision-max-pixels)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.

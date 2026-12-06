@@ -134,6 +134,7 @@ struct Finish {
   uint32_t prompt_tokens = 0;
   uint32_t completion_tokens = 0;   // ids passed to on_token
   uint32_t cached_tokens = 0;       // prompt positions the slot grant reused
+  double queued_s = 0;              // seconds from the submit to the first slot grant
   int slot = -1;                    // -1: never granted
   // speculative iterations, drafts asked for, drafts kept (consumed ids only).
   uint32_t spec_iters = 0, spec_drafted = 0, spec_accepted = 0;

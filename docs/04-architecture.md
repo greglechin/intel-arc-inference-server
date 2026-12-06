@@ -393,6 +393,14 @@ batched slots and every speculative proposer, whose acceptance sees the same tra
 the logits row and the ids seen so far for each token; a request with none of them, or only neutral values (an empty
 `logit_bias`, penalties 0, `min_p` 0), takes the path it always did.
 
+With `--request-timings` every completion response also carries the llama.cpp server's `timings` object, in its field
+names: `prompt_n` (the prompt ids read, the cache hit left out), `cache_n` (the ones reused), `predicted_n`, `prompt_ms`
+(from the request's start of work to its first generated id, a prefix-cache restore and image encoding included, the
+time queued behind other requests not), `predicted_ms` (the first generated id to the last), the per-token times and
+rates, and `draft_n` / `draft_n_accepted` when a speculative proposer ran. A body carries it at the top level, a stream
+in its last chunk (the usage chunk with `stream_options.include_usage`, the finish chunk without), on the serial server
+and the scheduler alike. Without the flag the bodies are as before.
+
 With one request at a time (`--max-num-seqs 1`, the default; one card, `tp` or `pp`), requests share one engine
 through a bounded FIFO queue, and requests beyond its waiting depth of 4 receive 503. `Engine::prefill` runs every
 prompt. `golden_server_test` proves the server reproduces the exact ids of `b70-decode --ids --prefill` on the three

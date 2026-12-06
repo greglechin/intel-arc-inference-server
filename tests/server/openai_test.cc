@@ -499,6 +499,67 @@ int main() {
       if (got != want) std::fprintf(stderr, "got  %s\nwant %s\n", got.c_str(), want.c_str());
       CHECK(got == want);
     }
+
+    // --request-timings: the llama.cpp server's `timings` in its field names. 8 ms to the first id over the 2 prompt
+    // ids read (1 of 3 cached) and 4 ms for the one decode step after it; the rates are the counts over the
+    // milliseconds, and draft_n / draft_n_accepted are there when a proposer drafted. A usage without the switch
+    // (above) has no `timings`.
+    server::Usage timed = u;
+    timed.timings = true;
+    timed.prompt_ms = 8.0;
+    timed.predicted_ms = 4.0;
+    server::Usage drafted = timed;
+    drafted.draft_n = 4;
+    drafted.draft_n_accepted = 3;
+    const std::string timings =
+        R"("timings":{"cache_n":1,"predicted_ms":4.0,"predicted_n":2,"predicted_per_second":250.0,)"
+        R"("predicted_per_token_ms":4.0,"prompt_ms":8.0,"prompt_n":2,"prompt_per_second":250.0,)"
+        R"("prompt_per_token_ms":4.0},)";
+    const std::string drafted_timings =
+        R"("timings":{"cache_n":1,"draft_n":4,"draft_n_accepted":3,"predicted_ms":4.0,"predicted_n":2,)"
+        R"("predicted_per_second":250.0,"predicted_per_token_ms":4.0,"prompt_ms":8.0,"prompt_n":2,)"
+        R"("prompt_per_second":250.0,"prompt_per_token_ms":4.0},)";
+    const std::string last_frame_timings = timings.substr(0, timings.size() - 1) + "}\n\n";
+    for (const auto& [got, want] : std::vector<std::pair<std::string, std::string>>{
+             {server::completion_body(chat_r, "id1", 7, "hi", "stop", timed, nullptr, nullptr),
+              R"({"choices":[{"finish_reason":"stop","index":0,"message":{"content":"hi","role":"assistant"}}],)"
+              R"("created":7,"id":"id1","model":"m","object":"chat.completion",)" + timings +
+                  R"("usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1},)"
+              R"("prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":1},"total_tokens":5}})"},
+             {server::completion_body(chat_ids, "id1", 7, "hi", "length", drafted, &pids, &oids, &calls),
+              R"({"choices":[{"finish_reason":"length","index":0,"message":{"content":null,"reasoning_content":"r",)"
+              R"("role":"assistant","tool_calls":[{"function":{"arguments":"{\"z\":\"é\",\"a\":[1]}","name":"f"},)"
+              R"("id":"call_a","type":"function"},{"function":{"arguments":"{\"s\":\"cut �\"}","name":"g"},)"
+              R"("id":"call_b","type":"function"}]},"token_ids":[3]}],"created":7,"id":"id1","model":"m",)"
+              R"("object":"chat.completion","prompt_token_ids":[1,2],)" + drafted_timings +
+                  R"("usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1},)"
+              R"("prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":1},"total_tokens":5}})"},
+             {server::completion_body(text_r, "id2", 8, "t", "stop", timed, &pids, &oids),
+              R"({"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"text":"t"}],"created":8,"id":"id2",)"
+              R"("model":"m","object":"text_completion",)" + timings +
+                  R"("usage":{"completion_tokens":2,"prompt_tokens":3,"total_tokens":5}})"},
+             {server::stream_frame_finish(chat_r, "id1", 7, "stop", &timed),
+              "data: " R"({"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":7,"id":"id1",)"
+              R"("model":"m","object":"chat.completion.chunk",)" + last_frame_timings},
+             {server::stream_frame_finish(text_r, "id2", 8, "length", &drafted),
+              "data: " R"({"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":""}],"created":8,)"
+              R"("id":"id2","model":"m","object":"text_completion",)" +
+                  drafted_timings.substr(0, drafted_timings.size() - 1) + "}\n\n"},
+             // a usage without the switch: the frame is the one above's
+             {server::stream_frame_finish(chat_r, "id1", 7, "stop", &u),
+              "data: " R"({"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":7,"id":"id1",)"
+              R"("model":"m","object":"chat.completion.chunk"})" "\n\n"},
+             {server::stream_frame_usage(chat_r, "id1", 7, timed),
+              "data: " R"({"choices":[],"created":7,"id":"id1","model":"m","object":"chat.completion.chunk",)" +
+                  timings + R"("usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1},)"
+              R"("prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":1},"total_tokens":5}})" "\n\n"},
+             {server::stream_frame_usage(text_r, "id2", 8, timed),
+              "data: " R"({"choices":[],"created":8,"id":"id2","model":"m","object":"text_completion",)" + timings +
+                  R"("usage":{"completion_tokens":2,"prompt_tokens":3,"total_tokens":5}})" "\n\n"},
+         }) {
+      if (got != want) std::fprintf(stderr, "got  %s\nwant %s\n", got.c_str(), want.c_str());
+      CHECK(got == want);
+    }
   }
 
   // The chat formats' chat_template_kwargs and reasoning_effort refusals (a 400, std::invalid_argument).
