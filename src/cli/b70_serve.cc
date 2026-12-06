@@ -246,6 +246,11 @@ struct Flags {
                "processor does (2048 x 2048: 4,096 image tokens). The tower's scratch grows with it. Inkling\n"
                "2 Mini's processor never rescales (40 x 40 pixel tiles), so there a larger image is refused.")]]
   Arg<uint32_t> vision_max_pixels{4194304};
+  [[=Help("N", "the smallest image, pixels: a smaller one is scaled up to it as the image processor does\n"
+               "(default: the checkpoint's own, 65,536; vLLM's mm-processor-kwargs min_pixels). A 512 x 208\n"
+               "picture is 96 image tokens at 65,536 and 540 at 524,288. At most --vision-max-pixels.\n"
+               "Inkling 2 Mini's processor never rescales, so it takes none.")]]
+  Arg<uint32_t> vision_min_pixels;
   [[=Help("ssd|ram|auto", "Qwen3.8-Flash-Next's n-gram table (51.8 GB): ssd reads its rows from the\n"
                           "model's ple-int8/ folder on its drive as each step needs them (wants a fast\n"
                           "NVMe; ~51 GB less host memory), ram pins it in host memory (the same\n"
@@ -614,6 +619,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   // Its image processor cuts an image into 40 x 40 pixel tiles at the image's own size and never rescales it, so
   // --vision-max-pixels is the largest image taken (a larger one is refused) and sizes the tower's scratch.
   std::string vision_dir;   // the checkpoint whose tower runs (empty: none, the default)
+  if (f.vision_min_pixels.given)
+    throw std::runtime_error("--vision-min-pixels: Inkling 2 Mini's image processor cuts 40 x 40 pixel tiles at the "
+                             "image's own size and never rescales it, so there is no smallest image; drop the flag");
   if (f.vision == "off" && f.vision_max_pixels.given)
     throw std::runtime_error("--vision-max-pixels sizes the vision tower, which is off: add --vision on");
   if (f.vision != "off") {
@@ -628,6 +636,9 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                                "(model.visual.backbone.*); give --vision Inkling 2 Mini's release " +
                                "(thinkingmachines/Inkling-2-Mini), which does");
     vision_dir = dir;
+    // an image's cached tokens are keyed by its patches' digest, not by the tower that encoded them
+    if (!options.prefix_disk.dir.empty())
+      options.prefix_disk.model += " vision " + std::filesystem::weakly_canonical(vision_dir).string();
   }
   // kept off card 0 by every plan below
   const size_t vision_bytes =
@@ -1168,11 +1179,12 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     if (a.vision_dir.empty()) return;
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t pad = uint32_t(loader::read_json(a.snapshot_dir + "config.json").at("image_token_id").num());
-    auto side = std::make_shared<cli::VisionSide>(card, a.vision_dir, pad, a.vision_max_pixels);
-    std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images up to {:d} pixels ({:d} tokens), "
-               "from {}\n", double(side->device_bytes()) / 1e9,
+    auto side = std::make_shared<cli::VisionSide>(card, a.vision_dir, pad, a.vision_max_pixels, a.vision_min_pixels);
+    std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images from {:d} to {:d} pixels "
+               "({:d} tokens at most), from {}\n", double(side->device_bytes()) / 1e9,
                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-               side->processor().max_pixels, cli::VisionSide::max_patches(side->processor()) / (side->merge() * side->merge()),
+               side->processor().min_pixels, side->processor().max_pixels,
+               cli::VisionSide::max_patches(side->processor()) / (side->merge() * side->merge()),
                a.vision_dir.c_str());
     options.vision = std::move(side);
   };
@@ -1555,10 +1567,11 @@ void print_proposer(const server::Options& options, bool mtp_auto, bool moe_defa
 // may be on - cli/pipeline_settle.h), then placed, then the two-card prefill prepared before
 // the first request. --parallel's refusals ran before this (cli/pipeline_serve.h).
 // --vision on the Qwen3.8 / Ornith serve paths: the checkpoint whose tower and image processor run (empty: no images),
-// the largest image, and the tower's bytes on card 0 (cli::VisionSide::planned_bytes) - kept off card 0 by every plan.
+// the largest and the smallest image, and the tower's bytes on card 0 (cli::VisionSide::planned_bytes) - kept off
+// card 0 by every plan.
 struct QwenVision {
   std::string dir;
-  uint32_t max_pixels = 0;
+  uint32_t max_pixels = 0, min_pixels = 0;   // 0: the checkpoint's own smallest image
   size_t bytes = 0;
 };
 
@@ -1568,12 +1581,12 @@ void attach_vision(server::Options& options, l0::Context& card0, const std::stri
   if (v.dir.empty()) return;
   const auto t0 = std::chrono::steady_clock::now();
   const uint32_t pad = uint32_t(loader::read_json(snapshot_dir + "config.json").at("image_token_id").num());
-  auto side = std::make_shared<cli::VisionSide>(card0, v.dir, pad, v.max_pixels);
+  auto side = std::make_shared<cli::VisionSide>(card0, v.dir, pad, v.max_pixels, v.min_pixels);
   const uint32_t tokens = cli::VisionSide::max_patches(side->processor()) / (side->merge() * side->merge());
-  std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images up to {:d} pixels ({:d} tokens), "
-             "from {}\n", double(side->device_bytes()) / 1e9,
+  std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images from {:d} to {:d} pixels "
+             "({:d} tokens at most), from {}\n", double(side->device_bytes()) / 1e9,
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-             side->processor().max_pixels, tokens, v.dir.c_str());
+             side->processor().min_pixels, side->processor().max_pixels, tokens, v.dir.c_str());
   options.vision = std::move(side);
 }
 
@@ -2242,11 +2255,23 @@ int run(int argc, char** argv) {
   // --vision: the Qwen family's one tower (runtime/vision/vision_tower.h: Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next,
   // Qwen4-35B-A3B; Inkling 2 Mini's own is serve_inkling's). Kolibri-1 has none.
   const bool no_tower = !is_q4 && cli::kolibri::is_kolibri(path);
-  if (no_tower && (f.vision != "off" || f.vision_max_pixels.given))
-    throw std::runtime_error(std::string(f.vision_max_pixels.given ? "--vision-max-pixels" : "--vision " + f.vision) +
+  if (no_tower && (f.vision != "off" || f.vision_max_pixels.given || f.vision_min_pixels.given))
+    throw std::runtime_error(std::string(f.vision_max_pixels.given   ? "--vision-max-pixels"
+                                         : f.vision_min_pixels.given ? "--vision-min-pixels"
+                                                                     : "--vision " + f.vision) +
                              ": Kolibri-1 has no vision tower; drop it");
   if (f.vision == "off" && f.vision_max_pixels.given)
     throw std::runtime_error("--vision-max-pixels sizes the vision tower, which is off: add --vision on");
+  if (f.vision == "off" && f.vision_min_pixels.given)
+    throw std::runtime_error("--vision-min-pixels sets the vision tower's smallest image, and the tower is off: add "
+                             "--vision on");
+  if (f.vision_min_pixels.given && f.vision_min_pixels.value == 0)
+    throw std::runtime_error("--vision-min-pixels 0 is no image size: give the smallest image in pixels (at least one "
+                             "image token's 1,024), or drop the flag for the checkpoint's own");
+  if (f.vision_min_pixels.given && f.vision_min_pixels.value > f.vision_max_pixels.value)
+    throw std::runtime_error("--vision-min-pixels " + std::to_string(f.vision_min_pixels.value) +
+                             " is above --vision-max-pixels " + std::to_string(f.vision_max_pixels.value) +
+                             ", the largest image; lower it or raise --vision-max-pixels");
   // the checkpoint whose tower and image processor run (empty: none, the default), checked before the device
   std::string vision_dir;
   if (!no_tower && f.vision != "off") {
@@ -2262,6 +2287,9 @@ int run(int argc, char** argv) {
       throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.*); give " +
                                "--vision the model's release (e.g. Qwen/Qwen4-35B-A3B), which does");
     vision_dir = dir;
+    if (!options.prefix_disk.dir.empty())
+      options.prefix_disk.model += cli::VisionSide::cache_identity(vision_dir, f.vision_max_pixels.value,
+                                                                   f.vision_min_pixels.value);
   }
   const bool q4_seqs = max_num_seqs > 1 && is_q4;
   if (q4_seqs) cli::qwen4exp::check_seqs(pipe, max_num_seqs, cli::qwen4exp::model_name(path));
@@ -2561,13 +2589,15 @@ int run(int argc, char** argv) {
     // --vision: the tower's VRAM kept off device 0 before the KV and the experts are sized
     qs.vision_dir = vision_dir;
     qs.vision_max_pixels = f.vision_max_pixels.value;
-    if (!qs.vision_dir.empty()) qa.vision_bytes = cli::VisionSide::planned_bytes(qs.vision_dir, qs.vision_max_pixels);
+    qs.vision_min_pixels = f.vision_min_pixels.value;
+    if (!qs.vision_dir.empty())
+      qa.vision_bytes = cli::VisionSide::planned_bytes(qs.vision_dir, qs.vision_max_pixels, qs.vision_min_pixels);
     return serve_qwen4exp(qs, options, hardware, q4_files, explain_q4_auto);
   }
   // --vision on Qwen3.8 and Ornith: the tower's VRAM kept off card 0 by every plan below, then loaded beside the engine
-  QwenVision qwen_vision{vision_dir, f.vision_max_pixels.value, 0};
+  QwenVision qwen_vision{vision_dir, f.vision_max_pixels.value, f.vision_min_pixels.value, 0};
   if (!vision_dir.empty()) {
-    qwen_vision.bytes = cli::VisionSide::planned_bytes(vision_dir, qwen_vision.max_pixels);
+    qwen_vision.bytes = cli::VisionSide::planned_bytes(vision_dir, qwen_vision.max_pixels, qwen_vision.min_pixels);
     std::print(stderr, "vision: card 0 keeps {:.3f} GB for the tower beside the context; --vision off gives it back to "
                "the context, --vision-max-pixels N shrinks the tower's scratch\n", qwen_vision.bytes / 1e9);
   }
