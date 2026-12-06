@@ -460,8 +460,8 @@ endif()
 # command line it always had (src/kernels/CMakeLists.txt binds them through B70_Q4_SET_q4m):
 #   embed     pf_embed_gather at hidden 2048; a||b pf_ab_proj at K 2048 ({16, 16}); the router and a||b slabs at the
 #             GEMM's row pitch (pf_route.cl)
-#   linears   the slab dequant of q||k||v 2048 x 9216 L0 (and its block-store form) and o_proj 4096 x 2048 L0; the h8
-#             quantiser at K 2048 / 4096
+#   linears   the slab dequant of q||k||v 2048 x 9216 L0 and o_proj 4096 x 2048 L0 (each with its block-store
+#             form); the h8 quantiser at K 2048 / 4096
 #   GDN       pf_gdn_conv (and its AB_STRIDE 256 form), pf_gdn_intra at 16 k / 32 v heads; negA / dt_bias at
 #             32768 / 32800 floats (loader::make_small_layout(2048, 8192, 32))
 #   FA        pf_attn_prep_q16 (and the MTP head's KV_ONLY form, the paged writer), pf_attn and pf_flash_attn at 16 q /
@@ -481,6 +481,7 @@ if(B70_Q4M)
   add_ocloc_kernel(pf_dequant_slab_K2048_N9216_L0 SOURCE ${PF_SLAB_CL} DEFINES K=2048 N=9216 LAYOUT=0)
   add_ocloc_kernel(pf_dequant_slab_K2048_N9216_L0_BS SOURCE ${PF_SLAB_CL} DEFINES K=2048 N=9216 LAYOUT=0 BLOCK_STORE=1)
   add_ocloc_kernel(pf_dequant_slab_K4096_N2048_L0 SOURCE ${PF_SLAB_CL} DEFINES K=4096 N=2048 LAYOUT=0)
+  add_ocloc_kernel(pf_dequant_slab_K4096_N2048_L0_BS SOURCE ${PF_SLAB_CL} DEFINES K=4096 N=2048 LAYOUT=0 BLOCK_STORE=1)
   foreach(K 2048 4096)
     math(EXPR NBLK "${K} / 1024")
     add_ocloc_kernel(pf_quant_had_K${K} SOURCE ${PF_INT8_CL} DEFINES PF_QUANT_HAD=1 NBLK=${NBLK})
