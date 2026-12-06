@@ -203,6 +203,8 @@ b = io.BytesIO(); scene(200, 120, 3).save(b, "PNG"); add("rgb_down_past_max", "p
 b = io.BytesIO(); scene(77, 45, 4).save(b, "PNG"); add("rgb_77x45", "png", b.getvalue(), SMALL)
 b = io.BytesIO(); scene(64, 64, 5).save(b, "PNG"); add("rgb_64x64_no_resize", "png", b.getvalue(), SMALL)
 b = io.BytesIO(); scene(64, 100, 6).save(b, "PNG"); add("rgb_64x100_height_only", "png", b.getvalue(), SMALL)
+# a small picture under --vision-min-pixels 524288 (vLLM's mm-processor-kwargs min_pixels): 2,048 patches, 512 tokens
+b = io.BytesIO(); scene(512, 208, 7).save(b, "PNG"); add("rgb_512x208_min_524288", "png", b.getvalue(), {"min_pixels": 524288, "max_pixels": 4194304})
 b = io.BytesIO(); scene(100, 64, 7).save(b, "PNG"); add("rgb_100x64_width_only", "png", b.getvalue(), SMALL)
 b = io.BytesIO(); scene(400, 3, 8).save(b, "PNG"); add("rgb_400x3_extreme_aspect", "png", b.getvalue(), SMALL)
 b = io.BytesIO(); scene(3, 600, 9).save(b, "PNG"); add("rgb_3x600_extreme_aspect", "png", b.getvalue(), SMALL)
@@ -341,7 +343,8 @@ def halves(limit_edge):
 
 random.seed(7)
 rows = []
-limits = [(65536, 16777216), (1024, 4096), (1024, 2048), (4096, 16384), (16384, 16384), (65536, 65536)]
+limits = [(65536, 16777216), (1024, 4096), (1024, 2048), (4096, 16384), (16384, 16384), (65536, 65536),
+          (524288, 4194304), (524288, 524288)]   # the last two: --vision-min-pixels 524288 at the default max, and at it
 for mn, mx in limits:
     edges = sorted(set(halves(int(mx ** 0.5)) + halves(int(mn ** 0.5)) + [1, 2, 3, 31, 33, 4095, 4096, 4097]))
     for h in edges:
