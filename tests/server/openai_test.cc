@@ -278,6 +278,19 @@ int main() {
            {R"({"prompt":"p","top_p":"1"})", false, "top_p must be a number"},
            {R"({"prompt":"p","repetition_penalty":0})", false, "repetition_penalty must be a finite number > 0"},
            {R"({"prompt":"p","repetition_penalty":"2"})", false, "repetition_penalty must be a finite number > 0"},
+           {R"({"prompt":"p","presence_penalty":2.5})", false, "presence_penalty must be a number in [-2, 2]"},
+           {R"({"prompt":"p","presence_penalty":"1"})", false, "presence_penalty must be a number in [-2, 2]"},
+           {R"({"prompt":"p","frequency_penalty":-2.01})", false, "frequency_penalty must be a number in [-2, 2]"},
+           {R"({"prompt":"p","frequency_penalty":true})", false, "frequency_penalty must be a number in [-2, 2]"},
+           {R"({"prompt":"p","min_p":1.5})", false, "min_p must be a number in [0, 1]"},
+           {R"({"prompt":"p","min_p":-0.1})", false, "min_p must be a number in [0, 1]"},
+           {R"({"prompt":"p","min_p":"0.1"})", false, "min_p must be a number in [0, 1]"},
+           {R"({"prompt":"p","logit_bias":[1]})", false, "logit_bias must be an object of token ids and numbers"},
+           {R"({"prompt":"p","logit_bias":5})", false, "logit_bias must be an object of token ids and numbers"},
+           {R"({"prompt":"p","logit_bias":{"12":"1"}})", false, "logit_bias values must be numbers: the value for '12' is not"},
+           {R"({"prompt":"p","logit_bias":{"12":-100,"abc":1,"-5":1,"1.5":1,"":1,"4294967296":1}})", false,
+            "logit_bias keys must be token ids (non-negative integers); these are not: ['', '-5', '1.5', '4294967296', "
+            "'abc']"},
            {R"({"prompt":"p","seed":-1})", false, "seed must be a non-negative integer"},
            {R"({"prompt":"p","seed":1.5})", false, "seed must be a non-negative integer"},
            // Two faults: the first in the order the fields are checked.
@@ -345,6 +358,45 @@ int main() {
     const std::string got = dump(server::parse_request(body, chat));
     if (got != want) std::fprintf(stderr, "body %s:\n got  %s\n want %s\n", body.c_str(), got.c_str(), want.c_str());
     CHECK(got == want);
+  }
+  // presence_penalty, frequency_penalty, min_p and logit_bias: vLLM's ranges, null as absent, the bias clamped to
+  // [-100, 100] with its zeros dropped and its ids ascending; a request that sends none of them (or only neutral ones)
+  // transforms no row.
+  {
+    const auto parse = [](const std::string& fields) {
+      return server::parse_request(R"({"prompt":"p",)" + fields + "}", false).sampling;
+    };
+    server::Sampling q = parse(R"("presence_penalty":1.5,"frequency_penalty":-2,"min_p":0.05)");
+    CHECK(q.presence_penalty == 1.5f && q.frequency_penalty == -2.0f && q.min_p == 0.05f && q.logit_bias.empty());
+    CHECK(q.transforms_row());
+    q = parse(R"("presence_penalty":2,"frequency_penalty":null,"min_p":null,"logit_bias":null)");
+    CHECK(q.presence_penalty == 2.0f && q.frequency_penalty == 0.0f && q.min_p == 0.0f && q.logit_bias.empty());
+    q = parse(R"("logit_bias":{"248058":-100,"7":250,"3":-1000,"05":0.5,"9":0})");
+    const std::vector<std::pair<uint32_t, float>> want = {{3, -100.0f}, {5, 0.5f}, {7, 100.0f}, {248058, -100.0f}};
+    CHECK(q.logit_bias == want);
+    CHECK(q.transforms_row() && q.greedy);   // the route to the host is penalise()'s, at the server
+    for (const char* neutral : {R"("logit_bias":{})", R"("logit_bias":{"5":0})", R"("presence_penalty":0)",
+                                R"("frequency_penalty":0.0)", R"("min_p":0)", R"("repetition_penalty":1)"})
+      CHECK(!parse(neutral).transforms_row());
+    CHECK(!parse(R"("min_p":0.3)").transforms_row());   // min_p is part of the filter, not a row transform
+    CHECK(!server::parse_request(R"({"prompt":"p"})", false).sampling.transforms_row());
+    // the file's values are the defaults of a request that names none (vLLM reads all three from generation_config)
+    const server::Sampling g = server::generation_sampling(
+        {{"do_sample", true}, {"min_p", 0.1}, {"presence_penalty", 1.5}, {"frequency_penalty", -0.5}});
+    CHECK(g.min_p == 0.1f && g.presence_penalty == 1.5f && g.frequency_penalty == -0.5f);
+    const server::Request d = server::parse_request(R"({"prompt":"p","min_p":0})", false, g);
+    CHECK(d.sampling.min_p == 0.0f && d.sampling.presence_penalty == 1.5f && d.sampling.frequency_penalty == -0.5f);
+    const server::Sampling none = server::generation_sampling({{"do_sample", true}});
+    CHECK(none.min_p == 0.0f && none.presence_penalty == 0.0f && none.frequency_penalty == 0.0f);
+    for (const char* bad : {R"({"min_p":2})", R"({"presence_penalty":3})", R"({"frequency_penalty":"x"})"}) {
+      bool threw = false;
+      try {
+        (void)server::generation_sampling(nlohmann::json::parse(bad));
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
   }
   {
     // The model's sampling defaults reach a request that names none; a seed is the request's alone.

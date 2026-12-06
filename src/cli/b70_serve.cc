@@ -325,7 +325,8 @@ std::vector<uint32_t> eos_ids(const std::string& snapshot_dir) {
 }
 
 // Every model's sampling defaults: its generation_config.json's (greedy when the file does not ask to sample). A
-// request's own temperature / top_p / top_k / repetition_penalty win; "temperature": 0 is greedy. Printed at startup.
+// request's own temperature / top_p / top_k / repetition_penalty / min_p / presence_penalty / frequency_penalty win;
+// "temperature": 0 is greedy. Printed at startup.
 server::Sampling generation_defaults(const std::string& snapshot_dir) {
   server::Sampling s;
   try {
@@ -339,6 +340,9 @@ server::Sampling generation_defaults(const std::string& snapshot_dir) {
     std::print(stderr, "sampling defaults: temperature {:.2f}, top-p {:.2f}, top-k {:d}", s.temperature, s.top_p,
                s.top_k);
     if (s.repetition_penalty != 1.0f) std::print(stderr, ", repetition penalty {:.2f}", s.repetition_penalty);
+    if (s.min_p != 0.0f) std::print(stderr, ", min-p {:.2f}", s.min_p);
+    if (s.presence_penalty != 0.0f) std::print(stderr, ", presence penalty {:.2f}", s.presence_penalty);
+    if (s.frequency_penalty != 0.0f) std::print(stderr, ", frequency penalty {:.2f}", s.frequency_penalty);
     std::print(stderr, " (generation_config.json; a request's own fields win, \"temperature\": 0 is greedy)\n");
   }
   return s;

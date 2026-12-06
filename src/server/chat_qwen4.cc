@@ -252,15 +252,18 @@ Qwen4Controls qwen4_controls(const json& kwargs, const json& reasoning_effort) {
   const json preserve = kw("preserve_thinking");
   if (!preserve.is_null() && !preserve.is_boolean())
     throw std::invalid_argument("chat_template_kwargs.preserve_thinking must be true, false or null");
-  // an explicit chat_template_kwargs.reasoning_effort wins over the top-level field
+  // an explicit chat_template_kwargs.reasoning_effort wins over the top-level field. The top-level field's "none" is
+  // thinking off, as in vLLM (it sets enable_thinking false for it), and off is the template's name for that.
   const bool from_kwargs = !kw("reasoning_effort").is_null();
-  const json effort = from_kwargs ? kw("reasoning_effort") : reasoning_effort;
+  const json effort =
+      from_kwargs ? kw("reasoning_effort") : reasoning_effort == "none" ? json("off") : reasoning_effort;
   const std::string field = from_kwargs ? "chat_template_kwargs.reasoning_effort" : "reasoning_effort";
   if (!effort.is_null() && (!effort.is_string() || std::none_of(std::begin(kEfforts), std::end(kEfforts),
                                                                  [&](const char* e) { return effort == e; })))
     throw std::invalid_argument(effort == "medium"
                                     ? field + " \"medium\" is not supported by Qwen4: use \"high\" (or xhigh, low, off)"
-                                    : field + " must be one of xhigh, high, low, off (Qwen4), not " + effort.dump());
+                                    : field + " must be one of xhigh, high, low, off" + (from_kwargs ? "" : ", none") +
+                                          " (Qwen4), not " + effort.dump());
   Qwen4Controls c;
   c.preserve_thinking = preserve.is_null() || preserve.get<bool>();
   if (thinking.is_null()) {

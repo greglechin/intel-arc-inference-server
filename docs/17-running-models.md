@@ -91,7 +91,9 @@ in host memory, so a conversation's next turn does not reprocess its whole histo
 Point opencode, or any other OpenAI-compatible client, at `http://<host>:8000/v1`. The server lists the model under its
 repo id (or the snapshot directory's name) and answers to any model name in a request.
 A request without `temperature`, `top_p` or `top_k` samples with the model's `generation_config.json` defaults
-(printed at startup); a request's own fields win, and `"temperature": 0` is greedy.
+(printed at startup); a request's own fields win, and `"temperature": 0` is greedy. `min_p`, `presence_penalty`,
+`frequency_penalty` and `repetition_penalty` come from the same file as vLLM takes them; `logit_bias` is the request's
+alone. A request that sets a bias or a penalty (see docs/04-architecture.md) is sampled on the host.
 
 The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model loads and 200
 `{"status":"ok","model":"<id>"}` once requests are served (the default readiness check of llama-swap and similar);
@@ -867,7 +869,8 @@ ZE_AFFINITY_MASK=0,1 ./build/src/cli/b70-serve $O --layers 37 --parallel pp --sp
   both modes: generation and prefill within 2 % of bf16, the most likely next token the same as the fp32 reference's
   at every judged position. `--max-len auto` picks 65,536 with either cache; on `pp`, `--max-len 131072 --kv-cache
   int8` fits and decodes as fast as bf16 at 65,536.
-- `reasoning_effort` is not forwarded to the template, as for Qwen3.8.
+- `reasoning_effort` is not forwarded to the template, as for Qwen3.8; `"none"` is `enable_thinking` false, as vLLM
+  makes it (a `chat_template_kwargs.enable_thinking` in the request wins).
 - No `--profile`. Context is capped at the trained 262,144.
 
 Variables for tests and timing only:

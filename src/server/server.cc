@@ -487,7 +487,9 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
                                 : r.enable_thinking;
       prompt = deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, r.messages), r.tools, thinking, kwargs);
     } else {
-      prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking);
+      // vLLM turns a top-level reasoning_effort "none" into enable_thinking false, unless the request's kwargs name it
+      const bool none = r.reasoning_effort == "none" && !r.template_kwargs.contains("enable_thinking");
+      prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking && !none);
     }
     // a chat template writes one pad an image part, every message's parts in order (the Qwen family's templates;
     // Qwen4's encoder returned its own above)
@@ -670,13 +672,16 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
                            const std::shared_ptr<SessionStore>& store, Outcome& outcome, const std::function<void(const Delta&)>& emit,
                            const std::function<bool()>& gone) {
   PrefixSession& session = *impl_->prefix;
-  // A request with a repetition penalty carries the distinct ids of its prompt and of every id consumed so far, for the
-  // host sampler (before temperature / top-k / top-p).
+  // A request with a logit bias or a penalty is sampled on the host (a greedy one as top-k 1), from its row as
+  // filter_probs transforms it: the repetition penalty over the distinct ids of its prompt and of every id consumed so
+  // far, the presence and frequency penalties over the ids it has generated. Each token costs one pass over the row
+  // and the ids it has seen, where the device argmax of a plain greedy request costs none.
   SeenIds seen;
   Sampling sampling = r.sampling;
-  const bool penalised = sampling.repetition_penalty != 1.0f;
+  const bool penalised = sampling.transforms_row();
   if (penalised) {
-    for (uint32_t id : outcome.prompt_ids) seen.add(id);
+    if (sampling.repetition_penalty != 1.0f)
+      for (uint32_t id : outcome.prompt_ids) seen.add(id);
     sampling.penalise(seen);
   }
   // Chat: the text goes through the tool-call parser of the model's format (server/chat_format.h). Qwen: with
@@ -890,7 +895,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     }
     const uint32_t id = next_id();
     session.fed(id);
-    if (penalised) seen.add(id);
+    if (penalised) seen.add_output(id);
     if (generated == 0) {
       t_decode = steady_seconds();
       if (first) {
@@ -1287,6 +1292,15 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
   Request parsed;
   try {
     parsed = parse_request(request.body, chat, opts_.sampling_defaults.value_or(Sampling{}));
+    // logit_bias names ids of the model's vocabulary (vLLM's refusal, with its text); the ids are ascending
+    const uint32_t vocab = deps_.tok.vocab_used();
+    if (!parsed.sampling.logit_bias.empty() && parsed.sampling.logit_bias.back().first >= vocab) {
+      std::string outside;
+      for (const auto& entry : parsed.sampling.logit_bias)
+        if (entry.first >= vocab) outside += (outside.empty() ? "" : ", ") + std::to_string(entry.first);
+      throw BadRequest("token_id(s) [" + outside + "] in logit_bias contain out-of-vocab token ids. Vocabulary size: " +
+                       std::to_string(vocab));
+    }
     // generation_config.json's stop_strings beside the request's own stop.
     for (const std::string& s : opts_.stop_strings)
       if (!s.empty() && std::find(parsed.stop.begin(), parsed.stop.end(), s) == parsed.stop.end()) parsed.stop.push_back(s);
@@ -1399,7 +1413,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
 // ---- the scheduler path -------------------------------------------------------------------------------
 //
 // One request under server::Scheduler. The scheduler's tick thread runs generate_tail's per-id rules for it in
-// on_token / on_done (the streamer, the stop strings, the tool-call parser, the repetition penalty's seen ids) -
+// on_token / on_done (the streamer, the stop strings, the tool-call parser, the penalties' seen ids) -
 // the same steps in the same order as the serial loop - and queues the deltas; the request's own HTTP thread waits
 // for them and writes them out. A write that fails (the client is gone) cancels the request: its slot is free at
 // the next tick. So does a closed connection seen while it waits (queued, prefilling, or not
@@ -1470,16 +1484,17 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   sr.split_last = r.chat && opts_.prefix_split_last;
   sr.sampling = r.sampling;
   if (store_request) sr.session_store = store_request->store();
-  const bool penalised = sr.sampling.repetition_penalty != 1.0f;
+  const bool penalised = sr.sampling.transforms_row();   // see generate_tail
   if (penalised) {
-    for (uint32_t id : outcome.prompt_ids) run->seen.add(id);
+    if (sr.sampling.repetition_penalty != 1.0f)
+      for (uint32_t id : outcome.prompt_ids) run->seen.add(id);
     sr.sampling.penalise(run->seen);
   }
   const std::shared_ptr<Run> rp = run;   // the callbacks keep the run alive until the scheduler drops them
   const std::set<uint32_t>* eos = &impl_->eos;
   sr.on_token = [rp, eos, penalised](uint32_t id) {
     Outcome& o = rp->out;
-    if (penalised) rp->seen.add(id);
+    if (penalised) rp->seen.add_output(id);
     if (o.out_ids.empty() && o.t_first_token == 0) o.t_first_token = steady_seconds();
     const bool is_eos = eos->count(id) != 0;
     o.out_ids.push_back(id);

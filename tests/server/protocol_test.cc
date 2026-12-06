@@ -578,6 +578,30 @@ void case_unknown_fields() {
 }
 
 
+// vLLM turns a top-level reasoning_effort "none" into enable_thinking false (the template's variable) unless the
+// request's kwargs name one; every other effort leaves it on. The mock template shows the flag in its generation prompt.
+void case_reasoning_effort_none() {
+  Fixture fixture;
+  fixture.engine.script = ids(fixture, "ok <|im_end|>");
+  auto client = fixture.client();
+  const auto thinks = [&](const json& fields) {
+    json request = chat_body();
+    for (const auto& [key, value] : fields.items()) request[key] = value;
+    const auto response = client.Post("/v1/chat/completions", request.dump(), "application/json");
+    CHECK(response);
+    CHECK_EQ(response->status, 200);
+    return fixture.tok.decode(fixture.engine.last_prompt).find("assistant(think):") != std::string::npos;
+  };
+  CHECK(thinks(json::object()));
+  CHECK(thinks({{"reasoning_effort", "high"}}));
+  CHECK(thinks({{"reasoning_effort", "low"}}));
+  CHECK(!thinks({{"reasoning_effort", "none"}}));
+  CHECK(!thinks({{"reasoning_effort", "none"}, {"chat_template_kwargs", {{"preserve_thinking", true}}}}));
+  CHECK(thinks({{"reasoning_effort", "none"}, {"chat_template_kwargs", {{"enable_thinking", true}}}}));
+  CHECK(!thinks({{"reasoning_effort", "high"}, {"chat_template_kwargs", {{"enable_thinking", false}}}}));
+  CHECK(!thinks({{"chat_template_kwargs", {{"enable_thinking", false}}}}));
+}
+
 // reasoning_content and tool_calls in chat responses; completions unchanged.
 const char* kToolText =
     "plan it</think>\n\nI'll read it.\n<tool_call>\n<function=read>\n<parameter=filePath>\n"
@@ -719,6 +743,7 @@ int main() {
   case_first_id_before_step();
   case_first_id_ends();
   case_first_id_sampled();
-  std::printf("protocol_test OK: 18 cases\n");
+  case_reasoning_effort_none();
+  std::printf("protocol_test OK: 19 cases\n");
   return 0;
 }
