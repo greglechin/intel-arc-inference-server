@@ -446,6 +446,40 @@ void test_collision() {
   std::printf("collision: with every hash equal each session restores its own bytes from disk, an unrelated prompt nothing OK\n");
 }
 
+// Reading a deeper restore point in makes room by evicting, and the least recently used leaf may be a shallower
+// candidate of the same plan with no file of its own (its write was skipped), which leaves the tree. When the deeper
+// reads then fail (their files are gone), the plan falls back to that candidate: it must still be there and restored.
+void test_fallback_after_eviction() {
+  TempDir dir;
+  const Ids a = seq(10, 100), prompt = cat(a, seq(3, 900));
+  {
+    MallocAlloc m;
+    PrefixCache c(1 << 20, kState, kKv, kB, m);
+    c.enable_disk(dir.config());
+    prefill(c, a);
+    wait_for("the writes", [&] { return c.disk_entries() == kEntries10; });
+  }
+  MallocAlloc m;
+  // the two blocks and the snapshot at 10 (32 + 32 + 80 B) fit beside the snapshot at 6 (80 B) but for one byte
+  PrefixCache c(32 + 32 + 80 + 80 - 1, kState, kKv, kB, m);
+  DiskConfig cfg = dir.config();
+  cfg.queue_writes = 0;                   // nothing new is written: the snapshot at 6 stays in RAM only
+  c.enable_disk(cfg);
+  store(c, a, 6);
+  c.release();
+  CHECK_EQ(c.entries(), size_t(1));
+  for (const auto& f : dir.files()) {    // the snapshots at 8 and 10 vanish after the scan
+    const std::string n = f.filename().string();
+    if (n.rfind("s-0000000a-", 0) == 0 || n.rfind("s-00000008-", 0) == 0) fs::remove(f);
+  }
+  const PrefixCache::Plan p = c.plan(prompt, {}, false);
+  CHECK(p.kind == PrefixCache::Plan::Restore && p.restart == 6);
+  check_plan(p, prompt);
+  c.release();
+  std::printf("fallback after eviction: a failed deeper read falls back to the file-less snapshot it would have "
+              "evicted OK\n");
+}
+
 // The writer's queue is bounded: what does not fit is skipped, never waited for, and written once a later pass over
 // the entry finds room.
 void test_queue_full() {
@@ -610,6 +644,7 @@ int main() {
   test_namespaces();
   test_wide_ids();
   test_collision();
+  test_fallback_after_eviction();
   test_queue_full();
   test_forget_and_temporaries();
   test_prune_and_read();

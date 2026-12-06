@@ -38,6 +38,7 @@ struct PrefixCache::Entry {
   bool on_disk = false;                  // its file is complete
   bool writing = false;                  // queued for the writer: its memory must stay as it is
   bool dead = false;                     // its file is gone (or its parent's is): never a hit again
+  bool in_plan = false;                  // plan() holds a pointer to it: it may become a stub, never leave the tree
   int res_kids = 0;                      // children that are resident
   std::string file;
 };
@@ -164,6 +165,7 @@ bool PrefixCache::excommunicado() {
     if (!e->resident || e->res_kids != 0 || e->pins > 0 || !e->ready || e->writing) continue;
     // an entry without a file leaves the tree, so it must have nothing hanging off it
     if (!e->on_disk && !e->children.empty()) continue;
+    if (e->in_plan && (!e->on_disk || e->dead)) continue;   // it would leave the tree under plan()
     if (victim == nullptr || e->lru < victim->lru) victim = e;
   }
   if (victim == nullptr) return false;
@@ -409,6 +411,14 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
   }
   std::stable_sort(candidates.begin(), candidates.end(),
                    [](const Candidate& a, const Candidate& b) { return a.snap->end > b.snap->end; });
+  // Every candidate and the chain stay in the tree until plan() returns: reading one in makes room by evicting, which
+  // frees a leaf that has no file (a shallower candidate the plan may fall back to), and a prune reaped meanwhile can
+  // mark one dead. Making them stubs stays allowed, so a deeper restore point can still push out the shallower ones.
+  const auto hold = [&](bool on) {
+    for (Entry* b : chain) b->in_plan = on;
+    for (const Candidate& c : candidates) c.snap->in_plan = on;
+  };
+  hold(true);
 
   // The deepest one whose entries are all in RAM or can be read into it; a file that is gone or fails its checks
   // sends the plan to the next best, and with none left it continues the resident session or starts cold.
@@ -422,7 +432,6 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
       if (chain[i]->end > d) need.push_back(chain[i]);
     need.push_back(best);
     if (!bring_in(need)) continue;
-    reap_dead();
     out.kind = Plan::Restore;
     out.restart = best->end;
     out.state = best->state;
@@ -447,11 +456,14 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
     pin(best);
     maybe_write(best);
     touch(best);
+    hold(false);
+    reap_dead();                         // best and its blocks are pinned now
     out.disk_entries = promoted_;
     out.disk_bytes = promoted_bytes_;
     out.disk_ms = promoted_ms_;
     return out;
   }
+  hold(false);
   reap_dead();
   if (cont) {
     out.kind = Plan::Continue;
@@ -701,7 +713,7 @@ void PrefixCache::reap_dead() {
     again = false;
     for (auto& u : all_) {
       Entry* e = u.get();
-      if (e->dead && e->children.empty() && e->pins == 0 && !e->writing) {
+      if (e->dead && e->children.empty() && e->pins == 0 && !e->writing && !e->in_plan) {
         but_a_rooms_too_small_cant_fit_that_mass(e);
         again = true;
         break;
