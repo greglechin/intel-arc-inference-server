@@ -308,10 +308,17 @@ __kernel void q4_pf_moe_combine(__global const uint* restrict route, __global co
   out[(size_t)t * PF_D + n] = rne_bf16(bf16f(r_b) + bf16f(sh_b));
 }
 #else
+// PF_SH_ROWS (the _SHS twin: a bf16 shared expert, kernels::qwen4exp::pf_moe_shs_variant): the shared expert ran beside
+// the grouped GEMMs (its bf16 slabs), its down rows fp32 in `ysh` [C][PF_D] - read as rf(ysh), the word the grouped
+// down's plain epilogue rounds once - in place of the sorted rows from hdr[H_SHARED_ROW]; the rest as below.
 __attribute__((reqd_work_group_size(WG_CN, 1, 1)))
 __kernel void q4_pf_moe_combine(__global const uint* restrict route, __global const uint* restrict hdr,
                                 __global const uint* restrict pair_row, __global const ushort* restrict y,
-                                __global ushort* restrict out, uint C) {
+                                __global ushort* restrict out, uint C
+#ifdef PF_SH_ROWS
+                                , __global const float* restrict ysh
+#endif
+                                ) {
 #pragma OPENCL FP_CONTRACT OFF
   const uint n0 = (get_group_id(0) * WG_CN + get_local_id(0)) * CN_PER;
   const uint t = get_group_id(1);
@@ -329,8 +336,14 @@ __kernel void q4_pf_moe_combine(__global const uint* restrict route, __global co
     for (uint i = 0; i < CN_PER; ++i) sum[i] = sum[i] + rf(bf16f(d_b[i]) * wk);
   }
   const float sg = as_float(rr[R_SG]);
+#ifdef PF_SH_ROWS
+  ushort ds_b[CN_PER];
+#pragma unroll
+  for (uint i = 0; i < CN_PER; ++i) ds_b[i] = rne_bf16(ysh[(size_t)t * PF_D + n0 + i]);
+#else
   const ushort8 s8 = *(__global const ushort8*)(y + (size_t)(hdr[H_SHARED_ROW] + t) * PF_D + n0);
   const ushort ds_b[CN_PER] = {s8.s0, s8.s1, s8.s2, s8.s3, s8.s4, s8.s5, s8.s6, s8.s7};
+#endif
   ushort o[CN_PER];
 #pragma unroll
   for (uint i = 0; i < CN_PER; ++i) {

@@ -436,6 +436,11 @@ inline std::string attn_prep_q4_variant(unsigned M, unsigned S, const Q4Shapes& 
   return S == 1 ? attn_prep_s1_variant(M, sh.q_heads, sh.kv_heads)
                 : attn_prep_variant(M, sh.q_heads, sh.kv_heads) + mr_tag(sh);
 }
+// The target's attention prep over a bf16 q||gate||k||v (one slice: a checkpoint that keeps the attention projections
+// bf16, model::Q4Forms::dense) - the head's _S1 build with the target's rotary positions (_MR on a set with M-RoPE).
+inline std::string attn_prep_bf16_variant(unsigned M, const Q4Shapes& sh) {
+  return attn_prep_s1_variant(M, sh.q_heads, sh.kv_heads) + mr_tag(sh);
+}
 inline std::string bf16_variant(unsigned K, unsigned N) { return gemv_bf16_variant(1, K, N, gemv_bf16_tiling(N)); }
 inline std::string hc_down_variant(bool inject, const Q4Shapes& sh = kFlashNext) {
   return hc_down_i8_variant(1, inject, false, sh);
@@ -554,15 +559,46 @@ inline std::vector<std::string> dense_head_variants(const Q4Shapes& sh) {
   return {gemv_bf16_variant(1, sh.hidden, 2 * sh.dense, gemv_bf16_tiling(2 * sh.dense)), dense_silu_variant(1, sh.dense, 1),
           gemv_bf16_variant(1, sh.dense, sh.hidden, gemv_bf16_tiling(sh.hidden))};
 }
-// The descriptor's forms (int4 dense and shared: loader::q4_forms refuses any other) at its shape set. `two_cards` binds
-// nothing new (the materialising _Y_NN is every list's: the PLE prologue).
+// A list's names in the descriptor's forms (model::Q4Forms): a checkpoint that keeps the dense projections bf16 (GPTQ
+// exports that quantise only the routed experts) binds gemv_bf16 at M rows for qkv||z, q||gate||k||v and out_proj /
+// o_proj in place of the int4 GEMVs, the one-slice combine after the mixer, the attention prep over one slice
+// (attn_prep_bf16_variant); a bf16 shared expert binds q4_moe.cl's per-row block with the bf16 shared slot (_SHB) in
+// place of the union read and the 16- / 8-row lists' planned MoE (q4_moe_union.cl has no bf16 shared slot). `k` the
+// int4 linears' kind in the list (gemv at M = 1, gemm_sm in the lists past it). v as it is in the int4 forms.
+inline std::vector<std::string> bf16_form_variants(std::vector<std::string> v, const model::Qwen4ExpDesc& d, unsigned M,
+                                                   LinearKind k) {
+  const Q4Shapes& sh = shapes(d);
+  std::vector<std::pair<std::string, std::string>> sub;
+  if (d.forms.dense == model::Q4Form::Bf16) {
+    const auto bf = [&](unsigned K, unsigned N) { return gemv_bf16_variant(M, K, N, gemv_bf16_tiling(N)); };
+    sub = {{int4_linear_variant(k, M, sh.hidden, sh.qkvz_n(), 1, 0), bf(sh.hidden, sh.qkvz_n())},
+           {int4_linear_variant(k, M, sh.hidden, sh.qkvg_n(), 2, 0), bf(sh.hidden, sh.qkvg_n())},
+           {int4_linear_variant(k, M, sh.z_n(), sh.hidden, 8, 0), bf(sh.z_n(), sh.hidden)},
+           {attn_prep_q4_variant(M, 2, sh), attn_prep_bf16_variant(M, sh)},
+           {hc_combine_norm_variant(M, HcSrc::Slices, kHcSlicesInt4, true, sh),
+            hc_combine_norm_variant(M, HcSrc::Slices, 1, true, sh)}};
+  }
+  if (d.forms.shared == model::Q4Form::Bf16)
+    for (const bool tbl : {false, true}) {
+      const std::string shb = moe_variant(M, true, tbl, false, false, sh);
+      sub.push_back({moe_variant(M, false, tbl, false, false, sh), shb});
+      sub.push_back({moe_variant(M, false, tbl, true, false, sh), shb});
+      sub.push_back({moe_variant(M, false, tbl, true, false, sh) + "_PL", shb});
+    }
+  for (std::string& n : v)
+    for (const auto& [from, to] : sub)
+      if (n == from) n = to;
+  return v;
+}
+// The descriptor's forms at its shape set. `two_cards` binds nothing new (the materialising _Y_NN is every list's: the
+// PLE prologue).
 inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bool int8_head, bool two_cards,
                                                 bool ple_bf16_scale = true) {
   (void)two_cards;
   std::vector<std::string> v = decode_variants(int8_head, ple_bf16_scale, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, 1, LinearKind::Gemv, shapes(d))) v.push_back(n);
-  return kv8_variants(idx_bf16_variants(v, d.idx_bf16), d.kv8);
+  return kv8_variants(idx_bf16_variants(bf16_form_variants(v, d, 1, LinearKind::Gemv), d.idx_bf16), d.kv8);
 }
 
 // =================================================================================================================
@@ -793,11 +829,28 @@ inline std::vector<std::string> pf_dense_variants(const model::Qwen4ExpDesc& c, 
   if (fold) v.push_back(pf_hc_combine_norm_variant(HcSrc::Slices, false, C, sh));
   return v;
 }
+// The bf16 shared expert's prompt pass beside the routed experts' grouped GEMMs (model::Q4Forms::shared): its gate||up
+// by the bf16 slab under pf_gemm_T0's SiLU epilogue, its down by the bf16 slab into fp32 rows, and the combine's twin
+// that reads the shared rows from those (q4_pf_moe.cl PF_SH_ROWS: "_SHS").
+inline std::string pf_moe_shs_variant(const Q4Shapes& sh) { return pf_moe_variant(sh) + "_SHS"; }
 inline std::vector<std::string> prefill_variants(const model::Qwen4ExpDesc& d, bool ple_bf16_scale = true,
                                                 unsigned C = kPfC) {
-  std::vector<std::string> v = prefill_variants(ple_bf16_scale, C, shapes(d));
+  const Q4Shapes& sh = shapes(d);
+  const bool wide = C > kPfC;
+  std::vector<std::string> v = prefill_variants(ple_bf16_scale, C, sh);
   if (d.dense())
-    for (const std::string& n : pf_dense_variants(d, C, true, shapes(d))) v.push_back(n);
+    for (const std::string& n : pf_dense_variants(d, C, true, sh)) v.push_back(n);
+  if (d.forms.dense == model::Q4Form::Bf16)   // the three mixers' linears as bf16 slabs
+    for (std::string& n : v)
+      for (const auto& [K, N] : {std::pair{sh.hidden, sh.qkvz_n()}, std::pair{sh.hidden, sh.qkvg_n()},
+                                 std::pair{sh.z_n(), sh.hidden}})
+        if (n == pf_int4_slab_variant(K, N, wide)) n = pf_bf16_slab_variant(K, N);
+  if (d.forms.shared == model::Q4Form::Bf16 && sh.experts)
+    for (const std::string& n :
+         {pf_bf16_slab_variant(sh.hidden, 2 * sh.inter), pf_bf16_slab_variant(sh.inter, sh.hidden),
+          kernels::pf_gemm_silu_variant(), kernels::pf_gemm_silu_variant(wide), pf_gemm_small_variant(2, 2, 4, true),
+          pf_gemm_small_variant(4, 2, 4, true), pf_moe_shs_variant(sh)})
+      v.push_back(n);
   return idx_bf16_variants(v, d.idx_bf16);
 }
 
@@ -1017,7 +1070,7 @@ inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, un
   std::vector<std::string> v = verify_variants(M, int8_head, ple_bf16_scale, k, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, M, k, shapes(d))) v.push_back(n);
-  return kv8_variants(idx_bf16_variants(v, d.idx_bf16), d.kv8);
+  return kv8_variants(idx_bf16_variants(bf16_form_variants(v, d, M, k), d.idx_bf16), d.kv8);
 }
 inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, unsigned M, bool int8_head,
                                                 bool ple_bf16_scale) {
@@ -1101,6 +1154,7 @@ inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool
       v.push_back(n);
   if (d.dense())
     for (const std::string& n : dense_variants(d, M, k, sh)) v.push_back(n);
+  v = bf16_form_variants(v, d, M, k);
   if (head)   // the head's KV pass
     for (const std::string& h : {mtp_variant(M, false, sh), fc_variant(M, sh), fc_variant(kMtpVerifyRows, sh),
                                  qkvg_m_variant(M, false, LinearKind::Gemv, sh), attn_prep_q4_variant(M, 1u, sh)})
@@ -1255,6 +1309,7 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
       if (kv8) add(kv8_variant(n));
     }
     add(M <= kMtpVerifyRows ? qsa_variant(M, false, sh) : wide_qsa_variant(M, sh));
+    if (&sh == &kQwen4Moe) add(attn_prep_bf16_variant(M, sh));   // a bf16 q||gate||k||v (bf16_form_variants)
     // a set's card lists: 1..4 and 16 rows, and Qwen4-35B-A3B's drafter lists 5..8 (two tp requests at K <= 7)
     if (tp && (&sh == &kFlashNext || &sh == &kQwen4Moe || M <= kMtpVerifyRows || M == kWideRows))
       for (const std::string& n : {tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh)}) {

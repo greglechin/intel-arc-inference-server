@@ -431,6 +431,26 @@ PpBalance pp_split(const model::Qwen4ExpDesc& d, uint32_t max_len, bool int8_hea
   return pp_balance(pp_layer_bytes(d, max_len), dev0, dev1);
 }
 
+namespace {
+// plan / tp_plan's refusals for the bf16 dense and shared forms: the shapes, and the one-card l0 bf16-KV mode built
+// for them.
+void check_bf16_forms(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, bool mtp_head) {
+  if (d.forms.dense == model::Q4Form::Int4 && d.forms.shared == model::Q4Form::Int4) return;
+  const std::string what = d.name + ": the bf16 dense projections and shared expert (a GPTQ export that quantises "
+                                    "only the routed experts) ";
+  if (kernels::qwen4exp::shapes_of(d) != &kernels::qwen4exp::kQwen4Moe)
+    throw std::invalid_argument(what + "are built for Qwen4-35B-A3B's shapes only - use an int4 g64 export");
+  if (p.devices != 1 || p.tp)
+    throw std::invalid_argument(what + "run on one card; pp and tp are not built for them yet - use --parallel 1");
+  if (d.pf_int8)
+    throw std::invalid_argument(what + "run the l0 prompt pass only - use --prefill-backend l0");
+  if (d.kv8) throw std::invalid_argument(what + "run with the bf16 KV cache only - use --kv-cache bf16");
+  if (mtp_head)
+    throw std::invalid_argument(what + "run without the MTP head (this export ships its experts fused) - use "
+                                       "--spec dflash with a drafter, or --spec off");
+}
+}  // namespace
+
 std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t max_len,
                              bool int8_head, bool mtp, bool debug_tap, bool prefill, uint32_t pf_rows,
                              const model::DFlashDesc* dflash, loader::DraftFormat df_format) {
@@ -438,6 +458,7 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
   if (d.idx_bf16 && kernels::qwen4exp::shapes_of(d) != &kernels::qwen4exp::kQwen4Moe)
     throw std::invalid_argument(d.name + ": B70_QSA_BF16=1 (the bf16 indexer) is built for Qwen4-35B-A3B's shapes "
                                 "only");
+  check_bf16_forms(d, p, mtp && !dflash);
   std::vector<DevicePlan> out(p.devices);
   for (uint32_t dev = 0; dev < p.devices; ++dev) {
     DevicePlan& dp = out[dev];
@@ -933,6 +954,7 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
                                 const model::DFlashDesc* dflash, loader::DraftFormat df_format) {
   model::validate(p, one);
   if (!p.tp) throw std::invalid_argument("qwen4exp::tp_plan: the placement is not the tensor-parallel form");
+  check_bf16_forms(one, p, mtp && !dflash);
   std::vector<DevicePlan> out;
   for (uint32_t r = 0; r < model::kQ4TpCards; ++r) {
     const model::Qwen4ExpDesc c = model::q4_tp_card(one, r);
@@ -1390,7 +1412,10 @@ size_t kv_snapshot_bytes(const model::Qwen4ExpDesc& d, uint32_t begin, uint32_t 
   return layers * (n * 2 * (kv_row_bytes(d) + kv_scale_row_bytes(d)) + blocks * idx_key_slot_bytes(d));
 }
 
-std::string disk_identity(const model::Qwen4ExpDesc& d) { return d.idx_bf16 ? " indexer bf16" : ""; }
+std::string disk_identity(const model::Qwen4ExpDesc& d) {
+  return std::string(d.idx_bf16 ? " indexer bf16" : "") + (d.forms.dense == model::Q4Form::Bf16 ? " dense bf16" : "") +
+         (d.forms.shared == model::Q4Form::Bf16 ? " shared bf16" : "");
+}
 
 std::vector<SnapRun> state_runs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, bool mtp) {
   model::validate(p, d);

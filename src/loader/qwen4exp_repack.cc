@@ -100,16 +100,9 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
   const std::string s0 = Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.gate_proj";
   f.dense = form_of(d0, "dense projection");
   f.shared = d.dense() ? f.dense : form_of(s0, "shared expert");
-  // The model's dense projections and shared experts are int4 g64 (AutoRound's block); only the MTP head's layer is
-  // bf16 (q4_mtp_desc).
-  const auto int4_only = [](Q4Form form, const std::string& name, const char* what) {
-    if (form != Q4Form::Int4)
-      throw std::runtime_error("load_qwen4exp: '" + name + ".weight' is bf16 - this engine serves the export whose " +
-                               what + " are int4 g64 (AutoRound W4A16 g64, urakozz/Qwen3.8-Flash-Next-W4A16-g64-"
-                               "AutoRound-GPTQ)");
-  };
-  int4_only(f.dense, d0, "dense projections");
-  if (!d.dense()) int4_only(f.shared, s0, "shared experts");
+  // The dense projections and shared experts are int4 g64 (AutoRound's block) or bf16 (GPTQ exports that quantise
+  // only the routed experts); runtime::qwen4exp::plan holds the bf16 forms to the shapes and modes built for them, the
+  // loader refuses a dense model's bf16 MLP.
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (d.is_qsa(l))

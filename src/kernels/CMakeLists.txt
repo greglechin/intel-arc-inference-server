@@ -3969,6 +3969,26 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       q4_set_kernel(q4_qsa_attn_M${MM}_T32${_a}_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                     DEFINES ${_c} M=${MM} TGT=32 ${Q4_LIST_DEFINES} ${_aq} KV8=1)
     endif()
+    # a checkpoint whose dense projections and shared expert are bf16 (kernels::qwen4exp::bf16_form_variants: GPTQ
+    # exports that quantise only the routed experts) - Qwen4-35B-A3B's set: qkv||z and out_proj / o_proj as gemv_bf16
+    # (q||gate||k||v's is the head's, above), the one-slice combine (tp's command line: its card builds the same), the
+    # attention prep over one slice with the target's rotary positions, q4_moe.cl's per-row MoE with the bf16 shared
+    # slot at every row count, direct and through the expert table
+    if(E EQUAL 256 AND HIDDEN EQUAL 2048)
+      q4_set_bf16(${MM} ${HIDDEN} ${_qkvz})
+      q4_set_bf16(${MM} ${_zn} ${HIDDEN})
+      if(NOT MM EQUAL 1)
+        q4_set_kernel(q4_hc_combine_norm_M${MM}_S1${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                      DEFINES ${CTRL_DEFINES} M=${MM} ${_hd} HC_SRC=1 SRC_S=1 HC_NORM=1)
+      endif()
+      q4_set_kernel(attn_prep_M${MM}${_fs}_S1${_mr} SOURCE ${ATTN_CL}
+                    DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${_fh} ${_mrd})
+      if(MM GREATER 4)
+        q4_set_kernel(q4_moe_M${MM}_${_moe}_SHB SOURCE ${Q4_CL}/q4_moe.cl DEFINES M=${MM} ${_md} SHARED_BF16=1)
+      endif()
+      q4_set_kernel(q4_moe_M${MM}_${_moe}_SHB_TBL SOURCE ${Q4_CL}/q4_moe.cl
+                    DEFINES M=${MM} ${_md} SHARED_BF16=1 Q4_EXPERT_TABLE=1)
+    endif()
     # the indexer: the int4 form; the 8- and 16-row lists' prefill form at the GEMV's pitch (its ring write at the commit)
     if(MM GREATER 4)
       q4_set_kernel(q4_qsa_M${MM}_T512_W1024${_qt}${_mr}_PF_I4H_LD${_idx_n} SOURCE ${Q4_CL}/q4_qsa.cl
@@ -4256,6 +4276,18 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
   set(_slabs "${HIDDEN} ${_idx_n}" "${HIDDEN} ${HIDDEN}" "${HIDDEN} ${_qkvg}")
   if(PLEH GREATER 0)
     list(APPEND _slabs "${_plee} ${_plekv}")
+  endif()
+  # bf16 dense projections and shared expert (kernels::qwen4exp::prefill_variants)
+  if(E EQUAL 256 AND HIDDEN EQUAL 2048)
+    math(EXPR _sgu "2 * ${INTER}")
+    list(APPEND _slabs "${HIDDEN} ${_qkvz}" "${_zn} ${HIDDEN}" "${HIDDEN} ${_sgu}" "${INTER} ${HIDDEN}")
+    foreach(n pf_gemm_T0_SILU pf_gemm_T0_SILU_R pf_gemm_small_A2_B2_S4_SILU pf_gemm_small_A4_B2_S4_SILU)
+      q4_set_bind(${n})
+    endforeach()
+    math(EXPR _pf_lanes "${E} / 2")
+    q4_set_kernel(q4_pf_moe_${_moe}_L${_pf_lanes}_SHS SOURCE ${Q4_CL}/q4_pf_moe.cl
+                  DEFINES PF_E=${E} PF_K=${K} PF_WG=${_pf_lanes} PF_EPL=2 PF_D=${HIDDEN} PF_INTER=${INTER} TM=32 KC=2048
+                          PF_SH_ROWS=1)
   endif()
   foreach(row IN LISTS _slabs)
     separate_arguments(f UNIX_COMMAND "${row}")
@@ -4701,6 +4733,11 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8 MR)
       add_paged_twin(q4_qsa_M${MM}_T512_W1024${IDX}${_mr}_PF_I4H_LD${ARGN} ${_p})
     else()
       add_paged_twin(q4_qsa_M${MM}_T512_W1024${IDX}${_mr}_I4H ${_p})
+    endif()
+    # the target's prep over a bf16 q||gate||k||v where the set builds it (add_q4_shape_set's, Qwen4-35B-A3B)
+    get_property(_s1 GLOBAL PROPERTY B70_OCLOC_ARGS_attn_prep_M${MM}${_f}_S1${_mr})
+    if(MR AND _s1)
+      add_paged_twin(attn_prep_M${MM}${_f}_S1${_mr} ${_p})
     endif()
     if(IDX STREQUAL "")   # the bf16 indexer's (B70_QSA_BF16=1, add_q4_shape_set's)
       if(MM GREATER 4)

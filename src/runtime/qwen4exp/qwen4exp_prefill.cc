@@ -957,6 +957,7 @@ class Walk {
     // into xg (pf_moe_gather_i8g), then pf_moe_w4a8 (a null W_sh: the shared expert stays bf16 on the _SHX GEMM, its
     // routed items skipped by a null W)
     const bool w4a8 = d_.pf_int8;
+    const bool shb = d_.forms.shared == model::Q4Form::Bf16;
     // the _AIX gate||up (pf_moe_aix: q4m's widths from kQ4AixMinRows rows; one card's walk and pp): every row read from
     // x through row_tok, no gather
     const bool aix = !tp_ && pf_moe_aix(d_, C_);
@@ -1011,10 +1012,14 @@ class Walk {
         if (gx) gx->indirect_host();
       }
       const uint16_t* sig = kc_.silu_table(cx_);   // the _SHX gate||up's SiLU table (SILU_SIG; W4A8 keeps the inline)
+      // a bf16 shared expert runs beside them (shared_bf16 below): a null W_sh, its items return
+      const void* w_sh = shb ? nullptr : L.shared->ptr();
+      const void* w_sh_dn = shb ? nullptr : at(*L.shared, L.shared_down_offset);
       if (w4a8) {   // the shared expert's items on the bf16 GEMM (a null W), the routed ones on W4A8 (a null W_sh)
-        launch(gu, NG / gu_wg, ib, 1,
-               {PtrArg(s_.items.ptr()), PtrArg(s_.xg.ptr()), PtrArg(nullptr),
-                PtrArg(L.shared->ptr()), PtrArg(s_.h.ptr()), PtrArg(x_()), PtrArg(s_.hdr.ptr()), PtrArg(sig)});
+        if (!shb)
+          launch(gu, NG / gu_wg, ib, 1,
+                 {PtrArg(s_.items.ptr()), PtrArg(s_.xg.ptr()), PtrArg(nullptr),
+                  PtrArg(w_sh), PtrArg(s_.h.ptr()), PtrArg(x_()), PtrArg(s_.hdr.ptr()), PtrArg(sig)});
         l0::Kernel& wk = kc_(wv, "pf_moe_w4a8");
         if (tbl) wk.indirect_host();
         launch(wk, NG / gu_wg, ib, 1,
@@ -1022,16 +1027,16 @@ class Walk {
                 PtrArg(s_.h.ptr())});
       } else if (aix) {
         launch(*gx, NG / kernels::pf_moe::kQ4AixWgN, ib, 1,
-               {PtrArg(s_.items.ptr()), PtrArg(x_()), PtrArg(w_gu), PtrArg(L.shared->ptr()), PtrArg(s_.h.ptr()),
+               {PtrArg(s_.items.ptr()), PtrArg(x_()), PtrArg(w_gu), PtrArg(w_sh), PtrArg(s_.h.ptr()),
                 PtrArg(s_.row_tok.ptr()), PtrArg(sig)});
       } else {
         launch(gu, NG / gu_wg, ib, 1,
                {PtrArg(s_.items.ptr()), PtrArg(s_.xg.ptr()), PtrArg(w_gu),
-                PtrArg(L.shared->ptr()), PtrArg(s_.h.ptr()), PtrArg(x_()), PtrArg(s_.hdr.ptr()), PtrArg(sig)});
+                PtrArg(w_sh), PtrArg(s_.h.ptr()), PtrArg(x_()), PtrArg(s_.hdr.ptr()), PtrArg(sig)});
       }
       prefill::profile_wait(cx_, Phase::kMoeGemm);
       launch(dn, d_.hidden / kernels::pf_moe::kQ4WgN, ib, 1,
-             {PtrArg(s_.items.ptr()), PtrArg(s_.h.ptr()), PtrArg(w_dn), PtrArg(at(*L.shared, L.shared_down_offset)),
+             {PtrArg(s_.items.ptr()), PtrArg(s_.h.ptr()), PtrArg(w_dn), PtrArg(w_sh_dn),
               PtrArg(tp_ ? static_cast<void*>(tp_->yf) : s_.xg.ptr())});
       prefill::profile_wait(cx_, Phase::kMoeGemm);
       if (ring_ && ring_->issue_rest) {   // the layer's buffer is free: the layer two on copies into it
@@ -1051,12 +1056,40 @@ class Walk {
       cross(true);
       return;
     }
-    // q4_pf_moe_combine(route, hdr, pair_row, y, out, C) - grid (2560 / 512, C): the block's y (NOT folded into H)
-    launch(kc_(v, "q4_pf_moe_combine"), d_.hidden / kq::kPfCombineCols, C_, 1,
-           {PtrArg(rt), PtrArg(s_.hdr.ptr()), PtrArg(s_.pair_row.ptr()), PtrArg(s_.xg.ptr()), PtrArg(y_()), arg_val(C_)});
+    // q4_pf_moe_combine(route, hdr, pair_row, y, out, C) - grid (2560 / 512, C): the block's y (NOT folded into H);
+    // the bf16 shared expert's _SHS twin reads its rows from shared_bf16's (+ ysh)
+    if (shb)
+      launch(kc_(kq::pf_moe_shs_variant(sh()), "q4_pf_moe_combine"), d_.hidden / kq::kPfCombineCols, C_, 1,
+             {PtrArg(rt), PtrArg(s_.hdr.ptr()), PtrArg(s_.pair_row.ptr()), PtrArg(s_.xg.ptr()), PtrArg(y_()),
+              arg_val(C_), PtrArg(shared_bf16(L))});
+    else
+      launch(kc_(v, "q4_pf_moe_combine"), d_.hidden / kq::kPfCombineCols, C_, 1,
+             {PtrArg(rt), PtrArg(s_.hdr.ptr()), PtrArg(s_.pair_row.ptr()), PtrArg(s_.xg.ptr()), PtrArg(y_()),
+              arg_val(C_)});
     prefill::profile_wait(cx_, Phase::kMoeCombine);
     src_ = HcSrc::Y;
     y_slices_ = false;
+  }
+
+  // A bf16 shared expert's rows over the chunk (model::Q4Forms::shared; the grouped GEMMs skip its items): gate||up by
+  // its bf16 slab (interleave16, one 1024-column slab at Qwen4-35B-A3B's 512) under pf_gemm_T0's SiLU epilogue into
+  // h_sh [rows][SI] bf16, down by its bf16 slabs into ysh [rows][hidden] fp32 - both in the partials, idle in the MoE
+  // block. Returns ysh, which the combine's _SHS twin reads.
+  float* shared_bf16(const loader::Q4Layer& L) {
+    const uint32_t H = d_.hidden, SI = d_.shared_inter, ld = pf_ld(H);
+    uint16_t* hsh = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(s_.partials.ptr()) + size_t(R_) * ld * 4);
+    require(ld == H && 2 * SI == kPfSlab && s_.partials.size() >= size_t(R_) * (size_t(ld) * 4 + size_t(SI) * 2) &&
+                s_.slab.size() >= size_t(H) * kPfSlab * 2,
+            "the bf16 shared expert's rows do not fit the partials, or its gate||up is not one 1024-column slab");
+    launch(kc_(kq::pf_bf16_slab_variant(H, 2 * SI), "kol_pf_bf16_slab"), kPfSlab / 16, H / 8, 1,
+           {PtrArg(L.shared->ptr()), PtrArg(s_.slab.ptr()), arg_val(0u), arg_val(kPfSlab)});
+    prefill::profile_wait(cx_, Phase::kSlabDequant);
+    const prefill::GemmBatch gb{rows_, H, kPfSlab, 1, H, kPfSlab, 0, 0, 0, 0};
+    prefill::gemm_l0_silu(cx_, kc_, gb, static_cast<const uint16_t*>(x_()), s_.slab.as<uint16_t>(), hsh, SI, wide_);
+    ++n_;
+    prefill::profile_wait(cx_, Phase::kSlabGemm);
+    slabs(false, at(*L.shared, L.shared_down_offset), nullptr, SI, H, hsh, s_.partials.ptr(), ld);
+    return s_.partials.as<float>();
   }
 
   // A mixer's row-parallel linear (out_proj / o_proj) into the unit's output. tp: past kPfSmallMaxRows rows the card's

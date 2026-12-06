@@ -63,6 +63,10 @@
 //       snapshot exactly the keys' bytes larger (printed at 262144), every pass, KV form, 1 / 2 / 4 requests, the
 //       MTP head or the DFlash drafter, and the vision tower on or off at 65536 and the longest auto plan and fit; pp,
 //       tp and Flash-Next refused.
+//   20. bf16 dense projections and shared expert (a GPTQ export that quantises only the routed experts, Qwen4-35B-A3B
+//       on one card): the weights' extra bytes exactly, every one-card l0 bf16-KV combination with the DFlash drafter
+//       or none and the vision tower off and on plans and fits; the other modes refused; the live configuration's
+//       resident bound and its plan at 262144 printed.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -1440,6 +1444,110 @@ int main(int argc, char** argv) {
       std::printf("B70_QSA_BF16: %zu Qwen4-35B-A3B configurations (one card; l0 / l0-int8; kv bf16 / int8; 1, 2 and 4 "
                   "requests; MTP and DFlash; vision off and on; 65536 and the longest auto, up to %u) planned and fit; "
                   "pp, tp and Flash-Next refused\n", bf_cases, bf_longest);
+    }
+    // --- 20. bf16 dense projections and shared expert (palmfuture/Qwen4-35B-A3B-GPTQ-Int4: only the routed experts
+    // int4): the planned weights carry the bf16 bytes; one card x the l0 pass x bf16 KV x 1, 2, 4 requests x the DFlash
+    // drafter or no proposer x the vision tower off and on, at 65536 and the longest auto keeps an expert cache at: the
+    // plan builds and fits with the tier. pp, tp, l0-int8, int8 KV, the MTP head and Flash-Next's shapes are refused
+    // naming the forms; the disk tier keys them apart
+    {
+      Qwen4ExpDesc pf = m;
+      pf.forms.dense = model::Q4Form::Bf16;
+      pf.forms.shared = model::Q4Form::Bf16;
+      const size_t w_int4 = loader::q4_device_weight_bytes(m, Q4Placement::one(m), 0, true, false);
+      const size_t w_bf16 = loader::q4_device_weight_bytes(pf, Q4Placement::one(pf), 0, true, false);
+      // each layer's bf16 qkv||z / q||gate||k||v, out_proj / o_proj and shared expert in place of the int4 tiles
+      size_t gap = 0;
+      for (uint32_t l = 0; l < m.layers; ++l) {
+        const loader::Q4LayerBytes a = loader::q4_layer_bytes(m, l), b = loader::q4_layer_bytes(pf, l);
+        CHECK(b.gdn_qkvz + b.qsa_qkvg > a.gdn_qkvz + a.qsa_qkvg && b.shared_gate_up > a.shared_gate_up);
+        gap += (b.gdn_qkvz + b.gdn_out + b.qsa_qkvg + b.qsa_o + b.shared_gate_up + b.shared_down) -
+               (a.gdn_qkvz + a.gdn_out + a.qsa_qkvg + a.qsa_o + a.shared_gate_up + a.shared_down);
+      }
+      CHECK_EQ(w_bf16 - w_int4, gap);
+      CHECK(rq::disk_identity(m).empty());
+      CHECK(rq::disk_identity(pf) == " dense bf16 shared bf16");
+      std::printf("bf16 dense and shared (palmfuture): one card's weights %zu -> %zu B (+%zu B)\n", w_int4, w_bf16,
+                  w_bf16 - w_int4);
+      throws_naming("--parallel 1", [&] { rq::plan(pf, Q4Placement::two(pf, pf.layers / 2), 65536, true, false); });
+      throws_naming("--parallel 1",
+                    [&] { rq::tp_plan(pf, Q4Placement::tp2(pf, model::Q4TpEnds::Split), 65536, true, false); });
+      throws_naming("--spec dflash", [&] { rq::plan(pf, Q4Placement::one(pf), 65536, true, true); });
+      {
+        Qwen4ExpDesc x = pf;
+        x.pf_int8 = true;
+        throws_naming("--prefill-backend l0", [&] { rq::plan(x, Q4Placement::one(x), 65536, true, false); });
+        x = pf;
+        x.kv8 = true;
+        throws_naming("--kv-cache bf16", [&] { rq::plan(x, Q4Placement::one(x), 65536, true, false); });
+        Qwen4ExpDesc fn_pf = ours;
+        fn_pf.forms = pf.forms;
+        throws_naming("Qwen4-35B-A3B's shapes only",
+                      [&] { rq::plan(fn_pf, Q4Placement::one(fn_pf), 65536, true, false); });
+      }
+      size_t pf_cases = 0;
+      uint32_t pf_longest = 0;
+      for (const size_t vision : {size_t(0), size_t(1200000000)})
+        for (const bool dflash : {false, true})
+          for (const uint32_t n : {1u, 2u, 4u}) {
+            const std::array<size_t, runtime::kPpDevices> vcaps = rq::less_vision(caps, vision);
+            Qwen4ExpDesc d = pf;
+            d.seqs = n;
+            const model::DFlashDesc* df = dflash ? &qd : nullptr;
+            const auto budget = [&](uint32_t len, uint32_t rows) {
+              return rq::expert_budget(d, Q4Placement::one(d), len, true, false, true, vcaps, kReserve, rows, df, i8);
+            };
+            uint32_t longest = 65536;
+            for (uint32_t len = 131072; len <= d.trained_max_len; len *= 2) {
+              try {
+                if (budget(len, rq::kPfC).cache[0] == 0) break;
+              } catch (const std::exception&) {
+                break;
+              }
+              longest = len;
+            }
+            pf_longest = std::max(pf_longest, longest);
+            for (const uint32_t len : {65536u, longest}) {
+              const std::string what =
+                  std::format("Qwen4-35B-A3B bf16 dense and shared, {} request(s), {}, tower {} B, at {}", n,
+                              dflash ? "DFlash" : "no proposer", vision, len);
+              try {
+                std::vector<rq::DevicePlan> pd =
+                    rq::plan(d, Q4Placement::one(d), len, true, false, false, true, rq::kPfC, df, i8);
+                rq::apply_tier(pd, d, rq::fill_tier(d, budget(len, rq::kPfC), nullptr));
+                CHECK(rq::fits(pd, vcaps, kReserve));
+                ++pf_cases;
+              } catch (const std::exception& e) {
+                std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
+                CHECK(false);
+              }
+            }
+            // the live configuration: what --max-len auto keeps resident, and the plan at 262144
+            if (vision && dflash && n == 4) {
+              const uint32_t R = rq::auto_resident_len(d, 65536, d.trained_max_len,
+                                                       [&](uint32_t len) { return budget(len, rq::kPfCWide); }, false);
+              const uint32_t R0 = rq::auto_resident_len(
+                  m, 65536, m.trained_max_len,
+                  [&](uint32_t len) {
+                    Qwen4ExpDesc u = m;
+                    u.seqs = n;
+                    return rq::expert_budget(u, Q4Placement::one(u), len, true, false, true, vcaps, kReserve,
+                                             rq::kPfCWide, df, i8);
+                  },
+                  false);
+              std::vector<rq::DevicePlan> p262 =
+                  rq::plan(d, Q4Placement::one(d), 262144, true, false, false, true, rq::kPfC, df, i8);
+              const rq::ExpertBudget b262 = budget(262144, rq::kPfC);
+              rq::apply_tier(p262, d, rq::fill_tier(d, b262, nullptr));
+              std::printf("bf16 dense and shared, one card, DFlash 2, 4 requests, vision 1.2 GB: every expert "
+                          "resident up to %u (the int4 export: %u); at 262144 the plan %zu B (weights %zu, kv %zu), "
+                          "%u of %u experts in VRAM, fits %d\n", R, R0, p262[0].total(), p262[0].weights, p262[0].kv,
+                          p262[0].vram_experts, p262[0].routed_experts, int(rq::fits(p262, vcaps, kReserve)));
+            }
+          }
+      std::printf("bf16 dense and shared: %zu Qwen4-35B-A3B configurations (one card; l0; kv bf16; 1, 2 and 4 "
+                  "requests; DFlash or none; vision off and on; 65536 and the longest auto, up to %u) planned and fit; "
+                  "pp, tp, l0-int8, int8 KV, the MTP head and Flash-Next refused\n", pf_cases, pf_longest);
     }
   }
   // --- 17. The vision tower's bytes on device 0 (Qwen4-35B-A3B's images) - every mode, pass and KV form ---------------

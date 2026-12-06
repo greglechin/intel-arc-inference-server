@@ -32,18 +32,24 @@ namespace {
 namespace kq = kernels::qwen4exp;
 
 // Every name the set's one-card lists bind: bf16 KV, and a MoE set's int8 KV (--kv-cache int8) as well; a MoE set's
-// rows list's MoE; at the 4 x 128 indexer (q4m) the bf16 indexer's (B70_QSA_BF16=1) too.
+// rows list's MoE; at the 4 x 128 indexer (q4m) the bf16 indexer's (B70_QSA_BF16=1) too, and the bf16 dense projections
+// and shared expert (a GPTQ export that quantises only the routed experts: bf16 KV, the plan refuses int8 KV for it).
 std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d);
 std::set<std::string> set_bound(const model::Qwen4ExpDesc& d) {
   std::set<std::string> b;
-  for (const bool idx_bf16 : {false, true}) {
-    if (idx_bf16 && !kq::qsa_tag(kq::shapes(d)).empty()) continue;
-    for (const bool kv8 : {false, true}) {
-      if (kv8 && d.dense()) continue;
-      model::Qwen4ExpDesc k = d;
-      k.kv8 = kv8;
-      k.idx_bf16 = idx_bf16;
-      for (const std::string& v : set_bound_kv(k)) b.insert(v);
+  const bool q4m = &kq::shapes(d) == &kq::kQwen4Moe;
+  for (const bool bf16 : {false, true}) {
+    if (bf16 && !q4m) continue;
+    for (const bool idx_bf16 : {false, true}) {
+      if (idx_bf16 && !kq::qsa_tag(kq::shapes(d)).empty()) continue;
+      for (const bool kv8 : {false, true}) {
+        if (kv8 && (d.dense() || bf16)) continue;
+        model::Qwen4ExpDesc k = d;
+        k.kv8 = kv8;
+        k.idx_bf16 = idx_bf16;
+        if (bf16) k.forms = {model::Q4Form::Bf16, model::Q4Form::Bf16, k.forms.mtp_experts};
+        for (const std::string& v : set_bound_kv(k)) b.insert(v);
+      }
     }
   }
   return b;

@@ -146,6 +146,21 @@ int main() {
   CHECK(threw);
   threw = false;
   {
+    // palmfuture/Qwen4-35B-A3B-GPTQ-Int4's GPTQModel config: bare module names with no override outside the quantised
+    // block change nothing and are accepted; one inside the block is refused as a "+:" rule is
+    const std::string head = R"({"quantization_config":{"bits":4,"group_size":128,"sym":true,"desc_act":false,)"
+                             R"("quant_method":"gptq","block_name_to_quantize":"model.language_model.layers",)";
+    auto pf = parse(head + R"("dynamic":{"-:.*attn.*":{},"lm_head":{},"model.language_model.embed_tokens":{}}}})");
+    const loader::QuantConfig pq = loader::QuantConfig::parse(pf);
+    CHECK_EQ(pq.dynamic_rule_count, size_t(1));
+    CHECK_EQ(pq.dynamic_restating, size_t(2));
+    bool in_block = false;
+    try {
+      loader::QuantConfig::parse(parse(head + R"("dynamic":{"model.language_model.layers.0.mlp":{}}}})"));
+    } catch (const std::runtime_error&) { in_block = true; }
+    CHECK(in_block);
+  }
+  {
     // A whole-checkpoint g128 sym config (the common GPTQ export) is accepted.
     auto g128 = parse(R"({"quantization_config":{"bits":4,"group_size":128,"sym":true,"desc_act":false}})");
     CHECK_EQ(loader::QuantConfig::parse(g128).group_size, uint32_t(128));

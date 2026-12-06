@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "common/bf16.h"
 #include "common/kv8.h"
@@ -326,6 +327,21 @@ bool restates_top_level(const common::json::Value& v, const QuantConfig& q) {
          g->num() == double(q.group_size) && s->boolean() == q.sym;
 }
 
+// Whether module name `m` lies outside every block quantization_config.block_name_to_quantize names (a string or a list
+// of strings; absent: no block, so nothing is outside).
+bool outside_blocks(const common::json::Value& qc, const std::string& m) {
+  const common::json::Value* b = qc.find("block_name_to_quantize");
+  if (!b) return false;
+  std::vector<std::string> blocks;
+  if (b->is_string()) blocks.push_back(b->str());
+  if (b->is_array())
+    for (const common::json::Value& v : b->arr())
+      if (v.is_string()) blocks.push_back(v.str());
+  if (blocks.empty()) return false;
+  for (const std::string& p : blocks)
+    if (m.rfind(p, 0) == 0) return false;
+  return true;
+}
 }  // namespace
 
 QuantConfig QuantConfig::parse(const common::json::Value& config_json) {
@@ -375,6 +391,13 @@ QuantConfig QuantConfig::parse(const common::json::Value& config_json) {
       // can emit one). Exactly {bits, group_size, sym}, each equal - anything else is the
       // broken-MTP-config pattern (a "+:" rule that CHANGES a module's quantisation) and stays refused.
       if (rule.rfind("+:", 0) == 0 && restates_top_level(val, q)) {
+        ++q.dynamic_restating;
+        continue;
+      }
+      // a bare module name with no override outside every quantised block (palmfuture's GPTQModel export lists
+      // `"lm_head": {}` and `"model.language_model.embed_tokens": {}` beside block_name_to_quantize
+      // "model.language_model.layers"): GPTQModel quantises only inside those blocks, so it changes nothing
+      if (rule.rfind("+:", 0) != 0 && val.is_object() && val.obj().empty() && outside_blocks(*qcv, rule)) {
         ++q.dynamic_restating;
         continue;
       }

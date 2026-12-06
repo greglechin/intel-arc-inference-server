@@ -635,7 +635,7 @@ class Walk {
     if (d_.dense())
       mlp(L);
     else
-      moe(L, at(b_->routes, b_->route_off(l)), false);   // the int4 shared expert (_SH4)
+      moe(L, at(b_->routes, b_->route_off(l)), d_.forms.shared == model::Q4Form::Bf16);   // _SH4, or bf16 _SHB
     pending_layer_ = int(l);
   }
 
@@ -961,7 +961,11 @@ class Walk {
     {
       // attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v), grid (24 + 2, M)
       // d.kv8: kv8.cl's attn_prep_kv8 (q rotated; K, V rotated int8 + their scales, two more arguments)
-      const std::string pv = card() ? kq::tp_attn_prep_variant(M_, sh()) : kq::attn_prep_q4_variant(M_, S, sh());
+      // a main layer's bf16 q||gate||k||v (one slice): the target's _S1 prep with its rotary positions; the head's _S1
+      // keeps index positions
+      const std::string pv = card()                    ? kq::tp_attn_prep_variant(M_, sh())
+                             : S == 1 && layer_ != -2 ? kq::attn_prep_bf16_variant(M_, sh())
+                                                      : kq::attn_prep_q4_variant(M_, S, sh());
       l0::Kernel& k = d_.kv8 ? kernel(pg(t, kq::kv8_variant(pv)), "attn_prep_kv8", kWgAttnPrep)
                              : kernel(pg(t, pv), "attn_prep", kWgAttnPrep);
       k.arg_ptr(0, ctrl_);
@@ -1139,7 +1143,10 @@ class Walk {
       step_.list.copy(ch.route, rt, size_t(M_) * kRouteWords * 4);
       step_.list.barrier_signal(ch.ready);
     }
-    if (wide() || (rows() && spec_.kind != ListKind::Draft)) return moe_wide(L, rt, tbl, cpu, ch);
+    // (a main layer's bf16 shared expert: q4_moe.cl's per-row block at every row count - the planned union read has
+    // no bf16 shared slot)
+    if ((wide() || (rows() && spec_.kind != ListKind::Draft)) && !(shb && in_part))
+      return moe_wide(L, rt, tbl, cpu, ch);
     const std::string mv =
         tpm ? kq::tp_moe_variant(tbl, tp_->moe->rank, M_, un, cpu, sh()) : kq::moe_variant(M_, shb, tbl, un, cpu, sh());
     {
