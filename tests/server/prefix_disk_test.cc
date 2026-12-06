@@ -480,6 +480,36 @@ void test_fallback_after_eviction() {
               "evicted OK\n");
 }
 
+// A block with no file (here larger than the whole cap, so never written) whose snapshot has a file and went to disk:
+// only the block leads to that stub, so when RAM is needed the block goes and the stub with it - before, the block
+// could never be evicted and a third session found no room.
+void test_parent_without_file() {
+  TempDir dir;
+  MallocAlloc m;
+  constexpr size_t kState8 = 8, kWideKv = 1024;   // a block's file is over 4 KB, a block-end snapshot's under 200 B
+  PrefixCache c(2 * (kB * kWideKv + kState8), kState8, kWideKv, kB, m);   // two sessions of one block each
+  c.enable_disk(dir.config(2048));
+  const Ids a = seq(4, 100), b = seq(4, 5000), d = seq(4, 9000);
+  const auto put = [&](const Ids& ids) {
+    const PrefixCache::Slot s = c.reserve(ids, kB, true);
+    c.commit(s);
+    c.release();
+  };
+  put(a);
+  put(b);
+  wait_for("the snapshots' writes", [&] { return c.disk_entries() == 2; });
+  put(d);
+  bool snap = false;
+  CHECK_EQ(c.holds(d, kB, &snap), 1u);
+  CHECK(snap);
+  CHECK_EQ(c.holds(a, kB, &snap), 0u);   // a's block went, and its snapshot with it
+  CHECK(!snap);
+  CHECK(c.bytes_used() <= c.budget());
+  wait_for("d's snapshot", [&] { return c.disk_entries() == 2; });
+  CHECK_EQ(dir.files().size(), size_t(2));   // a's snapshot file deleted, b's and d's kept
+  std::printf("parent without a file: evicted with the stub under it, the next session stored OK\n");
+}
+
 // The writer's queue is bounded: what does not fit is skipped, never waited for, and written once a later pass over
 // the entry finds room.
 void test_queue_full() {
@@ -645,6 +675,7 @@ int main() {
   test_wide_ids();
   test_collision();
   test_fallback_after_eviction();
+  test_parent_without_file();
   test_queue_full();
   test_forget_and_temporaries();
   test_prune_and_read();
