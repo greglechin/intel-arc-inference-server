@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "server/batch_engine.h"
@@ -299,6 +300,15 @@ struct StateMockEngine : server::EngineIface {
   BlockHook hook;
   uint64_t rng = 0;
   size_t prefilled = 0, ingested = 0, resets = 0, state_loads = 0, kv_loaded = 0;
+  // save_kv inside a block hook lands its copy only as prefill() returns, as Qwen4ExpEngine's do (on the prefill's own
+  // lists, which it waits for before returning); until then the host bytes are 0xA5
+  bool late_kv = false;
+  bool in_prefill = false;
+  struct LateCopy {
+    uint32_t b, e;
+    void* host;
+  };
+  std::vector<LateCopy> late;
   std::shared_ptr<const runtime::PromptMedia> media;   // set_media's (reset() keeps it)
   size_t media_sets = 0;
 
@@ -327,14 +337,26 @@ struct StateMockEngine : server::EngineIface {
   }
   void prefill(const std::vector<uint32_t>& ids) override {
     if (ids.empty()) throw std::runtime_error("mock: empty prefill");
-    for (size_t i = 0; i < ids.size(); ++i) {
-      if (ids[i] == bad_id) throw std::runtime_error("mock: id out of vocabulary");
-      consume(ids[i]);
-      ++prefilled;
-      const bool last = i + 1 == ids.size();
-      if (last) cur = next();
-      if (hook && (last || p % blk == 0)) hook(p, p % blk == 0);
+    in_prefill = true;
+    try {
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] == bad_id) throw std::runtime_error("mock: id out of vocabulary");
+        consume(ids[i]);
+        ++prefilled;
+        const bool last = i + 1 == ids.size();
+        if (last) cur = next();
+        if (hook && (last || p % blk == 0)) hook(p, p % blk == 0);
+      }
+    } catch (...) {
+      in_prefill = false;
+      late.clear();
+      throw;
     }
+    in_prefill = false;
+    if (late.empty()) return;
+    // the time a disk writer that did not wait would take to read the 0xA5 bytes
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (const LateCopy& c : std::exchange(late, {})) std::memcpy(c.host, kv.data() + c.b, size_t(c.e - c.b) * 4);
   }
   uint32_t step(const server::Sampling& s) override {
     const uint32_t id = cur;
@@ -361,6 +383,11 @@ struct StateMockEngine : server::EngineIface {
     ++state_loads;
   }
   void save_kv(uint32_t b, uint32_t e, void* host) override {
+    if (late_kv && in_prefill) {
+      std::memset(host, 0xA5, size_t(e - b) * 4);
+      late.push_back({b, e, host});
+      return;
+    }
     std::memcpy(host, kv.data() + b, size_t(e - b) * 4);
   }
   void load_kv(uint32_t b, uint32_t e, const void* host) override {
