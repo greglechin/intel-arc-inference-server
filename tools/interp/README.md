@@ -66,8 +66,13 @@ last `--tail` 3,000 reasoning tokens) and the clean runs' reasoning (recovered r
 it leave-one-run-out (and a ridge probe on
 the top principal components the same way; 0.5 balanced accuracy is chance), plots each run's score along its reasoning
 at the best layer with the direction fit without that run, and with `--model` reads `lm_head` from the checkpoint to
-give `log p(</think>)` and `log p("\n\n")` along the runs, also at sentence and line ends. It needs numpy; on ai.lan run
-it in an image that has it:
+give `log p(</think>)` and `log p("\n\n")` along the runs, also at sentence and line ends. Since the spiral region
+sits late in long reasonings and clean runs are short, it then checks position: the best layer's held-out scores per
+reasoning-offset bin (`--bin` 1,000 tokens) for stuck, recovered and clean runs side by side, and per layer the
+direction re-fit on stuck against clean rows in one common offset window, bin by bin, where offset alone scores 0.5
+(`position.csv`, `matched.csv`). With `--model` it reads the best layer's direction through a logit lens (scaled by the
+final mixer's norm weight, averaged over the four streams, through `lm_head`; an approximation of the real gated mix)
+and lists the tokens it raises and lowers most (`lens.csv`). It needs numpy; on ai.lan run it in an image that has it:
 
     docker run --rm --entrypoint python3 -v $PWD/tools/interp:/t:ro -v /mnt/kvcache/resid-dumps:/d \
       -v <checkpoint dir>:/m:ro ghcr.io/greglechin/vllm-xpu:qwen4 /t/resid_probe.py --dir /d --model /m

@@ -210,6 +210,101 @@ def logits_stats(X, read, rows, used, want, chunk=8192):
     return m + np.log(s), got, arg, top
 
 
+def tensor(model, name):
+    """a whole BF16 or F32 tensor from the checkpoint's safetensors, as float32"""
+    with open(os.path.join(model, "model.safetensors.index.json"), encoding="utf-8") as f:
+        shard = os.path.join(model, json.load(f)["weight_map"][name])
+    with open(shard, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        t = json.loads(f.read(n))[name]
+        f.seek(8 + n + t["data_offsets"][0])
+        raw = f.read(t["data_offsets"][1] - t["data_offsets"][0])
+    if t["dtype"] == "BF16":
+        return bf16(np.frombuffer(raw, dtype="<u2"))
+    if t["dtype"] == "F32":
+        return np.frombuffer(raw, dtype="<f4").copy()
+    sys.exit(f"STOP: {name} is {t['dtype']}, this reads BF16 or F32")
+
+
+def final_norm_name(model):
+    """the final mixer's norm weight's name (not the MTP head's), or a plain final norm's, or None"""
+    with open(os.path.join(model, "model.safetensors.index.json"), encoding="utf-8") as f:
+        names = json.load(f)["weight_map"]
+    for want in ("hyper_connection_mixer.hc_norm.weight", ".norm.weight"):
+        hits = [n for n in names if n.endswith(want) and ".layers." not in n and not n.startswith("mtp.")]
+        if hits:
+            return min(hits, key=len)
+    return None
+
+
+def readable(piece):
+    """a byte-level BPE piece as the text it stands for, escaped (\\n for a newline)"""
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = bs + [256 + k for k in range(256 - len(bs))]
+    back = dict(zip(map(chr, cs), bs + [b for b in range(256) if b not in bs]))
+    if not all(c in back for c in piece):
+        return repr(piece)[1:-1]
+    return repr(bytes(back[c] for c in piece).decode("utf-8", "replace"))[1:-1]
+
+
+def matched_window(runs, bins, nbins):
+    """the widest range of bins up to the clean runs' longest reasoning in which every bin has rows from at least 2
+    stuck and 2 clean runs: (first bin, end bin) or None"""
+    ok = []
+    for b in range(nbins):
+        ns = sum(1 for r, k in zip(runs, bins) if r["stuck"] and (k == b).any())
+        nc = sum(1 for r, k in zip(runs, bins) if not r["stuck"] and not r["recovered"] and (k == b).any())
+        ok.append(ns >= 2 and nc >= 2)
+    best, at = None, 0
+    while at < nbins:
+        if not ok[at]:
+            at += 1
+            continue
+        e = at
+        while e < nbins and ok[e]:
+            e += 1
+        if best is None or e - at > best[1] - best[0]:
+            best = (at, e)
+        at = e
+    return best
+
+
+def matched_acc(X, runs, bins, win):
+    """leave-one-run-out balanced accuracy of the position-matched direction on the rows in bins win[0]..win[1]-1"""
+    lo, hi = win
+    nb = hi - lo
+    fit = [h for h, r in enumerate(runs) if not r["recovered"]]
+    sums = {h: np.zeros((nb, X[h].shape[1])) for h in fit}
+    cnts = {h: np.zeros(nb) for h in fit}
+    for h in fit:
+        for b in range(nb):
+            m = bins[h] == lo + b
+            sums[h][b] = X[h][m].sum(0)
+            cnts[h][b] = m.sum()
+    accs = []
+    for h, r in enumerate(runs):
+        if r["recovered"]:
+            accs.append(None)
+            continue
+        S = sum(sums[j] for j in fit if j != h and runs[j]["stuck"])
+        nS = sum(cnts[j] for j in fit if j != h and runs[j]["stuck"])
+        C = sum(sums[j] for j in fit if j != h and not runs[j]["stuck"])
+        nC = sum(cnts[j] for j in fit if j != h and not runs[j]["stuck"])
+        both = (nS > 0) & (nC > 0)
+        ms, mc = S[both] / nS[both, None], C[both] / nC[both, None]
+        u = (ms - mc).mean(0)
+        mids = np.zeros((nb, X[h].shape[1]))
+        mids[both] = (ms + mc) / 2
+        m = (bins[h] >= lo) & (bins[h] < hi)
+        m[m] = both[bins[h][m] - lo]
+        if not m.any():
+            accs.append(None)
+            continue
+        sc = ((X[h][m] - mids[bins[h][m] - lo]) @ u)
+        accs.append(float(np.mean((sc > 0) == bool(r["stuck"]))))
+    return balanced(accs, runs)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--dir", required=True, help="resid_dump.py's --out (index.json and the runs' files)")
@@ -217,7 +312,8 @@ def main():
     p.add_argument("--tail", type=int, default=3000, help="a stuck run's spiral region: its last N reasoning tokens")
     p.add_argument("--every", type=int, default=8, help="(d): every k-th dumped row")
     p.add_argument("--pcs", type=int, default=64, help="(b): the ridge probe's principal components")
-    p.add_argument("--probe-every", type=int, default=1, help="(a)-(c): every k-th dumped row (memory)")
+    p.add_argument("--probe-every", type=int, default=1, help="(a)-(c), (e): every k-th dumped row (memory)")
+    p.add_argument("--bin", type=int, default=1000, help="(e): reasoning-offset bin width in tokens")
     p.add_argument("--out", help="default <dir>/probe")
     a = p.parse_args()
     out = a.out or os.path.join(a.dir, "probe")
@@ -239,6 +335,11 @@ def main():
     for r in runs:
         r["pos_p"] = r["pos"][::a.probe_every]
     lab = [labels(dict(r, pos=r["pos_p"]), a.tail) for r in runs]
+    bins = [((r["pos_p"] - r["start"]) // a.bin).astype(np.int64) for r in runs]
+    nbins = int(max(k.max() for k in bins)) + 1
+    clean_end = max(r["end"] - r["start"] for r in runs if not r["stuck"] and not r["recovered"])
+    win = matched_window(runs, bins, min(nbins, -(-clean_end // a.bin)))
+    matched = []
 
     # (a), (b): per layer
     say("\nlayer  dom loro: balanced  stuck  clean | ridge on pcs loro: balanced  stuck  clean")
@@ -260,6 +361,8 @@ def main():
             w, b = ridge(Zt, yt)
             rid.append(run_acc(Z[h] @ w + b, lab[h]))
         d, r_ = balanced(dom, runs), balanced(rid, runs)
+        if win:
+            matched.append((l, *matched_acc(X, runs, bins, win)))
         table.append((l, *d, *r_))
         say(f"{l:5d}  {d[0]:17.3f} {d[1]:6.3f} {d[2]:6.3f} | {r_[0]:26.3f} {r_[1]:6.3f} {r_[2]:6.3f}")
         del X, Z
@@ -307,7 +410,56 @@ def main():
         + (f", median {int(np.median(early_s))} tokens before the end" if early_s else "")
         + f"; recovered runs with one: {len(early_r)} of {nrc}; clean runs with one (false alarms): {len(early_c)} "
         f"of {ncl}")
+    u_all = dom_scores(X, lab, None, runs)[0]
     del X
+
+    # (e): is the best layer's direction only how far into the reasoning a row is?
+    say(f"\nposition check at layer {layers[best]}: (c)'s held-out scores by reasoning offset; per cell the mean "
+        "score, the share above 0, rows / runs")
+    say("offset         |      stuck                   |      recovered               |      clean")
+    groups = (("stuck", lambda r: r["stuck"]), ("recovered", lambda r: r["recovered"]),
+              ("clean", lambda r: not r["stuck"] and not r["recovered"]))
+    ptab = []
+    for b in range(nbins):
+        cells, row = [], [b * a.bin, (b + 1) * a.bin]
+        for _, g in groups:
+            sel = [(sc[k == b]) for r, sc, k in zip(runs, scores, bins) if g(r) and (k == b).any()]
+            if sel:
+                x = np.concatenate(sel)
+                cells.append(f"{x.mean():6.2f} {np.mean(x > 0):5.2f} {len(x):6d} / {len(sel):2d}   ")
+                row += [f"{x.mean():.4f}", f"{np.mean(x > 0):.4f}", len(x), len(sel)]
+            else:
+                cells.append(f"{'-':>6s} {'-':>5s} {'-':>6s} / {'-':>2s}   ")
+                row += ["", "", 0, 0]
+        ptab.append(row)
+        say(f"{b * a.bin:6d}-{(b + 1) * a.bin:<7d} | " + " | ".join(cells))
+    with open(os.path.join(out, "position.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["offset_from", "offset_to"] + [f"{g}_{c}" for g, _ in groups
+                                                    for c in ("mean", "share_above_0", "rows", "runs")])
+        w.writerows(ptab)
+
+    def pearson(g, keep):
+        off = np.concatenate([r["pos_p"][keep(r)] - r["start"] for r in runs if g(r)])
+        sc = np.concatenate([s_[keep(r)] for r, s_ in zip(runs, scores) if g(r)])
+        return (float(np.corrcoef(off, sc)[0, 1]) if len(off) > 2 else float("nan")), len(off)
+    pc = pearson(groups[2][1], lambda r: np.ones(len(r["pos_p"]), dtype=bool))
+    ps = pearson(groups[0][1], lambda r: r["pos_p"] - r["start"] < a.tail)
+    say(f"Pearson r of score with reasoning offset: within the clean runs {pc[0]:.3f} ({pc[1]} rows); within the stuck "
+        f"runs' first {a.tail} reasoning tokens {ps[0]:.3f} ({ps[1]} rows)")
+    if win:
+        say(f"\nposition-matched re-fit in offsets {win[0] * a.bin}-{win[1] * a.bin} (every {a.bin}-token bin there "
+            "has rows from at least 2 stuck and 2 clean runs): all of a stuck run's rows there against the clean "
+            "runs', each bin weighted alike and scored against its own midpoint; leave-one-run-out")
+        say("layer  matched: balanced  stuck  clean")
+        for l, bb, ms_, mc_ in matched:
+            say(f"{l:5d}  {bb:17.3f} {ms_:6.3f} {mc_:6.3f}")
+    else:
+        say("\nposition-matched re-fit: no offset bin has rows from 2 stuck and 2 clean runs; not run")
+    with open(os.path.join(out, "matched.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["layer", "offset_from", "offset_to", "matched_balanced", "matched_stuck", "matched_clean"])
+        w.writerows((l, win[0] * a.bin, win[1] * a.bin, *v) for l, *v in matched)
 
     # (d): the next token from the final mixer's output
     if a.model:
@@ -369,9 +521,37 @@ def main():
             say(f"clean runs' last reasoning row (what follows it closed their thinking): log p(</think>) median "
                 f"{np.median([t[2] for t in last]):.2f}, log p(\\n\\n) median {np.median([t[3] for t in last]):.2f}, "
                 f"argmax </think> in {sum(t[4] for t in last)} of {len(last)}")
+
+        # (f): the logit lens of the best layer's direction
+        hc, hidden_ = runs[0]["side"]["hc"], runs[0]["side"]["hidden"]
+        v = u_all.reshape(hc, hidden_).astype(np.float64)
+        nname = final_norm_name(a.model)
+        how = "no final norm weight found: unscaled"
+        if nname:
+            g = 1.0 + tensor(a.model, nname).astype(np.float64)
+            how = f"{nname} has {g.size} values: unscaled"
+            if g.size in (hc * hidden_, hidden_):
+                v = v * g.reshape(-1, hidden_)
+                how = f"scaled by 1 + {nname}"
+        v = v.mean(0).astype(np.float32)
+        z = np.concatenate([read(b0, min(used, b0 + 8192)) @ v for b0 in range(0, used, 8192)])
+        say(f"\nlogit lens of layer {layers[best]}'s direction (fit on every run; + is the stuck side), {how}, "
+            "averaged over the hc streams, through lm_head bf16. An approximation: the final mixer gates and "
+            "normalises each position's streams, which this fixed scale and average does not do.")
+        order = np.argsort(z)
+        lens = []
+        for side, ids in (("raises (lowers for -u)", order[::-1][:25]), ("lowers (raises for -u)", order[:25])):
+            say(f"u {side}: " + " ".join(f"'{readable(pieces.get(int(t), f'<{int(t)}>'))}'" for t in ids))
+            lens += [(side.split()[0], k + 1, int(t), readable(pieces.get(int(t), "")), f"{z[t]:.4f}")
+                     for k, t in enumerate(ids)]
+        with open(os.path.join(out, "lens.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["side", "rank", "id", "piece", "logit"])
+            w.writerows(lens)
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"\nwritten: {out}/layers.csv, projection.csv{', logits.csv' if a.model else ''}, summary.txt")
+    print(f"\nwritten: {out}/layers.csv, projection.csv{', logits.csv' if a.model else ''}, position.csv, matched.csv"
+          f"{', lens.csv' if a.model else ''}, summary.txt")
     return 0
 
 
