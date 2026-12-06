@@ -4,6 +4,8 @@
 kernels tuned for each model it runs - no PyTorch, no vLLM underneath - and an OpenAI-compatible API built for long
 coding-agent sessions (opencode and similar).
 
+Join us on the [OpenArc Discord](https://discord.gg/dNWkGB9fvJ)!
+
 ## Key features
 
 - **Fast speculative decoding, on by default:** each model's MTP head, or a DFlash 2 drafter - **211 t/s** writing
