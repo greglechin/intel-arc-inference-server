@@ -96,6 +96,11 @@ A request without `temperature`, `top_p` or `top_k` samples with the model's `ge
 (printed at startup); a request's own fields win, and `"temperature": 0` is greedy. `min_p`, `presence_penalty`,
 `frequency_penalty` and `repetition_penalty` come from the same file as vLLM takes them; `logit_bias` is the request's
 alone. A request that sets a bias or a penalty (see docs/04-architecture.md) is sampled on the host.
+`tools/bench/sampling_check.py --url http://localhost:8000 [--requests N]` checks that on a running server: a
+conversation the model answers with a tool call must not open one once `logit_bias` bans the tool-call opener, greedy
+and sampled with both penalties and `min_p`, with N requests at once. `tools/bench/mode_matrix.py` starts the server in
+every mode in turn (MTP and DFlash 2, one card, `pp`, `tp` and `replica`, one request and the most each takes) and runs
+such a check against each.
 
 The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model loads and 200
 `{"status":"ok","model":"<id>"}` once requests are served (the default readiness check of llama-swap and similar);
