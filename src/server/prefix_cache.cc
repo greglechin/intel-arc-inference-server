@@ -163,8 +163,6 @@ bool PrefixCache::excommunicado() {
   for (auto& u : all_) {
     Entry* e = u.get();
     if (!e->resident || e->res_kids != 0 || e->pins > 0 || !e->ready || e->writing) continue;
-    // an entry without a file leaves the tree, so it must have nothing hanging off it
-    if (!e->on_disk && !e->children.empty()) continue;
     if (e->in_plan && (!e->on_disk || e->dead)) continue;   // it would leave the tree under plan()
     if (victim == nullptr || e->lru < victim->lru) victim = e;
   }
@@ -174,10 +172,21 @@ bool PrefixCache::excommunicado() {
   std::print(stderr, "prefix cache: full - dropped the least recently used {} ending at {:d} ids ({:.1f} MB) for a new entry{}; "
                      "{:d} entries left, {:.2f} of {:.2f} GB\n",
              victim->is_block ? "block" : "snapshot", victim->end, victim->bytes / 1e6,
-             !disk_ ? "" : kept ? " (still on disk)" : " (not on disk)", n_resident_ - 1,
+             !disk_ ? "" : kept ? " (still on disk)" : victim->children.empty() ? " (not on disk)"
+                                                     : " (not on disk, nor the entries under it)", n_resident_ - 1,
              (used_ - victim->bytes) / 1e9, budget_ / 1e9);
-  if (kept) to_stub(victim);
-  else but_a_rooms_too_small_cant_fit_that_mass(victim);
+  if (kept) {
+    to_stub(victim);
+  } else if (victim->children.empty()) {
+    but_a_rooms_too_small_cant_fit_that_mass(victim);
+  } else {
+    // Stubs hang off an entry with no file (its write was skipped or its file pruned): only it leads to them, and
+    // after a restart their files have no parent. Its memory goes now; it and they are dead until reap_dead() drops
+    // them, so a parent that is never written does not hold the RAM tier.
+    to_stub(victim);
+    mark_dead(victim);
+    reap_dead();
+  }
   return true;
 }
 
