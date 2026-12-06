@@ -92,8 +92,12 @@ class PrefixDisk {
 
   // Queues `state` (meta.state_bytes) and `kv` (meta.kv_bytes) to be written as `name`; both stay valid and
   // unchanged until reap() returns `token`. False when it was skipped: the queue is full or the entry is larger
-  // than the cap (said once).
-  bool write(const std::string& name, const DiskMeta& meta, const void* state, const void* kv, void* token);
+  // than the cap (said once). `past_queue`: queued whatever the queue holds and not counted in it - the entries a
+  // prefill held back until its copies had landed (PrefixCache::hold_writes) arrive all at once at its end (a
+  // 70,925-id prompt's are 2.8 GB), while the queue's limits are there for a disk slower than a steady flow of stores;
+  // the RAM tier already bounds them (and so what a shutdown may have to write out besides the queue).
+  bool write(const std::string& name, const DiskMeta& meta, const void* state, const void* kv, void* token,
+             bool past_queue = false);
   // Sets the file's modification time to now, on the writer thread.
   void touch(const std::string& name);
   void remove(const std::string& name);
@@ -127,6 +131,7 @@ class PrefixDisk {
     const void* kv = nullptr;
     void* token = nullptr;
     size_t bytes = 0;
+    bool counted = false;        // in queued_writes_ / queued_bytes_
   };
   bool read_header(int fd, uint64_t file_bytes, DiskMeta& meta, uint64_t& payload_sum, uint64_t& payload_at) const;
   bool write_file(const Task& t);

@@ -305,12 +305,14 @@ void test_small_budget() {
 
 // A restarted server (a new Server over the same disk directory) restores turn 2 of a conversation from the files its
 // first life wrote, and answers as a server with no cache does. `late_kv`: the first life's engine lands the block
-// hooks' KV copies only as its prefill returns, so a file written before then would hold bytes that never were KV.
+// hooks' KV copies only as its prefill returns, so a file written before then would hold bytes that never were KV, and
+// the system prompt is long enough that the prefill holds back more entries (a block and a snapshot every 4 ids) than
+// the write queue takes (64): every one of them must still reach the disk, and the request end's snapshot after them.
 void test_disk_restart(bool late_kv) {
   const char* tmp = std::getenv("TMPDIR");
   std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/prefix_server_disk.XXXXXX";
   CHECK(::mkdtemp(dir.data()) != nullptr);
-  const std::string system = words("sys", 37);
+  const std::string system = words("sys", late_kv ? 150 : 37);
   json conv = json::array({msg("system", system), msg("user", "first question here")});
   Fixture::Reply r1;
   {
