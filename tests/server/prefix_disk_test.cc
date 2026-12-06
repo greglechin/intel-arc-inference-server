@@ -510,6 +510,58 @@ void test_parent_without_file() {
   std::printf("parent without a file: evicted with the stub under it, the next session stored OK\n");
 }
 
+// An entry whose parent went while its file was being written loses the file when the write is reaped - but a newer
+// entry of the same ids, stored meanwhile and written under the same name, keeps it. The writer is held on a named
+// pipe in place of another entry's temporary file, so both writes finish before the cache reaps either.
+void test_dead_write_same_name() {
+  TempDir dir;
+  const Ids a = seq(10, 100), x = seq(4, 7000), y = seq(4, 8000);
+  {
+    MallocAlloc m;
+    PrefixCache c(1 << 20, kState, kKv, kB, m);
+    c.enable_disk(dir.config());
+    prefill(c, Ids(a.begin(), a.begin() + 4));
+    wait_for("the writes", [&] { return c.disk_entries() == 2; });   // the block at 4 and the snapshot at 4
+  }
+  const fs::path ns = dir.files()[0].parent_path();
+  const auto block_file = [&](const Ids& ids) {
+    server::DiskMeta meta;
+    meta.end = kB;
+    meta.id = server::disk_chain(0, ids.data(), kB);
+    return ns / server::disk_file_name(meta);
+  };
+  MallocAlloc m;
+  PrefixCache c(1 << 20, kState, kKv, kB, m);
+  c.enable_disk(dir.config());
+  const fs::path fifo = ns / ("." + block_file(x).filename().string() + ".tmp");
+  CHECK(::mkfifo(fifo.c_str(), 0644) == 0);
+  store(c, x, kB);                       // the writer blocks opening x's block's temporary file
+  store(c, a, 6);                        // the snapshot at 6 under a's block (on disk only), queued behind it
+  c.release();
+  fs::remove(block_file(a));             // a's block's file vanishes: the plan's read of it kills the snapshot at 6
+  const Ids prompt = cat(a, seq(3, 900));
+  CHECK(c.plan(prompt, {}, false).kind == PrefixCache::Plan::Cold);
+  c.release();
+  store(c, a, 6);                        // a new block and snapshot at 6, the snapshot under the dead one's name
+  c.release();
+  store(c, y, kB);                       // queued last: its file says the writer is done
+  c.release();
+  const int fd = ::open(fifo.c_str(), O_RDONLY);   // let the writer go (x's block cannot be written to a pipe)
+  CHECK(fd >= 0);
+  char sink[4096];
+  while (::read(fd, sink, sizeof sink) > 0) {
+  }
+  ::close(fd);
+  wait_for("the writer", [&] { return fs::exists(block_file(y)); });
+  CHECK(c.plan(prompt, {}, false).restart == 6);   // reaps both writes of the snapshot's name, then restores it
+  c.release();
+  fs::path snap6;
+  for (const auto& f : dir.files())
+    if (f.filename().string().rfind("s-00000006-", 0) == 0) snap6 = f;
+  CHECK(!snap6.empty());                 // the live snapshot's file
+  std::printf("dead write, same name: the reaped write of a dead entry leaves the newer entry's file OK\n");
+}
+
 // The writer's queue is bounded: what does not fit is skipped, never waited for, and written once a later pass over
 // the entry finds room.
 void test_queue_full() {
@@ -676,6 +728,7 @@ int main() {
   test_collision();
   test_fallback_after_eviction();
   test_parent_without_file();
+  test_dead_write_same_name();
   test_queue_full();
   test_forget_and_temporaries();
   test_prune_and_read();
