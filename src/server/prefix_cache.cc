@@ -588,7 +588,8 @@ void PrefixCache::reap() {
     Entry* e = static_cast<Entry*>(d.token);
     e->writing = false;
     e->on_disk = d.ok;
-    if (d.ok && e->dead) disk_->remove(e->file);   // its parent went while it was written
+    // its parent went while it was written: the file goes too, unless a newer entry of the same ids owns the name
+    if (d.ok && e->dead && !by_file_.contains(e->file)) disk_->remove(e->file);
     if (!d.ok) {
       if (const auto f = by_file_.find(e->file); f != by_file_.end() && f->second == e) by_file_.erase(f);
       e->file.clear();
