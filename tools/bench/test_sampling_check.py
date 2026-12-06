@@ -116,8 +116,8 @@ class ModeMatrix(unittest.TestCase):
                 [sys.executable, os.path.join(here, "mode_matrix.py"), "--image", "b70:pr", "--model", "/m/Q",
                  "--draft-model", "/m/D", "--only", "mtp-1card-1,dflash-tp-4", "--port",
                  str(server.server_address[1]), "--out", os.path.join(d, "out"), "--",
-                 sys.executable, os.path.join(here, "sampling_check.py"), "--url", "{url}", "--requests",
-                 "{requests}"], env=env, capture_output=True, text=True, timeout=60)
+                 "bash", "-c", f"{sys.executable} {os.path.join(here, 'sampling_check.py')} --url {{url}} --requests "
+                 f"{{requests}} | tee {d}/{{mode}}.mine.txt"], env=env, capture_output=True, text=True, timeout=60)
             server.shutdown()
             server.server_close()
             self.assertEqual(out.returncode, 0, out.stderr)
@@ -125,7 +125,7 @@ class ModeMatrix(unittest.TestCase):
                 rows = f.read().splitlines()[2:]
             self.assertEqual([r.split(" | ")[0] for r in rows], ["| mtp-1card-1", "| dflash-tp-4"])
             self.assertTrue(all("PASS: " in r for r in rows), rows)
-            with open(os.path.join(d, "out", "dflash-tp-4.check.txt"), encoding="utf-8") as f:
+            with open(os.path.join(d, "dflash-tp-4.mine.txt"), encoding="utf-8") as f:   # {mode} in the check
                 self.assertIn("PASS: 4 of 4", f.read())
             with open(runs, encoding="utf-8") as f:
                 argv = f.read().splitlines()

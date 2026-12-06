@@ -10,7 +10,8 @@ each on one card, `pp`, `tp` and `replica`, with one request and with the most a
 (docs/17-running-models.md: 4 a card, `tp` 8 or 4 beside the drafter, `replica` 4 on each card). For each:
   docker run -d --device /dev/dri IMAGE MODEL --parallel P --max-num-seqs N --spec S --prefix-split-last
              [--draft-model D, with dflash]
-then wait for /health, run CHECK with {url} and {requests} replaced, keep the server's log and remove the container.
+then wait for /health, run CHECK with {url}, {requests} and {mode} (the mode's name, for a per-mode output path)
+replaced, keep the server's log and remove the container.
 A mode the server refuses to start is a row that says so, with its log's last line.
 --like CONTAINER copies a running container's mounts, the environment it sets beyond its image's, its group-adds,
 ulimits, shm size, IPC mode and added capabilities - the model's drives and caches - but not its device choice
@@ -115,7 +116,7 @@ def run_mode(a, base_args, draft, spec, par, n):
                 f.write(text)
             last = [l for l in text.splitlines() if l.strip()][-1:] or ["no output"]
             return None, "did not start: " + last[0][:300]
-        check = [s.replace("{url}", url).replace("{requests}", str(n)) for s in a.check]
+        check = [s.replace("{url}", url).replace("{requests}", str(n)).replace("{mode}", name) for s in a.check]
         out = subprocess.run(check, capture_output=True, text=True)
         with open(os.path.join(a.out, name + ".check.txt"), "w", encoding="utf-8") as f:
             f.write(out.stdout + out.stderr)
@@ -141,7 +142,8 @@ def main():
     p.add_argument("--out", default="mode-matrix")
     p.add_argument("--start-timeout", type=float, default=1200)
     p.add_argument("--list", action="store_true")
-    p.add_argument("check", nargs=argparse.REMAINDER, help="-- the check command; {url} and {requests} replaced")
+    p.add_argument("check", nargs=argparse.REMAINDER,
+                   help="-- the check command; {url}, {requests} and {mode} replaced")
     a = p.parse_args()
     modes = MODES
     if a.only:
