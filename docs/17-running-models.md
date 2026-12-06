@@ -195,6 +195,10 @@ line. Without the flag nothing changes: no thread, no file, no check.
   without the tier). A reconfigure that changes the prefix cache rebuilds the RAM tier empty; it reads the files again.
 - Use one server per directory. Two servers on the same model and settings would write the same files; the cap and the
   oldest-first deletion are about the directory, not the server.
+- **Checking a restart.** `tools/bench/prefix_restart_check.py --life 1|2 --state FILE` sends tool-call conversations
+  to a server started with the tier, then to the same server started again over the same directory, and checks the
+  second life's answers are the first's and that they reused more of each prompt (read back from disk);
+  `tools/bench/mode_matrix.py --lives 2 --serve-arg=--prefix-cache-disk --serve-arg /kv/{mode}` runs it in every mode.
 
 ### Images
 

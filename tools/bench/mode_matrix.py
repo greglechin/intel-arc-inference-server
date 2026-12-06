@@ -2,7 +2,8 @@
 """Start b70-serve in each serving mode in turn and run one check against each (docker; stdlib only).
 
     python3 tools/bench/mode_matrix.py --image IMAGE --model PATH [--like CONTAINER] [--draft-model PATH]
-        [--docker-arg ARG ...] [--only MODE,...] [--port 8099] [--out DIR] [--start-timeout 1200] [--list]
+        [--docker-arg ARG ...] [--serve-arg ARG ...] [--lives N] [--only MODE,...] [--port 8099] [--out DIR]
+        [--start-timeout 1200] [--stop-timeout 300] [--list]
         -- CHECK COMMAND ...
 
 The modes are the ones a change to a decode or prompt path has to hold in: the MTP head and the DFlash 2 drafter,
@@ -11,14 +12,18 @@ each on one card, `pp`, `tp` and `replica`, with one request and with the most a
   docker run -d --device /dev/dri IMAGE MODEL --parallel P --max-num-seqs N --spec S --prefix-split-last
              [--draft-model D, with dflash]
 then wait for /health, run CHECK with {url}, {requests} and {mode} (the mode's name, for a per-mode output path)
-replaced, keep the server's log and remove the container.
+replaced, stop the server (docker stop: SIGTERM, so it finishes its prefix cache's disk writes), keep its log and
+remove the container. --serve-arg adds a b70-serve argument ({mode} replaced: `--serve-arg=--prefix-cache-disk
+--serve-arg /kv/{mode}`; one that starts with - takes the = form, as for --docker-arg=-v). --lives 2 starts the same
+server again after the stop and runs CHECK again with {life} 2: a restart check (the second life's prefix cache
+restored from the first's disk tier).
 A mode the server refuses to start is a row that says so, with its log's last line.
 --like CONTAINER copies a running container's mounts, the environment it sets beyond its image's, its group-adds,
 ulimits, shm size, IPC mode and added capabilities - the model's drives and caches - but not its device choice
 (ZE_AFFINITY_MASK, ONEAPI_DEVICE_SELECTOR): every run gets every card. Its --draft-model, if it names one, is the
 default of --draft-model.
-Writes OUT/<mode>.log (the server's), OUT/<mode>.check.txt (the check's output) and OUT/results.md (a row a mode),
-and prints the table. Stop whatever else holds the cards first.
+Writes OUT/<mode>.log (the server's), OUT/<mode>.check.txt (the check's output; with --lives, <mode>.life<N>.*)
+and OUT/results.md (a row a mode), and prints the table. Stop whatever else holds the cards first.
 
     python3 tools/bench/mode_matrix.py --image b70:pr --model /models/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ \\
         --like qwen4 -- python3 tools/bench/sampling_check.py --url {url} --requests {requests}
@@ -88,46 +93,58 @@ def healthy(url):
 
 
 def run_mode(a, base_args, draft, spec, par, n):
-    """(seconds to ready or None, the row's text)"""
+    """(seconds to ready of each life, the row's text)"""
     name = mode_name(spec, par, n)
     box = "b70-matrix-" + name
-    subprocess.run(["docker", "rm", "-f", box], capture_output=True)
     argv = (["docker", "run", "-d", "--name", box, "--device", "/dev/dri", *base_args, "-p", f"{a.port}:8000",
-             a.image, a.model, "--parallel", par, "--max-num-seqs", str(n), "--spec", spec, "--prefix-split-last"]
+             a.image, a.model, "--parallel", par, "--max-num-seqs", str(n), "--spec", spec, "--prefix-split-last",
+             *[s.replace("{mode}", name) for s in a.serve_arg]]
             + (["--draft-model", draft] if spec == "dflash" and draft else []))
     url = f"http://localhost:{a.port}"
+    readies, texts = [], []
     try:
-        started = subprocess.run(argv, capture_output=True, text=True)
-        if started.returncode != 0:
-            return None, "docker run failed: " + started.stderr.strip().splitlines()[-1]
-        t0 = time.monotonic()
-        ready = None
-        while time.monotonic() - t0 < a.start_timeout:
-            if inspect("container", box)["State"]["Running"] is False:
+        for life in range(1, a.lives + 1):
+            tag = name if a.lives == 1 else f"{name}.life{life}"
+            subprocess.run(["docker", "rm", "-f", box], capture_output=True)
+            started = subprocess.run(argv, capture_output=True, text=True)
+            if started.returncode != 0:
+                texts.append("docker run failed: " + started.stderr.strip().splitlines()[-1])
                 break
-            if healthy(url):
-                ready = time.monotonic() - t0
+            t0 = time.monotonic()
+            ready = None
+            while time.monotonic() - t0 < a.start_timeout:
+                if inspect("container", box)["State"]["Running"] is False:
+                    break
+                if healthy(url):
+                    ready = time.monotonic() - t0
+                    break
+                time.sleep(5)
+            if ready is None:
+                log = subprocess.run(["docker", "logs", box], capture_output=True, text=True)
+                with open(os.path.join(a.out, tag + ".log"), "w", encoding="utf-8") as f:
+                    f.write(log.stdout + log.stderr)
+                last = [l for l in (log.stdout + log.stderr).splitlines() if l.strip()][-1:] or ["no output"]
+                texts.append("did not start: " + last[0][:300])
                 break
-            time.sleep(5)
-        log = subprocess.run(["docker", "logs", box], capture_output=True, text=True)
-        text = log.stdout + log.stderr
-        if ready is None:
-            with open(os.path.join(a.out, name + ".log"), "w", encoding="utf-8") as f:
-                f.write(text)
-            last = [l for l in text.splitlines() if l.strip()][-1:] or ["no output"]
-            return None, "did not start: " + last[0][:300]
-        check = [s.replace("{url}", url).replace("{requests}", str(n)).replace("{mode}", name) for s in a.check]
-        out = subprocess.run(check, capture_output=True, text=True)
-        with open(os.path.join(a.out, name + ".check.txt"), "w", encoding="utf-8") as f:
-            f.write(out.stdout + out.stderr)
-        log = subprocess.run(["docker", "logs", box], capture_output=True, text=True)
-        with open(os.path.join(a.out, name + ".log"), "w", encoding="utf-8") as f:
-            f.write(log.stdout + log.stderr)
-        lines = [l for l in (out.stdout + out.stderr).splitlines() if l.strip()]
-        last = lines[-1] if lines else "no output"
-        return ready, last + ("" if out.returncode == 0 else f" (exit {out.returncode})")
+            readies.append(ready)
+            check = [s.replace("{url}", url).replace("{requests}", str(n)).replace("{mode}", name)
+                     .replace("{life}", str(life)) for s in a.check]
+            out = subprocess.run(check, capture_output=True, text=True)
+            with open(os.path.join(a.out, tag + ".check.txt"), "w", encoding="utf-8") as f:
+                f.write(out.stdout + out.stderr)
+            # SIGTERM, as a user's stop: the server finishes what it holds (the prefix cache's disk writes) first
+            subprocess.run(["docker", "stop", "-t", str(a.stop_timeout), box], capture_output=True)
+            log = subprocess.run(["docker", "logs", box], capture_output=True, text=True)
+            with open(os.path.join(a.out, tag + ".log"), "w", encoding="utf-8") as f:
+                f.write(log.stdout + log.stderr)
+            lines = [l for l in (out.stdout + out.stderr).splitlines() if l.strip()]
+            texts.append((lines[-1] if lines else "no output")
+                         + ("" if out.returncode == 0 else f" (exit {out.returncode})"))
     finally:
         subprocess.run(["docker", "rm", "-f", box], capture_output=True)
+    if a.lives > 1:
+        texts = [f"{i + 1}: {t}" for i, t in enumerate(texts)]
+    return readies, "; ".join(texts)
 
 
 def main():
@@ -141,9 +158,13 @@ def main():
     p.add_argument("--port", type=int, default=8099)
     p.add_argument("--out", default="mode-matrix")
     p.add_argument("--start-timeout", type=float, default=1200)
+    p.add_argument("--stop-timeout", type=int, default=300, help="seconds docker stop gives the server to finish")
+    p.add_argument("--lives", type=int, default=1, help="start the server this many times a mode, the check each time")
+    p.add_argument("--serve-arg", action="append", default=[],
+                   help="one more b70-serve argument, {mode} replaced (repeatable)")
     p.add_argument("--list", action="store_true")
     p.add_argument("check", nargs=argparse.REMAINDER,
-                   help="-- the check command; {url}, {requests} and {mode} replaced")
+                   help="-- the check command; {url}, {requests}, {mode} and {life} replaced")
     a = p.parse_args()
     modes = MODES
     if a.only:
@@ -169,8 +190,8 @@ def main():
 
     rows = ["| mode | ready after | check |", "| --- | --- | --- |"]
     for spec, par, n in modes:
-        ready, text = run_mode(a, base_args, draft, spec, par, n)
-        row = f"| {mode_name(spec, par, n)} | {'-' if ready is None else f'{ready:.0f} s'} | {text} |"
+        readies, text = run_mode(a, base_args, draft, spec, par, n)
+        row = f"| {mode_name(spec, par, n)} | {' / '.join(f'{r:.0f} s' for r in readies) or '-'} | {text} |"
         print(row, flush=True)
         rows.append(row)
     with open(os.path.join(a.out, "results.md"), "w", encoding="utf-8") as f:
