@@ -392,8 +392,26 @@ The server is OpenAI-compatible. `src/server/` provides `/v1/models`, `/v1/chat/
 them with 503 while the model loads), including OpenAI-shaped errors and SSE streaming, against the interfaces `TokIface`,
 `TemplateIface` and `EngineIface`. `b70-serve` wires those interfaces to the checkpoint's real tokenizer and template
 and to the engine its run mode needs. The one intentional parsing deviation is that an absent `temperature` means
-greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`
-and `stream_options.include_usage`
+greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`,
+`repetition_penalty`, `min_p` and `stream_options.include_usage`, and the sampling fields `presence_penalty`,
+`frequency_penalty` and `logit_bias`, all with vLLM's meaning and order of operations (logit bias, repetition penalty,
+frequency and presence penalties, temperature, `min_p`, top-k, top-p):
+
+- `logit_bias`: an object of token ids (decimal strings) and numbers, each clamped to [-100, 100], added to the raw
+  logit of its id. An id past the vocabulary is a 400.
+- `presence_penalty` and `frequency_penalty` ([-2, 2]): the logit of every id the request has generated drops by
+  `frequency_penalty` times its count and by `presence_penalty` once. The prompt's ids do not count (the repetition
+  penalty's do).
+- `min_p` ([0, 1]): after temperature, an id under `min_p` times the top id's probability is dropped before top-k and
+  top-p. A greedy request ignores it.
+- `generation_config.json`'s `min_p`, `presence_penalty` and `frequency_penalty` are the defaults of a request that
+  names none, as in vLLM.
+
+A request that sends any of `logit_bias`, the penalties or `repetition_penalty` is sampled on the host: a greedy one
+becomes top-k 1 over the transformed row (the device argmax knows nothing of it), on one card, `pp`, `tp`, `replica`,
+batched slots and every speculative proposer, whose acceptance sees the same transformed row. It costs one pass over
+the logits row and the ids seen so far for each token; a request with none of them, or only neutral values (an empty
+`logit_bias`, penalties 0, `min_p` 0), takes the path it always did.
 
 With one request at a time (`--max-num-seqs 1`, the default; one card, `tp` or `pp`), requests share one engine
 through a bounded FIFO queue, and requests beyond its waiting depth of 4 receive 503. `Engine::prefill` runs every

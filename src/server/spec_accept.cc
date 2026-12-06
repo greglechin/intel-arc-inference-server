@@ -4,6 +4,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace server {
 
@@ -15,14 +16,23 @@ double FilteredProbs::prob(uint32_t id) const {
 
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail) {
-  std::vector<float> penalised;
-  if (s.repetition_penalty != 1.0f && (s.seen || !tail.empty())) {
-    penalised.assign(logits, logits + vocab_used);
-    std::vector<uint32_t> ids;
-    if (s.seen) ids = s.seen->distinct();
-    ids.insert(ids.end(), tail.begin(), tail.end());
-    apply_repetition_penalty(penalised.data(), vocab_used, ids, s.repetition_penalty);
-    logits = penalised.data();
+  // vLLM's order on the row: logit_bias, then the repetition penalty, then the presence and frequency penalties. A
+  // request with none of them reads the row as it is.
+  std::vector<float> transformed;
+  const bool penalties = s.repetition_penalty != 1.0f || s.presence_penalty != 0.0f || s.frequency_penalty != 0.0f;
+  if (!s.logit_bias.empty() || (penalties && (s.seen || !tail.empty()))) {
+    transformed.assign(logits, logits + vocab_used);
+    for (const auto& [id, bias] : s.logit_bias)
+      if (id < vocab_used) transformed[id] += bias;
+    if (s.repetition_penalty != 1.0f) {
+      std::vector<uint32_t> ids;
+      if (s.seen) ids = s.seen->distinct();
+      ids.insert(ids.end(), tail.begin(), tail.end());
+      apply_repetition_penalty(transformed.data(), vocab_used, ids, s.repetition_penalty);
+    }
+    if (s.presence_penalty != 0.0f || s.frequency_penalty != 0.0f)
+      apply_output_penalties(transformed.data(), vocab_used, s.seen, tail, s.presence_penalty, s.frequency_penalty);
+    logits = transformed.data();
   }
   const uint32_t k = std::min(s.top_k == 0 ? vocab_used : s.top_k, vocab_used);
   FilteredProbs f;
@@ -64,20 +74,28 @@ FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampl
     return s.softcap > 0.0f ? s.softcap * std::tanh(x / s.softcap) : x;
   };
   const float top_logit = shaped ? shape(logits[idx[0]]) : logits[idx[0]];
+  // min_p: an id whose probability at this temperature is under min_p x the top id's is dropped, before top-p. The
+  // candidates are in descending order, so the ones that stay are a prefix; the top id always does.
+  const float min_p_cut = s.min_p > 0.0f ? std::log(s.min_p) : -INFINITY;
   std::vector<double>& probs = f.probs;
   probs.resize(k);
   double sum = 0.0;
-  for (uint32_t i = 0; i < k; ++i) {
-    const float z = shaped ? shape(logits[idx[i]]) : logits[idx[i]];
-    probs[i] = std::exp(static_cast<double>((z - top_logit) / temperature));
-    sum += probs[i];
+  uint32_t n = 0;
+  for (; n < k; ++n) {
+    const float z = shaped ? shape(logits[idx[n]]) : logits[idx[n]];
+    const float scaled = (z - top_logit) / temperature;
+    if (scaled < min_p_cut) break;
+    probs[n] = std::exp(static_cast<double>(scaled));
+    sum += probs[n];
   }
+  probs.resize(n);
+  idx.resize(n);
   for (double& p : probs) p /= sum;
 
   double cumulative = 0.0;
-  uint32_t kept = k;
+  uint32_t kept = n;
   const double top_p = std::clamp(static_cast<double>(s.top_p), 0.0, 1.0);
-  for (uint32_t i = 0; i < k; ++i) {
+  for (uint32_t i = 0; i < n; ++i) {
     cumulative += probs[i];
     if (cumulative >= top_p) {
       kept = i + 1;
@@ -102,6 +120,24 @@ void apply_repetition_penalty(float* logits, uint32_t vocab_used, const std::vec
   }
   for (size_t i = 0; i < ids.size(); ++i)
     if (ids[i] < vocab_used) logits[ids[i]] = scores[i];
+}
+
+void apply_output_penalties(float* logits, uint32_t vocab_used, const SeenIds* seen, std::span<const uint32_t> tail,
+                            float presence, float frequency) {
+  std::unordered_map<uint32_t, uint32_t> pending;   // the tail's own counts
+  for (uint32_t id : tail) ++pending[id];
+  const auto penalise = [&](uint32_t id, uint32_t count) {
+    if (id >= vocab_used) return;
+    logits[id] -= frequency * static_cast<float>(count);
+    logits[id] -= presence;
+  };
+  if (seen)
+    for (const auto& [id, count] : seen->output_counts()) {
+      const auto it = pending.find(id);
+      penalise(id, count + (it == pending.end() ? 0 : it->second));
+      if (it != pending.end()) pending.erase(it);
+    }
+  for (const auto& [id, count] : pending) penalise(id, count);
 }
 
 uint32_t draw(const FilteredProbs& f, std::mt19937_64& rng) {

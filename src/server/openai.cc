@@ -5,6 +5,7 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <utility>
 
 #include "server/json_struct.h"
@@ -17,6 +18,32 @@ using ojson = nlohmann::ordered_json;   // messages and tools: the body's key or
 
 [[noreturn]] void invalid(const std::string& message) {
   throw BadRequest(message);
+}
+
+// vLLM's logit_bias: an object of token ids (decimal strings) and biases, each clamped to [-100, 100]; null is absent.
+// Biases of 0 change nothing and are dropped, so a request that sends only those stays on the plain path. The ids
+// come out ascending; of two keys naming one id ("7" and "07") the one sorting last wins.
+std::vector<std::pair<uint32_t, float>> read_logit_bias(const json& value) {
+  if (value.is_null()) return {};
+  if (!value.is_object()) invalid("logit_bias must be an object of token ids and numbers");
+  std::map<uint32_t, float> by_id;
+  std::string bad_keys;
+  for (const auto& [key, bias] : value.items()) {
+    const bool digits =
+        !key.empty() && key.size() <= 10 && std::ranges::all_of(key, [](char c) { return c >= '0' && c <= '9'; });
+    if (!digits || std::stoull(key) > UINT32_MAX) {
+      bad_keys += (bad_keys.empty() ? "'" : ", '") + key + "'";
+      continue;
+    }
+    if (!bias.is_number()) invalid("logit_bias values must be numbers: the value for '" + key + "' is not");
+    by_id[static_cast<uint32_t>(std::stoull(key))] = static_cast<float>(std::clamp(bias.get<double>(), -100.0, 100.0));
+  }
+  if (!bad_keys.empty())
+    invalid("logit_bias keys must be token ids (non-negative integers); these are not: [" + bad_keys + "]");
+  std::vector<std::pair<uint32_t, float>> out;
+  for (const auto& [id, bias] : by_id)
+    if (bias != 0.0f) out.emplace_back(id, bias);
+  return out;
 }
 
 bool is_uint(const json& value) {
@@ -34,6 +61,9 @@ bool non_negative(const double& t) { return std::isfinite(t) && t >= 0.0; }
 bool in_unit(const double& p) { return std::isfinite(p) && p > 0.0 && p <= 1.0; }
 // vLLM's rule for repetition_penalty: finite and > 0, no upper bound (a float).
 bool penalty(const double& r) { return std::isfinite(r) && r > 0.0 && r <= FLT_MAX; }
+// vLLM's rules for presence_penalty and frequency_penalty ([-2, 2]) and min_p ([0, 1]).
+bool in_penalty_range(const double& p) { return p >= -2.0 && p <= 2.0; }
+bool in_closed_unit(const double& p) { return p >= 0.0 && p <= 1.0; }
 
 using json_struct::Holds;
 using json_struct::Says;
@@ -62,11 +92,23 @@ struct Tail {
   [[=Holds<double>(non_negative, "must be non-negative")]] std::optional<double> temperature;
   std::optional<uint32_t> top_k;
   [[=Holds<double>(in_unit, "must be in (0, 1]")]] std::optional<double> top_p;
+  // vLLM's min_p: drop the ids under min_p x the top id's probability. Null is the same as absent.
+  [[=json_struct::null_is_absent, =Says("must be a number in [0, 1]"), =Holds<double>(in_closed_unit)]]
+  std::optional<double> min_p;
   // vLLM's extension field: Hugging Face's multiplicative penalty over the prompt and the output; 1.0 is none.
   // Null is the same as absent. The check applies to every model's request (an engine that does not apply the penalty
   // still refuses a malformed value).
   [[=json_struct::null_is_absent, =Says("must be a finite number > 0"), =Holds<double>(penalty)]]
   std::optional<double> repetition_penalty;
+  // OpenAI's presence_penalty and frequency_penalty, with vLLM's meaning and range: over the ids the request has
+  // generated (not the prompt's), logit -= frequency_penalty x count, then logit -= presence_penalty once. Null is the
+  // same as absent.
+  [[=json_struct::null_is_absent, =Says("must be a number in [-2, 2]"), =Holds<double>(in_penalty_range)]]
+  std::optional<double> presence_penalty;
+  [[=json_struct::null_is_absent, =Says("must be a number in [-2, 2]"), =Holds<double>(in_penalty_range)]]
+  std::optional<double> frequency_penalty;
+  // OpenAI's logit_bias, read below: token ids (decimal strings) to biases.
+  json logit_bias;
   std::optional<uint64_t> seed;
 };
 
@@ -210,7 +252,8 @@ Request parse_request(const std::string& body, bool chat) { return parse_request
 
 Sampling generation_sampling(const json& g) {
   // a field the file does not name takes Hugging Face's GenerationConfig default (temperature 1.0, top_k 50,
-  // top_p 1.0, repetition_penalty 1.0), not Sampling{}'s request defaults (top_k 20, top_p 0.95). Kolibri-1's file
+  // top_p 1.0, repetition_penalty 1.0, min_p 0, presence and frequency penalties 0), not Sampling{}'s request defaults
+  // (top_k 20, top_p 0.95). Kolibri-1's file
   // names all of temperature, top_p and top_k, so their resolved sampling is as before.
   Sampling s;
   s.temperature = 1.0f;
@@ -242,6 +285,10 @@ Sampling generation_sampling(const json& g) {
       throw std::invalid_argument("generation_config.json repetition_penalty is not a finite number > 0");
     s.repetition_penalty = static_cast<float>(v.get<double>());
   }
+  // vLLM also takes these three from the file as the default of a request that names none
+  if (g.contains("min_p")) s.min_p = static_cast<float>(number("min_p", 0.0, 1.0));
+  if (g.contains("presence_penalty")) s.presence_penalty = static_cast<float>(number("presence_penalty", -2.0, 2.0));
+  if (g.contains("frequency_penalty")) s.frequency_penalty = static_cast<float>(number("frequency_penalty", -2.0, 2.0));
   bool sample = false;
   if (g.contains("do_sample")) {
     if (!g.at("do_sample").is_boolean()) throw std::invalid_argument("generation_config.json do_sample is not a boolean");
@@ -354,6 +401,10 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
   out.sampling.top_k = tail.top_k.value_or(out.sampling.top_k);
   if (tail.top_p) out.sampling.top_p = static_cast<float>(*tail.top_p);
   if (tail.repetition_penalty) out.sampling.repetition_penalty = static_cast<float>(*tail.repetition_penalty);
+  if (tail.presence_penalty) out.sampling.presence_penalty = static_cast<float>(*tail.presence_penalty);
+  if (tail.frequency_penalty) out.sampling.frequency_penalty = static_cast<float>(*tail.frequency_penalty);
+  if (tail.min_p) out.sampling.min_p = static_cast<float>(*tail.min_p);
+  out.sampling.logit_bias = read_logit_bias(tail.logit_bias);
   if (tail.seed) {
     out.sampling.seed = *tail.seed;
     out.sampling.has_seed = true;

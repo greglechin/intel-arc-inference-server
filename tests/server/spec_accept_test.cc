@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -387,6 +388,150 @@ int main() {
     CHECK_EQ(r.accepted, 2u);   // penalty 1.0: the rows as given, the history unused
     ++cases;
   }
+  // Case 9: logit_bias, the presence and frequency penalties and min_p, against vLLM's order of operations (logit_bias,
+  // then the repetition penalty, then frequency x count and presence over the OUTPUT ids, then temperature, min_p,
+  // top-k, top-p) computed by a few lines of Python over the same row. The prompt's ids are not counted; the tail is
+  // output; a bias of -100 takes a greedy request's leader off; the acceptance rows follow the same history.
+  {
+    const std::vector<float> row = {2.0f, 1.5f, 1.0f, 0.5f, 0.0f, -0.5f, -1.0f, -1.5f};
+    const auto probs_of = [&](const Sampling& s, std::span<const uint32_t> tail = {}) {
+      const server::FilteredProbs f = server::filter_probs(row.data(), 8, s, tail);
+      std::vector<double> p(8);
+      for (uint32_t id = 0; id < 8; ++id) p[id] = f.prob(id);
+      return p;
+    };
+    const auto expect = [&](const Sampling& s, const std::vector<double>& want, std::span<const uint32_t> tail = {}) {
+      const std::vector<double> got = probs_of(s, tail);
+      for (uint32_t id = 0; id < 8; ++id) CHECK_NEAR(got[id], want[id], 1e-6);
+    };
+    const auto request = [] {
+      Sampling s;
+      s.greedy = false;
+      s.top_k = 0;
+      s.top_p = 1.0f;
+      s.temperature = 1.0f;
+      return s;
+    };
+    // presence 0.5 + frequency 0.25: the outputs 0, 0, 2 - id 0 loses 2 x 0.25 + 0.5, id 2 loses 0.25 + 0.5; the
+    // prompt's 0, 1 and 3 are not outputs
+    server::SeenIds seen;
+    for (uint32_t id : {0u, 1u, 3u}) seen.add(id);
+    for (uint32_t id : {0u, 0u, 2u}) seen.add_output(id);
+    Sampling s = request();
+    s.presence_penalty = 0.5f;
+    s.frequency_penalty = 0.25f;
+    s.penalise(seen);
+    expect(s, {0.220456203, 0.363470831, 0.104136137, 0.133713446, 0.081101305, 0.049190428, 0.029835503, 0.018096147});
+    // the prompt alone counts for nothing
+    server::SeenIds prompt_only;
+    for (uint32_t id : {0u, 1u, 2u}) prompt_only.add(id);
+    Sampling q = request();
+    q.presence_penalty = 2.0f;
+    q.frequency_penalty = 2.0f;
+    q.penalise(prompt_only);
+    const std::vector<double> plain = probs_of(request());
+    expect(q, plain);
+    // the tail is output, added to the counts seen holds: id 1 three times
+    server::SeenIds one;
+    one.add_output(1);
+    Sampling t = request();
+    t.frequency_penalty = 0.1f;
+    t.presence_penalty = 0.2f;
+    t.penalise(one);
+    const uint32_t tail[] = {1, 1};
+    expect(t, {0.443204697, 0.163045896, 0.163045896, 0.098892335, 0.059981233, 0.036380457, 0.022065863, 0.013383622},
+           tail);
+    // the same through a tail alone (no seen ids), and with both penalties 0 the tail changes nothing
+    Sampling u = t;
+    u.seen = nullptr;
+    const uint32_t tail3[] = {1, 1, 1};
+    expect(u, {0.443204697, 0.163045896, 0.163045896, 0.098892335, 0.059981233, 0.036380457, 0.022065863, 0.013383622},
+           tail3);
+    u.presence_penalty = u.frequency_penalty = 0.0f;
+    expect(u, plain, tail3);
+    // logit_bias: -100 on id 0 drops it to nothing, +3 on id 5 makes it the leader
+    Sampling b = request();
+    b.logit_bias = {{0, -100.0f}, {5, 3.0f}};
+    expect(b, {0.0, 0.19811026, 0.120159946, 0.072880692, 0.044204374, 0.538519519, 0.01626188, 0.009863329});
+    // a greedy request: penalise() takes it to the host as top-k 1, and the bias then moves the leader off id 0
+    Sampling g;
+    CHECK(g.greedy);
+    g.logit_bias = {{0, -100.0f}};
+    CHECK(g.transforms_row());
+    server::SeenIds none;
+    g.penalise(none);
+    CHECK(!g.greedy && g.top_k == 1u);
+    CHECK_EQ(server::filter_probs(row.data(), 8, g).ids[0], 1u);
+    g.logit_bias.clear();
+    CHECK_EQ(server::filter_probs(row.data(), 8, g).ids[0], 0u);
+    // a bias of an id past the vocabulary is ignored; one in it is added once to the raw logit, before the penalty
+    // (bias +1 on id 2 then repetition 2 over the prompt id 2: (1 + 1) / 2, not 1 / 2 + 1)
+    server::SeenIds prompt2;
+    prompt2.add(2);
+    Sampling e = request();
+    e.logit_bias = {{2, 1.0f}, {9, 50.0f}};
+    e.repetition_penalty = 2.0f;
+    e.penalise(prompt2);
+    expect(e, {0.40081044, 0.24310382, 0.147449921, 0.089432898, 0.054243794, 0.032900524, 0.019955177, 0.012103427});
+    // min_p drops the ids under min_p x the top one's probability at the request's temperature, before top-p
+    Sampling m = request();
+    m.temperature = 0.8f;
+    m.min_p = 0.3f;
+    expect(m, {0.651354865, 0.348645135, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+    m.temperature = 1.0f;
+    m.min_p = 0.2f;
+    m.top_p = 0.7f;
+    expect(m, {0.622459331, 0.377540669, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+    m.min_p = 1.0f;   // only the top id (and its ties) stays
+    expect(m, {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+    // everything at once
+    server::SeenIds all;
+    for (uint32_t id : {0u, 4u}) all.add(id);
+    for (uint32_t id : {0u, 2u, 2u}) all.add_output(id);
+    Sampling a;
+    a.greedy = false;
+    a.temperature = 0.7f;
+    a.top_k = 5;
+    a.top_p = 0.95f;
+    a.min_p = 0.1f;
+    a.repetition_penalty = 1.5f;
+    a.presence_penalty = 0.5f;
+    a.frequency_penalty = 0.2f;
+    a.logit_bias = {{1, -1.0f}};
+    a.penalise(all);
+    expect(a, {0.298712099, 0.246905097, 0.086607377, 0.246905097, 0.120870331, 0.0, 0.0, 0.0});
+    // neutral values leave the row as it was
+    Sampling n = request();
+    n.presence_penalty = 0.0f;
+    n.min_p = 0.0f;
+    CHECK(!n.transforms_row());
+    expect(n, plain);
+
+    // the acceptance rows: row i follows the pending id and drafts 1..i. Presence 1.5 over rows with leaders 1, 0, 1:
+    // x = 1 demotes id 1 (5 -> 3.5) so row 0 picks 2; ids 1, 2 demoted in row 1 so 0 stays; row 2 after 1, 2, 0
+    // picks 1.
+    const std::vector<float> rows = {1.0f, 5.0f, 4.0f,    //
+                                     6.0f, 5.0f, 4.0f,    //
+                                     1.0f, 5.0f, 4.0f};
+    Sampling r;
+    r.greedy = false;
+    r.top_k = 1;
+    r.presence_penalty = 1.5f;
+    const uint32_t history[] = {1, 2, 0};
+    const uint32_t drafts[] = {2, 0};
+    std::mt19937_64 rng(1);
+    server::AcceptResult acc = server::accept_point_mass(rows.data(), drafts, 2, 3, 3, r, rng, history);
+    CHECK_EQ(acc.accepted, 2u);
+    CHECK_EQ(acc.next_token, 1u);
+    const uint32_t wrong[] = {1, 0};   // the unpenalised leader of row 0
+    acc = server::accept_point_mass(rows.data(), wrong, 2, 3, 3, r, rng, history);
+    CHECK_EQ(acc.accepted, 0u);
+    CHECK_EQ(acc.next_token, 2u);
+    r.presence_penalty = 0.0f;
+    acc = server::accept_point_mass(rows.data(), wrong, 2, 3, 3, r, rng, history);
+    CHECK_EQ(acc.accepted, 2u);   // no penalty: the history is unused
+    ++cases;
+  }
   // 8. The top-k: the k highest logits in descending order, equal logits by id - the one-pass form (small k) and the
   // partial sort (large k) against a full sort, on rows with many ties (logits on a coarse grid).
   {
@@ -412,6 +557,6 @@ int main() {
     }
     ++cases;
   }
-  std::printf("spec_accept_test: %d/8 cases passed\n", cases);
-  return cases == 8 ? 0 : 1;
+  std::printf("spec_accept_test: %d/9 cases passed\n", cases);
+  return cases == 9 ? 0 : 1;
 }

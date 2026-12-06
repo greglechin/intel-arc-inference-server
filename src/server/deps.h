@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -65,7 +67,9 @@ struct TemplateIface {
 };
 
 // the distinct token ids of one request's prompt and output so far - what HF's repetition penalty
-// is applied to. A bit set over the ids (a vocabulary is at most 2^20 ids) plus the list in insertion order.
+// is applied to - and how many times each output id was generated, which is what the presence and frequency penalties
+// count (the prompt's ids do not). A bit set over the ids (a vocabulary is at most 2^20 ids) plus the list in insertion
+// order.
 class SeenIds {
  public:
   static constexpr uint32_t kMaxId = 1u << 20;
@@ -77,12 +81,19 @@ class SeenIds {
     bits_[id / 64] |= bit;
     list_.push_back(id);
   }
+  // an id the request generated (the prompt's ids are add()ed)
+  void add_output(uint32_t id) {
+    add(id);
+    ++output_counts_[id];
+  }
   bool contains(uint32_t id) const { return id / 64 < bits_.size() && (bits_[id / 64] >> (id % 64) & 1) != 0; }
   const std::vector<uint32_t>& distinct() const { return list_; }
+  const std::unordered_map<uint32_t, uint32_t>& output_counts() const { return output_counts_; }
 
  private:
   std::vector<uint64_t> bits_;
   std::vector<uint32_t> list_;
+  std::unordered_map<uint32_t, uint32_t> output_counts_;
 };
 
 struct Sampling {
@@ -100,12 +111,29 @@ struct Sampling {
   float logit_mult = 1.0f;
   float softcap = 0.0f;
   // HF's repetition penalty (1.0: none), applied to the host logits row before temperature, top-k and top-p over `seen` -
-  // the distinct ids of the request's prompt and of every id the server has consumed so far (null when the penalty is 1) -
-  // and, in a step or a speculative iteration, the pending id and drafts not yet consumed (server::filter_probs' `tail`).
+  // the distinct ids of the request's prompt and of every id the server has consumed so far (null when the request has
+  // no penalty or bias) - and, in a step or a speculative iteration, the pending id and drafts not yet consumed
+  // (server::filter_probs' `tail`).
   float repetition_penalty = 1.0f;
+  // vLLM's presence and frequency penalties (0: none): the logit of each id the request has generated drops by
+  // frequency_penalty x its count, and by presence_penalty once; the prompt's ids do not count. Applied after the
+  // repetition penalty, over `seen`'s output counts and the tail.
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  // vLLM's min_p (0: off): after temperature, an id whose probability is under min_p x the top id's is dropped, before
+  // top-k and top-p. A greedy request ignores it (the top id always stays).
+  float min_p = 0.0f;
+  // vLLM's logit_bias: (token id, bias) added to the raw logits before any penalty, ids ascending, each bias clamped
+  // to [-100, 100], none zero.
+  std::vector<std::pair<uint32_t, float>> logit_bias;
   const SeenIds* seen = nullptr;
-  // A request with a penalty: `ids` are its seen ids, and a greedy one becomes the same choice taken on the host - top-k
-  // 1 over the penalised row - since the device argmax knows nothing of the penalty.
+  // A request with a penalty or a bias changes the logits row on the host (server::filter_probs); one without any
+  // costs nothing beyond today's path, a greedy request still on the device argmax.
+  bool transforms_row() const {
+    return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f || !logit_bias.empty();
+  }
+  // A request that transforms the row: `ids` are its seen ids, and a greedy one becomes the same choice taken on the
+  // host - top-k 1 over the transformed row - since the device argmax knows nothing of the transform.
   void penalise(const SeenIds& ids) {
     seen = &ids;
     if (greedy) {
