@@ -403,11 +403,16 @@ void Q4Checkpoint::hc(const std::string& base, bool inject, std::vector<uint8_t>
     L.src_bf16_bytes += size_t(d_.hc) * HC * 2;
   }
   const LinearSrc up = bf16(base + ".input_mix_weight_up", d_.hc_low, HC);
-  // int8 tiles, their fp16 scales right after them (q4_hc.cl reads them there)
-  quantise_int8_g32_tiled(rows.data(), HC, o.down_n, reinterpret_cast<int8_t*>(out.data() + o.down),
-                          reinterpret_cast<uint16_t*>(out.data() + o.down + size_t(HC) * o.down_n));
-  quantise_int8_g32_tiled(up.weight, d_.hc_low, HC, reinterpret_cast<int8_t*>(out.data() + o.up),
-                          reinterpret_cast<uint16_t*>(out.data() + o.up + size_t(d_.hc_low) * HC));
+  if (d_.hc_bf16) {   // B70_HC_BF16=1: the checkpoint's bf16 as gemv_bf16 tiles (q4_hc.cl's bf16 forms read them)
+    common::repack_bf16_tiled(rows.data(), HC, o.down_n, reinterpret_cast<uint16_t*>(out.data() + o.down));
+    common::repack_bf16_tiled(up.weight, d_.hc_low, HC, reinterpret_cast<uint16_t*>(out.data() + o.up));
+  } else {
+    // int8 tiles, their fp16 scales right after them (q4_hc.cl reads them there)
+    quantise_int8_g32_tiled(rows.data(), HC, o.down_n, reinterpret_cast<int8_t*>(out.data() + o.down),
+                            reinterpret_cast<uint16_t*>(out.data() + o.down + size_t(HC) * o.down_n));
+    quantise_int8_g32_tiled(up.weight, d_.hc_low, HC, reinterpret_cast<int8_t*>(out.data() + o.up),
+                            reinterpret_cast<uint16_t*>(out.data() + o.up + size_t(d_.hc_low) * HC));
+  }
   L.src_bf16_bytes += size_t(d_.hc_low) * HC * 2;
   one_plus_w(base + ".hc_norm.weight", HC, out.data() + o.norm);
   L.src_bf16_bytes += size_t(HC) * 2;

@@ -158,8 +158,10 @@ void Qwen4ExpEngine::prepare_prefill() {
   if (q().mtp)   // the head's pass per chunk, at each walk width
     for (const uint32_t w : {kPfC, std::min(rows, kPfCWide), rows})
       for (const std::string& v : kernels::qwen4exp::kv8_variants(
-               kernels::qwen4exp::idx_bf16_variants(
-                   kernels::qwen4exp::mtp_prefill_variants(w, kernels::qwen4exp::shapes(d)), d.idx_bf16),
+               kernels::qwen4exp::hc_bf16_variants(
+                   kernels::qwen4exp::idx_bf16_variants(
+                       kernels::qwen4exp::mtp_prefill_variants(w, kernels::qwen4exp::shapes(d)), d.idx_bf16),
+                   d.hc_bf16, kernels::qwen4exp::shapes(d)),
                d.kv8))
         require(std::ifstream(kernels::path(v)).good(),
                 v + " is not compiled (" + kernels::path(v) + "): build with B70_Q4EXP=ON and B70_MTP=ON");

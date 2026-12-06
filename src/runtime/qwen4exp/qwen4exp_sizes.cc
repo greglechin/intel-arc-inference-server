@@ -438,6 +438,9 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
   if (d.idx_bf16 && kernels::qwen4exp::shapes_of(d) != &kernels::qwen4exp::kQwen4Moe)
     throw std::invalid_argument(d.name + ": B70_QSA_BF16=1 (the bf16 indexer) is built for Qwen4-35B-A3B's shapes "
                                 "only");
+  if (d.hc_bf16 && kernels::qwen4exp::shapes_of(d) != &kernels::qwen4exp::kQwen4Moe)
+    throw std::invalid_argument(d.name + ": B70_HC_BF16=1 (the bf16 hyper-connection mixers) is built for "
+                                "Qwen4-35B-A3B's shapes only");
   std::vector<DevicePlan> out(p.devices);
   for (uint32_t dev = 0; dev < p.devices; ++dev) {
     DevicePlan& dp = out[dev];

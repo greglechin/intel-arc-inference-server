@@ -33,7 +33,8 @@
 //      hc_up_mix_q8, q4_hc_slab_i8 against rne(q x s); then the int8 mixer against the bf16 one (gemv_bf16 +
 //      q4_hc_up_mix) on the same random weights: max / mean relative error and cosine of down's output and of x;
 //      decode up-mix (the lists' forms: _B, one work-group a row; bf16 and int8, both shapes) at M 1..4
-//      against the twins per row, n_active M and M - 1
+//      against the twins per row, n_active M and M - 1; B70_HC_BF16=1's up slab (q4_hc_up_slab_bf16) against the
+//      bf16 weights it lays out
 //   9. q4_qsa _I4H (the engine's indexer): the prep's packed query heads and compressed keys, the score (one row at
 //      600 / 65536 blocks, the prefill form's 10 rows) bitwise against q4ref::qsa_*_i4; the selection agreement with
 //      the bf16 form's on synthetic inputs (three regimes, 2.4k / 4k / 32k / 128k positions, 8 rows) printed
@@ -614,6 +615,25 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       Diff ds;
       ds.all(d.read<uint16_t>(ob, size_t(HCN) * NS), want);
       report(sname + " (n0 0, ns 512: " + std::to_string(NS - N) + " zero columns)", ds);
+    }
+    // B70_HC_BF16=1's up slab (q4_hc_up_slab_bf16 in the set's _BF16 up GEMM) against the bf16 weights it copies: row
+    // k < LOW of slab column c the weight of column UP_COL(n0 + c), row LOW + k zero
+    const std::string gname = qk::pf_hc_up_gemm_variant(qk::kPfC, sh, true);
+    if (built(gname)) {
+      const uint32_t NS = 512, n0 = 1024;
+      const std::vector<uint16_t> rows = random_bf16(size_t(HCN) * LOW, -0.15f, 0.15f, 875);
+      l0::Mem wb = d.upload(bf16_tiles(rows, LOW, HCN)), ob = d.filled(size_t(2 * LOW) * NS * 2, 0xFFFFFFFFu);
+      l0::Module m(d.ctx, kernels::path(gname));
+      launch(d, m, "q4_hc_up_slab_bf16", 16, {NS / 16, 2 * LOW / 8, 1}, {wb, ob, n0, NS});
+      std::vector<uint16_t> want(size_t(2 * LOW) * NS, 0);
+      for (uint32_t k = 0; k < LOW; ++k)
+        for (uint32_t c = 0; c < NS; ++c) {
+          const uint32_t j = n0 + c, n = (j % 64) / 16 * D + j / 64 * 16 + j % 16;   // q4_hc.cl UP_COL
+          want[size_t(k) * NS + c] = rows[size_t(n) * LOW + k];
+        }
+      Diff ds;
+      ds.all(d.read<uint16_t>(ob, size_t(2 * LOW) * NS), want);
+      report(gname + " q4_hc_up_slab_bf16 (n0 1024, ns 512)", ds);
     }
   }
   // (e) the decode up-mix the lists bind (qk::hc_up_mix_variant: a work-group a row, grid (160, M)) at

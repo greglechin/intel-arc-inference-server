@@ -327,7 +327,9 @@ class Walk {
     else if (spec_.kind == ListKind::Verify)
       need = kq::verify_variants(d_, M_, int8, bf16s, lkind());
     else
-      need = kq::kv8_variants(kq::idx_bf16_variants(kq::draft_variants(int8, sh()), d_.idx_bf16), d_.kv8);
+      need = kq::kv8_variants(
+          kq::hc_bf16_variants(kq::idx_bf16_variants(kq::draft_variants(int8, sh()), d_.idx_bf16), d_.hc_bf16, sh()),
+          d_.kv8);
     if (df) need.push_back(kq::tap_mean_variant(sh(), kq::taps_at_read(sh()) ? 1 : 0));
     if (b_->pool)   // several requests: the paged twin of every binary that reads or writes the KV
       for (const std::string& v : kq::paged_twins(need, sh(), d_.idx_bf16)) need.push_back(v);
@@ -516,10 +518,16 @@ class Walk {
     combine(src_, true, reinterpret_cast<const float*>(at(block, o.norm)));
     src_ = HcSrc::None;
     hc_down(block, o);
-    l0::Kernel& k = kernel(kq::hc_up_mix_variant(M_, inject, true, sh()), "q4_hc_up_mix", kq::up_mix_wg(M_, sh()));
+    up_mix(at(block, o.up), inject);
+  }
+  // q4_hc_up_mix(ctrl, down_f32, up, xn, x, inj) -> x (and, with inject, inj): the int8 form, or under B70_HC_BF16=1
+  // the bf16 _B form (a work-group of kUpMixWg a row at every M).
+  void up_mix(const void* up, bool inject) {
+    l0::Kernel& k = kernel(kq::hc_up_mix_variant(M_, inject, !d_.hc_bf16, sh()), "q4_hc_up_mix",
+                           d_.hc_bf16 ? kq::kUpMixWg : kq::up_mix_wg(M_, sh()));
     k.arg_ptr(0, ctrl_);
     k.arg_ptr(1, b_->down_f32.ptr());
-    k.arg_ptr(2, at(block, o.up));
+    k.arg_ptr(2, up);
     k.arg_ptr(3, b_->xn.ptr());
     k.arg_ptr(4, b_->x.ptr());
     k.arg_ptr(5, b_->inj.ptr());
@@ -527,9 +535,13 @@ class Walk {
   }
 
   // A hyper-connection block's down||inject GEMV over xn -> down_f32: q4_hc_down_i8 over the int8 form -
-  // gemv_bf16's arguments and output, grid N / 16.
+  // gemv_bf16's arguments and output, grid N / 16; under B70_HC_BF16=1 gemv_bf16 itself over the bf16 tiles.
   void hc_down(const l0::Mem& block, const loader::Q4HcOffsets& o) {
     require(b_->down_f32.size() >= size_t(M_) * o.down_n * 4, "down_f32 is smaller than [M][N]");
+    if (d_.hc_bf16) {
+      bf16_linear(at(block, o.down), d_.hc_n(), o.down_n, b_->xn.ptr(), b_->down_f32.ptr(), b_->down_f32.size());
+      return;
+    }
     const uint32_t mr = kq::hc_down_i8_mr(M_);
     l0::Kernel& k = kernel(kq::hc_down_i8_variant(M_, o.down_n == d_.hc_down_rows(), false, sh(), mr), "q4_hc_down_i8",
                            kq::hc_down_i8_wg());
@@ -1312,16 +1324,7 @@ class Walk {
     require(src_ == (d_.dense() ? HcSrc::Slices : HcSrc::Y), "the final mixer follows an MLP block");
     combine(src_, true, reinterpret_cast<const float*>(at(mixer, o.norm)));
     hc_down(mixer, o);
-    {
-      l0::Kernel& k = kernel(kq::hc_up_mix_variant(M_, false, true, sh()), "q4_hc_up_mix", kq::up_mix_wg(M_, sh()));
-      k.arg_ptr(0, ctrl_);
-      k.arg_ptr(1, b_->down_f32.ptr());
-      k.arg_ptr(2, at(mixer, o.up));
-      k.arg_ptr(3, b_->xn.ptr());
-      k.arg_ptr(4, b_->x.ptr());
-      k.arg_ptr(5, b_->inj.ptr());
-      launch(k, d_.hidden / 16, M_);
-    }
+    up_mix(at(mixer, o.up), false);
     // tp's draft step: x is the step's normed row - the other card's half of the head reads it from here
     if (tp_ && spec_.kind == ListKind::Draft) step_.list.barrier_signal(tp_->draft_ready);
     if (lm) head_half(logits);

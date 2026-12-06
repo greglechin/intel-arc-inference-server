@@ -258,6 +258,9 @@ void validate(const Q4Placement& p, const Qwen4ExpDesc& d) {
   if (d.idx_bf16 && p.devices != 1)
     throw std::invalid_argument(d.name + ": B70_QSA_BF16=1 (the bf16 indexer) is built for one card; pp and tp are not "
                                 "- run on one card, or unset it");
+  if (d.hc_bf16 && p.devices != 1)
+    throw std::invalid_argument(d.name + ": B70_HC_BF16=1 (the bf16 hyper-connection mixers) is built for one card; pp "
+                                "and tp are not - run on one card, or unset it");
   if (p.tp) {
     if (p.devices != kQ4TpCards || p.split != d.layers)
       throw std::invalid_argument("Q4Placement: tensor parallel is two devices, each holding every layer");

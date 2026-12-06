@@ -24,7 +24,9 @@
 //   8. the MTP head's bf16 experts equal rtn_int4_g64 of the source, block for block;
 //   9. skip_layers_from(2) consumes layers 2..3, skip_prefix the tower and the head; 0 unconsumed;
 //  10. the derived bytes: every host layer = q4_layer_bytes field by field; the real descriptor's formulas
-//      (experts a layer, HC a layer, the final mixer, the int8 head, a GDN / QSA layer, the MTP head) printed.
+//      (experts a layer, HC a layer, the final mixer, the int8 head, a GDN / QSA layer, the MTP head) printed;
+//  11. B70_HC_BF16=1: a layer's two HC blocks and the final mixer the gemv_bf16 tiles of their rows, element for
+//      element, at q4_hc_offsets' bf16 sizes.
 #include <unistd.h>
 
 #include <cmath>
@@ -293,7 +295,7 @@ void check_one_plus_w(const uint8_t* dst, const uint16_t* w, uint32_t n) {
   const float* f = reinterpret_cast<const float*>(dst);
   for (uint32_t i = 0; i < n; ++i) CHECK(same_f32(f[i], 1.0f + common::bf16_to_f32(w[i])));
 }
-// One HC block against its source tensors.
+// One HC block against its source tensors (int8, or with d.hc_bf16 the bf16 tiles).
 void check_hc(const Qwen4ExpDesc& d, const std::vector<uint8_t>& blk, const Tensors& ts, const std::string& base, bool inject) {
   const loader::Q4HcOffsets o = loader::q4_hc_offsets(d, inject);
   CHECK_EQ(blk.size(), o.total);
@@ -306,6 +308,12 @@ void check_hc(const Qwen4ExpDesc& d, const std::vector<uint8_t>& blk, const Tens
     std::memcpy(rows.data() + size_t(d.hc_low) * HC, view<uint16_t>(ts, base + ".block_inject_weight.weight"),
                 size_t(d.hc) * HC * 2);
   const auto same = [&](const uint16_t* w, uint32_t K, uint32_t N, size_t off) {
+    if (d.hc_bf16) {   // B70_HC_BF16=1: the rows' gemv_bf16 tiles, element for element
+      const uint16_t* t = reinterpret_cast<const uint16_t*>(blk.data() + off);
+      for (uint32_t n = 0; n < N; ++n)
+        for (uint32_t k = 0; k < K; ++k) CHECK(tiled(t, K, k, n) == w[size_t(n) * K + k]);
+      return;
+    }
     std::vector<uint8_t> want(loader::q4_hc_i8_bytes(K, N));
     loader::quantise_int8_g32_tiled(w, K, N, reinterpret_cast<int8_t*>(want.data()),
                                     reinterpret_cast<uint16_t*>(want.data() + size_t(K) * N), 3);
@@ -313,7 +321,7 @@ void check_hc(const Qwen4ExpDesc& d, const std::vector<uint8_t>& blk, const Tens
   };
   same(rows.data(), HC, o.down_n, o.down);
   same(view<uint16_t>(ts, base + ".input_mix_weight_up.weight"), d.hc_low, HC, o.up);
-  CHECK_EQ(o.up, loader::q4_hc_i8_bytes(HC, o.down_n));
+  CHECK_EQ(o.up, d.hc_bf16 ? loader::q4_bf16_bytes(HC, o.down_n) : loader::q4_hc_i8_bytes(HC, o.down_n));
   check_one_plus_w(blk.data() + o.norm, view<uint16_t>(ts, base + ".hc_norm.weight"), HC);
 }
 
@@ -648,6 +656,17 @@ void check_form(const Q4Forms& want, bool mtp) {
         CHECK(tiled(reinterpret_cast<const uint16_t*>(fc.data() + fo.fc_hidden), H, k, 7) == fh[size_t(7) * H + k]);
       check_hc(d, ck.mtp_mixer(), ts, "mtp.hyper_connection_mixer", false);
       CHECK_EQ(loader::q4_mtp_bytes(d), want_b.total() + fo.total + loader::q4_final_mixer_bytes(d));
+    }
+    {   // B70_HC_BF16=1: a layer's two blocks and the final mixer as the bf16 tiles of the same rows
+      Qwen4ExpDesc hb = d;
+      hb.hc_bf16 = true;
+      loader::Q4Checkpoint bf(hb, set);
+      loader::Q4HostLayer h;
+      bf.repack_layer(0, h);
+      CHECK_EQ(h.bytes().total(), loader::q4_layer_bytes(hb, 0).total());
+      check_hc(hb, h.hc_attn, ts, Qwen4ExpDesc::layer_prefix(0) + "attn_hyper_connection", true);
+      check_hc(hb, h.hc_mlp, ts, Qwen4ExpDesc::layer_prefix(0) + "mlp_hyper_connection", true);
+      check_hc(hb, bf.final_mixer(), ts, d.prefix + "hyper_connection_mixer", false);
     }
     // 9. everything accounted for
     std::string names;

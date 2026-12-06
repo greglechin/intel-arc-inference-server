@@ -33,7 +33,8 @@
 // for step (torch's Vectorized<float>::exp; tests/kernels/eager_attn_ref.h's), so this file and tests/kernels/qwen4exp_ref.h
 // (hc_combine_norm, hc_up_mix) agree bit for bit.
 //
-// **the int8 form** (loader::Q4HcOffsets; the only form the lists bind): each
+// **the int8 form** (loader::Q4HcOffsets; the lists' form - B70_HC_BF16=1 binds the bf16 ones instead: gemv_bf16 for
+// the down, the up-mix's _B / _R without _Q8, the prompt pass's bf16 slab and q4_hc_up_slab_bf16): each
 // linear's weights are int8 tiles [N/16][K/16][16 k][16 n] (element (k, n) at (n / 16) x 16K + 16k + n % 16; n-major,
 // kept so: the output heads' k-major order, is not carried here - these kernels split a tile's K across
 // sub-groups over only 20-21 tiles (N 320 / 336), a shape the order was never measured on) and its
@@ -337,6 +338,23 @@ __kernel void q4_hc_up_slab_i8(__global const uchar* restrict w, __global ushort
     o[(size_t)i * ns] = lo ? rne_bf16(v - bf16f(hi)) : hi;
   }
 }
+#ifdef UP_W_BF16
+// _BF16 (B70_HC_BF16=1: the mixers' bf16 tiles, model::Qwen4ExpDesc::hc_bf16) q4_hc_up_slab_bf16(w, out, n0, ns), the
+// int8 slab's arguments and grid: w the up linear's bf16 tiles {K LOW, N HCN} (gemv_bf16's layout,
+// common::repack_bf16_tiled) -> the same [640][ns] slab in the UP_COL order, row k < LOW the weight itself (hi), row
+// LOW + k zero (lo: a bf16 weight has nothing below hi), so the GEMM's K 640 sums are the weights' over the 320
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__kernel void q4_hc_up_slab_bf16(__global const ushort* restrict w, __global ushort* restrict out, const uint n0,
+                                 const uint ns) {
+  const uint lane = get_local_id(0);
+  const uint t = get_group_id(0);
+  const uint k8 = get_group_id(1);   // 8 rows of the 640
+  const uint n = UP_COL(n0 + t * 16 + lane);
+  __global ushort* restrict o = out + (size_t)(k8 * 8) * ns + t * 16 + lane;
+  __global const ushort* restrict tile = w + ((size_t)(n / 16) * (LOW / 8) + k8 % (LOW / 8)) * 128 + n % 16;
+  for (uint i = 0; i < 8; ++i) o[(size_t)i * ns] = k8 >= LOW / 8 ? (ushort)0 : tile[i * 16];
+}
+#endif
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void q4_hc_up_fin(__global const uint* restrict ctrl, __global const float* restrict sums,
                            __global const ushort* restrict xn, __global ushort* restrict x) {

@@ -3759,6 +3759,16 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
         q4_set_test_kernel(q4_hc_up_mix_M1_B${_h} SOURCE ${Q4_CL}/q4_hc.cl
                            DEFINES ${_c} M=1 ${_hd} UP_DOWN=${LOW} UP_INJECT=0 UP_BLK=1)
       endif()
+      # B70_HC_BF16=1 (kernels::qwen4exp::hc_bf16_variants; Qwen4-35B-A3B's set): the up-mix over the bf16 tiles (the
+      # _B form above at every row count) and both downs as gemv_bf16 at {4 x hidden, the rows}
+      if(Q4_SET STREQUAL "q4m")
+        q4_set_kernel(q4_hc_up_mix_M${MM}_I_B${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                      DEFINES ${_c} M=${MM} ${_hd} UP_DOWN=${_dr} UP_INJECT=1 UP_BLK=1)
+        q4_set_kernel(q4_hc_up_mix_M${MM}_B${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                      DEFINES ${_c} M=${MM} ${_hd} UP_DOWN=${LOW} UP_INJECT=0 UP_BLK=1)
+        q4_set_bf16(${MM} ${_hcn} ${_dr})
+        q4_set_bf16(${MM} ${_hcn} ${LOW})
+      endif()
     endif()
     # the int4 dense rows at one row (gemv; M >= 2 binds gemm_sm, the small-M block's rows) and the bf16 GEMVs
     if(MM EQUAL 1)
@@ -3999,6 +4009,12 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       q4_set_kernel(q4_hc_up_mix_M${C}_I_D512_R4C64_Q8${_h} SOURCE ${Q4_CL}/q4_hc.cl
                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
       q4_set_kernel(q4_hc_up_gemm_M${C}_D512${_h} SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_GEMM=512)
+      if(Q4_SET STREQUAL "q4m")   # B70_HC_BF16=1's: the up-mix _R and the up GEMM's slab over the bf16 tiles
+        q4_set_kernel(q4_hc_up_mix_M${C}_I_D512_R4C64${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                      DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64)
+        q4_set_kernel(q4_hc_up_gemm_M${C}_D512_BF16${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                      DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_GEMM=512 UP_W_BF16=1)
+      endif()
       q4_set_kernel(q4_mtp_M${C}_SINGLE_PF${_h} SOURCE ${Q4_CL}/q4_mtp.cl
                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} MTP_NORM_SINGLE=1 MTP_PF=1)
     endif()
@@ -4029,6 +4045,10 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
   endforeach()
   if(NOT _h STREQUAL "")
     q4_set_kernel(q4_hc_slab_i8_N${_dr}${_h} SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} ${_hd} HC_SLAB_I8=${_dr})
+    if(Q4_SET STREQUAL "q4m")   # B70_HC_BF16=1's down||inject slab: the bf16 tiles' (prefill/slab_bf16.cl)
+      q4_set_kernel(q4_pf_bf16_slab_K${_hcn}_N${_dr} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/slab_bf16.cl
+                    DEFINES K=${_hcn} N=${_dr})
+    endif()
     # pf_gemm with the up-mix fin in its epilogue at the set's hidden (prefill/CMakeLists.txt's pf_gemm_T0_HCFIN[_R])
     q4_set_kernel(pf_gemm_T0_HCFIN${_h} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_gemm.cl
                   DEFINES TRANSB=0 HC_FIN=${HIDDEN} HC_SIG=1 WG_M=128 OPTIONS -cl-intel-256-GRF-per-thread)

@@ -161,6 +161,10 @@ struct Qwen4ExpDesc {
   // Hadamard (q4_qsa.cl QSA_I4H, a 72 B key slot); true = bf16 queries and keys (the source's form without QSA_I4H,
   // a 256 B key slot). One card only (validate refuses two devices).
   bool idx_bf16 = false;
+  // Not the checkpoint's either: the hyper-connection mixers' weights (B70_HC_BF16=1 at load): false = int8 with fp16
+  // scales a 32 k (loader::quantise_int8_g32_tiled); true = the checkpoint's bf16 as gemv_bf16 tiles
+  // (loader::q4_hc_offsets). One card only (validate refuses two devices).
+  bool hc_bf16 = false;
   // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until sweep - copied from Qwen3.8's measured map
   // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1

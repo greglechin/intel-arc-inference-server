@@ -507,12 +507,13 @@ class Walk {
       ~Rows() { r = was; }
     } rows_back{rows_, rows_};
     if (rsplit_) rows_ = mine_;
+    // (B70_HC_BF16=1: the bf16 tiles' slab, kol_pf_bf16_slab)
     slabs(false, at(block, o.down), nullptr, d_.hc_n(), o.down_n, s_.xn.ptr(), s_.down_f32.ptr(), kq::kPfHcDownLd,
-          false, true);
+          false, !d_.hc_bf16);
     if (gemm) {
       require(s_.h.size() >= size_t(R_) * 2 * d_.hc_low * 2 && s_.xg.size() >= size_t(R_) * d_.hc_n() * 4,
               "the prefill scratch does not hold the up-mix's activations (h) and sums (xg)");
-      const std::string v = kq::pf_hc_up_gemm_variant(R_, sh());
+      const std::string v = kq::pf_hc_up_gemm_variant(R_, sh(), d_.hc_bf16);
       launch(kc_(v, "q4_hc_up_act"), rows_, 1, 1,
              {PtrArg(ctrl()), PtrArg(s_.down_f32.ptr()), PtrArg(s_.h.ptr()), PtrArg(injo_())});
       prefill::profile_wait(cx_, Phase::kNorm);
@@ -523,19 +524,22 @@ class Walk {
         return;
       }
       slabs(false, at(block, o.up), nullptr, 2 * d_.hc_low, d_.hc_n(), s_.h.ptr(), s_.xg.ptr(), d_.hc_n(), false, false,
-            &kc_(v, "q4_hc_up_slab_i8"));
+            &kc_(v, up_slab()));
       launch(kc_(v, "q4_hc_up_fin"), d_.hidden / 64, rows_, 1,
              {PtrArg(ctrl()), PtrArg(s_.xg.ptr()), PtrArg(s_.xn.ptr()), PtrArg(xo_())});
       prefill::profile_wait(cx_, Phase::kNorm);
       return;
     }
-    launch(kc_(kq::pf_hc_up_mix_variant(R_, true, sh()), "q4_hc_up_mix"), d_.hidden / kq::kPfHcUpCols,
+    launch(kc_(kq::pf_hc_up_mix_variant(R_, !d_.hc_bf16, sh()), "q4_hc_up_mix"), d_.hidden / kq::kPfHcUpCols,
            (rows_ + kq::kPfHcUpRows - 1) / kq::kPfHcUpRows, 1,
            {PtrArg(ctrl()), PtrArg(s_.down_f32.ptr()), PtrArg(at(block, o.up)), PtrArg(s_.xn.ptr()), PtrArg(xo_()),
             PtrArg(injo_())});
     prefill::profile_wait(cx_, Phase::kNorm);
   }
 
+  // the up linear's slab kernel in the up GEMM's binary: over its int8 tiles, or (B70_HC_BF16=1, the _BF16 build) its
+  // bf16 ones - the same slab, its lo rows zero
+  const char* up_slab() const { return d_.hc_bf16 ? "q4_hc_up_slab_bf16" : "q4_hc_up_slab_i8"; }
   // The up linear in one slab (K 640 x 10240 bf16, 13 MB: one launch each, the GEMM's work-groups a full wave and more
   // where 1024-column slabs gave ten launches of 1-2 waves): its hi||lo slab (q4_hc_up_slab_i8, the UP_COL order), then
   // pf_gemm_T0_HCFIN over the activations in h - x from xn, the gate from the part's table (hc_sig).
@@ -543,7 +547,7 @@ class Walk {
     const uint32_t K = 2 * d_.hc_low, N = d_.hc_n();
     require(s_.slab.size() >= size_t(K) * N * 2, "the slab buffer does not hold the whole up linear");
     const uint32_t M = pf_pad256(rows_);
-    launch(kc_(v, "q4_hc_up_slab_i8"), N / 16, K / 8, 1,
+    launch(kc_(v, up_slab()), N / 16, K / 8, 1,
            {PtrArg(up), PtrArg(s_.slab.ptr()), arg_val(uint32_t(0)), arg_val(N)});
     prefill::profile_wait(cx_, Phase::kSlabDequant);
     const uint64_t z = 0;
@@ -1481,11 +1485,17 @@ void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array
 bool tp_rsplit_rows(uint32_t C) { return C >= 1024 && C % 512 == 0; }
 
 namespace {
-// The final mixer's down GEMV over the last row's xn -> b.down_f32 (M 1): q4_hc_down_i8 over the int8 form (at the
-// model's shape set `sh`: b's descriptor is a tp card's under tp).
+// The final mixer's down GEMV over the last row's xn -> b.down_f32 (M 1): q4_hc_down_i8 over the int8 form, gemv_bf16
+// over the bf16 one (B70_HC_BF16=1) - at the model's descriptor `d` (b's is a tp card's under tp).
 void final_mixer_down(prefill::Context& cx, prefill::KernelCache& kc, const l0::Mem& mixer,
-                      const loader::Q4HcOffsets& o, Qwen4ExpBuffers& b, const kq::Q4Shapes& sh) {
-  cx.launch(kc(kq::hc_down_i8_variant(1, false, false, sh), "q4_hc_down_i8"), o.down_n / 16, 1, 1,
+                      const loader::Q4HcOffsets& o, Qwen4ExpBuffers& b, const model::Qwen4ExpDesc& d) {
+  if (d.hc_bf16) {
+    const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(o.down_n);
+    cx.launch(kc(kernels::gemv_bf16_variant(1, d.hc_n(), o.down_n, t), "gemv_bf16"), o.down_n / t.cols, 1, 1,
+              {PtrArg(at(mixer, o.down)), PtrArg(b.xn.ptr()), PtrArg(b.down_f32.ptr())});
+    return;
+  }
+  cx.launch(kc(kq::hc_down_i8_variant(1, false, false, kq::shapes(d)), "q4_hc_down_i8"), o.down_n / 16, 1, 1,
             {PtrArg(at(mixer, o.down)), PtrArg(b.xn.ptr()), PtrArg(b.down_f32.ptr())});
 }
 }  // namespace
@@ -1523,8 +1533,8 @@ void prefill_head(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefil
                PtrArg(row_of(s.y, own ? own->y : nullptr, size_t(d.hidden) * 2)),
                PtrArg(row_of(s.inj, own ? own->inj : nullptr, size_t(d.hc) * 4)),
                PtrArg(at(*part.final_mixer, o.norm)), PtrArg(b.xn.ptr())});
-  final_mixer_down(cx, kc, *part.final_mixer, o, b, sh);
-  cx.launch(kc(kq::hc_up_mix_variant(1, false, true, sh), "q4_hc_up_mix"), d.hidden / 16, 1, 1,
+  final_mixer_down(cx, kc, *part.final_mixer, o, b, d);
+  cx.launch(kc(kq::hc_up_mix_variant(1, false, !d.hc_bf16, sh), "q4_hc_up_mix"), d.hidden / 16, 1, 1,
             {PtrArg(b.control.ptr()), PtrArg(b.down_f32.ptr()), PtrArg(at(*part.final_mixer, o.up)), PtrArg(b.xn.ptr()),
              PtrArg(b.x.ptr()), PtrArg(b.inj.ptr())});
   const loader::DeviceWeight& lm = *part.lm_head;
@@ -1572,7 +1582,7 @@ void prefill_head_tp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPre
              PtrArg(static_cast<const uint8_t*>(inj ? inj : s.inj.ptr()) + size_t(last_row) * d.hc * 4),
              PtrArg(at(*part.final_mixer, o.norm)), PtrArg(b.xn.ptr())});
   }
-  final_mixer_down(cx, kc, *part.final_mixer, o, b, kq::shapes(d));
+  final_mixer_down(cx, kc, *part.final_mixer, o, b, d);
   cx.launch(kc(kq::hc_up_mix_variant(1, false, true, kq::shapes(d)), "q4_hc_up_mix"), d.hidden / 16, 1, 1,
             {PtrArg(b.control.ptr()), PtrArg(b.down_f32.ptr()), PtrArg(at(*part.final_mixer, o.up)), PtrArg(b.xn.ptr()),
              PtrArg(b.x.ptr()), PtrArg(b.inj.ptr())});

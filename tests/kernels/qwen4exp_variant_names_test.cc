@@ -28,18 +28,23 @@ namespace {
 namespace kq = kernels::qwen4exp;
 
 // Every name the set's one-card lists bind: bf16 KV, and a MoE set's int8 KV (--kv-cache int8) as well; a MoE set's
-// rows list's MoE; at the 4 x 128 indexer (q4m) the bf16 indexer's (B70_QSA_BF16=1) too.
+// rows list's MoE; at the 4 x 128 indexer (q4m) the bf16 indexer's (B70_QSA_BF16=1) too, and q4m's bf16
+// hyper-connection mixers' (B70_HC_BF16=1), alone and with it.
 std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d);
 std::set<std::string> set_bound(const model::Qwen4ExpDesc& d) {
   std::set<std::string> b;
   for (const bool idx_bf16 : {false, true}) {
     if (idx_bf16 && !kq::qsa_tag(kq::shapes(d)).empty()) continue;
-    for (const bool kv8 : {false, true}) {
-      if (kv8 && d.dense()) continue;
-      model::Qwen4ExpDesc k = d;
-      k.kv8 = kv8;
-      k.idx_bf16 = idx_bf16;
-      for (const std::string& v : set_bound_kv(k)) b.insert(v);
+    for (const bool hc_bf16 : {false, true}) {
+      if (hc_bf16 && &kq::shapes(d) != &kq::kQwen4Moe) continue;
+      for (const bool kv8 : {false, true}) {
+        if (kv8 && d.dense()) continue;
+        model::Qwen4ExpDesc k = d;
+        k.kv8 = kv8;
+        k.idx_bf16 = idx_bf16;
+        k.hc_bf16 = hc_bf16;
+        for (const std::string& v : set_bound_kv(k)) b.insert(v);
+      }
     }
   }
   return b;
@@ -55,10 +60,13 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
       add(kq::wide_variants(d, int8, ple_bf16));
       if (!d.dense())   // a MoE set's 8-row lists (a DFlash drafter's verify, with the head's KV pass for its check)
         for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) add(kq::wide_variants(d, int8, ple_bf16, M));
-      add(kq::kv8_variants(kq::idx_bf16_variants(kq::draft_variants(int8, sh), d.idx_bf16), d.kv8));
+      const auto bf16_forms = [&](const std::vector<std::string>& v) {
+        return kq::kv8_variants(kq::hc_bf16_variants(kq::idx_bf16_variants(v, d.idx_bf16), d.hc_bf16, sh), d.kv8);
+      };
+      add(bf16_forms(kq::draft_variants(int8, sh)));
       for (unsigned C : {kq::kPfC, kq::kPfCWide}) {
         add(kq::kv8_variants(kq::prefill_variants(d, ple_bf16, C), d.kv8));
-        add(kq::kv8_variants(kq::idx_bf16_variants(kq::mtp_prefill_variants(C, sh), d.idx_bf16), d.kv8));
+        add(bf16_forms(kq::mtp_prefill_variants(C, sh)));
         if (d.has_ple()) b.insert(kq::pf_ple_gather_variant(true, C, true, sh));   // --n-gram-location ssd
       }
     }
@@ -260,6 +268,35 @@ int main(int argc, char** argv) {
     CHECK(b[0] == kq::qsa_variant(2, true, kq::kQwen4Moe) && b[1] == kq::pf_qsa_variant(kq::kPfCWide, true) &&
           b[2] == kq::wide_qsa_variant(8, kq::kQwen4Moe, true) && b[3] == "q4_qsa_M16_T512_W1024_PF_LD640" &&
           b[4] == "q4_qsa_M1_T512_W1024_PG2048" && b[5] == v[5]);
+  }
+  // B70_HC_BF16=1's names at q4m: the downs gemv_bf16 at {8192, the rows} (the 4-row form's row split too), the up-mix
+  // without _Q8, the prompt pass's bf16 slab and _BF16 up GEMM; every other name and the lists with it off unchanged.
+  {
+    const kq::Q4Shapes& q = kq::kQwen4Moe;
+    const std::vector<std::string> v = {
+        kq::hc_down_variant(true, q), kq::hc_down_i8_variant(4, false, false, q, kq::hc_down_i8_mr(4)),
+        kq::hc_down_i8_variant(16, true, false, q, kq::hc_down_i8_mr(16)), kq::hc_up_mix_variant(3, true, true, q),
+        kq::pf_hc_up_mix_variant(kq::kPfCWide, true, q), kq::pf_hc_slab_variant(q),
+        kq::pf_hc_up_gemm_variant(kq::kPfC, q), kq::hc_combine_norm_variant(1, kq::HcSrc::Y, 0, true, q)};
+    CHECK(kq::hc_bf16_variants(v, false, q) == v);
+    const std::vector<std::string> b = kq::hc_bf16_variants(v, true, q);
+    CHECK(b[0] == "gemv_bf16_M1_K8192_N272_C16_S16" && b[1] == "gemv_bf16_M4_K8192_N256_C16_S16" &&
+          b[2] == "gemv_bf16_M16_K8192_N272_C16_S16" && b[3] == kq::hc_up_mix_variant(3, true, false, q) &&
+          b[3] == "q4_hc_up_mix_M3_I_B_D2048L256" && b[4] == kq::pf_hc_up_mix_variant(kq::kPfCWide, false, q) &&
+          b[5] == "q4_pf_bf16_slab_K8192_N272" && b[6] == "q4_hc_up_gemm_M2048_D512_BF16_D2048L256" && b[7] == v[7]);
+    model::Qwen4ExpDesc m = set_desc(q), mb = m;
+    mb.hc_bf16 = true;
+    for (const bool hc8 : {true, false}) {   // a list with the switch: no int8 mixer binary left
+      const model::Qwen4ExpDesc& x = hc8 ? m : mb;
+      size_t i8 = 0;
+      for (const std::vector<std::string>& l :
+           {kq::decode_variants(x, true, false), kq::verify_variants(x, 2, true, true),
+            kq::wide_variants(x, true, true, 8), kq::prefill_variants(x, true)})
+        for (const std::string& n : l)
+          i8 += n.rfind("q4_hc_down_i8", 0) == 0 || n.find("_Q8") != std::string::npos ||
+                n == kq::pf_hc_slab_variant(q);
+      CHECK(hc8 ? i8 > 0 : i8 == 0);
+    }
   }
   // The GDN gated head by the set's output gate: Flash-Next's sigmoid builds (_SIG), a silu set Qwen3.8's.
   {

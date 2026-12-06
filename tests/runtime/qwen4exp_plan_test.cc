@@ -56,6 +56,9 @@
 //   17. B70_QSA_BF16=1 (the bf16 indexer, Qwen4-35B-A3B on one card): a key block 256 B, the plan and a prefix
 //       snapshot exactly the keys' bytes larger (printed at 262144), every pass, KV form, 1 / 2 / 4 requests and the
 //       MTP head or the DFlash drafter at 65536 and the longest auto plan and fit; pp, tp and Flash-Next refused.
+//   18. B70_HC_BF16=1 (the bf16 hyper-connection mixers, Qwen4-35B-A3B on one card): the plan exactly the bf16 tiles'
+//       bytes larger (printed at 262144), the KV unchanged; alone and with B70_QSA_BF16=1 the configurations of 17
+//       plan and fit; pp, tp and Flash-Next refused.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -64,6 +67,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -1372,6 +1376,57 @@ int main(int argc, char** argv) {
           }
     std::printf("Qwen4-35B-A3B with its DFlash 2 drafter: %zu configurations (one card, pp, tp; l0 / l0-int8; kv bf16 / "
                 "int8; 1, 2, 4 and 8 requests; 65536 and the longest auto) planned and fit\n", df_cases);
+    // A switch's descriptor `sw_d` (named `sw`) on one card x l0 / l0-int8 x kv bf16 / int8 x 1, 2, 4 requests x the
+    // MTP head / the DFlash drafter, at 65536 and the longest auto keeps an expert cache at: the plan builds and fits
+    // with the tier (the pool's KV counted with several requests). Returns the configurations and the longest.
+    const auto switch_cases = [&](const Qwen4ExpDesc& sw_d, const char* sw) {
+      size_t cases = 0;
+      uint32_t widest = 0;
+      for (const bool dflash : {false, true})
+        for (const bool pf_int8 : {false, true})
+          for (const bool kv8 : {false, true})
+            for (const uint32_t n : {1u, 2u, 4u}) {
+              Qwen4ExpDesc d = sw_d;
+              d.pf_int8 = pf_int8;
+              d.kv8 = kv8;
+              d.seqs = n;
+              const model::DFlashDesc* df = dflash ? &qd : nullptr;
+              const auto budget = [&](uint32_t len) {
+                return rq::expert_budget(d, Q4Placement::one(d), len, true, !dflash, true, caps, kReserve, rq::kPfC, df,
+                                         i8);
+              };
+              uint32_t longest = 65536;
+              for (uint32_t len = 131072; len <= d.trained_max_len; len *= 2) {
+                try {
+                  if (budget(len).cache[0] == 0) break;
+                } catch (const std::exception&) {
+                  break;
+                }
+                longest = len;
+              }
+              widest = std::max(widest, longest);
+              for (const uint32_t len : {65536u, longest}) {
+                const std::string what =
+                    std::format("Qwen4-35B-A3B, {}, {} request(s), {}, kv {}, {} at {}", sw, n,
+                                pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", dflash ? "DFlash" : "MTP", len);
+                try {
+                  std::vector<rq::DevicePlan> pd =
+                      rq::plan(d, Q4Placement::one(d), len, true, !dflash, false, true, rq::kPfC, df, i8);
+                  if (n > 1) {
+                    const rq::PoolSizes ps = rq::pool_sizes(d, Q4Placement::one(d), 0, len, dflash ? nullptr : &d);
+                    CHECK(pd[0].kv >= ps.kv + ps.idx_keys + (dflash ? 0 : ps.mtp_kv));
+                  }
+                  rq::apply_tier(pd, d, rq::fill_tier(d, budget(len), nullptr));
+                  CHECK(rq::fits(pd, caps, kReserve));
+                  ++cases;
+                } catch (const std::exception& e) {
+                  std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
+                  CHECK(false);
+                }
+              }
+            }
+      return std::pair{cases, widest};
+    };
     // --- 17. B70_QSA_BF16=1 (Qwen4ExpDesc::idx_bf16: the bf16 indexer, Qwen4-35B-A3B on one card): a key block is
     // 256 B, the plan's kv and a prefix snapshot grow by exactly the keys' bytes; one card x l0 / l0-int8 x kv bf16 /
     // int8 x 1, 2, 4 requests x the MTP head / the DFlash drafter, at 65536 and the longest auto keeps an expert cache
@@ -1402,54 +1457,52 @@ int main(int argc, char** argv) {
       fn_bf.idx_bf16 = true;
       throws_naming("Qwen4-35B-A3B's shapes only",
                     [&] { rq::plan(fn_bf, Q4Placement::one(fn_bf), 65536, true, true); });
-      size_t bf_cases = 0;
-      uint32_t bf_longest = 0;
-      for (const bool dflash : {false, true})
-        for (const bool pf_int8 : {false, true})
-          for (const bool kv8 : {false, true})
-            for (const uint32_t n : {1u, 2u, 4u}) {
-              Qwen4ExpDesc d = bf;
-              d.pf_int8 = pf_int8;
-              d.kv8 = kv8;
-              d.seqs = n;
-              const model::DFlashDesc* df = dflash ? &qd : nullptr;
-              const auto budget = [&](uint32_t len) {
-                return rq::expert_budget(d, Q4Placement::one(d), len, true, !dflash, true, caps, kReserve, rq::kPfC, df,
-                                         i8);
-              };
-              uint32_t longest = 65536;
-              for (uint32_t len = 131072; len <= d.trained_max_len; len *= 2) {
-                try {
-                  if (budget(len).cache[0] == 0) break;
-                } catch (const std::exception&) {
-                  break;
-                }
-                longest = len;
-              }
-              bf_longest = std::max(bf_longest, longest);
-              for (const uint32_t len : {65536u, longest}) {
-                const std::string what =
-                    std::format("Qwen4-35B-A3B, B70_QSA_BF16=1, {} request(s), {}, kv {}, {} at {}", n,
-                                pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", dflash ? "DFlash" : "MTP", len);
-                try {
-                  std::vector<rq::DevicePlan> pd =
-                      rq::plan(d, Q4Placement::one(d), len, true, !dflash, false, true, rq::kPfC, df, i8);
-                  if (n > 1) {
-                    const rq::PoolSizes ps = rq::pool_sizes(d, Q4Placement::one(d), 0, len, dflash ? nullptr : &d);
-                    CHECK(pd[0].kv >= ps.kv + ps.idx_keys + (dflash ? 0 : ps.mtp_kv));
-                  }
-                  rq::apply_tier(pd, d, rq::fill_tier(d, budget(len), nullptr));
-                  CHECK(rq::fits(pd, caps, kReserve));
-                  ++bf_cases;
-                } catch (const std::exception& e) {
-                  std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
-                  CHECK(false);
-                }
-              }
-            }
+      const auto [bf_cases, bf_longest] = switch_cases(bf, "B70_QSA_BF16=1");
       std::printf("B70_QSA_BF16: %zu Qwen4-35B-A3B configurations (one card; l0 / l0-int8; kv bf16 / int8; 1, 2 and 4 "
                   "requests; MTP and DFlash; 65536 and the longest auto, up to %u) planned and fit; pp, tp and "
                   "Flash-Next refused\n", bf_cases, bf_longest);
+    }
+    // --- 18. B70_HC_BF16=1 (Qwen4ExpDesc::hc_bf16: the hyper-connection mixers' bf16 weights, Qwen4-35B-A3B on one
+    // card), alone and with B70_QSA_BF16=1: a gated residual's block and a final mixer are the bf16 tiles' bytes, the
+    // plan's weights grow by exactly theirs (two blocks a layer and the final mixer; with the MTP head its two and its
+    // mixer), the KV and a prefix snapshot do not; 17's configurations plan and fit; pp, tp and Flash-Next refused
+    {
+      Qwen4ExpDesc hb = m;
+      hb.hc_bf16 = true;
+      const size_t blk = loader::q4_hc_offsets(hb, true).total, blk8 = loader::q4_hc_offsets(m, true).total;
+      const size_t fin = loader::q4_hc_offsets(hb, false).total, fin8 = loader::q4_hc_offsets(m, false).total;
+      CHECK_EQ(blk, size_t(m.hc_n()) * (m.hc_down_rows() + m.hc_low) * 2 + size_t(m.hc_n()) * 4);
+      CHECK_EQ(fin, size_t(m.hc_n()) * (2 * m.hc_low) * 2 + size_t(m.hc_n()) * 4);
+      const uint32_t L = 262144;
+      for (const bool mtp : {false, true}) {
+        const auto at = [&](const Qwen4ExpDesc& d) {
+          return rq::plan(d, Q4Placement::one(d), L, true, mtp, false, true, rq::kPfC, mtp ? nullptr : &qd, i8)[0];
+        };
+        const rq::DevicePlan p0 = at(m), p1 = at(hb);
+        const size_t grow = (2 * m.layers + (mtp ? 2 : 0)) * (blk - blk8) + (mtp ? 2 : 1) * (fin - fin8);
+        CHECK_EQ(p1.weights - p0.weights, grow);
+        CHECK_EQ(p1.kv, p0.kv);
+        CHECK_EQ(p1.total() - p0.total(), grow);
+        std::printf("B70_HC_BF16: a gated residual's block %zu B (int8: %zu), a final mixer %zu B (int8: %zu); at %u "
+                    "positions on one card with the %s the plan's weights %zu -> %zu B (+%zu B), total %zu -> %zu B\n",
+                    blk, blk8, fin, fin8, L, mtp ? "MTP head" : "drafter", p0.weights, p1.weights, grow, p0.total(),
+                    p1.total());
+      }
+      CHECK_EQ(rq::kv_snapshot_bytes(hb, 0, L, false), rq::kv_snapshot_bytes(m, 0, L, false));
+      throws_naming("B70_HC_BF16=1", [&] { rq::plan(hb, Q4Placement::two(hb, hb.layers / 2), 65536, true, true); });
+      throws_naming("B70_HC_BF16=1",
+                    [&] { rq::tp_plan(hb, Q4Placement::tp2(hb, model::Q4TpEnds::Split), 65536, true, true); });
+      Qwen4ExpDesc fn_hb = ours;
+      fn_hb.hc_bf16 = true;
+      throws_naming("B70_HC_BF16=1", [&] { rq::plan(fn_hb, Q4Placement::one(fn_hb), 65536, true, true); });
+      Qwen4ExpDesc both = hb;
+      both.idx_bf16 = true;
+      for (const auto& [sd, sw] : {std::pair{hb, "B70_HC_BF16=1"}, std::pair{both, "B70_HC_BF16=1 B70_QSA_BF16=1"}}) {
+        const auto [cases, longest] = switch_cases(sd, sw);
+        std::printf("%s: %zu Qwen4-35B-A3B configurations (one card; l0 / l0-int8; kv bf16 / int8; 1, 2 and 4 "
+                    "requests; MTP and DFlash; 65536 and the longest auto, up to %u) planned and fit\n",
+                    sw, cases, longest);
+      }
     }
   }
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card, %u on two; the host PLE table "

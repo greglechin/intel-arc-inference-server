@@ -222,7 +222,8 @@ inline std::string hc_combine_norm_variant(unsigned M, HcSrc src, unsigned S, bo
   return (norm ? v : v + "_NN") + hc_tag(sh);
 }
 // "q4_hc_up_mix_M1_I_Q8_B" (a gated residual: 320 + 4 inject rows) | "q4_hc_up_mix_M1_Q8_B" (the final mixer) over the
-// int8 up tiles (`hc8` false: "_B" over bf16 tiles, qwen4exp_kernels_test's comparison form). _B
+// int8 up tiles (`hc8` false: "_B" over bf16 tiles, qwen4exp_kernels_test's comparison form and the lists' under
+// B70_HC_BF16=1, a work-group of kUpMixWg at every M). _B
 // the weights by sub-group block reads, one work-group a row at every M. Grid (hidden / 16, M).
 inline std::string hc_up_mix_variant(unsigned M, bool inject, bool hc8 = true, const Q4Shapes& sh = kFlashNext) {
   return "q4_hc_up_mix" + m_(M) + (inject ? "_I" : "") + (hc8 ? "_Q8_B" : "_B") + hc_tag(sh);
@@ -533,6 +534,12 @@ inline std::vector<std::string> dense_head_variants(const Q4Shapes& sh) {
   return {gemv_bf16_variant(1, sh.hidden, 2 * sh.dense, gemv_bf16_tiling(2 * sh.dense)), dense_silu_variant(1, sh.dense, 1),
           gemv_bf16_variant(1, sh.dense, sh.hidden, gemv_bf16_tiling(sh.hidden))};
 }
+// B70_HC_BF16=1 (model::Qwen4ExpDesc::hc_bf16, Qwen4-35B-A3B on one card): every hyper-connection binary of a list
+// over the mixers' bf16 tiles - each q4_hc_down_i8 (the down||inject and the final mixer's down) as gemv_bf16 at {4 x
+// hidden, its rows} (its arguments and [M][N] output), each q4_hc_up_mix without _Q8 (the _B form, the head pass's
+// _R4C64), the prompt pass's down slab as the bf16 slab (pf_bf16_slab_variant) and its up GEMM's _BF16 build
+// (q4_hc_up_slab_bf16); v as it is when `bf16` is false.
+inline std::vector<std::string> hc_bf16_variants(std::vector<std::string> v, bool bf16, const Q4Shapes& sh);
 // The descriptor's forms (int4 dense and shared: loader::q4_forms refuses any other) at its shape set. `two_cards` binds
 // nothing new (the materialising _Y_NN is every list's: the PLE prologue).
 inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bool int8_head, bool two_cards,
@@ -541,7 +548,7 @@ inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bo
   std::vector<std::string> v = decode_variants(int8_head, ple_bf16_scale, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, 1, LinearKind::Gemv, shapes(d))) v.push_back(n);
-  return kv8_variants(idx_bf16_variants(v, d.idx_bf16), d.kv8);
+  return kv8_variants(hc_bf16_variants(idx_bf16_variants(v, d.idx_bf16), d.hc_bf16, shapes(d)), d.kv8);
 }
 
 // =================================================================================================================
@@ -629,9 +636,27 @@ inline std::string pf_hc_up_mix_variant(unsigned C = kPfC, bool hc8 = true, cons
          std::to_string(kPfHcUpCols) + (hc8 ? "_Q8" : "") + hc_tag(sh);
 }
 // "q4_hc_up_gemm_M2048_D512": the chunk walk's up-mix on the matrix engine (q4_hc.cl UP_GEMM: q4_hc_up_act,
-// q4_hc_up_slab_i8, q4_hc_up_fin around pf_gemm); the head's pass keeps pf_hc_up_mix_variant
-inline std::string pf_hc_up_gemm_variant(unsigned C = kPfC, const Q4Shapes& sh = kFlashNext) {
-  return "q4_hc_up_gemm" + m_(C) + "_D" + std::to_string(kPfHcDownLd) + hc_tag(sh);
+// q4_hc_up_slab_i8, q4_hc_up_fin around pf_gemm); the head's pass keeps pf_hc_up_mix_variant. `bf16` (B70_HC_BF16=1):
+// the _BF16 build, q4_hc_up_slab_bf16 beside them over the up linear's bf16 tiles
+inline std::string pf_hc_up_gemm_variant(unsigned C = kPfC, const Q4Shapes& sh = kFlashNext, bool bf16 = false) {
+  return "q4_hc_up_gemm" + m_(C) + "_D" + std::to_string(kPfHcDownLd) + (bf16 ? "_BF16" : "") + hc_tag(sh);
+}
+inline std::vector<std::string> hc_bf16_variants(std::vector<std::string> v, bool bf16, const Q4Shapes& sh) {
+  if (!bf16) return v;
+  const std::string down = "q4_hc_down_i8_M", gemm = "q4_hc_up_gemm_M";
+  for (std::string& n : v)
+    if (n.rfind(down, 0) == 0) {   // q4_hc_down_i8_M<M>_N<N>_KS32[_R<rows>]<tag>
+      const unsigned M = unsigned(std::stoul(n.substr(down.size())));
+      const unsigned N = unsigned(std::stoul(n.substr(n.find("_N") + 2)));
+      n = gemv_bf16_variant(M, sh.hc_n(), N, gemv_bf16_tiling(N));
+    } else if (n.rfind("q4_hc_up_mix_M", 0) == 0) {
+      if (const size_t i = n.find("_Q8"); i != std::string::npos) n.erase(i, 3);
+    } else if (n == pf_hc_slab_variant(sh)) {
+      n = pf_bf16_slab_variant(sh.hc_n(), hc_down_rows(sh));
+    } else if (n.rfind(gemm, 0) == 0) {
+      n = pf_hc_up_gemm_variant(unsigned(std::stoul(n.substr(gemm.size()))), sh, true);
+    }
+  return v;
 }
 // pf_gemm with the up-mix fin in its epilogue (HC_FIN = the hidden width): Flash-Next's pf_gemm_T0_HCFIN[_R], a shape
 // set's + _D<hidden>.
@@ -773,7 +798,7 @@ inline std::vector<std::string> prefill_variants(const model::Qwen4ExpDesc& d, b
   std::vector<std::string> v = prefill_variants(ple_bf16_scale, C, shapes(d));
   if (d.dense())
     for (const std::string& n : pf_dense_variants(d, C, true, shapes(d))) v.push_back(n);
-  return idx_bf16_variants(v, d.idx_bf16);
+  return hc_bf16_variants(idx_bf16_variants(v, d.idx_bf16), d.hc_bf16, shapes(d));
 }
 
 // The int8 walk's binaries (desc.pf_int8) for `card`'s four int4 dense linears (one card's descriptor, or a tp
@@ -991,7 +1016,7 @@ inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, un
   std::vector<std::string> v = verify_variants(M, int8_head, ple_bf16_scale, k, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, M, k, shapes(d))) v.push_back(n);
-  return kv8_variants(idx_bf16_variants(v, d.idx_bf16), d.kv8);
+  return kv8_variants(hc_bf16_variants(idx_bf16_variants(v, d.idx_bf16), d.hc_bf16, shapes(d)), d.kv8);
 }
 inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, unsigned M, bool int8_head,
                                                 bool ple_bf16_scale) {
@@ -1079,7 +1104,7 @@ inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool
     for (const std::string& h : {mtp_variant(M, false, sh), fc_variant(M, sh), fc_variant(kMtpVerifyRows, sh),
                                  qkvg_m_variant(M, false, LinearKind::Gemv, sh), attn_prep_q4_variant(M, 1u, sh)})
       v.push_back(h);
-  return kv8_variants(idx_bf16_variants(v, d.idx_bf16), d.kv8);
+  return kv8_variants(hc_bf16_variants(idx_bf16_variants(v, d.idx_bf16), d.hc_bf16, sh), d.kv8);
 }
 
 // The 16-row list under tp (src/kernels/CMakeLists.txt's tp 16-row block): a card's binaries at its shapes beyond the

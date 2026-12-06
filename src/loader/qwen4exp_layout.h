@@ -12,7 +12,8 @@
 //
 // Per layer (model::Qwen4ExpDesc's shapes; the forms are the checkpoint's):
 //
-//   hc_attn, hc_mlp   one allocation per gated residual (Q4HcOffsets), int8 (the checkpoint ships them bf16):
+//   hc_attn, hc_mlp   one allocation per gated residual (Q4HcOffsets), int8 (the checkpoint ships them bf16; under
+//                     B70_HC_BF16=1 each linear stays bf16 as gemv_bf16 tiles, no scales):
 //                     each linear as int8 tiles [N/16][K/16][16 k][16 n] (n-major always: not the heads'
 //                     k-major order) followed by its fp16 scales [K/32][N] (one per 32 k of a row,
 //                     loader::quantise_int8_g32_tiled) - the kernels find the scales right after the tiles:
@@ -94,8 +95,13 @@ inline Q4HcOffsets q4_hc_offsets(const model::Qwen4ExpDesc& d, bool inject) {
   Q4HcOffsets o;
   o.down_n = inject ? d.hc_down_rows() : d.hc_low;
   o.down = 0;
-  o.up = o.down + q4_hc_i8_bytes(d.hc_n(), o.down_n);   // each linear's scales follow its tiles
-  o.norm = o.up + q4_hc_i8_bytes(d.hc_low, d.hc_n());
+  if (d.hc_bf16) {   // B70_HC_BF16=1: each linear as gemv_bf16 tiles, no scales
+    o.up = o.down + q4_bf16_bytes(d.hc_n(), o.down_n);
+    o.norm = o.up + q4_bf16_bytes(d.hc_low, d.hc_n());
+  } else {
+    o.up = o.down + q4_hc_i8_bytes(d.hc_n(), o.down_n);   // each linear's scales follow its tiles
+    o.norm = o.up + q4_hc_i8_bytes(d.hc_low, d.hc_n());
+  }
   o.total = o.norm + size_t(d.hc_n()) * 4;
   return o;
 }
