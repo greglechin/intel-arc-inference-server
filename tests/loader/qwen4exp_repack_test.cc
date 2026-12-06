@@ -8,8 +8,8 @@
 // dense / shared / experts, with the MTP head (bf16 dense / shared / experts) - into a temporary directory, read back through loader::SafetensorsSet exactly as load_qwen4exp
 // does, every layer repacked and decoded back:
 //
-//   1. q4_forms per group; a mixed group, a bf16 dense or shared group, a g32 expert, a bf16 or fused routed
-//      expert are each refused naming the first odd tensor (a names-only checkpoint);
+//   1. q4_forms per group; a mixed group (one bf16 member in an int4 dense or shared group), a g32 expert, a bf16 or
+//      fused routed expert are each refused naming the first odd tensor (a names-only checkpoint);
 //   2. q4_expected_names == the file's names both ways (the tower and the PLE shards skipped by design);
 //      check_names refuses a missing and an extra tensor, each by name;
 //   3. EVERY expert block of every layer: its words are its source's, and its g64 scales
@@ -460,9 +460,13 @@ void check_forms_refusals() {
   const std::string l2s = Qwen4ExpDesc::layer_prefix(2) + "mlp.shared_expert.down_proj";
   variant("mixed_shared", l2s + ".", {l2s + ".weight"}, {}, l2s + ".weight");
   const std::string l0d = Qwen4ExpDesc::layer_prefix(0) + "linear_attn.in_proj_qkv";
-  variant("bf16_dense", l0d + ".", {l0d + ".weight"}, {}, l0d + ".weight");
+  // a bf16 dense or shared group is a form (GPTQ exports that quantise only the routed experts); one bf16 member in an
+  // int4 group is refused naming the first member left int4
+  variant("bf16_dense", l0d + ".", {l0d + ".weight"}, {},
+          Qwen4ExpDesc::layer_prefix(0) + "linear_attn.in_proj_z.qweight");
   const std::string l0s = Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.gate_proj";
-  variant("bf16_shared", l0s + ".", {l0s + ".weight"}, {}, l0s + ".weight");
+  variant("bf16_shared", l0s + ".", {l0s + ".weight"}, {},
+          Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.up_proj.qweight");
   const std::string e = Qwen4ExpDesc::layer_prefix(1) + "mlp.experts.6.up_proj";
   variant("g32_expert", "@none", {}, {{e + ".scales", {d.hidden / 32, d.moe_inter}}}, e + ".scales");
   variant("bf16_expert", e + ".", {e + ".weight"}, {}, e + ".weight");
@@ -538,8 +542,20 @@ void check_form(const Q4Forms& want, bool mtp) {
             CHECK(a == -b && (a != 0.0f || q4_nib(gu, H, k, cg) == 8));
           }
       }
-      // the shared expert
-      {
+      // the shared expert (bf16: tiled, gate||up interleave16)
+      if (want.shared == Q4Form::Bf16) {
+        const uint16_t* gu = reinterpret_cast<const uint16_t*>(h.shared.data());
+        const uint16_t* g = view<uint16_t>(ts, lp + "mlp.shared_expert.gate_proj.weight");
+        const uint16_t* u = view<uint16_t>(ts, lp + "mlp.shared_expert.up_proj.weight");
+        for (uint32_t j = 0; j < I; j += 7)
+          for (uint32_t k = 0; k < H; k += 13) {
+            const uint32_t cg = (j / 16) * 32 + j % 16;
+            CHECK(tiled(gu, H, k, cg) == g[size_t(j) * H + k] && tiled(gu, H, k, cg + 16) == u[size_t(j) * H + k]);
+          }
+        const uint16_t* dn = reinterpret_cast<const uint16_t*>(h.shared.data() + h.shared_gate_up);
+        const uint16_t* dw = view<uint16_t>(ts, lp + "mlp.shared_expert.down_proj.weight");
+        for (uint32_t k = 0; k < I; k += 3) CHECK(tiled(dn, I, k, H - 1) == dw[size_t(H - 1) * I + k]);
+      } else {
         const uint32_t* gu = reinterpret_cast<const uint32_t*>(h.shared.data());
         const uint32_t* q = view<uint32_t>(ts, lp + "mlp.shared_expert.up_proj.qweight");
         for (uint32_t r = 0; r < H / 8; r += 5) CHECK(l1_word(gu, H, r, 16) == q[size_t(r) * I + 0]);
@@ -568,8 +584,13 @@ void check_form(const Q4Forms& want, bool mtp) {
         const std::vector<std::pair<std::string, uint32_t>> qkvz = {{"linear_attn.in_proj_qkv", d.conv_rows()},
                                                                      {"linear_attn.in_proj_z", d.gdn_z_n()}};
         const std::vector<std::pair<std::string, uint32_t>> out = {{"linear_attn.out_proj", H}};
-        check_dense_int4(h.gdn_qkvz, ts, lp, qkvz);
-        check_dense_int4(h.gdn_out, ts, lp, out);
+        if (want.dense == Q4Form::Bf16) {
+          check_dense_bf16(h.gdn_qkvz, ts, lp, qkvz);
+          check_dense_bf16(h.gdn_out, ts, lp, out);
+        } else {
+          check_dense_int4(h.gdn_qkvz, ts, lp, qkvz);
+          check_dense_int4(h.gdn_out, ts, lp, out);
+        }
         CHECK(h.gdn_qkvz.shape.N == 16384 && h.gdn_qkvz.shape.S == 1);
         check_dense_bf16(h.gdn_ab, ts, lp, {{"linear_attn.in_proj_a", 48}, {"linear_attn.in_proj_b", 48}});
         CHECK(h.qsa_qkvg.bytes() == 0 && h.qsa_small.empty());
@@ -584,9 +605,15 @@ void check_form(const Q4Forms& want, bool mtp) {
                          d.idx_dim);
         const std::vector<std::pair<std::string, uint32_t>> qkvg = {
             {"self_attn.q_proj", 2 * d.q_n()}, {"self_attn.k_proj", d.kv_n()}, {"self_attn.v_proj", d.kv_n()}};
-        check_dense_int4(h.qsa_qkvg, ts, lp, qkvg);   // k at 12288, v at 12800
-        check_dense_int4(h.qsa_o, ts, lp, {{"self_attn.o_proj", H}});
-        CHECK(h.qsa_qkvg.shape.S == d.qkvg_s && h.qsa_o.shape.S == d.o_s);
+        if (want.dense == Q4Form::Bf16) {
+          check_dense_bf16(h.qsa_qkvg, ts, lp, qkvg);
+          check_dense_bf16(h.qsa_o, ts, lp, {{"self_attn.o_proj", H}});
+          CHECK(h.qsa_qkvg.shape.S == 1 && h.qsa_o.shape.S == 1);
+        } else {
+          check_dense_int4(h.qsa_qkvg, ts, lp, qkvg);   // k at 12288, v at 12800
+          check_dense_int4(h.qsa_o, ts, lp, {{"self_attn.o_proj", H}});
+          CHECK(h.qsa_qkvg.shape.S == d.qkvg_s && h.qsa_o.shape.S == d.o_s);
+        }
         check_dense_bf16(h.qsa_idx, ts, lp, {{"self_attn.indexer.index_qk_proj", d.idx_n()}});
         CHECK(h.gdn_qkvz.bytes() == 0 && h.gdn_small.empty());
       }
@@ -678,9 +705,10 @@ void check_form(const Q4Forms& want, bool mtp) {
     }
   }
   fs::remove_all(dir);
-  std::printf("  ours form%s: forms read, names both ways, %u layers x %u expert blocks word for word (g64), the "
-              "router, the small blocks, every (1 + w), the dense rows%s; 0 unconsumed\n",
-              mtp ? " + MTP" : "", d.layers, d.experts,
+  std::printf("  dense %s, shared %s%s: forms read, names both ways, %u layers x %u expert blocks word for word "
+              "(g64), the router, the small blocks, every (1 + w), the dense rows%s; 0 unconsumed\n",
+              model::q4_form_name(want.dense), model::q4_form_name(want.shared), mtp ? " + MTP" : "", d.layers,
+              d.experts,
               mtp ? ", the MTP head = rtn_int4_g64 of its bf16 experts" : "");
 }
 
@@ -765,6 +793,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "g128") return 0;   // qwen4exp_expert_g128_test: this check alone
   check_forms_refusals();
   check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16}, true);   // ours, with the MTP head
+  check_form({Q4Form::Bf16, Q4Form::Bf16, Q4Form::Bf16}, false);  // bf16 dense and shared (a GPTQ experts-only export)
 
   // 10. the real descriptor's derived bytes (the formulas the planner and the loader share).
   const Qwen4ExpDesc& d = model::qwen4exp();
