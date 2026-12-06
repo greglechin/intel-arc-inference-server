@@ -233,8 +233,8 @@ class Engine {
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
 
-  // The selected slot's request's images (runtime/prompt_media.h; a model with a vision tower: Qwen3.8-27B, Ornith
-  // 1.5), held for every later prefill, ingest and step of the slot until the next set_media - reset(), load_state()
+  // The selected slot's request's images (runtime/prompt_media.h; a model with a vision tower: Qwen3.8-27B),
+  // held for every later prefill, ingest and step of the slot until the next set_media - reset(), load_state()
   // and the snapshots keep them. The attention preps are the M-RoPE builds (kernels/mrope.h): a prefill starting at
   // `base` reads the rotary positions of tokens [base - base % 4, end) and the embedding rows over [base, end),
   // wherever a prefix cache restore left base; a step ropes its token at pos + the media's shift

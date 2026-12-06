@@ -1,4 +1,4 @@
-// mrope.h - the Qwen family's multimodal rotary positions (M-RoPE: Qwen3.8-27B, Ornith 1.5, Qwen4-35B-A3B) in the
+// mrope.h - the Qwen family's multimodal rotary positions (M-RoPE: Qwen3.8-27B, Qwen4-35B-A3B) in the
 // attention and indexer preps (attn.cl, kv8.cl, pf_attn_prep.cl, qwen4exp/q4_qsa.cl). Included by those sources under
 // -DMROPE; they leave their text unchanged without it.
 //

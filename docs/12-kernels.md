@@ -991,7 +991,7 @@ identically on both sides (`out_i = fma(x_i, cos_i, −(x_{i+32}·sin_i))`,
 
 ### M-RoPE: the `_MR` twins
 
-The images of Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B give a token three rotary positions (see
+The images of Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B give a token three rotary positions (see
 [03-models.md](03-models.md)). The target's attention (and the Qwen4 engines' indexer) preps that serve them are built a
 second time under `-DMROPE`, named with an `_MR` after the shape suffix and before the other tags
 (`attn_prep_M1_MR`, `attn_prep_M1_Q16KV2_MR_KV8`, `attn_prep_M5_Q12KV2_MR_KV8_ROWS_PG2048`,
@@ -999,8 +999,8 @@ second time under `-DMROPE`, named with an `_MR` after the shape suffix and befo
 `attn_prep_M1_Q24KV2_MR` and a tensor-parallel card's `attn_prep_M1_Q12KV1_MR`). On `runtime::Engine`, `add_mr_twin` (in
 `src/kernels/CMakeLists.txt` and `src/kernels/prefill/CMakeLists.txt`) makes each from the plain binary's own command
 line plus the M-RoPE defines, at every M, KV form (bf16, int8, int8 with int8 q, a tensor-parallel card's own rows),
-row build and page of the 24 / 4 (Qwen3.8), 16 / 2 (Ornith) and 12 / 2 (a tensor-parallel Qwen3.8 card) shapes; the
-kernel tables (`tp`, `ornith_mtp`) bind the twin in the plain binary's row. The MTP head's writers (`_S1`, `_KVO`)
+row build and page of the 24 / 4 (Qwen3.8) and 12 / 2 (a tensor-parallel Qwen3.8 card) shapes; the
+kernel tables (`tp`) bind the twin in the plain binary's row. The MTP head's writers (`_S1`, `_KVO`)
 have none: the head keeps index positions. Flash-Next's change adds 92 names, replaces the 51 plain paged-pool forms of
 its own pool block with the twins' paged forms, and moves no other binary's command line (compared across 4,490
 names); its other plain binaries stay built beside the twins, for the kernel tests that run a prep without positions.
@@ -1023,7 +1023,7 @@ it always read. `tools/probe/mrope_pocl.py` runs the twins on the CPU through Po
 to the plain kernels, and shifted and 3D positions are bit-equal to a numpy model of transformers'
 `apply_rotary_pos_emb` with the recomposed cos/sin (the int8-KV writers: to the plain binary at the shifted position).
 It covers the decode, paged, row-table and prompt-pass builds at the three shapes and the int8-KV forms; the binaries
-it names are the ones the engines bind (`variant_names_test`, `ornith_mtp_names_test`, `qwen38_tp_names_test`).
+it names are the ones the engines bind (`variant_names_test`, `qwen38_tp_names_test`).
 
 ### What the tests assert
 

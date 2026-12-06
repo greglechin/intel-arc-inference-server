@@ -2365,7 +2365,7 @@ if(B70_KV8 AND COMMAND b70_kv8_twin)
   b70_kv8_twin(tp_decode)
 endif()
 
-# Qwen3.8-27B's (or Ornith 1.5's) images in runtime::Engine, one card / pp / tp: M-RoPE positions and injected rows through the
+# Qwen3.8-27B's images in runtime::Engine, one card / pp / tp: M-RoPE positions and injected rows through the
 # prompt pass (cut inside, before and after the image) and the decode lists. SKIP 77 without a card (or two for pp and tp).
 # Run: ctest -R qwen_media, or the binary with `<checkpoint> one pp tp [--mtp]`.
 add_executable(qwen_media_test runtime/qwen_media_test.cc)
@@ -5488,7 +5488,7 @@ target_include_directories(qwen4_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/sr
 target_link_libraries(qwen4_vision_plan_test PRIVATE b70_vision_tower b70_l0)
 add_test(NAME qwen4_vision_plan_test COMMAND qwen4_vision_plan_test)
 set_tests_properties(qwen4_vision_plan_test PROPERTIES LABELS vision)
-# the tower's VRAM in Qwen3.8's and Ornith's plans - one card, its slots, replica, pp, tp - host only
+# the tower's VRAM in Qwen3.8's plans - one card, its slots, replica, pp, tp - host only
 add_executable(qwen_vision_plan_test runtime/qwen_vision_plan_test.cc)
 target_include_directories(qwen_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen_vision_plan_test PRIVATE b70_plan b70_vision_tower b70_l0 b70_dflash_plan b70_dflash_loader

@@ -862,7 +862,7 @@ max_pixels)` is the sum the planner keeps off device 0.
 ## Deliberately not loaded
 
 - `model.visual.*` (333 tensors, 0.921 GB on Qwen3.8; 0.893 GB on Qwen4-35B-A3B): the text loaders skip them. The
-  vision tower loads them (the section above) for Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B; Inkling
+  vision tower loads them (the section above) for Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B; Inkling
   2 Mini's (`model.visual.*`, 422 tensors, 0.637 GB) are its own tower's ("Inkling's vision tower weights" above).
 - `mtp.*` (15 tensors, 0.849 GB on the published checkpoint; 29 on the self-quantised one): skipped unless the caller
   asks for the head (`load(..., mtp = true)`, which `--spec mtp` and `--spec auto` do). The skip is counted in the

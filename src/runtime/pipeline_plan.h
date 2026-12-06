@@ -153,8 +153,7 @@ struct PpExtras {
 };
 // What device `dev` keeps free beside its plan: `reserve`, and on device 0 the vision tower.
 inline size_t pp_reserve(size_t reserve, const PpExtras& x, uint32_t dev) { return reserve + (dev == 0 ? x.vision : 0); }
-// The capacities to plan against when device 0 also runs the vision tower (`--vision`: Qwen3.8-27B's and Ornith 1.5's
-// images): its weights and scratch, `vision_bytes`, come off device 0 - the embedding's device, so one card, pp's first
+// The capacities to plan against when device 0 also runs the vision tower (`--vision`: Qwen3.8-27B's images): its weights and scratch, `vision_bytes`, come off device 0 - the embedding's device, so one card, pp's first
 // card, tp's card 0 and each replica copy's card 0 - and the KV and the prompt scratch share what is left.
 inline std::array<size_t, kPpDevices> less_vision(std::array<size_t, kPpDevices> device_bytes, size_t vision_bytes) {
   device_bytes[0] -= std::min(device_bytes[0], vision_bytes);

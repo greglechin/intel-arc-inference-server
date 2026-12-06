@@ -151,7 +151,7 @@ sessions and leave it off for benchmarks. Every agentic recipe below includes it
 
 ### Images
 
-Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B read images in chat requests, as the releases do: they
+Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B read images in chat requests, as the releases do: they
 ship one vision tower design (only its merger's width follows the model). It is off by default, so a plain start keeps
 its whole context: `--vision on` loads the checkpoint's own tower on card 0, `--vision P` the one in checkpoint P (a
 checkpoint without `model.visual.*` takes the release's: `--vision Qwen/Qwen3.8-27B`). Kolibri-1 has no vision tower.
@@ -177,7 +177,7 @@ BMP decode; WebP, TIFF and AVIF are refused by name. Video and audio parts are r
   the checkpoint's own 65,536, which is the default). Rounding up to the 32-pixel grid can put a picture a little over
   `--vision-max-pixels` when the two are close; that picture is refused (400).
 - **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch at the default 4,194,304
-  pixels: 1.244 GB on Qwen3.8-27B (merger width 5120), 1.203 GB on Ornith 1.5 (2048), 1.21 GB on Qwen3.8-Flash-Next
+  pixels: 1.244 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next
   (2560) and 1.2 GB on Qwen4-35B-A3B (2048); 1.77 GB at the processor's 16,777,216. With `--vision on` the plan keeps it
   off card 0 before the context and the experts are sized (the startup chart counts it in card 0's reserve;
   `--vision-max-pixels` shrinks its scratch); without it none of it is held. Only card 0 runs the tower: one card,
@@ -186,8 +186,7 @@ BMP decode; WebP, TIFF and AVIF are refused by name. Video and audio parts are r
   the planner's 32.53 GB card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 152,064 positions become
   134,144; the full 262,144 fits today only with `--kv-cache int8`, and still does with it and no proposer (with MTP:
   246,528 positions with the tower, 243,456 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool
-  (190,464 to 172,032 positions, bf16 KV, no proposer). `pp` and `tp` keep 262,144 in every combination. Ornith 1.5
-  keeps 262,144 on one card and `pp`; its 4-request pool loses 11 to 17 %. Qwen4-35B-A3B keeps its context on one card
+  (190,464 to 172,032 positions, bf16 KV, no proposer). `pp` and `tp` keep 262,144 in every combination. Qwen4-35B-A3B keeps its context on one card
   and `pp` (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `pp` and `tp` and moves experts to the
   host tier instead; see [Memory: the expert tier](#memory-the-expert-tier).
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
@@ -199,7 +198,7 @@ BMP decode; WebP, TIFF and AVIF are refused by name. Video and audio parts are r
 
 The tower, its kernels and the engines' image paths have been checked on the CPU against transformers (docs/12-kernels.md,
 "Vision tower kernels", "M-RoPE: the `_MR` twins"); the timings on a card are not measured yet, and the card tests
-(`qwen_media_test`, `qwen4exp_media_test`) have not been run on the Qwen3.8 / Ornith engines.
+(`qwen_media_test`, `qwen4exp_media_test`) have not been run on the Qwen3.8 engine.
 
 ## Qwen3.8-27B
 

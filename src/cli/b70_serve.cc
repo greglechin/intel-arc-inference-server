@@ -1683,7 +1683,7 @@ void print_proposer(const server::Options& options, bool mtp_auto) {
 // embedding replica and buffers on device 1; the prefix cache's block shadows when the cache
 // may be on - cli/pipeline_settle.h), then placed, then the two-card prefill prepared before
 // the first request. --parallel's refusals ran before this (cli/pipeline_serve.h).
-// --vision on the Qwen3.8 / Ornith serve paths: the checkpoint whose tower and image processor run (empty: no images),
+// --vision on the Qwen3.8 serve path: the checkpoint whose tower and image processor run (empty: no images),
 // the largest and the smallest image, and the tower's bytes on card 0 (cli::VisionSide::planned_bytes) - kept off
 // card 0 by every plan.
 struct QwenVision {
@@ -2313,7 +2313,7 @@ int run(int argc, char** argv) {
   // Flash-Next's several requests: two in flight on pp (each card runs one request's half of the layers while the other
   // card runs the other's); its own rule, before the Qwen family's.
   const bool is_q4 = cli::qwen4exp::is_qwen4exp(path);
-  // --vision: the Qwen family's one tower (runtime/vision/vision_tower.h: Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next,
+  // --vision: the Qwen family's one tower (runtime/vision/vision_tower.h: Qwen3.8-27B, Qwen3.8-Flash-Next,
   // Qwen4-35B-A3B; Inkling 2 Mini's own is serve_inkling's). Kolibri-1 has none.
   const bool no_tower = !is_q4 && cli::kolibri::is_kolibri(path);
   if (no_tower && (f.vision != "off" || f.vision_max_pixels.given || f.vision_min_pixels.given))
@@ -2658,7 +2658,7 @@ int run(int argc, char** argv) {
       qa.vision_bytes = cli::VisionSide::planned_bytes(qs.vision_dir, qs.vision_max_pixels, qs.vision_min_pixels);
     return serve_qwen4exp(qs, options, hardware, q4_files, explain_q4_auto);
   }
-  // --vision on Qwen3.8 and Ornith: the tower's VRAM kept off card 0 by every plan below, then loaded beside the engine
+  // --vision on Qwen3.8: the tower's VRAM kept off card 0 by every plan below, then loaded beside the engine
   QwenVision qwen_vision{vision_dir, f.vision_max_pixels.value, f.vision_min_pixels.value, 0};
   if (!vision_dir.empty()) {
     qwen_vision.bytes = cli::VisionSide::planned_bytes(vision_dir, qwen_vision.max_pixels, qwen_vision.min_pixels);

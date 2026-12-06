@@ -3573,13 +3573,13 @@ if(NOT TARGET kernel_prep_res_fold_M1_K2560_SP0_G20)
 endif()
 add_prep_norm_finish(1 2560 20 20)
 
-# ==== the M-RoPE builds of the Qwen3.8 / Ornith attention writers ==== (begin) ====
+# ==== the M-RoPE builds of the Qwen3.8 attention writers ==== (begin) ====
 # Additive only: new names, each the command line of its plain binary (add_mr_twin) plus -DMROPE (kernels/mrope.h) - the
-# images of runtime::Engine's models (Qwen3.8-27B 24 / 4 heads, Ornith 16 / 2, a tensor-parallel Qwen3.8 card 12 / 2).
+# images of runtime::Engine's models (Qwen3.8-27B 24 / 4 heads, a tensor-parallel Qwen3.8 card 12 / 2).
 # The name is the plain one with `_MR` after its shape suffix (kernels::attn_prep_variant's `mr`): attn_prep_M<M>[_Q<q>KV<kv>]
 # _MR[_KV8][_ROWS][_PG<page>] at every M, KV form, row build and page those shapes have, the MTP head's `_S1` writers
-# aside (the head keeps index positions). Every list the engine captures binds these in place of the plain ones; Ornith's
-# at M 1..8 and 16 are the Qwen4-35B-A3B set's too (the same command line, built here first).
+# aside (the head keeps index positions). Every list the engine captures binds these in place of the plain ones; the
+# 16 / 2 ones at M 1..8 and 16 are the Qwen4-35B-A3B set's too (the same command line, built here first).
 get_property(_mr_decode DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
 list(FILTER _mr_decode INCLUDE REGEX "^kernel_attn_prep_M[0-9]+(_Q16KV2|_Q12KV2)?(_KV8)?(_ROWS)?(_PG[0-9]+)?$")
 foreach(_t IN LISTS _mr_decode)
@@ -3587,7 +3587,7 @@ foreach(_t IN LISTS _mr_decode)
   string(REGEX REPLACE "^(attn_prep_M[0-9]+(_Q16KV2|_Q12KV2)?)(.*)$" "\\1_MR\\3" _mr "${_n}")
   add_mr_twin(${_n} ${_mr} 0)
 endforeach()
-# ==== the M-RoPE builds of the Qwen3.8 / Ornith attention writers ==== (end) ====
+# ==== the M-RoPE builds of the Qwen3.8 attention writers ==== (end) ====
 
 # ==== The qwen4_exp shape sets ==== (begin) ====
 # Additive only: new names; the q4_ sources' shapes are #ifndef defines whose defaults are Flash-Next's, so every

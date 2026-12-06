@@ -176,7 +176,7 @@ RoPE (rotary position embedding) encodes each token's position by rotating pairs
 and video. For text the model expands one position id to every stream, so `apply_interleaved_mrope` copies each
 frequency onto itself, which is plain RoPE. The loader precomputes `cos/sin[max_model_len, 64]` once.
 
-**Images use the three streams** (Qwen3.8-27B, Ornith 1.5, Qwen3.8-Flash-Next and Qwen4-35B-A3B; the vision tower is
+**Images use the three streams** (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B; the vision tower is
 the same one, only its merger's width follows the model). The text RoPE of all four is the same interleaved mRoPE over
 32 frequencies (`theta 1e7`, `partial_rotary_factor 0.25`): frequency `i` takes its angle from the height stream when
 `i % 3 == 1 and i < 33`, from the width stream when `i % 3 == 2 and i < 30`, and from the time stream otherwise. A text

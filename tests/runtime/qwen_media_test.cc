@@ -1,7 +1,7 @@
-// Qwen3.8-27B's and Ornith 1.5's images in runtime::Engine: a request's M-RoPE positions and injected embedding rows
+// Qwen3.8-27B's images in runtime::Engine: a request's M-RoPE positions and injected embedding rows
 // (runtime::PromptMedia) through the prompt pass and the decode lists, on one card, pp and tp.
 //   qwen_media_test <checkpoint> [one|pp|tp ...] [--mtp]
-// The real checkpoint (any model runtime::Engine serves: Qwen3.8-27B; Ornith 1.5 on one card and pp), loaded as
+// The real checkpoint (any model runtime::Engine serves: Qwen3.8-27B), loaded as
 // b70-serve loads it (int8 head, max_len 16384); each mode named (default: one, then pp and tp when two cards with peer
 // access are present; tp is Qwen3.8's) gets its engine in turn. `--mtp` loads the MTP head, so the decode lists are the
 // verify and commit lists. SKIP 77 without a card (or without two for pp and tp). What it checks, per mode (a text
