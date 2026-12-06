@@ -595,6 +595,13 @@ void test_prune_and_read() {
 
 }  // namespace
 
+// One server per directory: the first takes the lock, a second (another open, as another process would) is refused.
+void test_dir_lock() {
+  TempDir t;
+  CHECK(server::disk_dir_lock(t.path).empty());
+  CHECK(server::disk_dir_lock(t.path).find("another server uses") != std::string::npos);
+}
+
 int main() {
   test_restart();
   test_evict_and_promote();
@@ -606,6 +613,7 @@ int main() {
   test_queue_full();
   test_forget_and_temporaries();
   test_prune_and_read();
+  test_dir_lock();
   std::printf("prefix_disk_test OK\n");
   return 0;
 }

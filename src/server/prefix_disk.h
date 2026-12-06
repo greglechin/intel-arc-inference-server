@@ -64,6 +64,12 @@ uint64_t disk_chain(uint64_t parent_id, const uint32_t* ids, size_t n);
 
 // "" when `dir` is a directory this process can create files in; else what to do about it.
 std::string disk_dir_problem(const std::string& dir);
+// Takes `dir`'s lock (an flock on dir/.lock) for the rest of the process, so a second server on the same directory
+// is refused at its start instead of writing the same files and pruning the other's; "" when taken, else what to do.
+std::string disk_dir_lock(const std::string& dir);
+// The build's part of the namespace: a checksum over this executable and every compiled kernel in `kernel_dir`, byte
+// for byte - another build may compute other numbers for the same ids.
+uint64_t disk_build_hash(const std::string& kernel_dir);
 // Free bytes on the filesystem holding `dir`, and the bytes `dir` already holds (every namespace).
 uint64_t disk_free_bytes(const std::string& dir);
 uint64_t disk_held_bytes(const std::string& dir);

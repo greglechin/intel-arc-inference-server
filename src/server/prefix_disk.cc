@@ -1,6 +1,7 @@
 #include "server/prefix_disk.h"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -168,6 +169,36 @@ uint64_t disk_held_bytes(const std::string& dir) {
   for (const Listed& f : list_files(dir))
     if (ends_with(f.name, ".kv")) n += f.bytes;
   return n;
+}
+
+std::string disk_dir_lock(const std::string& dir) {
+  const std::string path = dir + "/.lock";
+  const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (fd < 0)
+    return std::format("--prefix-cache-disk: cannot open {} ({}); name a directory this user can write to", path,
+                       std::strerror(errno));
+  if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    ::close(fd);
+    return std::format("--prefix-cache-disk: another server uses {}; give each server a directory of its own", dir);
+  }
+  return "";   // fd stays open: the lock lasts as long as the process
+}
+
+uint64_t disk_build_hash(const std::string& kernel_dir) {
+  std::vector<fs::path> parts;
+  for (const auto& e : fs::directory_iterator(kernel_dir))
+    if (e.path().extension() == ".bin") parts.push_back(e.path());
+  std::ranges::sort(parts);
+  parts.insert(parts.begin(), fs::read_symlink("/proc/self/exe"));
+  uint64_t build = 0;
+  std::vector<char> bytes;
+  for (const auto& p : parts) {
+    const std::string name = p.filename().string();
+    bytes.resize(fs::file_size(p));
+    std::ifstream(p, std::ios::binary).read(bytes.data(), std::streamsize(bytes.size()));
+    build = disk_checksum(bytes.data(), bytes.size(), disk_checksum(name.data(), name.size(), build));
+  }
+  return build;
 }
 
 uint64_t auto_disk_cap(uint64_t free_bytes, uint64_t held_bytes) {
