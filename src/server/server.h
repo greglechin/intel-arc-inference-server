@@ -132,6 +132,12 @@ struct Options {
   // --vision off): a chat request's image parts are encoded and the engine given their rows and positions
   // (EngineIface::set_media). Null: image parts are refused.
   std::shared_ptr<VisionIface> vision;
+  // --resid-dump (b70-serve): a /v1/completions request from this machine, not streamed, whose body has a "resid_dump"
+  // object gets its prompt pass's residual stream written to files. The server calls it with the object and `run` -
+  // the request served as it is otherwise, returning its prompt's ids - and puts what it returns in the reply as
+  // "resid_dump"; it throws BadRequest for an object it refuses. Empty: the field is refused.
+  std::function<nlohmann::json(const nlohmann::ordered_json& field, const std::function<std::vector<uint32_t>()>& run)>
+      resid_dump;
 };
 
 struct BatchEngineIface;

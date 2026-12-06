@@ -208,6 +208,12 @@ target_include_directories(sampling_fields_server_test PRIVATE ${CMAKE_SOURCE_DI
 target_link_libraries(sampling_fields_server_test PRIVATE b70_server)
 add_test(NAME sampling_fields_server_test COMMAND sampling_fields_server_test)
 
+# --resid-dump's request field through the server over a mock engine (server::Options::resid_dump), host only.
+add_executable(resid_dump_server_test server/resid_dump_server_test.cc)
+target_include_directories(resid_dump_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(resid_dump_server_test PRIVATE b70_server)
+add_test(NAME resid_dump_server_test COMMAND resid_dump_server_test)
+
 # the server with external prompt lookup over a mock engine that verifies
 # external drafts, host only.
 add_executable(lookup_server_test server/lookup_server_test.cc)
@@ -868,6 +874,12 @@ add_test(NAME ab_int4_test COMMAND ab_int4_test)
 add_executable(prefix_cache_size_test cli/prefix_cache_size_test.cc)
 target_include_directories(prefix_cache_size_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 add_test(NAME prefix_cache_size_test COMMAND prefix_cache_size_test)
+
+# --resid-dump's files (cli/resid_dump.h): the .npy writer, the request object's refusals, one pass's three files.
+add_executable(resid_dump_test cli/resid_dump_test.cc)
+target_include_directories(resid_dump_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(resid_dump_test PRIVATE b70_third_party_json)
+add_test(NAME resid_dump_test COMMAND resid_dump_test)
 
 add_executable(trained_context_test loader/trained_context_test.cc)
 target_include_directories(trained_context_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -2212,7 +2224,7 @@ for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_h
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --pipeline-split --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb
     --prefix-split-last --layers --kv-cache
-    --prefill-backend --vision --vision-max-pixels --vision-min-pixels)
+    --prefill-backend --vision --vision-max-pixels --vision-min-pixels --resid-dump)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
   add_test(NAME cli_readme_flags COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cli/readme_flags_test.py
@@ -4211,6 +4223,22 @@ if(TARGET b70-serve)
     EXPECT "runs at most 8 requests at once on two cards")
   b70_serve_reject(cli_reject_serve_qwen4exp_seqs_one ${_q4_cfg} --max-num-seqs 5 --parallel 1
     EXPECT "runs at most 4 requests at once on one card")
+  # --resid-dump: the tapped prompt pass on one card alone, each other setting refused by name before the device
+  set(_rd ${CMAKE_CURRENT_BINARY_DIR}/resid-dump-reject)
+  b70_serve_reject(cli_reject_serve_resid_dump_model ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_no_architecture
+    --resid-dump ${_rd} --spec off --prefix-cache-gb 0 EXPECT "--resid-dump: the residual tap is built into the Qwen4")
+  b70_serve_reject(cli_reject_serve_resid_dump_spec ${_q4_cfg} --resid-dump ${_rd} --prefix-cache-gb 0
+    EXPECT "--resid-dump: needs --spec off")
+  b70_serve_reject(cli_reject_serve_resid_dump_prefix ${_q4_cfg} --resid-dump ${_rd} --spec off
+    EXPECT "--resid-dump: needs --prefix-cache-gb 0")
+  b70_serve_reject(cli_reject_serve_resid_dump_vision ${_q4_cfg} --resid-dump ${_rd} --spec off --prefix-cache-gb 0
+    --vision on EXPECT "--resid-dump: needs --vision off")
+  b70_serve_reject(cli_reject_serve_resid_dump_tp ${_q4_cfg} --resid-dump ${_rd} --spec off --prefix-cache-gb 0
+    --parallel tp EXPECT "--resid-dump: runs on one card: give --parallel 1")
+  b70_serve_reject(cli_reject_serve_resid_dump_pp ${_q4_cfg} --resid-dump ${_rd} --spec off --prefix-cache-gb 0
+    --parallel pp EXPECT "--resid-dump: runs on one card: give --parallel 1")
+  b70_serve_reject(cli_reject_serve_resid_dump_seqs ${_q4_cfg} --resid-dump ${_rd} --spec off --prefix-cache-gb 0
+    --parallel 1 --max-num-seqs 2 EXPECT "--resid-dump: serves one request at a time")
   # --vision: not on Kolibri-1 (no tower), and a named checkpoint that resolves (tests/model/qwen4-moe: Qwen4-35B-A3B's
   # model_type stub)
   b70_serve_reject(cli_reject_serve_vision_kolibri ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1 --vision Qwen/Qwen4-35B-A3B
@@ -5501,6 +5529,11 @@ set_tests_properties(cpu_expert_q4_test PROPERTIES LABELS cpu TIMEOUT 600)
 # tools/bench/served_bench.py (the README's code / prose / tool-call speeds): its stream and server-record timing and
 # its table on canned responses. Host only.
 add_test(NAME served_bench_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/bench/test_served_bench.py)
+# tools/interp (the residual-stream study): resid_dump.py against a fake b70-serve --resid-dump, resid_probe.py on
+# synthetic dumps with a planted direction (numpy; skipped without it). Host only.
+add_test(NAME resid_dump_tool_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/interp/test_resid_dump.py)
+add_test(NAME resid_probe_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/interp/test_resid_probe.py)
+set_tests_properties(resid_probe_test PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME readme_cells_test COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/docs/test_readme_cells.py)
 # host: image decoding and preprocessing for the vision tower (src/vision) against transformers' Qwen2VLImageProcessor,
 # from the fixtures tools/oracle/qwen4_image_fixtures.py wrote: smart_resize sweep, every fixture bit-exact (JPEG decode

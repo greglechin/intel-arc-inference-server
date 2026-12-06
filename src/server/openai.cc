@@ -434,6 +434,7 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
     out.sampling.seed = *tail.seed;
     out.sampling.has_seed = true;
   }
+  if (request.contains("resid_dump")) out.resid_dump = std::move(request.at("resid_dump"));
   return out;
 }
 

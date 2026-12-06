@@ -1379,6 +1379,20 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
     response.set_content(error_body(error.what(), "invalid_request_error"), "application/json");
     return;
   }
+  // --resid-dump's field (Options::resid_dump): from this machine, on /v1/completions, not streamed
+  if (!parsed.resid_dump.is_null()) {
+    const auto refuse = [&response](int status, const std::string& message, const char* type) {
+      response.status = status;
+      response.set_content(error_body(message, type), "application/json");
+    };
+    if (!opts_.resid_dump)
+      return refuse(400, "resid_dump: this server was not started with --resid-dump DIR", "invalid_request_error");
+    if (!is_loopback(request.remote_addr))
+      return refuse(403, "resid_dump answers clients on this machine only (a loopback address)", "permission_error");
+    if (parsed.chat || parsed.stream)
+      return refuse(400, "resid_dump is read on /v1/completions, not streamed: send the prompt as text there",
+                    "invalid_request_error");
+  }
   if (impl_->batch) {   // up to slots() requests at once
     handle_batched(request, response, parsed, t_start);
     return;
@@ -1396,17 +1410,32 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
   if (!parsed.stream) {
     try {
       SessionLookup::Request store_request(opts_.session_lookup.get());
-      const Outcome outcome = generate(parsed, store_request.store(), [](const Delta&) {}, request.is_connection_closed);
+      Outcome outcome;
+      const auto serve = [&] {
+        outcome = generate(parsed, store_request.store(), [](const Delta&) {}, request.is_connection_closed);
+        return outcome.prompt_ids;
+      };
+      nlohmann::json dumped;
+      if (parsed.resid_dump.is_null())
+        serve();
+      else
+        dumped = opts_.resid_dump(parsed.resid_dump, serve);
       log_request(parsed.chat, request.body, t_start, outcome);
       record_session(outcome);
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
       const auto* out_ids = parsed.return_token_ids ? &outcome.out_ids : nullptr;
       const std::string id = request_id(parsed.chat, ++impl_->next_id);
-      response.set_content(with_timings(completion_body(parsed, id, unix_time(), outcome.text,
-                                                        outcome.finish_reason, outcome.usage, prompt_ids, out_ids,
-                                                        parsed.chat ? &outcome.parsed : nullptr),
-                                        timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())),
-                           "application/json");
+      std::string body = with_timings(completion_body(parsed, id, unix_time(), outcome.text, outcome.finish_reason,
+                                                      outcome.usage, prompt_ids, out_ids,
+                                                      parsed.chat ? &outcome.parsed : nullptr),
+                                      timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(),
+                                                 outcome.usage.cached_tokens, outcome.out_ids.size()));
+      if (!dumped.is_null()) {
+        nlohmann::json j = nlohmann::json::parse(body);
+        j["resid_dump"] = dumped;
+        body = j.dump();
+      }
+      response.set_content(body, "application/json");
       finish_request();
     } catch (const BadRequest& error) {
       response.status = 400;

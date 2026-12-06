@@ -353,6 +353,23 @@ struct Q4PfTaps {
   uint32_t r0 = 0, stride = 0;
   const std::vector<uint32_t>* layers = nullptr;
 };
+// The residual tap of a chunk (Qwen4ExpEngine::set_resid_tap: one card, no head's pass, no drafter): chunk rows r0,
+// r0 + stride, ... (n of them, maybe none). H holds the hc residual streams of a row (bf16 [hc][hidden]); a block's
+// output is added to each stream with that row's inject weight, folded in by the next combine. Right after the combine
+// that opens layer l's mixer, H is the residual stream layer l reads (the layer before folded in, the PLE layer's
+// block too) - for each l in `layers` its rows are copied to host `H` + (l's index) x `pitch`, row i at i x hc x
+// hidden. After the last layer the walk folds the last MoE output into H over the chunk (combine _Y_NN: the caller
+// passes the last row's H to prefill_head as `R_last`, nothing left to fold); `layers` may name desc.layers for that
+// H. Then per row decode's final mixer (combine _X, its down, its up-mix: the row lm_head reads) into b.x, copied to
+// `x` + i x hidden. Copies are not launches; the walk adds 1 + 3 n launches.
+struct Q4PfResid {
+  uint32_t r0 = 0, n = 0, stride = 1;
+  const std::vector<uint32_t>* layers = nullptr;
+  uint8_t* H = nullptr;
+  size_t pitch = 0;
+  uint8_t* x = nullptr;
+};
+
 // n staged tap rows (`taps`, [row][tap][hidden], rows up to n padded to 256 readable) at positions pos .. pos + n - 1
 // into the drafter's ring at prefill width (TapDrafter::project_wide) on `cx`, in the finished chunk's scratch: its
 // partials, x and slab up to what a walk of `rows` rows writes (past them a tp card's lent tails); the rows the head
@@ -384,12 +401,14 @@ struct Q4PfMedia {
 // H (pending the last MoE's y) and its layers' route rows / selections of this chunk. `ple_stage` (--n-gram-location ssd, the
 // PLE layer's device): the chunk's PLE q rows the host read from the drive ([C][16][160]); the staged gather reads them.
 // `rows`: the walk's rows (every [rows] pitch and the M builds; 0: the scratch's) - a narrower walk on a wider scratch
-// writes only the bytes a scratch of its rows has (Q4LendState's far tails stay lent).
+// writes only the bytes a scratch of its rows has (Q4LendState's far tails stay lent). `resid`: the residual tap's rows
+// of this chunk (Q4PfResid), or null.
 void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefillScratch& s, const loader::Q4LoadedModel& m,
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, bool two_cards, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring = nullptr, const Q4PfTaps* taps = nullptr,
-                   const void* ple_stage = nullptr, uint32_t rows = 0, const Q4PfMedia* media = nullptr);
+                   const void* ple_stage = nullptr, uint32_t rows = 0, const Q4PfMedia* media = nullptr,
+                   const Q4PfResid* resid = nullptr);
 
 // One request's piece of a pass (prefill_pass): C rows at its position pos, rows [row0, row0 + C) of the pass.
 struct Q4PfRun {

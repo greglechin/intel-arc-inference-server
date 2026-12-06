@@ -311,6 +311,18 @@ class Qwen4ExpEngine {
   // rows read (positions [0, count), count at kCountWord).
   using PrefillInjector = std::function<void(uint32_t qsa_index, uint32_t pos, uint32_t rows, uint32_t* lists)>;
   void set_prefill_injector(PrefillInjector f) { pf_inject_ = std::move(f); }
+  // The residual tap on prefill (b70-serve --resid-dump; one card, no MTP head or drafter, no injected run): while set,
+  // prefill() copies, for the positions from, from + stride, ... below the prompt's end, the residual stream each
+  // layer in `layers` reads (H: its hc streams, bf16 [hc][hidden]; desc.layers names the last layer's output) and the
+  // final mixer's output (the row lm_head reads, bf16 [hidden]) into `rows`, host memory it allocates: [layers.size()]
+  // [n][hc][hidden], then [n][hidden]. `n` the positions copied. qwen4exp_prefill.h's Q4PfResid says where.
+  struct ResidTap {
+    uint32_t from = 0, stride = 1;
+    std::vector<uint32_t> layers;   // ascending, at most desc.layers
+    std::unique_ptr<l0::Mem> rows;
+    uint32_t n = 0;
+  };
+  void set_resid_tap(ResidTap* t) { resid_ = t; }
   // block (runtime::Engine::kBlock); prefix cache hooks into the chunk walk: with a hook set every
   // chunk ends at a multiple of its stride, at the prompt's last block end below its end, or at the prompt end, and
   // the hook runs at each snapshot point (pos == end_pos, n_active 0 on every device) while the devices run the next
@@ -646,6 +658,7 @@ class Qwen4ExpEngine {
   double last_tok_per_s_ = 0.0, last_gen_ms_ = 0.0, last_fence_ms_ = 0.0;
   BlockHook block_hook_;           // empty = no hook (uniform chunks)
   PrefillInjector pf_inject_;      // the injected run's lists on prefill
+  ResidTap* resid_ = nullptr;      // the residual tap on prefill, or null
   bool wide_ = false;        // the 16-row list is built
   // verify_rows: a group of up to 4 requests' shared rows - their buffers and queue (16 rows), its lists by the set of
   // the group's requests (slot order; lists8: beside the drafter two requests at 8 rows each), pp beside the drafter

@@ -63,14 +63,15 @@ class Walk {
        const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C, const l0::Mem* injected,
        bool two_cards, const Qwen4ExpMtpPrefill* mtp, const Control* ctl, const uint32_t* ids, const Q4TpPrefill* tp,
        const Q4PfRing* ring, const Q4PfOwnRows* own = nullptr, const Q4PfTaps* taps = nullptr,
-       const void* ple_stage = nullptr, bool rsplit = false, uint32_t rows = 0, const Q4PfMedia* media = nullptr)
+       const void* ple_stage = nullptr, bool rsplit = false, uint32_t rows = 0, const Q4PfMedia* media = nullptr,
+       const Q4PfResid* resid = nullptr)
       : media_(media), cx_(cx), kc_(kc), s_(s), m_(m), part_(part), d_(m.desc), c_(tp ? *tp->card : m.desc), bp_(&b), pos_(pos), C_(C),
         injected_(injected), two_(two_cards), dense_(pf_dense_rows(pos, C)), mtp_(mtp), ctl_(ctl),
         ids_(ids), tp_(tp), ring_(ring), own_(own), taps_(taps), ple_stage_(ple_stage), split_(tp && tp_split_rows(pos, C)),
         ctrl_(ctl), rows_(C),
         R_(tp && tp->rows ? tp->rows : rows ? rows : s.rows), wide_(C > kPfC), rsplit_(tp && rsplit),
         r0_(rsplit_ && tp->rank == 1 ? tp_rows_cut(C) : 0),
-        mine_(!rsplit_ ? C : tp->rank == 1 ? C - tp_rows_cut(C) : tp_rows_cut(C)) {}
+        mine_(!rsplit_ ? C : tp->rank == 1 ? C - tp_rows_cut(C) : tp_rows_cut(C)), resid_(resid) {}
 
   void run() {
     begin();
@@ -132,12 +133,13 @@ class Walk {
   }
   void end() {
     if (two_ && part_.device == 0) combine(moe_src(), false, nullptr);   // _Y_NN (dense: _S1_NN): H crosses
+    if (resid_) resid_end();
     if (mtp_) mtp_pass();
     if (!runs_.empty()) return;
     const size_t want =
         tp_ ? prefill_device_launches(c_, model::Q4Placement::one(c_), 0, pos_, C_)
             : prefill_device_launches(d_, b().placement, part_.device, pos_, C_, injected_ != nullptr, mtp_ != nullptr) +
-                  taps_here();
+                  taps_here() + (resid_ ? 1 + 3 * size_t(resid_->n) : 0);
     require(n_ == want, "device " + std::to_string(part_.device) + "'s chunk at " + std::to_string(pos_) + " (" +
                             std::to_string(C_) + " rows) appended " + std::to_string(n_) + " launches, not the " +
                             std::to_string(want) + " runtime::qwen4exp::prefill_device_launches gives");
@@ -300,6 +302,8 @@ class Walk {
       require(part_.device == b().device && part_.first == b().placement.first(b().device) &&
                   part_.end == b().placement.end(b().device),
               "the loaded part and the buffers are not the same device's");
+      require(!resid_ || (!two_ && !mtp_ && !taps_ && runs_.empty() && part_.final_mixer),
+              "the residual tap runs on one card's chunk without the head's pass or the drafter's taps");
       if (part_.device == 0) require(bool(part_.embed), "device 0 holds no embedding");
       if (b().holds_ple())
         require(m_.ple_device == part_.device && m_.ple.ptrs, "the PLE layer's device holds no pointer table");
@@ -514,6 +518,41 @@ class Walk {
       n += read ? l + 1 >= part_.first && l + 1 < part_.end : l >= part_.first && l < part_.end && l + 1 < d_.layers;
     return n;
   }
+  // The residual tap (Q4PfResid): layer l's H rows to host memory when `layers` names l - one copy when the rows are
+  // consecutive, else a copy a row.
+  void resid_rows(uint32_t l) {
+    const Q4PfResid& t = *resid_;
+    const auto it = std::find(t.layers->begin(), t.layers->end(), l);
+    if (it == t.layers->end() || t.n == 0) return;
+    const size_t row = size_t(d_.hc_n()) * 2;
+    uint8_t* dst = t.H + size_t(it - t.layers->begin()) * t.pitch;
+    const uint8_t* src = static_cast<const uint8_t*>(H_()) + size_t(t.r0) * row;
+    if (t.stride == 1) return cx_.copy(dst, src, size_t(t.n) * row);
+    for (uint32_t i = 0; i < t.n; ++i) cx_.copy(dst + i * row, src + size_t(i) * t.stride * row, row);
+  }
+  // After the last layer: the last MoE output folded into H (_Y_NN over the chunk), that H's rows when `layers` names
+  // desc.layers, then a row at a time decode's final mixer over the folded row (prefill_head's three launches with
+  // nothing pending: combine _X M 1, the down, the up-mix) and its output row b.x to host memory.
+  void resid_end() {
+    combine(moe_src(), false, nullptr);
+    src_ = HcSrc::None;
+    resid_rows(d_.layers);
+    const Q4PfResid& t = *resid_;
+    const loader::Q4HcOffsets o = loader::q4_hc_offsets(d_, false);
+    const l0::Mem& mixer = *part_.final_mixer;
+    for (uint32_t i = 0; i < t.n; ++i) {
+      const uint8_t* h = static_cast<const uint8_t*>(H_()) + (size_t(t.r0) + size_t(i) * t.stride) * d_.hc_n() * 2;
+      launch(kc_(kq::hc_combine_norm_variant(1, HcSrc::None, 0, true, sh()), "q4_hc_combine_norm"), d_.hc, 1, 1,
+             {PtrArg(ctrl()), PtrArg(h), PtrArg(h), PtrArg(b().inj.ptr()), PtrArg(at(mixer, o.norm)),
+              PtrArg(b().xn.ptr())});
+      launch(kc_(kq::hc_down_i8_variant(1, false, false, sh()), "q4_hc_down_i8"), o.down_n / 16, 1, 1,
+             {PtrArg(at(mixer, o.down)), PtrArg(b().xn.ptr()), PtrArg(b().down_f32.ptr())});
+      launch(kc_(kq::hc_up_mix_variant(1, false, true, sh()), "q4_hc_up_mix"), d_.hidden / 16, 1, 1,
+             {PtrArg(ctrl()), PtrArg(b().down_f32.ptr()), PtrArg(at(mixer, o.up)), PtrArg(b().xn.ptr()),
+              PtrArg(b().x.ptr()), PtrArg(b().inj.ptr())});
+      cx_.copy(t.x + size_t(i) * d_.hidden * 2, b().x.ptr(), size_t(d_.hidden) * 2);
+    }
+  }
   // A gated residual: combine_norm -> xn; the down||inject slab + pf_gemm -> down_f32 (pitch 512); then the up-mix:
   // `gemm` (the chunk's walk) on the matrix engine - q4_hc_up_act (ctrl, down_f32, a, inj) grid (C) -> the 640 bf16
   // activations in h and inj, the up linear's hi||lo slabs (q4_hc_up_slab_i8, K 640) + pf_gemm -> fp32 sums
@@ -585,6 +624,7 @@ class Walk {
     if (l == d_.ple_layer) ple(L);
     hc(*L.hc_attn);
     if (tapped() && kq::taps_at_read(sh()) && l > 0) tap(l - 1);   // layer l - 1's tap: this read
+    if (resid_) resid_rows(l);
     if (d_.is_qsa(l))
       qsa(l, L);
     else
@@ -1307,6 +1347,7 @@ class Walk {
   // without the split); its fold, norm and up-mix cover those, the blocks every row
   const bool rsplit_;
   const uint32_t r0_, mine_;
+  const Q4PfResid* resid_;   // the residual tap's rows of this chunk, or null
   HcSrc src_ = HcSrc::None;
   void* slices_ = nullptr;   // what a pending Slices combine folds off the card (tp: fold_)
   bool y_slices_ = false;    // the pending _Y fold reads slices_ (a mixer's bf16 partial), not y_()
@@ -1358,9 +1399,9 @@ void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPrefi
                    const loader::Q4DevicePart& part, Qwen4ExpBuffers& b, uint32_t pos, uint32_t C,
                    const l0::Mem* injected, bool two_cards, const Qwen4ExpMtpPrefill* mtp, const Control* ctl,
                    const uint32_t* ids, const Q4PfRing* ring, const Q4PfTaps* taps, const void* ple_stage,
-                   uint32_t rows, const Q4PfMedia* media) {
+                   uint32_t rows, const Q4PfMedia* media, const Q4PfResid* resid) {
   Walk(cx, kc, s, m, part, b, pos, C, injected, two_cards, mtp, ctl, ids, nullptr, ring, nullptr, taps, ple_stage, false,
-       rows, media)
+       rows, media, resid)
       .run();
 }
 

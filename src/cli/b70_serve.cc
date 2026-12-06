@@ -45,6 +45,7 @@
 #include "cli/qwen4exp_dflash.h"
 #include "cli/qwen4exp_serve.h"
 #include "cli/replica_engine.h"     // --parallel replica
+#include "cli/resid_dump.h"         // --resid-dump
 #include "cli/slots_engine.h"      // sequence slots on one card
 #include "cli/served_name.h"
 #include "cli/serve_reconfigure.h"
@@ -337,6 +338,11 @@ struct Flags {
                "prompt ids one request gets in a prefill call, and the rows of a prompt pass - a\n"
                "multiple of 64 up to the width the engine planned (the default). For A/Bs of the width.")]]
   Arg<uint32_t> prefill_chunk;
+  [[=Help("DIR", "the residual-stream study: a /v1/completions request from this machine whose body has a\n"
+                 "\"resid_dump\" object gets its prompt pass's residual stream written to DIR (layers' hidden\n"
+                 "states as .npy files; tools/interp/README.md). The Qwen4 family on one card with --spec off,\n"
+                 "--prefix-cache-gb 0, --vision off and one request at a time; off without it.")]]
+  std::string resid_dump;
 };
 
 // POST /v1/control/reconfigure (cli/serve_reconfigure.h): what run() resolved - the proposer, --host-experts - for the
@@ -1507,6 +1513,9 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   }
   if (explain_auto_without_drafter)
     std::print(stderr, "spec: auto -> mtp ({})\n", cq::auto_keeps_head("", da.pipe.mode));
+  if (!a.resid_dump.empty() && (replica || da.pipe.pairs() || cq::devices_of(da) != 1))
+    throw std::runtime_error("--resid-dump runs on one card, and --parallel auto picked two here: give --parallel 1, "
+                             "or show one card (ZE_AFFINITY_MASK)");
   if (da.pipe.pairs()) {
     cli::require_four_devices_for_pairs(da.pipe, da.cards);
     return da.pipe.mode == cli::Parallel::ReplicaTp
@@ -1936,6 +1945,32 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   cli::InPlace in = g_in_place;
   host_experts_switch(in, engine.cpu_experts(), da.host_experts);
   reconfigure_in_place(options, engine_adapter, a.dflash.on, false, in);
+  // --resid-dump: the request's prompt pass tapped (Qwen4ExpEngine::set_resid_tap), its files written after it
+  if (!a.resid_dump.empty()) {
+    const std::string build = std::format("kernels {:016x}", server::disk_build_hash(kernels::kernel_dir()));
+    const std::string model = options.served_model + " (" + a.snapshot_dir + ")";
+    options.resid_dump = [&engine, dir = a.resid_dump, model, build](
+                             const nlohmann::ordered_json& field, const std::function<std::vector<uint32_t>()>& run) {
+      const model::Qwen4ExpDesc& d = engine.model().desc;
+      cli::ResidRequest r;
+      try {
+        r = cli::parse_resid_request(field, d.layers);
+      } catch (const std::invalid_argument& error) {
+        throw server::BadRequest(error.what());
+      }
+      runtime::qwen4exp::Qwen4ExpEngine::ResidTap tap{r.from, r.stride, r.layers, nullptr, 0};
+      engine.set_resid_tap(&tap);
+      const struct Off {
+        runtime::qwen4exp::Qwen4ExpEngine& e;
+        ~Off() { e.set_resid_tap(nullptr); }
+      } off{engine};
+      const std::vector<uint32_t> ids = run();
+      return nlohmann::json(cli::write_resid_files(dir, r, ids, tap.n, d.layers, d.hc, d.hidden, tap.rows->ptr(),
+                                                   model, build));
+    };
+    std::print(stderr, "resid dump: on, into {} (/v1/completions requests from this machine with a \"resid_dump\" "
+               "object)\n", a.resid_dump);
+  }
   // After every pinned allocation (the prefix cache's too): the first request does not pay the mirrors' first reads.
   std::print(stderr, "experts: the host-memory experts read once on every card in {:.0f} ms\n",
              engine.read_host_experts());
@@ -2538,6 +2573,25 @@ int run(int argc, char** argv) {
   if (f.max_num_seqs.value == 0) throw std::runtime_error("--max-num-seqs 0 would serve no request");
   uint32_t max_num_seqs = f.max_num_seqs.value;
   const bool have_max_num_seqs = f.max_num_seqs.given;
+  // --resid-dump: the residual-stream study's server (cli/resid_dump.h), its prompt pass as one card runs it alone
+  if (!f.resid_dump.empty()) {
+    const auto refuse = [](const std::string& why) { throw std::runtime_error("--resid-dump: " + why); };
+    if (!cli::qwen4exp::is_qwen4exp(path))
+      refuse("the residual tap is built into the Qwen4 family's prompt pass (Qwen4-35B-A3B, Qwen3.8-Flash-Next); this "
+             "checkpoint is not one - drop --resid-dump");
+    if (spec_arg != "off") refuse("needs --spec off: the tapped prompt pass runs without the MTP head or a drafter");
+    if (prefix_auto || prefix_cache_gb != 0)
+      refuse("needs --prefix-cache-gb 0: every dump prefills its whole prompt, and a restored prefix would skip the "
+             "positions it taps");
+    if (f.vision != "off") refuse("needs --vision off: the tap reads text prompts");
+    if (pipe.mode != cli::Parallel::One && pipe.mode != cli::Parallel::Auto)
+      refuse("runs on one card: give --parallel 1 (pp and tp split the prompt pass over two cards)");
+    if (max_num_seqs > 1) refuse("serves one request at a time: drop --max-num-seqs");
+    std::filesystem::create_directories(f.resid_dump);
+    if (::access(f.resid_dump.c_str(), W_OK) != 0)
+      refuse(f.resid_dump + " is not writable: give a directory this process can write (in a container, mounted "
+             "read-write)");
+  }
   // Qwen3.8-Flash-Next only - its development mode (--layers N|auto until the full model fits).
   const bool have_q4_layers = f.layers.given, q4_layers_auto = have_q4_layers && f.layers.value == "auto";
   const uint32_t q4_layers = have_q4_layers && !q4_layers_auto ? cli::flags::parse_u32("--layers", f.layers.value) : 0;
@@ -2935,6 +2989,7 @@ int run(int argc, char** argv) {
     qa.prefix_bytes = prefix_auto ? 0 : size_t(prefix_cache_gb) << 30;   // settle counts an explicit cache
     // --vision: the tower's VRAM kept off device 0 before the KV and the experts are sized
     qs.vision_dir = vision_dir;
+    qs.resid_dump = f.resid_dump;
     qs.vision_max_pixels = f.vision_max_pixels.value;
     qs.vision_min_pixels = f.vision_min_pixels.value;
     if (!qs.vision_dir.empty())

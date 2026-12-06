@@ -39,6 +39,8 @@ struct Request {
   // the chat format's (Kolibri-1 hands it to its template);
   // every other model ignores it, as before.
   nlohmann::json reasoning_effort;
+  // b70-serve --resid-dump's field as sent (server::Options::resid_dump), null when absent.
+  nlohmann::ordered_json resid_dump;
 };
 
 struct BadRequest : std::runtime_error {

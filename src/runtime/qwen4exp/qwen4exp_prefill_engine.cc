@@ -445,6 +445,12 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     require(settle(i), "device " + std::to_string(i) + "'s last decode step is still running");
   need_pages(base + uint32_t(ids.size()), "a prompt");   // several requests: the prompt's KV pages first
   if (injected_) require(bool(pf_inject_), "the injected run on prefill needs set_prefill_injector's lists");
+  if (resid_)
+    require(devices() == 1 && !q().mtp && !drafter_ && !injected_ && resid_->from >= base &&
+                resid_->from < base + ids.size(),
+            "the residual tap runs on one card without the MTP head, the drafter or the injected run, from a position "
+            "of this prompt (from " + std::to_string(resid_->from) + ", the prompt's positions " +
+                std::to_string(base) + " to " + std::to_string(base + ids.size() - 1) + ")");
   // the prefill's GDN path reads gdn_state directly, so the rows a commit left are replayed into it
   // first; a verify waiting for its commit is dropped (the prompt continues from pos).
   if (spec_on()) {
@@ -531,7 +537,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   // outputs are those of the chunks. The 4096-id prompt of a benchy run: 555 ms of walk as two 2048-row chunks, 512 ms
   // as one pass.
   const auto joins = [&](uint32_t j) {
-    return j + 1 < n && !drafter_ && !inj && chunks[j].C + chunks[j + 1].C <= wrows &&
+    return j + 1 < n && !drafter_ && !inj && !resid_ && chunks[j].C + chunks[j + 1].C <= wrows &&
            std::min(chunks[j].C, chunks[j + 1].C) > prefill::kPfSmallMaxRows;
   };
   std::vector<uint32_t> u0;   // each unit's first chunk
@@ -596,6 +602,30 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       std::print(stderr, "drafter projection: {} rows at pos {} at prefill width, {:.2f} ms\n", rows, at,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   };
+  // the residual tap: its rows in host memory, and each chunk's (Q4PfResid) - output row k is position from + k stride
+  std::vector<Q4PfResid> cres(resid_ ? n : 0);
+  if (resid_) {
+    const uint32_t from = resid_->from, stride = resid_->stride;
+    resid_->n = (N - 1 - from) / stride + 1;
+    const size_t row = size_t(d.hc_n()) * 2, pitch = resid_->n * row;
+    resid_->rows = std::make_unique<l0::Mem>(stage_ctx(0), l0::MemKind::Host,
+                                             resid_->layers.size() * pitch + size_t(resid_->n) * d.hidden * 2);
+    uint8_t* const out = resid_->rows->as<uint8_t>();
+    for (uint32_t j = 0; j < n; ++j) {
+      const Chunk& c = chunks[j];
+      const uint32_t k0 = c.pos > from ? (c.pos - from + stride - 1) / stride : 0, p0 = from + k0 * stride;
+      Q4PfResid& t = cres[j];
+      t.stride = stride;
+      t.layers = &resid_->layers;
+      t.pitch = pitch;
+      if (p0 < c.pos + c.C) {
+        t.r0 = p0 - c.pos;
+        t.n = (c.pos + c.C - 1 - p0) / stride + 1;
+      }
+      t.H = out + size_t(k0) * row;
+      t.x = out + resid_->layers.size() * pitch + size_t(k0) * d.hidden * 2;
+    }
+  }
   bool sent[kPfDepth] = {true, true};   // P4's test hook: whether device 0's half of the slot's pair was appended
 
   // --n-gram-location ssd: chunk j's PLE q rows read from the drive into slot j % kPleSlots on the PLE layer's device, read
@@ -690,7 +720,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
                                        chunks[j0].C, inj ? D.inj[k0].get() : nullptr, false, head ? &mp[k0] : nullptr,
                                        D.ctl_at(k0), D.ids_at(k0), staged ? &ring : nullptr,
                                        drafter_ ? &ctaps[j0] : nullptr, pd == 0 ? ple_rows(j0) : nullptr, wrows,
-                                       D.media_at(k0));
+                                       D.media_at(k0), resid_ ? &cres[j0] : nullptr);
     } else {
       // the runs' ids back to back in the first chunk's slot; each run its chunk's Controls and PLE rows
       std::array<Q4PfRun, 2> pr{};
@@ -938,7 +968,10 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   set_ctl(base + uint32_t(ids.size()) - 1, 1);
   {
     Qwen4ExpPrefillState::Dev& D = *P.dev[ndev - 1];
-    const void* R_last = q().mtp ? static_cast<const uint8_t*>(mp[0].R->ptr()) + size_t(C) * d.hc_n() * 2 : nullptr;
+    // the residual tap's walk left H folded (Q4PfResid): the head reads the last row with nothing pending
+    const void* R_last = q().mtp ? static_cast<const uint8_t*>(mp[0].R->ptr()) + size_t(C) * d.hc_n() * 2
+                         : resid_ ? static_cast<const uint8_t*>(D.s.H.ptr()) + size_t(last_row) * d.hc_n() * 2
+                                  : nullptr;
     // the head reads and writes the device's Control (device memory): the host's in, then its pos and id back
     Qwen4ExpBuffers& hb = stage_buffers(ndev - 1);
     stage_imm(ndev - 1).copy(hb.control.ptr(), stage_control(ndev - 1), sizeof(Control));

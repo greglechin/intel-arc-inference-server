@@ -120,6 +120,7 @@ struct ServeArgs {
   std::string vision_dir;                // --vision: the checkpoint whose tower and image processor run (empty: none)
   uint32_t vision_max_pixels = 0;        // --vision-max-pixels
   uint32_t vision_min_pixels = 0;        // --vision-min-pixels (0: the checkpoint's own)
+  std::string resid_dump;                // --resid-dump: the directory the residual tap writes to (empty: off)
   bool loads_head() const { return mtp_k > 0 || spec_lookup; }
 };
 
