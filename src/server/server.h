@@ -231,8 +231,9 @@ class Server {
   // prefill-chunk and spec-fixed-k), applied to opts_ or refused into `done`; the other keys stay in `settings`.
   void own_settings(nlohmann::json& settings, Reconfigured& done);
   // A server of several requests: the scheduler (and the prefix cache per slot) over opts_; the restart after a
-  // control route stops it, puts the engine back to its loaded state and starts it again, the cache empty.
-  void start_scheduler();
+  // control route stops it, puts the engine back to its loaded state and starts it again, the cache empty (`restart`:
+  // a disk tier that cannot start again leaves it in RAM alone).
+  void start_scheduler(bool restart);
   void restart_scheduler();
   // A server of several requests: the control route's turn - the requests submitted before it finish, those after it
   // wait for end_turn(). With `if_idle` it is not taken (false) while a request runs or another turn is held.
