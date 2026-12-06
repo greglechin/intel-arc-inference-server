@@ -2587,6 +2587,8 @@ fi
     --prefix-cache-disk-gb x EXPECT "--prefix-cache-disk-gb expects a non-negative integer, got 'x'")
   b70_serve_reject(cli_reject_serve_flag_disk_gb_zero ${B70_NO_MODEL} --prefix-cache-disk ${CMAKE_CURRENT_BINARY_DIR}
     --prefix-cache-disk-gb 0 EXPECT "--prefix-cache-disk-gb 0 would store nothing")
+  b70_serve_reject(cli_reject_serve_flag_disk_gb_alone ${B70_NO_MODEL} --prefix-cache-disk-gb x
+    EXPECT "--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk")
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
