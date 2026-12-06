@@ -4,7 +4,7 @@
 # In:  AR_REPO the clone (default ~/auto-round); AR_REF the branch to build (default local-patches-v2 = upstream
 #      intel/auto-round main + our one local commit: cached OpenCodeInstruct parquet, local-only snapshot load);
 #      AR_COMMIT set by the caller: build exactly that commit (a run's recorded hash, or the old pin
-#      a6cf748739f2dd58e6c16b0ac849e92af7396e32 on the branch pin-a6cf7487-2026-11-13)
+#      a6cf748739f2dd58e6c16b0ac849e92af7396e32, no longer kept in the clone: only the branch moves forward)
 # Out: AR_COMMIT (the 40-hex hash AR_REF had at this moment), AR_BASE (its first parent: the upstream main commit
 #      under our local commit), AR_REF, AR_PATCH=0, AR_REPO - all exported, so the detached `run` process builds
 #      the hash `start` resolved even if the branch moves in between. ar_pin.sh keys the package cache on the hash.

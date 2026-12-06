@@ -226,8 +226,8 @@ struct Flags {
                "(packed int4) or z-lab/Qwen3.8-27B-DFlash2 (int8 at load); --spec auto takes the first\n"
                "in the HF cache, --spec dflash needs it named. Inkling DFlash 2: packed int4 g64\n"
                "export or bf16 release (loaded as int8). Qwen3.8-Flash-Next, Qwen4-35B-A3B: their\n"
-               "drafter from the HF cache when not named (Qwen4-35B-A3B: RadixArk/Qwen4-35B-A3B-Dflash2,\n"
-               "int8 at load).")]]
+               "drafter from the HF cache when not named: our packed int4 export, else the bf16 release\n"
+               "(int8 at load); Qwen4-35B-A3B on pp / tp: the bf16 release.")]]
   Arg<std::string> draft_model;
   [[=Help("N", "how many requests run at once (vLLM's flag); the context follows. 1:\n"
                "one request at the largest context that fits. N > 1 (Qwen3.8): the\n"
@@ -2592,7 +2592,7 @@ int run(int argc, char** argv) {
     const std::string q4_name = cli::qwen4exp::model_name(path);
     const bool flash_next = q4_name == "Qwen3.8-Flash-Next";
     const bool q4_moe = q4_name == "Qwen4-35B-A3B";
-    const std::string drafter = flash_next || q4_moe ? cli::qwen4exp::cached_drafter(q4_name) : "";
+    std::string drafter = flash_next || q4_moe ? cli::qwen4exp::cached_drafter(q4_name) : "";
     cli::Parallel q4_mode = pipe.mode;
     if (pipe.mode == cli::Parallel::Auto && q4_seqs) {
       q4_mode = get_hardware().cards >= 2 ? cli::Parallel::Pp : cli::Parallel::One;
@@ -2605,6 +2605,8 @@ int run(int argc, char** argv) {
       q4_files.emplace(loader::resolve_snapshot(path), qa);
       if (get_hardware().cards >= 2) q4_mode = cli::Parallel::Tp;
     }
+    if (q4_moe && (q4_mode == cli::Parallel::Pp || q4_mode == cli::Parallel::Tp))
+      drafter = cli::qwen4exp::cached_drafter(q4_name, true);
     const std::string why = cli::qwen4exp::auto_keeps_head(drafter, q4_mode, q4_name);
     auto_dflash = why.empty();
     if (auto_dflash) {
@@ -2649,11 +2651,13 @@ int run(int argc, char** argv) {
     const std::string q4_name = cli::qwen4exp::model_name(path);
     if (!cli::qwen4exp::has_drafter(q4_name))
       throw std::runtime_error("--spec dflash: " + q4_name + " has no DFlash drafter; --spec mtp drafts with its head");
-    dflash.model = cli::qwen4exp::cached_drafter(q4_name);
+    dflash.model = cli::qwen4exp::cached_drafter(
+        q4_name, pipe.mode == cli::Parallel::Pp || pipe.mode == cli::Parallel::Tp ||
+                     (pipe.mode == cli::Parallel::Auto && get_hardware().cards >= 2));
     if (dflash.model.empty())
       throw std::runtime_error("--spec dflash on " + q4_name + " needs its DFlash 2 drafter, which is not in the HF "
                                "cache: hf download " + cli::qwen4exp::drafter_repo(q4_name) +
-                               (q4_name == "Qwen4-35B-A3B" ? " (bf16, 0.8 GB; int8 at load)"
+                               (q4_name == "Qwen4-35B-A3B" ? " (our packed int4 export, 0.4 GB)"
                                                            : " (our packed int4 export, 0.5 GB)"));
     dflash.have_model = true;
     std::print(stderr, "spec: dflash (the DFlash 2 drafter {} from the HF cache)\n", dflash.model);

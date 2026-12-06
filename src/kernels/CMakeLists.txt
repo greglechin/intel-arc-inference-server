@@ -5534,6 +5534,13 @@ if(DFLASH_Q4M_BUILT)
     add_gemm_sm_variant(8 ${_k} ${_n} 1 2 WG)
     list(APPEND _q4m_small_m kernel_gemm_sm_i8w_M8_K${_k}_N${_n}_wg)
   endforeach()
+  # its packed int4 g64 export at the same 8 rows (kSmallMTuning's layout-1 rows: one slice, magic dequant)
+  foreach(kn "2048;2560" "2048;2048" "2048;12288" "6144;2048" "10240;2048" "2048;256" "2048;512")
+    list(GET kn 0 _k)
+    list(GET kn 1 _n)
+    add_gemm_sm_variant(8 ${_k} ${_n} 1 1 WG MG)
+    list(APPEND _q4m_small_m kernel_gemm_sm_M8_K${_k}_N${_n}_S1_L1_wg_mg)
+  endforeach()
   set_property(GLOBAL APPEND PROPERTY B70_GEMM_SM_KERNELS ${_q4m_small_m})   # gemm_sm_names_test's list
 endif()
 # ==== Qwen4-35B-A3B's DFlash 2 drafter ==== (end) ====

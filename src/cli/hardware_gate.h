@@ -41,6 +41,9 @@ inline Hardware hardware_gate() {
     std::println(stderr, "hardware: paired {{{}, {}}} ({:.1f} GB/s) and {{{}, {}}} ({:.1f} GB/s)",
                  hw.pairs[0][0], hw.pairs[0][1], hw.pair_bw_gbps[0],
                  hw.pairs[1][0], hw.pairs[1][1], hw.pair_bw_gbps[1]);
+  if (hw.experimental)
+    std::println(stderr, "warning: Intel Arc Pro B60 support is experimental (ALLOW_B60_EXPERIMENT=1): not yet properly "
+                         "tested; it runs the same kernels as the B65. No guarantees - at your own risk");
   if (hw.untested)
     std::println(stderr, "note: this engine is tuned and tested on the Intel Arc Pro B70; the B65 runs the same "
                          "kernels but has not been tested");

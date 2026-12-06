@@ -269,14 +269,16 @@ void check_hardware_rule() {
   CHECK(says([&] { cli::check_hardware({g}, false); }, "is not an Intel GPU (vendor 0x10DE)"));
   g = b70();
   g.device_id = 0xE211;
-  CHECK(says([&] { cli::check_hardware({g}, false); }, "Intel Arc Pro B60: not yet tested on this machine"));
+  CHECK(says([&] { cli::check_hardware({g}, false, false); }, "Intel Arc Pro B60: not yet tested on this machine"));
+  CHECK(says([&] { cli::check_hardware({g}, false, false); }, "ALLOW_B60_EXPERIMENT=1 runs it as experimental"));
+  CHECK(cli::check_hardware({g}, false, true).experimental);   // ALLOW_B60_EXPERIMENT=1
   g.device_id = 0x56A0;
   CHECK(says([&] { cli::check_hardware({g}, false); }, "device id 0x56A0) is not a supported card"));
   g = b70();
   g.xe_cores = 20;
   CHECK_EQ(cli::check_hardware({g}, false).cards, 1u);
   CHECK_EQ(cli::check_hardware({b70(), g}, true).cards, 2u);
-  std::printf("hardware gate: B70 and B65 pass with matching cards, B65 is untested, mixed pairs and B60 are refused\n");
+  std::printf("hardware gate: B70 and B65 pass with matching cards, B65 is untested, mixed pairs are refused, B60 runs with the experimental disclaimer (ALLOW_B60_EXPERIMENT=1)\n");
 }
 }  // namespace
 

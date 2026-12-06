@@ -27,7 +27,7 @@ first-token times: [docs/benchmarks.md](docs/benchmarks.md).
 
 | model | setup | prefill | code | prose | tool calls | llama-benchy |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B | one card, DFlash 2 | 7,889 (32k) | 289 | 179 | 191 | 197 (4k) |
+| Qwen4-35B-A3B | one card, DFlash 2 | 7,889 (32k) | 305 | 185 | 211 | 207 (4k) |
 | Qwen4-35B-A3B | two cards `tp`, DFlash 2 | 9,898 (32k) | 303 | 179 | 206 | 206 (4k) |
 | Qwen4-35B-A3B | two cards `replica`, 8 requests, DFlash 2 | 12,047 (4k) | 876 | 456 | 358 | 562 (4k) |
 | Qwen4-35B-A3B | two cards `tp`, 4 requests, DFlash 2 | 8,762 (4k) | 432 | 245 | 162 | 254 (4k) |
@@ -55,7 +55,8 @@ Inkling 2 Mini runs its own release:
 
 - **[Qwen4-35B-A3B](https://huggingface.co/urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ)** - MoE, 256 experts (8 a
   token), linear attention beside sparse attention, MTP head: Qwen3.8-Flash-Next's design at a smaller width, with the
-  [DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) for faster writing (one card, `replica`,
+  [DFlash 2 drafter](https://huggingface.co/urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound) (our int4 export; `pp` and `tp` load
+  its [bf16 release](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)) for faster writing (one card, `replica`,
   `tp` and `pp`, also with several requests: up to 4 a card, 8 on two cards). One card,
   its n-gram table read from the model's drive (a fast NVMe); 262,144 tokens of context, 524,288 with
   `--kv-cache int8`. On two cards `tp`, `pp` or `replica` for up to 8 requests; `tp` and `pp` hold its full
@@ -77,12 +78,13 @@ The host needs Linux with the `xe` kernel driver (the container uses the host's 
 from kernel 7.4). The image brings the rest:
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.5.3
+docker pull urakozz/intel-arc-inference-server:1.5.4
 
 # the engine never downloads; fetch the model into the Hugging Face cache once
 # Qwen4-35B-A3B, about 41 GB with its n-gram table, and its drafter
 hf download urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
-hf download RadixArk/Qwen4-35B-A3B-Dflash2   # the DFlash drafter
+hf download urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound   # the DFlash drafter (one card, replica)
+hf download RadixArk/Qwen4-35B-A3B-Dflash2                       # its bf16 release, for pp and tp
 
 # Qwen3.8-Flash-Next, about 133 GB: skips 96 GB of the bf16 n-gram table, which only other engines read
 hf download urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ \
@@ -105,8 +107,8 @@ from Intel's graphics PPA `ppa:kobuk-team/intel-graphics` or the distro) and the
 1.34.0 or newer); glibc 2.43 or newer. See the tarball's own README.md for details.
 
 ```sh
-tar -xzf intel-inference-server-1.5.3-linux-x86_64.tar.gz
-./intel-inference-server-1.5.3/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
+tar -xzf intel-inference-server-1.5.4-linux-x86_64.tar.gz
+./intel-inference-server-1.5.4/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last --kv-cache int8
 ```
 
@@ -126,7 +128,7 @@ ctest --test-dir build
 # an OpenAI-compatible server on port 8000 (built from source: ./build/src/cli/b70-serve in place of $B70);
 # GET /health answers 503 while the model loads, 200 once it serves
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.5.3"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.5.4"
 
 # Qwen4-35B-A3B on one card: its DFlash drafter (the default once downloaded, else its MTP head), 262,144 tokens of
 # context
