@@ -18,8 +18,8 @@ and checks it:
 Per request it prints wall time, time to the first id, decode ids/s, prompt and completion tokens, cached tokens, and
 the image tokens the server counted (prompt tokens minus the same request without the image, minus the 2 vision
 markers) against the count transformers' smart_resize gives at --min-pixels / --max-pixels (the checkpoint's
-preprocessor_config.json: 65,536 and 16,777,216). Exit status: 0 every check passed, 1 a check failed, 2 the server
-is not reachable.
+preprocessor_config.json: 65,536 and 16,777,216; pass b70-serve's --vision-min-pixels / --vision-max-pixels).
+Exit status: 0 every check passed, 1 a check failed, 2 the server is not reachable.
 """
 import argparse
 import base64
@@ -378,7 +378,9 @@ def main(argv=None):
     ap.add_argument("--model", default=None, help="served model name (default: the one /v1/models lists)")
     ap.add_argument("--api-key", default=None, help="sent as a bearer token, for a proxy in front of the server")
     ap.add_argument("--timeout", type=float, default=900, help="seconds per request")
-    ap.add_argument("--min-pixels", type=int, default=65536, help="the server's smallest image (predicts image tokens)")
+    ap.add_argument("--min-pixels", type=int, default=65536,
+                    help="the server's smallest image: its --vision-min-pixels, else the checkpoint's "
+                         "(predicts image tokens)")
     ap.add_argument("--max-pixels", type=int, default=16777216, help="the server's largest image (predicts image tokens)")
     ap.add_argument("--repeat", type=int, default=3, help="digit codes to read")
     ap.add_argument("--max-tokens", type=int, default=64)

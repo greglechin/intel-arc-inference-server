@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -30,25 +31,44 @@ class VisionSide : public server::VisionIface {
   static constexpr size_t kKeptBytes = size_t(512) << 20;
 
   // `max_pixels`: the largest image the processor sizes to (--vision-max-pixels; it lowers preprocessor_config.json's
-  // longest_edge); the tower's scratch holds that many pixels' patches.
-  static vision::ProcessorConfig config(const std::string& snapshot, uint32_t max_pixels) {
+  // longest_edge); the tower's scratch holds that many pixels' patches. `min_pixels`: the smallest image
+  // (--vision-min-pixels; a smaller one is scaled up to it, as transformers' min_pixels does), 0: the checkpoint's
+  // shortest_edge.
+  // The scale-up rounds each side up to the patch grid, so an image may come out a little over max_pixels when the two
+  // are close; encode() refuses it.
+  static vision::ProcessorConfig config(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels = 0) {
     vision::ProcessorConfig c = vision::processor_config(snapshot);
-    if (max_pixels < c.min_pixels)
-      throw std::runtime_error("--vision-max-pixels " + std::to_string(max_pixels) + " is below the image processor's " +
-                               "smallest image, " + std::to_string(c.min_pixels) + " pixels; give at least that");
+    const uint32_t token = c.patch * c.merge * c.patch * c.merge;
+    if (min_pixels != 0) {
+      if (min_pixels < token)
+        throw std::runtime_error("--vision-min-pixels " + std::to_string(min_pixels) + " is below one image token's " +
+                                 std::to_string(token) + " pixels; give at least that");
+      c.min_pixels = min_pixels;
+    }
     c.max_pixels = std::min(c.max_pixels, max_pixels);
+    if (c.max_pixels < c.min_pixels) {
+      if (min_pixels != 0)
+        throw std::runtime_error("--vision-min-pixels " + std::to_string(min_pixels) + " is above the largest image, " +
+                                 std::to_string(c.max_pixels) + " pixels; lower it or raise --vision-max-pixels");
+      throw std::runtime_error("--vision-max-pixels " + std::to_string(max_pixels) + " is below the image " +
+                               "processor's smallest image, " + std::to_string(c.min_pixels) +
+                               " pixels; give at least that");
+    }
     return c;
   }
   static uint32_t max_patches(const vision::ProcessorConfig& c) { return c.max_pixels / (c.patch * c.patch); }
   // what the tower takes on its card (weights and scratch): the VRAM the planner keeps off device 0
   // (cli::qwen4exp::DecodeArgs::vision_bytes)
-  static size_t planned_bytes(const std::string& snapshot, uint32_t max_pixels) {
+  // The scratch holds the largest image's patches, so min_pixels only has to be valid (config's refusals), not planned.
+  static size_t planned_bytes(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels = 0) {
     const runtime::vision::VisionDesc d = runtime::vision::vision_desc(snapshot);
-    return runtime::vision::weight_bytes(d) + runtime::vision::scratch_bytes(d, max_patches(config(snapshot, max_pixels)));
+    return runtime::vision::weight_bytes(d) +
+           runtime::vision::scratch_bytes(d, max_patches(config(snapshot, max_pixels, min_pixels)));
   }
 
-  VisionSide(l0::Context& ctx, const std::string& snapshot, uint32_t image_token_id, uint32_t max_pixels)
-      : cfg_(config(snapshot, max_pixels)),
+  VisionSide(l0::Context& ctx, const std::string& snapshot, uint32_t image_token_id, uint32_t max_pixels,
+             uint32_t min_pixels = 0)
+      : cfg_(config(snapshot, max_pixels, min_pixels)),
         desc_(runtime::vision::vision_desc(snapshot)),
         tower_(ctx, snapshot, desc_, max_patches(cfg_)),
         pad_(image_token_id) {}
@@ -62,6 +82,11 @@ class VisionSide : public server::VisionIface {
         return it->second;
       }
     const vision::Patches p = vision::preprocess(vision::decode_image(vision::decode_data_url(url)), cfg_);
+    if (uint64_t(p.grid_t) * p.grid_h * p.grid_w > max_patches(cfg_))
+      throw std::invalid_argument("the image is sized to " + std::to_string(p.grid_h * cfg_.patch) + " x " +
+                                  std::to_string(p.grid_w * cfg_.patch) + " pixels, over --vision-max-pixels " +
+                                  std::to_string(cfg_.max_pixels) + ": send a smaller image or lower " +
+                                  "--vision-min-pixels");
     auto features = std::make_shared<std::vector<uint16_t>>(size_t(p.tokens(cfg_.merge)) * desc_.out_hidden);
     tower_.encode(p.bf16.data(), p.grid_t, p.grid_h, p.grid_w, features->data());
     std::print(stderr, "vision: an image of {:d} x {:d} patches, {:d} tokens, encoded in {:.1f} ms\n", p.grid_h,
