@@ -82,10 +82,7 @@ bool is_namespace_name(const std::string& s) {
   return s.size() == 32 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
-// The files under `root` a prune may delete: every namespace's entries (*.kv) and temporaries, and, outside the
-// namespaces at any depth, vLLM's filesystem offload tier's blocks (*.bin) and temporaries, so the two engines can share
-// one directory: its blocks count against the cap like ours and the oldest file goes first, whichever engine wrote it
-// (ns is empty for them).
+// The namespaces' files under `root`: the ones a prune may delete.
 struct Listed {
   fs::path path;
   uint64_t bytes;
@@ -95,28 +92,21 @@ struct Listed {
 std::vector<Listed> list_files(const std::string& root) {
   std::vector<Listed> out;
   std::error_code ec, stat_ec;
-  const auto add = [&](const fs::directory_entry& f, const std::string& ns, const char* kind) {
-    const std::string name = f.path().filename().string();
-    if ((!ends_with(name, kind) && !ends_with(name, ".tmp")) || !f.is_regular_file(stat_ec)) return;
-    const uint64_t bytes = f.file_size(stat_ec);
-    const auto mtime = f.last_write_time(stat_ec);
-    if (!stat_ec) out.push_back({f.path(), bytes, mtime, ns, name});
-  };
-  for (fs::recursive_directory_iterator d(root, fs::directory_options::skip_permission_denied, ec), end; !ec && d != end;
-       d.increment(ec)) {
-    const std::string name = d->path().filename().string();
-    if (d.depth() == 0 && is_namespace_name(name) && d->is_directory(stat_ec)) {
-      d.disable_recursion_pending();
-      std::error_code in;
-      for (fs::directory_iterator f(d->path(), in), fend; !in && f != fend; f.increment(in)) add(*f, name, ".kv");
-    } else {
-      add(*d, "", ".bin");
+  for (fs::directory_iterator d(root, ec), end; !ec && d != end; d.increment(ec)) {
+    const std::string ns = d->path().filename().string();
+    if (!is_namespace_name(ns) || !d->is_directory(stat_ec)) continue;
+    std::error_code in;
+    for (fs::directory_iterator f(d->path(), in), fend; !in && f != fend; f.increment(in)) {
+      const std::string name = f->path().filename().string();
+      const bool kv = ends_with(name, ".kv"), tmp = ends_with(name, ".tmp");
+      if ((!kv && !tmp) || !f->is_regular_file(stat_ec)) continue;
+      const uint64_t bytes = f->file_size(stat_ec);
+      const auto mtime = f->last_write_time(stat_ec);
+      if (!stat_ec) out.push_back({f->path(), bytes, mtime, ns, name});
     }
   }
   return out;
 }
-
-bool is_entry(const std::string& name) { return ends_with(name, ".kv") || ends_with(name, ".bin"); }
 }  // namespace
 
 uint64_t disk_checksum(const void* p, size_t n, uint64_t seed) {
@@ -176,7 +166,7 @@ uint64_t disk_free_bytes(const std::string& dir) {
 uint64_t disk_held_bytes(const std::string& dir) {
   uint64_t n = 0;
   for (const Listed& f : list_files(dir))
-    if (is_entry(f.name)) n += f.bytes;
+    if (ends_with(f.name, ".kv")) n += f.bytes;
   return n;
 }
 
@@ -421,10 +411,10 @@ void PrefixDisk::prune() {
   std::error_code ec;
   std::vector<Listed*> kv;
   for (Listed& f : files) {
-    if (is_entry(f.name)) {
+    if (ends_with(f.name, ".kv")) {
       total += f.bytes;
       kv.push_back(&f);
-    } else if (now - f.mtime > kStaleTemporary) {   // another namespace's or engine's crash leftovers
+    } else if (now - f.mtime > kStaleTemporary) {   // another namespace's crash leftovers
       fs::remove(f.path, ec);
     }
   }
@@ -445,7 +435,7 @@ void PrefixDisk::prune() {
     freed += f->bytes;
     ++n;
     if (f->ns == ns_) own.push_back(f->name);
-    else if (!f->ns.empty()) touched.insert(f->ns);
+    else touched.insert(f->ns);
   }
   for (const std::string& ns : touched) {   // an older model's directory with nothing left but its note
     const fs::path dir = fs::path(cfg_.dir) / ns;

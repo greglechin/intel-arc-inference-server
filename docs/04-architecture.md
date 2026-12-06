@@ -461,8 +461,6 @@ from disk in Y ms` follows the `prefix:` line of such a request.
 
 A second thread keeps the whole `DIR` under the cap (`--prefix-cache-disk-gb`): when it is over, it deletes the files
 with the oldest modification time, from every namespace (so an older model's files age out), down to 90 % of the cap.
-vLLM's filesystem offload tier can share `DIR` with it: its blocks (`*.bin`, at any depth outside the namespaces) count
-against the cap and go by the same order, whichever engine wrote the oldest file; its temporaries an hour old go too.
 A file's modification time is the last use of its entry: a writer touches it when the entry is stored again, matched
 by a plan or restored. A pruned entry is dropped from the tree when the cache next looks. At shutdown the writer
 finishes what is queued (at most 64 entries and 2 GiB), then the memory goes back; `POST /v1/control/reset` deletes

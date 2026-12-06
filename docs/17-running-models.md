@@ -38,7 +38,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefill-backend l0\|l0-int8` | `l0` | the prompt pass: bf16, or int8 on the matrix engines (faster; Qwen3.8 and Ornith). On Qwen3.8 `int8` means every prompt linear, the context (it implies `--kv-cache int8`) and the attention scores in int8: 40-47 % faster prompts; measured against the bf16 pass, the most likely next token differs at 3 of 585 positions and 0 of 12 long exact-copy tool calls changed. On Ornith: its experts in int8 |
 | `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM, locked against swap when `ulimit -l` covers it; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off |
 | `--prefix-cache-disk DIR` | off | also keep the prefix cache's entries in `DIR`: they outlive their eviction from RAM and a restart, and a long session pushed out of RAM comes back from the disk instead of being read again. Needs the RAM cache (not `--prefix-cache-gb 0`); see [the disk tier](#the-disk-tier) |
-| `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it and vLLM's offload blocks (the oldest used go first); `auto` = half of what the filesystem can give it, refused below 1 GiB |
+| `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, refused below 1 GiB |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
@@ -166,11 +166,6 @@ line. Without the flag nothing changes: no thread, no file, no check.
   when it is over, the files with the oldest last use go first, down to 90 % of the cap, whichever model wrote them. Give
   it the space you can spare; `auto` takes half of the filesystem's free space at the start. The RAM tier sets how much
   of a session comes back at once: size `--prefix-cache-gb` for the longest session you want restored whole.
-- **Sharing the directory with vLLM.** vLLM's filesystem offload tier writes its blocks as `*.bin` files in
-  subdirectories; in the same `DIR` they count against the cap and go oldest first with these files, so when the two
-  engines take turns on one disk this server has all of it while it runs, vLLM's oldest blocks falling off as it needs
-  room. Give both about the same cap (this one counts GiB: `--prefix-cache-disk-gb 250` is 268 GB) and point vLLM's
-  tier at the same directory.
 - **What survives a restart.** Every entry whose file was complete, as long as the model (the snapshot path, so the
   revision), `--kv-cache`, the drafter, `--prefill-backend` and the build (the executable and every compiled kernel,
   byte for byte) are the ones that wrote it. A server started with another of them reads and writes another
