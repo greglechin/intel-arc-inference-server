@@ -4031,6 +4031,7 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
   q4_set_bind(pf_dequant_slab_K${HIDDEN}_N${_qkvg}_L0)
   q4_set_bind(pf_dequant_slab_K${HIDDEN}_N${_qkvg}_L0_BS)
   q4_set_bind(pf_dequant_slab_K${_zn}_N${HIDDEN}_L0)
+  q4_set_bind(pf_dequant_slab_K${_zn}_N${HIDDEN}_L0_BS)
   # the l0-int8 walk (runtime::qwen4exp::pf_int8_variants): the rotating quantiser at each K, the requant, pf_gemm_i8
   foreach(n pf_quant_had_K${HIDDEN} pf_quant_had_K${_zn} pf_requant_rot_L0 pf_gemm_i8 pf_gemm_i8_B16)
     q4_set_bind(${n})
