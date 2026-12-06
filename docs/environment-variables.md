@@ -43,6 +43,7 @@ value not listed is refused.
 | `B70_Q4_LOAD_HASH` | Qwen3.8-Flash-Next, Qwen3.8 (any load) | unset | `1` prints one line of hashes of every loaded buffer (each card's weights read back; Flash-Next's host experts and PLE table) after the load, for comparing two loader versions byte for byte. Adds up to a minute |
 | `B70_CPU_EXPERTS_AVX2` | Qwen3.8-Flash-Next (host-RAM experts computed on the CPU) | unset | `1` uses the AVX2 kernel even on a CPU with AVX-512; the startup line then says `AVX2 (forced)`. The AVX-512 kernel has not yet been tested; if output looks wrong (garbage, wrong tokens), please report it and set `B70_CPU_EXPERTS_AVX2=1` to use the AVX2 kernel |
 | `B70_Q4_PROFILE` | Qwen3.8-Flash-Next (`b70-decode --bench`) | unset | `R`: after the bench, print each launch's mean device time over R profiled replays. For probes |
+| `B70_QSA_BF16` | Qwen4-35B-A3B on one card (`b70-serve`, `b70-decode`) | `0` | `1` scores the sparse attention's indexer in bf16 (the queries and the compressed keys of 4 positions, as vLLM keeps them) instead of int4 x int4 after a Hadamard: every pass (the prompt pass, decode, the MTP and DFlash verify rows, several requests' paged forms) binds the bf16 binaries, and a key block takes 256 B instead of 72, which the plan and the prefix cache count (0.46 KB more a position over the 10 indexer layers). For comparing the two forms; `pp`, `tp` and other models are refused |
 
 ## The scripts in `tools/`
 

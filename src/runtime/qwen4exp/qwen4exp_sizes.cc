@@ -91,6 +91,7 @@ size_t kv_bytes_per_pos(const model::Qwen4ExpDesc& d) {
 size_t kv_row_bytes(const model::Qwen4ExpDesc& d) { return size_t(d.kv_n()) * (d.kv8 ? 1 : 2); }
 size_t kv_scale_row_bytes(const model::Qwen4ExpDesc& d) { return d.kv8 ? size_t(d.kv_heads) * 2 : 0; }
 size_t idx_key_slot_bytes(const model::Qwen4ExpDesc& d) {
+  if (d.idx_bf16) return size_t(d.idx_dim) * 2;          // the bf16 key (q4_qsa.cl without QSA_I4H)
   return size_t(d.idx_dim) / 2 + 4 * (d.idx_dim / 64);   // the packed key: nibbles, then a group's fp32 scale a 64
                                                          // dims (q4_qsa.cl I4_KEY_BYTES: 72 at 128, 144 at 256)
 }
@@ -434,6 +435,9 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
                              bool int8_head, bool mtp, bool debug_tap, bool prefill, uint32_t pf_rows,
                              const model::DFlashDesc* dflash, loader::DraftFormat df_format) {
   model::validate(p, d);
+  if (d.idx_bf16 && kernels::qwen4exp::shapes_of(d) != &kernels::qwen4exp::kQwen4Moe)
+    throw std::invalid_argument(d.name + ": B70_QSA_BF16=1 (the bf16 indexer) is built for Qwen4-35B-A3B's shapes "
+                                "only");
   std::vector<DevicePlan> out(p.devices);
   for (uint32_t dev = 0; dev < p.devices; ++dev) {
     DevicePlan& dp = out[dev];

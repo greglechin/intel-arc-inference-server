@@ -28,14 +28,19 @@ namespace {
 namespace kq = kernels::qwen4exp;
 
 // Every name the set's one-card lists bind: bf16 KV, and a MoE set's int8 KV (--kv-cache int8) as well; a MoE set's
-// rows list's MoE.
+// rows list's MoE; at the 4 x 128 indexer (q4m) the bf16 indexer's (B70_QSA_BF16=1) too.
 std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d);
 std::set<std::string> set_bound(const model::Qwen4ExpDesc& d) {
-  std::set<std::string> b = set_bound_kv(d);
-  if (!d.dense()) {
-    model::Qwen4ExpDesc k = d;
-    k.kv8 = true;
-    for (const std::string& v : set_bound_kv(k)) b.insert(v);
+  std::set<std::string> b;
+  for (const bool idx_bf16 : {false, true}) {
+    if (idx_bf16 && !kq::qsa_tag(kq::shapes(d)).empty()) continue;
+    for (const bool kv8 : {false, true}) {
+      if (kv8 && d.dense()) continue;
+      model::Qwen4ExpDesc k = d;
+      k.kv8 = kv8;
+      k.idx_bf16 = idx_bf16;
+      for (const std::string& v : set_bound_kv(k)) b.insert(v);
+    }
   }
   return b;
 }
@@ -50,10 +55,10 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
       add(kq::wide_variants(d, int8, ple_bf16));
       if (!d.dense())   // a MoE set's 8-row lists (a DFlash drafter's verify, with the head's KV pass for its check)
         for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) add(kq::wide_variants(d, int8, ple_bf16, M));
-      add(kq::kv8_variants(kq::draft_variants(int8, sh), d.kv8));
+      add(kq::kv8_variants(kq::idx_bf16_variants(kq::draft_variants(int8, sh), d.idx_bf16), d.kv8));
       for (unsigned C : {kq::kPfC, kq::kPfCWide}) {
         add(kq::kv8_variants(kq::prefill_variants(d, ple_bf16, C), d.kv8));
-        add(kq::kv8_variants(kq::mtp_prefill_variants(C, sh), d.kv8));
+        add(kq::kv8_variants(kq::idx_bf16_variants(kq::mtp_prefill_variants(C, sh), d.idx_bf16), d.kv8));
         if (d.has_ple()) b.insert(kq::pf_ple_gather_variant(true, C, true, sh));   // --n-gram-location ssd
       }
     }
@@ -244,6 +249,18 @@ int main(int argc, char** argv) {
   // The shape sets' indexer names: the heads, and the dim off 128.
   CHECK(kq::qsa_variant(1, false, kq::kQwen4Dense) == "q4_qsa_M1_T512_W1024_H16D256_I4H" &&
         kq::qsa_variant(1, false, kq::kQwen4Moe) == "q4_qsa_M1_T512_W1024_I4H");
+  // B70_QSA_BF16=1's names: each indexer binary without _I4H (the forms qsa_variant / pf_qsa_variant / wide_qsa_variant
+  // name at bf16, paged too); the lists unchanged with the switch off.
+  {
+    const std::vector<std::string> v = {kq::qsa_variant(2, false, kq::kQwen4Moe), kq::pf_qsa_variant(kq::kPfCWide),
+                                        kq::wide_qsa_variant(8, kq::kQwen4Moe), kq::wide_qsa_variant(16, kq::kQwen4Moe),
+                                        kernels::kv_paged(kq::qsa_variant(1)), kq::qsa_attn_variant(1)};
+    CHECK(kq::idx_bf16_variants(v, false) == v);
+    const std::vector<std::string> b = kq::idx_bf16_variants(v, true);
+    CHECK(b[0] == kq::qsa_variant(2, true, kq::kQwen4Moe) && b[1] == kq::pf_qsa_variant(kq::kPfCWide, true) &&
+          b[2] == kq::wide_qsa_variant(8, kq::kQwen4Moe, true) && b[3] == "q4_qsa_M16_T512_W1024_PF_LD640" &&
+          b[4] == "q4_qsa_M1_T512_W1024_PG2048" && b[5] == v[5]);
+  }
   // The GDN gated head by the set's output gate: Flash-Next's sigmoid builds (_SIG), a silu set Qwen3.8's.
   {
     kq::Q4Shapes silu = kq::kFlashNext;

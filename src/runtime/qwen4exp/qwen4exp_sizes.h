@@ -89,7 +89,8 @@ size_t kv_bytes_per_pos(const model::Qwen4ExpDesc& d);
 // One position's K (or V) row over the kv heads - bf16 1024 B, int8 512 B - and its scales (int8: 4 B; bf16: 0).
 size_t kv_row_bytes(const model::Qwen4ExpDesc& d);
 size_t kv_scale_row_bytes(const model::Qwen4ExpDesc& d);
-// A compressed key's slot in the indexer cache: the packed int4 key alone (nibbles, then two fp32 scales: 72 B).
+// A compressed key's slot in the indexer cache: the packed int4 key alone (nibbles, then two fp32 scales: 72 B), or
+// with d.idx_bf16 the bf16 key (256 B).
 size_t idx_key_slot_bytes(const model::Qwen4ExpDesc& d);
 size_t gdn_state_bytes_per_layer(const model::Qwen4ExpDesc& d);   // 3,145,728
 size_t conv_ring_bytes_per_layer(const model::Qwen4ExpDesc& d);   // 327,680

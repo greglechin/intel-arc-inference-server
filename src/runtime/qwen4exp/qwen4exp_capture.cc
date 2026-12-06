@@ -327,10 +327,10 @@ class Walk {
     else if (spec_.kind == ListKind::Verify)
       need = kq::verify_variants(d_, M_, int8, bf16s, lkind());
     else
-      need = kq::kv8_variants(kq::draft_variants(int8, sh()), d_.kv8);
+      need = kq::kv8_variants(kq::idx_bf16_variants(kq::draft_variants(int8, sh()), d_.idx_bf16), d_.kv8);
     if (df) need.push_back(kq::tap_mean_variant(sh(), kq::taps_at_read(sh()) ? 1 : 0));
     if (b_->pool)   // several requests: the paged twin of every binary that reads or writes the KV
-      for (const std::string& v : kq::paged_twins(need, sh())) need.push_back(v);
+      for (const std::string& v : kq::paged_twins(need, sh(), d_.idx_bf16)) need.push_back(v);
     for (const std::string& v : need)   // a missing binary is named before a command is appended
       require(std::ifstream(kernels::path(v)).good(),
               v + " is not compiled (" + kernels::path(v) + "): build with B70_Q4EXP=ON" +
@@ -885,7 +885,7 @@ class Walk {
     // under tp both cards hold every QSA layer's indexer rows and the PLE rows; the head's ring is its card's (none
     // beside the drafter). The ring binaries at the buffers' rows (they read the accepted rows' count from the Control).
     const bool head = mtp_ != nullptr && (tp_ ? part_.mtp != nullptr : part_.device + 1 == b_->placement.devices);
-    const std::string qv = kq::wide_qsa_variant(b_->rows, sh()), pv = kq::wide_ple_variant(b_->rows, sh());
+    const std::string qv = kq::wide_qsa_variant(b_->rows, sh(), d_.idx_bf16), pv = kq::wide_ple_variant(b_->rows, sh());
     for (const std::string& v : {qv, pv})
       require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
     const auto ring = [&](void* ctl, const void* idx, void* tail) {
@@ -953,7 +953,9 @@ class Walk {
   // attn_prep (q / k norms, partial RoPE, the KV write, the gate) and q4_qsa_prep (the indexer's query heads, the raw
   // key into the tail ring, a completing block's compressed key).
   // The 16-row list's prep is q4_qsa.cl's prefill form at the GEMV's pitch: no tail write (wide_commit's ring).
-  std::string qsa_bin() const { return wide() ? kq::wide_qsa_variant(M_, sh()) : kq::qsa_variant(M_, false, sh()); }
+  std::string qsa_bin() const {
+    return wide() ? kq::wide_qsa_variant(M_, sh(), d_.idx_bf16) : kq::qsa_variant(M_, d_.idx_bf16, sh());
+  }
   void qsa_prep(const loader::Q4Layer& L, uint32_t S, const QsaTarget& t, const void* idx) {
     {
       // attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v), grid (24 + 2, M)

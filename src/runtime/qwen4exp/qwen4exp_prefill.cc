@@ -786,7 +786,7 @@ class Walk {
   void idx_rows(uint32_t l, const loader::Q4Layer& L) {
     const uint32_t qi = d_.qsa_before(l);
     void* idx_f32 = run_rows(s_.idx_f32, size_t(pf_ld(d_.idx_n())) * 4);
-    const std::string qv = kq::pf_qsa_variant(R_, false, sh());
+    const std::string qv = kq::pf_qsa_variant(R_, d_.idx_bf16, sh());
     // q4_qsa_prep(ctrl, idx_f32, small, rope, idx_q, tail, idx_keys) _PF - grid (5, C)
     launch(kv_kernel(qv, "q4_qsa_prep", 7), d_.idx_heads + 1, C_, 1,
            {PtrArg(ctrl()), PtrArg(idx_f32), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()),
@@ -1228,7 +1228,7 @@ class Walk {
         launch(kv_kernel(kernels::kv_only(kq::pf_attn_prep_q4_variant(sh())), "pf_attn_prep", 8), d_.kv_heads, rows, 1,
                {PtrArg(ctrl()), PtrArg(part), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()), PtrArg(q16),
                 PtrArg(nullptr), PtrArg(mb.k()), PtrArg(mb.v())});
-      const std::string qv = kq::pf_qsa_variant(R_, false, sh());
+      const std::string qv = kq::pf_qsa_variant(R_, d_.idx_bf16, sh());
       // q4_qsa_prep(ctrl, idx_f32, small, rope, idx_q, tail, idx_keys) _PF - grid (5, rows); q4_qsa_ring - grid (1, 8)
       launch(kv_kernel(qv, "q4_qsa_prep", 7), d_.idx_heads + 1, rows, 1,
              {PtrArg(ctrl()), PtrArg(s_.idx_f32.ptr()), PtrArg(L.qsa_small->ptr()), PtrArg(part_.rope->ptr()),

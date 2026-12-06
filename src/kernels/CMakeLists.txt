@@ -3853,6 +3853,18 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       q4_set_kernel(q4_qsa_M${MM}_T512_W1024${_qt}_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                     DEFINES ${_c} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1 ${_qsa_defs})
     endif()
+    # B70_QSA_BF16=1 (kernels::qwen4exp::idx_bf16_variants): the same binaries without QSA_I4H, the bf16 indexer - at
+    # the 4 x 128 indexer (q4m's) only
+    if(_qt STREQUAL "")
+      if(MM GREATER 4)
+        q4_set_kernel(q4_qsa_M${MM}_T512_W1024_PF_LD${_idx_n} SOURCE ${Q4_CL}/q4_qsa.cl
+                      DEFINES ${_c} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4
+                              QSA_IDX_LD=${_idx_n})
+      else()
+        q4_set_kernel(q4_qsa_M${MM}_T512_W1024 SOURCE ${Q4_CL}/q4_qsa.cl
+                      DEFINES ${_c} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES})
+      endif()
+    endif()
     # the route and the MoE block: one row q4_moe.cl (the MTP head's bf16 shared expert _SHB), more the union read
     # (q4_moe_union.cl _U), the 16-row list's with its schedule (_U_PL)
     if(E GREATER 0)
@@ -3993,6 +4005,11 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
     q4_set_kernel(q4_qsa_M${C}_T512_W256${_qt}_PF_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                   DEFINES ${CTRL_DEFINES} M=${C} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4 QSA_I4H=1
                           ${_qsa_defs} IDX_LD=${_idx_ld})
+    if(_qt STREQUAL "")   # B70_QSA_BF16=1's prompt pass (the 4 x 128 indexer's)
+      q4_set_kernel(q4_qsa_M${C}_T512_W256_PF SOURCE ${Q4_CL}/q4_qsa.cl
+                    DEFINES ${CTRL_DEFINES} M=${C} TOPB=512 SEL_WG=256 ${Q4_LIST_DEFINES} QSA_PF=1 SCORE_R=4
+                            IDX_LD=${_idx_ld})
+    endif()
     if(PLEH GREATER 0)
       set(_pg PLE_GATHER=1 PLE_EOS=248044 PLE_PF=1 ${_ple_defs})
       q4_set_kernel(q4_ple_gather_M${C}_BF16_PF${_p} SOURCE ${Q4_CL}/q4_ple.cl
@@ -4526,6 +4543,13 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8)
     else()
       add_paged_twin(q4_qsa_M${MM}_T512_W1024${IDX}_I4H ${_p})
     endif()
+    if(IDX STREQUAL "")   # the bf16 indexer's (B70_QSA_BF16=1, add_q4_shape_set's)
+      if(MM GREATER 4)
+        add_paged_twin(q4_qsa_M${MM}_T512_W1024_PF_LD${ARGN} ${_p})
+      else()
+        add_paged_twin(q4_qsa_M${MM}_T512_W1024 ${_p})
+      endif()
+    endif()
     # the card's 5..8-row forms where its 8-row lists are built (q4m tp beside its drafter, several requests)
     set(_tp8 "")
     if(MM GREATER 4 AND MM LESS 9)
@@ -4542,6 +4566,9 @@ function(add_q4_shape_set_pool SET QH KVH IDX TPQ TPKV KV8)
   endforeach()
   foreach(C 2048 4096)   # the set's walk widths
     add_paged_twin(q4_qsa_M${C}_T512_W256${IDX}_PF_I4H ${_p})
+    if(IDX STREQUAL "")
+      add_paged_twin(q4_qsa_M${C}_T512_W256_PF ${_p})
+    endif()
   endforeach()
   set(_pf pf_attn_prep_q16${_f} pf_flash_attn${_f} q4_pf_sparse_attn_Q${QH}KV${KVH})
   if(B70_MTP)

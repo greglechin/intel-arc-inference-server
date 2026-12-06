@@ -71,6 +71,8 @@ int main(int argc, char** argv) {
     std::set<std::string> sb;
     for (const std::string& v : kq::pool_variants(kv8 && !sh->dense, tp && tp_sets.count(name), mtp, m8, *sh))
       sb.insert(v);
+    if (kq::qsa_tag(*sh).empty())   // the 4 x 128 indexer's set (q4m): the bf16 indexer's twins (B70_QSA_BF16=1)
+      for (const std::string& v : kq::idx_bf16_variants(kq::pool_variants(kv8, false, mtp, m8, *sh), true)) sb.insert(v);
     int bad = 0;
     for (const std::string& v : sb)
       if (!own.count(v) && !built.count(v)) {

@@ -327,6 +327,15 @@ model::Qwen4ExpDesc limited(const model::Qwen4ExpDesc& full, uint32_t layers_lim
   return runtime::qwen4exp::truncated(full, layers_limit);
 }
 
+// B70_QSA_BF16 (docs/environment-variables.md): 1 scores the indexer in bf16 (model::Qwen4ExpDesc::idx_bf16); unset or
+// 0 the int4 form.
+bool qsa_bf16() {
+  const char* v = std::getenv("B70_QSA_BF16");
+  if (v == nullptr || *v == '\0' || std::string_view(v) == "0") return false;
+  if (std::string_view(v) == "1") return true;
+  throw std::runtime_error(std::string("B70_QSA_BF16 ") + v + ": expected 1 or 0");
+}
+
 // A second load's PLE table over an earlier load's host ranges and reader: the same q / s ranges, a pointer table of
 // its own on `ctx`'s device (the ranges are host USM of the one Level Zero context, visible to every device).
 void share_ple(Q4LoadedModel& m, const Q4LoadedModel& from, l0::Context& ctx) {
@@ -694,6 +703,7 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
   model::Qwen4ExpDesc d = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
   d.kv8 = kv8;
   d.pf_int8 = pf_int8;
+  d.idx_bf16 = qsa_bf16();
   return limited(d, layers_limit);
 }
 
@@ -712,6 +722,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   model::Qwen4ExpDesc full = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
   full.kv8 = kv8;
   full.pf_int8 = pf_int8;
+  full.idx_bf16 = qsa_bf16();
   if (full.dense() && full.forms.dense != model::Q4Form::Int4)
     throw std::runtime_error(full.name + ": its dense MLP is bf16 - this engine serves the int4 export of a dense model; "
                              "quantise it with tools/quantize/quantize_qwen4exp.sh");
@@ -973,6 +984,9 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
              scan.subnormal_scales, set.tensors().size());
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards (the int8 file replaces them){}\n", visual,
              shards, mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
+  if (d.idx_bf16)
+    std::print("  indexer     bf16 queries and keys (B70_QSA_BF16=1): {:d} B a key block\n",
+               runtime::qwen4exp::idx_key_slot_bytes(d));
   if (m.skipped)
     std::print("  note        development mode (--layers {:d}): layers {:d}..{:d} not loaded ({:d} tensors consumed by "
                "design); the final mixer reads layer {:d}'s streams\n",

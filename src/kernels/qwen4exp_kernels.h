@@ -262,7 +262,8 @@ inline std::string ple_check_variant(bool bf16_scale, const Q4Shapes& sh = kFlas
 inline std::string expert_check_variant() { return "q4_expert_check"; }
 inline constexpr uint32_t kExpertCheckWg = 64;
 // The indexer scores in int4 x int4 on DPAS after the 128-point Hadamard (`_I4H`, QSA_I4H=1) in every decode, verify, draft
-// and prefill binary. The bf16 form (no suffix) is built for the kernel test's and bench's reference only: `bf16` selects it.
+// and prefill binary. The bf16 form (no suffix) is the kernel test's and bench's reference, and the engine's indexer
+// under B70_QSA_BF16=1 (Qwen4-35B-A3B's set builds it, idx_bf16_variants): `bf16` selects it.
 // A block's slot in the indexer cache is the packed key alone - nibbles [64] then two fp32 scales: kI4KeySlot bytes (a
 // set at 256 dims: 144, runtime::qwen4exp::idx_key_slot_bytes) - and a query row's packed heads sit in idx_q's fp32 row
 // footprint (kI4RowBytes at Flash-Next's 4 heads: idx_heads x 512).
@@ -272,6 +273,15 @@ inline constexpr unsigned kI4KeySlot = kIdxDim / 2 + 8, kI4RowBytes = kIdxHeads 
 inline std::string qsa_variant(unsigned M, bool bf16 = false, const Q4Shapes& s = kFlashNext) {
   return "q4_qsa" + m_(M) + "_T" + std::to_string(kTopBlocks) + "_W" + std::to_string(kSelectWg) + qsa_tag(s) +
          (bf16 ? "" : "_I4H");
+}
+// B70_QSA_BF16=1 (model::Qwen4ExpDesc::idx_bf16, Qwen4-35B-A3B on one card): every indexer binary of a list in its bf16
+// form - each q4_qsa name without its _I4H (qsa_variant, pf_qsa_variant and wide_qsa_variant at bf16, and the paged
+// twins of those); v as it is when `bf16` is false.
+inline std::vector<std::string> idx_bf16_variants(std::vector<std::string> v, bool bf16) {
+  if (!bf16) return v;
+  for (std::string& n : v)
+    if (const size_t i = n.find("_I4H"); n.rfind("q4_qsa_M", 0) == 0 && i != std::string::npos) n.erase(i, 4);
+  return v;
 }
 // The deep select (q4_qsa.cl's q4_qsa_cand + q4_qsa_select_cand, decode and verify rows, and prompt-pass chunks of at
 // most kPfSelDeepRows rows): SEL_G slices a row, each slice's top kTopBlocks + 1 kept; a row's candidates kSelCandRow
@@ -531,7 +541,7 @@ inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bo
   std::vector<std::string> v = decode_variants(int8_head, ple_bf16_scale, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, 1, LinearKind::Gemv, shapes(d))) v.push_back(n);
-  return kv8_variants(v, d.kv8);
+  return kv8_variants(idx_bf16_variants(v, d.idx_bf16), d.kv8);
 }
 
 // =================================================================================================================
@@ -763,7 +773,7 @@ inline std::vector<std::string> prefill_variants(const model::Qwen4ExpDesc& d, b
   std::vector<std::string> v = prefill_variants(ple_bf16_scale, C, shapes(d));
   if (d.dense())
     for (const std::string& n : pf_dense_variants(d, C, true, shapes(d))) v.push_back(n);
-  return v;
+  return idx_bf16_variants(v, d.idx_bf16);
 }
 
 // The int8 walk's binaries (desc.pf_int8) for `card`'s four int4 dense linears (one card's descriptor, or a tp
@@ -981,7 +991,7 @@ inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, un
   std::vector<std::string> v = verify_variants(M, int8_head, ple_bf16_scale, k, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, M, k, shapes(d))) v.push_back(n);
-  return kv8_variants(v, d.kv8);
+  return kv8_variants(idx_bf16_variants(v, d.idx_bf16), d.kv8);
 }
 inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, unsigned M, bool int8_head,
                                                 bool ple_bf16_scale) {
@@ -999,9 +1009,10 @@ inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, un
 // embed_gather and argmax_stage2), the engine copying them to wide_cur for the PLE gather and the commit's ring.
 inline constexpr unsigned kWideRows = 16;
 inline constexpr unsigned kDfRows = 8;
-// q4_qsa_M16_T512_W1024_PF_I4H_LD640 (decode's select width; the GEMV's pitch: the set's idx_n)
-inline std::string wide_qsa_variant(unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext) {
-  return qsa_variant(M, true, sh) + "_PF_I4H_LD" + std::to_string(sh.idx_n());
+// q4_qsa_M16_T512_W1024_PF_I4H_LD640 (decode's select width; the GEMV's pitch: the set's idx_n); `bf16`: the bf16
+// indexer's q4_qsa_M16_T512_W1024_PF_LD640
+inline std::string wide_qsa_variant(unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext, bool bf16 = false) {
+  return qsa_variant(M, true, sh) + "_PF" + (bf16 ? "" : "_I4H") + "_LD" + std::to_string(sh.idx_n());
 }
 inline std::string wide_ple_variant(unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext) {   // q4_pf_ple_C16
   return pf_ple_variant(M, sh);
@@ -1068,7 +1079,7 @@ inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool
     for (const std::string& h : {mtp_variant(M, false, sh), fc_variant(M, sh), fc_variant(kMtpVerifyRows, sh),
                                  qkvg_m_variant(M, false, LinearKind::Gemv, sh), attn_prep_q4_variant(M, 1u, sh)})
       v.push_back(h);
-  return kv8_variants(v, d.kv8);
+  return kv8_variants(idx_bf16_variants(v, d.idx_bf16), d.kv8);
 }
 
 // The 16-row list under tp (src/kernels/CMakeLists.txt's tp 16-row block): a card's binaries at its shapes beyond the
@@ -1247,9 +1258,10 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
 }
 
 // Of the binaries `v` (a list's contiguous names), the paged twins a pool-form list binds in their place - what a
-// capture or prepare_prefill checks are built before it appends a command.
-inline std::vector<std::string> paged_twins(const std::vector<std::string>& v, const Q4Shapes& sh = kFlashNext) {
-  const std::vector<std::string> all = pool_variants(true, true, true, true, sh);
+// capture or prepare_prefill checks are built before it appends a command (`idx_bf16`: the bf16 indexer's twins).
+inline std::vector<std::string> paged_twins(const std::vector<std::string>& v, const Q4Shapes& sh = kFlashNext,
+                                            bool idx_bf16 = false) {
+  const std::vector<std::string> all = idx_bf16_variants(pool_variants(true, true, true, true, sh), idx_bf16);
   std::vector<std::string> out;
   for (const std::string& n : v)
     if (std::find(all.begin(), all.end(), kernels::kv_paged(n)) != all.end()) out.push_back(kernels::kv_paged(n));
