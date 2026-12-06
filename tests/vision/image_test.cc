@@ -14,6 +14,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include "check.h"
 #include "common/bf16.h"
@@ -101,6 +102,26 @@ void smart_resize_sweep() {
   }
   CHECK(rows > 3000 && errors > 0);
   std::printf("smart_resize: %zu sizes match transformers (%zu aspect-ratio refusals)\n", rows, errors);
+}
+
+// --vision-min-pixels 524288 (vLLM's mm-processor-kwargs min_pixels): a 512 x 208 picture goes from 96 image tokens at the
+// checkpoint's 65,536 to 540, a 1,920 x 1,080 one is above the minimum and stays at 2,040 (transformers' numbers).
+void min_pixels_cases() {
+  const auto size = [](uint32_t h, uint32_t w, uint32_t mn) { return vision::smart_resize(h, w, 32, mn, 4194304); };
+  CHECK(size(208, 512, 65536) == std::make_pair(192u, 512u));
+  CHECK(size(208, 512, 524288) == std::make_pair(480u, 1152u));
+  CHECK(size(600, 800, 524288) == std::make_pair(640u, 864u));
+  CHECK(size(1080, 1920, 524288) == std::make_pair(1088u, 1920u));
+  // the prefix cache keys an image's tokens by the digest of these patches: another minimum is another key
+  const vision::Image im = vision::decode_image(read_file("rgb_512x208_min_524288.png"));
+  vision::ProcessorConfig cfg = vision::processor_config(g_dir);
+  cfg.max_pixels = 4194304;
+  const vision::Patches small = vision::preprocess(im, cfg), again = vision::preprocess(im, cfg);
+  cfg.min_pixels = 524288;
+  const vision::Patches big = vision::preprocess(im, cfg);
+  CHECK(small.tokens(2) == 96 && big.tokens(2) == 540);
+  CHECK(small.digest == again.digest && small.digest != big.digest);
+  std::printf("min_pixels 524288: 512 x 208 -> 540 tokens (96 at 65,536) as transformers gives, another digest\n");
 }
 
 // ---------------------------------------------------------------- processor_config
@@ -405,6 +426,7 @@ int main(int argc, char** argv) {
   CHECK(argc == 2);
   g_dir = argv[1];
   smart_resize_sweep();
+  min_pixels_cases();
   processor_config_cases();
   data_url_cases();
   Tally t;

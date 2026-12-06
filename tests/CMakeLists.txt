@@ -2607,7 +2607,7 @@ for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_h
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --pipeline-split --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb
     --prefix-split-last --request-timings --layers --kv-cache
-    --prefill-backend --vision --vision-max-pixels)
+    --prefill-backend --vision --vision-max-pixels --vision-min-pixels)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
   add_test(NAME cli_readme_flags COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cli/readme_flags_test.py
@@ -4498,6 +4498,28 @@ if(TARGET b70-serve)
     EXPECT "--vision on: ")
   b70_serve_reject(cli_reject_serve_vision_max_pixels_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
     --parallel 1 --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off")
+  # --vision-min-pixels: the tower off, no tower, a value that is no size, above the largest image, and Inkling 2 Mini's
+  # processor that never rescales (tests/model/inkling2: its model_type stub)
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision-min-pixels 524288
+    EXPECT "--vision-min-pixels sets the vision tower's smallest image, and the tower is off: add --vision on")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_kolibri ${CMAKE_CURRENT_SOURCE_DIR}/model/kolibri1
+    --vision-min-pixels 524288 EXPECT "--vision-min-pixels: Kolibri-1 has no vision tower")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_zero ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision on --vision-min-pixels 0 EXPECT "--vision-min-pixels 0 is no image size")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_above_max ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
+    --parallel 1 --vision on --vision-min-pixels 4194305
+    EXPECT "--vision-min-pixels 4194305 is above --vision-max-pixels 4194304, the largest image")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_above_given_max ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe
+    --spec off --parallel 1 --vision on --vision-max-pixels 1000000 --vision-min-pixels 2000000
+    EXPECT "--vision-min-pixels 2000000 is above --vision-max-pixels 1000000")
+  b70_serve_reject(cli_reject_serve_vision_min_pixels_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
+    --vision-min-pixels 524288 EXPECT "--vision-min-pixels: Inkling 2 Mini's image processor cuts 40 x 40 pixel tiles")
+  set_tests_properties(
+    cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_kolibri
+    cli_reject_serve_vision_min_pixels_zero cli_reject_serve_vision_min_pixels_above_max
+    cli_reject_serve_vision_min_pixels_above_given_max cli_reject_serve_vision_min_pixels_inkling
+    PROPERTIES LABELS qwen4exp)
   set_tests_properties(
     cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
     cli_reject_serve_qwen4exp_vision_on_no_tower cli_reject_serve_vision_max_pixels_off
@@ -5758,6 +5780,12 @@ add_executable(image_test vision/image_test.cc)
 target_include_directories(image_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(image_test PRIVATE b70_vision)
 add_test(NAME image_test COMMAND image_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
+
+# host: cli::VisionSide's image size limits (--vision-min-pixels, --vision-max-pixels) and the disk namespace's vision part
+add_executable(vision_side_test cli/vision_side_test.cc)
+target_include_directories(vision_side_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(vision_side_test PRIVATE b70_vision b70_vision_tower b70_server b70_l0)
+add_test(NAME vision_side_test COMMAND vision_side_test ${CMAKE_SOURCE_DIR}/tests/vision/fixtures)
 
 # host: Inkling 2 Mini's image preprocessing (src/vision/inkling_image.h) against transformers' Inkling2ImageProcessor, from
 # the fixtures tools/oracle/inkling2_image_fixtures.py wrote (its inputs are image_test's, plus Inkling's own pictures).

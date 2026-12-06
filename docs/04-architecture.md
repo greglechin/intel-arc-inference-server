@@ -469,7 +469,9 @@ payload is the state (with the head image) and the KV in the layout `save_kv` wr
 
 The namespace is a hash of everything that makes the bytes valid: the model as the server resolved it (a Hugging Face
 repo id becomes the snapshot path, which names the revision) with `--prefill-backend` and `--layers` when given, the
-build (a checksum of the executable and every compiled kernel, byte for byte), the KV form and drafter that root the
+vision tower's checkpoint and, on the Qwen family, the image sizes the processor runs at (`--vision-min-pixels`,
+`--vision-max-pixels`) when `--vision` is on (an image's tokens are keyed by the digest of the patches the tower saw,
+which names neither), the build (a checksum of the executable and every compiled kernel, byte for byte), the KV form and drafter that root the
 hash chain, the state, KV-block and head sizes, the block length and the file format's version. Another model, another
 `--kv-cache`, another drafter or another build reads and writes another directory; nothing of it is ever read as this
 server's, so an upgrade needs no cleanup.
