@@ -712,9 +712,9 @@ Checkpoint forms are read from the tensor names. `q4_forms` reads three groups, 
 attention `q/k/v/o_proj`), the shared experts, and the MTP head's experts. A mixed group is refused, naming the first
 odd tensor. The engine serves our export, `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ`, which is int4 g64
 everywhere AutoRound quantises: the routed experts, the shared experts and the dense projections. A bf16 dense or
-shared group, a routed expert at any group size but 64, and a bf16 or fused (`mlp.experts.gate_up_proj`) routed expert
-in the main model are each refused by name: the bf16 original is the reference's input, never the engine's.
-`quantization_config.group_size` must be 64.
+shared group, a routed expert at any group size but 64 or 128 (GPTQ g128 without act-order, expanded to g64 at load as
+in "g128 checkpoints"), and a bf16 or fused (`mlp.experts.gate_up_proj`) routed expert in the main model are each
+refused by name: the bf16 original is the reference's input, never the engine's.
 
 The layouts live in `qwen4exp_layout.h`, the one formula the memory planner and the loader share. The hyper-connection
 blocks (the down and inject rows, the up rows and the norm of each gated residual, and the final mixer) are quantised to

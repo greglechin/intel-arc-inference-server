@@ -702,9 +702,6 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   if (scan.ct_linears != 0)
     throw std::runtime_error("load_qwen4exp: compressed-tensors linears in a qwen4_exp checkpoint - this engine serves "
                              "AutoRound auto_round:auto_gptq exports only (one format)");
-  if (qc.group_size != 64)
-    throw std::runtime_error("load_qwen4exp: quantization_config.group_size is " + std::to_string(qc.group_size) +
-                             " - this engine serves the int4 g64 export (AutoRound W4A16 g64)");
   Q4Checkpoint ck(full, set);
   ck.check_names(mtp);   // by name, both ways, before a byte is repacked
   const double checks_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
