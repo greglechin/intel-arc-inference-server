@@ -2281,6 +2281,9 @@ int run(int argc, char** argv) {
   const bool prefix_auto = f.prefix_cache_gb == "auto";
   const uint32_t prefix_cache_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
   // --prefix-cache-disk: the directory and its cap are checked before the model loads.
+  if (f.prefix_cache_disk.empty() && f.prefix_cache_disk_gb != "auto")
+    throw std::runtime_error("--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk; "
+                             "give --prefix-cache-disk DIR with it, or drop it");
   if (!f.prefix_cache_disk.empty()) {
     if (!prefix_auto && prefix_cache_gb == 0)
       throw std::runtime_error("--prefix-cache-disk needs the prefix cache in RAM - its entries reach the disk from it and come "
