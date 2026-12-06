@@ -196,6 +196,12 @@ target_include_directories(reconfigure_server_test PRIVATE ${CMAKE_SOURCE_DIR}/s
 target_link_libraries(reconfigure_server_test PRIVATE b70_server)
 add_test(NAME reconfigure_server_test COMMAND reconfigure_server_test)
 
+# logit_bias, presence_penalty, frequency_penalty and min_p through the server, serial and batched, over mock engines.
+add_executable(sampling_fields_server_test server/sampling_fields_server_test.cc)
+target_include_directories(sampling_fields_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(sampling_fields_server_test PRIVATE b70_server)
+add_test(NAME sampling_fields_server_test COMMAND sampling_fields_server_test)
+
 # the server with external prompt lookup over a mock engine that verifies
 # external drafts, host only.
 add_executable(lookup_server_test server/lookup_server_test.cc)

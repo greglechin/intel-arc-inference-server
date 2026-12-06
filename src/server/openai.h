@@ -51,7 +51,8 @@ Request parse_request(const std::string& body, bool chat);
 // is this one with Sampling{}.
 Request parse_request(const std::string& body, bool chat, const Sampling& defaults);
 // generation_config.json's sampling fields as defaults: do_sample true -> sampled (greedy when it is
-// false or absent, or temperature is 0), temperature / top_p / top_k / repetition_penalty where present, and for a field
+// false or absent, or temperature is 0), temperature / top_p / top_k / repetition_penalty / min_p / presence_penalty /
+// frequency_penalty where present (vLLM takes those from the file too), and for a field
 // the file does not name Hugging Face's GenerationConfig default (temperature 1.0, top_k 50, top_p 1.0, penalty 1.0;
 // before it, Sampling{}'s top_k 20 / top_p 0.95, which no served model's file left to the default).
 // Throws std::invalid_argument naming a field of the wrong type or range.
