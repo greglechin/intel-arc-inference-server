@@ -118,6 +118,15 @@ class LoopCheck(unittest.TestCase):
             self.assertEqual(b["max_tokens"], 100)
         self.assertEqual([b.get("presence_penalty") for b in s["bodies"]], [None] * 6 + [1.0, 1.0])
 
+    def test_first_seed(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = subprocess.run([sys.executable, os.path.join(HERE, "loop_check.py"), "--url", self.url,
+                                  "--llama-swap", self.url, "--arms", "as-sent", "--runs", "2", "--first-seed", "121",
+                                  "--save", d], capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(sorted(os.listdir(d)), ["as-sent-seed121.json", "as-sent-seed122.json"])
+        self.assertEqual([b["seed"] for b in Fake.state["bodies"]], [121, 122])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,13 +3,13 @@
 prefix cache or the sampling settings change that (stdlib only).
 
     python3 tools/bench/loop_check.py --url http://localhost:8000 (--body FILE | --llama-swap URL [--capture ID])
-        [--runs 6] [--max-tokens 4000] [--arms as-sent,spec-off,cache-off,presence-1] [--timeout 1200]
-        [--save DIR]
+        [--runs 6] [--first-seed 1] [--max-tokens 4000] [--arms as-sent,spec-off,cache-off,presence-1]
+        [--timeout 1200] [--save DIR]
 
 The request is a JSON body (--body), or one llama-swap captured (--llama-swap http://<host>:<port>; --capture ID,
 else the captured chat request whose answer repeats itself most). It prints what the request asked for (the sampling
 fields, the reasoning effort, tools, how many messages) and how its captured answer ended, then sends it --runs times
-an arm, seeds 1..N, not streamed, at most --max-tokens ids:
+an arm, seeds --first-seed onwards (default 1..N), not streamed, at most --max-tokens ids:
   as-sent     the body as it came
   spec-off    the same with the server switched to --spec off in place, which takes the speculative path out of it
   cache-off   the same with the prefix cache switched off in place (--prefix-cache-gb 0), so every run prefills the
@@ -138,6 +138,8 @@ def main():
     p.add_argument("--llama-swap", help="llama-swap's address, to take the request from its Activity captures")
     p.add_argument("--capture", help="the capture id (default: the captured chat request that loops most)")
     p.add_argument("--runs", type=int, default=6)
+    p.add_argument("--first-seed", type=int, default=1,
+                   help="the first run's seed, so a second replay beside a running one draws other seeds")
     p.add_argument("--max-tokens", type=int, default=4000)
     p.add_argument("--arms", default=",".join(ARMS))
     p.add_argument("--timeout", type=float, default=1200)
@@ -168,7 +170,7 @@ def main():
         was = reconfigure(base, key, value, a.timeout) if key else None
         looped[arm] = 0
         try:
-            for seed in range(1, a.runs + 1):
+            for seed in range(a.first_seed, a.first_seed + a.runs):
                 body = dict(req, seed=seed)
                 if arm == "presence-1":
                     body["presence_penalty"] = 1.0
