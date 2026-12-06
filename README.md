@@ -31,7 +31,7 @@ first-token times: [docs/benchmarks.md](docs/benchmarks.md).
 | Qwen4-35B-A3B | two cards `tp`, DFlash 2 | 9,898 (32k) | 303 | 179 | 206 | 206 (4k) |
 | Qwen4-35B-A3B | two cards `replica`, 8 requests, DFlash 2 | 12,047 (4k) | 876 | 456 | 358 | 562 (4k) |
 | Qwen4-35B-A3B | two cards `tp`, 4 requests, DFlash 2 | 8,762 (4k) | 432 | 245 | 162 | 254 (4k) |
-| Qwen4-35B-A3B | two cards `pp`, 4 requests, DFlash 2 | 6,502 (4k) | 467 | 232 | 170 | 250 (4k) |
+| Qwen4-35B-A3B | two cards `pp`, 4 requests, DFlash 2 | 6,502 (4k) | 472 | 276 | 180 | 250 (4k) |
 
 ### Other models
 
@@ -82,7 +82,7 @@ The host needs Linux with the `xe` kernel driver (the container uses the host's 
 from kernel 7.4). The image brings the rest:
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.5.0
+docker pull urakozz/intel-arc-inference-server:1.5.1
 
 # the engine never downloads; fetch the model into the Hugging Face cache once
 # Qwen4-35B-A3B, about 41 GB with its n-gram table, and its drafter
@@ -110,8 +110,8 @@ from Intel's graphics PPA `ppa:kobuk-team/intel-graphics` or the distro) and the
 1.34.0 or newer); glibc 2.43 or newer. See the tarball's own README.md for details.
 
 ```sh
-tar -xzf intel-inference-server-1.5.0-linux-x86_64.tar.gz
-./intel-inference-server-1.5.0/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
+tar -xzf intel-inference-server-1.5.1-linux-x86_64.tar.gz
+./intel-inference-server-1.5.1/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last --kv-cache int8
 ```
 
@@ -131,7 +131,7 @@ ctest --test-dir build
 # an OpenAI-compatible server on port 8000 (built from source: ./build/src/cli/b70-serve in place of $B70);
 # GET /health answers 503 while the model loads, 200 once it serves
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.5.0"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.5.1"
 
 # Qwen4-35B-A3B on one card: its DFlash drafter (the default once downloaded, else its MTP head), 262,144 tokens of
 # context

@@ -95,7 +95,7 @@ inline Spec resolve_spec(const std::string& arg, SpecFamily family, const std::s
 }
 
 // b70-serve's --spec auto on Qwen3.8: `drafter` is the DFlash 2 drafter's
-// repo found in the HF cache (empty: none), `per_card` the requests a card serves at once, `slots` what a card serves
+// repo found in the HF cache (empty: none), `per_card` the requests a card (a pair of cards, on four) serves at once, `slots` what a card serves
 // with the drafter (cli/dflash_args.h kDflashSlots). "" when auto takes the drafter, else why it keeps the MTP head.
 inline std::string auto_keeps_mtp(const std::string& drafter, uint32_t per_card, uint32_t slots) {
   if (drafter.empty())

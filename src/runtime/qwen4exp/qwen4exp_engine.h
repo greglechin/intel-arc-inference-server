@@ -107,7 +107,8 @@ class Qwen4ExpEngine {
   // r selected, its control_block(devices() - 1) (dflash::DFlashDrafter::attach_sessions).
   Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4LoadedModel model, uint32_t max_len,
                  bool debug_tap = false, const PipelineOptions& opt = {}, const CaptureOptions& cap = {},
-                 CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off, TapDrafter* drafter = nullptr);
+                 CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off, TapDrafter* drafter = nullptr,
+                 const CpuExperts* cpu_pool_of = nullptr);
   ~Qwen4ExpEngine();
   Qwen4ExpEngine(const Qwen4ExpEngine&) = delete;
   Qwen4ExpEngine& operator=(const Qwen4ExpEngine&) = delete;
@@ -660,7 +661,14 @@ class Qwen4ExpEngine {
   std::array<RowSet, 2> rs_;
   uint32_t group1_ = 0;   // the second group's first request (0: one group)
   uint32_t group_of(uint32_t slot) const { return group1_ != 0 && slot >= group1_ ? 1 : 0; }
-  void verify_group(uint32_t g, const std::vector<Run>& runs);   // verify_rows' runs of one group
+  struct RowVerify {
+    std::vector<uint32_t> order, at;
+    uint32_t per = 0;
+    l0::CmdList* list = nullptr;
+    l0::CmdList* list1 = nullptr;
+  };
+  RowVerify prepare_verify_group(uint32_t g, const std::vector<Run>& runs,
+                                 std::map<uint32_t, std::vector<uint32_t>>& ids);
   // the head's (and the drafter's) device's shared rows of group g
   Stage& rows_last(uint32_t g = 0) const { return rs_[g].st1 ? *rs_[g].st1 : *rs_[g].st; }
   // draft_rows: draft step s of a set of requests (slot order), by (the set, s)

@@ -72,8 +72,8 @@ struct PipelineDecodeArgs {
 template <class Redirect>
 int run_pipeline_decode(const PipelineDecodeArgs& a) {
   require_two_devices(l0::Context::gpu_count());
-  l0::Context d0(0u);
-  l0::Context d1(d0, 1u);
+  l0::Context d0(cli::active_pair[0]);
+  l0::Context d1(d0, cli::active_pair[1]);
   if (!d0.can_access_peer(d1))
     throw std::runtime_error(
         "--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer 0 -> 1 "

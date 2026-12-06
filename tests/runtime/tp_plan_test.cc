@@ -12,6 +12,8 @@
 //              more does not fit, or N requests at the cap could not use it);
 //   DFlash     N above 4 refused by name (--spec mtp);
 //   a proposer the 16- and 32-row lists' terms (tp_wide_rows_bytes) in the sequences' state;
+// four cards (--parallel replica-tp): N in {1, 2, 4, 8, 16} requests as two pairs, each planned for ceil(N / 2) as
+// above, the same combinations, and 17 refused;
 // and the pool beats replica's: at N = 4 (MTP, bf16 KV, l0, auto) the tp pool holds more positions than two one-card
 // pools of the same request count would at the cards' whole KV share (each card holds half of every position).
 #include <array>
@@ -22,6 +24,7 @@
 #include <string>
 
 #include "check.h"
+#include "cli/pipeline_args.h"
 #include "common/json.h"
 #include "model/dflash.h"
 #include "model/model_desc.h"
@@ -51,83 +54,112 @@ int main(int argc, char** argv) {
   const runtime::DrafterPlan dflash =
       runtime::dflash::drafter_plan(dd, card.hidden, card.lm_int8.shape.N, loader::DraftFormat::Int8, true);
   int combos = 0;
+  // One tp pair's plan for n requests: the same on every pair of four cards (each pair its own two cards).
+  const auto plan_pair = [&](runtime::PrefillBackend backend, runtime::KvCache kv, int proposer, uint32_t limit,
+                             uint32_t n) {
+    const bool mtp = proposer == 1;
+    const runtime::DrafterPlan drafter = proposer == 2 ? dflash : runtime::DrafterPlan{};
+    runtime::PrefillPath path;
+    path.backend = backend;
+    ++combos;
+    if (n == 1) {   // one sequence: today's plan, the pool planner refuses it
+      bool refused = false;
+      try {
+        runtime::tp_plan_pool(card, c, {1, 16, 32768}, kWeights[0], kv, path, mtp, drafter);
+      } catch (const std::invalid_argument&) {
+        refused = true;
+      }
+      CHECK(refused);
+      const uint32_t L2 =
+          runtime::tp_max_len_that_fits(card, c, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
+      CHECK(L2 >= std::min(runtime::kMinAutoMaxLen, limit));
+      runtime::PrefillPath wide = path;
+      wide.chunk_cap = runtime::PrefillScratchDims::kCMax;
+      const uint32_t L4 =
+          runtime::tp_max_len_that_fits(card, c, kWeights, kDevice, kReserve, limit, kv, wide, mtp, drafter);
+      CHECK(L4 >= std::min(runtime::kMinAutoMaxLen, limit) && L4 <= L2);
+      for (uint32_t r = 0; r < 2; ++r)
+        CHECK(runtime::tp_card_plan(card, c, L4, kWeights[r], kv, wide, mtp, drafter).total() + kReserve <=
+              kDevice[r]);
+      uint32_t cap = 0;
+      if (L2 == limit) {
+        cap = runtime::tp_chunk_cap_that_fits(card, c, limit, kWeights, kDevice, kReserve, kv, path, mtp,
+                                              drafter);
+        runtime::PrefillPath at = path;
+        at.chunk_cap = cap;
+        for (uint32_t r = 0; r < 2; ++r)
+          CHECK(runtime::tp_card_plan(card, c, limit, kWeights[r], kv, at, mtp, drafter).total() + kReserve <=
+                kDevice[r]);
+      }
+      if (limit == 262144)
+        std::printf("tp one request %-7s %-4s %-7s auto at 4096 %6u (at 2048 %6u); --max-len %u at chunk %u\n",
+                    runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv),
+                    proposer == 0 ? "-" : proposer == 1 ? "MTP" : "drafter", L4, L2, limit, cap);
+      return;
+    }
+    if (proposer == 2 && n > runtime::SlotDims::kMaxTpDflashSeqs) {
+      bool named = false;
+      try {
+        runtime::tp_pool_that_fits(card, c, n, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
+      } catch (const std::invalid_argument& e) {
+        named = std::string(e.what()).find("--spec mtp") != std::string::npos;
+      }
+      CHECK(named);
+      return;
+    }
+    const runtime::PoolShape s =
+        runtime::tp_pool_that_fits(card, c, n, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
+    if (s.pages == 0) {
+      std::fprintf(stderr, "no pool fits: %s %s proposer %d limit %u N %u\n",
+                   runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv), proposer, limit, n);
+      CHECK(false);
+    }
+    CHECK(s.cap >= std::min(runtime::kMinAutoMaxLen, limit) && s.cap <= limit &&
+          s.cap % runtime::kMaxLenQuantum == 0 && s.cap <= s.positions());
+    for (uint32_t r = 0; r < 2; ++r)
+      CHECK(runtime::tp_plan_pool(card, c, s, kWeights[r], kv, path, mtp, drafter).total() + kReserve <=
+            kDevice[r]);
+    // with the MTP head the 16- and 32-row lists' terms (their landing, pending rows, scratch) are planned
+    CHECK(proposer == 0 || runtime::tp_plan_pool(card, c, s, kWeights[0], kv, path, mtp, drafter).slot_state >=
+                               runtime::tp_wide_rows_bytes(card, c, n));
+    const runtime::PoolShape more{n, s.pages + 1, std::min<uint32_t>((s.pages + 1) * runtime::kKvPage,
+                                                                       limit / runtime::kMaxLenQuantum *
+                                                                           runtime::kMaxLenQuantum)};
+    CHECK(s.pages >= n * runtime::kv_pages(s.cap) ||
+          runtime::tp_plan_pool(card, c, more, kWeights[0], kv, path, mtp, drafter).total() + kReserve >
+              kDevice[0]);
+  };
   for (const runtime::PrefillBackend backend : {runtime::PrefillBackend::L0, runtime::PrefillBackend::L0Int8})
     for (const runtime::KvCache kv : {runtime::KvCache::Bf16, runtime::KvCache::Int8})
       for (const int proposer : {0, 1, 2})   // none, MTP, DFlash
         for (const uint32_t limit : {262144u, 32768u})
-          for (uint32_t n = 1; n <= runtime::SlotDims::kMaxTpSeqs; ++n) {
-            const bool mtp = proposer == 1;
-            const runtime::DrafterPlan drafter = proposer == 2 ? dflash : runtime::DrafterPlan{};
-            runtime::PrefillPath path;
-            path.backend = backend;
-            ++combos;
-            if (n == 1) {   // one sequence: today's plan, the pool planner refuses it
-              bool refused = false;
-              try {
-                runtime::tp_plan_pool(card, c, {1, 16, 32768}, kWeights[0], kv, path, mtp, drafter);
-              } catch (const std::invalid_argument&) {
-                refused = true;
-              }
-              CHECK(refused);
-              const uint32_t L2 =
-                  runtime::tp_max_len_that_fits(card, c, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
-              CHECK(L2 >= std::min(runtime::kMinAutoMaxLen, limit));
-              runtime::PrefillPath wide = path;
-              wide.chunk_cap = runtime::PrefillScratchDims::kCMax;
-              const uint32_t L4 =
-                  runtime::tp_max_len_that_fits(card, c, kWeights, kDevice, kReserve, limit, kv, wide, mtp, drafter);
-              CHECK(L4 >= std::min(runtime::kMinAutoMaxLen, limit) && L4 <= L2);
-              for (uint32_t r = 0; r < 2; ++r)
-                CHECK(runtime::tp_card_plan(card, c, L4, kWeights[r], kv, wide, mtp, drafter).total() + kReserve <=
-                      kDevice[r]);
-              uint32_t cap = 0;
-              if (L2 == limit) {
-                cap = runtime::tp_chunk_cap_that_fits(card, c, limit, kWeights, kDevice, kReserve, kv, path, mtp,
-                                                      drafter);
-                runtime::PrefillPath at = path;
-                at.chunk_cap = cap;
-                for (uint32_t r = 0; r < 2; ++r)
-                  CHECK(runtime::tp_card_plan(card, c, limit, kWeights[r], kv, at, mtp, drafter).total() + kReserve <=
-                        kDevice[r]);
-              }
-              if (limit == 262144)
-                std::printf("tp one request %-7s %-4s %-7s auto at 4096 %6u (at 2048 %6u); --max-len %u at chunk %u\n",
-                            runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv),
-                            proposer == 0 ? "-" : proposer == 1 ? "MTP" : "drafter", L4, L2, limit, cap);
-              continue;
-            }
-            if (proposer == 2 && n > runtime::SlotDims::kMaxTpDflashSeqs) {
-              bool named = false;
-              try {
-                runtime::tp_pool_that_fits(card, c, n, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
-              } catch (const std::invalid_argument& e) {
-                named = std::string(e.what()).find("--spec mtp") != std::string::npos;
-              }
-              CHECK(named);
-              continue;
-            }
-            const runtime::PoolShape s =
-                runtime::tp_pool_that_fits(card, c, n, kWeights, kDevice, kReserve, limit, kv, path, mtp, drafter);
-            if (s.pages == 0) {
-              std::fprintf(stderr, "no pool fits: %s %s proposer %d limit %u N %u\n",
-                           runtime::prefill_backend_name(backend), runtime::kv_cache_name(kv), proposer, limit, n);
-              CHECK(false);
-            }
-            CHECK(s.cap >= std::min(runtime::kMinAutoMaxLen, limit) && s.cap <= limit &&
-                  s.cap % runtime::kMaxLenQuantum == 0 && s.cap <= s.positions());
-            for (uint32_t r = 0; r < 2; ++r)
-              CHECK(runtime::tp_plan_pool(card, c, s, kWeights[r], kv, path, mtp, drafter).total() + kReserve <=
-                    kDevice[r]);
-            // with the MTP head the 16- and 32-row lists' terms (their landing, pending rows, scratch) are planned
-            CHECK(proposer == 0 || runtime::tp_plan_pool(card, c, s, kWeights[0], kv, path, mtp, drafter).slot_state >=
-                                       runtime::tp_wide_rows_bytes(card, c, n));
-            const runtime::PoolShape more{n, s.pages + 1, std::min<uint32_t>((s.pages + 1) * runtime::kKvPage,
-                                                                               limit / runtime::kMaxLenQuantum *
-                                                                                   runtime::kMaxLenQuantum)};
-            CHECK(s.pages >= n * runtime::kv_pages(s.cap) ||
-                  runtime::tp_plan_pool(card, c, more, kWeights[0], kv, path, mtp, drafter).total() + kReserve >
-                      kDevice[0]);
-          }
+          for (uint32_t n = 1; n <= runtime::SlotDims::kMaxTpSeqs; ++n) plan_pair(backend, kv, proposer, limit, n);
+  // Four cards, --parallel replica-tp (auto with several requests): N requests split over two pairs, each pair planned
+  // for ceil(N / 2) as above (N = 1 keeps the second pair idle); the most are 2 x kMaxTpSeqs.
+  for (const uint32_t total : {1u, 2u, 4u, 8u, 2 * runtime::SlotDims::kMaxTpSeqs}) {
+    cli::PipelineArgs args;
+    cli::parse_parallel("replica-tp", args);
+    CHECK_EQ(cli::check_max_num_seqs(args, total, true), total);
+    const uint32_t pairs = cli::pair_count(4), per_pair = cli::per_pair_requests(total, pairs);
+    CHECK_EQ(pairs, 2u);
+    CHECK(total == 1 ? per_pair == 1 : per_pair == (total + 1) / 2);
+    for (const runtime::PrefillBackend backend : {runtime::PrefillBackend::L0, runtime::PrefillBackend::L0Int8})
+      for (const runtime::KvCache kv : {runtime::KvCache::Bf16, runtime::KvCache::Int8})
+        for (const int proposer : {0, 1, 2})
+          for (const uint32_t limit : {262144u, 32768u}) plan_pair(backend, kv, proposer, limit, per_pair);
+  }
+  {
+    cli::PipelineArgs args;
+    cli::parse_parallel("replica-tp", args);
+    bool refused = false;
+    try {
+      cli::check_max_num_seqs(args, 2 * runtime::SlotDims::kMaxTpSeqs + 1, true);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    CHECK(refused);
+  }
+
   // the pool's reach against replica's: a one-card engine holds the whole KV of its positions.
   {
     runtime::PrefillPath path;

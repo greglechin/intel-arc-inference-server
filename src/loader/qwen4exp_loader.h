@@ -43,7 +43,7 @@ struct Q4Layer {                                   // one decoder layer on its d
                                                    // q4_down_offset (ranges); with the expert tier the
                                                    // layer's VRAM arena: its resident experts' blocks in id order
                                                    // (null when none is resident)
-  std::unique_ptr<l0::Mem> mirror;                 // the tier: the non-resident experts' gate||up blocks then their
+  std::shared_ptr<l0::Mem> mirror;                 // (shared with a second pair's load) the tier: the non-resident experts' gate||up blocks then their
                                                    // down blocks, in id order, pinned host memory (null: all resident)
   void* expert_row = nullptr;                      // the table form (_TBL): the layer's u64 row on its device - block
                                                    // addresses, gate||up at [0, 512), down at [512, 1024); null: the
@@ -57,7 +57,7 @@ struct Q4Layer {                                   // one decoder layer on its d
 struct Q4DevicePart {
   uint32_t device = 0, first = 0, end = 0;         // layers [first, end) live here
   std::vector<Q4Layer> layers;                     // index = layer - first
-  std::unique_ptr<l0::Mem> embed;                  // device 0 only
+  std::shared_ptr<l0::Mem> embed;                  // device 0 only (shared with a second pair's load)
   std::unique_ptr<l0::Mem> rope;                   // every device with a QSA layer (or the MTP head's)
   std::unique_ptr<l0::Mem> hc_sig;                 // every device: q4_hc_sig_table (128 KiB), the prompt up-mix's gate
   std::unique_ptr<l0::Mem> final_mixer;            // last device: q4_hc_offsets(inject = false)
@@ -82,7 +82,7 @@ struct Q4LoadedModel {
   model::Q4Placement placement;
   std::vector<Q4DevicePart> parts;                 // one per device
   Q4PleTable ple;                                  // host USM, device-visible from every device of the context
-  std::unique_ptr<Q4PleReader> ple_reader;         // --n-gram-location ssd: the q rows' reader (null: they are in `ple`)
+  std::shared_ptr<Q4PleReader> ple_reader;         // --n-gram-location ssd: the q rows' reader (null: they are in `ple`)
   uint32_t ple_device = 0;                         // whose context allocated it and holds its pointer table
   uint32_t max_len = 0, checkpoint_layers = 0;
   uint32_t pf_rows = runtime::qwen4exp::kPfC;      // the engines' prefill chunk rows (the planner's, settle / pf_rows)
@@ -135,14 +135,18 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // (`--prefill-backend l0-int8`): Qwen4ExpDesc::pf_int8, which the prefill's plan and launches count. `weights_cache`
 // (`--weights-cache DIR`, empty: off): the layers' repacked bytes (under tp each card's halves) read from DIR's entry
 // for this checkpoint and layout, else repacked and written there (loader/weights_cache.h); the experts' residency is
-// this load's tier either way.
+// this load's tier either way. `host_share` (a second pair of cards loading the same model into the same process): an
+// earlier load of the same placement, tier and options whose host tables this one uses instead of its own - the PLE
+// ranges and reader, the host embedding and each layer's expert mirror are shared (the device tables, the pointer tables
+// and the layers' VRAM are this load's); nothing of them is allocated, read or pinned again.
 Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std::string& snapshot_or_repo,
                             uint32_t max_len, const model::Q4Placement& placement,
                             LmHeadForm lm_head = LmHeadForm::Int8, uint32_t layers_limit = 0, bool mtp = false,
                             const runtime::qwen4exp::ExpertTier* tier = nullptr,
                             const runtime::qwen4exp::ExpertTier* tier1 = nullptr,
                             uint32_t pf_rows = runtime::qwen4exp::kPfC, bool kv8 = false, bool ple_ssd = false,
-                            bool pf_int8 = false, const std::string& weights_cache = "");
+                            bool pf_int8 = false, const std::string& weights_cache = "",
+                            const Q4LoadedModel* host_share = nullptr);
 
 // The routing profile (`<snapshot>/expert-profile.safetensors`, shipped in our model repo, else
 // `<snapshot>-expert-profile.safetensors` beside the checkpoint: offload_curve.py profile's

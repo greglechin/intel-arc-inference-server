@@ -1392,6 +1392,215 @@ void test_replica_spread() {
   std::printf("replica spread: 2 and 4 requests sent together split evenly over two cards of 4 slots\n");
 }
 
+// A card per slot (an engine's requests on one pool, Qwen3.8-Flash-Next's): two pools of 4 slots, one a pair of cards.
+// Requests sent together split evenly across the pools - the running requests count per pool, not per slot's card.
+void test_pool_group_spread() {
+  struct TwoPools : MockBatchEngine {
+    using MockBatchEngine::MockBatchEngine;
+    uint32_t card_of(uint32_t s) override { return s; }
+    uint32_t pool_group(uint32_t c) override { return c / 4; }
+    uint32_t card_pool_pages(uint32_t) override { return pool / 2; }
+    uint32_t card_pages_free(uint32_t c) override {
+      uint32_t held = 0;
+      for (uint32_t s = 4 * (c / 4); s < 4 * (c / 4) + 4; ++s) held += pages_held(s);
+      return pool / 2 - held;
+    }
+  };
+  for (const uint32_t n : {2u, 4u, 6u}) {
+    TwoPools eng(8);
+    eng.overlap = true;
+    eng.pool = 8 * eng.maxlen / eng.blk;
+    Scheduler s(eng, opts());
+    std::vector<Out> outs(n);
+    std::vector<Spec> specs;
+    for (uint32_t i = 0; i < n; ++i) {
+      specs.push_back({P(150 + i, 20), 6, {}});
+      CHECK(s.submit(make(specs[i], outs[i], eng)) != nullptr);
+    }
+    drain(s);
+    uint32_t on[2] = {0, 0};
+    for (uint32_t i = 0; i < n; ++i) {
+      ++on[uint32_t(outs[i].fin.slot) / 4];
+      same_as_alone("pool group spread", specs[i], outs[i]);
+    }
+    CHECK_EQ(on[0], n / 2);
+    CHECK_EQ(on[1], n / 2);
+  }
+  std::printf("pool group spread: 2, 4 and 6 requests sent together split evenly over two pools of 4 slots\n");
+}
+
+// A request that continues a session in a pool too small for it runs cold in the other pool instead of waiting for
+// pages that cannot come (pool 0: 25 pages, pool 1: 60; each 2 slots).
+void test_pool_group_spill() {
+  struct TwoPools : MockBatchEngine {
+    using MockBatchEngine::MockBatchEngine;
+    bool hide1 = false;   // pool 1 reports no free page (to put the first session in pool 0)
+    uint32_t card_of(uint32_t s) override { return s; }
+    uint32_t pool_group(uint32_t c) override { return c / 2; }
+    uint32_t card_pool_pages(uint32_t c) override { return c / 2 == 0 ? 25 : 60; }
+    uint32_t card_pages_free(uint32_t c) override {
+      const uint32_t g = c / 2;
+      if (g == 1 && hide1) return 0;
+      uint32_t held = 0;
+      for (uint32_t s = 2 * g; s < 2 * g + 2; ++s) held += pages_held(s);
+      return card_pool_pages(c) - held;
+    }
+  };
+  TwoPools eng(4, 12288);
+  eng.blk = 256;
+  eng.overlap = true;
+  eng.pool = 85;
+  configure(eng);
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, size_t(1) << 26, alloc);
+  Scheduler s(eng, opts(), &cache);
+  const Spec a{P(95, 3000), 20, {}};
+  Out oa;
+  eng.hide1 = true;
+  CHECK(s.submit(make(a, oa, eng)) != nullptr);
+  drain(s);
+  eng.hide1 = false;
+  CHECK(uint32_t(oa.fin.slot) / 2 == 0);
+  Spec a2{a.prompt, 10, {}};
+  a2.prompt.insert(a2.prompt.end(), oa.ids.begin(), oa.ids.end());
+  for (uint32_t i = 0; i < 6000; ++i) a2.prompt.push_back(7300 + i % 50);
+  Out oa2;
+  CHECK(s.submit(make(a2, oa2, eng)) != nullptr);
+  drain(s);
+  CHECK_EQ(oa2.done_calls, 1);
+  CHECK(uint32_t(oa2.fin.slot) / 2 == 1);
+  same_as_alone("pool group spill", a2, oa2, 12288);
+  std::printf("pool group spill: a continuation too big for its session's pool ran cold in the other pool\n");
+}
+
+// Two pairs of two slots (four cards: two tensor-parallel pairs behind one router), a KV page pool each: the
+// scheduler counts, places and queues per pair (BatchEngineIface::pairs).
+struct TwoPairs : MockBatchEngine {
+  using MockBatchEngine::MockBatchEngine;
+  uint32_t card_of(uint32_t s) override { return s; }
+  uint32_t pool_group(uint32_t c) override { return c / 2; }
+  uint32_t pairs() override { return 2; }
+  uint32_t card_pool_pages(uint32_t) override { return pool / 2; }
+  uint32_t card_pages_free(uint32_t c) override {
+    uint32_t held = 0;
+    for (uint32_t s = 2 * (c / 2); s < 2 * (c / 2) + 2; ++s) held += pages_held(s);
+    return pool / 2 - held;
+  }
+  uint32_t held_in(uint32_t pair) { return pages_held(2 * pair) + pages_held(2 * pair + 1); }
+};
+
+TwoPairs& two_pairs(TwoPairs& e) {
+  e.blk = 16;
+  e.overlap = true;
+  e.pool = 2 * (e.maxlen / e.blk);   // each pair's pool holds two full-length requests
+  return static_cast<TwoPairs&>(configure(e));
+}
+
+// A request that continues a session goes back to the pair holding it, even though the other pair has more free
+// pages; with no match the pair with the most free pages takes it (the first running count ties at zero).
+void test_pairs_affinity_and_pages() {
+  TwoPairs eng(4, 1024);
+  two_pairs(eng);
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, size_t(1) << 24, alloc);
+  Scheduler s(eng, opts(), &cache);
+  const auto run = [&](const Spec& spec, Out& out) {
+    CHECK(s.submit(make(spec, out, eng)) != nullptr);
+    drain(s);
+    CHECK_EQ(out.done_calls, 1);
+  };
+  const auto pair = [](const Out& o) { return uint32_t(o.fin.slot) / 2; };
+  const Spec a{P(200, 400), 8, {}}, b{P(201, 40), 8, {}}, c{P(202, 40), 8, {}};
+  Out oa, ob, oc;
+  run(a, oa);
+  CHECK_EQ(pair(oa), 0u);   // nothing held, nothing running: the first pair
+  run(b, ob);
+  run(c, oc);
+  CHECK_EQ(pair(ob), 1u);   // pair 0 holds A's idle session: pair 1 has more free pages
+  CHECK_EQ(pair(oc), 1u);   // and still does with B's beside
+  Spec a2{a.prompt, 6, {}};
+  a2.prompt.insert(a2.prompt.end(), oa.ids.begin(), oa.ids.end());
+  for (uint32_t i = 0; i < 20; ++i) a2.prompt.push_back(7000 + i);
+  Out oa2;
+  run(a2, oa2);
+  CHECK_EQ(pair(oa2), 0u);   // its session's pair, with fewer free pages
+  CHECK(oa2.fin.cached_tokens > 0);
+  same_as_alone("pairs affinity", a2, oa2);
+  std::printf("pairs: a continuation returns to its session's pair; a cold request takes the pair with more free pages\n");
+}
+
+// Idle sessions leave their own pair's pool only: a request that needs pages beside full pools evicts in the pair it
+// was placed on, the other pair's sessions keep their pages.
+void test_pairs_eviction_isolation() {
+  TwoPairs eng(4, 1024);
+  two_pairs(eng);
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, size_t(1) << 24, alloc);
+  Scheduler s(eng, opts(), &cache);
+  for (uint32_t i = 0; i < 4; ++i) {   // two idle sessions of about 29 of 64 pages in each pair
+    Out o;
+    CHECK(s.submit(make({P(210 + i, 450), 4, {}}, o, eng)) != nullptr);
+    drain(s);
+  }
+  CHECK(eng.held_in(0) > 50 && eng.held_in(1) > 50);
+  const uint32_t before[2] = {eng.held_in(0), eng.held_in(1)};
+  const Spec e{P(220, 450), 4, {}};
+  Out oe;
+  CHECK(s.submit(make(e, oe, eng)) != nullptr);
+  drain(s);
+  const uint32_t pe = uint32_t(oe.fin.slot) / 2, other = 1 - pe;
+  CHECK_EQ(eng.held_in(other), before[other]);   // untouched
+  CHECK(eng.held_in(pe) <= eng.pool / 2);
+  CHECK_EQ(oe.done_calls, 1);
+  same_as_alone("pairs eviction", e, oe);
+  std::printf("pairs: a request that needs pages evicts idle sessions in its own pair only\n");
+}
+
+// One request runs on the first pair and the other pair's slots are never used; requests sent together split
+// over the pairs, then more than the slots hold queue per pair: a pair that frees first takes the request waiting on
+// the busy one (cold) instead of leaving it behind that pair's long requests.
+void test_pairs_queue() {
+  {
+    TwoPairs eng(4, 1024);
+    two_pairs(eng);
+    Scheduler s(eng, opts());
+    const Spec a{P(230, 60), 20, {}};
+    Out oa;
+    CHECK(s.submit(make(a, oa, eng)) != nullptr);
+    drain(s);
+    CHECK(oa.fin.slot >= 0 && oa.fin.slot < 2);
+    CHECK_EQ(eng.held_in(1), 0u);
+  }
+  TwoPairs eng(4, 1024);
+  two_pairs(eng);
+  Scheduler s(eng, opts());
+  // sent together: pair 0 gets the 1st and 3rd, pair 1 the 2nd and 4th (the long ones on pair 0, the short on pair 1)
+  const Spec long1{P(231, 40), 300, {}}, short1{P(232, 40), 6, {}}, long2{P(233, 40), 300, {}}, short2{P(234, 40), 6, {}};
+  Out ol1, os1, ol2, os2;
+  CHECK(s.submit(make(long1, ol1, eng)) != nullptr);
+  CHECK(s.submit(make(short1, os1, eng)) != nullptr);
+  CHECK(s.submit(make(long2, ol2, eng)) != nullptr);
+  CHECK(s.submit(make(short2, os2, eng)) != nullptr);
+  s.tick();
+  CHECK_EQ(s.active(), size_t(4));
+  // two more while every slot runs: queued per pair (4 deep a pair, 8 in all), the 9th beyond them is refused
+  const Spec w1{P(235, 40), 6, {}}, w2{P(236, 40), 6, {}};
+  Out ow1, ow2;
+  CHECK(s.submit(make(w1, ow1, eng)) != nullptr);
+  CHECK(s.submit(make(w2, ow2, eng)) != nullptr);
+  std::vector<Out> extra(6);
+  for (uint32_t i = 0; i < 6; ++i) CHECK(s.submit(make({P(240 + i, 40), 6, {}}, extra[i], eng)) != nullptr);
+  Out refused;
+  CHECK(s.submit(make({P(250, 40), 6, {}}, refused, eng)) == nullptr);
+  drain(s);
+  for (const Out* o : {&ol1, &os1, &ol2, &os2, &ow1, &ow2}) CHECK_EQ(o->done_calls, 1);
+  CHECK(uint32_t(ol1.fin.slot) / 2 == 0 && uint32_t(ol2.fin.slot) / 2 == 0);
+  CHECK(uint32_t(os1.fin.slot) / 2 == 1 && uint32_t(os2.fin.slot) / 2 == 1);
+  // the short pair's slots freed first and took the waiting requests, whichever pair they queued on
+  CHECK(ow1.t.front() < ol1.t.back() && ow2.t.front() < ol1.t.back());
+  std::printf("pairs: one request stays on one pair; requests wait per pair and a freed pair takes a waiting one\n");
+}
+
 // Replica x slots: a request that arrives while the other card runs a chunk starts on the idle card in that tick,
 // without asking the busy card for its pages (the real engine asks on the card's thread, so the tick would wait
 // behind the chunk and the two prompts would prefill one after the other).
@@ -1821,6 +2030,11 @@ int main() {
   test_pool_shared_pages();
   test_pool_full();
   test_replica_spread();
+  test_pool_group_spread();
+  test_pool_group_spill();
+  test_pairs_affinity_and_pages();
+  test_pairs_eviction_isolation();
+  test_pairs_queue();
   test_replica_busy_card();
   test_replica_stepping_cards();
   test_pass_packing();

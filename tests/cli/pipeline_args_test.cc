@@ -55,6 +55,9 @@ void check_parse() {
   CHECK(says([&] { cli::check_tp(p, {false, false, true}); }, "--parallel tp supports Qwen3.8-27B and Qwen3.8-Flash-Next"));
   CHECK(says([] { cli::require_two_devices_for_tp(1); }, "--parallel tp needs two GPUs and Level Zero shows 1"));
   cli::require_two_devices_for_tp(2);
+  cli::require_not_four_for_tp(2);
+  cli::require_not_four_for_tp(3);
+  CHECK(says([] { cli::require_not_four_for_tp(4); }, "tp across four cards"));
   {
     cli::PipelineArgs ts = p;
     cli::parse_pipeline_split("20", ts);
@@ -65,7 +68,7 @@ void check_parse() {
   cli::PipelineArgs not_tp;
   cli::check_tp(not_tp, {true, true, true});   // not tp: nothing to refuse here
   for (const char* bad : {"0", "2", "3", "", "two", "PP", "TP", "4096"})
-    CHECK(says([&] { cli::parse_parallel(bad, p); }, "--parallel expects auto, 1, pp, replica or tp"));
+    CHECK(says([&] { cli::parse_parallel(bad, p); }, "--parallel expects auto, 1, pp, replica, replica-tp, replica-pp or tp"));
   // replica - one engine per card, not pipeline parallel (on() stays false).
   cli::parse_parallel("replica", p);
   CHECK(p.mode == cli::Parallel::Replica && p.replica() && !p.on() && p.given() && p.devices == 1u);
@@ -255,7 +258,11 @@ void check_hardware_rule() {
   CHECK_EQ(cli::card_line(b65, 0), "card 0: Intel Arc Pro B65 (0xE222), 20 Xe-cores, 160 EUs, 2400 MHz, 32.0 GB");
   CHECK_EQ(cli::card_line(b70(), 1), "card 1: Intel Arc Pro B70 (0xE223), 32 Xe-cores, 256 EUs, 2800 MHz, 32.5 GB");
   CHECK(says([] { cli::check_hardware({}, false); }, "no GPU"));
-  CHECK(says([&] { cli::check_hardware({b70(), b70(), b70()}, true); }, "3 GPUs visible"));
+  hw = cli::check_hardware({b70(), b70(), b70()}, true);
+  CHECK(hw.cards == 2u && hw.visible == 3u && hw.pairs.size() == 1);
+  hw = cli::check_hardware({b70(), b70(), b70(), b70()}, true);
+  CHECK(hw.cards == 4u && hw.visible == 4u && hw.pairs.size() == 2);
+  CHECK(says([&] { cli::check_hardware({b70(), b70(), b70(), b70(), b70()}, true); }, "5 GPUs visible"));
   CHECK(says([&] { cli::check_hardware({b70(), b70()}, false); }, "cannot access each other's memory"));
   l0::GpuInfo g = b70();
   g.vendor_id = 0x10DE;
@@ -313,6 +320,48 @@ void check_max_num_seqs() {
   CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 9, 2); }, "two cards run at most 8 requests"));
   CHECK(says([&] { cli::PipelineArgs x; cli::parse_parallel("1", x); cli::resolve_max_num_seqs(x, 5, 2); },
              "--parallel replica runs up to 8 on two"));
+  // Four cards: two pairs. auto with N > 1 is two tp pairs; replica-tp takes 1 to 16; the pair modes need four cards.
+  CHECK_EQ(cli::pair_count(4), 2u);
+  CHECK_EQ(cli::pair_count(2), 1u);
+  CHECK_EQ(cli::per_pair_requests(7, 2), 4u);
+  cli::PipelineArgs four;
+  cli::resolve_max_num_seqs(four, 8, 4);
+  CHECK(four.mode == cli::Parallel::ReplicaTp && four.pairs() && !four.replica() && !four.on());
+  CHECK(says([&] { cli::PipelineArgs x; cli::resolve_max_num_seqs(x, 17, 4); }, "replica-tp runs at most 16"));
+  cli::PipelineArgs four1;
+  cli::resolve_max_num_seqs(four1, 1, 4);   // one request: auto's own choice, the second pair idle
+  CHECK(four1.mode == cli::Parallel::Auto);
+  cli::PipelineArgs rtp;
+  cli::parse_parallel("replica-tp", rtp);
+  CHECK(rtp.mode == cli::Parallel::ReplicaTp && rtp.pairs() && rtp.given() && rtp.devices == 1u);
+  CHECK_EQ(cli::check_max_num_seqs(rtp, 1, true), 1u);
+  CHECK_EQ(cli::check_max_num_seqs(rtp, 16, true), 16u);
+  CHECK(says([&] { cli::check_max_num_seqs(rtp, 17, true); }, "replica-tp runs at most 16 requests"));
+  CHECK(says([&] { cli::require_four_devices_for_pairs(rtp, 2); }, "needs four GPUs; 2 usable"));
+  cli::require_four_devices_for_pairs(rtp, 4);
+  cli::PipelineArgs rpp;
+  cli::parse_parallel("replica-pp", rpp);
+  CHECK(rpp.mode == cli::Parallel::ReplicaPp && rpp.pairs());
+  cli::check_pairs_model(rpp, false, false, true);
+  CHECK(says([&] { cli::check_pairs_model(rpp, false, true, false); }, "Inkling 2 Mini runs --parallel replica-tp"));
+  CHECK(says([&] { cli::check_pairs_model(rtp, true, false, false); }, "Kolibri-1 serves one request"));
+  cli::check_pairs_model(rtp, false, true, false);
+  CHECK(says([&] { cli::PipelineArgs x; cli::parse_parallel("replica-x", x); }, "replica, replica-tp, replica-pp or tp"));
+  // Every N a four-card server can be asked for: auto resolves to two tp pairs (N > 1) or stays auto (N = 1), no N up
+  // to 16 is refused, 17 is, and a pair never gets more than kTpSlots requests.
+  for (uint32_t n = 1; n <= 2 * cli::kTpSlots; ++n) {
+    cli::PipelineArgs x;
+    cli::resolve_max_num_seqs(x, n, 4);
+    CHECK(x.mode == (n == 1 ? cli::Parallel::Auto : cli::Parallel::ReplicaTp));
+    CHECK(cli::per_pair_requests(n, cli::pair_count(4)) <= cli::kTpSlots);
+    cli::PipelineArgs y;
+    cli::parse_parallel("replica-tp", y);
+    CHECK_EQ(cli::check_max_num_seqs(y, n, true), n);
+    cli::PipelineArgs z;
+    cli::parse_parallel("tp", z);   // one pair, the other idle
+    cli::resolve_max_num_seqs(z, std::min(n, cli::kTpSlots), 4);
+    CHECK(z.tp());
+  }
   // Qwen3.8 has sequence slots - several requests a card.
   CHECK(cli::slots_architecture("Qwen3_5ForConditionalGeneration"));
   CHECK(!cli::slots_architecture("LlamaForCausalLM"));
