@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 
@@ -91,10 +92,19 @@ class LoopCheck(unittest.TestCase):
         self.assertEqual((reasoning, content, finish), (LOOP, "", "length"))
 
     def test_arms(self):
-        out = subprocess.run([sys.executable, os.path.join(HERE, "loop_check.py"), "--url", self.url,
-                              "--llama-swap", self.url, "--runs", "2", "--max-tokens", "100"],
-                             capture_output=True, text=True, timeout=60)
-        self.assertEqual(out.returncode, 0, out.stderr)
+        with tempfile.TemporaryDirectory() as d:
+            out = subprocess.run([sys.executable, os.path.join(HERE, "loop_check.py"), "--url", self.url,
+                                  "--llama-swap", self.url, "--runs", "2", "--max-tokens", "100", "--save", d],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            # every run's answer is kept: a looping one with its reasoning, the spec-off ones with theirs
+            self.assertEqual(len(os.listdir(d)), 8)
+            with open(os.path.join(d, "as-sent-seed2.json"), encoding="utf-8") as f:
+                run = json.load(f)
+            self.assertEqual((run["arm"], run["seed"], run["finish"], run["ids"]), ("as-sent", 2, "length", 4000))
+            self.assertEqual(run["reasoning"], LOOP)
+            with open(os.path.join(d, "spec-off-seed1.json"), encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["reasoning"], PROSE)
         self.assertIn('"temperature": 1.0', out.stdout)
         self.assertIn("assistant turns: 2, 1 with their reasoning sent back (20 chars)", out.stdout)
         self.assertIn("looped: as-sent 2 of 2, spec-off 0 of 2, cache-off 2 of 2, presence-1 0 of 2", out.stdout)

@@ -4,6 +4,7 @@ prefix cache or the sampling settings change that (stdlib only).
 
     python3 tools/bench/loop_check.py --url http://localhost:8000 (--body FILE | --llama-swap URL [--capture ID])
         [--runs 6] [--max-tokens 4000] [--arms as-sent,spec-off,cache-off,presence-1] [--timeout 1200]
+        [--save DIR]
 
 The request is a JSON body (--body), or one llama-swap captured (--llama-swap http://<host>:<port>; --capture ID,
 else the captured chat request whose answer repeats itself most). It prints what the request asked for (the sampling
@@ -18,6 +19,8 @@ The switches go through POST /v1/control/reconfigure, which answers clients on t
 to what they were after the arm (the prefix cache then starts empty and reads its disk tier again).
 An answer loops when more than REPEAT_LIMIT of its reasoning's or its text's 16-token windows already appeared earlier
 in it (served_bench.py's rule). Prints each run (ids, finish, the larger repeated share) and per arm how many looped.
+Every run's answer is kept as <arm>-seed<N>.json (its reasoning, text, finish, ids and repeated share) under --save,
+by default ~/loop-check/<date>-<time>, so a run that looped or ran to --max-tokens can be read afterwards.
 """
 import argparse
 import base64
@@ -138,6 +141,8 @@ def main():
     p.add_argument("--max-tokens", type=int, default=4000)
     p.add_argument("--arms", default=",".join(ARMS))
     p.add_argument("--timeout", type=float, default=1200)
+    p.add_argument("--save", help="the directory each run's answer is written to",
+                   default=os.path.join(os.path.expanduser("~"), "loop-check", time.strftime("%Y%m%d-%H%M%S")))
     a = p.parse_args()
     if bool(a.body) == bool(a.llama_swap):
         p.error("give --body or --llama-swap")
@@ -151,6 +156,8 @@ def main():
     else:
         req, ans = captured(a.llama_swap.rstrip("/"), a.capture, a.timeout)
     describe(req, ans)
+    os.makedirs(a.save, exist_ok=True)
+    print(f"answers saved under {a.save}")
     base = a.url.rstrip("/")
     req = {k: v for k, v in req.items() if k not in ("stream", "stream_options", "max_completion_tokens")}
     req["max_tokens"] = a.max_tokens
@@ -175,6 +182,9 @@ def main():
                 loops = share > REPEAT_LIMIT
                 looped[arm] += loops
                 ids = out.get("usage", {}).get("completion_tokens", 0)
+                with open(os.path.join(a.save, f"{arm}-seed{seed}.json"), "w", encoding="utf-8") as f:
+                    json.dump({"arm": arm, "seed": seed, "finish": finish, "ids": ids, "repeated": round(share, 4),
+                               "reasoning": reasoning, "content": content}, f, ensure_ascii=False, indent=1)
                 print(f"  {arm:10s} seed {seed}: {ids:5d} ids, finish {finish}, repeated {share:.2f}"
                       f"{'  LOOP' if loops else ''}  ({time.monotonic() - t0:.0f} s)", flush=True)
         finally:
