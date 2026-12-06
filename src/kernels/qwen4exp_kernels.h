@@ -1218,7 +1218,8 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
       if (kv8) add(kv8_variant(n));
     }
     add(M <= kMtpVerifyRows ? qsa_variant(M, false, sh) : wide_qsa_variant(M, sh));
-    if (tp && (&sh == &kFlashNext || M <= kMtpVerifyRows || M == kWideRows))   // a set's card lists: 1..4, 16 rows
+    // a set's card lists: 1..4 and 16 rows, and Qwen4-35B-A3B's drafter lists 5..8 (two tp requests at K <= 7)
+    if (tp && (&sh == &kFlashNext || &sh == &kQwen4Moe || M <= kMtpVerifyRows || M == kWideRows))
       for (const std::string& n : {tp_attn_prep_variant(M, sh), tp_qsa_attn_variant(M, sh)}) {
         add(n);
         if (kv8) add(kv8_variant(n));

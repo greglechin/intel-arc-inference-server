@@ -887,6 +887,37 @@ void Server::finish_request() {
   }
 }
 
+namespace {
+
+// llama.cpp server's per-request `timings` (llama-swap and similar front ends read their per-request rates from it):
+// the prompt ids this request read (the prompt minus what the prefix cache restored) over arrival to the first token,
+// queue wait and restore included, and the generated ids after the first over the time after it.
+nlohmann::json timings_of(double t_start, double t_first_token, size_t prompt, size_t cached, size_t out) {
+  const double t_end = steady_seconds();
+  const double t_first = t_first_token == 0 ? t_start : t_first_token;
+  const size_t read = prompt - std::min(cached, prompt);
+  const double prompt_ms = 1e3 * (t_first - t_start), predicted_ms = 1e3 * (t_end - t_first);
+  const size_t decoded = out > 1 ? out - 1 : 0;
+  return {{"cache_n", prompt - read},
+          {"prompt_n", read},
+          {"prompt_ms", prompt_ms},
+          {"prompt_per_second", prompt_ms > 0 ? 1e3 * double(read) / prompt_ms : 0.0},
+          {"predicted_n", out},
+          {"predicted_ms", predicted_ms},
+          {"predicted_per_second", predicted_ms > 0 ? 1e3 * double(decoded) / predicted_ms : 0.0}};
+}
+
+// `body` (a JSON body, or one "data: {...}\n\n" stream frame) with `timings` added at its top level.
+std::string with_timings(const std::string& body, const nlohmann::json& timings) {
+  const bool frame = body.starts_with("data: ");
+  const std::string json = frame ? body.substr(6, body.size() - 6 - 2) : body;
+  nlohmann::json j = nlohmann::json::parse(json);
+  j["timings"] = timings;
+  return frame ? "data: " + j.dump() + "\n\n" : j.dump();
+}
+
+}  // namespace
+
 void Server::log_request(bool chat, const std::string& body, double t_start,
                          const Outcome& outcome) {
   const double t_end = steady_seconds();
@@ -1241,9 +1272,10 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
       const auto* out_ids = parsed.return_token_ids ? &outcome.out_ids : nullptr;
       const std::string id = request_id(parsed.chat, ++impl_->next_id);
-      response.set_content(completion_body(parsed, id, unix_time(), outcome.text,
-                                           outcome.finish_reason, outcome.usage, prompt_ids, out_ids,
-                                           parsed.chat ? &outcome.parsed : nullptr),
+      response.set_content(with_timings(completion_body(parsed, id, unix_time(), outcome.text,
+                                                        outcome.finish_reason, outcome.usage, prompt_ids, out_ids,
+                                                        parsed.chat ? &outcome.parsed : nullptr),
+                                        timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())),
                            "application/json");
       finish_request();
     } catch (const BadRequest& error) {
@@ -1296,7 +1328,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
             }
           }, [&] { return !alive || closed(); });
           send_role();
-          (void)write(stream_frame_finish(parsed, id, created, outcome.finish_reason));
+          (void)write(with_timings(stream_frame_finish(parsed, id, created, outcome.finish_reason), timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())));
           if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
           log_request(parsed.chat, body, t_start, outcome);
           record_session(outcome);
@@ -1536,9 +1568,11 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
       const auto* out_ids = parsed.return_token_ids ? &outcome.out_ids : nullptr;
       const std::string id = request_id(parsed.chat, ++impl_->next_id);
-      response.set_content(completion_body(parsed, id, unix_time(), outcome.text, outcome.finish_reason,
-                                           outcome.usage, prompt_ids, out_ids,
-                                           parsed.chat ? &outcome.parsed : nullptr),
+      response.set_content(with_timings(completion_body(parsed, id, unix_time(), outcome.text, outcome.finish_reason,
+                                                        outcome.usage, prompt_ids, out_ids,
+                                                        parsed.chat ? &outcome.parsed : nullptr),
+                                        timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(),
+                                                   outcome.usage.cached_tokens, outcome.out_ids.size())),
                            "application/json");
     } catch (const std::exception& error) {
       response.status = 500;
@@ -1579,7 +1613,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
               return ok;
             }, closed);
             (void)send_role();
-            (void)write(stream_frame_finish(parsed, id, created, outcome.finish_reason));
+            (void)write(with_timings(stream_frame_finish(parsed, id, created, outcome.finish_reason), timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())));
             if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
             log_request(parsed.chat, body, t_start, outcome);
             record_session(outcome);

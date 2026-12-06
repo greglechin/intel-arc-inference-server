@@ -1,4 +1,4 @@
-# intel-inference-server
+# intel-arc-inference-server / IAIS
 
 **A fast LLM server for one or two Intel Arc Pro B70 cards, written from scratch.** Hand-written Level Zero / OpenCL
 kernels tuned for each model it runs - no PyTorch, no vLLM underneath - and an OpenAI-compatible API built for long

@@ -206,7 +206,7 @@ int main() {
     //      f32 - plain = -13 allows the bar alone - FAIL
     sv = run("unstable, plain more confident than f32", plain_gap(25));
     CHECK(!sv.pass && sv.beyond[0].unstable && sv.beyond[0].have_plain);
-    CHECK(std::fabs(sv.beyond[0].allow - 8.0) < 1e-3);
+    CHECK(std::fabs(sv.beyond[0].allow - golden::kNearMissUlp) < 1e-3);
     // (e3) the bf16 reference more confident in the f32 top (gap 25): |bf16 - f32| = 13 would have called the row
     //      unstable; it moved away from the speculative pick - stable, the strict bar, no plain replay
     const size_t asked_before = asked.size();
