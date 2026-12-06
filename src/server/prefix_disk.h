@@ -2,8 +2,9 @@
 // the prefix cache's disk tier, file side. Pure host code (tests/server/prefix_disk_test.cc): no tree, no entries -
 // PrefixCache (prefix_cache.cc) owns those and calls this for the files.
 //
-// Layout: DIR/<namespace>/<kind>-<end>-<hash>-<idsum>.kv, one file per entry (a KV block, or a snapshot with the
-// tail KV after its last block boundary). The namespace is a hash of everything that makes an entry's bytes valid:
+// Layout: DIR/<namespace>/<kind>-<end>-<id>.kv (disk_file_name: kind b or s, end in 8 hex digits, the entry's
+// disk_chain id in 16), one file per entry (a KV block, or a snapshot with the tail KV after its last block boundary).
+// The namespace is a hash of everything that makes an entry's bytes valid:
 // the model as the server resolved it, the hash chain's root (the KV form and the drafter), the state, block and head
 // sizes, the block length and the file format's version; an entry written under another namespace is never read. A
 // file is the header (magic, version, namespace, kind, begin/end, the entry's id and its parent's, the exact ids,
@@ -82,7 +83,8 @@ class PrefixDisk {
   // Creates DIR/<namespace>, removes its stale temporaries and starts the threads. Throws std::runtime_error naming
   // what to do when it cannot.
   PrefixDisk(const DiskConfig& cfg, const DiskIdentity& id);
-  // Writes what is queued (a bounded amount), then stops the threads.
+  // Writes what is queued, then stops the threads: at most what the RAM tier holds, every queued entry being one of
+  // its entries (the queue's limits bound the stores' steady flow; a prefill's held-back entries pass them, write()).
   ~PrefixDisk();
   PrefixDisk(const PrefixDisk&) = delete;
   PrefixDisk& operator=(const PrefixDisk&) = delete;

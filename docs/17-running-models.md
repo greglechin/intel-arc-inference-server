@@ -192,7 +192,7 @@ line. Without the flag nothing changes: no thread, no file, no check.
   files no server reads any more age out under the cap. A file that is damaged, truncated
   or not complete is deleted at the start or when it is first read, and costs one earlier restore point. The write is to
   a temporary name, synced and renamed, so killing the server leaves no half file. Stop the server with `SIGTERM` to let
-  it finish the writes it has queued (at most 64 entries and 2 GiB).
+  it finish the writes it has queued: at most what the RAM tier holds, several GB right after a long prompt.
 - **Not blocking.** A store never waits for the disk. When the writer is behind or the disk is full the entry stays in RAM
   only and the log says so once; the next store that passes over the entry offers it again. An entry is not written when
   it would leave the filesystem under 64 MB free (until the pruner or you free some space).
@@ -201,8 +201,9 @@ line. Without the flag nothing changes: no thread, no file, no check.
   before.
 - **Reset and reconfigure.** `POST /v1/control/reset` deletes this model's files too (the next run is cold, as it is
   without the tier). A reconfigure that changes the prefix cache rebuilds the RAM tier empty; it reads the files again.
-- Use one server per directory. Two servers on the same model and settings would write the same files; the cap and the
-  oldest-first deletion are about the directory, not the server.
+- One server per directory: a server started on a `DIR` another one uses is refused ("another server uses DIR"), since
+  two on the same model and settings would write the same files; the cap and the oldest-first deletion are about the
+  directory, not the server.
 - **Checking a restart.** `tools/bench/prefix_restart_check.py --life 1|2 --state FILE` sends tool-call conversations
   to a server started with the tier, then to the same server started again over the same directory, and checks the
   second life's answers are the first's and that they reused more of each prompt (read back from disk);
