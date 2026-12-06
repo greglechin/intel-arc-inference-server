@@ -485,13 +485,17 @@ the root), the exact ids as full 32-bit values, the sizes, and a checksum of the
 payload is the state (with the head image) and the KV in the layout `save_kv` writes.
 
 The namespace is a hash of everything that makes the bytes valid: the model as the server resolved it (a Hugging Face
-repo id becomes the snapshot path, which names the revision) with `--prefill-backend` and `--layers` when given, the
-vision tower's checkpoint and, on the Qwen family, the image sizes the processor runs at (`--vision-min-pixels`,
-`--vision-max-pixels`) when `--vision` is on (an image's tokens are keyed by the digest of the patches the tower saw,
-which names neither), the build (a checksum of the executable and every compiled kernel, byte for byte), the KV form and drafter that root the
-hash chain, the state, KV-block and head sizes, the block length and the file format's version. Another model, another
-`--kv-cache`, another drafter or another build reads and writes another directory; nothing of it is ever read as this
-server's, so an upgrade needs no cleanup.
+repo id becomes the snapshot path, which names the revision) with `--prefill-backend` and `--layers` when given,
+`tp` when the server runs `--parallel tp` (as resolved: `auto` may pick it), the vision tower's checkpoint and, on the
+Qwen family, the image sizes the processor runs at (`--vision-min-pixels`, `--vision-max-pixels`) when `--vision` is on
+(an image's tokens are keyed by the digest of the patches the tower saw, which names neither), the build (a checksum of
+the executable and every compiled kernel, byte for byte), the KV form and drafter that root the hash chain, the state,
+KV-block and head sizes, the block length and the file format's version. Another model, another `--kv-cache`, another
+drafter or another build reads and writes another directory; nothing of it is ever read as this server's, so an
+upgrade needs no cleanup.
+`tp` splits every layer's sums over the two cards and computes other numbers than one card, while `pp` and `replica`
+run each layer whole on one card, bit for bit one card's, and share its files; `--host-experts` changes no number (the
+CPU route is bit for bit the card's) and is not part of it.
 
 At start the tier reads the headers of its namespace (not the payloads) and rebuilds the tree: every file becomes an
 entry with no RAM behind it, hung under its parent by id; a file with no parent, a header that fails its checks or a
