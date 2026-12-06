@@ -917,10 +917,11 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
 
   const double gb = 1e9;
   std::print("load_qwen4exp: {}\n  model       {} ({}): {:d} of {:d} layers ({:d} QSA), dense {}, shared {}, "
-             "hyper-connections int8, routed experts int4 g64, {:d} subnormal f16 scales; {:d} tensors, every name "
+             "hyper-connections int8, routed experts int4 g{:d}{}, {:d} subnormal f16 scales; {:d} tensors, every name "
              "accounted for, 0 unconsumed\n",
              o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers, d.qsa_before(d.layers),
-             model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared),
+             model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared), qc.group_size,
+             qc.group_size == 64 ? "" : " (repacked to g64)",
              scan.subnormal_scales, set.tensors().size());
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards (the int8 file replaces them){}\n", visual,
              shards, mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
