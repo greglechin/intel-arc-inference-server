@@ -158,15 +158,47 @@ inline ushort8 rne8(float8 f) {
 }
 inline ushort8 rd8(__global const ushort* p) { return intel_sub_group_block_read_us8(p); }
 inline float8 rd8f(__global const float* p) { return as_float8(intel_sub_group_block_read8((__global const uint*)p)); }
+#if HC_MOE_K
+// Cooperatively form the rank-ordered MoE row once in SLM. The same two subgroups per HC stream then fold and norm.
+#define HC_FOLD_GROUP 128
+#else
+#define HC_FOLD_GROUP 32
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((reqd_work_group_size(HC_FOLD_GROUP, 1, 1)))
 __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global ushort* restrict H,
                                  __global const void* restrict src, __global const float* restrict inj,
-                                 __global const float* restrict norm_w, __global ushort* restrict xn) {
-  const uint s = get_group_id(0);
+                                 __global const float* restrict norm_w, __global ushort* restrict xn
+#if HC_MOE_K
+                                 , __global const uint* restrict route, __global const uint* restrict hdr,
+                                 __global const uint* restrict pair_row
+#endif
+                                 ) {
   const uint m = get_group_id(1);
-  if (m >= n_rows(ctrl)) return;   // uniform
-  const uint e = get_sub_group_id(), l = get_sub_group_local_id();
+  if (m >= n_rows(ctrl)) return;
+  const uint l = get_sub_group_local_id();
+#if HC_MOE_K
+  const uint sg = get_sub_group_id();
+  const uint s = sg / 2, e = sg % 2;
+  __local ushort yrow[HIDDEN];
+  __global const ushort* restrict y = (__global const ushort*)src;
+  __global const uint* restrict rr = route + (size_t)m * 32;
+  for (uint k0 = sg * 128; k0 < HIDDEN; k0 += 8 * 128) {
+    float8 sum = (float8)(0.0f);
+#pragma unroll
+    for (uint k = 0; k < HC_MOE_K; ++k) {
+      const uint r = pair_row[(size_t)m * HC_MOE_K + k];
+      sum += bf16f8(rne8(bf16f8(rd8(y + (size_t)r * HIDDEN + k0)) * as_float(rr[16 + k])));
+    }
+    const ushort8 sh = rd8(y + (size_t)(hdr[1] + m) * HIDDEN + k0);
+    const ushort8 v = rne8(bf16f8(rne8(sum)) + bf16f8(rne8(bf16f8(sh) * as_float(rr[26]))));
+    for (uint c = 0; c < 8; ++c) yrow[k0 + 16 * c + l] = v[c];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#else
+  const uint s = get_group_id(0);
+  const uint e = get_sub_group_id();
+#endif
   __global ushort* restrict h = H + (size_t)m * HCN + (size_t)s * HIDDEN;
   ushort8 hb[PER_LANE];
   float8 acc = (float8)(0.0f);
@@ -186,7 +218,13 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
     for (uint q = 0; q < SRC_S; ++q) ys += bf16f8(rd8((__global const ushort*)src + ((size_t)q * M + m) * HIDDEN + k0));
     const ushort8 b = rne8(bf16f8(rd8(h + k0)) + bf16f8(rne8(bf16f8(rne8(ys)) * w_inj)));
 #elif HC_SRC == 2
+#if HC_MOE_K
+    ushort8 words;
+    for (uint c = 0; c < 8; ++c) words[c] = yrow[k0 + 16 * c + l];
+    const float8 y = bf16f8(words);
+#else
     const float8 y = bf16f8(rd8((__global const ushort*)src + (size_t)m * HIDDEN + k0));
+#endif
     const ushort8 b = rne8(bf16f8(rd8(h + k0)) + bf16f8(rne8(y * w_inj)));
 #else
     const ushort8 b = rd8(h + k0);
@@ -199,18 +237,29 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
     acc = fma(v, v, acc);
   }
 #if HC_NORM
-  __local float8 part[16];
-  __local float rs;
-  if (e == 1) part[l] = acc;
+  #if HC_MOE_K
+  __local float8 part[4][16];
+  __local float rs[4];
+  if (e == 1) part[s][l] = acc;
+#else
+  __local float8 part[1][16];
+  __local float rs[1];
+  if (e == 1) part[0][l] = acc;
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
-  const float8 t8 = acc + part[l];   // sub-group 0's (stride 128)
+#if HC_MOE_K
+  const uint stream_slot = s;
+#else
+  const uint stream_slot = 0;
+#endif
+  const float8 t8 = acc + part[stream_slot][l];   // sub-group 0's (stride 128)
   const float4 t4 = t8.lo + t8.hi;
   const float2 t2 = t4.lo + t4.hi;
   float t = t2.lo + t2.hi;
   for (uint d = 8; d > 0; d >>= 1) t += intel_sub_group_shuffle_xor(t, d);
-  if (e == 0 && l == 0) rs = 1.0f / sqrt(t / (float)HIDDEN + 1e-6f);
+  if (e == 0 && l == 0) rs[stream_slot] = 1.0f / sqrt(t / (float)HIDDEN + 1e-6f);
   barrier(CLK_LOCAL_MEM_FENCE);
-  const float rstd = rs;
+  const float rstd = rs[stream_slot];
   __global const float* restrict w = norm_w + (size_t)s * HIDDEN;
   __global ushort* restrict o = xn + (size_t)m * HCN + (size_t)s * HIDDEN;
   for (uint j = 0; j < PER_LANE; ++j) {

@@ -21,9 +21,6 @@ namespace server {
 // - softmax over exactly those k, at `temperature` (<= 0 treated as 1.0) - of the model's transformed
 //   logits when Sampling::logit_mult / softcap say so (e.g.
 //   20 tanh(z x 0.196... / 20), fp32, on the k candidates; monotone, so the raw order is kept).
-// - min_p (Sampling::min_p > 0): the candidates whose softmax weight is under min_p x the top one's are dropped
-//   first (vLLM's order: temperature, min_p, top-k, top-p - the top-k set is the same either side of min_p, and the
-//   softmax top-p walks is over the ones that stay).
 // - top-p: walk the k in probability order, cut after the first prefix whose
 //   cumulative mass >= top_p; at least one candidate is always kept.
 //
@@ -41,10 +38,11 @@ struct FilteredProbs {
   double prob(uint32_t id) const;
 };
 //
-// A request's logit_bias, repetition penalty and presence / frequency penalties go onto a copy of the row first, in
-// vLLM's order: the bias added, then apply_repetition_penalty, then apply_output_penalties, the penalties over `s.seen`
-// and `tail` - the ids consumed after the ones `s.seen` holds, i.e. the pending id and the drafts before this row in a
-// speculative iteration. None of them: the row as given, nothing copied.
+// With a logit_bias, Sampling::repetition_penalty != 1, presence_penalty or frequency_penalty != 0 the row is changed
+// on a copy first: the bias added, then the penalties (apply_repetition_penalty, then apply_additive_penalties below)
+// over `s.seen` and `tail` - the ids consumed after the ones `s.seen` holds, i.e. the pending id and the drafts before
+// this row in a speculative iteration. None of them: the row as given, nothing copied. Sampling::min_p then drops the
+// candidates under min_p x the top probability, after temperature and before top-p (vLLM's order).
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail = {});
 
@@ -55,12 +53,12 @@ FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampl
 // ignored. A penalty of 1.0 returns without touching the row.
 void apply_repetition_penalty(float* logits, uint32_t vocab_used, const std::vector<uint32_t>& ids, float penalty);
 
-// vLLM's presence and frequency penalties: over the ids the request has generated - `seen`'s output counts plus the
-// `tail` (the pending id and drafts not yet consumed; null `seen`: the tail alone) - each id's logit drops by
-// `frequency` x its count, then by `presence`. The prompt's ids are not counted. Ids at or above `vocab_used` are
-// ignored.
-void apply_output_penalties(float* logits, uint32_t vocab_used, const SeenIds* seen, std::span<const uint32_t> tail,
-                            float presence, float frequency);
+// OpenAI's presence and frequency penalties on the host logits row: logit[t] -= presence * (count[t] > 0) + frequency *
+// count[t], count[t] being the occurrences of t among the generated ids `seen` counted (SeenIds::add_output) and `tail`
+// (generated ids not yet added). The prompt is not counted. Ids at or above `vocab_used` are ignored; both 0 returns
+// without touching the row.
+void apply_additive_penalties(float* logits, uint32_t vocab_used, const SeenIds* seen, std::span<const uint32_t> tail,
+                              float presence, float frequency);
 
 // One draw from the filtered distribution (what `sample()` returns).
 uint32_t draw(const FilteredProbs& f, std::mt19937_64& rng);
@@ -102,9 +100,9 @@ AcceptResult accept_point_mass(const float* p_rows /*[k+1][row_stride]*/, const 
                                uint32_t k, uint32_t vocab_used, size_t row_stride,
                                const Sampling& s, std::mt19937_64& rng, std::span<const uint32_t> history = {});
 
-// With a penalty (repetition, presence or frequency), `history` is {x, d_1 .. d_k} (the pending id, then the drafts):
-// row i's penalty covers s.seen and history[0 .. i], the ids consumed before the row's own - what a plain step at that
-// position would use. Empty history (no penalty): rows are filtered as they are.
+// With a penalty, `history` is {x, d_1 .. d_k} (the pending id, then the drafts): row i's penalty covers
+// s.seen and history[0 .. i], the ids consumed before the row's own - what a plain step at that position would use.
+// Empty history (no penalty): rows are filtered as they are.
 
 // A draft sampled from the head's row q_i, filtered like p (`tail`: the pending id and the drafts before it).
 uint32_t sample_draft(const float* q_row, uint32_t vocab_used, const Sampling& s,

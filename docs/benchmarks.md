@@ -287,12 +287,14 @@ Prefill, t/s:
 
 Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k / 128k tokens of context,
 median of 3). One card with one request, `tp` and `replica` (one request a card) run the DFlash 2 drafter (`--spec auto` once
-`RadixArk/Qwen4-35B-A3B-Dflash2` is downloaded); the other rows, and either without the drafter, run MTP. Code is
+it is downloaded: one card with our int4 export `urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound`, `tp` with the bf16
+release `RadixArk/Qwen4-35B-A3B-Dflash2`; the int4 export against the release on one card, same text: tool calls x1.04,
+prose x1.06, code level); the other rows, and either without the drafter, run MTP. Code is
 3 of its 5 tasks on both proposers (code-queue and code-cli repeat themselves and are left out):
 
 | setup | code | prose | tool calls | llama-benchy |
 |---|---:|---:|---:|---:|
-| 1 request, one card, DFlash 2 | 289 (248-335) | 179 (163-190) | 191 (111-298) | 197 / 182 / 162 |
+| 1 request, one card, DFlash 2 | 305 (260-340) | 185 (168-195) | 211 (130-324) | 207 (4k) |
 | 1 request, one card, MTP | 164 (159-167) | 142 (128-154) | 191 (154-275) | 176 / 157 / 137 |
 | 1 request, two cards `tp`, DFlash 2 | 303 (262-352) | 179 (156-210) | 206 (130-339) | 206 / 219 / 181 |
 | 4 requests, one card, MTP | 274 | 226 | 160 | |

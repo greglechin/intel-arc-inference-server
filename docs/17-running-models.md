@@ -34,13 +34,14 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--pipeline-split auto\|N` | `auto` | `pp`: device 0 runs layers [0, N) (`auto`: the split whose heavier card holds the fewest bytes). An override for experiments; under `--parallel auto` it means `pp` |
 | `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a proposer guesses tokens, the model checks them all in one pass; the output never changes. `auto` is the model's MTP head (no extra memory); for Qwen3.8-27B and Inkling 2 Mini it is their DFlash 2 drafter when it is downloaded (taken from the Hugging Face cache; Qwen3.8-27B keeps MTP above 4 requests a card), for Qwen3.8-Flash-Next its DFlash 2 drafter on `--parallel pp` and `tp`, for Qwen4-35B-A3B its DFlash 2 drafter in every mode, also with several requests (up to 4 a card, 8 on two cards) - the startup line says which. `dflash` (with `--draft-model`) names the draft model: faster, but its weights take ~1.2 GB of the context's memory; it also copies repeats of earlier text |
 | `--spec-max K` | the most | the proposer's cap on guesses per step: 1 to 3 with `mtp`, 1 to 7 with `dflash` |
-| `--draft-model PATH` | none; required with `--spec dflash` for Qwen3.8 (`--spec auto` finds it) | the draft model: `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` (our packed int4 drafter, 1.21 GB of the context's memory). Qwen3.8-Flash-Next and Qwen4-35B-A3B take their drafter from the Hugging Face cache when it is not named: `urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound`, `RadixArk/Qwen4-35B-A3B-Dflash2` (int8 at load) |
+| `--draft-model PATH` | none; required with `--spec dflash` for Qwen3.8 (`--spec auto` finds it) | the draft model: `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` (our packed int4 drafter, 1.21 GB of the context's memory). Qwen3.8-Flash-Next and Qwen4-35B-A3B take their drafter from the Hugging Face cache when it is not named: `urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound`, `urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound` (our int4 exports), else the bf16 release each was made from (int8 at load); Qwen4-35B-A3B's `pp` and `tp` take its bf16 release |
 | `--kv-cache bf16\|int8` | `bf16` | how the context is stored; `int8` halves it (more context, more requests) |
 | `--prefill-backend l0\|l0-int8` | `l0` | the prompt pass: bf16, or int8 on the matrix engines (faster; Qwen3.8, Qwen3.8-Flash-Next and Qwen4-35B-A3B). On Qwen3.8 `int8` means every prompt linear, the context (it implies `--kv-cache int8`) and the attention scores in int8: 40-47 % faster prompts; measured against the bf16 pass, the most likely next token differs at 3 of 585 positions and 0 of 12 long exact-copy tool calls changed |
 | `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM, locked against swap when `ulimit -l` covers it; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off |
 | `--prefix-cache-disk DIR` | off | also keep the prefix cache's entries in `DIR`: they outlive their eviction from RAM and a restart, and a long session pushed out of RAM comes back from the disk instead of being read again. Needs the RAM cache (not `--prefix-cache-gb 0`); see [the disk tier](#the-disk-tier) |
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, refused below 1 GiB |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
+| `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers (llama.cpp's flag). `-1`: no cap, `0`: no reasoning at all. A request's own `reasoning_budget_tokens` (llama.cpp), `thinking_budget_tokens` (its alias) or `thinking_token_budget` (vLLM) wins; `-1` there means the flag's value |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
@@ -80,7 +81,8 @@ Both take either a repo id, looked up under `$HF_HOME` (default `~/.cache/huggin
 The engine runs on one or two Intel Arc Pro B70 cards (PCI id 0xE223); an Arc Pro B65 runs with a note that it is
 untested. Before reading any weight, a hardware check confirms the vendor, the device id, the Xe-core count and, with
 two cards, that they are the same model with peer access. Peer access means one card can write straight into the
-other's memory; tensor parallel depends on it. The Arc Pro B60 is refused, and so are more than two cards.
+other's memory; tensor parallel depends on it. An Arc Pro B60 runs only under `ALLOW_B60_EXPERIMENT=1`, with a startup disclaimer: experimental, not yet properly
+tested, no guarantees. Mixed card models are refused.
 
 One card is device 0, and two cards are devices 0 and 1 of what `ZE_AFFINITY_MASK` exposes. So
 `ZE_AFFINITY_MASK=1` runs on the second card alone.
@@ -856,7 +858,8 @@ repository:
 
 ```sh
 hf download urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
-hf download RadixArk/Qwen4-35B-A3B-Dflash2   # the DFlash 2 drafter (int8 at load)
+hf download urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound   # the DFlash 2 drafter, our int4 export (one card, replica)
+hf download RadixArk/Qwen4-35B-A3B-Dflash2                       # its bf16 release (int8 at load): pp and tp take it
 ```
 
 The n-gram table is read as for Qwen3.8-Flash-Next: `--n-gram-location ssd` (the default) leaves its rows in the

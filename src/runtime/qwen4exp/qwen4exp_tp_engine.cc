@@ -1015,6 +1015,7 @@ MemoryComponents Qwen4ExpTpEngine::memory_use(uint32_t card) const {
   const loader::Q4DevicePart& P = model_.parts.at(card);
   MemoryComponents c;
   c.model = P.bytes + P.rope_bytes;
+  c.prefill_scratch = P.mixer_slab ? P.mixer_slab->size() : 0;
   for (const std::unique_ptr<Seq>& r : seqs_) {   // every request's buffers, crossings and head
     const Card& k = *r->cards[card];
     c.kv += k.buffers.bytes(gs::Group::Kv);

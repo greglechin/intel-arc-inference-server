@@ -303,7 +303,7 @@ int main(int argc, char** argv) {
       const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
       size_t want = 2 * rq::kPrefillHeadLaunches;
       for (uint32_t p = 0; p < n; p += w)
-        want += 2 * rq::prefill_device_launches(c0, model::Q4Placement::one(c0), 0, p, std::min(w, n - p));
+        want += 2 * rq::prefill_device_launches(c0, model::Q4Placement::one(c0), 0, p, std::min(w, n - p), false, false, false);
       CHECK_EQ(tp->prefill_launches() - l0, want);
       const std::vector<float> lg = logits();
       const uint32_t first = pending();
@@ -433,7 +433,7 @@ int main(int argc, char** argv) {
   const model::Qwen4ExpDesc c0 = model::q4_tp_card(d, 0);
   const uint32_t cw = tp->prefill_chunk(n);
   for (uint32_t p = 0; p < n; p += cw)
-    want += 2 * rq::prefill_device_launches(c0, model::Q4Placement::one(c0), 0, p, std::min(cw, n - p));
+    want += 2 * rq::prefill_device_launches(c0, model::Q4Placement::one(c0), 0, p, std::min(cw, n - p), false, false, false);
   CHECK_EQ(tp->prefill_launches() - l0, want);
   CHECK_EQ(tp->pos(), n);
   const std::vector<float> a = logits();

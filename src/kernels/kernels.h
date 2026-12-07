@@ -227,6 +227,16 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {6144, 2048, 1, 2, true, false, false, false, kSmDraft8},
     {10240, 2048, 1, 2, true, false, false, false, kSmDraft8},
     {2048, 256, 1, 2, true, false, false, false, kSmDraft8},
+    // its packed int4 g64 export (urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound, layout 1) at the same 8 rows - the
+    // same sites plus the conv kernel projections' and the context's 2048 x 512 - each the in-work-group split-K writing
+    // one slice (the plain df_prep / df_select read them), magic dequant: Flash-Next's int4 drafter rows' form
+    {2048, 2560, 1, 1, true, true, false, false, kSmDraft8},
+    {2048, 2048, 1, 1, true, true, false, false, kSmDraft8},
+    {2048, 12288, 1, 1, true, true, false, false, kSmDraft8},
+    {6144, 2048, 1, 1, true, true, false, false, kSmDraft8},
+    {10240, 2048, 1, 1, true, true, false, false, kSmDraft8},
+    {2048, 256, 1, 1, true, true, false, false, kSmDraft8},
+    {2048, 512, 1, 1, true, true, false, false, kSmDraft8},
     // Qwen3.8
     // (g256_from 32: at 32 rows gemm_sm spills at 128 GRF - qkv||z 1285 us against 99 at 256; the int4
     // rows take gemm_sm_wide at 32 and 64 rows instead: the per-shape best of arms, a

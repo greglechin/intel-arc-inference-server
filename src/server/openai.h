@@ -39,6 +39,9 @@ struct Request {
   // the chat format's (Kolibri-1 hands it to its template);
   // every other model ignores it, as before.
   nlohmann::json reasoning_effort;
+  // The most ids of reasoning before the server ends it (chat; 0: none at all), by llama.cpp's reasoning_budget_tokens
+  // / thinking_budget_tokens or vLLM's thinking_token_budget; -1 or absent: the server's --reasoning-budget.
+  std::optional<int64_t> reasoning_budget;
 };
 
 struct BadRequest : std::runtime_error {

@@ -654,7 +654,11 @@ int run_all(rq::Qwen4ExpEngine& e, const Ids& prompt, bool control_rule, F32Judg
   e.reset();
   e.prefill(prompt);
   size_t want = rq::kPrefillHeadLaunches;
-  for (uint32_t p = 0; p < n; p += rq::kPfC) want += rq::prefill_chunk_launches(d, e.model().placement, p, std::min(rq::kPfC, n - p));
+  for (uint32_t p = 0; p < n; p += rq::kPfC) {
+    const bool paired = e.devices() == 2 && ((p / rq::kPfC) % 2 || p + rq::kPfC < n);
+    want += rq::prefill_chunk_launches(d, e.model().placement, p, std::min(rq::kPfC, n - p),
+                                      false, false, !paired);
+  }
   CHECK_EQ(e.prefill_launches() - l0, want);
   CHECK_EQ(e.pos(), n);
   for (uint32_t i = 0; i < e.devices(); ++i)
@@ -986,8 +990,9 @@ int run_pp(const std::string& snap_dir, qwen4exp_rig::Options o, const Ids& prom
   size_t w0 = 0, w1 = rq::kPrefillHeadLaunches;
   for (uint32_t p = 0; p < prompt.size(); p += rq::kPfC) {
     const uint32_t C = std::min<uint32_t>(rq::kPfC, uint32_t(prompt.size()) - p);
-    w0 += rq::prefill_device_launches(d, e.model().placement, 0, p, C);
-    w1 += rq::prefill_device_launches(d, e.model().placement, 1, p, C);
+    const bool paired = (p / rq::kPfC) % 2 || p + rq::kPfC < prompt.size();
+    w0 += rq::prefill_device_launches(d, e.model().placement, 0, p, C, false, false, !paired);
+    w1 += rq::prefill_device_launches(d, e.model().placement, 1, p, C, false, false, !paired);
   }
   CHECK_EQ(e.prefill_launches(0) - l0, w0);
   CHECK_EQ(e.prefill_launches(1) - l1, w1);

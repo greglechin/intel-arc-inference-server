@@ -196,6 +196,7 @@ void Qwen4ExpEngine::prepare_prefill() {
   }
   for (uint32_t i = 0; i < devices(); ++i) {
     Qwen4ExpPrefillState::Dev& D = *ps->dev[i];
+    prepare_mixer_slabs(stage_ctx(i), D.cx, D.kc, model_.parts[i], model_.mixer_slab_bytes[i]);
     D.kc.silu_table(D.cx);   // the expert gate||up's SiLU table, written once outside any chunk
     if (devices() == 2) {
       const PfDevDeviceSizes ds = pf_dev_sizes(d, rows, false, true);
@@ -298,7 +299,7 @@ void Qwen4ExpEngine::prepare_prefill() {
     // the device's own allocations beside the scratch (PfDevDeviceSizes: the pair's rows, the head's R rows).
     const size_t pair = D.H1 ? D.H1->size() + D.inj1->size() + D.y1->size() : 0;
     pf_dev_bytes_[i] = D.s.bytes() + link + gs::buffer_bytes<l0::Mem, PfDevDeviceSizes>(D) +
-                       (D.ring ? pf_ring_bytes(d, D.ring->buffer) : 0) + (D.i8 ? D.i8->bytes() : 0);
+                       (D.ring ? pf_ring_bytes(d, D.ring->buffer) : 0) + (D.i8 ? D.i8->bytes() : 0) + model_.mixer_slab_bytes[i];
     pf_bytes_ += pf_dev_bytes_[i];
     contract_assert(ps->dev[i]->s.bytes() == prefill_sizes(d, max_len_, rows).total());   // prefill_sizes()'s scratch
     contract_assert(!ps->link[0] || link == pf_link_bytes(d, i, rows));                  // pf_link_bytes()'s link

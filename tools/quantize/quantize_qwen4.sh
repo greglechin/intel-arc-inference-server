@@ -15,8 +15,9 @@
 # BITS=8 (default 4): W8A16 - every linear quantised above int8 g64 symmetric (the MTP head's routed experts too), the
 #          same layers bf16, the config's bits 8; its own OUT (QUANT_ROOT/Qwen4-35B-A3B-W8A16-g64[-RTN]-<date>) and
 #          `current` link (qwen4-35b-a3b-w8-<run>-current). The engine has no 8-bit kernels yet: it cannot load this.
-#          Export 60.7 GB: 39.9 GB of weights (the int4 RTN export's tensors with qweight / qzeros doubled) + 20.8 GB
-#          of ple-int8/; 102 GB until `drop`. rtn at BITS=8 expected near the int4 RTN's 19 min of one card and 78 GiB
+#          It keeps the source's bf16 n-gram table beside ple-int8/ (no `drop` stage): the quality-first export ships
+#          the original table. Export 101.7 GB: 39.9 GB of weights (the int4 RTN export's tensors with qweight / qzeros
+#          doubled) + 20.8 GB of ple-int8/ + the 41.0 GB bf16 table. rtn at BITS=8 expected near the int4 RTN's 19 min of one card and 78 GiB
 #          peak RSS (the same blocks read and written, twice the packed bytes)
 #   tuned  AutoRound sign-SGD, ITERS (200) on NSAMPLES (128) x SEQLEN (2048) rows of nvidia/OpenCodeInstruct through the
 #          model's own chat encoder (the model is for agentic coding), batch BATCH (8): ~0.8 G routed weights a block,
@@ -100,6 +101,7 @@ RUNS="$B70_DATA/quant/.runs"
 B70_CARD_RUN="${B70_CARD_RUN:-$HERE/gpu_lock.sh card}"
 . "$HERE/quantize/ar_latest.sh"     # AR_COMMIT = the latest AutoRound (branch AR_REF of AR_REPO), see there
 STAGES=(quant scales bf16 files ple drop check)
+[ "$BITS" = 8 ] && STAGES=(quant scales bf16 files ple check)   # W8A16 keeps the bf16 n-gram table
 
 die() { echo "quantize_qwen4: $*" >&2; exit 2; }
 
@@ -236,7 +238,7 @@ stage_check() {
   layer, norms, the embedding, \`lm_head\`, vision, the MTP head's attention and shared expert; the MTP head's routed
   experts RTN int$BITS g64; qwen4exp_recipe.json has the call
 - source: \`$MODEL\` at \`$(basename "$SNAP")\`; made $(date -u +%Y-%m-%dT%H:%MZ)
-- \`ple-int8/\`: the n-gram (PLE) table as int8 rows with bf16 scales (\`tools/quantize/qwen4exp/ple_int8.py\`), the form the engine reads; the bf16 table is not shipped (the source's own, \`$MODEL\`)
+- \`ple-int8/\`: the n-gram (PLE) table as int8 rows with bf16 scales (\`tools/quantize/qwen4exp/ple_int8.py\`), the form the engine reads; $( [ "$BITS" = 8 ] && echo "the source's bf16 table is shipped beside it, unchanged" || echo "the bf16 table is not shipped (the source's own, \`$MODEL\`)")
 - checked by \`tools/quantize/check_gptq_export.py --bits $BITS --lm-head keep --source\`
 EOF
   echo "QWEN4 QUANT: OK $ex" | tee "$OUT/RESULT"

@@ -271,13 +271,13 @@ void case_batched(uint32_t spec) {
       std::map<uint32_t, uint32_t> prefix;
       for (size_t i = 0; i < n; ++i) ++prefix[ids[i]];
       CHECK(st.counts == prefix);
-      CHECK_EQ(st.distinct, st.counts.size());   // no repetition penalty: the prompt's ids are not in
+      CHECK(st.distinct >= 30);   // `seen` holds the prompt's ids (its 30 words) beside the generated ones
       ++checked;
     }
   }
   CHECK(checked > 0);
 
-  // with a repetition penalty too, `seen` also holds the prompt's ids (its 30 words)
+  // with a repetition penalty too, the same
   eng.by_slot.clear();
   (void)post(s, body(prompt, {{"repetition_penalty", 1.3}, {"frequency_penalty", 0.5}, {"max_tokens", 4}}));
   for (const auto& [slot, steps] : eng.by_slot) {

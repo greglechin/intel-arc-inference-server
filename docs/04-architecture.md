@@ -324,7 +324,8 @@ enumerated at all. The engine respects it and never sets it, and under a mask ev
 (`ZE_AFFINITY_MASK=1` runs on the second card as device 0).
 
 Before any weight is read, the hardware gate (`cli/hardware_check.h`) checks what the driver shows: one or two Intel
-Arc Pro B70s (vendor 0x8086, device id 0xE223; the B65 and B60 are refused as not tested), the Xe-core count the
+Arc Pro B70s (vendor 0x8086, device id 0xE223; a B65 runs with a note that it is untested, a B60 only under
+ALLOW_B60_EXPERIMENT=1 with the experimental disclaimer), the Xe-core count the
 kernels are built for (32), and peer access both ways when there are two cards. The fit checks that run before a
 device opens use the memory sizes the gate read from the cards.
 
@@ -393,25 +394,26 @@ them with 503 while the model loads), including OpenAI-shaped errors and SSE str
 `TemplateIface` and `EngineIface`. `b70-serve` wires those interfaces to the checkpoint's real tokenizer and template
 and to the engine its run mode needs. The one intentional parsing deviation is that an absent `temperature` means
 greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`,
-`repetition_penalty`, `min_p` and `stream_options.include_usage`, and the sampling fields `presence_penalty`,
-`frequency_penalty` and `logit_bias`, all with vLLM's meaning and order of operations (logit bias, repetition
-penalty, frequency and presence penalties, temperature, `min_p`, top-k, top-p):
+`stream_options.include_usage` and, for the thinking budget, `reasoning_budget_tokens` (alias `thinking_budget_tokens`; vLLM's
+`thinking_token_budget` too).
 
-- `logit_bias`: an object of token ids (decimal strings) and numbers, each clamped to [-100, 100], added to the raw
-  logit of its id. An id past the vocabulary is a 400.
-- `presence_penalty` and `frequency_penalty` ([-2, 2]): the logit of every id the request has generated drops by
-  `frequency_penalty` times its count and by `presence_penalty` once. The prompt's ids do not count (the repetition
-  penalty's do).
-- `min_p` ([0, 1]): after temperature, an id under `min_p` times the top id's probability is dropped before top-k and
-  top-p. A greedy request ignores it.
-- `generation_config.json`'s `min_p`, `presence_penalty` and `frequency_penalty` are the defaults of a request that
-  names none, as in vLLM.
-
-A request that sends any of `logit_bias`, the penalties or `repetition_penalty` is sampled on the host: a greedy one
-becomes top-k 1 over the transformed row (the device argmax knows nothing of it), on one card, `pp`, `tp`, `replica`,
-batched slots and every speculative proposer, whose acceptance sees the same transformed row. It costs one pass over
-the logits row and the ids seen so far for each token; a request with none of them, or only neutral values (an empty
-`logit_bias`, penalties 0, `min_p` 0), takes the path it always did.
+The sampling fields are `temperature`, `top_k`, `top_p`, `seed` and the bias, penalties and filters below, all applied
+on the host to the logits row in vLLM's order: `logit_bias` (an object of token ids, as decimal strings, and numbers,
+each clamped to [-100, 100] and added to the raw logit of its id; an id past the vocabulary is a 400), then
+`repetition_penalty` (Hugging Face's, over the prompt and the output, 1.0 is
+none; finite, above 0), then `presence_penalty` and `frequency_penalty` (OpenAI's, each in [-2, 2], 0 is none; over the
+ids generated so far in the request only, never the prompt: `logit[t] -= presence_penalty * (count[t] > 0) +
+frequency_penalty * count[t]`), then temperature, then `min_p` (in [0, 1], 0 is off: drop the candidates whose
+probability is below `min_p` times the top candidate's), then top-k and top-p on what is left. Out-of-range values
+get a 400; null is the same as absent. `generation_config.json`'s `min_p`, `presence_penalty` and `frequency_penalty`
+are the defaults of a request that names none, as in vLLM. A greedy request with a bias or a penalty is decoded as
+top-k 1 on the host, since the device argmax knows nothing of them; `min_p` never drops the top candidate, so it
+leaves a greedy request alone. A request with none of them, or only neutral values (an empty `logit_bias`, penalties
+0), takes the path it always did. The request keeps one count per generated id (`SeenIds::add_output`), updated as
+each id is consumed; in a
+speculative iteration row i is filtered with the counts of the ids consumed before it, exactly as a plain step at that
+position, so every acceptance path stays exact. The DFlash drafter's walk samples at the request's temperature
+without the penalties or `min_p`: the accept rule corrects it to the filtered target row.
 
 With one request at a time (`--max-num-seqs 1`, the default; one card, `tp` or `pp`), requests share one engine
 through a bounded FIFO queue, and requests beyond its waiting depth of 4 receive 503. `Engine::prefill` runs every

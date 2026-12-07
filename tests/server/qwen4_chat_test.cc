@@ -9,7 +9,7 @@
 //      reasoning, tool results and call arguments (plain text); a history with reasoning, calls and reordered tool
 //      results under preserve_thinking true / false / unset; Unicode whitespace around a past turn;
 //   2. where the encoder raises (enable_thinking true with off, false with another effort, an unknown effort) the
-//      server answers 400, naming the fields; a top-level reasoning_effort "none" is off (vLLM's thinking off);
+//      server answers 400, naming the fields; a reasoning_effort "none" is off (vLLM's thinking off);
 //   3. the golden text prompts and every tests/golden/toolcall case (and q4exp_agentic.json) by count and sha256;
 //   4. encode_pieces with the serial memo over the cases in order equals the encode without it;
 //   5. the output parser: a prompt ending in "<think>" opens with reasoning, "<think></think>" (effort off) does not;
@@ -216,9 +216,8 @@ int main(int argc, char** argv) {
     ++matched;
   }
 
-  // 7: the top-level reasoning_effort "none" is effort off, as vLLM's thinking off is - the same ids as the case that
-  // names "off" in the kwargs; "none" as a kwarg is the template's and still refused, and "none" with enable_thinking
-  // true contradicts itself as off does
+  // 7: reasoning_effort "none" is effort off, as vLLM's thinking off is - the same ids as the case that names "off" in
+  // the kwargs, top-level or as a kwarg; "none" with enable_thinking true contradicts itself as off does
   size_t none_cases = 0;
   for (const ojson& c : fixture.at("cases")) {
     const std::string name = c.at("name").get<std::string>();
@@ -242,12 +241,12 @@ int main(int argc, char** argv) {
     CHECK(error.find("enable_thinking") != std::string::npos && error.find("reasoning_effort") != std::string::npos);
     request["chat_template_kwargs"] = {{"reasoning_effort", "none"}};
     request.erase("reasoning_effort");
-    CHECK_EQ(tokenize(f, request, ids, error), 400);
-    CHECK(error.find("chat_template_kwargs.reasoning_effort must be one of xhigh, high, low, off") != std::string::npos);
+    CHECK_EQ(tokenize(f, request, ids, error), 200);
+    compare(name + " (kwarg none)", ids, c.at("ids").get<std::vector<uint32_t>>());
     request.erase("chat_template_kwargs");
     request["reasoning_effort"] = "huge";
     CHECK_EQ(tokenize(f, request, ids, error), 400);
-    CHECK(error.find("reasoning_effort must be one of xhigh, high, low, off, none (Qwen4)") != std::string::npos);
+    CHECK(error.find("reasoning_effort must be one of xhigh, high, low, off (Qwen4)") != std::string::npos);
     ++none_cases;
   }
   CHECK_EQ(none_cases, 2u);

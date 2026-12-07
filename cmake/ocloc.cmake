@@ -52,6 +52,7 @@ add_custom_target(ocloc_toolchain ALL
 function(add_ocloc_kernel NAME)
   cmake_parse_arguments(K "" "SOURCE" "DEFINES;DEPENDS;OPTIONS" ${ARGN})
   set_property(GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME} "${ARGN}")   # its command line, for a twin (add_paged_twin)
+  set_property(GLOBAL APPEND PROPERTY B70_KERNEL_NAMES ${NAME})   # <build>/kernel_manifest.txt (CMakeLists.txt)
   if(NOT K_SOURCE)
     message(FATAL_ERROR "add_ocloc_kernel(${NAME}): SOURCE is required")
   endif()

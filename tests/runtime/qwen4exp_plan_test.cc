@@ -397,24 +397,28 @@ int main(int argc, char** argv) {
                          Case{4096, 2048, 1 + 3 * gdn + qsa + 3 + ple, "pos 4096 (all sparse)"},
                          Case{2000, 300, 1 + 3 * gdn_short + qsa_short + 4 + ple, "pos 2000 (51 dense of 300)"}}) {
       const size_t n = rq::prefill_chunk_launches(t4, one4, c.pos, c.C);
-      CHECK_EQ(n, c.want);
+      CHECK_EQ(n, c.want - 2 - (c.C >= kernels::pf_moe::kQ4AixMinRows ? 4 : 0));   // the _AIX gate||up: no gather a layer
       std::printf("prefill: --layers 4 chunk at %s: %zu launches\n", c.what, n);
     }
-    CHECK_EQ(rq::prefill_chunk_launches(t4, one4, 4096, 2048, true), 1 + 3 * gdn + qsa + 1 + ple);   // injected
+    CHECK_EQ(rq::prefill_chunk_launches(t4, one4, 4096, 2048, true), 1 + 3 * gdn + qsa + 1 + ple - 6);   // injected
     const Q4Placement one48 = Q4Placement::one(ours);
     const size_t n48_0 = rq::prefill_chunk_launches(ours, one48, 0, 2048), n48_s = rq::prefill_chunk_launches(ours, one48, 4096, 2048);
-    CHECK_EQ(n48_0, 1 + 36 * gdn + 12 * (qsa + 1) + ple);
-    CHECK_EQ(n48_s, 1 + 36 * gdn + 12 * (qsa + 3) + ple);
+    CHECK_EQ(n48_0, 1 + 36 * gdn + 12 * (qsa + 1) + ple - 94);
+    CHECK_EQ(n48_s, 1 + 36 * gdn + 12 * (qsa + 3) + ple - 94);
+    // below kQ4AixMinRows rows the gather stays: a launch a layer more
+    CHECK_EQ(rq::prefill_chunk_launches(ours, one48, 0, 2047), rq::prefill_chunk_launches(ours, one48, 0, 2048) + 48);
     // a short chunk deep in the cache takes the deep select (one launch more a QSA layer); a wide one does not
     const uint32_t deep = 4 * kernels::qwen4exp::kSelDeep;
     CHECK_EQ(rq::prefill_chunk_launches(ours, one48, deep, 16), rq::prefill_chunk_launches(ours, one48, 4096, 16) + 12);
     CHECK_EQ(rq::prefill_chunk_launches(ours, one48, deep, 128), rq::prefill_chunk_launches(ours, one48, 4096, 128));
     // two cards: device 0 ends with _Y_NN (+1); a split at the PLE layer: device 1's prologue folds nothing (-1)
     const Q4Placement two = Q4Placement::two(ours, 24);
-    CHECK_EQ(rq::prefill_chunk_launches(ours, two, 4096, 2048), n48_s + 1);
+    CHECK_EQ(rq::prefill_chunk_launches(ours, two, 4096, 2048), n48_s + 2);
     CHECK_EQ(rq::prefill_chunk_launches(ours, Q4Placement::two(ours, 1), 4096, 2048), n48_s);
     CHECK_EQ(rq::prefill_device_launches(ours, two, 0, 4096, 2048) + rq::prefill_device_launches(ours, two, 1, 4096, 2048),
-             n48_s + 1);
+             n48_s + 2);
+    // A PP pair holds each chunk's combined output until it is that chunk's turn again.
+    CHECK_EQ(rq::prefill_chunk_launches(ours, two, 4096, 2048, false, false, false), n48_s + 47);
     // the scratch: the score rows [kPfC][max_len / 4] fp32 are the term that scales
     const Qwen4ExpDesc i18 = rq::truncated(ours, 18), i38 = rq::truncated(ours, 38);
     const rq::PrefillSizes p32 = rq::prefill_sizes(i18, 32768), p128 = rq::prefill_sizes(i18, 131072);
@@ -1231,18 +1235,29 @@ int main(int argc, char** argv) {
                     CHECK(pd[dev].kv >= ps.kv + ps.idx_keys + (head ? ps.mtp_kv : 0));
                   }
                 const rq::ExpertBudget b = budget(pl, L);
+                std::vector<rq::DevicePlan> fit;
                 if (mode == 2) {
-                  std::vector<rq::DevicePlan> fit;
                   for (uint32_t r = 0; r < 2; ++r) {
                     std::vector<rq::DevicePlan> c{pd[r]};
                     rq::apply_tier(c, model::q4_tp_card(d, r), rq::tp_fill_tier(d, b, r, nullptr));
                     fit.push_back(c[0]);
                   }
-                  CHECK(rq::fits(fit, caps, kReserve));
                 } else {
-                  std::vector<rq::DevicePlan> fit = pd;
+                  fit = pd;
                   rq::apply_tier(fit, d, rq::fill_tier(d, b, nullptr));
-                  CHECK(rq::fits(fit, caps, kReserve));
+                }
+                CHECK(rq::fits(fit, caps, kReserve));
+                const auto before = fit;
+                const auto slab_bytes = rq::reserve_mixer_slabs(d, pl, fit, caps, kReserve);
+                CHECK(rq::fits(fit, caps, kReserve));
+                for (uint32_t dev = 0; dev < fit.size(); ++dev) {
+                  CHECK_EQ(fit[dev].prefill_scratch - before[dev].prefill_scratch, slab_bytes[dev]);
+                  CHECK_EQ(fit[dev].kv, before[dev].kv);
+                  CHECK_EQ(fit[dev].weights, before[dev].weights);
+                  if (pf_int8) CHECK_EQ(slab_bytes[dev], size_t(0));
+                }
+                if (n == 1 && mode == 0 && !pf_int8 && L == 65536) {
+                  CHECK_EQ(slab_bytes[0], size_t(2558525440));
                 }
                 ++cases;
               } catch (const std::exception& e) {

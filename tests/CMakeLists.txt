@@ -135,6 +135,12 @@ target_link_libraries(toolcall_test PRIVATE b70_server)
 add_test(NAME toolcall_test COMMAND toolcall_test ${CMAKE_SOURCE_DIR}/tests/server/toolcall_expected.json
   ${CMAKE_SOURCE_DIR}/tests/golden/toolcall)
 
+# the repetition-loop guard and the thinking budget: the detector and the server over scripted and batched mock engines.
+add_executable(loop_guard_test server/loop_guard_test.cc)
+target_include_directories(loop_guard_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(loop_guard_test PRIVATE b70_server)
+add_test(NAME loop_guard_test COMMAND loop_guard_test)
+
 # the prefix cache store and plan, and the request path over a mock.
 add_executable(prefix_cache_test server/prefix_cache_test.cc)
 target_include_directories(prefix_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -3145,7 +3151,6 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
   endforeach()
   # The shape sets' binaries (src/kernels/CMakeLists.txt's B70_Q4_SET_<set>: missing_<name> where no target builds
   # one) and the small-M block's (the sets' gemm_sm rows).
-  # The test depends on them: building it compiles every set binary.
   set(_q4_set_args "")
   foreach(_s IN LISTS B70_Q4_SHAPES)
     get_property(_n GLOBAL PROPERTY B70_Q4_SET_${_s})
@@ -3154,7 +3159,6 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
     foreach(_k IN LISTS _n)
       if(TARGET kernel_${_k})
         list(APPEND _q4_set_args kernel_${_k})
-        add_dependencies(qwen4exp_variant_names_test kernel_${_k})
       else()
         list(APPEND _q4_set_args missing_${_k})
       endif()
@@ -3171,21 +3175,10 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
     foreach(_k IN LISTS _n)
       if(TARGET kernel_${_k})
         list(APPEND _q4_set_args kernel_${_k})
-        add_dependencies(qwen4exp_variant_names_test kernel_${_k})
       else()
         list(APPEND _q4_set_args missing_${_k})
       endif()
     endforeach()
-  endforeach()
-  # and the gemm_sm rows their verify and 16-row lists bind (q4d: Qwen3.8-27B's shapes, q4m: hidden 2048, both the sets'
-  # layout-0 qkv||z and S8 out_proj)
-  foreach(_t IN LISTS B70_GEMM_SM_KERNELS)
-    if(_t MATCHES "^kernel_gemm_sm(_i8w)?_M(2|3|4|16)_K(5120_N(16384_S1_L0|14336|34816|248320)|6144_N5120_S8|17408_N5120_S4|2048_N(12288_S1_L0|9216|248320)|4096_N2048_S8)_")
-      add_dependencies(qwen4exp_variant_names_test ${_t})
-    endif()
-  endforeach()
-  foreach(_k IN LISTS _q4_mr)
-    add_dependencies(qwen4exp_variant_names_test ${_k})
   endforeach()
   add_test(NAME qwen4exp_variant_names_test COMMAND qwen4exp_variant_names_test ${B70_Q4EXP_DECODE_KERNELS}
     --mr ${_q4_mr} ${_q4_set_args} --gemm-sm ${B70_GEMM_SM_KERNELS})
@@ -3217,9 +3210,6 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
       list(APPEND _q4pool --set ${_s})
     endif()
     list(APPEND _q4pool ${_n})
-    if(_n)
-      add_dependencies(qwen4exp_pool_names_test ${_n})   # building the test compiles the set's twins
-    endif()
   endforeach()
   add_test(NAME qwen4exp_pool_names_test COMMAND qwen4exp_pool_names_test
     --kv8 ${_sw_kv8} --tp ${_sw_tp} --mtp ${_sw_mtp} --m8 ${_sw_m8} ${_q4pool})
@@ -3249,6 +3239,10 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
       add_dependencies(qwen4exp_kernels_test kernel_q4_hc_up_mix_M1_I_Q8_B_A)
     endif()
     add_dependencies(qwen4exp_kernels_test kernel_q4_hc_down_i8_M${MM}_N336_KS32_A)
+  endforeach()
+  add_dependencies(qwen4exp_kernels_test kernel_q4_pf_moe_E512_T10_D2560_I640_L256)
+  foreach(_w 2048 4096 8192 16384)
+    add_dependencies(qwen4exp_kernels_test kernel_q4_hc_combine_norm_M${_w}_Y kernel_q4_hc_combine_norm_M${_w}_Y_MOE)
   endforeach()
   add_test(NAME qwen4exp_kernels_test COMMAND qwen4exp_kernels_test)
   set_tests_properties(qwen4exp_kernels_test PROPERTIES LABELS qwen4exp SKIP_RETURN_CODE 77 TIMEOUT 1800)
@@ -3377,7 +3371,7 @@ if(B70_Q4EXP)
   # pf_gdn_*, q4_route_M1, Kolibri's 6144 x 2560 int4 slab - are bound by name and listed too).
   set(B70_Q4EXP_PREFILL_KERNELS
     kernel_pf_embed_gather_D2560 kernel_q4_hc_combine_norm_M2048_E kernel_q4_hc_combine_norm_M2048_S1
-    kernel_q4_hc_combine_norm_M2048_Y kernel_q4_hc_combine_norm_M2048_X kernel_q4_hc_combine_norm_M2048_Y_NN
+    kernel_q4_hc_combine_norm_M2048_Y kernel_q4_hc_combine_norm_M2048_Y_MOE kernel_q4_hc_combine_norm_M2048_X kernel_q4_hc_combine_norm_M2048_Y_NN
     kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4 kernel_pf_gemm_small_A4_B2_S4 kernel_pf_ab_proj_D2560 kernel_q4_hc_up_gemm_M2048_D512
     kernel_q4_hc_slab_i8_N336 kernel_pf_gdn_conv kernel_pf_gdn_intra kernel_pf_gdn_scan_OB kernel_pf_gdn_front_PL
     kernel_pf_gdn_front_PL_PB
@@ -3387,6 +3381,7 @@ if(B70_Q4EXP)
     kernel_pf_moe_sort_mw_E512_T10 kernel_pf_moe_q4gemm_K2560_N1280_SILU_SHX kernel_pf_moe_q4gemm_K640_N2560
     kernel_pf_gemm_T0_SILU
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_SHX kernel_pf_moe_q4gemm_K640_N2560_TBL
+    kernel_pf_moe_q4gemm_K2560_N1280_SILU_AIX kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_AIX
     kernel_pf_gated_head_SIG_OB kernel_q4_pf_bf16_slab_K2560_N640
     kernel_pf_attn_prep_q16_Q24KV2_MR kernel_q4_qsa_M2048_T512_W256_MR_PF_I4H kernel_pf_flash_attn_Q24KV2
     kernel_q4_pf_sparse_attn_Q24KV2 kernel_pf_attn_Q24KV2
@@ -3396,6 +3391,7 @@ if(B70_Q4EXP)
     kernel_pf_dequant_slab_K2560_N16384_L0 kernel_pf_dequant_slab_K2560_N13312_L0 kernel_pf_int4_slab_K6144_N2560
     # the 4096-row chunk's builds (M = 4096, the block-store slabs, pf_gemm_T0_R)
     kernel_q4_hc_combine_norm_M4096_E kernel_q4_hc_combine_norm_M4096_S1 kernel_q4_hc_combine_norm_M4096_Y
+    kernel_q4_hc_combine_norm_M4096_Y_MOE
     kernel_q4_hc_combine_norm_M4096_X kernel_q4_hc_combine_norm_M4096_Y_NN kernel_q4_hc_up_gemm_M4096_D512
     kernel_q4_qsa_M4096_T512_W256_MR_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
     kernel_q4_pf_ple_C4096 kernel_pf_dequant_slab_K2560_N16384_L0_BS kernel_pf_dequant_slab_K2560_N13312_L0_BS
@@ -3607,6 +3603,7 @@ if(B70_Q4EXP AND B70_TP)
     kernel_q4_route_M1_E512_T10_N528_L256 kernel_pf_moe_q4gemm_K2560_N1280_SILU kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL
     kernel_pf_moe_q4gemm_K2560_N640_SILU kernel_pf_moe_q4gemm_K2560_N640_SILU_TBL
     kernel_q4_pf_moe_E512_T10_D2560_I640_L256_C1 kernel_q4_pf_moe_combine_tp_E512_T10_D2560_C1
+    kernel_pf_moe_q4gemm_K2560_N1280_SILU_AIX kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_AIX
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_SHX_DB kernel_pf_moe_q4gemm_K640_N2560_DB
     kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX_DB kernel_pf_moe_q4gemm_K320_N2560_DB kernel_pf_gemm_T0_SILU)
   add_test(NAME qwen4exp_pf_glue_test COMMAND qwen4exp_pf_glue_test)
@@ -3801,7 +3798,7 @@ if(B70_Q4EXP AND B70_MTP)
     endif()
     if(NOT MM EQUAL 1)
       list(APPEND B70_Q4EXP_MTP_KERNELS kernel_gemv_M${MM}_K2560_N16384_S1_L0 kernel_gemv_M${MM}_K2560_N13312_S2_L0
-        kernel_gemv_M${MM}_K6144_N2560_S8_L0 kernel_gemv_bf16_M${MM}_K2560_N13312 kernel_gemv_bf16_M${MM}_K2560_N128_C16_S16
+        kernel_gemv_M${MM}_K6144_N2560_S8_L0 kernel_gemv_bf16_M${MM}_K6144_N2560 kernel_gemv_bf16_M${MM}_K2560_N13312 kernel_gemv_bf16_M${MM}_K2560_N128_C16_S16
         kernel_gemv_bf16_M${MM}_K2560_N640_C16_S16 kernel_gemv_bf16_M${MM}_K2560_N528_C16_S16
         kernel_gemv_bf16_M${MM}_K2560_N12800 kernel_gemv_bf16_M${MM}_K2560_N248320 kernel_gemv_i8w_M${MM}_K2560_N248320
         kernel_embed_gather_M${MM}_D2560 kernel_prep_gated_head_M${MM}_SIG kernel_attn_prep_M${MM}_Q24KV2_MR
@@ -5321,6 +5318,16 @@ target_include_directories(inkling2_slots_test PRIVATE ${CMAKE_SOURCE_DIR}/src $
 target_link_libraries(inkling2_slots_test PRIVATE b70_inkling2_runtime b70_runtime b70_server b70_l0)
 add_test(NAME inkling2_slots_test COMMAND inkling2_slots_test)
 set_tests_properties(inkling2_slots_test PROPERTIES LABELS inkling)
+
+# cli::SlotsEngineT's batched DFlash step with sampled requests over a mock pool engine (the real per-request adapter,
+# a mock drafter that walks like df_select.cl): each request's ids follow its own filtered rows (chi-square) - four
+# requests of different temperatures, top-k / top-p and a greedy one in one row step, and one alone; every walk at
+# its request's temperature with a seed of its own. A Level Zero context for the pinned rows, no kernel.
+add_executable(dflash_sampled_slots_test cli/dflash_sampled_slots_test.cc)
+target_include_directories(dflash_sampled_slots_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(dflash_sampled_slots_test PRIVATE b70_inkling2_runtime b70_runtime b70_server b70_l0)
+add_test(NAME dflash_sampled_slots_test COMMAND dflash_sampled_slots_test)
+set_tests_properties(dflash_sampled_slots_test PROPERTIES LABELS dflash TIMEOUT 900)
 
 # `--parallel tp` against itself where the order is kept (two cards; skipped, 77, with one); its ids against the f32
 # judge are inkling2_tp_decode_test / inkling2_tp_draft_test.

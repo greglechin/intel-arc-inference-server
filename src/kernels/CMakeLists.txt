@@ -1504,14 +1504,14 @@ b70_variant(kolibri_prefill NAME pf_moe_gemm_K512_N2560 BUILD_IF B70_KOLIBRI SOU
 # What a decode list binds (runtime/qwen4exp/qwen4exp_capture.cc): 15 launches a GDN layer, 19 a QSA layer (18
 # under B70_Q4_ATTN=eager), + 4 on the PLE layer, + embed + 6 at the head: 779 at 48 layers (derived).
 # One row count's decode set: at M = 1 and verify lists at M = 2..4, by the same names and defines.
-# The MTP head's bf16 o_proj 6144 x 2560 (its draft step, M = 1) is Kolibri's o_proj binary: built here only without
+# The MTP head's bf16 o_proj 6144 x 2560 (its draft step, M = 1) is Kolibri's o_proj binary: built here at M = 1 only without
 # Kolibri (the int4 one is S8 here, Kolibri's S4).
 function(add_q4_decode_rows MM)
   add_gemv_variant(${MM} 2560 16384 1 0)            # qkv||z int4                     S1 L0 (fixed)
   add_gemv_variant(${MM} 2560 13312 2 0)            # q||gate||k||v int4              PROVISIONAL S2 L0
   add_gemv_variant(${MM} 6144 2560 8 0)             # out_proj / o_proj int4          S8 L0
-  if(MM EQUAL 1 AND NOT B70_KOLIBRI)
-    add_gemv_bf16_variant(${MM} 6144 2560 64 1)     # the MTP head's o_proj bf16
+  if(MM GREATER 1 OR NOT B70_KOLIBRI)   # Kolibri builds only the one row
+    add_gemv_bf16_variant(${MM} 6144 2560 64 1)     # the MTP head's o_proj bf16 (at M rows: a draft step over several requests)
   endif()
   add_gemv_bf16_variant(${MM} 2560 128 16 16)       # a||b {16, 16}
   add_gemv_bf16_variant(${MM} 2560 13312 64 1)      # the MTP head's q||gate||k||v bf16
@@ -1827,6 +1827,10 @@ if(B70_Q4EXP)
     add_ocloc_kernel(q4_pf_bf16_slab_K${K}_N${N} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/slab_bf16.cl
                      DEFINES K=${K} N=${N})
   endforeach()
+  foreach(MM 2048 4096 8192 16384)
+    add_ocloc_kernel(q4_hc_combine_norm_M${MM}_Y_MOE SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=2 HC_NORM=1 HC_MOE_K=10)
+  endforeach()
   # sources at M = 2048 (kernels::qwen4exp::kPfC)
   add_ocloc_kernel(q4_hc_combine_norm_M2048_E SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=2048 HC_SRC=0 HC_NORM=1)
   add_ocloc_kernel(q4_hc_combine_norm_M2048_S1 SOURCE ${Q4_CL}/q4_hc.cl
@@ -1968,6 +1972,10 @@ if(B70_Q4EXP)
     endif()
     add_ocloc_kernel(pf_moe_q4gemm_K2560_N1280_SILU${_t}_SHX SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
                      DEFINES K=2560 N=1280 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 Q4_EXPERT_TABLE=${TB} SH_X=1 ${Q4_PF_E1_${TB}}
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    # the same gate||up with every row read from x through row_tok (A_IDX, WGN 8: 256 columns a work-group), no gather
+    add_ocloc_kernel(pf_moe_q4gemm_K2560_N1280_SILU${_t}_AIX SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
+                     DEFINES K=2560 N=1280 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 Q4_EXPERT_TABLE=${TB} A_IDX=1 WGN=8 ${Q4_PF_E1_${TB}}
                      OPTIONS -cl-intel-256-GRF-per-thread)
     if(NOT TB)
       add_ocloc_kernel(pf_moe_q4gemm_K2560_N1280_SILU_SHX_DB SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
@@ -3832,9 +3840,9 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       q4_set_kernel(q4_hc_combine_norm_M${MM}_S8${_h} SOURCE ${Q4_CL}/q4_hc.cl
                     DEFINES ${_c} M=${MM} ${_hd} HC_SRC=1 SRC_S=8 HC_NORM=1)
       q4_set_kernel(q4_hc_combine_norm_M${MM}_X${_h} SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${_c} M=${MM} ${_hd} HC_SRC=3 HC_NORM=1)
-      if(MM EQUAL 1)   # the draft's: the head's bf16 o_proj (one slice)
-        q4_set_kernel(q4_hc_combine_norm_M1_S1${_h} SOURCE ${Q4_CL}/q4_hc.cl
-                      DEFINES ${_c} M=1 ${_hd} HC_SRC=1 SRC_S=1 HC_NORM=1)
+      if(MM EQUAL 1 OR (E GREATER 0 AND MM LESS_EQUAL 4))   # the draft's: the head's bf16 o_proj (one slice), at M rows over several requests
+        q4_set_kernel(q4_hc_combine_norm_M${MM}_S1${_h} SOURCE ${Q4_CL}/q4_hc.cl
+                      DEFINES ${_c} M=${MM} ${_hd} HC_SRC=1 SRC_S=1 HC_NORM=1)
       endif()
       if(E GREATER 0)
         q4_set_kernel(q4_hc_combine_norm_M${MM}_Y${_h} SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${_c} M=${MM} ${_hd} HC_SRC=2 HC_NORM=1)
@@ -3911,6 +3919,9 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       endif()
       q4_set_gemv_arm(${MM} ${HIDDEN} ${_qkvz} 1)
       q4_set_gemv_arm(${MM} ${_zn} ${HIDDEN} 8)
+      if(E GREATER 0 AND MM LESS_EQUAL 4)   # a draft step over several requests runs the head's o_proj at M rows
+        q4_set_bf16(${MM} ${_zn} ${HIDDEN})
+      endif()
       q4_set_gemv_arm(${MM} ${HIDDEN} ${_qkvg} 2)
       set_property(GLOBAL APPEND PROPERTY B70_Q4_SET_GEMV_${Q4_SET} gemv_i8w_M${MM}_K${HIDDEN}_N248320)
       if(NOT TARGET kernel_gemv_i8w_M${MM}_K${HIDDEN}_N248320)
@@ -4099,6 +4110,10 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
     if(C GREATER 2048)
       set(_wide _R)
     endif()
+    if(E GREATER 0)
+      q4_set_kernel(q4_hc_combine_norm_M${C}_Y${_h}_MOE SOURCE ${Q4_CL}/q4_hc.cl
+                    DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=2 HC_NORM=1 HC_MOE_K=${K})
+    endif()
     if(NOT _h STREQUAL "")
       q4_set_kernel(q4_hc_combine_norm_M${C}_E${_h} SOURCE ${Q4_CL}/q4_hc.cl
                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=0 HC_NORM=1)
@@ -4191,7 +4206,10 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
   q4_set_bind(pf_dequant_slab_K${HIDDEN}_N${_qkvg}_L0)
   q4_set_bind(pf_dequant_slab_K${HIDDEN}_N${_qkvg}_L0_BS)
   q4_set_bind(pf_dequant_slab_K${_zn}_N${HIDDEN}_L0)
-  q4_set_bind(pf_dequant_slab_K${_zn}_N${HIDDEN}_L0_BS)
+  math(EXPR _ztail "${HIDDEN} % 1024")
+  if(_ztail EQUAL 0)   # out_proj in whole slabs (Qwen4-35B-A3B's 2048): a chunk past kPfC takes the block-store form
+    q4_set_bind(pf_dequant_slab_K${_zn}_N${HIDDEN}_L0_BS)
+  endif()
   # the l0-int8 walk (runtime::qwen4exp::pf_int8_variants): the rotating quantiser at each K, the requant, pf_gemm_i8
   foreach(n pf_quant_had_K${HIDDEN} pf_quant_had_K${_zn} pf_requant_rot_L0 pf_gemm_i8 pf_gemm_i8_B16)
     q4_set_bind(${n})
@@ -5706,6 +5724,13 @@ if(DFLASH_Q4M_BUILT)
     list(GET kn 1 _n)
     add_gemm_sm_variant(8 ${_k} ${_n} 1 2 WG)
     list(APPEND _q4m_small_m kernel_gemm_sm_i8w_M8_K${_k}_N${_n}_wg)
+  endforeach()
+  # its packed int4 g64 export at the same 8 rows (kSmallMTuning's layout-1 rows: one slice, magic dequant)
+  foreach(kn "2048;2560" "2048;2048" "2048;12288" "6144;2048" "10240;2048" "2048;256" "2048;512")
+    list(GET kn 0 _k)
+    list(GET kn 1 _n)
+    add_gemm_sm_variant(8 ${_k} ${_n} 1 1 WG MG)
+    list(APPEND _q4m_small_m kernel_gemm_sm_M8_K${_k}_N${_n}_S1_L1_wg_mg)
   endforeach()
   set_property(GLOBAL APPEND PROPERTY B70_GEMM_SM_KERNELS ${_q4m_small_m})   # gemm_sm_names_test's list
 endif()

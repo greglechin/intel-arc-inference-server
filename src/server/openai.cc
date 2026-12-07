@@ -61,9 +61,9 @@ bool non_negative(const double& t) { return std::isfinite(t) && t >= 0.0; }
 bool in_unit(const double& p) { return std::isfinite(p) && p > 0.0 && p <= 1.0; }
 // vLLM's rule for repetition_penalty: finite and > 0, no upper bound (a float).
 bool penalty(const double& r) { return std::isfinite(r) && r > 0.0 && r <= FLT_MAX; }
-// vLLM's rules for presence_penalty and frequency_penalty ([-2, 2]) and min_p ([0, 1]).
-bool in_penalty_range(const double& p) { return p >= -2.0 && p <= 2.0; }
-bool in_closed_unit(const double& p) { return p >= 0.0 && p <= 1.0; }
+// OpenAI's range for presence_penalty and frequency_penalty (vLLM enforces the same).
+bool additive_penalty(const double& r) { return std::isfinite(r) && r >= -2.0 && r <= 2.0; }
+bool in_closed_unit(const double& r) { return std::isfinite(r) && r >= 0.0 && r <= 1.0; }
 
 using json_struct::Holds;
 using json_struct::Says;
@@ -92,21 +92,19 @@ struct Tail {
   [[=Holds<double>(non_negative, "must be non-negative")]] std::optional<double> temperature;
   std::optional<uint32_t> top_k;
   [[=Holds<double>(in_unit, "must be in (0, 1]")]] std::optional<double> top_p;
-  // vLLM's min_p: drop the ids under min_p x the top id's probability. Null is the same as absent.
-  [[=json_struct::null_is_absent, =Says("must be a number in [0, 1]"), =Holds<double>(in_closed_unit)]]
-  std::optional<double> min_p;
   // vLLM's extension field: Hugging Face's multiplicative penalty over the prompt and the output; 1.0 is none.
   // Null is the same as absent. The check applies to every model's request (an engine that does not apply the penalty
   // still refuses a malformed value).
   [[=json_struct::null_is_absent, =Says("must be a finite number > 0"), =Holds<double>(penalty)]]
   std::optional<double> repetition_penalty;
-  // OpenAI's presence_penalty and frequency_penalty, with vLLM's meaning and range: over the ids the request has
-  // generated (not the prompt's), logit -= frequency_penalty x count, then logit -= presence_penalty once. Null is the
-  // same as absent.
-  [[=json_struct::null_is_absent, =Says("must be a number in [-2, 2]"), =Holds<double>(in_penalty_range)]]
+  // OpenAI's additive penalties over the ids generated so far in the request (the prompt is not counted), and vLLM's
+  // min_p; 0 is none for all three. Null is the same as absent.
+  [[=json_struct::null_is_absent, =Says("must be a number in [-2, 2]"), =Holds<double>(additive_penalty)]]
   std::optional<double> presence_penalty;
-  [[=json_struct::null_is_absent, =Says("must be a number in [-2, 2]"), =Holds<double>(in_penalty_range)]]
+  [[=json_struct::null_is_absent, =Says("must be a number in [-2, 2]"), =Holds<double>(additive_penalty)]]
   std::optional<double> frequency_penalty;
+  [[=json_struct::null_is_absent, =Says("must be a number in [0, 1]"), =Holds<double>(in_closed_unit)]]
+  std::optional<double> min_p;
   // OpenAI's logit_bias, read below: token ids (decimal strings) to biases.
   json logit_bias;
   std::optional<uint64_t> seed;
@@ -404,6 +402,14 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
       out.template_kwargs = request.at("chat_template_kwargs");
     }
     out.reasoning_effort = std::move(fields.reasoning_effort);
+    // The first of the names clients use that the body carries (null is absent; -1 leaves it to the server's flag).
+    for (const char* key : {"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_token_budget"}) {
+      if (!request.contains(key) || request.at(key).is_null()) continue;
+      const auto& v = request.at(key);
+      if (!v.is_number_integer() || v.get<int64_t>() < -1) invalid(std::string(key) + " must be an integer, -1 or more");
+      if (v.get<int64_t>() >= 0) out.reasoning_budget = v.get<int64_t>();
+      break;
+    }
   } else {
     if (!request.contains("prompt")) invalid("missing prompt");
     if (!request.at("prompt").is_string()) invalid("prompt must be a string");

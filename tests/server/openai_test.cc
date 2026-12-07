@@ -31,7 +31,37 @@ nlohmann::json chat_request() {
 
 }  // namespace
 
+// The thinking budget's field under the names llama.cpp and vLLM use: the first the body carries, -1 and null leave it to
+// the server's flag, below -1 or not an integer is the client's error.
+void reasoning_budget_fields() {
+  const auto parse = [](const char* field, nlohmann::json value) {
+    nlohmann::json b = chat_request();
+    if (field != nullptr) b[field] = std::move(value);
+    return server::parse_request(b.dump(), true).reasoning_budget;
+  };
+  CHECK(!parse(nullptr, nullptr).has_value());
+  CHECK_EQ(*parse("reasoning_budget_tokens", 64), int64_t(64));
+  CHECK_EQ(*parse("thinking_budget_tokens", 0), int64_t(0));
+  CHECK_EQ(*parse("thinking_token_budget", 7), int64_t(7));
+  CHECK(!parse("reasoning_budget_tokens", -1).has_value());
+  CHECK(!parse("thinking_token_budget", nullptr).has_value());
+  nlohmann::json both = chat_request();
+  both["thinking_token_budget"] = 9;
+  both["reasoning_budget_tokens"] = 3;
+  CHECK_EQ(*server::parse_request(both.dump(), true).reasoning_budget, int64_t(3));   // llama.cpp's name first
+  for (const char* field : {"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_token_budget"}) {
+    nlohmann::json b = chat_request();
+    b[field] = -2;
+    CHECK(rejects(b.dump(), true));
+    b[field] = 1.5;
+    CHECK(rejects(b.dump(), true));
+    b[field] = "5";
+    CHECK(rejects(b.dump(), true));
+  }
+}
+
 int main() {
+  reasoning_budget_fields();
   nlohmann::json body = chat_request();
   body["max_tokens"] = 5;
   body["stop"] = nlohmann::json::array({"\n"});
@@ -282,8 +312,8 @@ int main() {
            {R"({"prompt":"p","presence_penalty":"1"})", false, "presence_penalty must be a number in [-2, 2]"},
            {R"({"prompt":"p","frequency_penalty":-2.01})", false, "frequency_penalty must be a number in [-2, 2]"},
            {R"({"prompt":"p","frequency_penalty":true})", false, "frequency_penalty must be a number in [-2, 2]"},
-           {R"({"prompt":"p","min_p":1.5})", false, "min_p must be a number in [0, 1]"},
            {R"({"prompt":"p","min_p":-0.1})", false, "min_p must be a number in [0, 1]"},
+           {R"({"prompt":"p","min_p":1.5})", false, "min_p must be a number in [0, 1]"},
            {R"({"prompt":"p","min_p":"0.1"})", false, "min_p must be a number in [0, 1]"},
            {R"({"prompt":"p","logit_bias":[1]})", false, "logit_bias must be an object of token ids and numbers"},
            {R"({"prompt":"p","logit_bias":5})", false, "logit_bias must be an object of token ids and numbers"},
@@ -359,27 +389,21 @@ int main() {
     if (got != want) std::fprintf(stderr, "body %s:\n got  %s\n want %s\n", body.c_str(), got.c_str(), want.c_str());
     CHECK(got == want);
   }
-  // presence_penalty, frequency_penalty, min_p and logit_bias: vLLM's ranges, null as absent, the bias clamped to
-  // [-100, 100] with its zeros dropped and its ids ascending; a request that sends none of them (or only neutral ones)
-  // transforms no row.
+  // logit_bias: null as absent, the bias clamped to [-100, 100] with its zeros dropped and its ids ascending; a request
+  // that sends none of it, the penalties (or only neutral values) changes no row.
   {
     const auto parse = [](const std::string& fields) {
       return server::parse_request(R"({"prompt":"p",)" + fields + "}", false).sampling;
     };
-    server::Sampling q = parse(R"("presence_penalty":1.5,"frequency_penalty":-2,"min_p":0.05)");
-    CHECK(q.presence_penalty == 1.5f && q.frequency_penalty == -2.0f && q.min_p == 0.05f && q.logit_bias.empty());
-    CHECK(q.transforms_row());
-    q = parse(R"("presence_penalty":2,"frequency_penalty":null,"min_p":null,"logit_bias":null)");
-    CHECK(q.presence_penalty == 2.0f && q.frequency_penalty == 0.0f && q.min_p == 0.0f && q.logit_bias.empty());
-    q = parse(R"("logit_bias":{"248058":-100,"7":250,"3":-1000,"05":0.5,"9":0})");
+    CHECK(parse(R"("presence_penalty":2,"logit_bias":null)").logit_bias.empty());
+    const server::Sampling q = parse(R"("logit_bias":{"248058":-100,"7":250,"3":-1000,"05":0.5,"9":0})");
     const std::vector<std::pair<uint32_t, float>> want = {{3, -100.0f}, {5, 0.5f}, {7, 100.0f}, {248058, -100.0f}};
     CHECK(q.logit_bias == want);
-    CHECK(q.transforms_row() && q.greedy);   // the route to the host is penalise()'s, at the server
+    CHECK(q.penalised() && q.greedy);   // the route to the host is penalise()'s, at the server
     for (const char* neutral : {R"("logit_bias":{})", R"("logit_bias":{"5":0})", R"("presence_penalty":0)",
                                 R"("frequency_penalty":0.0)", R"("min_p":0)", R"("repetition_penalty":1)"})
-      CHECK(!parse(neutral).transforms_row());
-    CHECK(!parse(R"("min_p":0.3)").transforms_row());   // min_p is part of the filter, not a row transform
-    CHECK(!server::parse_request(R"({"prompt":"p"})", false).sampling.transforms_row());
+      CHECK(!parse(neutral).penalised());
+    CHECK(!parse(R"("min_p":0.3)").penalised());   // min_p is part of the filter, not a change to the row
     // the file's values are the defaults of a request that names none (vLLM reads all three from generation_config)
     const server::Sampling g = server::generation_sampling(
         {{"do_sample", true}, {"min_p", 0.1}, {"presence_penalty", 1.5}, {"frequency_penalty", -0.5}});
@@ -397,6 +421,15 @@ int main() {
       }
       CHECK(threw);
     }
+  }
+  {
+    // presence_penalty, frequency_penalty and min_p: absent and null are off, the bounds are allowed.
+    const server::Sampling off = server::parse_request(R"({"prompt":"p","presence_penalty":null,"min_p":null})", false).sampling;
+    CHECK(off.presence_penalty == 0.0f && off.frequency_penalty == 0.0f && off.min_p == 0.0f && !off.penalised());
+    const server::Sampling on = server::parse_request(
+        R"({"prompt":"p","presence_penalty":-2,"frequency_penalty":1.5,"min_p":1,"temperature":0.7})", false).sampling;
+    CHECK(on.presence_penalty == -2.0f && on.frequency_penalty == 1.5f && on.min_p == 1.0f && on.penalised());
+    CHECK(on.temperature == 0.7f && !on.greedy);
   }
   {
     // The model's sampling defaults reach a request that names none; a seed is the request's alone.

@@ -300,8 +300,9 @@ PfDevDeviceSizes pf_dev_sizes(const model::Qwen4ExpDesc& d, uint32_t rows, bool 
 size_t pf_pair_bytes(const model::Qwen4ExpDesc& d, uint32_t rows) { return gs::bytes(pf_dev_sizes(d, rows, false, true)); }
 
 bool pf_moe_aix(const model::Qwen4ExpDesc& d, uint32_t C) {
-  return !d.pf_int8 && d.experts == 256 && d.hidden == 2048 && d.moe_inter == 512 &&
-         C >= kernels::pf_moe::kQ4AixMinRows;
+  return !d.pf_int8 && C >= kernels::pf_moe::kQ4AixMinRows &&
+         ((d.experts == 256 && d.hidden == 2048 && d.moe_inter == 512) ||
+          (d.experts == 512 && d.hidden == 2560 && d.moe_inter == 640));
 }
 
 bool pf_select_deep(uint32_t pos, uint32_t C) {
@@ -309,7 +310,7 @@ bool pf_select_deep(uint32_t pos, uint32_t C) {
 }
 
 size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t pos,
-                               uint32_t C, bool injected, bool mtp) {
+                               uint32_t C, bool injected, bool mtp, bool fold_moe) {
   model::validate(p, d);
   if (dev >= p.devices) throw std::out_of_range("qwen4exp::prefill_device_launches: device " + std::to_string(dev));
   if (C == 0 || C > kPfCMax) throw std::invalid_argument("qwen4exp::prefill_device_launches: C = " + std::to_string(C));
@@ -338,6 +339,7 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   if (dev == 0) n += 1;                           // pf_embed_gather
   for (uint32_t l = p.first(dev); l < p.end(dev); ++l) {
     n += d.is_qsa(l) ? qsa : gdn;
+    if (fold_moe && pf_fold_moe(d, l, p.end(dev))) --n;
     if (l == d.ple_layer) n += ((two && dev == 1 && l == p.first(1)) ? 0 : 1) + 1 + lin(d.ple_kv_n()) + 3;
   }
   if (two && dev == 0) n += 1;                    // combine_norm _Y_NN: the materialised H crosses
@@ -345,18 +347,18 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   return n;
 }
 size_t prefill_chunk_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, uint32_t C,
-                              bool injected, bool mtp) {
+                              bool injected, bool mtp, bool fold_moe) {
   size_t n = 0;
-  for (uint32_t dev = 0; dev < p.devices; ++dev) n += prefill_device_launches(d, p, dev, pos, C, injected, mtp);
+  for (uint32_t dev = 0; dev < p.devices; ++dev) n += prefill_device_launches(d, p, dev, pos, C, injected, mtp, fold_moe);
   return n;
 }
 namespace {
-constexpr model::Q4LinearId kInt8Linears[] = {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut,
+constexpr model::Q4LinearId kMixerLinears[] = {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut,
                                               model::Q4LinearId::QsaQkvg, model::Q4LinearId::QsaO};
 }  // namespace
 uint32_t pf_int8_max_k(const model::Qwen4ExpDesc& d) {
   uint32_t k = 0;
-  for (model::Q4LinearId id : kInt8Linears) k = std::max(k, int8_padded_k(d.linear(id).shape.K));
+  for (model::Q4LinearId id : kMixerLinears) k = std::max(k, int8_padded_k(d.linear(id).shape.K));
   return k;
 }
 size_t pf_int8_bytes(const model::Qwen4ExpDesc& d, uint32_t rows) {
@@ -364,7 +366,7 @@ size_t pf_int8_bytes(const model::Qwen4ExpDesc& d, uint32_t rows) {
   const Int8ScratchSizes sc = int8_scratch_sizes(pf_int8_max_k(d), rows);
   size_t b = sc.xq + sc.xs + sc.w8;
   std::vector<uint32_t> ks;
-  for (model::Q4LinearId id : kInt8Linears) {
+  for (model::Q4LinearId id : kMixerLinears) {
     const model::GemvShape sh = d.linear(id).shape;
     const bool qsa = id == model::Q4LinearId::QsaQkvg || id == model::Q4LinearId::QsaO;
     uint32_t layers = 0;
@@ -496,6 +498,36 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
     if (prefill && mtp && dev + 1 == p.devices) dp.prefill_scratch += pf_dev_sizes(d, pf_rows, true, false).mtp_R;
   }
   return out;
+}
+
+MixerSlabPlan mixer_slab_plan(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end) {
+  MixerSlabPlan result;
+  if (card.pf_int8 || card.forms.dense != model::Q4Form::Int4) return result;
+  const uint32_t qa = count_qsa(card, first, end);
+  for (const model::Q4LinearId id : kMixerLinears) {
+    const bool qsa = id == model::Q4LinearId::QsaQkvg || id == model::Q4LinearId::QsaO;
+    const uint32_t layers = qsa ? qa : end - first - qa;
+    const model::GemvShape shape = card.linear(id).shape;
+    result.bytes += size_t(layers) * shape.K * pf_ld(shape.N) * sizeof(uint16_t);
+    result.launches += size_t(layers) * pf_slabs(shape.N);
+  }
+  return result;
+}
+
+std::array<size_t, kPpDevices> reserve_mixer_slabs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
+                                                 std::vector<DevicePlan>& plan,
+                                                 const std::array<size_t, kPpDevices>& capacity, size_t reserve) {
+  std::array<size_t, kPpDevices> bytes{};
+  for (DevicePlan& dp : plan) {
+    if (!dp.prefill_scratch) continue;
+    const MixerSlabPlan slabs = p.tp ? mixer_slab_plan(model::q4_tp_card(d, dp.device), dp.first, dp.end)
+                                    : mixer_slab_plan(d, dp.first, dp.end);
+    if (dp.total() + reserve + slabs.bytes <= capacity[dp.device]) {
+      dp.prefill_scratch += slabs.bytes;
+      bytes[dp.device] = slabs.bytes;
+    }
+  }
+  return bytes;
 }
 
 bool fits(const std::vector<DevicePlan>& p, const std::array<size_t, kPpDevices>& device_bytes, size_t reserve) {

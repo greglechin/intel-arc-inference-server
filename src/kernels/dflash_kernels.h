@@ -335,11 +335,11 @@ inline constexpr Shape kQwen4Moe{2048, 6144, 16, 2, 128, 2048, 2048, 16, 2, 256,
 inline constexpr unsigned kQwen4MoeCandidates = 64;
 // the DPAS part's key split (df_attn_dpas.cl KS 2 with the 2D reads: the one-card production form)
 inline constexpr unsigned kQwen4MoeAttnKs = 2;
-// Every binary its one-card draft and projection lists bind (the int8 linears, the 2-bit candidate head).
-// tests/kernels/qwen4_moe_dflash_names_test.cc holds them to the CMake block.
-inline std::vector<std::string> qwen4_moe_draft_variants() {
+// Every binary its one-card draft and projection lists bind (the int8 linears, or `int4` the packed int4 g64 export's;
+// the 2-bit candidate head). tests/kernels/qwen4_moe_dflash_names_test.cc holds them to the CMake block.
+inline std::vector<std::string> qwen4_moe_draft_variants(bool int4 = false) {
   const Shape& s = kQwen4Moe;
-  std::vector<std::string> v = draft_variants(true, 1u, true, LinearKind::SmallM, LinearKind::SmallM, 1, 4, true, true,
+  std::vector<std::string> v = draft_variants(true, int4 ? 2u : 1u, true, LinearKind::SmallM, LinearKind::SmallM, 1, 4, true, true,
                                               kQwen4MoeAttnKs, 2, kQwen4MoeCandidates, s);
   v.push_back(proj_wide_variant(s));
   return v;

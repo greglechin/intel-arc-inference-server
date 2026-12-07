@@ -2119,6 +2119,42 @@ int bench_hc_norm(Dev& d, const qk::Q4Shapes& sh) {
   return failures ? 1 : 0;
 }
 
+void hc_moe_fold_test(Dev& d, const qk::Q4Shapes& sh) {
+  constexpr uint32_t C = 29;
+  const uint32_t D = sh.hidden, K = sh.top_k;
+  Ctl ctl(d.ctx);
+  ctl.at(7, C);
+  std::vector<uint32_t> route(size_t(C) * 32), rows(size_t(C) * K);
+  const auto weights = random_f32(size_t(C) * (K + 1), 0.02f, 0.30f, 958);
+  for (uint32_t t = 0; t < C; ++t) {
+    for (uint32_t k = 0; k < K; ++k) {
+      rows[t * K + k] = ((t + 7 * k) % C) * K + k;
+      route[t * 32 + 16 + k] = qr::as_u32(weights[t * (K + 1) + k]);
+    }
+    route[t * 32 + 26] = qr::as_u32(weights[t * (K + 1) + K]);
+  }
+  l0::Mem rt = d.upload(route), hdr = d.upload(std::vector<uint32_t>{0, C * K}), pr = d.upload(rows);
+  l0::Mem down = d.upload(random_bf16(size_t(C) * (K + 1) * D, -1.f, 1.f, 959));
+  const auto H = random_bf16(size_t(C) * sh.hc_n(), -2.f, 2.f, 950);
+  l0::Mem y = d.zeros(size_t(C) * D * 2);
+  l0::Mem w = d.upload(bf16_vals(sh.hc_n(), 0.5f, 1.5f, 952)), inj = d.upload(bf16_vals(C * 4, 0.1f, 1.2f, 953));
+  l0::Module mm(d.ctx, kernels::path(qk::pf_moe_variant(sh)));
+  launch(d, mm, "q4_pf_moe_combine", 64, {D / 512, C, 1}, {rt, hdr, pr, down, y, C});
+  const uint32_t widest = D == qk::kFlashNext.hidden ? qk::kPfCMax : qk::kPfCWide;
+  for (uint32_t width = qk::kPfC; width <= widest; width *= 2) {
+    const std::string base = qk::pf_hc_combine_norm_variant(qk::HcSrc::Y, true, width, sh);
+    l0::Module ma(d.ctx, kernels::path(base)), mb(d.ctx, kernels::path(base + "_MOE"));
+    l0::Mem ha = d.upload(H), hb = d.upload(H), xa = d.zeros(H.size() * 2), xb = d.zeros(H.size() * 2);
+    launch(d, ma, "q4_hc_combine_norm", 32, {4, C, 1}, {ctl.m, ha, y, inj, w, xa});
+    launch(d, mb, "q4_hc_combine_norm", 128, {1, C, 1}, {ctl.m, hb, down, inj, w, xb, rt, hdr, pr});
+    Diff h, x;
+    h.all(d.read<uint16_t>(ha, H.size()), d.read<uint16_t>(hb, H.size()));
+    x.all(d.read<uint16_t>(xa, H.size()), d.read<uint16_t>(xb, H.size()));
+    report(base + " fused MoE H", h);
+    report(base + " fused MoE xn", x);
+  }
+}
+
 // ---- --ple-rate ----------------------------------------------------------------------------------------------------
 struct PleTable {   // 16 + 16 host-USM ranges in the primary context: every device of it reads them
   std::vector<uint64_t> sizes, offs;
@@ -2500,7 +2536,10 @@ int main(int argc, char** argv) {
       qsa_tests(d, *set);
       qsa_i4_tests(d, *set);
     }
-    if (set->experts) moe_tests(d, *set);
+    if (set->experts) {
+      moe_tests(d, *set);
+      hc_moe_fold_test(d, *set);
+    }
     if (!set->gate_silu) gated_tests(d, *set);
     flash_tests(d, *set);
     mtp_tests(d, *set);
@@ -2513,6 +2552,7 @@ int main(int argc, char** argv) {
   qsa_tests(d);
   qsa_i4_tests(d);
   moe_tests(d);
+  hc_moe_fold_test(d, qk::kFlashNext);
   gated_tests(d);
   flash_tests(d);
   if (failures) {

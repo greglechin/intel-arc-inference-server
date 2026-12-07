@@ -51,8 +51,8 @@
 # `run` begins, resolved by tools/quantize/ar_latest.sh and recorded (hash + upstream base) in the recipe and the
 # README. No patch file (AR_PATCH=0: auto-round-local.patch's BOS/EOS fix is upstream, #2591, and the calibration
 # rows here are our own tensors). A run keeps the hash it started with ($OUT.work/ar_commit): `start` on a run
-# whose branch has moved refuses (AR_COMMIT=<recorded hash> resumes it on the old build). The old pin is the
-# branch pin-a6cf7487-2026-11-13. Installed by tools/quantize/ar_pin.sh beside VENVPY, transformers 5.19.0 in SITE.
+# whose branch has moved refuses (AR_COMMIT=<recorded hash> resumes it on the old build). The clone keeps no old
+# pins (it only moves forward). Installed by tools/quantize/ar_pin.sh beside VENVPY, transformers 5.19.0 in SITE.
 #
 # Overridables (environment): DRAFTER (z-lab/Qwen3.8-27B-DFlash2 or a snapshot dir), TARGET
 # (urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ or a dir), RECORDINGS (space-separated dirs), QUANT_ROOT

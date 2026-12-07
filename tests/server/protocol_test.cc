@@ -388,6 +388,7 @@ void case_first_id_ends() {
       json body = json::parse(response->body);
       body.erase("id");
       body.erase("created");
+      body.erase("timings");   // wall-clock rates
       bodies[peek] = body.dump();
       truncations[peek] = fixture.engine.truncations;
       at[peek] = fixture.engine.at;

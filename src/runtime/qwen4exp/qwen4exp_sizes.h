@@ -396,14 +396,19 @@ size_t pf_pair_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = kPfC);
 //                key||value 13 slabs x 2, q4_pf_ple_gate / _conv / _ring                                    31 (30)
 //   two cards    device 0 ends with combine_norm _Y_NN (the materialised H crosses)                          + 1
 // The last chunk's head on the last device: kPrefillHeadLaunches (decode's final mixer, lm_head, argmax x 2).
-// C in (0, kPfCMax].
+// C in (0, kPfCMax]. Pass fold_moe=false for TP or a pipelined pair sharing MoE scratch.
 size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, uint32_t pos,
-                               uint32_t C, bool injected = false, bool mtp = false);
+                               uint32_t C, bool injected = false, bool mtp = false, bool fold_moe = true);
+// Only a walk with its own MoE scratch can defer the combine to the next layer.
+inline bool pf_fold_moe(const model::Qwen4ExpDesc& d, uint32_t l, uint32_t end) {
+  return !d.dense() && l + 1 < end && l + 1 != d.ple_layer;
+}
 // The MoE block's gate||up reads its rows from x through row_tok (pf_moe_q4gemm _AIX), no gather: the bf16 pass at
-// hidden 2048 (Qwen4-35B-A3B; a tensor-parallel card's halves are not built) from kQ4AixMinRows rows.
+// hidden 2048 (Qwen4-35B-A3B) and Flash-Next's 2560, from kQ4AixMinRows rows; a tensor-parallel card's halves are not
+// built.
 bool pf_moe_aix(const model::Qwen4ExpDesc& d, uint32_t C);
 size_t prefill_chunk_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, uint32_t C,
-                              bool injected = false, bool mtp = false);
+                              bool injected = false, bool mtp = false, bool fold_moe = true);
 inline constexpr size_t kPrefillHeadLaunches = 6;
 // `--prefill-backend l0-int8` (desc.pf_int8): the four int4 dense linears (GDN qkv||z and out_proj,
 // QSA q||gate||k||v and o_proj) on the rotated int8 walk. pf_int8_max_k: the widest rotated K among them (a tp card's
@@ -753,6 +758,13 @@ inline std::array<size_t, kPpDevices> less_vision(std::array<size_t, kPpDevices>
   device_bytes[0] -= std::min(device_bytes[0], vision_bytes);
   return device_bytes;
 }
+struct MixerSlabPlan {
+  size_t bytes = 0, launches = 0;
+};
+MixerSlabPlan mixer_slab_plan(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end);
+std::array<size_t, kPpDevices> reserve_mixer_slabs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
+                                                 std::vector<DevicePlan>& plan,
+                                                 const std::array<size_t, kPpDevices>& capacity, size_t reserve);
 // Whether every device's plan + reserve fits its capacity.
 bool fits(const std::vector<DevicePlan>& p, const std::array<size_t, kPpDevices>& device_bytes, size_t reserve);
 // `--layers auto`: the largest N in [min_layers(d), d.layers] whose truncated model (layers [0, N), the final

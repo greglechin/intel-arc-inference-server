@@ -72,7 +72,7 @@ class Walk {
                 t.head->shape.N == d_.vocab && control_bytes >= sizeof(Control),
             "the split head is the candidate head's path over a full int8 target head");
     for (const std::string& v : {kd::rerank_variant(w_.candidates, d_.hidden),
-                                 ctrls_ ? kd::select_seqs_variant(M_, int4()) : kd::select_variant(d_.v2(), sh_, fold())})
+                                 ctrls_ ? kd::select_seqs_variant(M_, fold()) : kd::select_variant(d_.v2(), sh_, fold())})
       require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
     rerank(t, hs_->x->ptr(), hs_->candidate->ptr(), hs_->cand->ptr(), hs_->unary->ptr());
     if (d_.v2()) gemv(*w_.sel_proj, hs_->x->ptr(), hs_->hid->ptr());
@@ -141,7 +141,7 @@ class Walk {
                                  w_.candidate_bits, w_.candidates, sh_);
     std::vector<std::string> need = variants;
     if (ctrls_)
-      for (const std::string& v : kd::seqs_variants(M_, int4(), sh_)) need.push_back(v);
+      for (const std::string& v : kd::seqs_variants(M_, fold(), sh_)) need.push_back(v);
     if (M_ != kd::kM && !tp_) {   // the wide forms (the linears' are gemm_sm's names at M_)
       need = kd::seqs_variants(M_, int4());
       need.push_back(kernels::gemm_sm_variant(M_ - 1, *kernels::small_m_tuning(d_.hidden, N, 1, 3)));
@@ -364,7 +364,7 @@ class Walk {
   }
   void select(const void* ctrl, const void* cand, const void* unary, const void* hid) {
     if (ctrls_) {   // df_select(seqs, ctrl0..3, cand, unary, hid, pred, succ, out0..3), grid (slots)
-      l0::Kernel& k = kernel(kd::select_seqs_variant(M_, int4()), "df_select", kd::kWg);
+      l0::Kernel& k = kernel(kd::select_seqs_variant(M_, fold()), "df_select", kd::kWg);
       k.arg_ptr(0, b_.seqs->ptr());
       for (uint32_t z = 0; z < kd::kSeqs; ++z) {
         k.arg_ptr(1 + z, (*ctrls_)[z < ctrls_->size() ? z : 0]);
@@ -447,7 +447,7 @@ class Walk {
     }
     layer_ = -1;
     if (rows_) {   // df_ctx_store(proj_seqs, kv, qk_norm, rope, ring_k0..3, ring_v0..3)
-      l0::Kernel& k = kernel(kd::prep_seqs_variant(M_, int4()), "df_ctx_store", d_.head_dim);
+      l0::Kernel& k = kernel(kd::prep_seqs_variant(M_, fold()), "df_ctx_store", d_.head_dim);
       k.arg_ptr(0, b_.proj_seqs->ptr());
       k.arg_ptr(1, b_.kv.ptr());
       k.arg_ptr(2, w_.qk_norm->ptr());
@@ -567,10 +567,11 @@ class Walk {
   // The block-aware prep kernels' binary: the SEQS form in the batched draft.
   // A TP card's half: its heads' build (kernels::dflash::prep_seqs_variant's `heads`).
   std::string seqs_prep() const { return ctrls_ ? prep_seqs() : kd::prep_variant(sh_, fold()); }
-  // the SEQS prep at the list's rows: a TP card's half by its heads, kQwen4Moe's drafter by its heads and hidden
+  // the SEQS prep at the list's rows: a TP card's half by its heads, kQwen4Moe's drafter by its heads and hidden; its
+  // FOLD build only where the int4 rows write several slices (fold(): Qwen3.8's, not Qwen4's one-slice int4 rows)
   std::string prep_seqs() const {
     const bool other = &sh_ == &kd::kQwen4Moe;
-    return kd::prep_seqs_variant(M_, int4(), tp_ || other ? sh_.NH : 0, other ? sh_.H : 0);
+    return kd::prep_seqs_variant(M_, fold(), tp_ || other ? sh_.NH : 0, other ? sh_.H : 0);
   }
   // The row-wise prep kernels' binary: the block's, or the wide list's SEQS build - FOLD's strides
   // are its M.

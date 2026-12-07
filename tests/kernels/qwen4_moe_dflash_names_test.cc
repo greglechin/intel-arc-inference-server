@@ -10,6 +10,7 @@
 #include <string>
 
 #include "check.h"
+#include "kernel_manifest.h"
 #include "kernels/dflash_kernels.h"
 #include "kernels/kernels.h"
 #include "kernels/qwen4exp_kernels.h"
@@ -18,14 +19,16 @@ int main() {
   namespace kd = kernels::dflash;
   size_t n = 0;
   auto built = [&](const std::string& v) {
-    if (!std::ifstream(kernels::path(v)).good()) {
-      std::fprintf(stderr, "not compiled: %s (%s)\n", v.c_str(), kernels::path(v).c_str());
+    if (!kernel_declared(v)) {
+      std::fprintf(stderr, "not declared by CMake: %s\n", v.c_str());
       std::exit(1);
     }
     ++n;
   };
   const std::vector<std::string> v = kd::qwen4_moe_draft_variants();
   for (const std::string& s : v) built(s);
+  for (const std::string& s : kd::qwen4_moe_draft_variants(true)) built(s);   // the packed int4 export
+  CHECK(kd::linear_variant(2, kd::kM, 10240, 2048) == "gemm_sm_M8_K10240_N2048_S1_L1_wg_mg");
   built(kernels::qwen4exp::tap_mean_variant(kernels::qwen4exp::kQwen4Moe));
   built(kernels::qwen4exp::tap_mean_variant(kernels::qwen4exp::kQwen4Moe, 1));
   CHECK(kd::prep_variant(kd::kQwen4Moe) == "df_prep_M8_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320");

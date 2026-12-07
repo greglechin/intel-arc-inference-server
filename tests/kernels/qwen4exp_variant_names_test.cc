@@ -73,8 +73,9 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
   if (!d.dense())   // the list over several requests' verifies (Qwen4ExpEngine::verify_rows)
     for (bool table : {false, true}) b.insert(kq::rows_moe_variant(kq::kWideRows, table, sh));
   if (!d.dense()) b.insert(kq::gdn_defer_runs_variant(sh));
-  if (!d.dense())   // one draft step over several requests (Qwen4ExpEngine::draft_rows): the head's MoE at a row each
-    for (unsigned M = 2; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::moe_variant(M, true, false, false, false, sh));
+  if (!d.dense())   // one draft step over several requests (Qwen4ExpEngine::draft_rows): the head layer at a row each
+    for (bool int8 : {false, true})
+      for (unsigned M = 2; M <= kq::kMtpVerifyRows; ++M) add(kq::draft_rows_variants(M, int8, kernels::gemv_kind(M), sh));
   return b;
 }
 
