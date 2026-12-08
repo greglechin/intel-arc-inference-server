@@ -102,7 +102,9 @@ EXPERT = re.compile(r"^(.+\.mlp\.experts)\.(\d+)\.gate_proj\.qweight$")
 WINDOWS, WINDOW = 16, 1 << 15   # per routed-expert stack on an hf: source: 16 x 32 KiB from each of the two sources
 TENSOR_WINDOWS = 4              # per dense linear or BF16 tensor on an hf: source, first byte to last
 SLAB = 8                        # experts a read of a routed-expert stack (26 MB of down_proj, 52 MB of gate_up_proj)
-THREADS = 16                    # reads in flight, each on its own connection
+THREADS = 16                    # reads in flight
+CHUNK, CONNECTIONS = 4 << 20, 32   # an hf: read over 4 MiB goes as 4 MiB ranges, up to 32 at once a source: one
+                                   # connection to the hub gives ~2 MB/s from ai.lan (its downloads use aria2c's 16)
 PLE_TABLE = ".ple_embedding.ngram_embedding."
 MODELS = {"qwen4_moe": "Qwen4-35B-A3B", "qwen4_exp": "Qwen3.8-Flash-Next"}
 SMALL = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json")
@@ -209,6 +211,7 @@ class HfSource(Ranged):
         self.repo, self.rev = repo, rev
         self.label = f"hf:{repo}@{rev}"
         self.headers, self.urls = {}, {}
+        self.pool = concurrent.futures.ThreadPoolExecutor(CONNECTIONS)
         try:
             self.files = json.loads(self.read("model.safetensors.index.json", 0, None))["weight_map"]
         except OSError:
@@ -228,6 +231,13 @@ class HfSource(Ranged):
         return self.urls[file]
 
     def read(self, file, start, end):
+        if end is None or end - start <= CHUNK:
+            return self.range(file, start, end)
+        cuts = range(start, end, CHUNK)
+        return b"".join(self.pool.map(lambda a: self.range(file, a, min(a + CHUNK, end)), cuts))
+
+    def range(self, file, start, end):
+        """One request: bytes start..end of the file (the whole file when end is None), retried."""
         for attempt in range(8):
             try:
                 req = urllib.request.Request(self.urls.get(file) or self.resolve(file),

@@ -243,6 +243,20 @@ def test_hf_source():
             raise AssertionError("an f32 tensor was read as BF16")
         assert asked.count(("s2.safetensors", 0, 8)) == 1, "the header was read twice"
         assert isinstance(HE.open_source("hf:a/b@" + "1" * 40), HE.HfSource)
+
+        blob, ranges = os.urandom(2 * HE.CHUNK + 5), []
+
+        class Ranges(HE.HfSource):
+            def __init__(self):
+                self.pool = HE.concurrent.futures.ThreadPoolExecutor(HE.CONNECTIONS)
+
+            def range(self, file, start, end):
+                ranges.append((start, end))
+                return blob[start:end]
+
+        r = Ranges()
+        assert r.read("f", 3, len(blob)) == blob[3:] and len(ranges) == 3, ranges   # cut into CHUNK ranges, in order
+        assert r.read("f", 0, 8) == blob[:8] and ranges[-1] == (0, 8)                  # a small read is one request
     finally:
         shutil.rmtree(root)
 
