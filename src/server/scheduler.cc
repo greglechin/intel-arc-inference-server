@@ -1084,7 +1084,9 @@ void Scheduler::spec_results(const std::vector<std::shared_ptr<Job>>& jobs,
         j->policy->observe(made, std::min(made, kept_drafts));
       }
       ++j->fin.spec_iters;
-      j->fin.spec_drafted += own ? j->proposed : std::min(k, j->drafted);
+      const uint32_t drafted = own ? j->proposed : std::min(k, j->drafted);
+      j->fin.spec_drafted += drafted;
+      if (j->req.on_step) j->req.on_step(drafted, kept_drafts);
       // server.cc's per-id rules over the run; `end` = the reason, at the id that ends the request.
       bool ended = false, forced = false;
       Finish::Reason reason = Finish::Length;

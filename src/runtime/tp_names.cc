@@ -217,15 +217,15 @@ const std::set<std::string>& tp_prefill_names() {
     out.insert(kernels::pf_gated_head_variant(k, v) + "_OB");
     // The attention at 12 / 2: bf16 KV (the flash, or the split and its merge, then the gate) and int8 KV (the writer
     // plain, with int8 q or with the chunk's own rows; the int8-score pair, the raw flash, the split in place or over
-    // the widened rows, each split also reading its own rows; the gate).
+    // the widened rows, the latter also reading its own rows; the gate).
     out.insert(kernels::pf_attn_prep_q16_variant(q, kv, true));
     out.insert(kernels::pf_flash_attn_variant(q, kv));
     out.insert(kernels::pf_flash_attn_split_variant(q, kv));
     out.insert(kernels::pf_flash_merge_variant(q, kv));
     out.insert(kernels::pf_attn_variant(q, kv));
+    out.insert(kernels::pf_flash_attn_kv8_split_variant(q, kv));
     for (bool own : {false, true}) {
       out.insert(kernels::pf_attn_prep_kv8_variant(q, kv, own, true));
-      out.insert(kernels::pf_flash_attn_kv8_split_variant(q, kv, own));
       out.insert(kernels::pf_flash_attn_kv8_raw_split_variant(q, kv, own));
     }
     out.insert(kernels::pf_attn_prep_kv8_i8s_variant(q, kv, true));
@@ -243,7 +243,7 @@ const std::set<std::string>& tp_prefill_names() {
                                  kernels::pf_flash_attn_split_variant(q, kv),
                                  kernels::pf_attn_prep_kv8_variant(q, kv, false, true),
                                  kernels::pf_flash_attn_kv8_raw_variant(q, kv),
-                                 kernels::pf_flash_attn_kv8_split_variant(q, kv, false),
+                                 kernels::pf_flash_attn_kv8_split_variant(q, kv),
                                  kernels::pf_flash_attn_kv8_raw_split_variant(q, kv, false),
                                  kernels::pf_attn_prep_kv8_i8s_variant(q, kv, true),
                                  kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(q, kv),

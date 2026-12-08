@@ -274,8 +274,8 @@ size_t step_chunk_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t
 size_t step_pass_launches(const model::ModelDesc& d, PrefillBackend b, std::span<const std::pair<uint32_t, uint32_t>> runs,
                           KvCache kv = KvCache::Bf16);
 inline constexpr size_t kStepHeadLaunches = 5;   // 2 norm + lm_head + 2 argmax
-// on a dense model's one-card walk (and a pipeline stage's; step_tp_unit keeps h8) l0-int8's linears (the
-// MLP's, and the mixer's: walk_layers) take the bf16 l0 walk on a chunk of at most this many rows
+// on a dense model's one-card walk (and a pipeline stage's and a tp card's unit) l0-int8's linears (the
+// MLP's, and the mixer's: walk_layers, step_tp_unit) take the bf16 l0 walk on a chunk of at most this many rows
 // - pf_gemm_q4, or the slab walk with pf_gemm_small - instead of the h8 walk, whose per-chunk rotated int8
 // rebuild of every weight costs a full chunk's time whatever the rows (tools/probe/probe_int8_short.cc). Not
 // bitwise: those rows' MLP is bf16 math. The chunk is then l0's launch for launch. The probe's one layer's MLP,

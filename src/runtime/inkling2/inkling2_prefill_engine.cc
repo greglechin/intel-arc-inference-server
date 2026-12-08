@@ -771,7 +771,7 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
                work, s.expert_inputs->ptr(), weight(layer + "mlp.experts.w13_weight"), nullptr, s.expert_output->ptr());
       const uint32_t swiglu = tp_.on() ? k::kTpSwigluGroup : 96;
       launch(list, moe, "ink_prefill_swiglu", swiglu, tp_.inter() / (4 * swiglu), tiles * kPrefillExpertTile,
-             s.expert_output->ptr(), s.expert_hidden->ptr());
+             s.expert_output->ptr(), hdr, s.expert_hidden->ptr());
       if (profile_pool_) profile_stage_.replace(profile_stage_.size() - 3, 3, "w2");
       launch(list, expert(false), "pf_moe_q4gemm", k::kPrefillExpertGroup, D::hidden / 128, items,
              work, s.expert_hidden->ptr(), weight(layer + "mlp.experts.w2_weight"), nullptr, s.expert_output->ptr());

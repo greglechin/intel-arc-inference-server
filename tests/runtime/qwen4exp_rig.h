@@ -38,6 +38,7 @@ struct Options {
   uint32_t pool_pages = 0;   // with seqs > 1, the KV page pool's pages (Qwen4ExpDesc::pool_pages; 0: the default)
   const runtime::qwen4exp::ExpertTier* tier = nullptr;   // the expert tier (null: every expert resident)
   bool pf_int8 = false; // the l0-int8 prompt pass (--prefill-backend l0-int8, Qwen4ExpDesc::pf_int8)
+  bool hc_slabs = false;   // the hyper-connection slabs made at load (Q4LoadedModel::hc_slab_bytes at hc_slab_plan)
 };
 
 struct Rig {
@@ -94,6 +95,9 @@ inline void build(Rig& r, const std::string& snap, const Options& o) {
   cap.eight_rows = o.eight_rows;
   m.desc.seqs = o.seqs;
   m.desc.pool_pages = o.pool_pages;
+  if (o.hc_slabs)
+    for (const loader::Q4DevicePart& part : m.parts)
+      m.hc_slab_bytes[part.device] = runtime::qwen4exp::hc_slab_plan(m.desc, part.first, part.end).bytes;
   r.eng = std::make_unique<runtime::qwen4exp::Qwen4ExpEngine>(r.ctx, std::move(m), o.max_len, o.debug_tap, po, cap);
 }
 

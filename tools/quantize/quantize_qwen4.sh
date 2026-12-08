@@ -8,6 +8,9 @@
 #   tools/quantize/quantize_qwen4.sh status rtn|tuned    stages done, blocks, RAM, disk, the result
 #   tools/quantize/quantize_qwen4.sh stop rtn|tuned      stop the run (TERM to its process group); start resumes
 #   tools/quantize/quantize_qwen4.sh run rtn|tuned [--only S | --from S]   the stages in the foreground (what start runs)
+#   tools/quantize/quantize_qwen4.sh mtp rtn|tuned|DIR   a finished run's (or an export directory's, e.g. a copy of a
+#                                                        published snapshot) MTP head again from MODEL's refs/main,
+#                                                        when only the source's MTP weights changed (CPU, minutes)
 #
 # The two runs (each its own OUT, QUANT_ROOT/Qwen4-35B-A3B-W4A16-g64[-RTN]-<date>, and `current` link):
 #   rtn    round to nearest, int4 g64, no calibration data (autoround_run.py --plain-rtn): the first export the engine
@@ -244,6 +247,38 @@ EOF
   echo "QWEN4 QUANT: OK $ex" | tee "$OUT/RESULT"
 }
 
+# mtp: the source's newer revision changed only the MTP head (Qwen/Qwen4-35B-A3B e45bb952, 2026-12-07: all 32 mtp.*
+# tensors, every other tensor byte-identical). AutoRound never tunes the head: its export copies mtp.* and rounds the
+# routed experts to nearest, into model_extra_tensors.safetensors alone, so that file is rebuilt by the same function
+# (qwen4exp/mtp_refresh.py: first reproduced byte for byte from the old revision, then from the new), then bf16 and the
+# export check against the new revision, and one provenance line.
+refresh_mtp() {   # [export dir]: else the finished run's
+  local ex old rev
+  if [ -n "${1:-}" ]; then
+    ex=$(cd "$1" && pwd)
+  else
+    [ -n "$OUT" ] && [ -f "$OUT/.done-check" ] || die "no finished $KIND run ($CURRENT) - mtp updates a finished export"
+    alive "$OUT" && die "the run in $OUT is running"
+    ex=$(export_dir)
+  fi
+  SNAP=$(snapshot)
+  # the revision it was made from: the provenance's source line
+  rev=$(grep -o -E -- "^- source: \`[^\`]+\` at \`[0-9a-f]{40}\`" "$ex/README.md" | grep -o -E "[0-9a-f]{40}" | head -1)
+  [ -n "$rev" ] || die "$ex/README.md names no source revision (its '- source: ... at <hash>' line)"
+  old="$HF_HUB/models--${MODEL//\//--}/snapshots/$rev"
+  [ -d "$old" ] || die "$old (the revision the export was made from) is not on the disk - mtp checks against it"
+  [ "$(readlink -f "$old")" != "$(readlink -f "$SNAP")" ] ||
+    die "refs/main of $MODEL is still $(basename "$SNAP"), the export's revision - download the new one first"
+  env_py
+  "$VENVPY" "$Q/mtp_refresh.py" "$ex" --old "$old" --new "$SNAP" \
+    --trash "$B70_DATA/trash/$(date +%F)/qwen4-mtp-$(basename "$ex")" || die "mtp_refresh.py refused (above)"
+  "$VENVPY" "$Q/bf16_same.py" "$ex" "$SNAP" || die "bf16 check against $(basename "$SNAP") failed"
+  "$VENVPY" "$HERE/quantize/check_gptq_export.py" "$ex" --bits "$BITS" --group 64 --lm-head keep --source "$SNAP" \
+    --skip-prefix model.visual. || die "check_gptq_export.py refused $ex against $(basename "$SNAP")"
+  echo "- MTP head from \`$MODEL\` at \`$(basename "$SNAP")\` (the source's MTP update; every other tensor of that revision is byte-identical to \`$(basename "$old")\`'s), rebuilt by AutoRound's export rule and checked; $(date -u +%Y-%m-%dT%H:%MZ)" >> "$ex/README.md"
+  echo "QWEN4 MTP: OK $ex (MTP head from $(basename "$SNAP"))" | tee -a "${OUT:-$ex}/RESULT"
+}
+
 run_stages() {
   local only="" from="" hit=0
   while [ $# -gt 0 ]; do
@@ -368,6 +403,14 @@ case "${1:-}" in
     [ -n "$OUT" ] && alive "$OUT" || die "no $KIND run is running"
     kill -TERM -- "-$(cat "$OUT/run.pid")"
     echo "stopped the run in $OUT (pid $(cat "$OUT/run.pid") and its children); resume with: $SELF start $KIND" ;;
+  mtp)
+    if [ -d "${2:-}" ]; then
+      refresh_mtp "$2"
+    else
+      kind "${2:-}"
+      resolve_out
+      refresh_mtp
+    fi ;;
   run)
     kind "${2:-}"; shift 2
     resolve_out

@@ -10,6 +10,7 @@ bool ends_with(const std::string& s, const std::string& tail) {
 }
 
 constexpr const char* kFence = "```";
+constexpr uint64_t kFnvBasis = 14695981039346656037ull, kFnvPrime = 1099511628211ull;
 
 }  // namespace
 
@@ -40,6 +41,7 @@ GuardTags guard_tags(const ChatFormat& format, const std::string& prompt) {
 LoopGuard::LoopGuard(GuardTags tags, bool detect, int64_t budget)
     : tags_(std::move(tags)), detect_(detect), budget_(budget) {
   keep_ = std::string_view(kFence).size() - 1;
+  sent_hash_ = kFnvBasis;
   for (const GuardSection& s : tags_.sections) keep_ = std::max({keep_, s.open.size() - 1, s.close.size() - 1});
   if (tags_.starts_thinking) {
     for (const GuardSection& s : tags_.sections)
@@ -54,6 +56,16 @@ LoopGuard::LoopGuard(GuardTags tags, bool detect, int64_t budget)
 void LoopGuard::restart() {
   floor_ = static_cast<uint32_t>(ids_.size());
   run_.fill(0);
+  sent_hash_ = kFnvBasis;
+  sent_chars_ = sent_words_ = 0;
+  sent_gap_ = sent_in_word_ = sent_stop_ = sent_fence_ = false;
+  sent_line_start_ = true;
+  sent_ticks_ = 0;
+  sents_.clear();
+  sent_count_.clear();
+  sent_hot_ = 0;
+  steps_.clear();
+  steps_drafted_ = steps_kept_ = 0;
 }
 
 // The markers in the text, in order. Text looks for a section's open tag and a fence, Think and Call for their own close,
@@ -116,12 +128,99 @@ uint32_t LoopGuard::update_runs() {
   return found;
 }
 
+void LoopGuard::end_sentence() {
+  if (!sent_fence_ && sent_ticks_ < 3 && sent_chars_ >= kSentenceMinChars && sent_words_ >= kSentenceMinWords) {
+    sents_.emplace_back(sent_hash_, static_cast<uint32_t>(ids_.size()));
+    if (++sent_count_[sent_hash_] == kSentenceRepeats) ++sent_hot_;
+  }
+  sent_hash_ = kFnvBasis;
+  sent_chars_ = sent_words_ = 0;
+  sent_gap_ = sent_in_word_ = sent_stop_ = false;
+}
+
+// Byte by byte: ASCII letters case-folded, digits and every byte of a UTF-8 character kept, any other run of bytes one
+// space (none at either end). A line that opens with ``` opens or closes a fenced block, whose lines are not read: a
+// model that drafts the same code twice or three times in its reasoning repeats many of its lines verbatim.
+bool LoopGuard::read_sentences(std::string_view text) {
+  const size_t before = sents_.size();
+  for (const char ch : text) {
+    const auto c = static_cast<unsigned char>(ch);
+    const bool space = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    if (c == '\n') {
+      end_sentence();
+      if (sent_ticks_ >= 3) sent_fence_ = !sent_fence_;
+      sent_line_start_ = true;
+      sent_ticks_ = 0;
+      continue;
+    }
+    if (sent_line_start_ && !space) {
+      if (c == '`')
+        ++sent_ticks_;
+      else
+        sent_line_start_ = false;
+    }
+    if (sent_stop_ && space) {
+      end_sentence();
+      continue;
+    }
+    sent_stop_ = c == '.' || c == '!' || c == '?';
+    if (space) {
+      sent_in_word_ = false;
+    } else if (!sent_in_word_) {
+      sent_in_word_ = true;
+      ++sent_words_;
+    }
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80) {
+      if (sent_gap_ && sent_chars_ > 0) {
+        sent_hash_ = (sent_hash_ ^ ' ') * kFnvPrime;
+        ++sent_chars_;
+      }
+      sent_gap_ = false;
+      sent_hash_ = (sent_hash_ ^ (c >= 'A' && c <= 'Z' ? c + 32 : c)) * kFnvPrime;
+      ++sent_chars_;
+    } else {
+      sent_gap_ = true;
+    }
+  }
+  if (sents_.size() == before) return false;
+  const uint32_t n = static_cast<uint32_t>(ids_.size());
+  while (sents_.front().second + kSentenceWindow < n) {
+    const auto it = sent_count_.find(sents_.front().first);
+    if (it->second-- == kSentenceRepeats) --sent_hot_;
+    if (it->second == 0) sent_count_.erase(it);
+    sents_.pop_front();
+  }
+  return sent_hot_ >= (accepted_whole() ? kSentenceDistinctFast : kSentenceDistinct);
+}
+
+void LoopGuard::step(uint32_t drafted, uint32_t kept) {
+  if (!detect_ || state_ != State::Think || drafted == 0) return;
+  steps_.push_back({static_cast<uint32_t>(ids_.size()), drafted, std::min(kept, drafted)});
+  steps_drafted_ += drafted;
+  steps_kept_ += std::min(kept, drafted);
+}
+
+bool LoopGuard::accepted_whole() {
+  const uint32_t n = static_cast<uint32_t>(ids_.size());
+  while (!steps_.empty() && steps_.front()[0] + kAcceptStretch < n) {
+    steps_drafted_ -= steps_.front()[1];
+    steps_kept_ -= steps_.front()[2];
+    steps_.pop_front();
+  }
+  return n - floor_ >= kAcceptStretch && steps_drafted_ > 0 &&
+         steps_kept_ * kAcceptRateDen >= steps_drafted_ * kAcceptRateNum &&
+         steps_kept_ * kAcceptRateDen >= kAcceptStretch * kAcceptCover;
+}
+
 GuardVerdict LoopGuard::push(uint32_t id, std::string_view text) {
   ids_.push_back(id);
-  if (state_ == State::Think) ++think_ids_;
+  const bool was_thinking = state_ == State::Think;
+  if (was_thinking) ++think_ids_;
   scan(text);
   // A section the scan closed or opened has just moved the floor (and cleared the counters) to this id.
   const uint32_t period = detect_ ? update_runs() : 0;
+  // Only text wholly inside the reasoning: an id that opened or closed it holds a marker.
+  const bool repeats = detect_ && was_thinking && state_ == State::Think && read_sentences(text);
   GuardVerdict v;
   v.at = static_cast<uint32_t>(ids_.size());
   if (state_ == State::Think) {
@@ -134,6 +233,13 @@ GuardVerdict LoopGuard::push(uint32_t id, std::string_view text) {
       v.kind = GuardVerdict::EndThinking;
       v.period = period;
       v.repeats = run_[period - kLoopMinPeriod] / period + 1;
+      return v;
+    }
+    if (repeats) {
+      v.kind = GuardVerdict::EndThinking;
+      v.sentences = sent_hot_;
+      v.accepted = sent_hot_ < kSentenceDistinct;
+      v.repeats = kSentenceRepeats;
       return v;
     }
   } else if (state_ == State::Text && period != 0) {

@@ -15,9 +15,10 @@
 // **Bitwise pf_moe_gemm over pf_moe_dequant_*'s bf16 blocks.** The B value is pf_moe_dequant's rne((q - 8) x scale)
 // - here as fma(16 + q, scale, -24 scale) (16 + q from the magic exponent 0x41800000 | q << 19, both products exact
 // for a 4-bit q and an f16 scale's 11-bit significand, so the fma's one rounding is the exact (q - 8) scale, the
-// value pf_moe_dequant rounds) then the hardware's f32 -> bf16 conversion (round to nearest even, = rne_bf16 for
-// these finite values) - in the register image the VNNI transform read gives the slab GEMM (element j of a k16
-// half = (k 2j, k 2j + 1), even k low; pf_gemm_q4.cl's argument). Each accumulator takes pf_moe_gemm's DPAS chain:
+// value pf_moe_dequant rounds; Q4_CVT's default form reaches the same exact value from fewer shifts) then the
+// hardware's f32 -> bf16 conversion (round to nearest even, = rne_bf16 for these finite values) - in the register image
+// the VNNI transform read gives the slab GEMM (element j of a k16 half = (k 2j, k 2j + 1), even k low; pf_gemm_q4.cl's
+// argument). Each accumulator takes pf_moe_gemm's DPAS chain:
 // per 32-k tile the k16 half 0 then 1, k ascending from zero, no split-K. The epilogues are pf_moe_gemm.cl's,
 // verbatim: SILU_EPI 1 gate||up (atom 2p gate, 2p + 1 its up) -> h bf16 [rows][N/2]; 0 down -> y = rne(acc)
 // [rows][N]. Row independence holds as pf_moe_gemm's (a row's chain never meets another row's).
@@ -112,6 +113,14 @@
 #error "pf_moe_q4gemm: A_IDX builds on the int4 E1 plan (NODB, AK16), 64-row sub-groups, 8, 16 or 32 of them"
 #endif
 #endif
+// Q4_CVT (int4 blocks): how a k16 half's 16 values become the bf16 pair image, the same words either way. 1 (default)
+// q4_word: eight nibbles a word from four shifts and one vector conversion into the pair image; 0 q4_pair: eight
+// shifts, masks, fmas and conversions a word, each pair packed by shift and or (the test-only _CVT0 binaries).
+// qwen4exp_pf_glue_test --q4m, 4096 rows, card 0: Qwen4-35B-A3B's gate||up (_AIX) 2077 -> 1827 us (x0.85 random routes,
+// x0.86 balanced), its down 1211 -> 1132 (x0.94); 0 words differ.
+#ifndef Q4_CVT
+#define Q4_CVT 1
+#endif
 #if PF_W
 enum LSC_LDCC { LSC_LDCC_DEFAULT, LSC_LDCC_L1UC_L3UC, LSC_LDCC_L1UC_L3C, LSC_LDCC_L1C_L3UC, LSC_LDCC_L1C_L3C };
 void __builtin_IB_lsc_prefetch_global_uint(const __global uint* base, int off, enum LSC_LDCC c);
@@ -142,6 +151,25 @@ inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 #endif
 
 #if WFMT == 0
+#if Q4_CVT
+// Each nibble read where it lies at bits 12..15 (n3) or 16..19 (n4) of the word or of one of four shifts of it (eight
+// nibbles from four shifts, not eight), under the exponent of 2^23: f = 2^23 + q 2^12 (2^16), and
+// fma(f, scale 2^-12, -2056 scale) (fma(f, scale 2^-16, -136 scale)) is (q - 8) scale with every step exact - the
+// products (2^11 + q) scale and (2^7 + q) scale and the constants 2056 scale, 136 scale fit 24 bits for an f16 scale -
+// so the same value as q4_pair's (whose 16 + q and -24 scale are exact too), then the 16 converted to bf16 by one
+// vector conversion into the pair image.
+inline float q4_n3(uint v, float4 k) { return fma(as_float((v & 0x0000F000u) | 0x4B000000u), k.s0, k.s1); }
+inline float q4_n4(uint v, float4 k) { return fma(as_float((v & 0x000F0000u) | 0x4B000000u), k.s2, k.s3); }
+inline float8 q4_word(uint w, float4 k) {
+  const uint l12 = w << 12, l4 = w << 4, r4 = w >> 4, r12 = w >> 12;
+  return (float8)(q4_n3(l12, k), q4_n4(l12, k), q4_n3(l4, k), q4_n3(w, k), q4_n4(w, k), q4_n4(r4, k), q4_n3(r12, k),
+                  q4_n4(r12, k));
+}
+inline int8 q4_half(uint w0, uint w1, float scale) {
+  const float4 k = (float4)(scale * 0x1p-12f, -2056.0f * scale, scale * 0x1p-16f, -136.0f * scale);
+  return as_int8(intel_convert_bfloat1616_as_ushort16((float16)(q4_word(w0, k), q4_word(w1, k))));
+}
+#else
 // One VNNI pair (k 2p low, 2p + 1 high) of column word w (nibble i = k 8 j + i, unxored) at the column's scale.
 inline uint q4_pair(uint w, int p, float scale) {
   const float c = -24.0f * scale;
@@ -165,6 +193,7 @@ inline int8 q4_half(uint w0, uint w1, float scale) {
   v.s7 = q4_pair(w1, 3, scale);
   return as_int8(v);
 }
+#endif
 
 #else
 inline int8 fp_half(const __global uint* tile, uint lane, uint k) {

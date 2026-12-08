@@ -656,6 +656,10 @@ void Server::log_guard(const std::string& id, const Outcome& outcome) {
                  v.period, v.repeats, v.at);
     else if (v.budget)
       std::print(stderr, "thinking budget: request {} ended its thinking at {:d} of its output\n", id, v.at);
+    else if (v.sentences)
+      std::print(stderr, "loop guard: request {} ended its thinking: {:d} sentences each repeated {:d} or more times within {:d} ids"
+                 "{} at {:d} of its output\n", id, v.sentences, v.repeats, kSentenceWindow,
+                 v.accepted ? ", its drafts accepted almost whole" : "", v.at);
     else
       std::print(stderr, "loop guard: request {} ended its thinking: a {:d}-id cycle repeated {:d} times at {:d} of its output\n",
                  id, v.period, v.repeats, v.at);
@@ -770,6 +774,10 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
                   r.chat ? make_output_parser(opts_.chat_format, prompt, r.template_kwargs, r.tools) : nullptr, r.stop,
                   emit);
   text.guard = make_guard(r, prompt);
+  // A speculative step's drafts verified and kept, for the loop guard (looping text is accepted almost whole).
+  const auto guard_step = [&](uint32_t drafted, uint32_t kept) {
+    if (text.guard) text.guard->step(drafted, kept);
+  };
 
   outcome.finish_reason = "length";
   bool eos_stop = false;
@@ -836,6 +844,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       if (burst.size() > size_t(proposed) + 1)
         throw std::runtime_error("EngineIface::step_drafts returned more ids than drafts + 1");
       policy->observe(proposed, uint32_t(burst.size() - 1));
+      guard_step(proposed, uint32_t(burst.size() - 1));
     }
     const uint32_t id = burst[burst_at];
     if (burst_at > 0 || !burst_head_indexed) matcher.append(id);
@@ -902,13 +911,16 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       if (proposed > 0) {
         if (kept > proposed) throw std::runtime_error(std::string(lookup_call) + " returned more ids than drafts + 1");
         lid.observe(proposed, kept);
+        guard_step(proposed, kept);
       } else if (step_k) {
         step_k->observe(kept);
         if (mtp_lookup) lid.observe_head(step_k->verified(), kept);
+        guard_step(step_k->verified(), kept);
       } else if (policy) {
         const uint32_t made = deps_.engine.drafted(k);
         policy->observe(made, std::min(made, kept));
         if (mtp_lookup) lid.observe_head(made, kept);
+        guard_step(made, kept);
       }
     }
     const uint32_t id = burst[burst_at];
@@ -926,6 +938,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       burst_at = 0;
       if (burst.empty()) throw std::runtime_error("EngineIface::step_chosen returned no ids");
       step_k->observe(uint32_t(burst.size() - 1));
+      guard_step(step_k->verified(), uint32_t(burst.size() - 1));
     } else if (burst_at == burst.size()) {
       const uint32_t k = policy ? policy->next(deps_.engine.pos()) : deps_.engine.mtp_k();
       const double t0 = steady_seconds();
@@ -939,6 +952,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       const bool settled = opts_.mtp_adaptive.measure && t_decode > 0 && t0 - t_decode > kSettleSeconds;
       const uint32_t made = deps_.engine.drafted(k);
       if (policy) policy->observe(made, std::min<uint32_t>(made, uint32_t(burst.size() - 1)), settled ? t1 - t0 : 0);
+      guard_step(made, uint32_t(burst.size() - 1));
     }
     return burst[burst_at++];
   };
@@ -1142,19 +1156,21 @@ void Server::log_request(bool chat, const std::string& body, double t_start,
                capacity ? 100.0 * double(used) / double(capacity) : 0.0,
                outcome.slot >= 0 ? (std::string(", slot ") + std::to_string(outcome.slot)).c_str() : "",
                lookup_stats);
-    // The serial path's host stages to the first id, in ms from arrival.
+    // The serial path's host stages to the first id, in ms from arrival. The prompt pass is its wall time with the
+    // snapshot hooks inside it: an engine that stores mid-prompt block ends while the next chunks run (pp, tp) keeps
+    // the cards busy through them, so their host time is not the first id's cost - shown as a figure within the pass.
     if (outcome.t_begun > 0 && outcome.t_first_token > 0) {
       const auto ms = [](double a, double b) { return 1e3 * (b - a); };
       const PrefixSession::Report& p = outcome.prefix;
+      const double hooks = p.store_ms - p.deferred_store_ms;
       std::print(stderr,
                  "request: to the first id {:.1f} ms - parse and queue {:.1f}, template {:.1f}, tokenize {:.1f},"
-                 " the previous request's store {:.1f}, prefix lookup {:.1f}, restore {:.1f}, prefill {:.1f}, snapshot store {:.1f}, prefix other {:.1f},"
+                 " the previous request's store {:.1f}, prefix lookup {:.1f}, restore {:.1f}, prefill {:.1f} (snapshot store {:.1f} within it), prefix other {:.1f},"
                  " first id {:.1f}\n",
                  ms(t_start, t_first), ms(t_start, outcome.t_generate), ms(outcome.t_generate, outcome.t_rendered),
                  ms(outcome.t_rendered, outcome.t_encoded), ms(outcome.t_encoded, outcome.t_stored), p.plan_ms,
-                 p.restore_ms, p.prefill_ms, p.store_ms - p.deferred_store_ms,
-                 ms(outcome.t_stored, outcome.t_begun) - p.plan_ms - p.restore_ms - p.prefill_ms -
-                     (p.store_ms - p.deferred_store_ms),
+                 p.restore_ms, p.prefill_ms + hooks, hooks,
+                 ms(outcome.t_stored, outcome.t_begun) - p.plan_ms - p.restore_ms - p.prefill_ms - hooks,
                  ms(outcome.t_begun, t_first));
     }
     std::fflush(stderr);
@@ -1682,6 +1698,10 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
       rp->stopped = true;
     }
     return !rp->stopped;
+  };
+  // A speculative iteration's drafts verified and kept, for the loop guard (looping text is accepted almost whole).
+  sr.on_step = [rp](uint32_t drafted, uint32_t kept) {
+    if (rp->text->guard) rp->text->guard->step(drafted, kept);
   };
   // The reasoning is to end (a loop, or the thinking budget; before the first id with budget 0): the scheduler asks
   // for the close's ids, feeds them through the slot's decode replay and passes each to on_token above.

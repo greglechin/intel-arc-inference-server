@@ -2,6 +2,7 @@
 // The hardware gate on the devices the driver shows (cli/hardware_check.h holds the rule and its reasons).
 #include <cstdio>
 #include <print>
+#include <string>
 #include <vector>
 
 #include "cli/hardware_check.h"
@@ -41,6 +42,7 @@ inline Hardware hardware_gate() {
     std::println(stderr, "hardware: paired {{{}, {}}} ({:.1f} GB/s) and {{{}, {}}} ({:.1f} GB/s)",
                  hw.pairs[0][0], hw.pairs[0][1], hw.pair_bw_gbps[0],
                  hw.pairs[1][0], hw.pairs[1][1], hw.pair_bw_gbps[1]);
+  for (const std::string& line : guc_warnings(hw)) std::println(stderr, "{}", line);
   if (hw.experimental)
     std::println(stderr, "warning: Intel Arc Pro B60 support is experimental (ALLOW_B60_EXPERIMENT=1): not yet properly "
                          "tested; it runs the same kernels as the B65. No guarantees - at your own risk");

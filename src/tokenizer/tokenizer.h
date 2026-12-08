@@ -35,6 +35,8 @@ class Tokenizer {
   std::string decode(const std::vector<uint32_t>& ids, bool skip_special = false) const;
   std::string id_to_token(uint32_t id) const;
   std::optional<uint32_t> token_to_id(std::string_view token) const;
+  // Every encode on one thread from here on: the reference a long text's encode in pieces is tested against.
+  void serial();
 
  private:
   b70_tok* h_ = nullptr;

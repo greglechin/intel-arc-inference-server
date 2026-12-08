@@ -70,9 +70,11 @@ inline const CardModel* card_model(uint32_t id) {
 
 inline std::string card_line(const l0::GpuInfo& gpu, uint32_t index) {
   const CardModel* model = card_model(gpu.device_id);
-  return std::format("card {}: {} ({}), {} Xe-cores, {} EUs, {} MHz, {:.1f} GB", index,
+  const uint32_t v = gpu.guc_version;
+  return std::format("card {}: {} ({}), {} Xe-cores, {} EUs, {} MHz, {:.1f} GB{}", index,
                      model ? model->name : gpu.name, hex4(gpu.device_id), gpu.xe_cores, gpu.eus,
-                     gpu.max_clock_mhz, gpu.memory_bytes / 1e9);
+                     gpu.max_clock_mhz, gpu.memory_bytes / 1e9,
+                     v ? std::format(", GuC interface {}.{}.{}", v >> 16, (v >> 8) & 0xff, v & 0xff) : "");
 }
 
 inline void validate_visible_gpus(const std::vector<l0::GpuInfo>& gpus, bool allow_b60 = b60_allowed()) {
@@ -218,6 +220,29 @@ inline Hardware check_hardware(const std::vector<l0::GpuInfo>& gpus, const std::
     }
   }
   return hw;
+}
+
+// The GuC firmware a model split over two cards needs: 70.83.0, which reports submission interface 1.46.0 (read from
+// the firmware file's header). With 70.58.0 (interface 1.30.1, what Ubuntu 26.04 ships) a prompt pass split over two
+// cards hung a card now and then: Qwen3.8-Flash-Next tp 4 of 5 loads, Inkling 2 Mini tp 1 of 2; with 70.83.0 10 of 10
+// clean each.
+inline constexpr uint32_t kGucMinInterface = (1u << 16) | (46u << 8);
+
+// One warning per card of a pair whose GuC reports an older interface than kGucMinInterface; one card and cards whose
+// version could not be read get none.
+inline std::vector<std::string> guc_warnings(const Hardware& hw) {
+  std::vector<std::string> out;
+  for (const CardPair& p : hw.pairs)
+    for (uint32_t i : p) {
+      const uint32_t v = hw.gpus[i].guc_version;
+      if (v == 0 || v >= kGucMinInterface) continue;
+      out.push_back(std::format(
+          "warning: card {}: GuC firmware older than 70.83.0 (submission interface {}.{}.{}, 70.83.0 reports 1.46.0) - "
+          "a prompt pass split over two cards (--parallel tp or pp) can hang the card now and then; how to update it: "
+          "https://github.com/urakozz/intel-arc-inference-server/blob/main/docs/guc-firmware.md",
+          i, v >> 16, (v >> 8) & 0xff, v & 0xff));
+    }
+  return out;
 }
 
 // Convenience overload for single-bool 2-card/uniform tests: off-diagonal P2P entries share `peer`, 0 bandwidth.

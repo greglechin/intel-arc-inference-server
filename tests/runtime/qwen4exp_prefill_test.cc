@@ -661,8 +661,11 @@ int run_all(rq::Qwen4ExpEngine& e, const Ids& prompt, bool control_rule, F32Judg
   }
   CHECK_EQ(e.prefill_launches() - l0, want);
   CHECK_EQ(e.pos(), n);
-  for (uint32_t i = 0; i < e.devices(); ++i)
-    CHECK_EQ(e.memory_use(i).prefill_scratch, rq::prefill_state(d, e.devices(), i, e.max_len()));
+  for (uint32_t i = 0; i < e.devices(); ++i)   // l0-int8: its walk state within pf_int8_bytes (the plan's bound)
+    if (d.pf_int8)
+      CHECK(e.memory_use(i).prefill_scratch <= rq::prefill_state(d, e.devices(), i, e.max_len()));
+    else
+      CHECK_EQ(e.memory_use(i).prefill_scratch, rq::prefill_state(d, e.devices(), i, e.max_len()));
   std::printf("1. walk: %zu launches for %u ids (chunks at 0 / 2048 / 4096: %zu / %zu / %zu) + %zu for the head on %u "
               "device(s); prefill scratch %.3f GB a device = the plan's\n%s\n", e.prefill_launches() - l0, n,
               rq::prefill_chunk_launches(d, e.model().placement, 0, rq::kPfC),
@@ -930,6 +933,7 @@ int run_wide(const std::string& snap_dir, qwen4exp_rig::Options o, const Ids& pr
   const Snap narrow = snap(*rig.eng, false);
   const std::vector<uint32_t> nr = rig.eng->read_prefill_routes();
   o.pf_rows = rq::kPfCWide;
+  o.hc_slabs = true;   // the slabs made at load against the narrow run's unpacked a chunk: bitwise
   qwen4exp_rig::build(rig, snap_dir, o);
   rq::Qwen4ExpEngine& e = *rig.eng;
   const model::Qwen4ExpDesc& d = e.model().desc;
@@ -937,10 +941,15 @@ int run_wide(const std::string& snap_dir, qwen4exp_rig::Options o, const Ids& pr
   const size_t l0 = e.prefill_launches();
   e.reset();
   e.prefill(prompt);   // chunks of 4096 and 404
+  // the 4096-row chunk's two slab launches a hyper-connection read from the slabs made at load (the 404-row one's not)
   CHECK_EQ(e.prefill_launches() - l0, rq::prefill_chunk_launches(d, e.model().placement, 0, rq::kPfCWide) +
                                           rq::prefill_chunk_launches(d, e.model().placement, rq::kPfCWide, last) +
-                                          rq::kPrefillHeadLaunches);
-  CHECK_EQ(e.memory_use(0).prefill_scratch, rq::prefill_state(d, 1, 0, e.max_len(), rq::kPfCWide));
+                                          rq::kPrefillHeadLaunches - rq::hc_slab_plan(d, 0, d.layers).launches);
+  const size_t planned = rq::prefill_state(d, 1, 0, e.max_len(), rq::kPfCWide) + rq::hc_slab_plan(d, 0, d.layers).bytes;
+  if (d.pf_int8)
+    CHECK(e.memory_use(0).prefill_scratch <= planned);
+  else
+    CHECK_EQ(e.memory_use(0).prefill_scratch, planned);
   const Snap wide = snap(e, false);
   const std::vector<uint32_t> wr = e.read_prefill_routes();
   e.reset();

@@ -300,10 +300,12 @@ PfDevDeviceSizes pf_dev_sizes(const model::Qwen4ExpDesc& d, uint32_t rows, bool 
 size_t pf_pair_bytes(const model::Qwen4ExpDesc& d, uint32_t rows) { return gs::bytes(pf_dev_sizes(d, rows, false, true)); }
 
 bool pf_moe_aix(const model::Qwen4ExpDesc& d, uint32_t C) {
-  return !d.pf_int8 && C >= kernels::pf_moe::kQ4AixMinRows &&
+  return C >= kernels::pf_moe::kQ4AixMinRows &&
          ((d.experts == 256 && d.hidden == 2048 && d.moe_inter == 512) ||
           (d.experts == 512 && d.hidden == 2560 && d.moe_inter == 640));
 }
+
+bool tp_pf_moe_w4a8(const model::Qwen4ExpDesc& card, uint32_t C) { return card.pf_int8 && !card.dense() && C <= kPfC; }
 
 bool pf_select_deep(uint32_t pos, uint32_t C) {
   return C <= kernels::qwen4exp::kPfSelDeepRows && (pos + C) / kernels::qwen4exp::kBlock >= kernels::qwen4exp::kSelDeep;
@@ -324,9 +326,8 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   // router, route, sort, gather, the batches' dequant + GEMM pairs, combine; the sort's three
   // launches, one fused GEMM a projection; the router and a||b are a slab re-lay + pf_gemm each (one
   // launch more than the GEMV)
-  // (l0-int8: the routed gate||up as W4A8 - the quantiser and the int8 gather, and its GEMM beside the shared bf16 one)
   // A dense model: gate||up's slabs (pf_gemm with the SiLU epilogue) and down's (the int8 pass is not built for it).
-  const size_t moe = d.dense() ? lin(2 * d.dense_inter) + lin(d.hidden) : 10 + (d.pf_int8 ? 2 : 0) - (pf_moe_aix(d, C) ? 1 : 0);
+  const size_t moe = d.dense() ? lin(2 * d.dense_inter) + lin(d.hidden) : 10 - (pf_moe_aix(d, C) ? 1 : 0);
   const size_t gdn =
       2 * hc + dense_lin(d.qkvz_n()) + 2 + gdn_chunk_q4_launches() + dense_lin(d.linear(model::Q4LinearId::GdnOut).shape.N) + moe;
   size_t qsa =
@@ -502,13 +503,15 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
 
 MixerSlabPlan mixer_slab_plan(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end) {
   MixerSlabPlan result;
-  if (card.pf_int8 || card.forms.dense != model::Q4Form::Int4) return result;
+  if (card.forms.dense != model::Q4Form::Int4) return result;
   const uint32_t qa = count_qsa(card, first, end);
   for (const model::Q4LinearId id : kMixerLinears) {
     const bool qsa = id == model::Q4LinearId::QsaQkvg || id == model::Q4LinearId::QsaO;
     const uint32_t layers = qsa ? qa : end - first - qa;
     const model::GemvShape shape = card.linear(id).shape;
-    result.bytes += size_t(layers) * shape.K * pf_ld(shape.N) * sizeof(uint16_t);
+    // the int8 pass: each slab's rotated int8 columns (pf_requant_rot's [Kq / 4][slab] words, the slabs back to back)
+    result.bytes += card.pf_int8 ? size_t(layers) * int8_padded_k(shape.K) * shape.N
+                                 : size_t(layers) * shape.K * pf_ld(shape.N) * sizeof(uint16_t);
     result.launches += size_t(layers) * pf_slabs(shape.N);
   }
   return result;
@@ -522,6 +525,30 @@ std::array<size_t, kPpDevices> reserve_mixer_slabs(const model::Qwen4ExpDesc& d,
     if (!dp.prefill_scratch) continue;
     const MixerSlabPlan slabs = p.tp ? mixer_slab_plan(model::q4_tp_card(d, dp.device), dp.first, dp.end)
                                     : mixer_slab_plan(d, dp.first, dp.end);
+    if (dp.total() + reserve + slabs.bytes <= capacity[dp.device]) {
+      dp.prefill_scratch += slabs.bytes;
+      bytes[dp.device] = slabs.bytes;
+    }
+  }
+  return bytes;
+}
+
+MixerSlabPlan hc_slab_plan(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end, bool requant) {
+  size_t block = size_t(card.hc_n()) * (kernels::qwen4exp::kPfHcDownLd + size_t(2) * card.hc_low) * 2;
+  if (requant && card.pf_int8) block += size_t(card.hc_n()) * (card.hc_low + sizeof(float));
+  return {size_t(end - first) * 2 * block, size_t(end - first) * 2 * 2};
+}
+
+std::array<size_t, kPpDevices> reserve_hc_slabs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
+                                              std::vector<DevicePlan>& plan,
+                                              const std::array<size_t, kPpDevices>& capacity, size_t reserve) {
+  std::array<size_t, kPpDevices> bytes{};
+  for (DevicePlan& dp : plan) {
+    if (!dp.prefill_scratch) continue;
+    const model::Qwen4ExpDesc card = p.tp ? model::q4_tp_card(d, dp.device) : d;
+    MixerSlabPlan slabs = hc_slab_plan(card, dp.first, dp.end);
+    if (card.pf_int8 && dp.total() + reserve + slabs.bytes > capacity[dp.device])
+      slabs = hc_slab_plan(card, dp.first, dp.end, false);
     if (dp.total() + reserve + slabs.bytes <= capacity[dp.device]) {
       dp.prefill_scratch += slabs.bytes;
       bytes[dp.device] = slabs.bytes;

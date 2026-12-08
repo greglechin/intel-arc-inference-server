@@ -629,6 +629,36 @@ inline std::string pf_bf16_slab_variant(unsigned K, unsigned N) {
 inline std::string pf_hc_slab_variant(const Q4Shapes& sh = kFlashNext) {
   return "q4_hc_slab_i8_N" + std::to_string(hc_down_rows(sh)) + hc_tag(sh);
 }
+// The prompt pass's down||inject GEMM over the down columns alone with the inject columns as the tail atom
+// (kernels::pf_gemm_tail_variant) in place of the 512-column slab's pf_gemm_T0_R: where the down columns fill whole
+// 256-column tiles and the inject columns one atom past them (Qwen4-35B-A3B's 256 + 4). The same sums, bitwise;
+// qwen4exp_pf_kernels_test --bench-hc, card 0, 4096 rows: 244 -> 192 us. Bound past kPfSmallMaxRows rows only: at 1024
+// (tp's 2048-row chunk split by rows) the slab's pf_gemm_small takes 68 us against 155. Flash-Next's 320 + 4 keep the
+// slab (its 128-row tiles over the slab: 298 -> 320 us).
+inline constexpr bool pf_hc_down_tail(const Q4Shapes& sh) {
+  return sh.hc_low % 256 == 0 && hc_down_rows(sh) <= sh.hc_low + 16;
+}
+static_assert(pf_hc_down_tail(kQwen4Moe) && !pf_hc_down_tail(kFlashNext));
+// The hyper-connection's grouped norm folded into the loads of its two GEMMs where the down takes the tail form: the
+// combine writes each row's four rstd (q4_hc_combine_norm _RS) in place of xn, and the down GEMM and the up-mix's fin
+// normalise H as they read it (prefill/pf_gemm.cl NORM_A) - the same words, bitwise. qwen4exp_pf_kernels_test
+// --bench-hc, card 0, 4096 rows, combine + down + up GEMM with the fin: after a MoE block 1312 -> 1257 us, after a
+// mixer 1061 -> 1033 (the combine 672 -> 522 and 423 -> 290; the down 185 -> 284, the fin 419 -> 449). Flash-Next keeps
+// xn: its 512-column down over H loses (281 -> 481 us) as much as its combine gains (1866 -> 1848 and 1475 -> 1488).
+inline constexpr bool pf_hc_norm_load(const Q4Shapes& sh) { return pf_hc_down_tail(sh); }
+// "pf_gemm_T0_R_M128_T2_NA2048" (the down) | "pf_gemm_T0_HCFIN_R_NA2048" (the up-mix with its fin): NORM_A = hidden
+inline std::string pf_hc_na_variant(bool fin, const Q4Shapes& sh) {
+  return (fin ? kernels::pf_gemm_hcfin_variant(true) : kernels::pf_gemm_tail_variant()) + "_NA" +
+         std::to_string(sh.hidden);
+}
+// the two GEMMs above and the _RS forms of `combines` (the walk's combines on that path)
+inline void push_hc_norm_load(std::vector<std::string>& v, std::initializer_list<std::string> combines,
+                              const Q4Shapes& sh) {
+  if (!pf_hc_norm_load(sh)) return;
+  v.push_back(pf_hc_na_variant(false, sh));
+  v.push_back(pf_hc_na_variant(true, sh));
+  for (const std::string& c : combines) v.push_back(c + "_RS");
+}
 // The int4 (layout 0) slabs: whole 1024-column slabs through prefill/pf_dequant_slab.cl (qkv||z, q||gate||k||v), a
 // zero-padded tail through prefill/slab_dequant_int4.cl (out_proj / o_proj: 2560 = 1024 + 1024 + 512).
 inline bool pf_int4_slab_tail(unsigned N) { return N % kPfSlab != 0; }
@@ -659,6 +689,10 @@ inline std::string pf_hc_up_gemm_variant(unsigned C = kPfC, const Q4Shapes& sh =
 inline std::string pf_hcfin_variant(bool wide, const Q4Shapes& sh = kFlashNext) {
   return kernels::pf_gemm_hcfin_variant(wide) + hc_tag(sh);
 }
+inline std::string pf_hcfin_i8_variant(unsigned hidden) {
+  return "pf_gemm_i8_HCFIN_D" + std::to_string(hidden);
+}
+
 // "q4_qsa_M2048_T512_W256_PF_I4H" (bf16: the reference form without the suffix). The prompt pass selects with 256
 // lanes a row (decode's one row keeps kSelectWg): the same lists, 0.31-0.40x the time at an 8192-row chunk 8-32k
 // deep, 0.72x at 128k (probe_qsa_select).
@@ -781,6 +815,14 @@ inline std::vector<std::string> prefill_variants(bool ple_bf16_scale = true, uns
       v.push_back(n);
   if (sh.experts)
     v.push_back(pf_hc_combine_norm_variant(HcSrc::Y, true, C, sh) + "_MOE");
+  if (pf_hc_down_tail(sh)) v.push_back(kernels::pf_gemm_tail_variant());
+  push_hc_norm_load(v,
+                    {pf_hc_combine_norm_variant(HcSrc::Embed, true, C, sh),
+                     pf_hc_combine_norm_variant(HcSrc::Slices, true, C, sh),
+                     pf_hc_combine_norm_variant(HcSrc::None, true, C, sh),
+                     pf_hc_combine_norm_variant(HcSrc::Y, true, C, sh),
+                     pf_hc_combine_norm_variant(HcSrc::Y, true, C, sh) + "_MOE"},
+                    sh);
   if (pf_moe_gu_aix(sh))   // from kQ4AixMinRows rows: no gather
     for (bool table : {false, true}) v.push_back(pf_moe_gu_aix_variant(table, sh));
   if (sh.ple_heads)
@@ -814,7 +856,7 @@ inline std::vector<std::string> prefill_variants(const model::Qwen4ExpDesc& d, b
 // pf_gemm_i8 and its bf16-output form.
 // `sh`: the model's shape set (a tp card's widths are no set's: its parent's names the prep's _MR tag).
 inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card, const Q4Shapes& sh) {
-  std::vector<std::string> v = {pf_gemm_i8_variant(false), "pf_gemm_i8_B16"};
+  std::vector<std::string> v = {pf_gemm_i8_variant(false), "pf_gemm_i8_B16", pf_hcfin_i8_variant(card.hidden)};
   for (model::Q4LinearId id : {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut, model::Q4LinearId::QsaQkvg,
                                model::Q4LinearId::QsaO}) {
     const unsigned K = card.linear(id).shape.K;
@@ -895,6 +937,12 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
           tp_pf_moe_gu_variant(false, sh), tp_pf_moe_dn_variant(false, sh), tp_pf_moe_gu_variant(true, sh),
           tp_pf_moe_dn_variant(true, sh), tp_pf_combine_variant(sh)})
       v.push_back(n);
+  if (pf_hc_down_tail(sh)) v.push_back(kernels::pf_gemm_tail_variant());
+  push_hc_norm_load(v,
+                    {pf_hc_combine_norm_variant(HcSrc::Embed, true, C, sh),
+                     pf_hc_combine_norm_variant(HcSrc::None, true, C, sh), tp_pf_fold_variant(true, C, false, sh),
+                     tp_pf_fold_variant(true, C, true, sh)},
+                    sh);
   if (sh.ple_heads)
     for (const std::string& n : {pf_ple_gather_variant(ple_bf16_scale, C, false, sh),
                                  pf_bf16_slab_variant(sh.ple_e(), sh.ple_kv_n()), pf_ple_variant(C, sh)})

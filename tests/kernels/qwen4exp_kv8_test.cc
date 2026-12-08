@@ -15,6 +15,10 @@
 // qwen4exp_kv8_test --bench: the readers' device time, int8 against bf16 on the same lists (decode: attention + reduce
 // at p 131072, 2049 listed; prompt: the sparse flash over 64 rows of 2048..2051 listed at pos 131072) - lists of 50
 // launches, a warm-up, then 3 rounds A / B interleaved; the median round in us a launch.
+// qwen4exp_kv8_test --prep-against <kernel dir>: the prompt pass's writers (pf_attn_prep_kv8_<form>, its _I8S) and gate
+// (pf_attn_gate_kv8_<form>) at every head form built (24 / 2, 12 / 1, 16 / 2, 8 / 1), 4096 rows at pos 0, BITWISE the
+// same-named binary of that directory (another tree's) on every output byte, then timed interleaved with it (lists of
+// 20 launches, a warm-up, 3 rounds; the median in us a launch).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -22,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <string>
 #include <utility>
@@ -540,6 +545,86 @@ int bench(Dev& dv) {
   return 0;
 }
 
+bool exists(const std::string& p) { return std::ifstream(p).good(); }
+
+int prep_against(Dev& dv, const std::string& dir) {
+  constexpr uint32_t C = 4096;
+  Ctl ctl(dv.ctx);
+  ctl.at(0, C);
+  int ran = 0;
+  for (const auto& [qh, kvh] : std::vector<std::pair<uint32_t, uint32_t>>{{24, 2}, {12, 1}, {16, 2}, {8, 1}}) {
+    const std::string tag = "Q" + std::to_string(qh) + "KV" + std::to_string(kvh);
+    const uint32_t qkvn = (2 * qh + 2 * kvh) * HD;
+    std::vector<float> rope(size_t(C) * 64);
+    for (uint32_t p = 0; p < C; ++p)
+      for (uint32_t i = 0; i < 32; ++i) {
+        const double a = p / std::pow(10000.0, i / 32.0);
+        rope[size_t(p) * 64 + i] = float(std::cos(a));
+        rope[size_t(p) * 64 + 32 + i] = float(std::sin(a));
+      }
+    l0::Mem pb = dv.up(rnd(size_t(C) * qkvn, -3.f, 3.f, 61)), sb = dv.up(rnd(2 * HD, -0.5f, 0.5f, 62)),
+            rb = dv.up(rope), ob = dv.up(rnd(size_t(qh) * C * HD, -2.f, 2.f, 63));
+    // 0 the writer, 1 its _I8S build, 2 the gate
+    for (int kind = 0; kind < 3; ++kind) {
+      const std::string v = kind == 0 ? "pf_attn_prep_kv8_" + tag
+                            : kind == 1 ? "pf_attn_prep_kv8_" + tag + "_I8S"
+                                        : "pf_attn_gate_kv8_" + tag;
+      if (!exists(kernels::path(v)) || !exists(dir + "/" + v + ".bin")) {
+        std::printf("%s: not built here or there, skipped\n", v.c_str());
+        continue;
+      }
+      ++ran;
+      // one output set an arm: q (bf16, int8) or the gate's out, K, V, their scales, q's scales
+      const size_t qb = size_t(C) * qh * HD * (kind == 1 ? 1 : 2), kb = size_t(C) * kvh * HD, sc = size_t(C) * kvh * 2,
+                   qs = size_t(C) * qh * 4;
+      std::vector<l0::Mem> o;
+      for (int a = 0; a < 2; ++a)
+        for (size_t n : {qb, kb, kb, sc, sc, qs}) o.push_back(dv.zeros(n));
+      l0::Module ma(dv.ctx, dir + "/" + v + ".bin"), mb(dv.ctx, kernels::path(v));
+      std::vector<l0::Kernel> ks;
+      for (int a = 0; a < 2; ++a) {
+        l0::Module& m = a == 0 ? ma : mb;
+        const l0::Mem* x = &o[size_t(a) * 6];
+        if (kind == 2)
+          ks.push_back(bound(m, "pf_attn_gate_kv8", 256, {ob, pb, x[0], C * HD}));
+        else if (kind == 1)
+          ks.push_back(bound(m, "attn_prep_kv8", 256, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5]}));
+        else
+          ks.push_back(bound(m, "attn_prep_kv8", 256, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4]}));
+      }
+      const std::array<uint32_t, 3> g{kind == 2 ? qh : qh + kvh, C, 1};
+      for (int a = 0; a < 2; ++a) timed(dv, {{&ks[a], g}}, 1);
+      size_t differ = 0;
+      for (size_t i = 0; i < 6; ++i) {
+        const size_t n = o[i].size();
+        const std::vector<uint8_t> x = dv.rd<uint8_t>(o[i], n), y = dv.rd<uint8_t>(o[6 + i], n);
+        for (size_t b = 0; b < n; ++b) differ += x[b] != y[b];
+      }
+      check(differ == 0, (v + " is not bitwise the other directory's").c_str());
+      timed(dv, {{&ks[0], g}}, 20);
+      timed(dv, {{&ks[1], g}}, 20);
+      std::vector<double> ta, tb;
+      for (int r = 0; r < 3; ++r) {
+        ta.push_back(timed(dv, {{&ks[0], g}}, 20));
+        tb.push_back(timed(dv, {{&ks[1], g}}, 20));
+      }
+      std::sort(ta.begin(), ta.end());
+      std::sort(tb.begin(), tb.end());
+      std::printf("%s, %u rows: %zu bytes differ; against %.1f us, this build %.1f us (%.3fx)\n", v.c_str(), C, differ,
+                  ta[1], tb[1], tb[1] / ta[1]);
+    }
+  }
+  if (ran == 0) {
+    std::printf("SKIP: no writer or gate binary built in both trees\n");
+    return 77;
+  }
+  if (failures) {
+    std::printf("qwen4exp_kv8_test --prep-against: %d FAIL(s)\n", failures);
+    return 1;
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -549,6 +634,7 @@ int main(int argc, char** argv) {
   }
   Dev dv;
   if (argc > 1 && std::string(argv[1]) == "--bench") return bench(dv);
+  if (argc > 2 && std::string(argv[1]) == "--prep-against") return prep_against(dv, argv[2]);
   writers(dv);
   decode_reader(dv);
   prompt_readers(dv);

@@ -68,7 +68,7 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
     }
   add(kq::pf_int8_variants(d, sh));
   if (d.experts)
-    for (bool table : {false, true})   // the int8 walk's W4A8 gate||up
+    for (bool table : {false, true})   // the W4A8 gate||up qwen4exp_pf_glue_test --q4m-w4a8 times against the walk's
       b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * d.moe_inter) + (table ? "_TBL" : ""));
   if (!d.dense())   // the list over several requests' verifies (Qwen4ExpEngine::verify_rows)
     for (bool table : {false, true}) b.insert(kq::rows_moe_variant(kq::kWideRows, table, sh));
@@ -126,7 +126,7 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
   for (bool ple_bf16 : {false, true})
     for (unsigned C : {kq::kPfC, kq::kPfCWide}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
   add(kq::pf_int8_variants(model::q4_tp_card(d, 0), sh));
-  for (bool table : {false, true})   // the int8 walk's W4A8 gate||up at the card's half
+  for (bool table : {false, true})   // the same at the card's half
     b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * kq::tp_inter(sh)) + (table ? "_TBL" : ""));
   return b;
 }

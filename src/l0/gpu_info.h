@@ -15,5 +15,7 @@ struct GpuInfo {
   uint32_t ip_version = 0;
   uint32_t copy_engines = 0;
   size_t memory_bytes = 0;                 // as Context::memory_bytes()
+  uint32_t guc_version = 0;                // GuC submission interface the xe driver reports, major << 16 | minor << 8 |
+                                           // patch; 0 when it could not be read
 };
 }  // namespace l0
