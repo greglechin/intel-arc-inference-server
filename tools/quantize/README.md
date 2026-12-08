@@ -294,9 +294,10 @@ Routed experts are 245 GB a source, so when either source is `hf:` each stack is
 (spread over its experts and over the rows of each, 98 MiB for all 98 stacks of both sources) and read in full only
 where a window differs; the dense linears and BF16 tensors likewise, in 4 windows of 32 KiB each from first byte to
 last (at ~2 MB/s from ai.lan, reading all 1,429 of them from both repos was ~22 GB of the run). **An edit confined to
-bytes no window touches is missed on an `hf:` source**; local directories are compared in full. `--official-experts` names the source of the official experts when
-`--official` holds them in another form (a vLLM int4 checkpoint keeps Qwen's dense BF16 bytes but int4 g128 experts;
-the tool refuses it, as it refuses a stack that is missing, not BF16 or of another shape, before reading any tensor).
+bytes no window touches is missed on an `hf:` source**; local directories are compared in full.
+`--official-experts` names the source of the official experts when `--official` holds them in another form (a vLLM
+int4 checkpoint keeps Qwen's dense BF16 bytes but int4 g128 experts; the tool refuses it, as it refuses a stack that is
+missing, not BF16 or of another shape, before reading any tensor).
 `--keep-routed-experts` does not read them, for an edit that leaves them alone given without the stacks (Swift 1.5's
 routed experts are Qwen's bytes).
 
