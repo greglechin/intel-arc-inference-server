@@ -285,8 +285,19 @@ every other file hardlinked, `ple-int8/` a symlink to the same place, only the s
 and `heretic_export.json` with the inputs, the counts per tensor family and the sha256 of every rewritten tensor and
 file. The candidates follow the base's `model_type`: for Qwen4-35B-A3B the three writer linears Heretic edits
 (`mlp.shared_expert.down_proj`, `linear_attn.out_proj`, `self_attn.o_proj`, 80), for Qwen3.8-Flash-Next every int4
-linear but the routed experts (300) and every BF16 tensor but the n-gram PLE table (1,129, copied as they are when
-changed). Routed experts and the n-gram table are never read.
+linear but the routed experts (300), every BF16 tensor but the n-gram PLE table (1,129, copied as they are when
+changed) and the routed experts' gate / up / down linears (512 a layer, 49 layers with the MTP layer's), read from the
+stacked BF16 `mlp.experts.gate_up_proj` [E, 2I, H] (gate rows first: urakozz's gate_proj is 0.10 from rows 0..640 and
+1.40 from rows 640..1280) and `mlp.experts.down_proj` [E, H, I]. The n-gram table is never read.
+
+Routed experts are 245 GB a source, so when either source is `hf:` each stack is compared in 16 windows of 32 KiB
+(spread over its experts and over the rows of each, 98 MiB for all 98 stacks of both sources) and read in full only
+where a window differs. **An edit confined to experts and rows that no window touches is missed on an `hf:` source**;
+local directories are compared in full. `--official-experts` names the source of the official experts when
+`--official` holds them in another form (a vLLM int4 checkpoint keeps Qwen's dense BF16 bytes but int4 g128 experts;
+the tool refuses it, as it refuses a stack that is missing, not BF16 or of another shape, before reading any tensor).
+`--keep-routed-experts` does not read them, for an edit that leaves them alone given without the stacks (Swift 1.5's
+routed experts are Qwen's bytes).
 
 Each edited linear is rounded to nearest on the base's own scales and on the engine's RTN scales, and each group of 64
 keeps the one with the lower squared error against the edited weights. Measured against urakozz's exports (kept: the
@@ -296,6 +307,8 @@ edit's component in the change of the dequantised weights; error: |dequant - edi
 | --- | --- | --- | --- | --- |
 | aimeri/Qwen4-35B-A3B-heretic, 31 writers | 6-37% | 98.8% | 0.1169 (0.1215) | 10-36% |
 | Swift 1.5 of Qwen3.8-Flash-Next, 30 sampled of 300 | 0.2-2.4% | 95.6-100.1% | 0.1034-0.1653 (0.1045-0.1665) | 3.5-10% |
+| heretic-2 of Flash-Next, layer 33's 2 dense | 4.3-4.9% | 98.1-98.2% | 0.1009-0.1018 (0.1039-0.1054) | 11-12% |
+| heretic-2, layer 33's 512 routed down_proj | 3.1-5.4% | 97.1-98.8% | 0.0937-0.1065 (0.0968-0.1114) | 13-19% |
 
 Swift 1.5's fine-tune is a full-rank change of a median 0.00-0.03 of a quantisation step per weight, so adding it to the
 base's integers keeps 0-42% of it (mean 1.7%; for Heretic that kept 87%); rounding the edited weights carries it in
@@ -325,6 +338,23 @@ The run rewrites 48 of the 71 shards (71 GB new on disk, the rest hardlinked):
 ```
 python3 tools/quantize/qwen4exp/heretic_export.py --base <Flash-Next int4 export> --out <new dir> \
   --edited <BF16 dir of the edit> --official hf:Qwen/Qwen3.8-Flash-Next@812d96e10a0dd82b69d749e68693698cf6c36daa
+```
+
+trohrbaugh/Qwen3.8-Flash-Next-heretic-2 (a Heretic abliteration of Qwen3.8-Flash-Next, `o_proj` and `down_proj`)
+changes 21 dense linears (`self_attn.o_proj` of layers 35/39/43/47, `linear_attn.out_proj` of the other 12 of layers
+32-46, `mlp.shared_expert.down_proj` of 31-35) and the routed `down_proj` stacks of layers 31-35: the windows over all
+98 stacks find exactly those five (3,396 requests, 8 min here). All 512 experts of layer 33 differ, as do the five
+sampled in each of the other four layers, so expect 21 + 2,560 linears requantised and no BF16 tensor copied. A
+one-layer run (urakozz's shard 56: layer 33 with its 512 experts, both repos over `hf:`) took 2 min 11 s and 3.2 GB
+RAM; the full run rewrites 17 of the 71 shards (24 GB new on disk) and downloads ~28 GB: heretic-2's dense and BF16
+tensors (11 GB) and the five stacks from each repo (8.4 GB each). Pass a local directory of Qwen's BF16 dense tensors
+as `--official` when there is one:
+
+```
+python3 tools/quantize/qwen4exp/heretic_export.py --base <Flash-Next int4 export> --out <new dir> \
+  --edited hf:trohrbaugh/Qwen3.8-Flash-Next-heretic-2@207cd22c347a81e8d60e2f536c955da885641afb \
+  --official hf:Qwen/Qwen3.8-Flash-Next@812d96e10a0dd82b69d749e68693698cf6c36daa \
+  --official-experts hf:Qwen/Qwen3.8-Flash-Next@812d96e10a0dd82b69d749e68693698cf6c36daa
 ```
 
 ## Qwen3.8-Flash-Next: our AutoRound export (`tools/quantize/quantize_qwen4exp.sh`)

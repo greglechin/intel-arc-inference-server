@@ -3,7 +3,7 @@
 """Put a BF16 weight edit into our int4 g64 export: a NEW export directory, the input untouched.
 
     heretic_export.py --base <int4 export> --edited <dir | hf:REPO@REV40> --official <dir | hf:REPO@REV40> --out <dir>
-                      [--expect-edited N]
+                      [--official-experts <dir | hf:REPO@REV40> | --keep-routed-experts] [--expect-edited N]
 
 The edit is published in BF16, while the engine takes every dense projection as int4 g64. Which tensors are looked at
 follows the base's config.json model_type:
@@ -11,15 +11,26 @@ follows the base's config.json model_type:
   qwen4_moe (Qwen4-35B-A3B)       the three writer linears Heretic edits: `mlp.shared_expert.down_proj`,
                                   `linear_attn.out_proj`, `self_attn.o_proj` of the main model (80)
   qwen4_exp (Qwen3.8-Flash-Next)  every linear the base holds as int4 but the routed experts (300: QSA q/k/v/o, GDN
-                                  in_proj_qkv / in_proj_z / out_proj, shared expert gate / up / down), and every tensor
-                                  it keeps BF16 but the n-gram PLE table (1,129: norms, router, gates,
+                                  in_proj_qkv / in_proj_z / out_proj, shared expert gate / up / down), every tensor it
+                                  keeps BF16 but the n-gram PLE table (1,129: norms, router, gates,
                                   hyper-connections, indexer, conv1d, A_log, dt_bias, in_proj_a / b, embedding,
-                                  lm_head, vision, PLE projections, the MTP layer's); routed experts and the n-gram
-                                  table are never read
+                                  lm_head, vision, PLE projections, the MTP layer's), and the routed experts' gate /
+                                  up / down linears (512 a layer, 48 layers and the MTP layer's: 75,264), read from the
+                                  stacked BF16 `mlp.experts.gate_up_proj` [E, 2I, H] (gate_proj rows 0..I, up_proj
+                                  I..2I) and `mlp.experts.down_proj` [E, H, I]; the n-gram table is never read
 
 Each is read from `--edited` and from `--official` (the weights the base export was quantised from); a linear whose
 bytes differ is requantised from the edited weights, a BF16 tensor whose bytes differ is copied as it is (it must be
 BF16 of the base's shape, and the base's copy must be the official's bytes), the others stay as the base has them.
+
+The official routed experts come from `--official-experts` when given (a vLLM int4 checkpoint holds Qwen's exact BF16
+dense tensors but its routed experts as int4 g128, so it can be `--official` but not this). When either source is
+hf:, each stack (2.5 or 5 GB) is first compared in 16 windows of 32 KiB, window i in expert (2i+1)E/32 at (2i+1)/32 of
+its length (both halves of gate_up_proj), and read in full only when a window differs: an edit confined to experts and
+rows that no window touches is MISSED on an hf: source (heretic-2 changes all 512 experts of layer 33's stack);
+local directories are compared in full. A full read takes 8 experts a request, 8 requests in flight.
+`--keep-routed-experts` does not read them and keeps the base's, for an edit that leaves them alone given in a form
+without the stacks (Swift 1.5's routed experts are Qwen's bytes).
 
 Each edited linear is rounded to nearest (q = clamp(rint(w / s) + 8, 0, 15)) twice: on the BASE's own scales (the
 signed f16 scales AutoRound tuned) and on the engine's RTN scales (f16(2 amax / 15), loader::rtn_int4_g64); each group
@@ -36,17 +47,21 @@ kept = <dequant(new) - dequant(base), edit> / |edit|^2 and the error |dequant(ne
   base's 0.1045-0.1665, 0.0007 or more below it on every tensor, 3.5-10% of the groups on the RTN scale, 4-11% of the
   integers changed. The 8.5-step rule kept 94.4-100.4% with the error up to 0.0015 above the base's; RTN alone keeps
   96-102% but its error is on average 0.010 above the base's. A rank-1 change of 15% of |W| added to the same Swift
-  weights keeps 97.6-98.8%, error below the base's on all 30.
+  weights keeps 97.6-98.8%, error below the base's on all 30. trohrbaugh's heretic-2 of Qwen3.8-Flash-Next, layer 33:
+  its 512 routed down_proj (3.1-5.4% of |W|) keep 97.1-98.8% (mean 98.0%) at error 0.0937-0.1065 against the base's
+  0.0968-0.1114, below it on all 512, 13-19% of the groups on the RTN scale; its out_proj and shared expert down_proj
+  keep 98.2% and 98.1% at 0.1018 and 0.1009 (base 0.1039, 0.1054).
 
 A share kept near 1 means the edit is carried in expectation: below a step, the rounding of each weight moves with it.
 
 Refused (exit 1, nothing written): a base that is not AutoRound int4 g64 symmetric in the GPTQ packing with qzeros
 0x77777777, no g_idx and f16 scales, or of another model_type; a candidate missing from either source, not BF16 or of
-another shape than the base's; a base whose dequantised linear is not within 0.3 of the official weight (another
-model, not another rounding: the exports' own error is 0.10-0.17), or whose BF16 tensor is not the official's bytes;
-an edited linear more than 1.0 of |W| from the official one (another model: another layer's weights in place measure
-1.29-1.62, the real edits 0.002-0.37); an edit that changes none of the tensors looked at, or not `--expect-edited` of
-them; a requantised linear that keeps under 90% of its edit.
+another shape than the base's (a routed-expert stack is checked in both sources before any tensor is read); a base
+whose dequantised linear is not within 0.3 of the official weight (another model, not another rounding: the exports'
+own error is 0.10-0.17), or whose BF16 tensor is not the official's bytes; an edited linear more than 1.0 of |W| from
+the official one (another model: another layer's weights in place measure 1.29-1.62, the real edits 0.002-0.37); an
+edit that changes none of the tensors looked at, or not `--expect-edited` of them; a requantised linear that keeps
+under 90% of its edit.
 
 The tokenizer, chat template and sampling defaults stay the base's: the edit's tokenizer.json, tokenizer_config.json,
 chat_template.jinja and generation_config.json are compared with the base's (parsed, for JSON) and the result is
@@ -62,13 +77,18 @@ inputs, the method, the counts per family, the small-file comparison and the sha
 """
 import argparse
 import collections
+import concurrent.futures
 import hashlib
+import http.client
 import json
+import math
 import os
 import re
 import shutil
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import torch
@@ -78,6 +98,10 @@ from safetensors.torch import save_file
 WRITERS = re.compile(r"^model\.language_model\.layers\.\d+\.(mlp\.shared_expert\.down_proj|linear_attn\.out_proj"
                      r"|self_attn\.o_proj)$")
 ROUTED = re.compile(r"\.mlp\.experts\.\d+\.")
+EXPERT = re.compile(r"^(.+\.mlp\.experts)\.(\d+)\.gate_proj\.qweight$")
+WINDOWS, WINDOW = 16, 1 << 15   # per routed-expert stack on an hf: source: 16 x 32 KiB from each of the two sources
+SLAB = 8                        # experts a read of a routed-expert stack (26 MB of down_proj, 52 MB of gate_up_proj)
+THREADS = 8                     # reads in flight
 PLE_TABLE = ".ple_embedding.ngram_embedding."
 MODELS = {"qwen4_moe": "Qwen4-35B-A3B", "qwen4_exp": "Qwen3.8-Flash-Next"}
 SMALL = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json")
@@ -104,7 +128,39 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-class DirSource:
+class Ranged:
+    """Byte-range access to a source's safetensors files through its read(file, start, end) and weight map `files`
+    (None: one model.safetensors); the routed experts are read this way, a slab of experts at a time."""
+
+    def header(self, file):
+        if file not in self.headers:
+            n = int.from_bytes(self.read(file, 0, 8), "little")
+            self.headers[file] = (n, json.loads(self.read(file, 8, 8 + n)))
+        return self.headers[file]
+
+    def where(self, name):
+        """(file, offset of the tensor's data in it, its header entry) or None."""
+        file = "model.safetensors" if self.files is None else self.files.get(name)
+        if file is None:
+            return None
+        n, head = self.header(file)
+        if name not in head:
+            return None
+        return file, 8 + n + head[name]["data_offsets"][0], head[name]
+
+    def window(self, name, start, end):
+        file, at, _ = self.where(name)
+        return self.read(file, at + start, at + end)
+
+    def experts(self, name, lo, hi):
+        """Experts lo..hi of a stacked BF16 [E, ...] tensor, and the file they came from."""
+        file, at, e = self.where(name)
+        per = math.prod(e["shape"][1:]) * 2
+        raw = self.read(file, at + lo * per, at + hi * per)
+        return torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(hi - lo, *e["shape"][1:]), file
+
+
+class DirSource(Ranged):
     """BF16 tensors of a safetensors directory (index or one file)."""
 
     def __init__(self, path):
@@ -117,6 +173,12 @@ class DirSource:
             with safe_open(os.path.join(path, "model.safetensors"), "pt") as f:
                 self.files = {n: "model.safetensors" for n in f.keys()}
         self.label = path
+        self.headers = {}
+
+    def read(self, file, start, end):
+        with open(os.path.join(self.path, file), "rb") as f:
+            f.seek(start)
+            return f.read(end - start)
 
     def get(self, name):
         """(tensor, where it came from) or None."""
@@ -134,53 +196,67 @@ class DirSource:
             return f.read()
 
 
-class HfSource:
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class HfSource(Ranged):
     """BF16 tensors of a Hugging Face repo at a full revision, by HTTP range reads of the safetensors files."""
 
     def __init__(self, repo, rev):
         self.repo, self.rev = repo, rev
         self.label = f"hf:{repo}@{rev}"
-        self.headers = {}
+        self.headers, self.urls = {}, {}
         try:
             self.files = json.loads(self.read("model.safetensors.index.json", 0, None))["weight_map"]
         except OSError:
             self.files = None   # one model.safetensors
 
-    def read(self, file, start, end):
+    def resolve(self, file):
+        """The file's download URL: the redirect Hugging Face answers with, taken once a file, so the range reads go
+        to it and not each through the resolve endpoint (which answers 429 to a burst of about a thousand)."""
         url = f"https://huggingface.co/{self.repo}/resolve/{self.rev}/{file}"
-        req = urllib.request.Request(url, headers={} if end is None and start == 0 else
-                                     {"Range": f"bytes={start}-{end - 1}"})
-        for attempt in range(3):
-            try:
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    return r.read()
-            except OSError:
-                if attempt == 2:
-                    raise
+        try:
+            urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url, method="HEAD"), timeout=120)
+            self.urls[file] = url
+        except urllib.error.HTTPError as e:
+            if e.code not in (301, 302, 303, 307, 308):
+                raise
+            self.urls[file] = urllib.parse.urljoin(url, e.headers["Location"])
+        return self.urls[file]
 
-    def header(self, file):
-        if file not in self.headers:
-            n = int.from_bytes(self.read(file, 0, 8), "little")
-            self.headers[file] = (n, json.loads(self.read(file, 8, 8 + n)))
-        return self.headers[file]
+    def read(self, file, start, end):
+        for attempt in range(8):
+            try:
+                req = urllib.request.Request(self.urls.get(file) or self.resolve(file),
+                                             headers={} if end is None else {"Range": f"bytes={start}-{end - 1}"})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    data = r.read()
+                if end is None or len(data) == end - start:
+                    return data
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 410) and file in self.urls:   # the signed download URL expired: resolve again
+                    del self.urls[file]
+                elif e.code not in (429, 500, 502, 503, 504):
+                    raise
+            except (OSError, http.client.HTTPException):   # a dropped connection, a short read
+                pass
+            if attempt == 7:
+                raise OSError(f"{self.label}: {file} bytes {start}-{end} not read in 8 attempts")
+            time.sleep(min(60, 2 ** attempt))
 
     def get(self, name):
-        if self.files is None:
-            file = "model.safetensors"
-        elif name in self.files:
-            file = self.files[name]
-        else:
+        got = self.where(name)
+        if got is None:
             return None
-        n, head = self.header(file)
-        if name not in head:
-            return None
-        e = head[name]
-        a, b = e["data_offsets"]
-        raw = self.read(file, 8 + n + a, 8 + n + b)
+        file, at, e = got
         if e["dtype"] != "BF16":
             raise SystemExit(f"{self.label}: {name} is {e['dtype']}, not BF16")
+        a, b = e["data_offsets"]
+        raw = self.read(file, at, at + b - a)
         t = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(e["shape"])
-        return t, {"file": file, "start": 8 + n + a, "end": 8 + n + b}
+        return t, {"file": file, "start": at, "end": at + b - a}
 
     def small(self, file):
         try:
@@ -262,8 +338,8 @@ def check_base(base, wm):
 
 def candidates(base, wm, model):
     """(the int4 linears an edit is requantised into, the BF16 tensors an edit is copied into). Qwen4-35B-A3B: the
-    three writer families. Qwen3.8-Flash-Next: every int4 linear but the routed experts, every BF16 tensor but the
-    n-gram PLE table; neither of those is read."""
+    three writer families. Qwen3.8-Flash-Next: every int4 linear but the routed experts (carried from their stacks,
+    routed_stacks), every BF16 tensor but the n-gram PLE table (never read)."""
     linears = sorted(n[:-len(".qweight")] for n in wm if n.endswith(".qweight"))
     if model == "qwen4_moe":
         return [p for p in linears if WRITERS.match(p)], []
@@ -277,6 +353,99 @@ def candidates(base, wm, model):
 
 def family(name):
     return re.sub(r"\.\d+\.", ".N.", name)
+
+
+def routed_stacks(base, wm):
+    """{stacked BF16 name: (its shape, [(the expert's linear, first row, end row) in each expert's slice])} for every
+    layer whose routed experts the base holds as int4 linears, the MTP layer's too: `X.gate_up_proj` [E, 2I, H] holds
+    gate_proj in rows 0..I and up_proj in rows I..2I (urakozz's gate_proj is 0.10 from rows 0..640 of Qwen's, 1.40
+    from rows 640..1280), `X.down_proj` is [E, H, I]."""
+    count = collections.Counter(m.group(1) for m in map(EXPERT.match, wm) if m)
+    stacks = {}
+    for x, experts in sorted(count.items()):
+        with safe_open(os.path.join(base, wm[x + ".0.gate_proj.qweight"]), "pt") as f:
+            h8, i = f.get_slice(x + ".0.gate_proj.qweight").get_shape()
+        stacks[x + ".gate_up_proj"] = ([experts, 2 * i, h8 * 8], [("gate_proj", 0, i), ("up_proj", i, 2 * i)])
+        stacks[x + ".down_proj"] = ([experts, h8 * 8, i], [("down_proj", 0, h8 * 8)])
+    return stacks
+
+
+def sample_windows(shape):
+    """(start, end) byte ranges of a stacked BF16 [E, ...] tensor: window i of WINDOWS lies in expert (2i+1)E/2W,
+    (2i+1)/2W of the way into it, so the windows spread over the experts and over the rows of each (both halves of
+    gate_up_proj)."""
+    per = math.prod(shape[1:]) * 2
+    out = []
+    for i in range(WINDOWS):
+        start = (2 * i + 1) * shape[0] // (2 * WINDOWS) * per + (2 * i + 1) * per // (2 * WINDOWS)
+        out.append((start, min(start + WINDOW, (start // per + 1) * per)))
+    return out
+
+
+def pipelined(fn, jobs):
+    """fn(job) for each job in order, THREADS of them in flight and no more waiting: reads over a slow link overlap
+    without a whole routed-expert stack held at once."""
+    with concurrent.futures.ThreadPoolExecutor(THREADS) as ex:
+        pending = collections.deque()
+        for job in jobs:
+            pending.append(ex.submit(fn, job))
+            if len(pending) == THREADS:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
+def carry(base, wm, p, we, wo, sources, at, new):
+    """The edited weight `we` of the base's int4 linear p requantised into `new` (shard -> {name: tensor}): its record,
+    or None when `we` is the official `wo` (`sources`: the edited and the official source, `at`: where each weight came
+    from). Refused: a base linear not in the int4 g64 form or not made from `wo`, an edit too far from `wo` to be one,
+    a result that keeps too little of it."""
+    edited, official = sources
+    qw, sc, qz = (_read(base, wm, p + s) for s in (".qweight", ".scales", ".qzeros"))
+    k, n = qw.shape[0] * 8, qw.shape[1]
+    if qw.dtype != torch.int32 or sc.dtype != torch.float16 or tuple(sc.shape) != (k // 64, n) \
+            or qz.dtype != torch.int32 or not bool((qz == QZ).all()):
+        raise SystemExit(f"{base}: {p} is not int4 g64 (I32 qweight [K/8, N], F16 scales [K/64, N], qzeros "
+                         f"0x77777777)")
+    for src, w in ((edited, we), (official, wo)):
+        if w.dtype != torch.bfloat16 or tuple(w.shape) != (n, k) or not torch.isfinite(w.float()).all():
+            raise SystemExit(f"{src.label}: {p}.weight is {w.dtype} {list(w.shape)} (finite: "
+                             f"{bool(torch.isfinite(w.float()).all())}), the base has [{n}, {k}] BF16")
+    if not torch.isfinite(sc.float()).all():
+        raise SystemExit(f"{base}: {p}.scales has a non-finite scale")
+    s_base = sc.float().t().contiguous()
+    q_base = unpack(qw)
+    deq_base = dequant(q_base, s_base)
+    wof = wo.float()
+    err_base = ((deq_base - wof).norm() / wof.norm()).item()
+    if err_base > BASE_ERR_MAX:
+        raise SystemExit(f"{base}: {p} is {err_base:.3f} from {official.label}'s weight (at most "
+                         f"{BASE_ERR_MAX}): the base was not made from it")
+    if torch.equal(we.view(torch.int16), wo.view(torch.int16)):
+        return None
+    delta = we.float() - wof
+    edit = (delta.norm() / wof.norm()).item()
+    if edit > EDIT_MAX:
+        raise SystemExit(f"{p}: {edited.label}'s weight is {edit:.3f} of |W| from {official.label}'s (at most "
+                         f"{EDIT_MAX}): it is not an edit of that model")
+    q, s, fresh = requantise(we, s_base)
+    deq = dequant(q, s)
+    kept = ((deq - deq_base) * delta).sum().item() / (delta * delta).sum().item()
+    if kept < KEPT_MIN:
+        raise SystemExit(f"{p}: the requantised linear keeps {kept:.3f} of the edit (at least {KEPT_MIN})")
+    qweight, scales = pack(q), s.to(torch.float16).t().contiguous()
+    new.setdefault(wm[p + ".qweight"], {})[p + ".qweight"] = qweight
+    new[wm[p + ".qweight"]][p + ".scales"] = scales
+    return {
+        "name": p, "shape": [n, k], "edit_over_weight": edit,
+        "edit_kept": kept, "error_base_vs_official": err_base,
+        "error_new_vs_edited": ((deq - we.float()).norm() / we.float().norm()).item(),
+        "groups_with_rtn_scale": fresh,
+        "edited": {"sha256": sha256_bytes(tensor_bytes(we)), **at[0]},
+        "official": {"sha256": sha256_bytes(tensor_bytes(wo)), **at[1]},
+        "base_qweight_sha256": sha256_bytes(tensor_bytes(qw)), "base_scales_sha256": sha256_bytes(tensor_bytes(sc)),
+        "qweight_sha256": sha256_bytes(tensor_bytes(qweight)), "scales_sha256": sha256_bytes(tensor_bytes(scales)),
+    }
 
 
 def link_tree(src, dst, skip):
@@ -317,9 +486,14 @@ def main(argv=None):
     ap.add_argument("--base", required=True, help="the int4 g64 export (not modified)")
     ap.add_argument("--edited", required=True, help="BF16 tensors of the edit: a safetensors dir or hf:REPO@REV40")
     ap.add_argument("--official", required=True, help="BF16 tensors the base was quantised from: dir or hf:REPO@REV40")
+    ap.add_argument("--official-experts", help="Flash-Next: the official routed experts as stacked BF16 tensors, when "
+                                               "--official holds them in another form (default: --official)")
+    ap.add_argument("--keep-routed-experts", action="store_true",
+                    help="Flash-Next: do not read the routed experts, keep the base's (an edit that leaves them alone)")
     ap.add_argument("--out", required=True, help="the new export directory (must not exist)")
     ap.add_argument("--expect-edited", type=int,
-                    help="refuse unless exactly this many tensors differ (requantised linears + copied BF16 tensors)")
+                    help="refuse unless exactly this many tensors differ (requantised linears, routed experts' "
+                         "included, + copied BF16 tensors)")
     a = ap.parse_args(argv)
     if os.path.lexists(a.out):
         raise SystemExit(f"{a.out} exists; the output is a new directory")
@@ -329,9 +503,19 @@ def main(argv=None):
         wm = json.load(f)["weight_map"]
     model = check_base(a.base, wm)
     edited, official = open_source(a.edited), open_source(a.official)
+    official_experts = open_source(a.official_experts) if a.official_experts else official
     prefixes, bf16 = candidates(a.base, wm, model)
     if not prefixes:
         raise SystemExit(f"{a.base}: none of the {MODELS[model]} linears an edit is carried into is int4 here")
+    stacks = routed_stacks(a.base, wm) if model == "qwen4_exp" and not a.keep_routed_experts else {}
+    for name, (shape, _) in stacks.items():
+        for src in (edited, official_experts):
+            got = src.where(name)
+            if got is None or got[2]["dtype"] != "BF16" or got[2]["shape"] != shape:
+                have = "missing" if got is None else f"{got[2]['dtype']} {got[2]['shape']}"
+                raise SystemExit(f"{src.label}: {name} is {have}; the routed experts are read as one stacked BF16 "
+                                 f"{shape} a layer (--official-experts names another source of the official ones, "
+                                 f"--keep-routed-experts keeps the base's for an edit that leaves them alone)")
 
     new = {}        # shard -> {tensor name: tensor}
     records = []
@@ -341,53 +525,12 @@ def main(argv=None):
             if g is None:
                 raise SystemExit(f"{src.label}: no {p}.weight")
         (we, we_at), (wo, wo_at) = got
-        qw, sc, qz = (_read(a.base, wm, p + s) for s in (".qweight", ".scales", ".qzeros"))
-        k, n = qw.shape[0] * 8, qw.shape[1]
-        if qw.dtype != torch.int32 or sc.dtype != torch.float16 or tuple(sc.shape) != (k // 64, n) \
-                or qz.dtype != torch.int32 or not bool((qz == QZ).all()):
-            raise SystemExit(f"{a.base}: {p} is not int4 g64 (I32 qweight [K/8, N], F16 scales [K/64, N], qzeros "
-                             f"0x77777777)")
-        for src, w in ((edited, we), (official, wo)):
-            if w.dtype != torch.bfloat16 or tuple(w.shape) != (n, k) or not torch.isfinite(w.float()).all():
-                raise SystemExit(f"{src.label}: {p}.weight is {w.dtype} {list(w.shape)} (finite: "
-                                 f"{bool(torch.isfinite(w.float()).all())}), the base has [{n}, {k}] BF16")
-        if not torch.isfinite(sc.float()).all():
-            raise SystemExit(f"{a.base}: {p}.scales has a non-finite scale")
-        s_base = sc.float().t().contiguous()
-        q_base = unpack(qw)
-        deq_base = dequant(q_base, s_base)
-        wof = wo.float()
-        err_base = ((deq_base - wof).norm() / wof.norm()).item()
-        if err_base > BASE_ERR_MAX:
-            raise SystemExit(f"{a.base}: {p} is {err_base:.3f} from {official.label}'s weight (at most "
-                             f"{BASE_ERR_MAX}): the base was not made from it")
-        if torch.equal(we.view(torch.int16), wo.view(torch.int16)):
+        rec = carry(a.base, wm, p, we, wo, (edited, official), (we_at, wo_at), new)
+        if rec is None:
             continue
-        delta = we.float() - wof
-        edit = (delta.norm() / wof.norm()).item()
-        if edit > EDIT_MAX:
-            raise SystemExit(f"{p}: {edited.label}'s weight is {edit:.3f} of |W| from {official.label}'s (at most "
-                             f"{EDIT_MAX}): it is not an edit of that model")
-        q, s, fresh = requantise(we, s_base)
-        deq = dequant(q, s)
-        kept = ((deq - deq_base) * delta).sum().item() / (delta * delta).sum().item()
-        if kept < KEPT_MIN:
-            raise SystemExit(f"{p}: the requantised linear keeps {kept:.3f} of the edit (at least {KEPT_MIN})")
-        qweight, scales = pack(q), s.to(torch.float16).t().contiguous()
-        new.setdefault(wm[p + ".qweight"], {})[p + ".qweight"] = qweight
-        new[wm[p + ".qweight"]][p + ".scales"] = scales
-        records.append({
-            "name": p, "shape": [n, k], "edit_over_weight": edit,
-            "edit_kept": kept, "error_base_vs_official": err_base,
-            "error_new_vs_edited": ((deq - we.float()).norm() / we.float().norm()).item(),
-            "groups_with_rtn_scale": fresh,
-            "edited": {"sha256": sha256_bytes(tensor_bytes(we)), **we_at},
-            "official": {"sha256": sha256_bytes(tensor_bytes(wo)), **wo_at},
-            "base_qweight_sha256": sha256_bytes(tensor_bytes(qw)), "base_scales_sha256": sha256_bytes(tensor_bytes(sc)),
-            "qweight_sha256": sha256_bytes(tensor_bytes(qweight)), "scales_sha256": sha256_bytes(tensor_bytes(scales)),
-        })
-        print(f"  {p}: edit {records[-1]['edit_over_weight']:.3f} of |W|, kept {kept:.4f}, RTN scales {fresh:.3f}",
-              flush=True)
+        records.append(rec)
+        print(f"  {p}: edit {rec['edit_over_weight']:.3f} of |W|, kept {rec['edit_kept']:.4f}, RTN scales "
+              f"{rec['groups_with_rtn_scale']:.3f}", flush=True)
     copied = []
     for name in bf16:
         got = [src.get(name) for src in (edited, official)]
@@ -414,13 +557,50 @@ def main(argv=None):
             "official": {"sha256": sha256_bytes(tensor_bytes(wo)), **wo_at},
         })
         print(f"  {name}: BF16, edit {copied[-1]['edit_over_weight']:.3f} of |W|, copied", flush=True)
-    changed = len(records) + len(copied)
+
+    # Routed experts: on an hf: source each stack is compared in windows and read in full only where one differs (an
+    # edit confined to experts and rows no window touches is missed there); local directories are compared in full.
+    routed, full = [], []
+    sampled = isinstance(edited, HfSource) or isinstance(official_experts, HfSource)
+    if stacks and sampled:
+        jobs = [(name, *w) for name, (shape, _) in stacks.items() for w in sample_windows(shape)]
+        same = pipelined(lambda j: edited.window(*j) == official_experts.window(*j), jobs)
+        full = sorted({j[0] for j, s in zip(jobs, same) if not s})
+        print(f"  routed experts: {len(full)} of the {len(stacks)} stacks differ in a window, read in full",
+              flush=True)
+    elif stacks:
+        full = sorted(stacks)
+    for name in full:
+        shape, parts = stacks[name]
+        x = name.rsplit(".", 1)[0]
+        slabs = range(0, shape[0], SLAB)
+        done = []
+        for lo, ((te, fe), (to, fo)) in zip(slabs, pipelined(
+                lambda lo: [s.experts(name, lo, min(lo + SLAB, shape[0])) for s in (edited, official_experts)], slabs)):
+            for i in range(te.shape[0]):
+                for part, r0, r1 in parts:
+                    we, wo = te[i, r0:r1], to[i, r0:r1]
+                    if torch.equal(we.view(torch.int16), wo.view(torch.int16)):
+                        continue
+                    at = [{"file": f, "tensor": name, "expert": lo + i, "rows": [r0, r1]} for f in (fe, fo)]
+                    done.append(carry(a.base, wm, f"{x}.{lo + i}.{part}", we, wo, (edited, official_experts), at, new))
+        routed += done
+        if done:
+            span = {k: (min(r[k] for r in done), max(r[k] for r in done))
+                    for k in ("edit_over_weight", "edit_kept", "groups_with_rtn_scale")}
+            print(f"  {name}: {len(done)} expert linears, edit {span['edit_over_weight'][0]:.3f}-"
+                  f"{span['edit_over_weight'][1]:.3f} of |W|, kept {span['edit_kept'][0]:.4f}-"
+                  f"{span['edit_kept'][1]:.4f}, RTN scales {span['groups_with_rtn_scale'][0]:.3f}-"
+                  f"{span['groups_with_rtn_scale'][1]:.3f}", flush=True)
+    changed = len(records) + len(routed) + len(copied)
     if not changed or (a.expect_edited is not None and changed != a.expect_edited):
-        raise SystemExit(f"the edit changes {len(records)} of the {len(prefixes)} int4 linears and {len(copied)} of "
-                         f"the {len(bf16)} BF16 tensors looked at"
+        raise SystemExit(f"the edit changes {len(records)} of the {len(prefixes)} int4 linears"
+                         + (f", {len(routed)} routed-expert linears in the {len(full)} of {len(stacks)} stacks "
+                            f"read in full" if stacks else "")
+                         + f" and {len(copied)} of the {len(bf16)} BF16 tensors looked at"
                          + (f", {a.expect_edited} expected" if a.expect_edited is not None else ""))
     families = {kind: dict(sorted(collections.Counter(family(r["name"]) for r in recs).items()))
-                for kind, recs in (("requantised", records), ("copied", copied))}
+                for kind, recs in (("requantised", records + routed), ("copied", copied))}
     for kind, counts in families.items():
         for fam, count in counts.items():
             print(f"  {kind} {count:3d} x {fam}")
@@ -465,12 +645,18 @@ def main(argv=None):
         "model": MODELS[model], "linears": len(prefixes), "edited_linears": len(records), "bf16_tensors": len(bf16),
         "copied_bf16_tensors": len(copied), "families": families, "small_files": small, "files_rewritten": files,
         "files_linked": links,
-        "tensors": records, "tensors_copied": copied,
+        "routed_experts": None if model != "qwen4_exp" else
+        "kept, not read (--keep-routed-experts)" if not stacks else {
+            "official": official_experts.label, "stacks": len(stacks), "edited_linears": len(routed),
+            "compared": f"{WINDOWS} windows of {WINDOW} bytes a stack, read in full where one differs" if sampled
+            else "in full", "stacks_read_in_full": full},
+        "tensors": records, "tensors_routed": routed, "tensors_copied": copied,
     }
     with open(os.path.join(a.out, "heretic_export.json"), "w", encoding="utf-8") as f:
         json.dump(prov, f, indent=1)
-    print(f"heretic_export: {len(records)} of {len(prefixes)} int4 linears requantised, {len(copied)} of {len(bf16)} "
-          f"BF16 tensors copied, in {len(files)} shards; "
+    print(f"heretic_export: {len(records)} of {len(prefixes)} int4 linears requantised, "
+          + (f"{len(routed)} routed-expert linears, " if stacks else "")
+          + f"{len(copied)} of {len(bf16)} BF16 tensors copied, in {len(files)} shards; "
           f"{links['hardlinked']} files hardlinked, {links['copied']} copied, {links['symlinks']} symlinks; "
           f"{a.out}/heretic_export.json")
 
