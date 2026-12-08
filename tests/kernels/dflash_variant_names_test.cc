@@ -111,6 +111,13 @@ int main(int argc, char** argv) {
   for (const auto& v : kd::flash_next_draft_variants(true, true)) all.insert(v);
   for (const auto& v : kd::qwen4_moe_draft_variants()) all.insert(v);
   for (const auto& v : kd::qwen4_moe_seqs_variants()) all.insert(v);   // its batched draft (several requests)
+  // the head split by the cards' vocabulary halves under tp (Flash-Next's and Qwen4-35B-A3B's drafters): each half's
+  // rerank and the merge of the two halves' lists
+  for (unsigned H : {kd::kFlashNext.H, kd::kQwen4Moe.H})
+    for (unsigned rank : {0u, 1u})
+      all.insert(kd::rerank_half_variant(rank ? kd::kFlashNext.used - kd::kTpVocabHalf : kd::kTpVocabHalf,
+                                         rank * kd::kTpVocabHalf, kd::kQwen4MoeCandidates, H));
+  all.insert(kd::rerank_merge_variant());
   for (bool int4 : {false, true})
     for (const auto& v : kd::inkling_dflash2_variants(int4)) all.insert(v);
   for (const auto& v : kd::inkling_dflash2_seqs_variants()) all.insert(v);

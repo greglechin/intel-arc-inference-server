@@ -20,21 +20,24 @@ Join us on the [OpenArc Discord](https://discord.gg/dNWkGB9fvJ)!
 
 ## Performance
 
-Tokens a second. Decode is served and measured with [BetterBench](https://github.com/GGZ14/BetterBench), its standard
-profile (sampled: temperature 0.7, top-p 0.95, top-k 20; thinking off) and one request: **BetterBench** is its weighted
-score over its categories (code 0.3, reasoning 0.2, prose 0.15, json 0.15, file edits 0.1, summaries 0.1), **code**
-and **prose** its own categories. Rows with several requests give the total over all of them, sent together.
-**Prefill** is the prompt pass alone (`b70-decode --bench`; rows with several requests: that many 4k prompts sent
-together to the server). All 8 categories, greedy, more context lengths and first-token times:
-[docs/benchmarks.md](docs/benchmarks.md).
+Tokens a second. Decode is served and measured with [BetterBench](https://github.com/GGZ14/BetterBench) (its standard
+profile, thinking off): **BetterBench** is its weighted score over its categories, the other columns its categories.
+Rows with several requests give the total over all of them, sent together. **Prefill** is the prompt pass alone
+(`b70-decode --bench`; rows with several requests: that many 4k prompts sent together to the server). More context
+lengths and first-token times: [docs/benchmarks.md](docs/benchmarks.md).
 
 ### Qwen4
 
-| model | setup | prefill | BetterBench | code | prose |
+| model | setup | prefill | BetterBench | code | file edits | json | reasoning | summaries | prose | chat | math |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B | one card, DFlash 2 | 10,235 (4k, int8) | 283 | 325 | 285 | 423 | 211 | 262 | 165 | 274 | 379 |
+| Qwen4-35B-A3B | two cards `tp`, DFlash 2 | 11,443 (4k, int8) | 278 | 326 | 275 | 413 | 208 | 252 | 162 | 262 | 360 |
+| Qwen4-35B-A3B | two cards `pp`, DFlash 2 | 10,090 (4k, int8) | 284 | 323 | 291 | 442 | 210 | 245 | 164 | 275 | 377 |
+
+Several requests:
+
+| model | setup | prefill | total | code | prose |
 |---|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B | one card, DFlash 2 | 10,235 (4k, int8) | 283 | 325 | 165 |
-| Qwen4-35B-A3B | two cards `tp`, DFlash 2 | 11,443 (4k, int8) | 278 | 326 | 162 |
-| Qwen4-35B-A3B | two cards `pp`, DFlash 2 | 10,090 (4k, int8) | 284 | 323 | 164 |
 | Qwen4-35B-A3B | two cards `replica`, 2 requests, DFlash 2 | 16,773 (4k) | 449 | 606 | 317 |
 | Qwen4-35B-A3B | two cards `replica`, 8 requests, DFlash 2 | 13,457 (4k) | 598 | 835 | 448 |
 | Qwen4-35B-A3B | two cards `tp`, 4 requests, DFlash 2 | 9,389 (4k) | 295 | 396 | 195 |
