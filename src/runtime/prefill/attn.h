@@ -85,7 +85,7 @@ void set_flash_split_for_test(FlashSplit m);
 uint32_t flash_split_span(const model::ModelDesc& d, uint32_t pos, uint32_t C);
 inline uint32_t flash_split_count(uint32_t pos, uint32_t span) { return span ? (pos + span - 1) / span : 1; }
 // int8 KV: a split chunk of few rows reads the int8 rows in place (no kv8_widen launch); a larger one
-// widens and runs the raw split.
+// widens and runs the raw split, and so does one that reads its own rows (kv8_own_rows, attn_chunk_kv8).
 bool kv8_split_in_place(const model::ModelDesc& d, uint32_t pos, uint32_t C);
 
 // (1) q/k RMSNorm, partial RoPE, and the chunk's K/V written into the cache at
@@ -138,9 +138,9 @@ void require_kv8_path(PrefillBackend backend);
 bool kv8_int8_scores(const model::ModelDesc& d, PrefillBackend b, uint32_t pos, uint32_t C);
 // l0-int8 over the int8 cache: whether the chunk at `pos` reads its own rows as bf16 (kv8.cl KV8_OWN) - a
 // split chunk on a tensor-parallel card's 12 / 2, the one bf16-score chunk the int8 linears feed (a whole chunk scores
-// by int8, kv8_int8_scores; one card and pp run a split chunk's layer on the l0 walk, dense_mlp_backend). The writer
-// then also stores the chunk's rotated K / V rows as bf16 into the widened scratch at their positions and
-// attn_chunk_kv8 reads them from there, older rows from the int8 cache: both ask this with the same backend, pos and C.
+// by int8, kv8_int8_scores; a split chunk alone runs its layer on the l0 walk, dense_mlp_backend, so this is a split
+// run in a pass of more rows). The writer then also stores the chunk's rotated K / V rows as bf16 into the widened
+// scratch at their positions and attn_chunk_kv8 reads them from there, older rows from the int8 cache: both ask this with the same backend, pos and C.
 bool kv8_own_rows(const model::ModelDesc& d, PrefillBackend b, uint32_t pos, uint32_t C);
 // `int8_q` (kv8_int8_scores): q into pf_q as int8 [C][q-heads][256], its fp32 scales after the chunk cap's rows.
 // `own` (kv8_own_rows): also the chunk's K / V rows as bf16 into the widened scratch (unpaged).

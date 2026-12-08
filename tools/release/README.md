@@ -4,14 +4,14 @@ An inference engine for Intel Arc Pro B70 graphics cards, as a plain tarball - n
 and run `bin/b70-serve` (an OpenAI-compatible server) or `bin/b70-decode` (a single-model benchmark) directly.
 
 ```sh
-tar -xzf intel-inference-server-1.5.4-linux-x86_64.tar.gz
-cd intel-inference-server-1.5.4
+tar -xzf intel-inference-server-1.6.0-linux-x86_64.tar.gz
+cd intel-inference-server-1.6.0
 ```
 
 ## What is inside
 
 ```
-intel-inference-server-1.5.4/
+intel-inference-server-1.6.0/
 ├── bin/
 │   ├── b70-serve     # the server: OpenAI-compatible API on port 8000
 │   └── b70-decode    # decode-step benchmark for one checkpoint

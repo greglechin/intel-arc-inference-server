@@ -290,7 +290,7 @@ void walk_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMo
     // The MLP half (mlp_body has why its normed rows go to `mixer_out`).
     pf_res_norm(cx, kc, s, mix_fold ? 0u : 1u, at_const(small.norms, s.desc().small_layout().norms_off_post),
                 s.partials.ptr(), s.resid.ptr(), s.mixer_out.ptr(), C);   // stride hidden
-    // a short chunk's MLP on the bf16 walk (one card and the pipeline stages; the tp card keeps h8).
+    // a short chunk's MLP on the bf16 walk (step_tp_unit binds it the same way).
     const PrefillBackend mlp_b = dense_mlp_backend(backend, C);
     folded = l + 1 < w.last && resid_in_gemm(d, LinearId::Down, mlp_b);
     mlp_body(cx, kc, s, m, l, C, mlp_b, q, nullptr, folded ? s.resid.as<uint16_t>() : nullptr);
@@ -470,8 +470,10 @@ void step_tp_unit(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedM
   }
   pf_norm_finish(cx, kc, s, norm_w, io.resid, normed, C);
   profile_wait(cx, Phase::kNorm);
+  // a short chunk's unit on the bf16 walk, as walk_layers binds it
+  const PrefillBackend unit_b = dense_mlp_backend(backend, C);
   if (!mixer) {
-    mlp_body(cx, kc, s, m, l, C, backend, q, io.own);
+    mlp_body(cx, kc, s, m, l, C, unit_b, q, io.own);
     return;
   }
   // The layer's GDN / FA ordinal: its state slice.
@@ -482,7 +484,7 @@ void step_tp_unit(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedM
   std::vector<WalkRun> wr;
   wr.reserve(runs.size());
   for (const PassRun& r : runs) wr.push_back(walk_run(r, gdn_state_mem, conv_ring_mem));
-  mixer_body(cx, kc, s, m, wr, C, L, small, kv_k_mem, kv_v_mem, kv, backend, q, gdn, fa, false, io.own);
+  mixer_body(cx, kc, s, m, wr, C, L, small, kv_k_mem, kv_v_mem, kv, unit_b, q, gdn, fa, false, io.own);
 }
 
 void tp_pack(Context& cx, KernelCache& kc, PrefillScratch& s, const float* own, uint16_t* out, uint32_t C) {

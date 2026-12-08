@@ -66,6 +66,7 @@
 #include "model/dflash.h"
 #include "model/qwen4exp.h"
 #include "runtime/vram_bars.h"
+#include "runtime/prefill/gemm_l0.h"
 #include "runtime/prefill/profile.h"
 #include "runtime/prefill_backend.h"
 #include "runtime/qwen4exp/qwen4exp_engine.h"
@@ -259,7 +260,7 @@ struct Settled {
                                                        // none: every expert resident (or B70_Q4_RESIDENT's, the loader)
   std::optional<runtime::qwen4exp::ExpertTier> tier1;  // --parallel tp: card 1's (`tier` is card 0's)
   uint32_t pf_rows = runtime::qwen4exp::kPfC;          // the prefill scratch's chunk rows (runtime::qwen4exp::pf_chunk_choice)
-  std::array<size_t, runtime::kPpDevices> mixer_slab_bytes{};
+  std::array<size_t, runtime::kPpDevices> mixer_slab_bytes{}, hc_slab_bytes{};
   bool ple_ssd = false;                                // --n-gram-location resolved: the q rows read from the SSD
 };
 
@@ -359,8 +360,15 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     s.mixer_slab_bytes = rq::reserve_mixer_slabs(s.desc, placement, pl, dev, a.reserve);
     for (const rq::DevicePlan& dp : pl)
       if (s.mixer_slab_bytes[dp.device])
-        std::print(stderr, "card {:d}: resident bf16 mixer slabs {:.3f} GB at context {:d}\n",
-                   dp.device, s.mixer_slab_bytes[dp.device] / 1e9, s.max_len);
+        std::print(stderr, "card {:d}: resident {} mixer slabs {:.3f} GB at context {:d}\n",
+                   dp.device, s.desc.pf_int8 ? "int8" : "bf16", s.mixer_slab_bytes[dp.device] / 1e9, s.max_len);
+    s.hc_slab_bytes = rq::reserve_hc_slabs(s.desc, placement, pl, dev, a.reserve);
+    for (const rq::DevicePlan& dp : pl)
+      if (const size_t bytes = s.hc_slab_bytes[dp.device]) {
+        const size_t bf16 = rq::hc_slab_plan(s.desc, dp.first, dp.end, false).bytes;
+        std::print(stderr, "card {:d}: resident {} hyper-connection slabs {:.3f} GB at context {:d}\n",
+                   dp.device, bytes > bf16 ? "bf16 and int8" : "bf16", bytes / 1e9, s.max_len);
+      }
   };
   if (a.pipe.tp()) {   // every layer's half on each card, the embedding in host RAM (both cards read it)
     s.desc = a.layers ? rq::truncated(full, a.layers) : full;
@@ -738,6 +746,7 @@ int run_decode(DecodeArgs a) {
                                  nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
   }();
   model.mixer_slab_bytes = s.mixer_slab_bytes;
+  model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   if (model.desc.layers < model.checkpoint_layers)
     std::print(stderr, "layers: {:d} of the checkpoint's {:d} (--layers: development mode; the final mixer reads layer "
@@ -764,6 +773,9 @@ int run_decode(DecodeArgs a) {
     for (const loader::Q4DevicePart& part : eng.model().parts)
       if (part.mixer_slab)
         launches -= runtime::qwen4exp::mixer_slab_plan(eng.model().desc, part.first, part.end).launches;
+    for (const loader::Q4DevicePart& part : eng.model().parts)
+      if (part.hc_slab && chunk > runtime::prefill::kPfSmallMaxRows)
+        launches -= runtime::qwen4exp::hc_slab_plan(eng.model().desc, part.first, part.end).launches;
     std::print(stderr, "prefill: {} backend, chunk {:d}, flash attention, {:d} launches for a chunk of {:d} at "
                "pos 0 ({}; they depend on its dense / sparse rows) + {:d} for the head{}\n", a.pf_int8() ? "l0-int8" : "l0",
                chunk,
@@ -893,6 +905,7 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
                                  s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
   }();
   model.mixer_slab_bytes = s.mixer_slab_bytes;
+  model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   runtime::qwen4exp::Qwen4ExpTpEngine eng(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench

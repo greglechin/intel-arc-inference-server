@@ -175,6 +175,23 @@ if(B70_Q4EXP)
                    OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_gemm_T0_HCFIN_R SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 HC_FIN=2560 HC_SIG=1 RASTER=1 WG_M=128
                    OPTIONS -cl-intel-256-GRF-per-thread)
+  # Qwen4-35B-A3B's hyper-connection down at 128 rows a work-group (a 4096-row chunk's 256 columns: 32 work-groups, not
+  # 16) with the 16 inject columns past N in two more sub-groups (TAIL_ATOM 2, kernels::pf_gemm_tail_variant), and the
+  # form without them (the kernels test's --bench-hc only). Additive.
+  add_ocloc_kernel(pf_gemm_T0_R_M128_T2 SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1 WG_M=128 TAIL_ATOM=2
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+  add_ocloc_kernel(pf_gemm_T0_R_M128 SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1 WG_M=128
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+  # the hyper-connection's norm folded into the loads (NORM_A = the hidden width, _NA<hidden>): the down GEMM over H
+  # and the up-mix fin over H, both normalising as they load (the combine's _RS writes the row stats in xn's place)
+  foreach(D 2048 2560)
+    add_ocloc_kernel(pf_gemm_T0_R_M128_T2_NA${D} SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1 WG_M=128 TAIL_ATOM=2
+                     NORM_A=${D} OPTIONS -cl-intel-256-GRF-per-thread)
+    add_ocloc_kernel(pf_gemm_T0_R_NA${D} SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1 NORM_A=${D}
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    add_ocloc_kernel(pf_gemm_T0_HCFIN_R_NA${D} SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 HC_FIN=${D} HC_SIG=1 RASTER=1
+                     WG_M=128 NORM_A=${D} OPTIONS -cl-intel-256-GRF-per-thread)
+  endforeach()
 endif()
 
 # pf_gemm for a short chunk (pf_gemm_small.cl), bit-identical to the two above:
@@ -338,10 +355,24 @@ endforeach()
 # byte are the 256 x 128 tile's): 4k gate||up + down walk 853 -> 731 ms in probe_prefill_split.
 add_ocloc_kernel(pf_gemm_i8 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
+if(B70_Q4EXP)
+  foreach(HC_WIDTH 2048 2560)   # a shape set's own (src/kernels/CMakeLists.txt) is built there
+    if(NOT TARGET kernel_pf_gemm_i8_HCFIN_D${HC_WIDTH})
+      add_ocloc_kernel(pf_gemm_i8_HCFIN_D${HC_WIDTH} SOURCE ${PF_INT8_CL}
+                       DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 HC8_FIN=${HC_WIDTH}
+                       OPTIONS -cl-intel-256-GRF-per-thread)
+    endif()
+  endforeach()
+endif()
 add_ocloc_kernel(pf_gemm_i8_SILU SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 SILU_EPI=1 SILU_SIG=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # out_proj / o_proj / down folding their scaled sums into the bf16 residual in the store (RESID_EPI).
 add_ocloc_kernel(pf_gemm_i8_RES SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 RESID_EPI=1 I8_WIDE=1 I8_RASTER=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+# the kernels test's per-group form (qwen4exp_pf_kernels_test --bench-hc: the hyper-connection up linear in int8)
+add_ocloc_kernel(pf_gemm_i8_G SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 I8_GROUP=1 I8_WIDE=1 I8_RASTER=1
+                 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(pf_gemm_i8_GN SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 I8_GROUP=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
 # The qkv||z rows past 1024 as bf16 (B16_EPI, pf_gemm_T0_B16's contract): Qwen3.8's and Qwen3.8-Flash-Next's.
 add_ocloc_kernel(pf_gemm_i8_B16 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 B16_EPI=1 I8_WIDE=1 I8_RASTER=1
@@ -613,13 +644,10 @@ if(B70_TP)
                 DEFINES KV8_FLASH=1 KV8_RAW=1 KT=64 RPW=16 HPW=2 QREG=0 EXP2=1 KV8_PAIR=1 KV8_I8S=1 ${PF_TP_FA}
                 OPTIONS -cl-intel-256-GRF-per-thread)
     # the int8 pass's split chunk at the card's heads reads its own rows as bf16 (kv8.cl KV8_OWN): the
-    # writer's and the two split readers' twins (attn.h kv8_own_rows). Additive: the lines above keep their command
-    # lines.
+    # writer's and the raw split reader's twins (attn.h kv8_own_rows; the in-place reader spilled, attn_chunk_kv8).
+    # Additive: the lines above keep their command lines.
     b70_variant(tp NAME pf_attn_prep_kv8_own_Q12KV2 SOURCE ${KV8_CL}
                 DEFINES ${KV8_PREP_DEFINES} PF=1 KV8_OWN=1 ${PF_TP_FA})
-    b70_variant(tp NAME pf_flash_attn_kv8_split_own_Q12KV2 SOURCE ${KV8_CL}
-                DEFINES KV8_FLASH=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 KV8_OWN=1 ${PF_TP_FA}
-                OPTIONS -cl-intel-256-GRF-per-thread)
     b70_variant(tp NAME pf_flash_attn_kv8_raw_split_own_Q12KV2 SOURCE ${KV8_CL}
                 DEFINES KV8_FLASH=1 KV8_RAW=1 KV8_SPLIT=1 KT=64 RPW=8 HPW=6 QREG=0 EXP2=1 KV8_OWN=1 ${PF_TP_FA}
                 OPTIONS -cl-intel-256-GRF-per-thread)

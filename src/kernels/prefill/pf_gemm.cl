@@ -137,7 +137,7 @@
 // the residual 8 k-tiles ahead, or both reads before the first store, did not recover it); the slab walk's
 // 64-work-group launches end on the reads. pf_gemm_i8 (pf_int8.cl RESID_EPI) carries it.
 #define SG 16
-// WG_M 128 (the up-mix's _HCFIN builds): 16 sub-groups a work-group, so two work-groups share a core and one's
+// WG_M 128 (the up-mix's _HCFIN builds, the hyper-connection down's _M128): 16 sub-groups a work-group, so two work-groups share a core and one's
 // epilogue (the fin's four sigmoids an output) runs beside the other's DPAS; the same tiles a sub-group, the same chain.
 #ifndef WG_M
 #define WG_M 256
@@ -147,6 +147,19 @@
 #endif
 #define WG_N 256
 #define WG_K 32
+// TAIL_ATOM T (WG_M 128, the plain fp32 form): the last column block's work-groups also take the 16 columns
+// [N, N + 16) - a hyper-connection down's inject columns past its 256 down columns - in T more sub-groups, each 128 / T
+// of the tile's rows x the 16 columns, in the tile's k order and barriers. Every sum is the one the 16 columns get
+// inside a 256-column tile (a DPAS output row and column depend only on their own A row and B column). The caller's
+// ldb and ldc reach N + 16. Qwen4-35B-A3B's 4096 x 8192 x 256 on card 0 (qwen4exp_pf_kernels_test --bench-hc): 185 us
+// without the columns; T 1 314, T 2 192 (the build), T 4 194; one more DPAS a k half in each of the 16 sub-groups
+// instead spilled (256 GRF): 322.
+#ifndef TAIL_ATOM
+#define TAIL_ATOM 0
+#endif
+#if TAIL_ATOM && (WG_M != 128 || 4 % TAIL_ATOM != 0 || TRANSB || SILU_EPI || C_BF16 || HC_FIN || COL_SCALE)
+#error "pf_gemm: the tail atom is the plain fp32 form's at WG_M 128"
+#endif
 
 #if SILU_EPI
 // **Copied verbatim from pf_prep.cl**, which is the numerics contract: both
@@ -201,7 +214,51 @@ __kernel void pf_hc_sig_table(__global ushort* restrict sig) {
 #endif
 #endif
 
-__attribute__((reqd_work_group_size(2 * WG_M, 1, 1)))
+// NORM_A = the hidden width (a hyper-connection's down GEMM, the plain fp32 form; or with HC_FIN its up-mix fin): A
+// (or HC_FIN's xn) is H itself, bf16 [M][4][NORM_A], and each value is the grouped norm's xn as it is loaded -
+// rne(f32(h) x rs[m][s] x nw[s x NORM_A + k]), the combine's arithmetic in its order (q4_hc.cl _RS writes rs, the
+// row's rstd per stream, in place of xn) - so the combine writes no xn and nothing reads it: bitwise. `rs` fp32
+// [M][4] and `nw` fp32 [4 x NORM_A] are the last two arguments.
+#ifndef NORM_A
+#define NORM_A 0
+#endif
+#if NORM_A && (TRANSB || SILU_EPI || C_BF16 || COL_SCALE || NORM_A % WG_K != 0 || (HC_FIN && HC_FIN != NORM_A))
+#error "pf_gemm: the loaded norm is the hyper-connection down's or its fin's"
+#endif
+#if NORM_A
+#define NORM_ARGS , __global const float* restrict rs, __global const float* restrict nw
+#if !HC_FIN
+#include "bf16.h"
+#endif
+// The down GEMM normalises each A value once: per k-tile, main sub-group (sm, sn) reads rows 32 sm + 8 sn .. + 7 of the
+// tile (raw[c x 8 + r] = A[row r][k0 + 16 c + lane]), normalises them and stores them to SLM in three buffers
+// [buf][32-row stripe][k half c][8-row group g][lane][8 rows], a tile ahead of its DPAS; every sub-group (the tail
+// atom's too) feeds DPAS from its 32-row stripe in SLM (afrag[c x 32 + 8 g + i] = A[8 g + i][k0 + 16 c + lane]). The
+// in-register form - each sub-group normalising its own 32 x 32 afrag, the four column sub-groups and the tail atom
+// redoing a stripe's - took the q4m down 185 -> 758 us; SLM with one buffer 394, three 361, the rstd and weights
+// loaded a tile ahead 285.
+// rv: lane l's row 8 g + l % 8 rstd at the k-tile's stream; w0 / w1 the norm weight at k0 + lane / k0 + 16 + lane
+inline void an_write(__local ushort* p, uint g, const ushort* raw, float rv, float w0, float w1) {
+  const uint l = get_sub_group_local_id();
+#pragma unroll
+  for (int c = 0; c < 2; ++c) {
+    ushort8 v;
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      v[r] = rne_bf16(bf16f(raw[c * 8 + r]) * intel_sub_group_shuffle(rv, (uint)r) * (c ? w1 : w0));
+    vstore8(v, 0, p + (((uint)c * 4u + g) * 16u + l) * 8u);
+  }
+}
+// DPAS's A operand for k half ks, rows 8 a .. 8 a + 7 of the stripe at p (afrag's (ks x 32 + 8 a) octet)
+inline short8 an_af(__local const ushort* p, int ks, int a) {
+  return as_short8(vload8(0, p + (((uint)ks * 4u + (uint)a) * 16u + get_sub_group_local_id()) * 8u));
+}
+#define AN_STRIPE (2 * 4 * 16 * 8)   /* ushorts a 32-row stripe */
+#else
+#define NORM_ARGS
+#endif
+
+__attribute__((reqd_work_group_size(2 * WG_M + SG * TAIL_ATOM, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_gemm(__global const ushort* restrict A_base,
                       __global const ushort* restrict B_base,
@@ -213,11 +270,11 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
                       ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict sig) {
 #elif HC_FIN && HC_SIG
                       ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict xn,
-                      __global const ushort* restrict sig) {
+                      __global const ushort* restrict sig NORM_ARGS) {
 #elif HC_FIN
-                      ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict xn) {
+                      ulong strideA, ulong strideB, ulong strideC, __global const ushort* restrict xn NORM_ARGS) {
 #else
-                      ulong strideA, ulong strideB, ulong strideC) {
+                      ulong strideA, ulong strideB, ulong strideC NORM_ARGS) {
 #endif
 #if RASTER
   // The work-group order with the N axis fastest: the dispatch walks group ids x-first, so
@@ -273,6 +330,71 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
   const int c_w = (int)(N * 4u), c_h = (int)M, c_p = (int)(ldc * 4u);
 #endif
   const uint num_k_tiles = K / WG_K;
+#if NORM_A && !HC_FIN
+  __local ushort an[3 * (WG_M / 32) * AN_STRIPE];
+#define AN_AT(t, stripe) (an + ((t) % 3u) * (WG_M / 32) * AN_STRIPE + (stripe) * AN_STRIPE)
+#endif
+#if TAIL_ATOM
+  if (s >= 2u * WG_M / SG) {   // a tail sub-group: 32-row blocks j0 .. j0 + TJ - 1
+#define TJ (4 / TAIL_ATOM)
+    const uint j0 = (s - 2u * WG_M / SG) * TJ;
+    const bool tail = n0 + WG_N == N;   // uniform
+    const int bt_w = (int)((N + 16u) * 2u), ct_w = (int)((N + 16u) * 4u);
+    float8 at[TJ][4];   // rows m0 + 32 (j0 + j) + 8 a
+#pragma unroll
+    for (int j = 0; j < TJ; ++j)
+#pragma unroll
+      for (int a = 0; a < 4; ++a) at[j][a] = (float8)(0.0f);
+#if NORM_A
+    barrier(CLK_LOCAL_MEM_FENCE);   // the main sub-groups' normalised tile 0 is in SLM
+#endif
+    for (uint t = 0; t < num_k_tiles; ++t) {
+      const uint k0 = t * WG_K;
+      intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
+      if (tail) {
+        uint bt[16];   // 32 k x the 16 columns, VNNI as bfrag
+        intel_sub_group_2d_block_read_transform_16b_32r16x1c((__global void*)B, bt_w, b_h, b_p,
+                                                             (int2)((int)N, (int)k0), bt);
+        if (t + 2 < num_k_tiles && j0 == 0)
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void*)B, bt_w, b_h, b_p,
+                                                          (int2)((int)N, (int)((t + 2) * WG_K) + 8 * i));
+#pragma unroll
+        for (int j = 0; j < TJ; ++j) {
+#if NORM_A
+          __local const ushort* restrict ap = AN_AT(t, j0 + (uint)j);
+#define AF_(ks, a) an_af(ap, ks, a)
+#else
+          ushort afrag[64];
+          intel_sub_group_2d_block_read_16b_32r16x2c((__global void*)A, a_w, a_h, a_p,
+                                                     (int2)((int)k0, (int)(m0 + 32u * (j0 + (uint)j))), afrag);
+#define AF_(ks, a) as_short8(vload8(0, afrag + (uint)((ks) * 32 + 8 * (a))))
+#endif
+#pragma unroll
+          for (int ks = 0; ks < 2; ++ks) {
+            const int8 bv = as_int8(vload8(0, bt + (uint)(8 * ks)));
+#pragma unroll
+            for (int a = 0; a < 4; ++a)
+              at[j][a] = intel_sub_group_bf16_bf16_matrix_mad_k16(AF_(ks, a), bv, at[j][a]);
+#undef AF_
+          }
+        }
+      }
+      intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tail)
+#pragma unroll
+      for (int j = 0; j < TJ; ++j)
+#pragma unroll
+        for (int a = 0; a < 4; ++a)
+          intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)C, ct_w, c_h, c_p,
+                                                     (int2)((int)N, (int)(m0 + 32u * (j0 + (uint)j) + 8u * (uint)a)),
+                                                     (__private uint*)&at[j][a]);
+    return;
+#undef TJ
+  }
+#endif
 
   float8 acc[4][4];
 #pragma unroll
@@ -303,14 +425,48 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
 #endif
   }
 
+#if NORM_A && !HC_FIN
+  const uint ar = m0 + 32u * sm + 8u * sn;   // this sub-group's 8 rows of the tile to normalise
+  const uint ln = get_sub_group_local_id();
+  ushort raw[16];
+  // tile 0 normalised before the loop, tile t + 1 in iteration t beside tile t's DPAS (three buffers: a buffer is
+  // rewritten only after a split barrier its last readers arrived at after reading it)
+  // the next tile's raw rows, rstd and weights are loaded an iteration ahead of their normalisation
+  const float* restrict rrow = rs + (size_t)(ar + (ln & 7u)) * 4u;
+  intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)A, a_w, a_h, a_p, (int2)(0, (int)ar), raw);
+  an_write(AN_AT(0u, sm), sn, raw, rrow[0], nw[ln], nw[16u + ln]);
+  float rvn = 0.0f, w0n = 0.0f, w1n = 0.0f;
+  if (num_k_tiles > 1) {
+    intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)A, a_w, a_h, a_p, (int2)(WG_K, (int)ar), raw);
+    rvn = rrow[WG_K / NORM_A];
+    w0n = nw[WG_K + ln];
+    w1n = nw[WG_K + 16u + ln];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#endif
   for (uint t = 0; t < num_k_tiles; ++t) {
     const uint k0 = t * WG_K;
+#if NORM_A && !HC_FIN
+    if (t + 1 < num_k_tiles) {
+      const uint k2 = k0 + 2u * WG_K;
+      an_write(AN_AT(t + 1u, sm), sn, raw, rvn, w0n, w1n);
+      if (t + 2 < num_k_tiles) {
+        intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)A, a_w, a_h, a_p, (int2)((int)k2, (int)ar), raw);
+        rvn = rrow[k2 / NORM_A];
+        w0n = nw[k2 + ln];
+        w1n = nw[k2 + 16u + ln];
+      }
+    }
+    intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
+    __local const ushort* restrict ap = AN_AT(t, sm);
+#else
     intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE);
 
     // A: 32 m x 32 k, one message. afrag[c*32 + r] = A[m0+32sm+r][k0+16c+lane].
     ushort afrag[64];
     intel_sub_group_2d_block_read_16b_32r16x2c((__global void*)A, a_w, a_h, a_p,
                                                (int2)((int)k0, (int)(m0 + 32u * sm)), afrag);
+#endif
 
 #if TRANSB
     // B: eight transposed dword loads, two per n-atom b. S0's build gate found
@@ -364,7 +520,11 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
       short8 af[4];
 #pragma unroll
       for (int a = 0; a < 4; ++a)
+#if NORM_A && !HC_FIN
+        af[a] = an_af(ap, ks, a);
+#else
         af[a] = as_short8(vload8(0, afrag + (uint)(ks * 32 + 8 * a)));
+#endif
 #pragma unroll
       for (int b = 0; b < 4; ++b) {
 #if TRANSB
@@ -453,6 +613,20 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
 #elif HC_FIN
   // epilogue: acc[a][b].sR is stream b of x column c0 + lane, row m0 + 32 sm + 8 a + R
   const uint c0 = (n0 + 64u * sn) >> 2;
+#if NORM_A   // xn carries H: stream b's norm weight at column c0 + lane
+  const uint ln = get_sub_group_local_id();
+  float wn[4];
+#pragma unroll
+  for (int b = 0; b < 4; ++b) wn[b] = nw[(uint)b * NORM_A + c0 + ln];
+  // lane l: row m0 + 32 sm + 8 a + l % 8's rstd at stream l / 8 (r01) and 2 + l / 8 (r23), all four a loaded at once
+  float r01[4], r23[4];
+#pragma unroll
+  for (int a = 0; a < 4; ++a) {
+    const size_t ri = (size_t)(m0 + 32u * sm + 8u * (uint)a + (ln & 7u)) * 4u + (ln >> 3);
+    r01[a] = rs[ri];
+    r23[a] = rs[ri + 2u];
+  }
+#endif
 #pragma unroll
   for (int a = 0; a < 4; ++a) {
     const int row = (int)(m0 + 32u * sm + 8u * (uint)a);
@@ -461,6 +635,14 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
     for (int b = 0; b < 4; ++b)
       intel_sub_group_2d_block_read_16b_8r16x1c((__global void*)xn, xn_w, c_h, xn_p,
                                                 (int2)((int)((uint)b * HC_FIN + c0), row), xv[b]);
+#if NORM_A
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+#pragma unroll
+      for (int r = 0; r < 8; ++r)
+        xv[b][r] = rne_bf16(bf16f(xv[b][r]) * intel_sub_group_shuffle(b < 2 ? r01[a] : r23[a], (uint)((b & 1) * 8 + r)) *
+                            wn[b]);
+#endif
     ushort ov[8];
 #pragma unroll
     for (int r = 0; r < 8; ++r) {

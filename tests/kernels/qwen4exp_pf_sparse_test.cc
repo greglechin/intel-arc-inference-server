@@ -6,12 +6,17 @@
 //   A   with --against <kernel dir>: every build BITWISE the same-named binary of that directory (another tree's).
 // --bench [--against <dir>]: one engine launch at 4k (2048 rows at pos 2051, ~2050 listed) of each build, lists of
 // 20 launches, a warm-up, then 3 rounds (interleaved with the other directory's binary when given); median us a launch.
+// --bench --lists <file> --pos <p>: the launch over a captured chunk's selection rows instead (4096 rows of
+// kListRow words, the chunk at position p; its rows from position 2051 on), random q and cache; also the bytes the
+// launch gathers, the distinct cache bytes it touches, and the binary's spill, private and local bytes and its
+// work-groups resident at once.
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -130,7 +135,8 @@ struct Case {
   std::vector<int8_t> k8, v8;  // its int8 rows (kv8::encode) and fp16 scales
   std::vector<uint16_t> ks, vs;
   std::vector<uint32_t> lists;
-  Case(uint32_t qh_, uint32_t kvh_, uint32_t pos_, uint32_t C_, uint32_t seed, bool own = false)
+  Case(uint32_t qh_, uint32_t kvh_, uint32_t pos_, uint32_t C_, uint32_t seed, bool own = false,
+       const std::vector<uint32_t>* given = nullptr)
       : qh(qh_), kvh(kvh_), pos(pos_), C(C_), depth(pos_ + C_),
         cache_rows((pos_ + C_ + kernels::kKvPage - 1) / kernels::kKvPage * kernels::kKvPage) {
     const std::vector<float> qf = rnd(size_t(C) * qh * HD, -2.f, 2.f, seed);
@@ -154,6 +160,10 @@ struct Case {
       }
       ks[r] = kv8::encode(xk, &k8[r * HD]);
       vs[r] = kv8::encode(xv, &v8[r * HD]);
+    }
+    if (given) {   // a captured chunk's rows [pos, pos + C)
+      lists = *given;
+      return;
     }
     lists.assign(size_t(C) * qk::kListRow, 0);
     std::mt19937 g(seed + 3);
@@ -281,11 +291,59 @@ void correctness(Dev& dv, const Form& f, const std::string& against) {
   }
 }
 
-void bench(Dev& dv, const Form& f, const std::string& against) {
-  const uint32_t wg = qk::kPfSparseWg, C = 2048;
+// a captured chunk's selection rows from position 2051 on (the chunk of 4096 rows at position pos)
+struct Captured {
+  uint32_t pos = 0, C = 0;
+  std::vector<uint32_t> lists;
+};
+Captured load_lists(const std::string& file, uint32_t chunk_pos) {
+  std::ifstream in(file, std::ios::binary);
+  std::vector<uint32_t> all(size_t(4096) * qk::kListRow);
+  in.read(reinterpret_cast<char*>(all.data()), std::streamsize(all.size() * 4));
+  if (!in) {
+    std::printf("FAIL %s: not 4096 rows of %u words\n", file.c_str(), qk::kListRow);
+    std::exit(1);
+  }
+  Captured cap;
+  const uint32_t first = chunk_pos >= 2051 ? 0 : 2051 - chunk_pos;
+  cap.pos = chunk_pos + first;
+  cap.C = 4096 - first;
+  cap.lists.assign(all.begin() + std::ptrdiff_t(first) * qk::kListRow, all.end());
+  return cap;
+}
+// the launch's gathered bytes (every listed entry's K and V rows, each kv head) and the distinct cache bytes it touches
+void report_bytes(const Case& c, bool kv8, double us) {
+  const double row = double(HD) * (kv8 ? 1 : 2) + (kv8 ? 2 : 0);   // a cache row of one kv head (+ its fp16 scale)
+  double listed = 0;
+  std::vector<uint8_t> seen(c.cache_rows, 0);
+  for (uint32_t m = 0; m < c.C; ++m) {
+    const uint32_t* l = &c.lists[size_t(m) * qk::kListRow];
+    listed += l[qk::kCountWord];
+    for (uint32_t i = 0; i < l[qk::kCountWord]; ++i) seen[l[i]] = 1;
+  }
+  double distinct = 0;
+  for (uint8_t x : seen) distinct += x;
+  const double gathered = listed * 2 * row * c.kvh, touched = distinct * 2 * row * c.kvh;
+  std::printf("  bytes: %.2f GB gathered (%.0f GB/s), %.1f MB distinct (%.1f GB/s; %.1f entries a row)\n",
+              gathered * 1e-9, gathered / us * 1e-3, touched * 1e-6, touched / us * 1e-3, listed / c.C);
+}
+void report_props(l0::Kernel& k, uint32_t groups) {
+  ze_kernel_properties_t pr{};
+  pr.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+  zeKernelGetProperties(k.handle(), &pr);
+  uint32_t resident = 0;
+  zeKernelSuggestMaxCooperativeGroupCount(k.handle(), &resident);
+  std::printf("  binary: spill %u B, private %u B, local %u B; %u work-groups resident at once (%.1f waves of %u)\n",
+              pr.spillMemSize, pr.privateMemSize, pr.localMemSize, resident, resident ? double(groups) / resident : 0.0,
+              groups);
+}
+
+void bench(Dev& dv, const Form& f, const std::string& against, const Captured* cap) {
+  const uint32_t wg = qk::kPfSparseWg, C = cap ? cap->C : 2048;
   const std::array<uint32_t, 3> g{C, f.kvh, 1};
   for (const bool own : {false, true}) {
-    const Case c(f.qh, f.kvh, 2051, C, 31, own);
+    if (cap && own) break;
+    const Case c = cap ? Case(f.qh, f.kvh, cap->pos, C, 31, false, &cap->lists) : Case(f.qh, f.kvh, 2051, C, 31, own);
     for (const char* kind : kKinds) {
       const std::string v = "q4_pf_sparse_attn_" + f.tag + kind;
       if (!exists(kernels::path(v))) continue;
@@ -295,13 +353,17 @@ void bench(Dev& dv, const Form& f, const std::string& against) {
                                                  : std::vector<const l0::Mem*>{};
       l0::Module mm(dv.ctx, kernels::path(v));
       l0::Kernel k = bound(mm, wg, b.ptrs(), C, sc);
-      const char* sel = own ? "own selection a row" : "one selection";
+      const char* sel = cap ? "captured selections" : own ? "own selection a row" : "one selection";
       if (!other) {
         timed(dv, k, g, 20);
         std::vector<double> t;
         for (int r = 0; r < 3; ++r) t.push_back(timed(dv, k, g, 20));
         std::sort(t.begin(), t.end());
-        std::printf("bench %s: %u rows at pos 2051 (~2050 listed, %s): %.1f us\n", v.c_str(), C, sel, t[1]);
+        std::printf("bench %s: %u rows at pos %u (~2050 listed, %s): %.1f us\n", v.c_str(), C, c.pos, sel, t[1]);
+        if (cap) {
+          report_bytes(c, kv8, t[1]);
+          report_props(k, g[0] * g[1]);
+        }
         continue;
       }
       const std::array<uint32_t, 3> ga{C, f.kvh, 1};
@@ -316,8 +378,12 @@ void bench(Dev& dv, const Form& f, const std::string& against) {
       }
       std::sort(ta.begin(), ta.end());
       std::sort(tb.begin(), tb.end());
-      std::printf("bench %s: %u rows at pos 2051 (~2050 listed, %s): against %.1f us, this build %.1f us (%.3fx)\n",
-                  v.c_str(), C, sel, ta[1], tb[1], tb[1] / ta[1]);
+      std::printf("bench %s: %u rows at pos %u (~2050 listed, %s): against %.1f us, this build %.1f us (%.3fx)\n",
+                  v.c_str(), C, c.pos, sel, ta[1], tb[1], tb[1] / ta[1]);
+      if (cap) {
+        report_bytes(c, kv8, tb[1]);
+        report_props(k, g[0] * g[1]);
+      }
     }
   }
 }
@@ -330,12 +396,17 @@ int main(int argc, char** argv) {
     return 77;
   }
   bool do_bench = false;
-  std::string against;
+  std::string against, lists_file;
+  uint32_t chunk_pos = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--bench") do_bench = true;
     else if (a == "--against" && i + 1 < argc) against = argv[++i];
+    else if (a == "--lists" && i + 1 < argc) lists_file = argv[++i];
+    else if (a == "--pos" && i + 1 < argc) chunk_pos = uint32_t(std::stoul(argv[++i]));
   }
+  Captured cap;
+  if (!lists_file.empty()) cap = load_lists(lists_file, chunk_pos);
   std::vector<Form> forms;
   for (const qk::Q4Shapes* sh : {&qk::kFlashNext, &qk::kQwen4Moe}) {
     forms.push_back({"Q" + std::to_string(sh->q_heads) + "KV" + std::to_string(sh->kv_heads), sh->q_heads, sh->kv_heads});
@@ -350,7 +421,7 @@ int main(int argc, char** argv) {
       continue;
     }
     ++ran;
-    if (do_bench) bench(dv, f, against);
+    if (do_bench) bench(dv, f, against, lists_file.empty() ? nullptr : &cap);
     else correctness(dv, f, against);
   }
   if (ran == 0) {

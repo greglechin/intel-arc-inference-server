@@ -33,6 +33,8 @@ int b70_tok_encode_ends(const b70_tok* t, const char* text, size_t len,
                         uint32_t** out_ids, uint32_t** out_ends, size_t* out_n);
 // The longest added token's bytes.
 uint32_t b70_tok_longest_added(const b70_tok* t);
+// Encode every text on one thread from here on (a long text is otherwise encoded in pieces on several, to the same ids).
+void b70_tok_serial(b70_tok* t);
 int b70_tok_decode(const b70_tok* t, const uint32_t* ids, size_t n,
                    int skip_special, char** out_utf8, size_t* out_len);
 

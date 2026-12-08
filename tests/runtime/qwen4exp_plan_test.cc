@@ -1243,11 +1243,36 @@ int main(int argc, char** argv) {
                   CHECK_EQ(fit[dev].prefill_scratch - before[dev].prefill_scratch, slab_bytes[dev]);
                   CHECK_EQ(fit[dev].kv, before[dev].kv);
                   CHECK_EQ(fit[dev].weights, before[dev].weights);
-                  if (pf_int8) CHECK_EQ(slab_bytes[dev], size_t(0));
+                  const auto card = mode == 2 ? model::q4_tp_card(d, dev) : d;
+                  const size_t want = rq::mixer_slab_plan(card, fit[dev].first, fit[dev].end).bytes;
+                  CHECK(slab_bytes[dev] == 0 || slab_bytes[dev] == want);
                 }
-                if (n == 1 && mode == 0 && !pf_int8 && L == 65536) {
-                  CHECK_EQ(slab_bytes[0], size_t(2558525440));
+                if (n == 1 && mode == 0 && L == 65536) {
+                  std::printf("one card at 65536 (%s): mixer slabs %zu bytes\n", pf_int8 ? "l0-int8" : "l0", slab_bytes[0]);
+                  CHECK_EQ(slab_bytes[0], pf_int8 ? size_t(1279262720) : size_t(2558525440));
                 }
+                // the hyper-connection slabs after them: only where the plan leaves room, never moving the rest
+                const auto with_mixer = fit;
+                const auto hc_bytes = rq::reserve_hc_slabs(d, pl, fit, caps, kReserve);
+                CHECK(rq::fits(fit, caps, kReserve));
+                for (uint32_t dev = 0; dev < fit.size(); ++dev) {
+                  CHECK_EQ(fit[dev].prefill_scratch - with_mixer[dev].prefill_scratch, hc_bytes[dev]);
+                  CHECK_EQ(fit[dev].kv, with_mixer[dev].kv);
+                  const auto card = mode == 2 ? model::q4_tp_card(d, dev) : d;
+                  if (pf_int8) {
+                    namespace kq = kernels::qwen4exp;
+                    const auto variants = kq::pf_int8_variants(card);
+                    CHECK(std::find(variants.begin(), variants.end(), kq::pf_hcfin_i8_variant(card.hidden)) !=
+                          variants.end());
+                  }
+                  const size_t full = rq::hc_slab_plan(card, fit[dev].first, fit[dev].end).bytes;
+                  const size_t bf16 = rq::hc_slab_plan(card, fit[dev].first, fit[dev].end, false).bytes;
+                  const size_t base = with_mixer[dev].total() + kReserve;
+                  const size_t expected = base + full <= caps[dev] ? full : base + bf16 <= caps[dev] ? bf16 : 0;
+                  CHECK_EQ(hc_bytes[dev], expected);
+                }
+                if (n == 1 && mode == 0 && L == 65536) std::printf("one card at 65536 (%s): hyper-connection slabs %zu bytes\n",
+                                                                   pf_int8 ? "l0-int8" : "l0", hc_bytes[0]);
                 ++cases;
               } catch (const std::exception& e) {
                 std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());

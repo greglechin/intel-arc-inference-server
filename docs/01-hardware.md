@@ -237,6 +237,7 @@ The likeliest cause is a hardware monitoring tool left open during that measurem
 | IGC (Intel Graphics Compiler, which turns OpenCL C into GPU code) | 2.42.6 |
 | compute runtime (`libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`) | 26.40.40196.15 |
 | Level Zero loader | 1.34 |
+| GuC firmware (`xe/bmg_guc_70.bin`) | 70.83.0 for two cards ([guc-firmware.md](guc-firmware.md)) |
 
 Kernel binaries cannot go stale silently. `cmake/ocloc_stamp.cmake` records `ocloc --version` and the real paths of
 the `libigc` / `libigdfcl` libraries the loader resolves, and rewrites a stamp file only when they change. Every

@@ -402,10 +402,15 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
 inline bool pf_fold_moe(const model::Qwen4ExpDesc& d, uint32_t l, uint32_t end) {
   return !d.dense() && l + 1 < end && l + 1 != d.ple_layer;
 }
-// The MoE block's gate||up reads its rows from x through row_tok (pf_moe_q4gemm _AIX), no gather: the bf16 pass at
+// The MoE block's gate||up reads its rows from x through row_tok (pf_moe_q4gemm _AIX), no gather: both prompt passes at
 // hidden 2048 (Qwen4-35B-A3B) and Flash-Next's 2560, from kQ4AixMinRows rows; a tensor-parallel card's halves are not
 // built.
 bool pf_moe_aix(const model::Qwen4ExpDesc& d, uint32_t C);
+// A tp card's int8 pass keeps the W4A8 gate||up (pf_moe_w4a8.cl) on chunks of up to kPfC rows: there the bf16 expert
+// GEMMs, faster alone (qwen4exp_pf_glue_test --q4m-w4a8, a tp card at 2048 rows 909 -> 682 us), lost in the walk
+// (Qwen4-35B-A3B tp, a 4096-id prompt in 2048-row chunks, two A/B pairs: 9928 -> 9752 and 10165 -> 9467 t/s), while
+// its 4096-row chunks won (32768 ids 12130 -> 12562 t/s). Two launches a MoE layer beside prefill_device_launches'.
+bool tp_pf_moe_w4a8(const model::Qwen4ExpDesc& card, uint32_t C);
 size_t prefill_chunk_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, uint32_t C,
                               bool injected = false, bool mtp = false, bool fold_moe = true);
 inline constexpr size_t kPrefillHeadLaunches = 6;
@@ -745,10 +750,22 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
 struct MixerSlabPlan {
   size_t bytes = 0, launches = 0;
 };
+// The four int4 mixer linears' slabs made at load, layers [first, end) of a device (Q4DevicePart::mixer_weights): bf16,
+// or under the int8 pass the rotated int8 columns pf_requant_rot writes; `launches` the slab launches a chunk no longer
+// appends.
 MixerSlabPlan mixer_slab_plan(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end);
 std::array<size_t, kPpDevices> reserve_mixer_slabs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
                                                  std::vector<DevicePlan>& plan,
                                                  const std::array<size_t, kPpDevices>& capacity, size_t reserve);
+// The hyper-connection slabs made at load, layers [first, end) of a device (the loader's Q4DevicePart::hc_slabs): each
+// layer block's down slab and up hi||lo slab in bf16; `launches` the slab launches a chunk walked past
+// prefill::kPfSmallMaxRows rows (or row-split) no longer appends. Without them every such chunk unpacks both from the
+// int8 form again (Qwen4-35B-A3B, 4096 rows: the down slab + down + act + up slab + up 705 -> 655 us a step; Flash-Next
+// 1051 -> 999). Reserved after the mixer slabs. The int8 pass can keep the up linear's column-scaled weights beside them.
+MixerSlabPlan hc_slab_plan(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end, bool requant = true);
+std::array<size_t, kPpDevices> reserve_hc_slabs(const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
+                                              std::vector<DevicePlan>& plan,
+                                              const std::array<size_t, kPpDevices>& capacity, size_t reserve);
 // Whether every device's plan + reserve fits its capacity.
 bool fits(const std::vector<DevicePlan>& p, const std::array<size_t, kPpDevices>& device_bytes, size_t reserve);
 // `--layers auto`: the largest N in [min_layers(d), d.layers] whose truncated model (layers [0, N), the final

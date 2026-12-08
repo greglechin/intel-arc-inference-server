@@ -134,6 +134,24 @@ int main() {
     CHECK(says([&] { (void)cli::check_hardware(gpus5, true); }, "ZE_AFFINITY_MASK"));
   }
 
+  // 8. GuC firmware: a pair whose cards report an interface older than 1.46.0 (GuC 70.83.0) warns per card with the
+  //    update doc; 1.46.0, an unread version (0) and one card warn nothing.
+  {
+    auto old = make_b70();
+    old.guc_version = (1u << 16) | (30u << 8) | 1u;   // GuC 70.58.0
+    auto ok = make_b70();
+    ok.guc_version = (1u << 16) | (46u << 8);       // GuC 70.83.0
+    const auto two_old = cli::guc_warnings(cli::check_hardware({old, old}, true));
+    CHECK_EQ(two_old.size(), 2u);
+    CHECK(two_old[1].find("card 1: GuC firmware older than 70.83.0 (submission interface 1.30.1") != std::string::npos);
+    CHECK(two_old[0].find("docs/guc-firmware.md") != std::string::npos);
+    CHECK_EQ(cli::guc_warnings(cli::check_hardware({ok, old}, true)).size(), 1u);
+    CHECK(cli::guc_warnings(cli::check_hardware({ok, ok}, true)).empty());
+    CHECK(cli::guc_warnings(cli::check_hardware({make_b70(), make_b70()}, true)).empty());
+    CHECK(cli::guc_warnings(cli::check_hardware({old}, true)).empty());
+    CHECK(cli::card_line(ok, 0).ends_with(", 32.5 GB, GuC interface 1.46.0"));
+  }
+
   std::printf("hardware_pair_test: all 3-card and 4-card pairing checks passed\n");
   return 0;
 }

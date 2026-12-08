@@ -180,7 +180,7 @@ void Qwen4ExpEngine::prepare_prefill() {
   }
   for (uint32_t i = 0; i < devices(); ++i) {
     Qwen4ExpPrefillState::Dev& D = *ps->dev[i];
-    prepare_mixer_slabs(stage_ctx(i), D.cx, D.kc, model_.parts[i], model_.mixer_slab_bytes[i]);
+    prepare_hc_slabs(stage_ctx(i), D.cx, D.kc, d, model_.parts[i], model_.hc_slab_bytes[i]);
     D.kc.silu_table(D.cx);   // the expert gate||up's SiLU table, written once outside any chunk
     if (devices() == 2) {
       const PfDevDeviceSizes ds = pf_dev_sizes(d, rows, false, true);
@@ -193,6 +193,7 @@ void Qwen4ExpEngine::prepare_prefill() {
       D.i8 = prepare_pf_int8(stage_ctx(i), D.cx, D.kc, model_.parts[i], d, rows);
       D.s.i8 = D.i8.get();
     }
+    prepare_mixer_slabs(stage_ctx(i), D.cx, D.kc, model_.parts[i], model_.mixer_slab_bytes[i], D.i8.get());
     D.ring = make_pf_ring(stage_ctx(i), model_.parts[i], d);
     if (!D.ring) continue;
     // a scratch wider than kPfC rows: first the far tails - each buffer past what a kPfCWide-row walk writes (a
@@ -283,7 +284,8 @@ void Qwen4ExpEngine::prepare_prefill() {
     // the device's own allocations beside the scratch (PfDevDeviceSizes: the pair's rows, the head's R rows).
     const size_t pair = D.H1 ? D.H1->size() + D.inj1->size() + D.y1->size() : 0;
     pf_dev_bytes_[i] = D.s.bytes() + link + gs::buffer_bytes<l0::Mem, PfDevDeviceSizes>(D) +
-                       (D.ring ? pf_ring_bytes(d, D.ring->buffer) : 0) + (D.i8 ? D.i8->bytes() : 0) + model_.mixer_slab_bytes[i];
+                       (D.ring ? pf_ring_bytes(d, D.ring->buffer) : 0) + (D.i8 ? D.i8->bytes() : 0) + model_.mixer_slab_bytes[i] +
+                       model_.hc_slab_bytes[i];
     pf_bytes_ += pf_dev_bytes_[i];
     contract_assert(ps->dev[i]->s.bytes() == prefill_sizes(d, max_len_, rows).total());   // prefill_sizes()'s scratch
     contract_assert(!ps->link[0] || link == pf_link_bytes(d, i, rows));                  // pf_link_bytes()'s link
@@ -501,16 +503,17 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     tail_at = chunks[j].pos;
   // a unit (one card: a chunk or a pass, below; two cards: pair p) and its snapshot points: the chunk inside it whose
   // start is the point (the unit's chunk count: its end), the shadow it is copied into and the copies.
-  // One card: a unit is a chunk, or (no drafter taps, no injected rows) two consecutive chunks whose rows fit the walk
+  // One card: a unit is a chunk, or (no injected rows) two consecutive chunks whose rows fit the walk
   // together - a prompt cut at a snapshot point below a chunk's width (a 4096-id prompt at the block end 2048, a 32k
   // prompt's last 4096 ids at 30720), run as ONE pass of two runs (prefill_pass): every linear and the MoE over both
   // runs' rows at once, each run's own state parts in order, the state at the point between them copied into its
   // shadow before the second run's part of each layer. Each run's rows are what the chunk alone leaves where both are
   // past prefill::kPfSmallMaxRows rows (the GEMM class of the chunk alone and of the pass): only then, so the served
   // outputs are those of the chunks. The 4096-id prompt of a benchy run: 555 ms of walk as two 2048-row chunks, 512 ms
-  // as one pass.
+  // as one pass. With the drafter each run taps its own rows (Q4PfRun::taps) and project_unit projects them chunk by
+  // chunk, as for a pair.
   const auto joins = [&](uint32_t j) {
-    return j + 1 < n && !drafter_ && !inj && chunks[j].C + chunks[j + 1].C <= wrows &&
+    return j + 1 < n && !inj && chunks[j].C + chunks[j + 1].C <= wrows &&
            std::min(chunks[j].C, chunks[j + 1].C) > prefill::kPfSmallMaxRows;
   };
   std::vector<uint32_t> u0;   // each unit's first chunk
@@ -675,7 +678,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
         if (h) std::memcpy(D.ids_at(k0) + row0, D.ids_at(k), size_t(chunks[j].C) * 4);
         ple_issue(j);
         pr[h] = {row0, chunks[j].pos, chunks[j].C, &stage_buffers(0), D.ctl_at(k), D.ids_at(k0) + row0,
-                 ple ? ple_chunks_[j % kPleSlots]->ptr() : nullptr, head ? &mp[k] : nullptr};
+                 ple ? ple_chunks_[j % kPleSlots]->ptr() : nullptr, head ? &mp[k] : nullptr,
+                 drafter_ ? &ctaps[j] : nullptr};
         row0 += chunks[j].C;
       }
       if (!P.pass_ctl[0])

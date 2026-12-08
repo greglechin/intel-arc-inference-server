@@ -1784,6 +1784,10 @@ if(B70_Q4EXP)
     add_ocloc_kernel(q4_hc_combine_norm_M${MM}_Y_MOE SOURCE ${Q4_CL}/q4_hc.cl
                      DEFINES ${CTRL_DEFINES} M=${MM} HC_SRC=2 HC_NORM=1 HC_MOE_K=10)
   endforeach()
+  add_ocloc_kernel(q4_hc_combine_norm_M4096_Y_MOE_RS SOURCE ${Q4_CL}/q4_hc.cl
+                   DEFINES ${CTRL_DEFINES} M=4096 HC_SRC=2 HC_NORM=1 HC_MOE_K=10 HC_RSTD=1)
+  add_ocloc_kernel(q4_hc_combine_norm_M4096_Y_RS SOURCE ${Q4_CL}/q4_hc.cl
+                   DEFINES ${CTRL_DEFINES} M=4096 HC_SRC=2 HC_NORM=1 HC_RSTD=1)
   # sources at M = 2048 (kernels::qwen4exp::kPfC)
   add_ocloc_kernel(q4_hc_combine_norm_M2048_E SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=2048 HC_SRC=0 HC_NORM=1)
   add_ocloc_kernel(q4_hc_combine_norm_M2048_S1 SOURCE ${Q4_CL}/q4_hc.cl
@@ -1800,7 +1804,7 @@ if(B70_Q4EXP)
   add_ocloc_kernel(q4_hc_slab_i8_N336 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} HC_SLAB_I8=336)
   # the up-mix on the matrix engine: q4_hc_up_act / q4_hc_up_slab_i8 / q4_hc_up_fin around the walk's pf_gemm
   foreach(MM 2048 4096 8192 16384)
-    add_ocloc_kernel(q4_hc_up_gemm_M${MM}_D512 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} UP_GEMM=512)
+    add_ocloc_kernel(q4_hc_up_gemm_M${MM}_D512 SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${MM} UP_GEMM=512 UP_ROW_I8=1)
   endforeach()
   # the prompt pass's select at 256 lanes a row (kernels::qwen4exp::kPfSelectWg; decode keeps 1024)
   add_ocloc_kernel(q4_qsa_M2048_T512_W256_PF SOURCE ${Q4_CL}/q4_qsa.cl
@@ -3974,6 +3978,27 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       q4_set_kernel(q4_hc_combine_norm_M${C}_Y${_h}_MOE SOURCE ${Q4_CL}/q4_hc.cl
                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=2 HC_NORM=1 HC_MOE_K=${K})
     endif()
+    # the combines writing the rows' rstd for the norm folded into the GEMMs' loads (_RS; where the down takes the
+    # tail form, kernels::qwen4exp::pf_hc_norm_load: a low rank of whole 256-column tiles)
+    math(EXPR _lt "${LOW} % 256")
+    if(_lt EQUAL 0 AND NOT _h STREQUAL "")
+      # the tail-form down and the two GEMMs over H (prefill/CMakeLists.txt)
+      foreach(n pf_gemm_T0_R_M128_T2 pf_gemm_T0_R_M128_T2_NA${HIDDEN} pf_gemm_T0_HCFIN_R_NA${HIDDEN})
+        q4_set_bind(${n})
+      endforeach()
+      if(E GREATER 0)
+        q4_set_kernel(q4_hc_combine_norm_M${C}_Y${_h}_MOE_RS SOURCE ${Q4_CL}/q4_hc.cl
+                      DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=2 HC_NORM=1 HC_MOE_K=${K} HC_RSTD=1)
+      endif()
+      foreach(f "E;HC_SRC=0" "S1;HC_SRC=1;SRC_S=1" "X;HC_SRC=3" "Y;HC_SRC=2")
+        list(POP_FRONT f _tag)
+        if(_tag STREQUAL "Y" AND NOT E GREATER 0)
+          continue()
+        endif()
+        q4_set_kernel(q4_hc_combine_norm_M${C}_${_tag}${_h}_RS SOURCE ${Q4_CL}/q4_hc.cl
+                      DEFINES ${CTRL_DEFINES} M=${C} ${_hd} ${f} HC_NORM=1 HC_RSTD=1)
+      endforeach()
+    endif()
     if(NOT _h STREQUAL "")
       q4_set_kernel(q4_hc_combine_norm_M${C}_E${_h} SOURCE ${Q4_CL}/q4_hc.cl
                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=0 HC_NORM=1)
@@ -4001,7 +4026,7 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
       # the head pass's up-mix (the _R form) and the chunk walk's on the matrix engine
       q4_set_kernel(q4_hc_up_mix_M${C}_I_D512_R4C64_Q8${_h} SOURCE ${Q4_CL}/q4_hc.cl
                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_DOWN=512 UP_INJECT=1 UP_ROWS=4 UP_COLS=64 UP_I8=1)
-      q4_set_kernel(q4_hc_up_gemm_M${C}_D512${_h} SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_GEMM=512)
+      q4_set_kernel(q4_hc_up_gemm_M${C}_D512${_h} SOURCE ${Q4_CL}/q4_hc.cl DEFINES ${CTRL_DEFINES} M=${C} ${_hd} UP_GEMM=512 UP_ROW_I8=1)
       q4_set_kernel(q4_mtp_M${C}_SINGLE_PF${_h} SOURCE ${Q4_CL}/q4_mtp.cl
                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} MTP_NORM_SINGLE=1 MTP_PF=1)
     endif()
@@ -4054,6 +4079,9 @@ function(add_q4_shape_set HIDDEN LOW QH KVH GK GV IDXH IDXD E K INTER PLEH PLED 
   foreach(n pf_quant_had_K${HIDDEN} pf_quant_had_K${_zn} pf_requant_rot_L0 pf_gemm_i8 pf_gemm_i8_B16)
     q4_set_bind(${n})
   endforeach()
+  # and the hyper-connection up's pf_gemm_i8 with the up-mix fin in its store (HC8_FIN) at the set's hidden
+  q4_set_kernel(pf_gemm_i8_HCFIN_D${HIDDEN} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/pf_int8.cl
+                DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 HC8_FIN=${HIDDEN} OPTIONS -cl-intel-256-GRF-per-thread)
   q4_set_kernel(q4_pf_sparse_attn_Q${QH}KV${KVH} SOURCE ${Q4_CL}/q4_pf_attn.cl
                 DEFINES KT=32 EAGER=0 ${Q4_LIST_DEFINES} ${_aq} OPTIONS -cl-intel-256-GRF-per-thread)
   # --kv-cache int8 (a MoE set): the prompt pass's writer (_KVO the head's kv heads, _I8S the int8 walk's int8 q), the
@@ -4435,8 +4463,10 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
     q4_tp_kernel(pf_moe_q4gemm_K${_i}_N${HIDDEN}${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_q4gemm.cl
                  DEFINES K=${_i} N=${HIDDEN} EXPERTS=${E} Q4_EXPERT_TABLE=${TB} ${Q4_PF_E1}
                  OPTIONS -cl-intel-256-GRF-per-thread)
+    # the inline SiLU, as one card's and Flash-Next's tp card: the walk passes no table (SILU_SIG's seventh argument
+    # unset read the table at address 0 and lost both cards)
     q4_tp_kernel(pf_moe_w4a8_K${HIDDEN}_N${_gu}${_t} SOURCE ${Q4_PF_REUSE}/pf_moe_w4a8.cl
-                 DEFINES K=${HIDDEN} N=${_gu} EXPERTS=${E} SILU_SIG=1 WGN=4 Q4_EXPERT_TABLE=${TB}
+                 DEFINES K=${HIDDEN} N=${_gu} EXPERTS=${E} WGN=4 Q4_EXPERT_TABLE=${TB}
                  OPTIONS -cl-intel-256-GRF-per-thread)
   endforeach()
   math(EXPR _pf_lanes "${E} / 2")
@@ -4456,6 +4486,14 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU)
                    DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_S=2 HC_NORM=1)
       q4_tp_kernel(q4_hc_combine_norm_M${C}_${tag}_NN${_h} SOURCE ${Q4_CL}/q4_hc.cl
                    DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_S=2 HC_NORM=0)
+      math(EXPR _lt "${LOW} % 256")
+      if(_lt EQUAL 0)   # the rows' rstd for the norm folded into the GEMMs' loads (kernels::qwen4exp::pf_hc_norm_load)
+        q4_tp_kernel(q4_hc_combine_norm_M${C}_${tag}${_h}_RS SOURCE ${Q4_CL}/q4_hc.cl
+                     DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_S=2 HC_NORM=1 HC_RSTD=1)
+        foreach(n pf_gemm_T0_R_M128_T2 pf_gemm_T0_R_M128_T2_NA${HIDDEN} pf_gemm_T0_HCFIN_R_NA${HIDDEN})
+          q4_tp_bind(${n})
+        endforeach()
+      endif()
       if(C EQUAL 4096)   # the kernels test's --bench-hc-norm twin
         q4_set_test_kernel(q4_hc_combine_norm_M${C}_${tag}${_h}_W256 SOURCE ${Q4_CL}/q4_hc.cl
                            DEFINES ${CTRL_DEFINES} M=${C} ${_hd} HC_SRC=${hs} SRC_S=2 HC_NORM=1 HC_SG=0)

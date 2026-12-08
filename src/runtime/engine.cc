@@ -1168,14 +1168,17 @@ void Engine::save_state(void* host) const {
   flush_projection();
   auto* h = static_cast<uint8_t*>(host);
   const Seq& s = seq();
-  // inside a mid-prompt hook with the MTP head the next chunk rewrites the state, the ring and hh row 0, so
-  // they are copied in the host layout into the sequence's verify slots (from state 1 on; a prefill keeps slot 0 live,
-  // mtp_normalise_live) and go to the host from there on the copy engine.
-  if (snap_async_ && mtp_) {
+  // inside a mid-prompt hook with the MTP head or a one-sequence drafter the next chunk rewrites the state, the ring
+  // and hh row 0 or the drafter's ring, so they are copied in the host layout into the sequence's verify slots (from
+  // state 1 on; a prefill keeps slot 0 live, mtp_normalise_live) and go to the host from there on the copy engine,
+  // beside the next chunk. Qwen3.8 + DFlash one card, 32k cold served: the synchronous copies cost ~100 ms to the
+  // first id (the cards wait for each hook's ~150 MB device-to-host copy).
+  if (snap_async_ && (mtp_ || (drafter_ && own_.df_slots && state_bytes() <= own_.df_slots->size()))) {
     const size_t gdn = persist_.gdn_state.size(), ring = persist_.conv_ring.size();
     imm_.copy(s.spec, live_gdn_slot(), gdn);
     imm_.copy(s.spec + gdn, s.ring, ring);
-    imm_.copy(s.spec + gdn + ring, s.hh, hid_bytes(*model_.desc));
+    if (mtp_) imm_.copy(s.spec + gdn + ring, s.hh, hid_bytes(*model_.desc));
+    if (drafter_) drafter_->save_ring(imm_, s.spec + gdn + ring);
     snap_copy(h, s.spec, state_bytes());
     return;
   }

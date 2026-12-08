@@ -139,6 +139,12 @@ inline uint n_rows(__global const uint* restrict ctrl) {
 #ifndef HC_SG
 #define HC_SG (M >= 2048)
 #endif
+#ifndef HC_RSTD
+#define HC_RSTD 0
+#endif
+#if HC_RSTD && (!HC_SG || !HC_NORM)
+#error "q4_hc_combine_norm _RS: the prompt pass's sub-group form with the norm"
+#endif
 #if HC_SG
 // HC_SG (the prompt pass's builds, M >= 2048): two sub-groups of 16 own the (stream, row), same grid (4, M) - sub-group
 // e the 256-lane form's lanes i = 128 e + 16 c + l (lane l, c < 8). A sub-group block read of 128 values at 256 j +
@@ -260,12 +266,19 @@ __kernel void q4_hc_combine_norm(__global const uint* restrict ctrl, __global us
   if (e == 0 && l == 0) rs[stream_slot] = 1.0f / sqrt(t / (float)HIDDEN + 1e-6f);
   barrier(CLK_LOCAL_MEM_FENCE);
   const float rstd = rs[stream_slot];
+#if HC_RSTD
+  // _RS: the row's rstd per stream, fp32 [M][4] in xn's place; the down GEMM and the up-mix's fin normalise H as they
+  // load it (pf_gemm.cl NORM_A), so xn is never written
+  if (e == 0 && l == 0) ((__global float*)xn)[(size_t)m * HC + s] = rstd;
+  (void)norm_w;
+#else
   __global const float* restrict w = norm_w + (size_t)s * HIDDEN;
   __global ushort* restrict o = xn + (size_t)m * HCN + (size_t)s * HIDDEN;
   for (uint j = 0; j < PER_LANE; ++j) {
     const uint k0 = 256u * j + 128u * e;
     intel_sub_group_block_write_us8(o + k0, rne8(bf16f8(hb[j]) * rstd * rd8f(w + k0)));
   }
+#endif
 #else
   (void)acc;
   (void)norm_w;
@@ -366,6 +379,60 @@ __kernel void q4_hc_up_act(__global const uint* restrict ctrl, __global const fl
   }
   if (lid < HC) inj[m * HC + lid] = hc_inj(down_f32[(size_t)m * UP_GEMM + LOW + lid]);
 }
+#if UP_ROW_I8
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void q4_hc_up_act_i8(__global const uint* restrict ctrl, __global const float* restrict down_f32,
+                              __global char* restrict a, __global float* restrict xs,
+                              __global float* restrict inj) {
+  const uint m = get_group_id(0), lid = get_local_id(0);
+  if (m >= n_rows(ctrl)) return;
+  const __global float* down = down_f32 + (size_t)m * UP_GEMM;
+  float v[LOW / 64];
+  float amax = 0.0f;
+#pragma unroll
+  for (uint j = 0; j < LOW / 64; ++j) {
+    v[j] = hc_act(down[64u * j + lid]);
+    amax = fmax(amax, fabs(v[j]));
+  }
+  __local float maxes[4];
+  amax = sub_group_reduce_max(amax);
+  if ((lid & 15u) == 0) maxes[lid / 16u] = amax;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float scale = fmax(fmax(maxes[0], maxes[1]), fmax(maxes[2], maxes[3])) / 127.0f;
+  const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+#pragma unroll
+  for (uint j = 0; j < LOW / 64; ++j)
+    a[(size_t)m * LOW + 64u * j + lid] = convert_char_sat_rte(v[j] * inv);
+  if (lid == 0) xs[m] = scale;
+  if (lid < HC) inj[m * HC + lid] = hc_inj(down[LOW + lid]);
+}
+
+// Requantize the loaded group-32 values to one scale per output column and pack VNNI-4.
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__kernel void q4_hc_up_requant(__global const uchar* restrict w, __global uint* restrict w8,
+                               __global float* restrict ws) {
+  const uint j = get_global_id(0), n = UP_COL(j);
+  const __global char* tile = (__global const char*)w + (size_t)(n / 16u) * LOW * 16u + n % 16u;
+  const __global half* sc = (const __global half*)(w + (size_t)LOW * HCN);
+  float amax = 0.0f;
+  for (uint k = 0; k < LOW; k += 32) {
+    float qmax = 0.0f;
+    for (uint i = 0; i < 32; ++i) qmax = fmax(qmax, fabs((float)tile[(k + i) * 16u]));
+    amax = fmax(amax, qmax * vload_half((size_t)(k / 32u) * HCN + n, sc));
+  }
+  const float scale = amax / 127.0f;
+  ws[j] = scale;
+  for (uint k = 0; k < LOW; k += 32) {
+    const float mul = scale == 0.0f ? 0.0f : vload_half((size_t)(k / 32u) * HCN + n, sc) / scale;
+    for (uint i = 0; i < 32; i += 4) {
+      char4 q;
+      for (uint r = 0; r < 4; ++r) q[r] = convert_char_sat_rte((float)tile[(k + i + r) * 16u] * mul);
+      w8[(size_t)((k + i) / 4u) * HCN + j] = as_uint(q);
+    }
+  }
+}
+#endif
 __attribute__((reqd_work_group_size(16, 1, 1)))
 __kernel void q4_hc_up_slab_i8(__global const uchar* restrict w, __global ushort* restrict out, const uint n0,
                                const uint ns) {

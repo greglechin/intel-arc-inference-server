@@ -48,6 +48,7 @@ decided each design.
 | [17-running-models.md](17-running-models.md) | the commands to download, serve and benchmark each model, per number of cards, and what each model supports |
 | [benchmarks.md](benchmarks.md) | every measured speed: prefill and generation per model, setup and number of requests |
 | [18-development.md](18-development.md) | `b70-decode`: reproducible runs from token ids, speed rows, launch profiles; its flags and the environment variables |
+| [guc-firmware.md](guc-firmware.md) | the GuC firmware two cards need (70.83.0 or newer): what it is, how to check and update it |
 | [environment-variables.md](environment-variables.md) | what the programs, tests and scripts read from the environment (none of it needed to run the engine) |
 
 ## Background

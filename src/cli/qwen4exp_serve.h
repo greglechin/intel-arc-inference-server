@@ -63,7 +63,8 @@ namespace cli::qwen4exp {
 
 // The DFlash 2 drafter `--spec dflash` takes from the HF cache when --draft-model is not given: Qwen3.8-Flash-Next's -
 // our packed int4 export, else the release it was made from (int8 at load); Qwen4-35B-A3B's the same (its int4 export
-// 0.40 GB against the release's 0.52 GB at int8; 1.33 / 1.50 drafts a round at K 3 / 7 on the 4k prompt against 1.31 / 1.47).
+// 0.40 GB against the release's 0.52 GB at int8; 1.33 / 1.50 drafts a round at K 3 / 7 on the 4k prompt against 1.31 / 1.47
+// on one card and pp, 1.35 / 1.95 on tp).
 inline constexpr const char* kPackedDrafter = "urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound";
 inline constexpr const char* kBf16Drafter = "incoai/Qwen3.8-Flash-Next-DFlash2";
 inline constexpr const char* kQwen4MoePackedDrafter = "urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound";
@@ -76,13 +77,11 @@ inline bool has_drafter(const std::string& model) {
 inline const char* drafter_repo(const std::string& model) {
   return model == "Qwen4-35B-A3B" ? kQwen4MoePackedDrafter : kPackedDrafter;
 }
-// `model`'s first drafter in the HF cache, or "" when none is. Qwen4-35B-A3B's int4 export on one card and replica
-// only (`two_cards`: pp or tp take the bf16 release; the int4 drafter is tested on one card so far).
-inline std::string cached_drafter(const std::string& model, bool two_cards = false) {
+// `model`'s first drafter in the HF cache, or "" when none is.
+inline std::string cached_drafter(const std::string& model) {
   const std::vector<const char*> repos =
-      model != "Qwen4-35B-A3B" ? std::vector<const char*>{kPackedDrafter, kBf16Drafter}
-      : two_cards              ? std::vector<const char*>{kQwen4MoeDrafter}
-                               : std::vector<const char*>{kQwen4MoePackedDrafter, kQwen4MoeDrafter};
+      model == "Qwen4-35B-A3B" ? std::vector<const char*>{kQwen4MoePackedDrafter, kQwen4MoeDrafter}
+                               : std::vector<const char*>{kPackedDrafter, kBf16Drafter};
   for (const char* repo : repos) {
     try {
       loader::resolve_snapshot(repo);

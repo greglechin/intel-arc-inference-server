@@ -445,14 +445,13 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
   // into the scratch (attn_prep_chunk_kv8's `own`), so only the rows before them are widened; every other chunk reads
   // every row from int8. A paged chunk (a pooled card) keeps the int8 reads: the own twins are unpaged.
   const bool own = !pages && kv8_own_rows(s.desc(), backend, pos, C);
-  if (span && kv8_split_in_place(s.desc(), pos, C)) {   // a short chunk deep in the cache, read in place
+  // A chunk reading its own rows widens: the in-place form with the own reads needs 256 registers and 3,584 bytes of
+  // spill a thread, and its scratch faulted at address 0 on both cards with the DFlash drafter loaded (a cold 4,097-id
+  // prompt's last row at 4,096, tp l0-int8); the raw form spills nothing and multiplies the same bf16 values.
+  if (span && !own && kv8_split_in_place(s.desc(), pos, C)) {   // a short chunk deep in the cache, read in place
     const SplitArea a = split_area(s, pos, C, span);
-    l0::Kernel& kk = kc(pg(kernels::pf_flash_attn_kv8_split_variant(q_heads, kv_heads, own)), "pf_flash_attn_kv8");
-    if (own)   // the tiles reaching pos take the own keys from the scratch
-      cx.launch(kk, (C + 7u) / 8u, kv_heads, a.n,
-                {PtrArg(q), PtrArg(kv.k), PtrArg(kv.ks), PtrArg(kv.v), PtrArg(kv.vs), PtrArg(a.part), arg_val(pos),
-                 arg_val(C), arg_val(rows), PtrArg(a.ml), arg_val(span), arg_val(pos), PtrArg(k), PtrArg(v)});
-    else if (pages)
+    l0::Kernel& kk = kc(pg(kernels::pf_flash_attn_kv8_split_variant(q_heads, kv_heads)), "pf_flash_attn_kv8");
+    if (pages)
       cx.launch(kk, (C + 7u) / 8u, kv_heads, a.n,
                 {PtrArg(q), PtrArg(kv.k), PtrArg(kv.ks), PtrArg(kv.v), PtrArg(kv.vs), PtrArg(a.part), arg_val(pos),
                  arg_val(C), arg_val(rows), PtrArg(a.ml), arg_val(span), PtrArg(pages)});

@@ -59,7 +59,12 @@ struct Q4Layer {                                   // one decoder layer on its d
 struct Q4DevicePart {
   uint32_t device = 0, first = 0, end = 0;         // layers [first, end) live here
   std::unique_ptr<l0::Mem> mixer_slab;
-  std::unordered_map<const DeviceWeight*, const uint16_t*> mixer_weights;
+  std::unordered_map<const DeviceWeight*, const void*> mixer_weights;   // bf16, or the int8 pass's rotated int8
+  // the prompt pass's hyper-connection slabs made at load (runtime::qwen4exp::prepare_hc_slabs): a layer block's down
+  // slab [4 x hidden][512] then its up linear's hi||lo slab [2 x low][4 x hidden], by the block's memory
+  std::unique_ptr<l0::Mem> hc_slab;
+  bool hc_slabs_int8 = false;
+  std::unordered_map<const l0::Mem*, const uint16_t*> hc_slabs;
   std::vector<Q4Layer> layers;                     // index = layer - first
   std::shared_ptr<l0::Mem> embed;                  // device 0 only (shared with a second pair's load)
   std::unique_ptr<l0::Mem> rope;                   // every device with a QSA layer (or the MTP head's)
@@ -88,7 +93,7 @@ struct Q4LoadedModel {
   Q4PleTable ple;                                  // host USM, device-visible from every device of the context
   std::shared_ptr<Q4PleReader> ple_reader;         // --n-gram-location ssd: the q rows' reader (null: they are in `ple`)
   uint32_t ple_device = 0;                         // whose context allocated it and holds its pointer table
-  std::array<size_t, runtime::kPpDevices> mixer_slab_bytes{};
+  std::array<size_t, runtime::kPpDevices> mixer_slab_bytes{}, hc_slab_bytes{};
   uint32_t max_len = 0, checkpoint_layers = 0;
   uint32_t pf_rows = runtime::qwen4exp::kPfC;      // the engines' prefill chunk rows (the planner's, settle / pf_rows)
   bool int8_head = false, mtp = false;

@@ -149,9 +149,8 @@ inline std::string pf_flash_attn_kv8_raw_pair_i8s_variant(unsigned q = kRefFaQHe
 inline std::string pf_flash_attn_split_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_attn_split" + fa_suffix(q, kv);
 }
-inline std::string pf_flash_attn_kv8_split_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads,
-                                                   bool own = false) {
-  return "pf_flash_attn_kv8_split" + std::string(own ? "_own" : "") + fa_suffix(q, kv);
+inline std::string pf_flash_attn_kv8_split_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
+  return "pf_flash_attn_kv8_split" + fa_suffix(q, kv);
 }
 inline std::string pf_flash_attn_kv8_raw_split_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads,
                                                        bool own = false) {
@@ -242,6 +241,11 @@ inline constexpr unsigned kPfGemmHcFinM = 128;
 inline std::string pf_gemm_hcfin_variant(bool raster = false) {
   return raster ? "pf_gemm_T0_HCFIN_R" : "pf_gemm_T0_HCFIN";
 }
+// The raster form at 128 rows a work-group (WG_M 128) whose last column block's work-groups also take the 16 columns
+// past N in two more sub-groups (TAIL_ATOM 2): a hyper-connection down's 256 columns and its inject columns, the grid
+// (pad(M, 128) / 128, N / 256). Bitwise pf_gemm_T0_R's sums.
+inline constexpr unsigned kPfGemmTailM = 128;
+inline std::string pf_gemm_tail_variant() { return "pf_gemm_T0_R_M128_T2"; }
 // pf_gemm for a chunk of few rows (pf_gemm_small.cl) - NA 8-row blocks x NB 16-column
 // atoms a sub-group, SN sub-groups a work-group; bit-identical to pf_gemm_T0 / pf_gemm_T0_SILU.
 inline std::string pf_gemm_small_variant(unsigned NA, unsigned NB, unsigned SN, bool silu) {

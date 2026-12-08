@@ -3351,7 +3351,17 @@ if(B70_Q4EXP)
   add_dependencies(qwen4exp_pf_kernels_test ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_DECODE_KERNELS} kernel_pf_gemm_T0_SILU
     kernel_q4_qsa_M2048_T512_W256_PF   # the bf16 reference form
     kernel_q4_pf_bf16_slab_K10240_N336 kernel_q4_hc_up_mix_M2048_I_D512_R4C64   # the bf16 mixer form (tests 1, 2)
-    kernel_pf_moe_gemm_K2560_N1280_SILU kernel_pf_moe_gemm_K640_N2560)   # the batch walk (test 6's reference)
+    kernel_pf_moe_gemm_K2560_N1280_SILU kernel_pf_moe_gemm_K640_N2560   # the batch walk (test 6's reference)
+    kernel_pf_gemm_i8 kernel_pf_gemm_i8_G kernel_pf_gemm_i8_GN kernel_pf_gemm_T0_R_M128 kernel_pf_gemm_T0_R_M128_T2)   # --bench-hc
+  if(TARGET kernel_pf_gemm_T0_HCFIN_R_D2048L256)   # --bench-hc at q4m's widths
+    add_dependencies(qwen4exp_pf_kernels_test kernel_pf_gemm_T0_HCFIN_R_D2048L256 kernel_q4_hc_slab_i8_N272_D2048L256
+      kernel_q4_hc_up_gemm_M4096_D512_D2048L256 kernel_q4_hc_combine_norm_M4096_Y_D2048L256
+      kernel_q4_hc_combine_norm_M4096_Y_D2048L256_MOE kernel_q4_hc_combine_norm_M4096_S1_D2048L256
+      kernel_q4_hc_combine_norm_M4096_Y_D2048L256_RS kernel_q4_hc_combine_norm_M4096_Y_D2048L256_MOE_RS
+      kernel_q4_hc_combine_norm_M4096_Y_RS kernel_q4_hc_combine_norm_M4096_Y_MOE_RS
+      kernel_pf_gemm_T0_R_M128_T2_NA2048 kernel_pf_gemm_T0_R_NA2560 kernel_pf_gemm_T0_HCFIN_R_NA2048
+      kernel_pf_gemm_T0_HCFIN_R_NA2560)
+  endif()
   add_test(NAME qwen4exp_pf_kernels_test COMMAND qwen4exp_pf_kernels_test)
   set_tests_properties(qwen4exp_pf_kernels_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
   # the int8 KV cache's writers (bitwise kv8.h) and readers (against an fp64 twin on the same
@@ -3529,6 +3539,35 @@ if(B70_Q4EXP AND B70_TP)
       TIMEOUT 3600)
   endforeach()
   set_tests_properties(qwen4exp_tp_prefill_tp_test PROPERTIES DEPENDS qwen4exp_tp_prefill_pp_test)
+  # the same on Qwen4-35B-A3B's export, the whole model (40 layers): pp's l0 rows, then tp on l0 and on l0-int8 against
+  # them - the tp card's own prompt-pass binaries (the q4m set's half width), which no other test loads. SKIP 77 while
+  # B70_QWEN4_MOE_SNAPSHOT (declared with the drafter's tests below) is empty.
+  if("q4m" IN_LIST B70_Q4_SHAPES)
+    foreach(_p B70_Q4_SET_q4m B70_Q4_SET_TP_q4m)
+      get_property(_n GLOBAL PROPERTY ${_p})
+      list(REMOVE_DUPLICATES _n)
+      foreach(_k IN LISTS _n)
+        if(TARGET kernel_${_k})
+          add_dependencies(qwen4exp_tp_prefill_test kernel_${_k})
+        endif()
+      endforeach()
+    endforeach()
+    # the shared prompt-pass GEMMs the walk binds by name (pf_gemm_T0_R_M128_T2 and the like: src/kernels/prefill)
+    get_property(_n DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill PROPERTY BUILDSYSTEM_TARGETS)
+    add_dependencies(qwen4exp_tp_prefill_test ${_n})
+    foreach(arm "pp;pp;l0" "tp;tp;l0" "tp_int8;tp;l0-int8")
+      list(GET arm 0 name)
+      list(GET arm 1 mode)
+      list(GET arm 2 backend)
+      add_test(NAME qwen4_moe_tp_prefill_${name}_test COMMAND qwen4exp_tp_prefill_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4_moe_tp_pf_rows.f32 40
+        4500 0 ${backend})
+      set_tests_properties(qwen4_moe_tp_prefill_${name}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+        SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    endforeach()
+    set_tests_properties(qwen4_moe_tp_prefill_tp_test qwen4_moe_tp_prefill_tp_int8_test PROPERTIES DEPENDS
+      qwen4_moe_tp_prefill_pp_test)
+  endif()
   # the MoE prompt-pass glue against the forms it replaced, no checkpoint - the prefill's one-sub-group
   # q4_route against decode's (every word, random and tied logits), q4_pf_gather_routed + the _SHX gate||up against
   # q4_pf_gather + the plain binary (one card's 2560 x 1280 and a tp card's 2560 x 640, direct and _TBL), the
@@ -3545,6 +3584,21 @@ if(B70_Q4EXP AND B70_TP)
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_AIX kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_AIX
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_SHX_DB kernel_pf_moe_q4gemm_K640_N2560_DB
     kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX_DB kernel_pf_moe_q4gemm_K320_N2560_DB kernel_pf_gemm_T0_SILU)
+  # --q4m: the one-card expert GEMMs (_AIX gate||up, down) at a 4096-row chunk against their _CVT0 builds (the int4
+  # conversion they replaced, pf_moe_q4gemm.cl Q4_CVT 0) - Flash-Next's, and Qwen4-35B-A3B's where its set is built
+  set(_cvt0 "K2560_N1280_SILU_AIX K=2560 N=1280 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 A_IDX=1 WGN=8"
+            "K640_N2560 K=640 N=2560 EXPERTS=512")
+  if("q4m" IN_LIST B70_Q4_SHAPES)
+    list(APPEND _cvt0 "K2048_N1024_SILU_AIX K=2048 N=1024 EXPERTS=256 SILU_EPI=1 SILU_SIG=1 A_IDX=1 WGN=32"
+                      "K512_N2048 K=512 N=2048 EXPERTS=256")
+  endif()
+  foreach(row ${_cvt0})
+    separate_arguments(f UNIX_COMMAND "${row}")
+    list(POP_FRONT f _tag)
+    add_ocloc_kernel(pf_moe_q4gemm_${_tag}_CVT0 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_moe_q4gemm.cl
+                     DEFINES ${f} NODB=1 PF_W=2 PF_A=1 AK16=1 Q4_CVT=0 OPTIONS -cl-intel-256-GRF-per-thread)
+    add_dependencies(qwen4exp_pf_glue_test kernel_pf_moe_q4gemm_${_tag}_CVT0 kernel_pf_moe_q4gemm_${_tag})
+  endforeach()
   add_test(NAME qwen4exp_pf_glue_test COMMAND qwen4exp_pf_glue_test)
   set_tests_properties(qwen4exp_pf_glue_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
   # the GDN walk (gdn_chunk_q4: front _PL, scan _OB, head _SIG_OB) against the plain forms it
@@ -5306,6 +5360,19 @@ if(B70_TOKENIZER_ENABLED)
     default=template_ ${B70_INKLING2_TOKENIZER_JSON}=inkling2_template_
     ${B70_KOLIBRI_TOKENIZER_JSON}=kolibri_template_)
   set_tests_properties(tokenizer_extend_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+# A long text's encode in pieces on several threads equals the encode on one (encode, encode_plain, encode_extending)
+# on the corpus, a ~32k-id chat prompt and the golden prompts - Qwen3.8's, Qwen4-35B-A3B's, Flash-Next's, Inkling's and
+# Kolibri's tokenizers; each one absent is skipped.
+if(B70_TOKENIZER_ENABLED)
+  add_executable(tokenizer_pieces_test tokenizer/tokenizer_pieces_test.cc)
+  target_include_directories(tokenizer_pieces_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(tokenizer_pieces_test PRIVATE b70_tokenizer)
+  add_test(NAME tokenizer_pieces_test COMMAND tokenizer_pieces_test ${CMAKE_SOURCE_DIR}/tests/tokenizer
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts default ${B70_QWEN4_TOKENIZER_JSON} ${B70_Q4EXP_TOKENIZER_JSON}
+    ${B70_INKLING2_TOKENIZER_JSON}
+    ${B70_KOLIBRI_TOKENIZER_JSON})
+  set_tests_properties(tokenizer_pieces_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # host, the checkpoint's headers: Inkling's served context on one card - with and without the drafter,
 # bf16 and int8 cache (replica plans the same on each card), and the refusal of what does not fit.

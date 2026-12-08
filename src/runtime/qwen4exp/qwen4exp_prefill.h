@@ -79,8 +79,14 @@ struct Qwen4ExpPrefillScratch {
   prefill::Int8State* i8 = nullptr;
   size_t bytes() const;
 };
+// `bytes` (mixer_slab_plan's, or 0: none) of the part's mixer slabs, made now by the walk's own slab kernels: bf16, or
+// with `i8` (the int8 walk's state, its scales computed: prepare_pf_int8) the rotated int8 columns of each slab.
 void prepare_mixer_slabs(l0::Context& ctx, prefill::Context& cx, prefill::KernelCache& kc,
-                         loader::Q4DevicePart& part, size_t bytes);
+                         loader::Q4DevicePart& part, size_t bytes, prefill::Int8State* i8 = nullptr);
+// `bytes` (hc_slab_plan's, or 0: none) of the part's hyper-connection slabs, made now from the int8 blocks by the
+// walk's own slab kernels (q4_hc_slab_i8, q4_hc_up_slab_i8): the same words a chunk would unpack.
+void prepare_hc_slabs(l0::Context& ctx, prefill::Context& cx, prefill::KernelCache& kc, const model::Qwen4ExpDesc& d,
+                      loader::Q4DevicePart& part, size_t bytes);
 // The int8 walk's state for device `part`'s layers at the scratch's rows, with every one of its four int4 dense linears'
 // column scales computed now (pf_colmax_rot, one wait each: outside any chunk).
 std::unique_ptr<prefill::Int8State> prepare_pf_int8(l0::Context& ctx, prefill::Context& cx, prefill::KernelCache& kc,

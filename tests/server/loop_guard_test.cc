@@ -1,5 +1,5 @@
-// The repetition-loop guard and the thinking budget (server/loop_guard.h), host only: the detector on id sequences, then
-// the server over a scripted engine (the serial path, with and without a speculative burst) and over the batched mock
+// The repetition-loop guard and the thinking budget (server/loop_guard.h), host only: the detector on id sequences and
+// on repeated sentences in the reasoning, then the server over a scripted engine (the serial path, with and without a speculative burst) and over the batched mock
 // engine (the scheduler): a loop inside the reasoning gets the model's close text fed through the decode replay and
 // the answer follows; a loop in the answer stops the request with "length"; a tool call, a code fence and a request
 // with ignore_eos are never touched; the budget ends the reasoning after N ids, at once with 0, a request's field over
@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <thread>
 #include <vector>
 
@@ -170,6 +172,199 @@ void detector() {
   }
   std::printf("detector: a verbatim cycle of 16 to %u ids three times; not twice, not shorter, not in a call or a fence, "
               "not with ignore_eos; the budget and its 0\n", server::kLoopMaxPeriod);
+}
+
+// ---- repeated sentences in the reasoning ------------------------------------------------------------------------
+
+// Text pushed as ids of a word and the white space after it (the same piece is the same id); the first verdict that is
+// not None, with the ids pushed so far when it came. With `every` set, a speculative step of `drafted` drafts, `kept`
+// of them kept, is reported before every `every`-th id (MTP's three drafts all kept: every 4, drafted 3, kept 3).
+struct TextPush {
+  TextPush(LoopGuard& guard, uint32_t e = 0, uint32_t d = 0, uint32_t k = 0) : g(guard), every(e), drafted(d), kept(k) {}
+  LoopGuard& g;
+  uint32_t every, drafted, kept;
+  uint32_t pushed = 0;
+  Fired fired;
+  void operator()(const std::string& text) {
+    size_t at = 0;
+    while (at < text.size() && fired.after == 0) {
+      size_t end = text.find_first_of(" \n", at);
+      if (end != std::string::npos) end = text.find_first_not_of(" \n", end);
+      if (end == std::string::npos) end = text.size();
+      const std::string piece = text.substr(at, end - at);
+      at = end;
+      if (every && pushed % every == 0) g.step(drafted, kept);
+      ++pushed;
+      const GuardVerdict v = g.push(static_cast<uint32_t>(std::hash<std::string>{}(piece) % 50000), piece);
+      if (v.kind != GuardVerdict::None) fired = {v, pushed};
+    }
+  }
+};
+
+// Ordinary reasoning that never repeats itself: sentences of 8 to 15 words drawn at random.
+std::string fresh_sentences(uint64_t& x, uint32_t count) {
+  static const char* words[] = {"the", "request", "returns", "a", "list", "of", "orders", "which", "means", "we",
+                                "need", "parse", "field", "date", "then", "compare", "it", "with", "cached", "value",
+                                "server", "replies", "slowly", "because", "page", "size", "is", "large", "user",
+                                "wants", "summary", "table", "so", "group", "by", "month", "and", "count", "rows"};
+  std::string out;
+  for (uint32_t s = 0; s < count; ++s) {
+    x = x * 6364136223846793005ull + 1442695040888963407ull;
+    const uint32_t n = 8 + uint32_t(x >> 33) % 8;
+    for (uint32_t w = 0; w < n; ++w) {
+      x = x * 6364136223846793005ull + 1442695040888963407ull;
+      out += words[(x >> 33) % (sizeof words / sizeof *words)];
+      out += w + 1 == n ? ". " : " ";
+    }
+    if (s % 4 == 3) out += "\n";
+  }
+  return out;
+}
+
+void sentences() {
+  // A model going round five sentences in a shifting order, short fillers between them, after ordinary reasoning.
+  const std::vector<std::string> stuck = {
+      "Sending the request now.", "But - precision counts here. Hmm.",
+      "Right, final answer: read the summary file, then reply.",
+      "Wait, maybe I should double-check whether the cache is stale.",
+      "Hmm, OK - I keep going around in circles. Let me just send it."};
+  const std::vector<std::string> fillers = {"Hmm. ", "OK. ", "So.\n", "Right. ", "\n"};
+  // `rounds` rounds of `cycle` after ordinary reasoning; every 4th id reports a step of 3 drafts, `kept` of them kept
+  // (0: a model with no drafter).
+  const auto paraphrase = [&](const std::vector<std::string>& cycle, uint32_t rounds, uint32_t kept) {
+    LoopGuard g = text_guard(true, -1, /*thinking=*/true);
+    TextPush push{g, kept ? 4U : 0U, 3, kept};
+    uint64_t x = 7;
+    push(fresh_sentences(x, 60));
+    CHECK_EQ(push.fired.after, 0U);
+    const uint32_t before = push.pushed;
+    for (uint32_t round = 0; round < rounds && push.fired.after == 0; ++round) {
+      std::vector<std::string> order = cycle;
+      for (size_t i = order.size(); i > 1; --i) {
+        x = x * 6364136223846793005ull + 1442695040888963407ull;
+        std::swap(order[i - 1], order[(x >> 33) % i]);
+      }
+      for (size_t i = 0; i < order.size(); ++i)
+        push(order[i] + (i % 2 ? "\n" : " ") + fillers[(round + i) % fillers.size()]);
+    }
+    return std::pair<Fired, uint32_t>{push.fired, before};
+  };
+  {
+    const auto [f, before] = paraphrase(stuck, 20, 0);
+    CHECK(f.v.kind == GuardVerdict::EndThinking);
+    CHECK(!f.v.budget);
+    CHECK(!f.v.accepted);
+    CHECK_EQ(f.v.period, 0U);
+    CHECK(f.v.sentences >= server::kSentenceDistinct);
+    CHECK(f.after < 2000);
+    std::printf("sentences: a paraphrasing loop ended at id %u, %u ids after it began (%u sentences repeated)\n",
+                f.after, f.after - before, f.v.sentences);
+    // The same with every draft kept: two repeated sentences are enough, so it ends sooner.
+    const auto [fast, fast_before] = paraphrase(stuck, 20, 3);
+    CHECK(fast.v.kind == GuardVerdict::EndThinking);
+    CHECK(fast.v.accepted);
+    CHECK_EQ(fast.v.sentences, server::kSentenceDistinctFast);
+    CHECK(fast.after < f.after);
+    // ... and drafts kept at an ordinary rate (two of three) change nothing.
+    const auto [usual, usual_before] = paraphrase(stuck, 20, 2);
+    CHECK_EQ(usual.after, f.after);
+    std::printf("sentences: with its drafts all accepted it ended at id %u, at two of three at id %u\n", fast.after,
+                usual.after);
+  }
+  {
+    // A loop of two sentences: only with the drafts accepted whole.
+    const std::vector<std::string> two = {stuck[2], stuck[3]};
+    CHECK_EQ(paraphrase(two, 12, 0).first.after, 0U);
+    const auto [f, before] = paraphrase(two, 12, 3);
+    CHECK(f.v.kind == GuardVerdict::EndThinking);
+    CHECK(f.v.accepted);
+    std::printf("sentences: a two-sentence loop ends only with its drafts accepted whole (at id %u)\n", f.after);
+  }
+  {
+    // Long ordinary reasoning with the short phrases it repeats: no verdict.
+    LoopGuard g = text_guard(true, -1, true);
+    TextPush push{g};
+    uint64_t x = 11;
+    for (uint32_t i = 0; i < 40; ++i) {
+      push(fresh_sentences(x, 3));
+      push("Let me check. OK. Hmm, wait.\n");
+      push("- [ ] item\n- src/server/loop_guard.cc\n- `parse_order_summary_field`\n");
+      push("Now open src/server/loop_guard.cc and look at parse_order_summary_field for case " + std::to_string(i) + ". ");
+      push("| month | orders | rows |\n|---|---|---|\n| jan | 12 | 40 |\n| feb | 12 | 40 |\n");
+      push("1. ");
+    }
+    // Two restated sentences, each many times: a restatement, not a loop.
+    for (uint32_t i = 0; i < 6; ++i) {
+      push("So the plan is to read the summary file first. ");
+      push(fresh_sentences(x, 2));
+      push("The answer must stay under one page of text.\n");
+    }
+    // Three sentences each three times, but further apart than the window.
+    for (uint32_t i = 0; i < 3; ++i) {
+      push("First we fetch the detail page for every order. Then we merge the rows by month. Last we write the table "
+           "out.\n");
+      push(fresh_sentences(x, 100));
+    }
+    CHECK_EQ(push.fired.after, 0U);
+    CHECK(push.pushed > 5000);
+    std::printf("sentences: %u ids of ordinary reasoning with repeated short phrases, two restated sentences and three "
+                "sentences repeated far apart: no verdict\n", push.pushed);
+  }
+  {
+    // Every draft kept over ordinary reasoning (fresh sentences, short phrases, a table, one sentence restated six
+    // times): acceptance alone never fires.
+    LoopGuard g = text_guard(true, -1, true);
+    TextPush push{g, 8, 7, 7};
+    uint64_t x = 5;
+    for (uint32_t i = 0; i < 40; ++i) {
+      push(fresh_sentences(x, 3));
+      push("Let me check. OK. Hmm, wait.\n");
+      push("| month | orders | rows |\n|---|---|---|\n| jan | 12 | 40 |\n");
+      if (i % 4 == 0) push("So the plan is to read the summary file first. ");
+    }
+    CHECK_EQ(push.fired.after, 0U);
+    std::printf("sentences: %u ids of ordinary reasoning with every draft kept: no verdict\n", push.pushed);
+  }
+  {
+    // A fenced block inside the reasoning: the same draft four times is not read ...
+    LoopGuard g = text_guard(true, -1, true);
+    TextPush push{g};
+    for (uint32_t i = 0; i < 4; ++i)
+      push("```cpp\nfor (const auto& order : orders) {\n  total_rows += order.rows.size();\n"
+           "  summary.add_month(order.date.month);\n}\n```\n");
+    CHECK_EQ(push.fired.after, 0U);
+    // ... and the reasoning after it is read again
+    for (uint32_t i = 0; i < 3 && push.fired.after == 0; ++i)
+      for (const std::string& s : stuck) push(s + " ");
+    CHECK(push.fired.v.kind == GuardVerdict::EndThinking);
+    CHECK(push.fired.v.sentences >= server::kSentenceDistinct);
+  }
+  {
+    // The answer and a tool call: repeated sentences are left to the exact cycle.
+    LoopGuard g = text_guard(true, -1, false);
+    TextPush push{g};
+    uint64_t x = 3;
+    for (uint32_t round = 0; round < 6; ++round) {
+      for (const std::string& s : stuck) push(s + " ");
+      push(fresh_sentences(x, 1));
+    }
+    push("<tool_call>\n");
+    for (uint32_t round = 0; round < 6; ++round)
+      for (const std::string& s : stuck) push("{\"note\": \"" + s + "\"}\n");
+    push("</tool_call>");
+    CHECK_EQ(push.fired.after, 0U);
+  }
+  {
+    // The model's own close of the reasoning starts the count again.
+    LoopGuard g = text_guard(true, -1, true);
+    TextPush push{g};
+    for (uint32_t i = 0; i < 2; ++i)
+      for (const std::string& s : stuck) push(s + " ");
+    push("</think>\n\n");
+    for (const std::string& s : stuck) push(s + " ");
+    CHECK_EQ(push.fired.after, 0U);
+  }
+  std::printf("sentences: not in a fenced block of the reasoning, not in the answer or a tool call\n");
 }
 
 // ---- the server over a scripted engine ---------------------------------------------------------------------------
@@ -520,6 +715,7 @@ void batched_neighbour() {
 
 int main() {
   detector();
+  sentences();
   loop_in_thinking(0, false);
   loop_in_thinking(0, true);
   loop_in_thinking(3, false);

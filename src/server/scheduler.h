@@ -164,6 +164,8 @@ struct SchedRequest {
   // Tick thread, in order: every id the request keeps (an EOS that ends it is not passed).
   // Return false to end the request with Stop (a stop string found in the text).
   std::function<bool(uint32_t)> on_token;
+  // Tick thread, before a speculative iteration's ids go to on_token: the drafts verified and the ones kept.
+  std::function<void(uint32_t drafted, uint32_t kept)> on_step;
   // The loop guard / thinking budget (server/loop_guard.h): after an id on_token kept, force_due() true means the
   // request's reasoning is to end here. The scheduler hands back the slot's unconsumed ids, calls take_forced(room) - the
   // ids to write, at most `room`, none when they do not fit - feeds them through the slot's decode replay
