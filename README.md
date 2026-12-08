@@ -8,47 +8,53 @@ Join us on the [OpenArc Discord](https://discord.gg/dNWkGB9fvJ)!
 
 ## Key features
 
-- **Fast speculative decoding, on by default:** each model's MTP head, or a DFlash 2 drafter. Inkling 2 Mini writes
-  code at **213 t/s** on one card and **291 t/s** on two. Qwen3.8-27B reaches **139 t/s** on one and **178 t/s** on two.
-- **Fast prompts:** Qwen4-35B-A3B reads a 4k prompt at **10,523 t/s** on one card with the int8 prompt pass.
+- **Fast speculative decoding, on by default:** each model's MTP head, or a DFlash 2 drafter. Qwen4-35B-A3B writes
+  code at **325 t/s** on one card; on two, Qwen3.8-27B reaches **194 t/s** and Inkling 2 Mini **154 t/s** (sampled).
+- **Fast prompts:** Qwen4-35B-A3B reads a 4k prompt at **10,235 t/s** on one card with the int8 prompt pass.
 - **Long context on modest hardware:** Qwen3.8-27B's full 262,144 tokens on **a single 32 GB card**, Qwen4-35B-A3B's
   524,288 with the int8 KV cache; Inkling 2 Mini's full **1M tokens** on two.
-- **Several requests at once:** Qwen4-35B-A3B writes code at **972 t/s** across 8 concurrent requests with one
-  model replica per card.
+- **Several requests at once:** Qwen4-35B-A3B writes code at **835 t/s** across 8 concurrent requests with one
+  model replica per card (sampled).
 - **One choice to make:** how many requests run at once. The engine sizes context, cards and caches from it, and
   refuses at startup, naming why, anything that does not fit.
 
 ## Performance
 
-One session (the rows with several requests: all sent together, the total), greedy, served, tokens a second. All setups, more context lengths, several requests, sampled speeds and
-first-token times: [docs/benchmarks.md](docs/benchmarks.md).
+Tokens a second. Decode is served and measured with [BetterBench](https://github.com/GGZ14/BetterBench), its standard
+profile (sampled: temperature 0.7, top-p 0.95, top-k 20; thinking off) and one request: **BetterBench** is its weighted
+score over its categories (code 0.3, reasoning 0.2, prose 0.15, json 0.15, file edits 0.1, summaries 0.1), **code**
+and **prose** its own categories. Rows with several requests give the total over all of them, sent together.
+**Prefill** is the prompt pass alone (`b70-decode --bench`; rows with several requests: that many 4k prompts sent
+together to the server). All 8 categories, greedy, more context lengths and first-token times:
+[docs/benchmarks.md](docs/benchmarks.md).
 
 ### Qwen4
 
-| model | setup | prefill | code | prose | tool calls | llama-benchy |
-|---|---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B | one card, DFlash 2 | 10,523 (4k, int8) | 307 | 186 | 211 | 209 (4k) |
-| Qwen4-35B-A3B | two cards `tp`, DFlash 2 | 10,144 (4k, int8) | 333 | 177 | 226 | 239 (4k) |
-| Qwen4-35B-A3B | two cards `replica`, 2 requests, DFlash 2 | 16,773 (4k) | 620 | 372 | 425 | 394 (4k) |
-| Qwen4-35B-A3B | two cards `replica`, 8 requests, DFlash 2 | 13,457 (4k) | 972 | 586 | 438 | 615 (4k) |
-| Qwen4-35B-A3B | two cards `tp`, 4 requests, DFlash 2 | 9,389 (4k) | 452 | 255 | 179 | 331 (4k) |
-| Qwen4-35B-A3B | two cards `tp`, 8 requests, DFlash 2 | | 464 | 218 | | |
-| Qwen4-35B-A3B | two cards `pp`, 4 requests, DFlash 2 | 7,124 (4k) | 511 | 269 | 198 | 275 (4k) |
+| model | setup | prefill | BetterBench | code | prose |
+|---|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B | one card, DFlash 2 | 10,235 (4k, int8) | 283 | 325 | 165 |
+| Qwen4-35B-A3B | two cards `tp`, DFlash 2 | 11,443 (4k, int8) | 278 | 326 | 162 |
+| Qwen4-35B-A3B | two cards `pp`, DFlash 2 | 10,090 (4k, int8) | 284 | 323 | 164 |
+| Qwen4-35B-A3B | two cards `replica`, 2 requests, DFlash 2 | 16,773 (4k) | 449 | 606 | 317 |
+| Qwen4-35B-A3B | two cards `replica`, 8 requests, DFlash 2 | 13,457 (4k) | 598 | 835 | 448 |
+| Qwen4-35B-A3B | two cards `tp`, 4 requests, DFlash 2 | 9,389 (4k) | 295 | 396 | 195 |
+| Qwen4-35B-A3B | two cards `tp`, 8 requests, DFlash 2 | | 287 | 392 | 191 |
+| Qwen4-35B-A3B | two cards `pp`, 4 requests, DFlash 2 | 7,124 (4k) | 322 | 443 | 240 |
 
 ### Other models
 
-| model | setup | prefill | code | prose | tool calls | llama-benchy |
-|---|---|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next | two cards `tp`, DFlash 2 | **6,295** (32k, int8) | **183** | **97** | **151** | 74 (32k) |
-| Qwen3.8-Flash-Next | two cards `tp`, DFlash 2, PCIe 5.0 + DDR5 + AVX-512 (projected) | ~6,500-7,000 (32k, int8) | ~193-207 | ~95-102 | ~156-168 | ~79-85 (32k) |
-| Inkling 2 Mini | one card, DFlash 2 | 5,044 (4k, int8) | 213 | 154 | 234 | 168 (4k) |
-| Inkling 2 Mini | two cards `tp`, DFlash 2 | **8,174** (32k, pp int8) | **291** | **165** | **305** | 219 (32k) |
-| Inkling 2 Mini | two cards `tp`, 8 requests | | 511 | 535 | | |
-| Qwen3.8-27B | one card, DFlash 2 | 2,793 (4k, int8) | 139 | 75 | 149 | 105 (4k) |
-| Qwen3.8-27B | two cards `tp`, DFlash 2 | **2,794** (4k, int8) | **178** | **97** | **181** | 132 (4k) |
-| Qwen3.8-27B | two cards `tp`, 8 requests, MTP | | 387 | 324 | | |
+| model | setup | prefill | BetterBench | code | prose |
+|---|---|---:|---:|---:|---:|
+| Qwen3.8-Flash-Next | two cards `tp`, DFlash 2 | **7,077** (32k, int8) | **134** | **172** | **94** |
+| Qwen3.8-Flash-Next | two cards `tp`, DFlash 2, PCIe 5.0 + DDR5 + AVX-512 (projected) | ~7,400-8,000 (32k, int8) | ~143-154 | ~184-198 | ~101-109 |
+| Inkling 2 Mini | one card, DFlash 2 | 5,367 (4k, int8) | 123 | 129 | 101 |
+| Inkling 2 Mini | two cards `tp`, DFlash 2 | **8,637** (32k, pp int8) | **145** | **154** | **118** |
+| Inkling 2 Mini | two cards `tp`, 8 requests | | 206 | 216 | 218 |
+| Qwen3.8-27B | one card, DFlash 2 | 3,077 (4k, int8) | 122 | 148 | 66 |
+| Qwen3.8-27B | two cards `tp`, DFlash 2 | **3,763** (4k, int8) | **156** | **194** | **89** |
+| Qwen3.8-27B | two cards `tp`, 8 requests, MTP | | 236 | 281 | 228 |
 
-Measured with llama-benchy (cold `--no-cache` / `tg128`) and `tools/bench/served_bench.py` (`code / prose / tool calls`) greedy, one request: [docs/benchmarks.md](docs/benchmarks.md#reproducing-these-numbers).
+How each column is measured: [docs/benchmarks.md](docs/benchmarks.md#reproducing-these-numbers).
 
 ## Models
 
@@ -81,7 +87,7 @@ from kernel 7.4). Two cards also need the cards' GuC firmware 70.83.0 or newer: 
 [docs/guc-firmware.md](docs/guc-firmware.md). The image brings the rest:
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.6.0
+docker pull urakozz/intel-arc-inference-server:1.6.1
 
 # the engine never downloads; fetch the model into the Hugging Face cache once
 # Qwen4-35B-A3B, about 41 GB with its n-gram table, and its drafter
@@ -109,8 +115,8 @@ from Intel's graphics PPA `ppa:kobuk-team/intel-graphics` or the distro) and the
 1.34.0 or newer); glibc 2.43 or newer. See the tarball's own README.md for details.
 
 ```sh
-tar -xzf intel-inference-server-1.6.0-linux-x86_64.tar.gz
-./intel-inference-server-1.6.0/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
+tar -xzf intel-inference-server-1.6.1-linux-x86_64.tar.gz
+./intel-inference-server-1.6.1/bin/b70-serve urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ \
     --prefix-split-last --kv-cache int8
 ```
 
@@ -130,7 +136,7 @@ ctest --test-dir build
 # an OpenAI-compatible server on port 8000 (built from source: ./build/src/cli/b70-serve in place of $B70);
 # GET /health answers 503 while the model loads, 200 once it serves
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.6.0"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.6.1"
 
 # Qwen4-35B-A3B on one card: its DFlash drafter (the default once downloaded, else its MTP head), 262,144 tokens of
 # context

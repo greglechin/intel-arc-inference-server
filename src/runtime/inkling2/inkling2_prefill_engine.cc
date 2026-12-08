@@ -79,7 +79,7 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
       pos += rows;
     }
   } else {
-    chunks = prefill_chunks(desc_, base, uint32_t(ids.size()), cap);
+    chunks = prefill_chunks(desc_, base, uint32_t(ids.size()), cap, prefill_rows_);
   }
   {
     auto list = l0::CmdList::immediate_async(ctx_);

@@ -74,6 +74,7 @@ class Q4PleReader {
 
  private:
   static constexpr uint32_t kWays = 8;
+  static constexpr size_t kWakeFirst = 8;   // the threads issue() wakes for a decode list's reads (the rest wake in turn)
   static constexpr uint64_t kPage = 4096;
   static constexpr size_t kLatBuckets = 100001;   // 1 us each, the last one holds everything slower
   struct Target {

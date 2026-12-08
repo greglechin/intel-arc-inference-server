@@ -79,7 +79,9 @@
 #include "cli/tp_dflash.h"
 #include "cli/tp_pair.h"
 #include "runtime/dflash/tp_dflash_drafter.h"
+#include "server/flash_next_dflash2_calib_seed.h"
 #include "server/lookup_in_dflash.h"   // lookup inside DFlash's constants (the startup line)
+#include "server/qwen4_dflash2_calib_seed.h"
 #include "server/server.h"
 #include "server/update_check.h"
 
@@ -1183,6 +1185,12 @@ struct Qwen4ExpFiles {
   std::optional<loader::Q4PleHost> ple;   // empty: a model without a PLE layer
 };
 
+// the DFlash round's stop calibrated from the model's drafter: Qwen4-35B-A3B's measured rates, else Qwen3.8-Flash-Next's
+const server::DraftCalib::SeedTable& dflash_seed(const std::string& snapshot_dir) {
+  return cli::qwen4exp::model_name(snapshot_dir) == "Qwen4-35B-A3B" ? server::kQwen4Dflash2CalibSeed
+                                                                   : server::kFlashNextDflash2CalibSeed;
+}
+
 // b70-serve --parallel replica-tp / replica-pp - Qwen4 as two pairs of cards behind cli::ReplicaEngine and
 // server::Scheduler (`Tp`: every layer split over a pair, Qwen4ExpTpEngine; else the layers split over a pair,
 // Qwen4ExpEngine). The requests split over the pairs, each pair's KV page pool its own. The four cards are views of one
@@ -1293,7 +1301,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
     for (uint32_t r = 0; r < per; ++r) {
       if (per > 1) e.select(r);   // the adapter's host rows are its request's
       adapters.push_back(std::make_unique<Adapter>(e, tokenizer.vocab_used(), e.vocab(), draft_k, false, a.dflash.on));
-      adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
+      adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed, dflash_seed(a.snapshot_dir));
       cards.push_back({adapters.back().get(), chunk, nullptr, 0,
                        per > 1 ? std::function<void()>([ep = &e, r] { ep->bind(r); }) : std::function<void()>(), g});
     }
@@ -1486,7 +1494,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
         adapters.push_back(std::make_unique<Q4TpAdapter>(
             engine, tokenizer.vocab_used(), engine.vocab(),
             a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k, false, a.dflash.on));
-        adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
+        adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed, dflash_seed(a.snapshot_dir));
       }
       engine.select(0);
       std::optional<server::LiveCost> live;   // every request times its rounds into one (the table is the prior)
@@ -1530,7 +1538,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
         a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k, false, a.dflash.on);
     // DFlash: the drafter drafts its deepest block and a round verifies the count with the most expected ids per cost
     // (--spec-fixed-k: all of them)
-    engine_adapter.set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
+    engine_adapter.set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed, dflash_seed(a.snapshot_dir));
     std::optional<server::LiveCost> live;   // the server measures its own round costs (the table is the prior)
     // the 16-row list's prior until a lookup verify times it: its measured cost, 3.8 plain steps (the list 3.84 / 3.67
     // at 4k / 32k)
@@ -1636,7 +1644,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
         if (per > 1) e.select(r);   // the adapter's host rows are its request's
         adapters.push_back(std::make_unique<Q4Adapter>(e, tokenizer.vocab_used(), e.vocab(),
                                                        a.dflash.on ? a.dflash.max_k : a.mtp_k, false, a.dflash.on));
-        adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
+        adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed, dflash_seed(a.snapshot_dir));
         cards.push_back({adapters.back().get(), e.model().pf_rows, nullptr, 0,
                          per > 1 ? std::function<void()>([ep = &e, r] { ep->bind(r); }) : std::function<void()>(), g});
       }
@@ -1744,7 +1752,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       engine.select(r);   // the adapter's host rows are its request's
       adapters.push_back(std::make_unique<Q4Adapter>(engine, tokenizer.vocab_used(), engine.vocab(),
                                                      a.dflash.on ? a.dflash.max_k : a.mtp_k, false, a.dflash.on));
-      adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
+      adapters.back()->set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed, dflash_seed(a.snapshot_dir));
     }
     engine.select(0);
     std::optional<server::LiveCost> live;   // every request times its rounds into one (the table is the prior)
@@ -1801,7 +1809,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
                            false, a.dflash.on);
   // DFlash: the drafter drafts its deepest block and a round verifies the count with the most expected ids per cost
   // (--spec-fixed-k: all of them)
-  engine_adapter.set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed);
+  engine_adapter.set_draft_stop(a.dflash.on && !options.mtp_adaptive.fixed, dflash_seed(a.snapshot_dir));
   std::optional<server::LiveCost> live;   // the server measures its own round costs (the table is the prior)
   // the 16-row list's prior until a lookup verify times it: 4.0 / 4.4 plain steps at 4k / 32k (pp)
   if (a.mtp_k > 0 || a.dflash.on)

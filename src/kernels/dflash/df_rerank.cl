@@ -1,3 +1,26 @@
+#ifdef DF_MERGE
+// `--parallel tp`'s split head over the vocabulary halves: per draft row (R of them) the two cards' df_rerank outputs
+// (ID_BASE builds: ids global, best first, values scaled; NO_IDX at the end of a short list) merged into the best 16
+// by value, the lower id on a tie - the whole head's order over the union of both halves' candidates.
+#define NO_IDX 0x7FFFFFFFu
+__kernel void df_rerank_merge(__global const uint* restrict c0, __global const float* restrict u0,
+                              __global const uint* restrict c1, __global const float* restrict u1,
+                              __global uint* restrict cand, __global float* restrict unary) {
+  const uint r = get_global_id(0);
+  if (r >= R) return;
+  const size_t o = (size_t)r * 16;
+  uint a = 0, b = 0;
+  for (uint j = 0; j < 16; ++j) {   // a + b = j < 16: neither list runs out
+    const uint ia = c0[o + a], ib = c1[o + b];
+    const float va = u0[o + a], vb = u1[o + b];
+    const int take_a = ib == NO_IDX || (ia != NO_IDX && (va > vb || (va == vb && ia < ib)));
+    cand[o + j] = take_a ? ia : ib;
+    unary[o + j] = take_a ? va : vb;
+    if (take_a) ++a;
+    else ++b;
+  }
+}
+#else
 // gather the C (64, or 80 for 2-bit head) original int8 head rows and rerank their exact
 // dots to the selector's top16.
 // Four contiguous K slices per candidate, merged ascending. The original head stays shared with verify.
@@ -69,3 +92,4 @@ __kernel void df_rerank(__global const char* restrict w, __global const float* r
       if (best != NO_IDX) { tokens[best] = NO_IDX; scores[best] = -INFINITY; }
     }
 }
+#endif

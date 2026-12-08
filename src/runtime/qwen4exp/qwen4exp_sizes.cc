@@ -9,6 +9,7 @@
 #include <random>
 #include <stdexcept>
 
+#include "kernels/dflash_kernels.h"   // kTpVocabHalf
 #include "kernels/prefill/pf_kernels.h"
 #include "kernels/qwen4exp_kernels.h"
 #include "loader/qwen4exp_layout.h"
@@ -983,6 +984,13 @@ size_t tp_drafter_split_head_bytes(const model::DFlashDesc& d, uint32_t target_h
   return split_head_bytes(d, target_hidden, head_rows, max_len, f, kernels::dflash::kM);
 }
 
+size_t tp_drafter_halves_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows,
+                               uint32_t max_len, loader::DraftFormat f) {
+  constexpr size_t N = kernels::dflash::kTpVocabHalf;
+  const runtime::dflash::DFlashSizes z = runtime::dflash::sizes(d, target_hidden, head_rows, max_len, f, true);
+  return N / 16 * (target_hidden / 64) * 72 * 4 + z.logits / head_rows * N + z.tpart + 2 * (z.cand + z.unary);
+}
+
 std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4Placement& p, uint32_t max_len,
                                 bool int8_head, bool mtp, bool debug_tap, bool prefill, uint32_t pf_rows,
                                 const model::DFlashDesc* dflash, loader::DraftFormat df_format) {
@@ -1015,7 +1023,8 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
         dp.dflash = true;
         dp.drafter = r == 0 ? dflash_plan_bytes(*dflash, one.hidden, one.vocab, max_len, df_format) - head - staging +
                                   more
-                            : tp_drafter_head_bytes(one) + head + staged;
+                            : tp_drafter_head_bytes(one) + head + staged +
+                                  tp_drafter_halves_bytes(*dflash, one.hidden, one.vocab, max_len, df_format);
       }
       dp.mtp = head;
       dp.scratch = scratch_sizes(head ? one : c, max_len, kWideRows).total() +

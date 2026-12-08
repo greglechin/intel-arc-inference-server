@@ -53,7 +53,6 @@
 #include "runtime/dflash/dflash_control.h"   // DFlashDraftOut (a plain struct)
 #include "server/adaptive_k.h"
 #include "server/deps.h"
-#include "server/flash_next_dflash2_calib_seed.h"
 #include "server/spec_accept.h"
 #include "server/step_k.h"
 
@@ -477,26 +476,16 @@ struct PipelineEngineAdapterT : server::EngineIface {
     if (!stop_ || live_ == nullptr) return k;
     for (uint32_t j = 0; j < k; ++j)
       p[j] = float(server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T).prob(o.ids[j]));
-    const server::MtpCost c = live_->at(pos);
-    double kept = 1.0, ids = 1.0, best = 0.0, verify = 0.0;
-    uint32_t at = k;
-    for (uint32_t j = 0; j < k; ++j) {
-      kept *= calib_.rate(j, p[j]);
-      ids += kept;
-      verify = std::max(verify, c.verify[j + 1]);   // a wider verify never costs less (the timings' noise aside)
-      const double rate = ids / (verify + c.draft[j]);
-      if (rate > best) {
-        best = rate;
-        at = j + 1;
-      }
-    }
-    verified_ = at;
-    return at;
+    verified_ = server::dflash_stop(calib_, live_->at(pos), p, k);
+    return verified_;
   }
   // the drafts the last round verified (the policy observes those)
   uint32_t drafted(uint32_t k) override { return df_ ? std::min(k, verified_) : k; }
-  // the DFlash round's stop (stop_count) on or off
-  void set_draft_stop(bool on) { stop_ = on; }
+  // the DFlash round's stop (stop_count) on or off, calibrated from `seed` (the model's drafter's measured rates)
+  void set_draft_stop(bool on, const server::DraftCalib::SeedTable& seed) {
+    stop_ = on;
+    calib_ = server::DraftCalib{seed, 100.0};
+  }
   bool drafts_deepest() override { return df_ && stop_; }
 
   // --- prompt lookup inside DFlash (EngineAdapter::step_drafts_or_many) ----------------
@@ -735,6 +724,9 @@ struct PipelineEngineAdapterT : server::EngineIface {
     for (uint32_t i = 0; i < kDepth; ++i) ids[i] = cli::kBenchPrompt[i % cli::kBenchPromptLen];
     reset();
     eng.prefill(ids);
+    // the steady decode state: the experts lent after a prompt in place (the first width timed during that copy read
+    // Flash-Next tp's one-row verify at 23.8 ms against 12.0)
+    if constexpr (requires { eng.settle_experts(); }) eng.settle_experts();
     std::array<double, server::LiveCost::kRows> ms{};
     double draft_ms = 0;
     std::array<server::TimingMedian, server::LiveCost::kRows> med;   // each width's timings
@@ -901,7 +893,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   // The round costs this adapter times into `live_` (server::LiveCost) as the server serves (EngineAdapter's).
   server::LiveCost* live_ = nullptr;
   bool stop_ = false;                                             // set_draft_stop
-  server::DraftCalib calib_{server::kFlashNextDflash2CalibSeed, 100.0};   // the stop's calibration (Flash-Next's seed)
+  server::DraftCalib calib_;                                      // the stop's calibration (set_draft_stop's seed)
   uint32_t verified_ = 0;                                         // the last DFlash round's verified drafts
   uint32_t pending_rows_ = 0;
   double pending_ms_ = 0;

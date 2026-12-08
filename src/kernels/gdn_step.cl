@@ -377,6 +377,28 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 #endif
 #endif
 
+// GDN_COLS (with DEFERRED, not BATCH_ROWS or ROW0): a work-item a whole state column. Work-group (h, c) owns columns
+// [GDN_COLS c, GDN_COLS c + GDN_COLS) of head h, the grid (HEADS, DIM / GDN_COLS); work-item lid < GDN_COLS holds its
+// column's 128 k-rows in registers (the 256-register file) and takes both contractions alone: the 16 bands' ascending-kk
+// fma chains side by side, then band_sum's pairwise tree over them in registers - the band-tree kernel's values, bit
+// for bit, with no SLM and no barrier a row. A row's kf and qf reach the column work-items a word a lane and every lane
+// by sub_group_broadcast; row m's update, its o and row m + 1's decay and kv are one pass over the column. The column
+// work-items read their columns and replay the committed rows (kf, v and scalars straight from the pending rows) while
+// the other work-items convolve; each row's two l2norms are then a sub-group's (section 3a's tree, its last strides by
+// xor shuffle) and its decay and beta one lane's, shared through SLM - two barriers a step. The band-tree build at 8
+// rows spent a barrier, two SLM trees and every work-item's head scalars a row: qwen4exp_kernels_test --bench-gdn-cols,
+// Qwen4-35B-A3B's 16 / 32 heads, 8 rows 39.9 -> 17.4 us a layer, the tp card's 8 / 16 21.4 -> 11.1.
+#ifdef GDN_COLS
+#if !defined(DEFERRED) || defined(BATCH_ROWS) || defined(ROW0)
+#error "gdn_step GDN_COLS: the one-sequence DEFERRED build"
+#endif
+#if GDN_COLS % SG != 0 || DIM % GDN_COLS != 0 || GDN_COLS > WG_GDN || M > WG_GDN
+#error "gdn_step GDN_COLS: whole sub-groups of columns dividing the head"
+#endif
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#define NBAND (DIM / BAND_K)
+#endif
+
 // GDN_PREP (with WIDE_ROWS): the 16- and 32-row steps in two launches. gdn_rows_prep - a work-group a (k-head, row) -
 // runs section 1's conv1d + SiLU for the row's channels of that k-head (its q, its k, its V_PER_K heads' v), the conv
 // ring's write, the row's two l2norms (section 3a's terms, tree and rounding) and its heads' decay and beta, into
@@ -453,6 +475,41 @@ inline float band_xor(float x) {
 #endif
 
 #include "bf16.h"
+
+#ifdef GDN_COLS
+// One pass over a column's 128 k-rows (row vectors kf / qf: word k at lane k % SG of d[k / SG]): S += kf Δ when upd,
+// then o = qf . S when want_o, then S *= dec1 and kv = kf1 . S when want_kv - each k-row's operations in the band-tree
+// kernel's order. A dot is 16 band chains in ascending kk (fma(S, kf, p) for kv, fma(qf, S, r) for o, that kernel's
+// operand order), stepped side by side, then band_sum's tree.
+#define BC(d, k) sub_group_broadcast((d)[(k) / SG], (k) % SG)
+inline void col_pass(float* S, bool upd, const float* kd, float dl, bool want_o, const float* qd, float* o,
+                     bool want_kv, float dec1, const float* kd1, float* kv) {
+  float r[NBAND], p[NBAND];
+  __attribute__((opencl_unroll_hint))
+  for (uint b = 0; b < NBAND; ++b) r[b] = p[b] = 0.0f;
+  __attribute__((opencl_unroll_hint))
+  for (uint kk = 0; kk < BAND_K; ++kk)
+    __attribute__((opencl_unroll_hint))
+    for (uint b = 0; b < NBAND; ++b) {
+      const uint k = b * BAND_K + kk;
+      if (upd) S[k] = fma(BC(kd, k), dl, S[k]);
+      if (want_o) r[b] = fma(BC(qd, k), S[k], r[b]);
+      if (want_kv) {
+        S[k] *= dec1;
+        p[b] = fma(S[k], BC(kd1, k), p[b]);
+      }
+    }
+  __attribute__((opencl_unroll_hint))
+  for (uint stride = NBAND / 2; stride > 0; stride >>= 1)
+    __attribute__((opencl_unroll_hint))
+    for (uint s = 0; s < stride; ++s) {
+      r[s] += r[s + stride];
+      p[s] += p[s + stride];
+    }
+  if (want_o) *o = r[0];
+  if (want_kv) *kv = p[0];
+}
+#endif
 
 // silu(x) = x / (1 + exp(-x)), plain `exp` (not `native_exp`) - prep.cl's.
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
@@ -532,6 +589,9 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   __local float rep_k[REP_ROWS][DIM];
   __local float rep_red[2][SG][CHUNK_V];   // their kv band partials, by row parity
 #endif
+#ifdef GDN_COLS
+  __local float hs[2][M];                  // the rows' decay and beta (header, GDN_COLS)
+#endif
 
 #if defined(ROW0)
   const uint pos = ctrl[CTRL_POS] + ROW0;   // the link's rows (header, ROW0)
@@ -594,8 +654,47 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
 #else
   const uint n_rep = min(pend_word & 0xFFu, (uint)PR);
 #endif
+#ifndef GDN_COLS
   for (uint i = lid; i < min(n_rep, (uint)REP_ROWS) * DIM; i += WG_GDN)
     rep_k[i / DIM][i % DIM] = bf16f(pend_at(pend, par)[((i / DIM) * KHEADS + kh) * DIM + i % DIM]);
+#endif
+#endif
+#ifdef GDN_COLS
+  // The column work-items (header, GDN_COLS) read their columns and replay the committed rows - their kf, v and
+  // scalars straight from the pending rows, the next row's read ahead - while the others convolve.
+  const bool own_col = lid < GDN_COLS;
+  const uint col = c * GDN_COLS + lid;
+  float S[DIM];
+  if (own_col) {
+    __attribute__((opencl_unroll_hint))
+    for (uint k = 0; k < DIM; ++k) S[k] = state[(size_t)h * DIM * DIM + (size_t)k * DIM + col];
+    if (n_rep) {
+      const __global ushort* restrict pr = pend_at(pend, par);
+      const __global float* restrict ps = (const __global float*)pr + PEND_S_OFF;
+      float kd[DIM / SG], kd1[DIM / SG], kv, o;
+      __attribute__((opencl_unroll_hint))
+      for (uint j = 0; j < DIM / SG; ++j) kd[j] = bf16f(pr[kh * DIM + j * SG + lane]);
+      float bet = ps[h * 2 + 1], v = bf16f(pr[PEND_V_OFF + h * DIM + col]);
+      col_pass(S, false, kd, 0.0f, false, kd, &o, true, ps[h * 2], kd, &kv);
+      for (uint r = 0; r < n_rep; ++r) {
+        const float dl = (v - kv) * bet;
+        if (r + 1 < n_rep) {   // row r's update with row r + 1's decay and kv
+          const uint rn = r + 1;
+          __attribute__((opencl_unroll_hint))
+          for (uint j = 0; j < DIM / SG; ++j) kd1[j] = bf16f(pr[(rn * KHEADS + kh) * DIM + j * SG + lane]);
+          bet = ps[(rn * HEADS + h) * 2 + 1];
+          v = bf16f(pr[PEND_V_OFF + (rn * HEADS + h) * DIM + col]);
+          col_pass(S, true, kd, dl, false, kd, &o, true, ps[(rn * HEADS + h) * 2], kd1, &kv);
+          __attribute__((opencl_unroll_hint))
+          for (uint j = 0; j < DIM / SG; ++j) kd[j] = kd1[j];
+        } else {
+          col_pass(S, true, kd, dl, false, kd, &o, false, 0.0f, kd, &kv);
+        }
+      }
+      __attribute__((opencl_unroll_hint))
+      for (uint k = 0; k < DIM; ++k) state[(size_t)h * DIM * DIM + (size_t)k * DIM + col] = S[k];
+    }
+  }
 #endif
 #ifdef GDN_PREP
   // section 1 and 3a ran in gdn_rows_prep (header, GDN_PREP): the rows' v of this head, their qf / kf
@@ -606,6 +705,8 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
     rk[m][d] = prep[PREP_KF + ((size_t)(row0 + m) * (HEADS / V_PER_K) + kh) * DIM + d];
   }
   for (uint cid = lid; cid < 0u; cid += WG_GDN) {
+#elif defined(GDN_COLS)
+  for (uint cid = lid - GDN_COLS; lid >= GDN_COLS && cid < CH_PER_WG; cid += WG_GDN - GDN_COLS) {
 #else
   for (uint cid = lid; cid < CH_PER_WG; cid += WG_GDN) {
 #endif
@@ -636,12 +737,24 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
     float win2 = p1 < 0 ? 0.0f : bf16f(conv_ring[((size_t)((uint)p1 % RING)) * CONV_ROWS + ch]);
 #endif
 
+#ifdef GDN_COLS
+    // every row's partial read before the chain (header, GDN_COLS): the list binds M rows, so rows past n_active are
+    // in bounds; a read a row inside the loop waited out its latency once a row
+    float rawp[M];
+    __attribute__((opencl_unroll_hint))
+    for (uint m = 0; m < M; ++m) rawp[m] = qkvz_partials[((size_t)(QKVZ_S - 1) * M + m) * QKVZ_N + ch];
+    __attribute__((opencl_unroll_hint))
+    for (uint m = 0; m < M; ++m) {
+      if (m >= n_act) break;
+      const ushort raw_b = rne_bf16(rawp[m]);
+#else
     for (uint m = 0; m < n_act; ++m) {
       // The qkv linear's bf16 output (gdn_ref.h: `raw_b`). The slice index is
       // `QKVZ_S - 1 == 0`: with one slice there is nothing to sum, which the
       // `#if QKVZ_S != 1` above is what keeps true.
       const ushort raw_b =
           rne_bf16(qkvz_partials[((size_t)(QKVZ_S - 1) * M + m) * QKVZ_N + ch]);
+#endif
 #if defined(ROW0) && ROW0 > 0
       if (own_ring) conv_x[(size_t)(ROW0 - 16 + m) * CONV_ROWS + ch] = raw_b;
 #else
@@ -693,11 +806,12 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   // 2. This work-item's 8x2 state tile into registers. `sbase` is the tile's
   // first cell; +DIM steps one k-row, +SG the column pair's second column.
   // -------------------------------------------------------------------------
-#ifdef LANE_BANDS
+#if defined(LANE_BANDS)
   const size_t sbase = (size_t)h * DIM * DIM + (size_t)(lane * BAND_K) * DIM + (c * CHUNK_V + sgid);
-#else
+#elif !defined(GDN_COLS)   // (GDN_COLS read its columns before section 1)
   const size_t sbase = (size_t)h * DIM * DIM + (size_t)(sgid * BAND_K) * DIM + (c * CHUNK_V + lane);
 #endif
+#ifndef GDN_COLS
   float S[BAND_K][VPW];
 #ifdef SPEC_SLOTS
   const uint live = ctrl[CTRL_LIVE] % N_SLOTS;
@@ -713,12 +827,14 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
     S[kk][1] = src[sbase + (size_t)kk * DIM + SG];
   }
 #endif
+#endif
 
   const float negA = gdn_small[NEGA_OFF + h];      // the loader's -exp(A_log), fp32
   const float dt_bias = gdn_small[DTBIAS_OFF + h];
 
 #if defined(DEFERRED) && !defined(BATCH_ROWS)
   // 2a. The previous step's committed rows (header, DEFERRED): its recurrence on its stored inputs, then the tile back.
+#ifndef GDN_COLS
   if (n_rep) {   // the rows' kf reached rep_k before section 1's barrier
     const __global ushort* restrict pr = pend_at(pend, par);
     const __global float* restrict ps = (const __global float*)pr + PEND_S_OFF;
@@ -759,10 +875,46 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
       state[sbase + (size_t)kk * DIM + SG] = S[kk][1];
     }
   }
+#endif
   __global ushort* restrict pw = pend_at(pend, par ^ 1u);   // this step's rows' inputs
 #endif
 
-#if defined(NORMS_BATCHED) && !defined(GDN_PREP)
+#if defined(GDN_COLS)
+  // 3a. Every row's two l2norms, a sub-group a (row, q or k) (header, GDN_COLS): element i's square at lane i % SG,
+  // word i / SG; the tree's strides 64, 32 and 16 add words within the lane, 8 .. 1 lanes by xor (lane i < stride adds
+  // i + stride, the others the commuted sum, unread) - section 3a's terms, tree and rounding with no SLM between. Then
+  // the rows' decay and beta, lane m of the last sub-group row m.
+  for (uint t = sgid; t < 2 * n_act; t += WG_GDN / SG) {
+    const uint m = t >> 1, q = (t & 1) == 0;
+    float x[DIM / SG], v[DIM / SG];
+    __attribute__((opencl_unroll_hint))
+    for (uint j = 0; j < DIM / SG; ++j) {
+      x[j] = bf16f(xs[q ? 0 : 1][m][j * SG + lane]);
+      v[j] = x[j] * x[j];
+    }
+    __attribute__((opencl_unroll_hint))
+    for (uint stride = DIM / SG / 2; stride > 0; stride >>= 1)
+      __attribute__((opencl_unroll_hint))
+      for (uint j = 0; j < stride; ++j) v[j] += v[j + stride];
+    float sum = v[0];
+    __attribute__((opencl_unroll_hint))
+    for (uint stride = SG / 2; stride > 0; stride >>= 1) sum += intel_sub_group_shuffle_xor(sum, stride);
+    const float inv = 1.0f / sqrt(sub_group_broadcast(sum, 0) + 1e-6f);   // never rsqrt
+    __attribute__((opencl_unroll_hint))
+    for (uint j = 0; j < DIM / SG; ++j) {
+      if (q) rq[m][j * SG + lane] = bf16f(rne_bf16(x[j] * inv)) * Q_SCALE;
+      else rk[m][j * SG + lane] = bf16f(rne_bf16(x[j] * inv));
+    }
+  }
+  if (lid >= WG_GDN - SG && lid - (WG_GDN - SG) < n_act) {
+    const uint m = lid - (WG_GDN - SG);
+    const ushort a_b = rne_bf16(ab_out[(size_t)m * AB_STRIDE + h]);
+    const ushort b_b = rne_bf16(ab_out[(size_t)m * AB_STRIDE + B_OFF + h]);
+    hs[1][m] = 1.0f / (1.0f + exp(-bf16f(b_b)));
+    hs[0][m] = exp(negA * softplus_f32(bf16f(a_b) + dt_bias));
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+#elif defined(NORMS_BATCHED) && !defined(GDN_PREP)
   // 3a. Every row's l2norm (header, NORMS_BATCHED): section 3's terms, tree and rounding, row by row in SLM.
   for (uint m = 0; m < n_act; ++m) {
     if (lid < DIM) {
@@ -1024,6 +1176,39 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
     }
 #endif
     m0 = m1;
+  }
+#elif defined(GDN_COLS)
+  // A work-item a column (header, GDN_COLS): the pending rows, then the rows.
+  if (c == 0)   // every row's recurrence inputs (header, DEFERRED): v by every head, kf by the k-head's first
+    for (uint m = 0; m < n_act; ++m) {
+      if (lid < DIM) pw[PEND_V_OFF + (m * HEADS + h) * DIM + lid] = xs[2][m][lid];
+      else if (h % V_PER_K == 0) pw[(m * KHEADS + kh) * DIM + lid - DIM] = (ushort)(as_uint(rk[m][lid - DIM]) >> 16);
+      if (lid == 0) {
+        __global float* restrict psw = (__global float*)pw + PEND_S_OFF + (m * HEADS + h) * 2;
+        psw[0] = hs[0][m];
+        psw[1] = hs[1][m];
+      }
+    }
+  if (own_col && n_act) {   // row 0's decay and kv; then each row's update and o with the next row's decay and kv
+    float kd[DIM / SG], qd[DIM / SG], kd1[DIM / SG], kv, o;
+    __attribute__((opencl_unroll_hint))
+    for (uint j = 0; j < DIM / SG; ++j) kd[j] = rk[0][j * SG + lane];
+    col_pass(S, false, kd, 0.0f, false, kd, &o, true, hs[0][0], kd, &kv);
+    for (uint m = 0; m < n_act; ++m) {
+      __attribute__((opencl_unroll_hint))
+      for (uint j = 0; j < DIM / SG; ++j) qd[j] = rq[m][j * SG + lane];
+      const float dl = (bf16f(xs[2][m][col]) - kv) * hs[1][m];
+      if (m + 1 < n_act) {
+        __attribute__((opencl_unroll_hint))
+        for (uint j = 0; j < DIM / SG; ++j) kd1[j] = rk[m + 1][j * SG + lane];
+        col_pass(S, true, kd, dl, true, qd, &o, true, hs[0][m + 1], kd1, &kv);
+        __attribute__((opencl_unroll_hint))
+        for (uint j = 0; j < DIM / SG; ++j) kd[j] = kd1[j];
+      } else {
+        col_pass(S, true, kd, dl, true, qd, &o, false, 0.0f, kd, &kv);
+      }
+      gdn_o[((size_t)m * HEADS + h) * DIM + col] = o;
+    }
   }
 #elif defined(DEFERRED)
   // The DEFERRED builds (M = 1 too): the same operations on S in the same order, one barrier a row instead of two. Row m's

@@ -16,7 +16,8 @@
 //     server::accept_point_mass - lossless). The commit is deferred to the next call that touches the engine, so
 //     truncate_to may keep fewer;
 //   - the DFlash 2 drafter (`--spec dflash`): the same round over its draft pass, with two differences. Of the K
-//     drafts the window asked for, the round verifies the count with the most expected ids per cost: draft j's odds of
+//     drafts the window asked for, the round verifies the count with the most expected ids per cost (server::dflash_stop,
+//     a count priced at the cheapest verify of at least its rows): draft j's odds of
 //     being kept are its selector probability (softmax of its 16 scores at the walk's temperature, T 1 for greedy)
 //     calibrated at its position by the drafts verified so far (server::DraftCalib, one per engine), their running
 //     product the odds the first j are all kept, the cost the round costs the server measures at the position
@@ -221,21 +222,7 @@ struct Inkling2EngineAdapterT : server::EngineIface {
       q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T > 0.f ? T : 1.f);
       p[j] = float(q[j].prob(proposed[j]));
     }
-    if (live_) {   // E(K) = 1 + c_1 + c_1 c_2 + ... over verify[K] + the draft pass, the best K <= k
-      const server::MtpCost c = live_->at(n);
-      double kept = 1.0, ids = 1.0, best = 0.0;
-      uint32_t at = k;
-      for (uint32_t j = 0; j < k; ++j) {
-        kept *= calib_.rate(j, p[j]);
-        ids += kept;
-        const double rate = ids / (c.verify[j + 1] + c.draft[j]);
-        if (rate > best) {
-          best = rate;
-          at = j + 1;
-        }
-      }
-      k = at;
-    }
+    if (live_) k = server::dflash_stop(calib_, live_->at(n), p, k);   // the best K <= k
     verified_ = k;
     ++iters_at_k_[k];
     auto out = verify_run(sampling, n, std::vector<uint32_t>(proposed.begin(), proposed.begin() + k), T > 0.f ? q : nullptr);

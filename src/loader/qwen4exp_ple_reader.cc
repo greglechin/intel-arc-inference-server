@@ -193,19 +193,27 @@ uint64_t Q4PleReader::issue(const uint64_t* ids, size_t n, uint8_t* dst) {
   }
   rows_n_ += n * H;
   hits_ += hits;
-  t->left = t->jobs.size();
-  const std::lock_guard l(mu_);
-  const uint64_t ticket = next_ticket_++;
-  live_[ticket] = t;
-  if (t->jobs.empty()) {
-    t->done = true;
-    return ticket;
+  const size_t jobs = t->jobs.size();
+  t->left = jobs;
+  uint64_t ticket;
+  {
+    const std::lock_guard l(mu_);
+    ticket = next_ticket_++;
+    live_[ticket] = t;
+    if (jobs == 0) {
+      t->done = true;
+      return ticket;
+    }
+    q_.push_back(t);
   }
-  q_.push_back(t);
-  if (t->jobs.size() >= pool_.size()) {
+  // The wake-ups outside the lock (a woken thread takes mu_ at once). A prompt chunk's reads wake the pool; a decode
+  // list's wake at most kWakeFirst threads and every thread that takes a read while more wait wakes one more (run):
+  // the issuing thread waits on the 8-row verify's submit (Qwen4-35B-A3B, the 7 draft rows' ~56 reads: a wake call
+  // each, under the lock, took it 147 us; one ticket and 8 wakes 22 us).
+  if (jobs >= pool_.size()) {
     cv_.notify_all();
-  } else {   // a decode step's few reads wake as many threads, not the whole pool
-    for (size_t i = 0; i < t->jobs.size(); ++i) cv_.notify_one();
+  } else {
+    for (size_t i = 0; i < std::min(jobs, kWakeFirst); ++i) cv_.notify_one();
   }
   return ticket;
 }
@@ -232,6 +240,7 @@ void Q4PleReader::run() {
   for (;;) {
     std::shared_ptr<Ticket> t;
     size_t i = 0;
+    bool more = false;
     {
       std::unique_lock l(mu_);
       cv_.wait(l, [&] { return stop_ || !q_.empty(); });
@@ -239,7 +248,9 @@ void Q4PleReader::run() {
       t = q_.front();
       i = t->next++;
       if (t->next == t->jobs.size()) q_.pop_front();
+      more = !q_.empty();
     }
+    if (more) cv_.notify_one();   // the next read's thread (issue wakes only the first few)
     read(*t, t->jobs[i], buf.get());
     if (--t->left == 0) {
       const std::lock_guard l(t->mu);

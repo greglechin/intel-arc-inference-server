@@ -149,6 +149,8 @@ class Qwen4ExpTpEngine {
   // reset() and the expert tier back to the load's: the prefill scratch's lent experts as the load left them
   // (POST /v1/control/reset, b70-decode's --prefill-length list)
   void reset_to_load();
+  // the lent experts' fill waited for and the table rows at it (Qwen4ExpEngine::settle_experts)
+  void settle_experts();
   void ingest(const std::vector<uint32_t>& ids);
   std::vector<uint32_t> generate(uint32_t n, const std::function<void(uint32_t)>& on_token = {});
   void set_token(uint32_t id);
@@ -503,8 +505,9 @@ class Qwen4ExpTpEngine {
   // cards whose buffers it points into; its deleter is set where it is made (b70_qwen4exp_prefill).
   std::function<bool()> pf_settle_;
   // set by prepare_prefill - points the table rows at the experts copied into the idle
-  // prefill scratch once that copy has finished (Q4LendState::lend); submit() calls it before each step.
-  std::function<void()> pf_lend_;
+  // prefill scratch once that copy has finished (Q4LendState::lend; with `wait` after waiting for it); submit() calls
+  // it before each step.
+  std::function<void(bool wait)> pf_lend_;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;
   std::unique_ptr<Q4TpPrefillState, void (*)(Q4TpPrefillState*)> pf_{nullptr, nullptr};

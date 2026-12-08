@@ -33,13 +33,17 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < mem.size(); ++i) baseline[i].resize(mem[i]->size());
   std::vector<std::byte> actual;
   std::vector<float> logits(D::vocab_used), split(D::vocab_used);
-  for (auto [length, cap] : {std::pair{1500u, 1500u}, std::pair{5000u, 512u}}) {
+  // 2148 ids at 2048-row chunks: the 100-row tail runs inside the last chunk (the scratch holds kPrefillRows); the
+  // baseline then cuts the prompt as a chunk of 2048 and one of 100, in two calls.
+  for (auto [length, cap] : {std::pair{1500u, 1500u}, std::pair{5000u, 512u}, std::pair{2148u, 2048u}}) {
     if (argc == 3 && !int8_pass && length != 1500) break;
     std::vector<uint32_t> ids(length);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = 20 + (i * 131) % 509;
     engine.reset();
-    std::fprintf(stderr, "Checking %u IDs with chunks of %u\n", length, ink::kPrefillRows);
-    const auto expected = engine.prefill(ids, ink::kPrefillRows);
+    std::fprintf(stderr, "Checking %u IDs with chunks of %u\n", length, length == 2148 ? cap : ink::kPrefillRows);
+    if (length == 2148) engine.prefill(std::span(ids).first(cap), cap);
+    const auto expected = length == 2148 ? engine.prefill(std::span(ids).subspan(cap), cap)
+                                         : engine.prefill(ids, ink::kPrefillRows);
     engine.read_prefill_logits(logits);
     for (size_t i = 0; i < mem.size(); ++i)
       download(*mem[i], baseline[i]);
@@ -78,6 +82,10 @@ int main(int argc, char** argv) {
       CHECK_EQ(std::bit_cast<uint32_t>(logits[i]), std::bit_cast<uint32_t>(split[i]));
     CHECK_EQ(next, expected);
     CHECK_EQ(engine.position(), length);
-    std::printf("%u tokens: chunks %u and %u agree bitwise on state and logits\n", length, cap, ink::kPrefillRows);
+    if (length == 2148)
+      std::printf("%u tokens: the tail inside the last %u-row chunk and as a chunk of its own agree bitwise on state "
+                  "and logits\n", length, cap);
+    else
+      std::printf("%u tokens: chunks %u and %u agree bitwise on state and logits\n", length, cap, ink::kPrefillRows);
   }
 }

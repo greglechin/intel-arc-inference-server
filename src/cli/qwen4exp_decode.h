@@ -617,6 +617,24 @@ void print_misses(uint32_t room, Step step, Misses misses, uint32_t cards) {
                "({:d} sampled steps after the timed ones)\n", double(sum[0]) / n, double(sum[1]) / n, n);
 }
 
+// The first steps' times after the prompt (--bench, one stderr line): the steps the copy into the idle prefill scratch
+// runs beside (Q4LendState), each the time from the previous id (the first from generate's start).
+struct FirstSteps {
+  std::array<double, 16> ms{};
+  uint32_t n = 0;
+  std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+  void tick() {
+    const auto now = std::chrono::steady_clock::now();
+    if (n < ms.size()) ms[n++] = std::chrono::duration<double, std::milli>(now - last).count();
+    last = now;
+  }
+  void print() const {
+    std::string s;
+    for (uint32_t i = 0; i < n; ++i) s += std::format(" {:.2f}", ms[i]);
+    std::print(stderr, "first steps (ms):{}\n", s);
+  }
+};
+
 // --n-gram-location ssd: the reader's counters and the check of every step's ids (the host's, which it read, against the
 // card's ids_out); a step whose ids differ fails the run.
 template <class Engine>
@@ -642,12 +660,13 @@ inline std::vector<std::string> split_list(const std::string& s) {
 
 // --dump-taps (cli/tap_dump.h's file, one a --ids file, the engine reset between them): the prompt up to its last
 // 2048 ids by the prompt pass, then one decode replay a position for the rest of the prompt and --n greedy ids. Per
-// replay the DFlash 2 drafter's taps - the mean of H's four hyper-connection streams after layers 5 / 15 / 25 / 35 / 45
-// (fp32 sum, one bf16 rounding: the drafter's authors' capture), read from the debug tap - and, on the prompt's last
-// row and every generated one, the head's top 64 and log-sum-exp.
+// replay the DFlash 2 drafter's debug taps: Qwen4-35B-A3B reads the next layer's attention input; Flash-Next
+// takes the mean of H's four streams after the tap layer (fp32 sum, one bf16 rounding). Also keep the head's
+// top 64 and log-sum-exp on the prompt's last row and every generated row.
 inline int dump_taps(runtime::qwen4exp::Qwen4ExpEngine& eng, const DecodeArgs& a, uint32_t chunk) {
   const model::Qwen4ExpDesc& d = eng.model().desc;
-  const std::vector<uint32_t>& layers = model::kFlashNextDflashTaps;
+  const bool at_read = d.model_type == "qwen4_moe";
+  const auto& layers = at_read ? model::kQwen4MoeDflashTaps : model::kFlashNextDflashTaps;
   const std::vector<std::string> ins = split_list(a.ids_path), outs = split_list(a.dump_taps);
   std::vector<float> logits(d.vocab);
   for (size_t s = 0; s < ins.size(); ++s) {
@@ -664,14 +683,20 @@ inline int dump_taps(runtime::qwen4exp::Qwen4ExpEngine& eng, const DecodeArgs& a
       const uint32_t id = p < np ? prompt[p] : next;
       if (p >= np) dump.ids.push_back(int32_t(id));
       eng.ingest({id});
-      const std::vector<uint16_t> H = eng.read_debug_H();
-      for (size_t t = 0; t < layers.size(); ++t) {
-        const uint16_t* h = H.data() + size_t(layers[t]) * d.hc_n();
-        uint16_t* out = dump.taps[t].data() + size_t(row) * d.hidden;
-        for (uint32_t c = 0; c < d.hidden; ++c) {
-          float sum = 0.f;
-          for (uint32_t k = 0; k < d.hc; ++k) sum += common::bf16_to_f32(h[size_t(k) * d.hidden + c]);
-          out[c] = common::f32_to_bf16(sum / float(d.hc));
+      if (at_read) {
+        const auto taps = eng.read_debug_dflash();
+        for (size_t t = 0; t < layers.size(); ++t)
+          std::copy_n(taps.data() + t * d.hidden, d.hidden, dump.taps[t].data() + size_t(row) * d.hidden);
+      } else {
+        const std::vector<uint16_t> H = eng.read_debug_H();
+        for (size_t t = 0; t < layers.size(); ++t) {
+          const uint16_t* h = H.data() + size_t(layers[t]) * d.hc_n();
+          uint16_t* out = dump.taps[t].data() + size_t(row) * d.hidden;
+          for (uint32_t c = 0; c < d.hidden; ++c) {
+            float sum = 0.f;
+            for (uint32_t k = 0; k < d.hc; ++k) sum += common::bf16_to_f32(h[size_t(k) * d.hidden + c]);
+            out[c] = common::f32_to_bf16(sum / float(d.hc));
+          }
         }
       }
       next = eng.pending();
@@ -704,6 +729,13 @@ int run_decode(DecodeArgs a) {
   if (a.pipe.tp()) return run_decode_tp<Redirect>(a, full);
   std::vector<uint32_t> ids, first;   // first: --ids beside --bench, run before the bench (cli/ids_before_bench.h)
   if (!a.dump_taps.empty()) {   // the longest prompt for the checks below
+    if (full.model_type != "qwen4_moe" && full.model_type != "qwen4_exp")
+      throw std::runtime_error("--dump-taps needs a Qwen4-35B-A3B or Qwen3.8-Flash-Next checkpoint");
+    const auto& layers = full.model_type == "qwen4_moe" ? model::kQwen4MoeDflashTaps : model::kFlashNextDflashTaps;
+    // Qwen4-35B-A3B reads a tap at the next layer's attention input, so it needs one layer more than the last tap
+    if (a.layers_auto || (a.layers && a.layers <= layers.back() + (full.model_type == "qwen4_moe")))
+      throw std::runtime_error("--dump-taps needs all the drafter's tap layers; drop --layers");
+    a.reserve += runtime::qwen4exp::tap_bytes(full);
     if (split_list(a.ids_path).size() != split_list(a.dump_taps).size())
       throw std::runtime_error("--dump-taps names one output file a --ids file");
     for (const std::string& in : split_list(a.ids_path))
@@ -793,6 +825,9 @@ int run_decode(DecodeArgs a) {
   const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt
   // --prefill-length a,b,...: every length on this load, each from the loaded state (reset_to_load between them)
   const std::vector<uint32_t> lens = a.pp_lengths.size() > 1 ? a.pp_lengths : std::vector<uint32_t>{uint32_t(ids.size())};
+  if (a.bench && a.pp)
+    warm_prompt_pass(eng, std::vector<uint32_t>(ids.begin(), ids.begin() + lens[0]),
+                     a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(lens[0]), a.tg);
   for (size_t li = 0; li < lens.size(); ++li) {
     const uint32_t len = lens[li];
     if (li) eng.reset_to_load();
@@ -816,11 +851,14 @@ int run_decode(DecodeArgs a) {
       std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n", run.size(),
                  ingest_ms, ingest_ms / double(run.size()), eng.pos());
     const uint32_t n = a.bench ? a.tg : a.n;
+    FirstSteps steps;
     eng.generate(n, [&](uint32_t id) {
+      steps.tick();
       if (a.bench) return;
       std::print("{:d}\n", id);
       std::fflush(stdout);
     });
+    if (a.bench) steps.print();
     std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token ({:.1f}% of it inside the fence)\n", n,
                eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
                eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
@@ -926,6 +964,9 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
   const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt
   // --prefill-length a,b,...: every length on this load, each from the loaded state (reset_to_load between them)
   const std::vector<uint32_t> lens = a.pp_lengths.size() > 1 ? a.pp_lengths : std::vector<uint32_t>{uint32_t(ids.size())};
+  if (a.bench && a.pp)
+    warm_prompt_pass(eng, std::vector<uint32_t>(ids.begin(), ids.begin() + lens[0]),
+                     a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(lens[0]), a.tg);
   for (size_t li = 0; li < lens.size(); ++li) {
     const uint32_t len = lens[li];
     if (li) eng.reset_to_load();
@@ -947,11 +988,14 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
       std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n",
                  run.size(), ingest_ms, ingest_ms / double(run.size()), eng.pos());
     const uint32_t n = a.bench ? a.tg : a.n;
+    FirstSteps steps;
     eng.generate(n, [&](uint32_t id) {
+      steps.tick();
       if (a.bench) return;
       std::print("{:d}\n", id);
       std::fflush(stdout);
     });
+    if (a.bench) steps.print();
     std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token\n", n, eng.last_tok_per_s(),
                n ? eng.last_gen_ms() / n : 0.0);
     ple_report(eng);

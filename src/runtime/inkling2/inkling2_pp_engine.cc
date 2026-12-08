@@ -392,7 +392,7 @@ uint32_t PpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
       pos += rows;
     }
   } else {
-    chunks = prefill_chunks(e0.desc_, base, uint32_t(ids.size()), cap);
+    chunks = prefill_chunks(e0.desc_, base, uint32_t(ids.size()), cap, prefill_rows_);
   }
   std::vector<uint32_t> hooked;   // the mid-prompt block ends
   for (const auto& c : chunks)

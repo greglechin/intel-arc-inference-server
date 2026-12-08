@@ -476,11 +476,13 @@ python3 tools/quantize/qwen4exp/check.py $B70_DATA/oracle-out/flash-next/synth/o
 ## The DFlash 2 drafter (`tools/quantize/quantize_dflash.sh`)
 
 `z-lab/Qwen3.8-27B-DFlash2` -> W4A16 g64 symmetric `auto_round:auto_gptq`, tuned (200 iterations, 128 samples, seed
-42, batch 8). The commands and stages are in the script's header. What is particular:
+42, batch 8). `MODEL=inkling`, `MODEL=flash-next` and `MODEL=qwen4` do the same for Inkling 2 Mini's,
+Qwen3.8-Flash-Next's and Qwen4-35B-A3B's drafters. The commands and stages are in the script's header. What is
+particular:
 
-- **The model AutoRound tunes** is `dflash/model.py`: `tools/oracle/dflash_ref.py`'s non-causal forward as torch
-  modules, batched (`test_dflash_quant.py` checks it equal to `dflash_ref` / `dflash_accept.forward_blocks` in
-  float32). Three block lists, tuned in order on their own cached inputs: `encoder` (`fc` + `hidden_norm`: the
+- **The model AutoRound tunes** is `dflash/model.py`: `tools/oracle/dflash_ref.py`'s forward (each layer's window and
+  causality from the drafter's config) as torch modules, batched (`test_dflash_quant.py` checks it equal to
+  `dflash_ref` / `dflash_accept.forward_blocks` in float32). Three block lists, tuned in order on their own cached inputs: `encoder` (`fc` + `hidden_norm`: the
   taps -> the context plane), `layers.0-4` (the context plane is an input of every layer: `k_proj` / `v_proj` project
   it too), `candidate_selector` (`hidden_projection` of the final-norm mask rows). So `fc` and the selector projection
   are tuned like the layers; norms, conv base kernels and the codebooks are plain parameters and stay as loaded.
@@ -502,8 +504,8 @@ python3 tools/quantize/qwen4exp/check.py $B70_DATA/oracle-out/flash-next/synth/o
   for 65 + 2358 positions), 4 samples x 32 blocks, 2 iterations: `DFLASH QUANT: OK`, 47/47 linears packed, 34 tensors
   bitwise the source's (22 norms, 10 conv base kernels, 2 codebooks); AutoRound 88 s, peak 9.8 GiB RAM, 7.3 GiB
   VRAM. The layer blocks' losses (5e1 .. 7e3) are MSEs of the residual stream, which grows layer by layer.
-  The `taps` stage needs the whole build (the probe loads the engine's kernel binaries); it builds it when the probe
-  is missing.
+  The `taps` stage needs the engine's kernel binaries beside the probe; when the probe is missing it builds the probe
+  and `b70-decode` (which depends on every kernel binary).
 
 ## Nemotron 3.5 Super: our AutoRound export (`tools/quantize/quantize_nemotron.sh`)
 

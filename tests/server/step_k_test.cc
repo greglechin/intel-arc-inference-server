@@ -1,7 +1,8 @@
 // the per-step draft choice (server::StepK, server::DraftCalib), host only - the calibration's prior and
 // learning, the choice from given probabilities and costs (draft on, stop, verify fewer than drafted), the K = 0 run
 // and its probe, the call-order checks, and on a synthetic stream whose drafts are accepted with the head's stated
-// probability: more ids per plain-step cost than the per-request policy (server::AdaptiveK) on the same stream.
+// probability: more ids per plain-step cost than the per-request policy (server::AdaptiveK) on the same stream; and the
+// DFlash 2 round's stop (server::dflash_stop) pricing a count at the cheapest list of at least its rows.
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -217,6 +218,19 @@ void test_beats_per_request() {
 
 }  // namespace
 
+// Qwen4-35B-A3B tp's verify by rows at 4,096 positions (ms; the 4-row list, every row the plain step's arithmetic,
+// dearer than the 5-row one): three sure drafts and an unsure fourth verify four on the 5-row list. Pricing each width
+// at least as the narrower ones (the earlier price) verified three, on the 4-row list.
+void test_dflash_stop() {
+  MtpCost c;
+  c.verify = {6.27, 7.64, 9.21, 10.13, 9.51, 10.15, 11.13, 11.74};
+  c.draft = {1.08, 1.08, 1.08, 1.08, 1.08, 1.08, 1.08};
+  const DraftCalib calib;   // no seed, nothing observed: each draft kept at its stated probability
+  const float p[7] = {0.99f, 0.99f, 0.99f, 0.3f, 0.05f, 0.05f, 0.05f};
+  CHECK_EQ(server::dflash_stop(calib, c, p, 7), 4u);
+  CHECK_EQ(server::dflash_stop(calib, c, p, 3), 3u);   // with only three drafted, the 4-row list is the one
+}
+
 int main() {
   test_calib();
   test_seed();
@@ -224,6 +238,7 @@ int main() {
   test_low_acceptance_and_probe();
   test_order_checks();
   test_beats_per_request();
+  test_dflash_stop();
   std::printf("step_k_test: all cases passed\n");
   return 0;
 }

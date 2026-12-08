@@ -18,6 +18,7 @@
 #include "gemv_harness.h"
 #include "gemv_ref.h"
 #include "kernels/kernels.h"
+#include "kernels/qwen4exp_kernels.h"
 #include "l0/context.h"
 #include "l0/fence.h"
 #include "l0/queue.h"
@@ -110,6 +111,23 @@ int main() {
     same = same && std::memcmp(one.data(), rg.data(), one.size() * sizeof(float)) == 0;
     std::printf("gemv_bf16 K=%u N=%u: the 2..8-row builds and ROWG 2 x 8 rows vs the one-row build %s\n", K, N,
                 same ? "bitwise" : "DIFFER");
+    CHECK(same);
+  }
+
+  // The Qwen4 family's 16-row lists (Qwen4-35B-A3B's verify over several requests and prompt lookup's 16 rows, Flash-Next's
+  // lookup) bind each bf16 GEMV as ROWG groups of kernels::qwen4exp::bf16_rowg_rows(N) rows on the scalar chain: every
+  // row bitwise the 16-row build's, each timed (us a launch) against it.
+  for (const auto& [K, N] : {std::pair<uint32_t, uint32_t>{2048, 128}, {2048, 272}, {2048, 640}, {2048, 9216},
+                             {2560, 128}, {2560, 528}, {2560, 640}, {2560, 13312}}) {
+    const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(N);
+    const uint32_t G = kernels::qwen4exp::bf16_rowg_rows(N);
+    const Inputs in = make_inputs(16, K, N);
+    const GemvResult whole = run_gemv_bf16(ctx, q, f, in.w, in.x, 16, 200, t);
+    const GemvResult rg =
+        run_gemv_bf16(ctx, q, f, in.w, in.x, G, 200, t, 16 / G, kernels::qwen4exp::bf16_m_variant(16, K, N));
+    const bool same = std::memcmp(whole.out.data(), rg.out.data(), whole.out.size() * sizeof(float)) == 0;
+    std::printf("gemv_bf16 K=%u N=%u at 16 rows: %.2f us a launch; ROWG %u x %u rows %.2f us (%s)\n", K, N,
+                whole.us_per_launch, 16 / G, G, rg.us_per_launch, same ? "bitwise" : "DIFFER");
     CHECK(same);
   }
 

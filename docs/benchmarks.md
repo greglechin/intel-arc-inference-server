@@ -6,6 +6,88 @@ through `b70-serve` unless a row says otherwise. How the sets are built and time
 
 **Prefill** is the model reading your prompt, **decode** is the model writing its answer
 
+Served decode since 1.6.1 is measured with BetterBench (below). The code / prose / tool-call tables further down
+(Qwen3.8-Flash-Next's `pp` and MTP rows among them) and the served prefill tables come from the repository's own sets
+(`tools/bench/served_bench.py`) and llama-benchy and are not re-measured with BetterBench.
+
+## Served decode: BetterBench
+
+[BetterBench](https://github.com/GGZ14/BetterBench) 0.6.1 (corpus v1: 29 chat prompts in 8 categories, up to 800 ids
+each), thinking off, the drafter on as each row's default (`--spec auto`). Each category's figure is the median of its
+20 measured requests (after 3 warm-up ones), decode only (the ids after the first over the time from the first to the
+last); **weighted** is BetterBench's combined score (code 0.3, reasoning 0.2, prose 0.15, json 0.15, file_edit 0.1,
+summarization 0.1). **standard** is its default profile, sampled (temperature 0.7, top-p 0.95, top-k 20), **greedy**
+the same at temperature 0. `b70-serve` streams each id as its own update: BetterBench reads 1.00 ids a stream update
+on every Qwen row and 1.01-1.03 on Inkling 2 Mini (its reasoning ends in an update of two). Every answer was read back
+from the server's records (`--log-requests`): none loops (more than 30 % of its 16-id windows seen before in it); the
+four Inkling file_edit answers near that mark are unified diffs that copy the module, not loops.
+
+Qwen4-35B-A3B, one request, t/s:
+
+| setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| one card, DFlash 2 | standard | 283 | 325 | 285 | 423 | 211 | 262 | 165 | 274 | 379 |
+| one card, DFlash 2 | greedy | 315 | 367 | 313 | 491 | 232 | 275 | 177 | 317 | 429 |
+| two cards `tp`, DFlash 2 | standard | 278 | 326 | 275 | 413 | 208 | 252 | 162 | 262 | 360 |
+| two cards `tp`, DFlash 2 | greedy | **347** | **411** | **336** | **531** | **264** | **304** | **183** | **349** | **456** |
+| two cards `pp`, DFlash 2 | standard | 284 | 323 | 291 | 442 | 210 | 245 | 164 | 275 | 377 |
+| two cards `pp`, DFlash 2 | greedy | 320 | 369 | 320 | 507 | 235 | 284 | 172 | 319 | 429 |
+
+Several requests (BetterBench's concurrency sweep: 48 requests at each level, at most N at once; the total is all
+their ids over the level's wall time; code and prose: the same at N over that category's prompts alone), t/s:
+
+| setup | profile | total at 1 / 2 / 4 / 8 | code at N | prose at N | each request at N (median) |
+|---|---|---|---:|---:|---:|
+| two cards `replica`, 2 requests | standard | 248 / 449 | 606 | 317 | 308 |
+| two cards `replica`, 2 requests | greedy | 275 / 499 | 679 | 344 | 353 |
+| two cards `replica`, 8 requests | standard | 235 / 432 / 468 / 598 | 835 | 448 | 108 |
+| two cards `replica`, 8 requests | greedy | 260 / 476 / 501 / **631** | **963** | **484** | 121 |
+| two cards `tp`, 4 requests | standard | 239 / 212 / 295 | 396 | 195 | 103 |
+| two cards `tp`, 4 requests | greedy | 286 / 260 / 359 | 497 | 223 | 124 |
+| two cards `tp`, 8 requests | standard | 235 / 184 / 288 / 287 | 392 | 191 | 49 |
+| two cards `tp`, 8 requests | greedy | 279 / 208 / 346 / 340 | 484 | 217 | 63 |
+| two cards `pp`, 4 requests | standard | 242 / 249 / 322 | 443 | 240 | 110 |
+| two cards `pp`, 4 requests | greedy | 263 / 283 / 365 | 507 | 265 | 127 |
+
+Qwen3.8-Flash-Next, two cards `tp`, DFlash 2 (`--weights-cache`, the n-gram table on the drive), t/s:
+
+| setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| two cards `tp`, DFlash 2 | standard | 134 | 172 | 164 | 143 | 100 | 101 | 94 | 117 | 168 |
+| two cards `tp`, DFlash 2 | greedy | **147** | **190** | **178** | **170** | **102** | **105** | **104** | 97 | **188** |
+
+The README's projected PCIe 5.0 + DDR5 + AVX-512 row applies the `tp` shares below to these: decode x1.07-1.15, the
+prompt pass x1.05-1.13.
+
+Inkling 2 Mini (thinking off is its lowest effort, which still reasons first: 104 of its 160 standard requests stop at
+the prompt's `max_tokens` inside the answer or the reasoning, so its figures count reasoning ids too), t/s:
+
+| setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| one card, DFlash 2 | standard | 123 | 129 | 142 | 142 | 100 | 135 | 101 | 111 | 154 |
+| one card, DFlash 2 | greedy | 181 | 185 | 199 | 233 | 140 | 209 | 144 | 175 | 241 |
+| two cards `tp`, DFlash 2 | standard | 145 | 154 | 157 | 165 | 121 | 159 | 118 | 137 | 177 |
+| two cards `tp`, DFlash 2 | greedy | **235** | **245** | **258** | **297** | **184** | **272** | **178** | **234** | **309** |
+
+| setup | profile | total at 1 / 2 / 4 / 8 | code at 8 | prose at 8 | each request at 8 (median) |
+|---|---|---|---:|---:|---:|
+| two cards `tp`, 8 requests (drafter off) | standard | 89 / 128 / 169 / 206 | 216 | 218 | 28 |
+| two cards `tp`, 8 requests (drafter off) | greedy | 118 / 169 / 250 / 336 | 358 | 373 | 47 |
+
+Qwen3.8-27B, t/s:
+
+| setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| one card, DFlash | standard | 122 | 148 | 144 | 171 | 89 | 104 | 66 | 116 | 157 |
+| one card, DFlash | greedy | 133 | 161 | 162 | 184 | 98 | 108 | 71 | 152 | 168 |
+| two cards `tp`, DFlash | standard | 156 | 194 | 180 | 204 | 114 | 134 | 89 | 150 | 203 |
+| two cards `tp`, DFlash | greedy | **169** | **210** | **195** | **226** | **124** | **136** | **95** | **200** | **215** |
+
+| setup | profile | total at 1 / 2 / 4 / 8 | code at 8 | prose at 8 | each request at 8 (median) |
+|---|---|---|---:|---:|---:|
+| two cards `tp`, 8 requests (MTP) | standard | 93 / 132 / 185 / 236 | 281 | 228 | 34 |
+| two cards `tp`, 8 requests (MTP) | greedy | 100 / 157 / 238 / 334 | 390 | 287 | 55 |
+
 ### Qwen3.8-Flash-Next
 
 Prefill served (`b70-serve`, DFlash 2, prefix cache on, a cold prompt): time to the first token, and the prompt's
@@ -20,14 +102,17 @@ tokens a second over it:
 
 The prompt pass alone (`b70-decode`: no drafter, no prefix cache), t/s:
 
-| setup | 32k-token prompt | 128k-token prompt |
-|---|---:|---:|
-| two cards `pp` | 5,858 | 6,339 |
-| two cards `pp`, int8 prompt pass + int8 KV (`--prefill-backend l0-int8 --kv-cache int8`) | 6,350 | **6,903** |
-| two cards `tp` | 6,586 | 5,434 |
-| two cards `tp`, int8 prompt pass + int8 KV | **6,865** | 5,815 |
-| two cards `pp`, PCIe 5.0 x16 + DDR5 (projected) | ~5,800-6,050 (~6,400-6,850 `l0-int8`) | ~5,450-5,700 (~6,200-6,500 `l0-int8`) |
-| two cards `tp`, served, PCIe 5.0 x16 + DDR5 (projected) | ~6,500-7,000 `l0-int8` (32k) | |
+| setup | 4k-token prompt | 32k-token prompt | 128k-token prompt |
+|---|---:|---:|---:|
+| two cards `pp` | - | 5,858 | 6,339 |
+| two cards `pp`, int8 prompt pass + int8 KV (`--prefill-backend l0-int8 --kv-cache int8`) | - | 6,350 | **6,903** |
+| two cards `tp` | 4,118 | 6,709 | 5,434 |
+| two cards `tp`, int8 prompt pass + int8 KV | **4,226** | **7,077** | 5,815 |
+| two cards `pp`, PCIe 5.0 x16 + DDR5 (projected) | - | ~5,800-6,050 (~6,400-6,850 `l0-int8`) | ~5,450-5,700 (~6,200-6,500 `l0-int8`) |
+| two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | - | ~7,400-8,000 `l0-int8` | |
+
+The `tp` 4k and 32k figures are measured for 1.6.1 (`b70-decode --bench --prefill-length 4096,32768`); the `pp` rows
+and the 128k column predate them.
 
 A short prompt (38-61 tokens, cold) gets its first token in 0.23-0.31 s on `pp` and 0.15-0.19 s on `tp`
 
@@ -121,49 +206,37 @@ request's own speed is its answer's, timed from the server's record of it:
   request), on `tp` also the speech (its reasoning loops, as with one request). Every request wrote the same text on
   one card and `tp` (or parted after id 32); under `replica` every prompt's eight copies wrote one text.
 
-Prefill served (DFlash 2, prefix cache on, cold prompts, llama-benchy): one card 5,044
-t/s at 4k with `l0-int8` and the int8 cache (4,942 with the default `l0` pass and bf16 cache). Two cards at 32k:
-`pp` with `l0-int8` and the int8 cache 8,174 t/s, `tp` with the default pass 6,267 t/s.
-llama-benchy tg128 on the default servers, t/s: one card 168 (4k), `tp` 219 (32k).
+The prompt pass alone (`b70-decode --bench --prefill-length 4096,16384,32768,65536`: no drafter, no prefix cache),
+t/s:
 
-The prompt pass alone (`b70-decode`: no drafter, no prefix cache):
-
-| prefill (`l0-int8`, int8 cache), t/s | 16k | 32k | 64k |
-|---|---:|---:|---:|
-| one card | 5,109 | 4,698 | 3,982 |
-| two cards `pp` | **8,649** | **8,398** | **7,414** |
-| two cards `tp` | 7,670 | 7,252 | 6,395 |
+| setup | 4k | 16k | 32k | 64k |
+|---|---:|---:|---:|---:|
+| one card (bf16) | 5,110 | 4,808 | 4,429 | 3,838 |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` | **5,367** | **5,029** | **4,596** | **3,915** |
+| two cards `pp` (bf16) | 6,121 | 7,609 | 7,668 | 7,085 |
+| two cards `pp`, `--prefill-backend l0-int8 --kv-cache int8` | **7,070** | **8,699** | **8,637** | **7,739** |
 
 On two cards `l0-int8` runs the experts' gate||up on a 4-bit copy made at load (3.6 GB a card on `tp`, 6.5 / 5.1 GB on
-`pp`), so `pp` at `--max-len auto` plans 2,048-row chunks with the drafter off too; 64k at `--prefill-chunk 4096`:
-7,760 t/s.
-
-| prefill (default `l0` pass, bf16 cache), t/s | 4k | 16k | 64k |
-|---|---:|---:|---:|
-| one card | 5,194 | 4,901 | 3,922 |
+`pp`), so `pp` at `--max-len auto` plans 2,048-row chunks with the drafter off too (below 32k ids here; from 32k on
+4,096).
 
 ### Qwen3.8-27B
 
-Prefill, t/s:
+The prompt pass alone (`b70-decode --bench --prefill-length 4096,32768`: no drafter, no prefix cache), t/s:
 
-| setup | 4k prompt | 16k prompt | 32k prompt | 64k prompt | 128k prompt |
-|---|---:|---:|---:|---:|---:|
-| one card, the default server (DFlash drafter loaded) | 1,919 | 1,792 | 1,662 | 1,420 | 1,087 |
-| one card, the default server, `--prefill-backend l0-int8` (opt-in) | **2,793** | **2,343** | **2,186** | **1,858** | **1,427** |
-| one card, the prompt pass alone (no drafter) | 2,032 | 1,862 | 1,634 | 1,414 | 1,072 |
-| one card, the prompt pass alone, `--prefill-backend l0-int8` (opt-in) | **3,032** | **2,564** | **2,346** | **2,055** | **1,500** |
-| two cards `tp`, the default server (DFlash drafter loaded) | 2,657 | - | - | - | - |
-| two cards `tp`, the default server, `--prefill-backend l0-int8` (opt-in) | **2,794** | - | 2,958 | - | - |
-| two cards `tp`, the prompt pass alone, `--prefill-backend l0-int8` (opt-in) | 3,481 | - | - | - | - |
-| two cards, `replica`, 2 requests (total), `--prefill-backend l0-int8` (opt-in) | **4,610** | - | ~4,000 | - | - |
+| setup | 4k prompt | 32k prompt |
+|---|---:|---:|
+| one card (bf16) | 2,042 | 1,671 |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,077** | **2,474** |
+| two cards `tp` (bf16) | 3,034 | 2,436 |
+| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,763** | **3,294** |
 
 With `--prefill-backend l0-int8`, `--max-len auto` sizes one card's context for 4096-row prompt chunks (245,504 with
 the DFlash drafter and the int8 cache; `--max-len 262144` for the full context at 2048-row chunks) and runs them to
 the prompt's end. Measured served, one card, `--spec auto` (DFlash), one run each against the 2048-row chunks, beside
 the CPU queue: cold prompts' first token 3,909 ids 1.49 -> 1.33 s (2,619 -> 2,947 t/s), 15,078 ids 6.20 -> 5.57 s
 (2,432 -> 2,705), 30,845 ids 13.61 -> 12.45 s (2,266 -> 2,477); decode on the same text level (code 141 / 141, prose
-75 / 75, tool calls x0.996). The served rows' 4k column is measured with the 4096-row chunks (llama-benchy, cold,
-nothing else on the cards); their longer prompts predate them. The bf16 pass (the default) runs its
+75 / 75, tool calls x0.996). The bf16 pass (the default) runs its
 4096-row chunks to the prompt's end too (it kept 2048-row chunks over a prompt's last 6,144+ positions): the default
 server, one card, one run each, beside the CPU queue: cold first token 3,909 ids 2.18 -> 2.04 s (1,791 -> 1,919 t/s),
 15,078 ids 8.55 -> 8.51 s, 30,845 ids 18.64 -> 18.87 s; decode on the same text level (code 136 / 136, prose 72 / 72,
@@ -174,23 +247,23 @@ ids 1.62 -> 1.61 s, 15,078 ids 6.06 -> 5.69 s (2,490 -> 2,649 t/s), 30,845 ids 1
 on the same text level (code 169 / 170, prose 98 / 98, tool calls x1.001). `b70-decode` (`l0`, `--spec off`): tp 4k
 3,009 -> 2,985, 32k 2,444 -> 2,635 t/s; pp 32k 2,940 -> 2,971.
 
-Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k / 128k tokens of context, median of 3):
+Generation on the repository's own sets (`tools/bench/served_bench.py`, greedy), t/s (several requests: the total):
 
-| setup | code | prose | tool calls | llama-benchy |
-|---|---:|---:|---:|---:|
-| MTP, 1 request, one card | 135 | 50 | 102 | 67 / 58 / 51 |
-| MTP, 1 request, two cards `tp` | 138 | 74 | 115 | 95 / 84 / **69** |
-| MTP, 4 requests, one card | 237 | 140 | 122 | |
-| MTP, 2 requests, two cards `replica` | 168 | 99 | 144 | |
-| MTP, 4 requests, two cards `replica` | 283 | 172 | 168 | |
-| MTP, 8 requests, two cards `replica` | 435 | 268 | 206 | |
-| DFlash, 1 request, one card | 139 (109-170) | 75 | 149 (115-199) | 105 (4k, bf16) / 91 (32k, bf16). Int8 KV: 94 / 83 / 55 (`--kv-cache int8`) |
-| DFlash, 1 request, two cards `tp` | 178 (139-217) | 97 | 181 (139-257) | **132** / **134** / 68 |
-| DFlash, 2 requests, one card | 233 | 98 | 114 | |
-| DFlash, 4 requests, one card | **343** | 156 | 128 | |
-| DFlash, 2 requests, two cards `replica` | 304 | 126 | 151 | |
-| DFlash, 4 requests, two cards `replica` | 433 | 189 | 199 | |
-| DFlash, 8 requests, two cards `replica` | **553** | **311** | **189** | |
+| setup | code | prose | tool calls |
+|---|---:|---:|---:|
+| MTP, 1 request, one card | 135 | 50 | 102 |
+| MTP, 1 request, two cards `tp` | 138 | 74 | 115 |
+| MTP, 4 requests, one card | 237 | 140 | 122 |
+| MTP, 2 requests, two cards `replica` | 168 | 99 | 144 |
+| MTP, 4 requests, two cards `replica` | 283 | 172 | 168 |
+| MTP, 8 requests, two cards `replica` | 435 | 268 | 206 |
+| DFlash, 1 request, one card | 139 (109-170) | 75 | 149 (115-199) |
+| DFlash, 1 request, two cards `tp` | 178 (139-217) | 97 | 181 (139-257) |
+| DFlash, 2 requests, one card | 233 | 98 | 114 |
+| DFlash, 4 requests, one card | **343** | 156 | 128 |
+| DFlash, 2 requests, two cards `replica` | 304 | 126 | 151 |
+| DFlash, 4 requests, two cards `replica` | 433 | 189 | 199 |
+| DFlash, 8 requests, two cards `replica` | **553** | **311** | **189** |
 
 DFlash is `--spec dflash --draft-model urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound`
 
@@ -271,41 +344,43 @@ Sampled at the model's own settings (each model's generation_config.json: temper
 
 ### Qwen4-35B-A3B
 
-Prefill, t/s:
+Prefill, t/s. `b70-decode --bench --prefill-length` runs one untimed prompt pass of the first length and its `--tg`
+ids before the timed ones, so the 4k pass is not timed on a card still at idle clocks.
 
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
-| one card, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 9,739 | 8,872 |
-| one card, prompt pass, `--prefill-backend l0-int8 --kv-cache int8` | **10,523** | 9,659 |
-| two cards `tp`, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 9,528 | 11,867 |
-| two cards `tp`, prompt pass, `--prefill-backend l0-int8 --kv-cache int8` | 10,144 | **12,438** |
-| one card, served (llama-benchy, cold), DFlash 2 | 7,132 | 7,862 |
-| one card, served (llama-benchy, cold), MTP | 7,881 | 7,912 |
-| one card, served, `--prefill-backend l0-int8` (opt-in) | 7,651 | 8,050 |
-| two cards `tp`, served (llama-benchy, cold), DFlash 2 | 8,682 | 10,749 |
+| one card, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 9,690 | 8,836 |
+| one card, prompt pass, `--prefill-backend l0-int8 --kv-cache int8` | 10,235 | 9,521 |
+| two cards `tp`, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 10,760 | 11,860 |
+| two cards `tp`, prompt pass, `--prefill-backend l0-int8 --kv-cache int8` | **11,443** | 12,442 |
+| two cards `pp`, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 9,634 | 13,421 |
+| two cards `pp`, prompt pass, `--prefill-backend l0-int8 --kv-cache int8` | 10,090 | **14,425** |
+| two cards `replica`, 2 prompts sent together (total), DFlash 2 | 16,773 | |
+| two cards `replica`, 8 prompts sent together (total), DFlash 2 | 13,457 | |
 | two cards `tp`, 4 prompts sent together (total), DFlash 2 | 9,389 | |
 | two cards `pp`, 4 prompts sent together (total), DFlash 2 | 7,124 | |
-| two cards `replica`, 8 prompts sent together (total), DFlash 2 | 13,457 | |
 
-Generation, t/s (several requests: the total; llama-benchy tg128 after 4k / 32k / 128k tokens of context,
-mean of 3 for the single-request llama-benchy rows). The one-card and `replica` DFlash 2 rows use
-`urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound`. The two-card pipeline and tensor parallel rows use
-`RadixArk/Qwen4-35B-A3B-Dflash2`. On one card, the int4 export reaches 1.04× the tool-call and 1.06× the prose
-throughput of the bf16 release on matching text, with code throughput level. Code is
-3 of its 5 tasks on both proposers (code-queue and code-cli repeat themselves and are left out):
+The prompts sent together are served (llama-benchy through `tools/bench/benchy_n.py`, cold), measured for 1.6.0: the
+prompt pass has not changed since.
 
-| setup | code | prose | tool calls | llama-benchy |
-|---|---:|---:|---:|---:|
-| 1 request, one card, DFlash 2 | 307 (260-343) | 186 (169-197) | 211 (131-320) | 209 (4k) |
-| 1 request, one card, MTP | 164 (159-167) | 142 (128-154) | 191 (154-275) | 176 / 157 / 137 |
-| 1 request, two cards `tp`, DFlash 2 | 333 (292-395) | 177 (148-199) | 226 (125-358) | 239 / 212 / 181 |
-| 4 requests, one card, MTP | 274 | 226 | 160 | |
-| 2 requests, two cards `replica` (one a card), DFlash 2 | 620 (266-352 a request) | 372 (169-199) | 425 (133-320) | 394 (4k). Prefill 16,773 t/s at 4k |
-| 8 requests, two cards `replica`, MTP | 372 | 327 | 248 | |
-| 8 requests, two cards `replica`, DFlash 2 | 972 (107-142 a request) | 586 (57-87) | 438 (19-185) | 615 (4k, total) |
-| 4 requests, two cards `tp`, DFlash 2 | 452 (105-128 a request) | 255 (54-78) | 179 (21-121) | 331 (4k, total) |
-| 8 requests, two cards `tp`, DFlash 2 | 464 (52-65 a request) | 218 (19-39) | | |
-| 4 requests, two cards `pp`, DFlash 2 | 511 (119-138 a request) | 269 (46-81) | 198 | 275 (4k, total) |
+Generation on the repository's own sets (`tools/bench/served_bench.py`, greedy), measured for 1.6.0, t/s (several
+requests: the total). The DFlash 2 rows use the int4 drafter `urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound` in
+every mode. On one card it reaches 1.04x the tool-call and 1.06x the prose throughput of the bf16 release
+`RadixArk/Qwen4-35B-A3B-Dflash2` on matching text, with code throughput level. Code is 3 of its 5 tasks on both
+proposers (code-queue and code-cli repeat themselves and are left out):
+
+| setup | code | prose | tool calls |
+|---|---:|---:|---:|
+| 1 request, one card, DFlash 2 | 307 (260-343) | 186 (169-197) | 211 (131-320) |
+| 1 request, one card, MTP | 164 (159-167) | 142 (128-154) | 191 (154-275) |
+| 1 request, two cards `tp`, DFlash 2 | 333 (292-395) | 177 (148-199) | 226 (125-358) |
+| 4 requests, one card, MTP | 274 | 226 | 160 |
+| 2 requests, two cards `replica` (one a card), DFlash 2 | 620 (266-352 a request) | 372 (169-199) | 425 (133-320) |
+| 8 requests, two cards `replica`, MTP | 372 | 327 | 248 |
+| 8 requests, two cards `replica`, DFlash 2 | 972 (107-142 a request) | 586 (57-87) | 438 (19-185) |
+| 4 requests, two cards `tp`, DFlash 2 | 452 (105-128 a request) | 255 (54-78) | 179 (21-121) |
+| 8 requests, two cards `tp`, DFlash 2 | 464 (52-65 a request) | 218 (19-39) | |
+| 4 requests, two cards `pp`, DFlash 2 | 511 (119-138 a request) | 269 (46-81) | 198 |
 
 The drafter against MTP on the same server and text (served golden and tool-call sets, one request at a time, the
 DFlash 2 drafter's t/s over MTP's): `pp` code 337 against 220 (x1.53), prose 153 against 151 (x1.01), tool calls x1.04
@@ -348,100 +423,93 @@ Sampled at the model's own settings (generation_config.json; 8 seeds a prompt, 2
 
 ## Reproducing these numbers
 
-The README's table is measured with two clients anyone can run against their own `b70-serve`:
-[llama-benchy](https://github.com/eugr/llama-benchy) (`pip install llama-benchy`, the llama-bench of OpenAI endpoints)
-for prefill and plain decode, and [tools/bench/served_bench.py](../tools/bench/served_bench.py) (this repository,
-Python's standard library only) for code, prose and tool calls. Start the server for the row, wait until
-`GET /health` answers 200, then run the clients one after the other, nothing else on the cards.
+Start the server for the row, wait until `GET /health` answers 200, then run the clients one after the other, nothing
+else on the cards.
 
-The server, per README row (`b70-serve` as in the README's Run section; one card: `--parallel 1`, or a host with one
-B70):
+**Served decode: [BetterBench](https://github.com/GGZ14/BetterBench)** (`pip install -e .` from its checkout; Python
+3.10+). BetterBench sends no `chat_template_kwargs`, so a few lines turn thinking off on every request (Inkling 2 Mini:
+its lowest effort):
 
-| README row | `b70-serve` for code / prose / tool calls | prefill: add | llama-benchy `--pp` |
-|---|---|---|---:|
-| Inkling 2 Mini, one card | `thinkingmachines/Inkling-2-Mini --parallel 1` | `--prefill-backend l0-int8 --kv-cache int8` | 4096 |
-| Inkling 2 Mini, two cards | `thinkingmachines/Inkling-2-Mini --parallel tp` | prefill on `--parallel pp` with `--prefill-backend l0-int8 --kv-cache int8` | 32768 |
-| Qwen3.8-27B, one card | `urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel 1 --spec dflash --draft-model urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` | `--prefill-backend l0-int8` | 4096 |
-| Qwen3.8-27B, two cards `tp` | the same with `--parallel tp` | `--prefill-backend l0-int8` | 4096 |
-| Qwen4-35B-A3B, one card | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel 1` | prefill: `b70-decode urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --bench --prefill-length 4096,32768 --tg 64 --max-len 33280`, and the same with `--prefill-backend l0-int8 --kv-cache int8` (the cell: the faster) | 4096 |
-| Qwen4-35B-A3B, two cards `tp` | the same with `--parallel tp` | prefill: the same two `b70-decode` runs with `--parallel tp` | 4096 |
-| Qwen4-35B-A3B, two cards `replica`, 2 requests | the same with `--parallel replica` | - | 4096 |
-| Qwen4-35B-A3B, two cards `replica`, 8 requests, DFlash 2 | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel replica --max-num-seqs 8` | - | - |
-| Qwen4-35B-A3B, two cards `pp`, 4 requests, DFlash 2 | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel pp --max-num-seqs 4` | - | - |
-| Qwen4-35B-A3B, two cards `tp`, 4 requests, DFlash 2 | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel tp --max-num-seqs 4` | - | - |
-| Qwen4-35B-A3B, two cards `tp`, 8 requests, DFlash 2 | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel tp --max-num-seqs 8` | - | - |
-| Inkling 2 Mini, two cards `tp`, 8 requests | `thinkingmachines/Inkling-2-Mini --parallel tp --max-num-seqs 8` | - | - |
-| Qwen3.8-27B, two cards `tp`, 8 requests, MTP | `urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel tp --max-num-seqs 8` | - | - |
-| Qwen3.8-Flash-Next, `pp` | `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ --parallel pp --n-gram-location ssd --weights-cache <DIR> --prefill-backend l0-int8 --kv-cache int8` | - | 32768 |
-| Qwen3.8-Flash-Next, `tp` | `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ --parallel tp --n-gram-location ssd --weights-cache <DIR>` | `--prefill-backend l0-int8 --kv-cache int8` | 32768 |
+```sh
+cat > bb_nothink.py <<'PY'
+import sys
+import betterbench.client as client
+from betterbench.cli import main
+_build = client._build_payload
+def _payload(*args, **kwargs):
+    p = _build(*args, **kwargs)
+    p.setdefault("chat_template_kwargs", {"enable_thinking": False})
+    return p
+client._build_payload = _payload
+sys.exit(main())
+PY
+M=$(curl -s localhost:8000/v1/models | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+# one request: the standard profile (the README), then greedy
+python3 bb_nothink.py run --endpoint http://localhost:8000/v1 --model "$M" --decode --out std.json
+python3 bb_nothink.py run --endpoint http://localhost:8000/v1 --model "$M" --decode --greedy --out greedy.json
+# several requests (N = the server's --max-num-seqs): the sweep over every category, then code and prose at N
+echo '{"concurrency_levels": [1, 2, 4, 8]}' > levels-all.json   # up to N
+echo '{"concurrency_levels": [8]}' > levels-n.json               # N
+python3 bb_nothink.py run --endpoint http://localhost:8000/v1 --model "$M" --concurrency --config levels-all.json --out all.json
+python3 bb_nothink.py run --endpoint http://localhost:8000/v1 --model "$M" --concurrency --config levels-n.json --categories code --out code.json
+python3 bb_nothink.py run --endpoint http://localhost:8000/v1 --model "$M" --concurrency --config levels-n.json --categories prose --out prose.json
+# add --greedy to each for the greedy profile
+```
+
+The README's **BetterBench** cell is `std.json`'s combined (weighted) decode, **code** and **prose** its categories;
+for several requests the cells are the aggregate t/s at N of `all.json`, `code.json` and `prose.json`.
+
+**Prefill: the prompt pass alone**, one load for both lengths; the cell is the faster of the default pass and
+`--prefill-backend l0-int8 --kv-cache int8` at the row's size (`int8` in the label for the latter):
+
+```sh
+b70-decode <repo> --parallel 1 --bench --prefill-length 4096,32768 --tg 64 --max-len 33280
+b70-decode <repo> --parallel 1 --bench --prefill-length 4096,32768 --tg 64 --max-len 33280 --prefill-backend l0-int8 --kv-cache int8
+```
+
+`b70-decode --bench --prefill-length` runs one untimed prompt pass of the first length and its `--tg` ids before the
+timed ones, so the 4k pass is not timed on a card still at idle clocks. Inkling 2 Mini's table above uses
+`--prefill-length 4096,16384,32768,65536 --max-len 66560`.
+
+The server and prompt pass per README row (`b70-serve` as in the README's Run section; one card: `--parallel 1`, or a
+host with one B70):
+
+| README row | `b70-serve` | prefill |
+|---|---|---|
+| Qwen4-35B-A3B, one card | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel 1` | `b70-decode` as above |
+| Qwen4-35B-A3B, two cards `tp` / `pp` | the same with `--parallel tp` / `--parallel pp` | `b70-decode` with `--parallel tp` / `pp` |
+| Qwen4-35B-A3B, two cards `replica`, 2 / 8 requests | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel replica --max-num-seqs 2` / `8` | N prompts together (below) |
+| Qwen4-35B-A3B, two cards `tp`, 4 / 8 requests | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel tp --max-num-seqs 4` / `8` | N prompts together (4 requests) |
+| Qwen4-35B-A3B, two cards `pp`, 4 requests | `urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel pp --max-num-seqs 4` | N prompts together |
+| Inkling 2 Mini, one card | `thinkingmachines/Inkling-2-Mini --parallel 1` | `b70-decode` as above |
+| Inkling 2 Mini, two cards `tp` | `thinkingmachines/Inkling-2-Mini --parallel tp` | `b70-decode` with `--parallel pp` (the cell: 32k) |
+| Inkling 2 Mini, two cards `tp`, 8 requests | `thinkingmachines/Inkling-2-Mini --parallel tp --max-num-seqs 8` | - |
+| Qwen3.8-27B, one card | `urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel 1 --spec dflash --draft-model urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` | `b70-decode` as above |
+| Qwen3.8-27B, two cards `tp` | the same with `--parallel tp` | `b70-decode` with `--parallel tp` |
+| Qwen3.8-27B, two cards `tp`, 8 requests, MTP | `urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel tp --max-num-seqs 8` | - |
+| Qwen3.8-Flash-Next, two cards `tp` | `urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ --parallel tp --n-gram-location ssd --weights-cache <DIR>` | `b70-decode` with `--parallel tp --weights-cache <DIR>` (the cell: 32k) |
 
 Everything else stays at its default: `--spec auto` (it takes the DFlash 2 drafter where one is downloaded; the
 startup line `spec: ...` names the proposer), `--max-len auto`, `--max-num-seqs 1`, `--kv-cache bf16` and
 `--prefill-backend l0` unless the row adds them. The projected row is a projection for other hardware, not a
 measurement.
 
-The 4- and 8-request rows run the same command with `--concurrency 4` or `--concurrency 8` (all the requests together; each request timed by its server record, found by its body; the cell is a request's geometric mean times the requests). Their prefill is N 4k prompts sent together: `benchy_n.py --concurrency N --pp 4096 --depth 0 --tg 16`, N x 4,096 over the prompt phase (the first request's start to the last first token); their llama-benchy cell is `benchy_n.py --concurrency N` (2k prompts after 4k of context), the total at N.
+**N prompts sent together** (the prefill cell of the rows with several requests): `tools/bench/benchy_n.py --url
+http://localhost:8000 --tokenizer <repo> --log-dir DIR --out OUT --concurrency N --pp 4096 --depth 0 --tg 16`, the
+server started with `--log-requests DIR`: N x 4,096 over the prompt phase (the first request's start to the last
+first token).
 
-Code, prose and tool calls (one request at a time, greedy, at most 256 ids each; from a checkout of this repository):
-
-```sh
-python3 tools/bench/served_bench.py --url http://localhost:8000
-```
-
-It prints one line a request and the README's three columns, each the geometric mean over its requests with the
-slowest and fastest request in brackets (the tables here give that range where they spread widely; the README gives
-the mean alone): code and prose are five chat tasks each (`tests/golden/bench/`: code - an LRU cache class with its
-tests, a duration parser with pytest tests, a refactor of a report function, a C++ blocking queue with a
-producer/consumer check, a log-statistics command line tool; prose - a short story, an explanatory essay on tides, a
-customer email, a beginner's guide to sourdough, a retirement speech), tool calls the 36 tool-call conversations
-(`tests/golden/toolcall/`). All are chat requests with thinking off. Code and prose run to exactly 256 ids (every
-task's natural answer is longer); a tool call ends where the model ends its answer (one call, a few dozen ids), so its
-speed is that of the call a user's agent receives, not of ids forced after it. An answer of fewer than 8 ids is too
-short to time: its line says so and the table leaves it out and says how many were. An answer that is largely a repeat
-of itself (more than 30 % of its 16-token windows appeared earlier in it) is printed with a warning and left out, and
-the table says how many were: a speculative proposer accepts a loop almost whole, so one loop would inflate a figure.
-Each speed is decode only, the ids after the first over the time from the first id to the last. It times the answer
-an agent reads: Inkling 2 Mini has no hard "thinking off" (its lowest effort still opens with a reasoning block,
-which the server returns as `reasoning_content`), so for a request with reasoning the speed is the ids after it
-(`usage.completion_tokens_details.reasoning_tokens`) over the time from the last reasoning id to the last id, and the
-request is sent again with `max_tokens` raised by its reasoning ids, so the answer is still 256 ids. The client times the
-stream; the README's numbers take the same two times from the server's own record of each request, with the server
-started with `--log-requests DIR` and the client given `--server-log DIR` on the same machine (on the box this was
-within 0.3 % of the stream's figure).
-
-Prefill (a cold prompt, served, one at a time):
+**The repository's own sets** (code, prose and tool calls; one request at a time,
+greedy, at most 256 ids each; from a checkout of this repository, the server started with `--log-requests DIR`):
 
 ```sh
-llama-benchy --base-url http://localhost:8000/v1 --tokenizer <the model's repo id> \
-    --pp 4096 --tg 128 --depth 0 --runs 3 --no-cache --exact-tg --extra-body temperature=0
+python3 tools/bench/served_bench.py --url http://localhost:8000 --server-log DIR
 ```
 
-The figure is the `pp4096` row's `t/s`: the prompt's tokens over the time to the first streamed token (llama-benchy's
-`est_ppt`, the request's network round trip taken off), with the drafter and the prefix cache loaded as served.
-`--no-cache` makes every prompt new, so none is a prefix cache hit. Use `--pp 32768` for the rows given at 32k.
-Use the plain-decode command below on the row's code, prose and tool-call server for the README's llama-benchy column.
-
-Plain decode at a given context (the llama-benchy column above: tg128 after 4k / 32k / 128k tokens of context):
-
-```sh
-llama-benchy --base-url http://localhost:8000/v1 --tokenizer <the model's repo id> \
-    --pp 2048 --tg 128 --depth 4096 32768 131072 --runs 3 --no-cache --exact-tg --extra-body temperature=0
-```
-
-The README reports the `tg128 @ d<depth>` row's `t/s` at the depth in the cell's label. llama-benchy continues a
-book, which exercises the drafter on different text from the code, prose, and tool-call prompts.
-
-Several requests: llama-benchy 1 against N (`--pp 2048 --tg 128 --depth 4096`, a cold prompt each, greedy), the
-server started with `--log-requests DIR`:
-
-```sh
-python3 tools/bench/benchy_n.py --url http://localhost:8000 --tokenizer <the model's repo id> \
-    --log-dir DIR --out OUT --concurrency 1 4
-```
-
-It runs llama-benchy once at each concurrency and prints, from the server's records of the run, a table per
-concurrency: the total t/s (the generated ids over the first request's first token to the last request's last id),
-each request's own t/s, the first-token times (mean and last), the prompt phase (the first request's start to the
-last first token) and the decode-only total after all prompts are in, beside llama-benchy's own tg row. `--model
-MODEL --out OUT` starts and stops the server itself; `--analyze LOG_DIR` reprints the table from an existing run's
-records.
+It prints one line a request and three columns, each the geometric mean over its requests with the slowest and
+fastest request in brackets: code and prose are five chat tasks each (`tests/golden/bench/`), tool calls the 36
+tool-call conversations (`tests/golden/toolcall/`), all with thinking off. Code and prose run to exactly 256 ids; a
+tool call ends where the model ends its answer. An answer of fewer than 8 ids is too short to time, and an answer that
+is largely a repeat of itself (more than 30 % of its 16-token windows appeared earlier in it) is left out; the table
+says how many were. Each speed is decode only, the ids after the first over the time from the first id to the last,
+taken from the server's own record of each request. With `--concurrency N` it runs N clients, each walking the sets.

@@ -25,7 +25,10 @@
 //                work-group (gemv's 64 work-items, grid (N/64, S)); 1: the in-work-group split-K
 // - 2 column sub-groups x 8 K-slice sub-groups (256 work-items, grid
 //                (N/32, 1)), groups interleaved across the slices, the slices reduced through SLM in
-//                slice order; the output is then ONE slice (S must be 1). WG_KSL: another slice count than 8
+//                slice order; the output is then ONE slice (S must be 1). WG_KSL: another slice count than 8;
+//                2: the same work-group and interleave (grid (N/32, S)), int4 only, kept bitwise SPLITK 0 - each
+//                group's DPAS sum and scale stored to SLM and the column's first sub-group adding them in group
+//                order (SPLITK 0's acc += group x scale), the output SPLITK 0's S slices
 //   DEQ          0: xor + arithmetic shift (gemv's GEMV_DEQ_SHIFT); 1: the magic-exponent form - the
 //                nibble OR'd into the mantissa of bf16 0x4300 (= 128 + q) and 136 subtracted in fp32.
 //                Both produce the exact bf16 integer q - 8, so the DPAS inputs - and the output - are
@@ -134,7 +137,10 @@
 #if (N % (SG * NSGN)) != 0
 #error "gemm_sm: N must be a multiple of 16 x NSGN"
 #endif
-#if SPLITK && S != 1
+#if SPLITK == 2 && (LAYOUT > 1 || defined(QKV_NKV) || INK_ATTN_POST)
+#error "gemm_sm: the ordered in-work-group split-K (SPLITK 2) is int4 only"
+#endif
+#if SPLITK == 1 && S != 1
 #error "gemm_sm: the in-work-group split-K writes one slice (S 1)"
 #endif
 #if LAYOUT == 2 && S != 1
@@ -163,7 +169,7 @@
 #define GEMV_TP_SEND 0
 #endif
 #if GEMV_TP_SEND
-#if LAYOUT > 1 || TP_FOLD_SEND || defined(QKV_NKV) || defined(GATE) || INK_ATTN_POST
+#if LAYOUT > 1 || SPLITK == 2 || TP_FOLD_SEND || defined(QKV_NKV) || defined(GATE) || INK_ATTN_POST
 #error "gemm_sm GEMV_TP_SEND: the int4 forms"
 #endif
 #ifndef TP_MROWS
@@ -350,6 +356,11 @@ __kernel void gemm_sm(__global const uint* restrict w,
 
   float8 acc[RB];
   for (int rb = 0; rb < RB; ++rb) acc[rb] = (float8)0.0f;
+#if SPLITK == 2
+  // [group of the slice][column sub-group][row block][lane]: each group's DPAS sum, and its scale, for the ordered chain
+  __local float8 term[G_PER_S][NSGN][RB][SG];
+  __local float term_scale[G_PER_S][NSGN][SG];
+#endif
 #if I8_AHEAD
   char16 wn[4];
   for (int d = 0; d < 4; ++d) wn[d] = as_char16(intel_sub_group_block_read_uc16(I8_G(gbase, d)));
@@ -458,9 +469,22 @@ __kernel void gemm_sm(__global const uint* restrict w,
         gacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, gacc[rb]);
       }
     }
+#if SPLITK == 2
+    for (int rb = 0; rb < RB; ++rb) term[g - s * G_PER_S][col_sg][rb][lane] = gacc[rb];
+    term_scale[g - s * G_PER_S][col_sg][lane] = scale;
+#else
     for (int rb = 0; rb < RB; ++rb) acc[rb] += gacc[rb] * scale;
 #endif
+#endif
   }
+#if SPLITK == 2
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (ks != 0) return;
+  for (uint gi = 0; gi < G_PER_S; ++gi) {
+    const float scale = term_scale[gi][col_sg][lane];
+    for (int rb = 0; rb < RB; ++rb) acc[rb] += term[gi][col_sg][rb][lane] * scale;
+  }
+#endif
 
   // ---- the end of the K walk: acc[rb].s(r) = row rb*8 + r, column n ---------------------------
 #if SPLITK == 1

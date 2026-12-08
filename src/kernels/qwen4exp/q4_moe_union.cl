@@ -125,6 +125,17 @@ inline void tile_dot_nr(const __global uint* restrict tile, const __global ushor
     uint wv[8];
     load_tile8(tile, lane, wv);
     const float scale = vload_half(lane, (const __global half*)(tile + 128));
+    // Each row's 64 activations of the k-group in one block read (lane l holds k l, 16 + l, 32 + l, 48 + l), made fp32
+    // once; k 8 j + i is component j / 2 of lane 8 (j % 2) + i (sub_group_broadcast at a constant lane) - not a
+    // uniform load and a conversion a product. With the fma below, the chain is the down's cost at 5..16 rows, not its
+    // bytes: Qwen4-35B-A3B's 8-row down 34.9 -> 12.9 us every row the same experts, 63.6 -> 43.8 random routes
+    // (qwen4exp_moe_plan_test --time, the down alone), the same partials bit for bit.
+    float4 xf[M];
+    #pragma unroll
+    for (uint r = 0; r < nr; ++r) {
+      const ushort4 xr = intel_sub_group_block_read_us4(x + xo[r] + g * GROUP);
+      xf[r] = (float4)(bf16f(xr.s0), bf16f(xr.s1), bf16f(xr.s2), bf16f(xr.s3));
+    }
     float gacc[M];
     #pragma unroll
     for (uint r = 0; r < nr; ++r) gacc[r] = 0.f;
@@ -133,18 +144,16 @@ inline void tile_dot_nr(const __global uint* restrict tile, const __global ushor
       float f[8];
       #pragma unroll
       for (uint k = 0; k < 8; ++k) f[k] = (float)((int)((wv[j] >> (4 * k)) & 0xFu) - 8);
+      // dot8's a += f x x as one fma: f is an integer of -8..7 and x a bf16 (8 significant bits), so the product is
+      // exact in fp32 and fma(f, x, a) rounds the same sum as dot8's product then add - bitwise, at half the
+      // instructions
       #pragma unroll
       for (uint r = 0; r < nr; ++r) {
-        const ushort8 xv = vload8(0, x + xo[r] + g * GROUP + j * 8);
+        const float xc = j < 2 ? xf[r].s0 : j < 4 ? xf[r].s1 : j < 6 ? xf[r].s2 : xf[r].s3;
+        const uint l0 = (j % 2) * 8;
         float a = 0.f;
-        a += f[0] * bf16f(xv.s0);
-        a += f[1] * bf16f(xv.s1);
-        a += f[2] * bf16f(xv.s2);
-        a += f[3] * bf16f(xv.s3);
-        a += f[4] * bf16f(xv.s4);
-        a += f[5] * bf16f(xv.s5);
-        a += f[6] * bf16f(xv.s6);
-        a += f[7] * bf16f(xv.s7);
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) a = fma(f[i], sub_group_broadcast(xc, l0 + i), a);
         gacc[r] += a;
       }
     }
@@ -821,31 +830,33 @@ __kernel void q4_moe_down(__global const uint* restrict plan, __global const ush
 #endif
   for (uint base = PL_FIRST(PL_CH_DN); base < n_all; base += PL_STEP(PL_CH_DN)) {
     const uint n = min((uint)PL_N(PL_CH_DN), n_all - base);
-    uint xo[M], rs[M];
+    uint xo[PL_N(PL_CH_DN)], rs[PL_N(PL_CH_DN)];   // a pass's rows (PL_ROWS: a chunk's)
     #pragma unroll
-    for (uint r = 0; r < M; ++r) {
+    for (uint r = 0; r < PL_N(PL_CH_DN); ++r) {
       rs[r] = plan[PL_PAIRS + off + base + min(r, n - 1)];
       xo[r] = rs[r] * INTER;
     }
     // Three row counts, not tile_dot_rows' nine: its chain kept v, xo and rs in private memory (scratch: 1152-1536 B a
-    // thread at 6..8 rows, 2048 at 16). Rows n..M-1 of the M form repeat the last pair's row and are not stored; a
-    // row's chain is the same at any count, so the partials are bitwise (q4m 16-row block 528 -> 394 us).
-    float v[DN_KS][M];
+    // thread at 6..8 rows, 2048 at 16). Rows n.. of the chunk's form repeat the last pair's row and are not stored; a
+    // row's chain is the same at any count, so the partials are bitwise (q4m 16-row block 528 -> 394 us). PL_ROWS: the
+    // chunk's 4 rows, not M (q4m's 16-row rows list, every row the same experts: down 88.4 -> 34.4 us with the fma
+    // chain).
+    float v[DN_KS][PL_N(PL_CH_DN)];
     for (uint q = 0; q < DN_KS; ++q) {   // K slice q: q4_moe_down's sub-group (slot, q) chain
       const uint g0 = q * (G_DN / DN_KS), g1 = g0 + G_DN / DN_KS;
       const __global uint* restrict wt = (shared ? w_sh : Q4_EXPERT_DN(w, e)) + ((size_t)n_tile * G_DN + g0) * TILE_U32;
       #pragma unroll
-      for (uint r = 0; r < M; ++r) v[q][r] = 0.f;
+      for (uint r = 0; r < PL_N(PL_CH_DN); ++r) v[q][r] = 0.f;
       if (n == 1) tile_dot_nr(wt, h, xo, 1, g0, g1, lane, v[q]);
       else if (n == 2) tile_dot_nr(wt, h, xo, 2, g0, g1, lane, v[q]);
-      else tile_dot_nr(wt, h, xo, M, g0, g1, lane, v[q]);
+      else tile_dot_nr(wt, h, xo, PL_N(PL_CH_DN), g0, g1, lane, v[q]);
     }
     for (uint stride = DN_KS / 2; stride > 0; stride >>= 1)   // the K-slice tree, the form above's order
       for (uint k = 0; k < stride; ++k)
         #pragma unroll
-        for (uint r = 0; r < M; ++r) v[k][r] += v[k + stride][r];
+        for (uint r = 0; r < PL_N(PL_CH_DN); ++r) v[k][r] += v[k + stride][r];
     #pragma unroll
-    for (uint r = 0; r < M; ++r)
+    for (uint r = 0; r < PL_N(PL_CH_DN); ++r)
       if (r < n) part[(size_t)rs[r] * HIDDEN + col] = v[0][r];
   }
 }

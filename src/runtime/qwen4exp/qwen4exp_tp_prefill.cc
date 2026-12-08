@@ -314,12 +314,10 @@ void Qwen4ExpTpEngine::prepare_prefill() {
     for (const std::unique_ptr<Seq>& sq : seqs_)   // every request's CPU copy of the rows
       if (sq->cpu) sq->cpu->set_rows(r, D.lend->rows());
   }
-  pf_lend_ = [this, ps] {
+  pf_lend_ = [this, ps](bool wait) {
     for (uint32_t r = 0; r < 2; ++r)
       if (Q4LendState* L = ps->dev[r]->lend.get()) {
-        const bool was = L->all_lent();
-        L->lend();
-        if (!was && L->all_lent())
+        if (wait ? L->finish() : L->lend())
           for (const std::unique_ptr<Seq>& sq : seqs_)   // every request's CPU copy of the rows
             if (sq->cpu) sq->cpu->set_rows(r, L->rows());
       }
@@ -491,9 +489,8 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
   const bool staged = ids.size() >= kPfRingMinRows;
   for (uint32_t r = 0; r < 2; ++r)
     if (Q4LendState* L = P.dev[r]->lend.get()) {
-      const uint32_t was = L->level_;
-      L->reclaim(staged, P.dev[r]->tp[wide][0].rows);
-      if (was != L->level_)   // the level's rows changed (the lent requests' rows stay laid over them)
+      // the table's rows changed (the lent requests' rows stay laid over them)
+      if (L->reclaim(staged, P.dev[r]->tp[wide][0].rows))
         for (const std::unique_ptr<Seq>& sq : seqs_)   // every request's CPU copy of the rows
           if (sq->cpu) sq->cpu->set_rows(r, L->rows());
       P.dev[r]->ring->use_level(L->level_);   // its staged rows over the experts this prompt leaves lent
@@ -959,9 +956,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   const bool staged = total >= kPfRingMinRows;
   for (uint32_t r = 0; r < 2; ++r)
     if (Q4LendState* L = P.dev[r]->lend.get()) {
-      const uint32_t lv = L->level_;
-      L->reclaim(staged, P.dev[r]->tp[wide][0].rows);
-      if (lv != L->level_)
+      if (L->reclaim(staged, P.dev[r]->tp[wide][0].rows))
         for (const std::unique_ptr<Seq>& sq : seqs_)
           if (sq->cpu) sq->cpu->set_rows(r, L->rows());
       P.dev[r]->ring->use_level(L->level_);

@@ -74,6 +74,25 @@ class Walk {
     for (const std::string& v : {kd::rerank_variant(w_.candidates, d_.hidden),
                                  ctrls_ ? kd::select_seqs_variant(M_, fold()) : kd::select_variant(d_.v2(), sh_, fold())})
       require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
+    if (hs_->halves() && !ctrls_) {   // card 1's half once x is here, then both halves' 16 merged
+      step_.list.wait_event(hs_->x_ready);
+      half_head(t, 1, hs_->rows1->ptr(), hs_->x->ptr(), hs_->logits->ptr(), hs_->tpart->ptr(), hs_->candidate->ptr(),
+                hs_->cand1->ptr(), hs_->unary1->ptr());
+      step_.list.wait_event(hs_->c_ready);
+      {   // df_rerank_merge(c0, u0, c1, u1, cand, unary), a work-item a draft row
+        l0::Kernel& k = kernel(kd::rerank_merge_variant(), "df_rerank_merge", kd::kM);
+        k.arg_ptr(0, hs_->cand0->ptr());
+        k.arg_ptr(1, hs_->unary0->ptr());
+        k.arg_ptr(2, hs_->cand1->ptr());
+        k.arg_ptr(3, hs_->unary1->ptr());
+        k.arg_ptr(4, hs_->cand->ptr());
+        k.arg_ptr(5, hs_->unary->ptr());
+        launch(k, 1);
+      }
+      if (d_.v2()) gemv(*w_.sel_proj, hs_->x->ptr(), hs_->hid->ptr());
+      select(control, hs_->cand->ptr(), hs_->unary->ptr(), d_.v2() ? hs_->hid->ptr() : hs_->unary->ptr());
+      return finish(head_launches(d_) + 4, "split head over the vocabulary halves");
+    }
     rerank(t, hs_->x->ptr(), hs_->candidate->ptr(), hs_->cand->ptr(), hs_->unary->ptr());
     if (d_.v2()) gemv(*w_.sel_proj, hs_->x->ptr(), hs_->hid->ptr());
     select(control, hs_->cand->ptr(), hs_->unary->ptr(), d_.v2() ? hs_->hid->ptr() : hs_->unary->ptr());
@@ -270,6 +289,16 @@ class Walk {
     }
     layer_ = -1;
     norm(b_.resid.ptr(), w_.final_norm->as<float>());
+    if (hs_ && hs_->halves() && !ctrls_) {   // tp's vocabulary halves: x to card 1, then card 0's half beside card 1's
+      step_.list.copy(hs_->x->ptr(), b_.x.ptr(), hs_->x->size());
+      step_.list.barrier_signal(hs_->x_ready);
+      half_head(t, 0, w_.candidate_head->mem.ptr(), b_.x.ptr(), b_.logits.ptr(), b_.tpart.ptr(), b_.candidate->ptr(),
+                hs_->cand0->ptr(), hs_->unary0->ptr());
+      step_.list.barrier_signal(hs_->c_ready);
+      // the session's blocks go back to the host after the head's list alone (it writes the readback)
+      return finish(draft_launches(d_, true) - head_launches(d_) + 1, "split draft's layers over the vocabulary halves",
+                    false);
+    }
     if (w_.candidate_head) {
       i4_linear(M_ - 1, H, N, w_.candidate_head->mem.ptr(), at(b_.x.ptr(), size_t(H) * 2), b_.logits.ptr(),
                 w_.candidate_bits == 2 ? 3u : 1u);
@@ -344,6 +373,38 @@ class Walk {
   void rerank(const DFlashTarget& t, const void* x, const void* candidate, const void* cand, const void* unary) {
     auto& k = kernel(kd::rerank_variant(w_.candidates, d_.hidden), "df_rerank", w_.candidates * 4);
     rerank_args(k, t, x, candidate, cand, unary);
+  }
+  // card r's vocabulary half of the split head (DFlashHeadSide::halves): the 2-bit pass over its rows `rows` (x's
+  // draft rows 1..), its 64 candidates a row and their rescore on its int8 half - its top 16 a row, ids global, into
+  // cand / unary
+  void half_head(const DFlashTarget& t, uint32_t r, const void* rows, const void* x, const void* logits,
+                 const void* tpart, const void* candidate, const void* cand, const void* unary) {
+    constexpr uint32_t N = kd::kTpVocabHalf;
+    const uint32_t H = d_.hidden, used = r == 0 ? N : t.vocab_used - N;
+    const std::string cv = kd::candidate_half_variant(used, w_.candidates),
+                      rv = kd::rerank_half_variant(used, r * N, w_.candidates, H);
+    for (const std::string& v : {cv, rv, kd::rerank_merge_variant()})
+      require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
+    require(w_.candidate_head && w_.candidate_bits == 2 && hs_->heads[r]->kind == model::WeightKind::Int8 &&
+                hs_->heads[r]->shape.N == N && hs_->heads[r]->shape.K == H,
+            "the split head's halves are the 2-bit candidate pass over a card's int8 vocabulary half");
+    i4_linear(M_ - 1, H, N, rows, at(x, size_t(H) * 2), logits, 3);
+    {
+      auto& k = kernel(cv, "df_candidate_select1", kd::kWg);
+      k.arg_ptr(0, logits);
+      k.arg_ptr(1, tpart);
+      launch(k, (N + kd::kTopkChunk - 1) / kd::kTopkChunk, M_ - 1);
+    }
+    {
+      auto& k = kernel(cv, "df_candidate_select2", kd::kWg);
+      k.arg_ptr(0, tpart);
+      k.arg_ptr(1, candidate);
+      launch(k, M_ - 1);
+    }
+    DFlashTarget th = t;
+    th.head = hs_->heads[r];
+    auto& k = kernel(rv, "df_rerank", w_.candidates * 4);
+    rerank_args(k, th, x, candidate, cand, unary);
   }
   void rerank_args(l0::Kernel& k, const DFlashTarget& t, const void* x, const void* candidate, const void* cand,
                    const void* unary) {
@@ -679,14 +740,15 @@ class Walk {
     pending_entry_.clear();
     ++step_.kernel_count;
   }
-  CapturedStep finish(size_t want, const char* what) {
+  // `blocks_back` false: the session's control block and readback stay on the device (another list copies them)
+  CapturedStep finish(size_t want, const char* what, bool blocks_back = true) {
     require(step_.kernel_count == want, std::string("the ") + what + " list has " +
                                             std::to_string(step_.kernel_count) + " launches, not the " +
                                             std::to_string(want) + " runtime::dflash's formula gives");
     require(step_.kernels.size() == step_.kernel_count && step_.labels.size() == step_.kernel_count,
             "a kernel went unlaunched or unlabelled");
     for (const DFlashBuffers::Session& x : list_sessions())   // and the blocks back, after its last
-      if (x.dctl_host) {
+      if (x.dctl_host && blocks_back) {
         step_.list.copy(x.dctl_host->ptr(), x.dctl->ptr(), x.dctl->size());
         step_.list.copy(x.out_host->ptr(), x.out->ptr(), x.out->size());
       }

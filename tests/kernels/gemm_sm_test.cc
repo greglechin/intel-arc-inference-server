@@ -147,8 +147,10 @@ Bound bind_gemv(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
                                       : kernels::gemv_variant(M, t.K, t.N, t.S, t.layout);
   b.mod = std::make_unique<l0::Module>(d.ctx, kernels::path(v));
   b.k = std::make_unique<l0::Kernel>(*b.mod, t.layout == 2 ? "gemv_i8w" : "gemv");
-  // Inkling's tap projections (K 2304, N 64) split K over the work-group: 64 columns x kTapKSplit lanes
-  b.k->group_size(t.layout == 2 && t.K == 2304 && t.N == 64 ? 64 * kernels::inkling2::kTapKSplit : 64);
+  // Inkling's tap projections (K 2304, N 64) split K over the work-group: 64 columns x kTapKSplit lanes; an int4
+  // shape's in-work-group K split, gemv_wg_size's
+  b.k->group_size(t.layout == 2 ? (t.K == 2304 && t.N == 64 ? 64 * kernels::inkling2::kTapKSplit : 64)
+                                : kernels::gemv_wg_size(t.K, t.N, t.S, t.layout, M));
   b.gx = t.N / 64;
   b.gy = t.layout == 2 ? 1 : t.S;
   b.S = t.layout == 2 ? 1 : t.S;

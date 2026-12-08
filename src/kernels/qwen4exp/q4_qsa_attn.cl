@@ -36,7 +36,8 @@
 // [max_len][KV_HEADS] (two more arguments, last). A position's K row is one 16-byte block read a lane (the same dims a
 // lane as the bf16 form's two reads); the 16-fma dot runs on the integer codes (exact in fp32) and the lane-reduced
 // dot is multiplied by the key's scale, then by 1/16. V of dim d at a position is code x scale (exact in fp32): a
-// wave's 16 positions and V scales one a lane, each position's codes one block read a sub-group. The
+// wave's 16 positions and V scales one a lane, each position's codes one block read a sub-group. A wave's reads
+// (K, V and their scales) are issued while the wave before it computes, none under a branch. The
 // reduce un-rotates o = acc / sm per head (kv8_scheme.h's 256-point form: FWHT(s (.) o) / 16, fp32) before the gate.
 // q4_qsa_attn_ref.h's twin is kv8.h's arithmetic in the same order.
 //
@@ -166,8 +167,49 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
   float mx[GQA], sm[GQA], acc[GQA];
   for (uint q = 0; q < GQA; ++q) { mx[q] = -INFINITY; sm[q] = 0.0f; acc[q] = 0.0f; }
 
+#if KV8
+  // A wave's reads are issued one wave ahead of their use (two waves of int8 rows fit in registers): sub-group sgid's
+  // entry's K codes (one 16-byte block read a lane) and scale, the V codes of the sub-group's 16 dims at the wave's 16
+  // entries (a block read each), lane l's entry's V scale. An entry past the slice reads cache row 0 - no read sits
+  // under a branch - and is dropped: its K scale and V value are 0, its score masked.
+  uchar16 nk;
+  uchar nv[WAVE_P];
+  float nks, nvs;
+#ifdef KV_PAGED
+#define KV8_ROW(e) kv_row(pages, row[e])
+#else
+#define KV8_ROW(e) row[e]
+#endif
+#define KV8_LOAD(W0)                                                                                                  \
+  do {                                                                                                                \
+    const uint ek_ = (W0) + sgid, el_ = (W0) + lane;                                                                  \
+    const uint pk_ = ek_ < end ? KV8_ROW(ek_) : 0u, pl_ = el_ < end ? KV8_ROW(el_) : 0u;                              \
+    nk = intel_sub_group_block_read_uc16((__global const uchar*)(kv_k + ((size_t)pk_ * KV_HEADS + j) * HD));          \
+    nks = ek_ < end ? vload_half((size_t)pk_ * KV_HEADS + j, (__global const half*)k_scale) : 0.0f;                   \
+    nvs = el_ < end ? vload_half((size_t)pl_ * KV_HEADS + j, (__global const half*)v_scale) : 0.0f;                   \
+    for (uint s_ = 0; s_ < WAVE_P; ++s_)                                                                              \
+      nv[s_] = intel_sub_group_block_read_uc(                                                                         \
+          (__global const uchar*)(kv_v + ((size_t)sub_group_broadcast(pl_, s_) * KV_HEADS + j) * HD) + SG * sgid);    \
+  } while (0)
+  KV8_LOAD(start);
+#endif
   for (uint w = 0; w < nwaves; ++w) {
     const uint w0 = start + w * WAVE_P;
+#if KV8
+    const uchar16 a = nk;
+    const float ks = nks, vsl = nvs;
+    uchar cv[WAVE_P];
+    for (uint s = 0; s < WAVE_P; ++s) cv[s] = nv[s];
+    if (w + 1 < nwaves) KV8_LOAD(w0 + WAVE_P);   // uniform
+    float kreg[PER_LANE];
+    kreg[0] = (float)as_char(a.s0); kreg[1] = (float)as_char(a.s1); kreg[2] = (float)as_char(a.s2);
+    kreg[3] = (float)as_char(a.s3); kreg[4] = (float)as_char(a.s4); kreg[5] = (float)as_char(a.s5);
+    kreg[6] = (float)as_char(a.s6); kreg[7] = (float)as_char(a.s7); kreg[8] = (float)as_char(a.s8);
+    kreg[9] = (float)as_char(a.s9); kreg[10] = (float)as_char(a.sa); kreg[11] = (float)as_char(a.sb);
+    kreg[12] = (float)as_char(a.sc); kreg[13] = (float)as_char(a.sd); kreg[14] = (float)as_char(a.se);
+    kreg[15] = (float)as_char(a.sf);
+#define KV_ELT(x) (x)
+#else
     // sub-group sgid: list entry w0 + sgid (uniform within the sub-group)
     const uint e = w0 + sgid;
     const bool ok = e < end;
@@ -176,23 +218,6 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 #else
     const uint pk = ok ? row[e] : 0u;
 #endif
-#if KV8
-    float kreg[PER_LANE];
-    float ks = 0.0f;
-    if (ok) {
-      const uchar16 a = intel_sub_group_block_read_uc16((__global const uchar*)(kv_k + ((size_t)pk * KV_HEADS + j) * HD));
-      ks = kv8_f16f(k_scale[(size_t)pk * KV_HEADS + j]);
-      kreg[0] = (float)as_char(a.s0); kreg[1] = (float)as_char(a.s1); kreg[2] = (float)as_char(a.s2);
-      kreg[3] = (float)as_char(a.s3); kreg[4] = (float)as_char(a.s4); kreg[5] = (float)as_char(a.s5);
-      kreg[6] = (float)as_char(a.s6); kreg[7] = (float)as_char(a.s7); kreg[8] = (float)as_char(a.s8);
-      kreg[9] = (float)as_char(a.s9); kreg[10] = (float)as_char(a.sa); kreg[11] = (float)as_char(a.sb);
-      kreg[12] = (float)as_char(a.sc); kreg[13] = (float)as_char(a.sd); kreg[14] = (float)as_char(a.se);
-      kreg[15] = (float)as_char(a.sf);
-    } else {
-      for (uint t = 0; t < PER_LANE; ++t) kreg[t] = 0.0f;
-    }
-#define KV_ELT(x) (x)
-#else
     ushort kreg[PER_LANE];
     if (ok) {
       __global const ushort* kr = kv_k + ((size_t)pk * KV_HEADS + j) * HD;
@@ -228,26 +253,10 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
     }
     // the wave's V values of dim lid at its 16 positions (zero past the slice)
     float vreg[WAVE_P];
-#if KV8
-    // lane l holds position w0 + l and its V scale; each position's 16 codes of this sub-group's dims one block read
-    const bool lv = w0 + lane < end;
-#ifdef KV_PAGED
-    const uint pl = lv ? kv_row(pages, row[w0 + lane]) : 0u;
-#else
-    const uint pl = lv ? row[w0 + lane] : 0u;
-#endif
-    const float vsl = lv ? kv8_f16f(v_scale[(size_t)pl * KV_HEADS + j]) : 0.0f;
-#endif
     for (uint s = 0; s < WAVE_P; ++s) {
       const uint es = w0 + s;
 #if KV8
-      if (es < end) {   // uniform
-        const uint ps = sub_group_broadcast(pl, s);
-        const uchar cv = intel_sub_group_block_read_uc((__global const uchar*)(kv_v + ((size_t)ps * KV_HEADS + j) * HD) + SG * sgid);
-        vreg[s] = (float)as_char(cv) * sub_group_broadcast(vsl, s);
-      } else {
-        vreg[s] = 0.0f;
-      }
+      vreg[s] = es < end ? (float)as_char(cv[s]) * sub_group_broadcast(vsl, s) : 0.0f;
 #else
 #ifdef KV_PAGED
       vreg[s] = es < end ? bf16f(kv_v[((size_t)kv_row(pages, row[es]) * KV_HEADS + j) * HD + lid]) : 0.0f;

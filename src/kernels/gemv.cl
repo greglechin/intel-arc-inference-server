@@ -48,6 +48,22 @@
 #ifndef GEMV_KSL
 #define GEMV_KSL 1
 #endif
+// GEMV_KSL_ORDER 1 (with GEMV_KSL): the K split kept bitwise - each sub-group stores its k-groups' terms (the group's
+// fp32 sum and its scale) to SLM, and the tile's first sub-group adds them in k-group order, the unsplit chain's
+// acc += sum x scale. A latency-bound shape's chains are KSL x shorter on KSL x the sub-groups, the sum unchanged.
+#ifndef GEMV_KSL_ORDER
+#define GEMV_KSL_ORDER 0
+#endif
+// GEMV_XBCAST 1: each lane loads 4 of a k-group's 64 activations of a row (one message a row, beside the weights) and
+// converts them, and the dot takes each activation from its lane by sub_group_broadcast (a scalar region operand) -
+// instead of every lane reading all 64 as uniform loads and converting each one in a scalar instruction (2 a value,
+// ~128 of a k-group's ~410). The same fp32 values in the same order: bitwise the 0 form.
+#ifndef GEMV_XBCAST
+#define GEMV_XBCAST 0
+#endif
+#if GEMV_KSL_ORDER && GEMV_KSL < 2
+#error "gemv: GEMV_KSL_ORDER splits K over GEMV_KSL > 1 sub-groups"
+#endif
 #if GEMV_BLOCK2D
 #if LAYOUT != 0
 #error "gemv: GEMV_BLOCK2D is layout 0 only"
@@ -160,6 +176,39 @@ inline float dot8(uint word, ushort8 xv) {
 #endif
 }
 
+#if GEMV_XBCAST
+// dot8's arithmetic with the activations from the lanes: activation 8 j + i of the k-group is component i % 4 of lane
+// 2 j + i / 4's xf.
+#define XB(i) sub_group_broadcast(xf[(i) & 3], 2 * j + (i) / 4)
+inline float dot8_xb(uint word, const float* xf, const int j) {
+#if GEMV_DEQ_SHIFT
+  const uint u = word ^ 0x88888888u;
+  float a = 0.f;
+  a += (float)(((int)(u << 28)) >> 28) * XB(0);
+  a += (float)(((int)(u << 24)) >> 28) * XB(1);
+  a += (float)(((int)(u << 20)) >> 28) * XB(2);
+  a += (float)(((int)(u << 16)) >> 28) * XB(3);
+  a += (float)(((int)(u << 12)) >> 28) * XB(4);
+  a += (float)(((int)(u <<  8)) >> 28) * XB(5);
+  a += (float)(((int)(u <<  4)) >> 28) * XB(6);
+  a += (float)(((int)(u      )) >> 28) * XB(7);
+  return a;
+#else
+  float a = 0.f;
+  a += (float)((int)((word      ) & 0xFu) - 8) * XB(0);
+  a += (float)((int)((word >>  4) & 0xFu) - 8) * XB(1);
+  a += (float)((int)((word >>  8) & 0xFu) - 8) * XB(2);
+  a += (float)((int)((word >> 12) & 0xFu) - 8) * XB(3);
+  a += (float)((int)((word >> 16) & 0xFu) - 8) * XB(4);
+  a += (float)((int)((word >> 20) & 0xFu) - 8) * XB(5);
+  a += (float)((int)((word >> 24) & 0xFu) - 8) * XB(6);
+  a += (float)((int)((word >> 28) & 0xFu) - 8) * XB(7);
+  return a;
+#endif
+}
+#undef XB
+#endif
+
 __attribute__((intel_reqd_sub_group_size(SG)))
 #if GEMV_KSL > 1
 __attribute__((reqd_work_group_size(WG_N * GEMV_KSL, 1, 1)))
@@ -178,9 +227,16 @@ __kernel void gemv(__global const uint* restrict w,
 #endif
                    ) {
   const uint lane = get_sub_group_local_id();
+#if GEMV_KSL_ORDER
+  // [k-group of the slice][column tile][m][lane]: each group's fp32 sum, and its scale, for the ordered chain.
+  __local float term[G_PER_S][SG_PER_WG][M][SG];
+  __local float term_scale[G_PER_S][SG_PER_WG][SG];
+#endif
 #if GEMV_KSL > 1
+#if !GEMV_KSL_ORDER
   // [sub-group][m][lane]: each K slice's fp32 partial of its column, for the tree.
   __local float red[SG_PER_WG * GEMV_KSL][M][SG];
+#endif
   const uint sg = get_sub_group_id();
   const uint q = sg / SG_PER_WG;   // the K slice; the column tile is sg % SG_PER_WG
   const uint n_tile = get_group_id(0) * SG_PER_WG + sg % SG_PER_WG;
@@ -198,6 +254,9 @@ __kernel void gemv(__global const uint* restrict w,
   for (uint ga = G_FIRST(g0); ga < g1; ga += G_STRIDE) {
     uint wva[GEMV_AHEAD][8];
     float scalea[GEMV_AHEAD];
+#if GEMV_XBCAST
+    ushort4 xua[GEMV_AHEAD][M];
+#endif
     __attribute__((opencl_unroll_hint)) for (uint a = 0; a < GEMV_AHEAD; ++a) {
       const uint g = G_AT(ga, a);
       __private uint* wv = wva[a];
@@ -226,6 +285,9 @@ __kernel void gemv(__global const uint* restrict w,
       ushort sh = intel_sub_group_block_read_us((__global const ushort*)(tile + 128));
       scalea[a] = (float)as_half(sh);
 #endif
+#if GEMV_XBCAST
+      for (int m = 0; m < M; ++m) xua[a][m] = vload4(lane, x + (size_t)m * K + g * GROUP);
+#endif
     }
     __attribute__((opencl_unroll_hint)) for (uint a = 0; a < GEMV_AHEAD; ++a) {
       const uint g = G_AT(ga, a);
@@ -233,15 +295,38 @@ __kernel void gemv(__global const uint* restrict w,
       const float scale = scalea[a];
       float gacc[M];
       for (int m = 0; m < M; ++m) gacc[m] = 0.f;
+#if GEMV_XBCAST
+      float xfa[M][4];
+      for (int m = 0; m < M; ++m) {
+        xfa[m][0] = bf16f(xua[a][m].s0); xfa[m][1] = bf16f(xua[a][m].s1);
+        xfa[m][2] = bf16f(xua[a][m].s2); xfa[m][3] = bf16f(xua[a][m].s3);
+      }
+      __attribute__((opencl_unroll_hint)) for (int j = 0; j < 8; ++j)
+        for (int m = 0; m < M; ++m) gacc[m] += dot8_xb(wv[j], xfa[m], j);
+#else
       for (int j = 0; j < 8; ++j) {
         for (int m = 0; m < M; ++m) {
           ushort8 xv = vload8(0, x + (size_t)m * K + g * GROUP + j * 8);
           gacc[m] += dot8(wv[j], xv);
         }
       }
+#endif
+#if GEMV_KSL_ORDER
+      for (int m = 0; m < M; ++m) term[g - g0][sg % SG_PER_WG][m][lane] = gacc[m];
+      term_scale[g - g0][sg % SG_PER_WG][lane] = scale;
+#else
       for (int m = 0; m < M; ++m) acc[m] += gacc[m] * scale;
+#endif
     }
   }
+#if GEMV_KSL_ORDER
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (q == 0)
+    for (uint gi = 0; gi < G_PER_S; ++gi) {
+      const float scale = term_scale[gi][sg][lane];
+      for (int m = 0; m < M; ++m) acc[m] += term[gi][sg][m][lane] * scale;
+    }
+#endif
 
 #if GEMV_TP_SEND
   // tp_send for the chunks (c, m), m < M: the call numbers, each row's 64 words here and in the peer's landing, the
@@ -271,6 +356,9 @@ __kernel void gemv(__global const uint* restrict w,
     }
     atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
   }
+#elif GEMV_KSL_ORDER
+  if (q == 0)
+    for (int m = 0; m < M; ++m) out[((size_t)s * M + m) * N + n] = acc[m];
 #elif GEMV_KSL > 1
   for (int m = 0; m < M; ++m) red[sg][m][lane] = acc[m];
   barrier(CLK_LOCAL_MEM_FENCE);

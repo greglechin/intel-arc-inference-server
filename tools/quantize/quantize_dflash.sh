@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # One command: z-lab/Qwen3.8-27B-DFlash2 (bf16) -> our AutoRound W4A16 g64 symmetric drafter, tuned on the
 # QUANTISED target's taps over the training opencode recordings.
-# MODEL=inkling does the same for incoai/Inkling-2-Mini-DFlash2 on thinkingmachines/Inkling-2-Mini (see below).
+# MODEL=inkling does the same for incoai/Inkling-2-Mini-DFlash2 on thinkingmachines/Inkling-2-Mini, MODEL=flash-next for
+# incoai/Qwen3.8-Flash-Next-DFlash2 on urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ (see below).
 #
 #   tools/quantize/quantize_dflash.sh start              start (or resume) the run, detached; on the GPU machine
 #   tools/quantize/quantize_dflash.sh status             stages done, taps dumped, AutoRound's block, the result
 #   tools/quantize/quantize_dflash.sh stop               stop the run; start resumes
+#   tools/quantize/quantize_dflash.sh dry-run            resolve the cached inputs and check resources
 #   tools/quantize/quantize_dflash.sh selftest           quant/export/check on a tiny random drafter (~2 min)
 #   tools/quantize/quantize_dflash.sh run [--only S | --from S]   the stages in the foreground (what start runs)
 #
@@ -42,6 +44,28 @@
 #   On the box, from the engine tree, under the card's lock:
 #     MODEL=inkling CARD=1 B70_CARD_RUN="tools/gpu_lock.sh card" tools/quantize/quantize_dflash.sh start
 #
+# MODEL=flash-next (Qwen3.8-Flash-Next's DFlash 2 drafter; everything else as MODEL=inkling):
+#   sources  tools/quantize/dflash/flash_next_sources.py: the training requests rendered by Flash-Next's chat template
+#            (its tokenizer is not Qwen3.8-27B's), transformers from SITE
+#   taps     ONE b70-decode --parallel pp --dump-taps over every request (one load of the model, both cards, through
+#            B70_BOX_RUN when set: <wrapper> -- <cmd>): each tap the mean of H's four streams after layers 5 / 15 /
+#            25 / 35 / 45, MAX_CONT greedy ids; ~65 GB pinned host memory while it runs
+#   quant / export / check  unchanged (the target's plain embedding rows)
+#   Output: QUANT_ROOT/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-<date>/, QUANT_ROOT/dflash-flash-next-current points at it.
+#   From the engine tree, use the same OUT for sources, taps on both cards, then quant on CARD:
+#     export MODEL=flash-next OUT=$B70_DATA/quant/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-<date>
+#     tools/quantize/quantize_dflash.sh run --only sources
+#     B70_BOX_RUN="tools/gpu_lock.sh box" tools/quantize/quantize_dflash.sh run --only taps
+#     CARD=1 B70_CARD_RUN="tools/gpu_lock.sh card" tools/quantize/quantize_dflash.sh run
+#
+# MODEL=qwen4 (Qwen4-35B-A3B's DFlash 2 drafter):
+#   sources  render the recordings with Qwen4's tokenizer and chat template.
+#   taps     one b70-decode --dump-taps on CARD, layers 19 / 23 / 27 / 31 / 35, each read at the next layer's
+#            attention input.
+#   quant / export / check  W4A16 g64 symmetric, on CARD; norms and codebooks kept at source precision.
+#   Output: QUANT_ROOT/Qwen4-35B-A3B-DFlash2-W4A16-g64-<date>/; use OUT to resume a run on a later date.
+#   Taps and the resolved snapshots are kept with the run in OUT.work.
+#
 # Output: OUT = QUANT_ROOT/Qwen3.8-27B-DFlash2-W4A16-g64-<date>/ (the checkpoint only: config.json,
 # model.safetensors, dflash_recipe.json, README.md); the work beside it in $OUT.work/ (sources.json, taps/, raw/,
 # .done-*, RESULT, run.pid, run.log -> LOGDIR/run-<time>.log); QUANT_ROOT/dflash-current points at OUT.
@@ -72,14 +96,25 @@ case "$MODEL" in
         NAME=Qwen3.8-27B-DFlash2; CURRENT_LINK=dflash-current ;;
   inkling) DRAFTER="${DRAFTER:-incoai/Inkling-2-Mini-DFlash2}"; TARGET="${TARGET:-thinkingmachines/Inkling-2-Mini}"
         NAME=Inkling-2-Mini-DFlash2; CURRENT_LINK=dflash-inkling-current ;;
-  *) echo "quantize_dflash: MODEL=$MODEL - qwen or inkling" >&2; exit 2 ;;
+  flash-next) DRAFTER="${DRAFTER:-incoai/Qwen3.8-Flash-Next-DFlash2}"
+        TARGET="${TARGET:-urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ}"
+        NAME=Qwen3.8-Flash-Next-DFlash2; CURRENT_LINK=dflash-flash-next-current ;;
+  qwen4) DRAFTER="${DRAFTER:-RadixArk/Qwen4-35B-A3B-Dflash2}"
+        TARGET="${TARGET:-urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ}"
+        NAME=Qwen4-35B-A3B-DFlash2; CURRENT_LINK=""
+        RAM_CAP_GB="${RAM_CAP_GB:-20}"; RAM_MIN_GB="${RAM_MIN_GB:-20}"; DISK_MIN_GB="${DISK_MIN_GB:-8}" ;;
+  *) echo "quantize_dflash: MODEL=$MODEL - qwen, inkling, flash-next or qwen4" >&2; exit 2 ;;
 esac
 MAX_CONT="${MAX_CONT:-256}"
 DECODE="${DECODE:-$REPO/build/src/cli/b70-decode}"
 INK_SRC="${INK_SRC:-${B70_DATA:-$HOME/b70}/venvs/inkling2-src}"   # a transformers that reads Inkling's tokenizer
 RECORDINGS="${RECORDINGS:-${B70_DATA:?set B70_DATA, the data root}/logs/opencode-session-int8 ${B70_DATA:?set B70_DATA, the data root}/logs/opencode-session}"
 QUANT_ROOT="${QUANT_ROOT:-${B70_DATA:?set B70_DATA, the data root}/quant}"
-LOGDIR="${LOGDIR:-${B70_DATA:?set B70_DATA, the data root}/logs/dflash-quant}"
+if [ "$MODEL" = qwen4 ]; then
+  LOGDIR="${LOGDIR:-${B70_DATA:?set B70_DATA, the data root}/logs/q4-dflash-quant}"
+else
+  LOGDIR="${LOGDIR:-${B70_DATA:?set B70_DATA, the data root}/logs/dflash-quant}"
+fi
 CARD="${CARD:-1}"
 ITERS="${ITERS:-200}"
 NSAMPLES="${NSAMPLES:-128}"
@@ -94,7 +129,7 @@ PROBE="${PROBE:-$REPO/build/tools/probe/probe_dflash_iter}"
 VENVPY="${VENVPY:-$HOME/auto-round/.venv/bin/python}"
 SITE="${SITE:-$HOME/.cache/q4exp-site-py312}"
 . "$HERE/quantize/ar_latest.sh"     # AR_COMMIT = the latest AutoRound (branch AR_REF of AR_REPO), see there
-CURRENT="$QUANT_ROOT/$CURRENT_LINK"
+CURRENT="${CURRENT_LINK:+$QUANT_ROOT/$CURRENT_LINK}"
 STAGES=(sources taps quant export check)
 
 die() { echo "quantize_dflash: $*" >&2; exit 2; }
@@ -125,7 +160,8 @@ disk_free_gb() { df -BG --output=avail "$1" | tail -1 | tr -dc 0-9; }
 # card_run <cmd...>: on card CARD - through the machine's card wrapper when B70_CARD_RUN names one
 # (<wrapper> <card> -- <cmd>), else by device affinity alone
 card_run() {
-  if [ -n "${B70_CARD_RUN:-}" ]; then $B70_CARD_RUN "$CARD" -- "$@"
+  if [ -n "${B70_CARD_RUN:-}" ]; then $B70_CARD_RUN "$CARD" -- "$@" 8>&-
+  elif [ "$MODEL" = qwen4 ]; then die 'set B70_CARD_RUN="tools/gpu_lock.sh card"'
   else ZE_AFFINITY_MASK="$CARD" "$@"; fi
 }
 
@@ -147,21 +183,33 @@ stage_sources() {
       --ids-dir "$WORK/ids" --out "$WORK/sources.json" --done "$TAPS"
     return
   fi
+  if [ "$MODEL" = qwen4 ]; then
+    # shellcheck disable=SC2086
+    PYTHONPATH="$SITE" HF_HUB_OFFLINE=1 "$VENVPY" "$Q/inkling_sources.py" --qwen4 $RECORDINGS --target "$TSNAP" \
+      --ids-dir "$WORK/ids" --out "$WORK/sources.json" --done "$TAPS"
+    return
+  fi
+  if [ "$MODEL" = flash-next ]; then
+    # shellcheck disable=SC2086
+    PYTHONPATH="$SITE" HF_HUB_OFFLINE=1 "$VENVPY" "$Q/flash_next_sources.py" $RECORDINGS --target "$TSNAP" \
+      --ids-dir "$WORK/ids" --out "$WORK/sources.json" --done "$TAPS"
+    return
+  fi
   # shellcheck disable=SC2086
   python3 "$Q/sources.py" $RECORDINGS --generation-config "$TSNAP/generation_config.json" \
     --out "$WORK/sources.json" --done "$TAPS"
 }
 
-build_tree() {   # $1 = the binary the stage needs; the tree is built if it is missing
+build_tree() {   # $1 = binary, $2... = build targets
   [ -x "$1" ] && return
-  echo "building $REPO/build (the engine's kernel binaries come with it, so the whole tree)"
+  echo "building ${*:2} in $REPO/build"
   [ -f "$REPO/build/CMakeCache.txt" ] || cmake -S "$REPO" -B "$REPO/build" -DCMAKE_BUILD_TYPE=Release > /dev/null
-  cmake --build "$REPO/build" -j44 > "$WORK/probe-build.log" 2>&1 ||
+  cmake --build "$REPO/build" --target "${@:2}" -j44 > "$WORK/probe-build.log" 2>&1 ||
     die "building $REPO/build failed: $WORK/probe-build.log"
 }
 
 stage_taps_inkling() {   # one b70-decode --dump-taps a request (one GPU command each, the card's lock between them)
-  build_tree "$DECODE"
+  build_tree "$DECODE" b70-decode
   python3 -c 'import json, sys; [print(s["ids"], s["dump"]) for s in json.load(open(sys.argv[1]))]' "$WORK/sources.json" |
   while read -r ids dump; do
     (cd "$REPO" && card_run "$DECODE" "$TSNAP" --ids "$ids" --n "$MAX_CONT" --dump-taps "$TAPS/$dump") < /dev/null ||
@@ -169,17 +217,49 @@ stage_taps_inkling() {   # one b70-decode --dump-taps a request (one GPU command
   done
 }
 
+stage_taps_batched() {   # one b70-decode over every request: comma-separated --ids / --dump-taps, one load
+  local batch ids dumps len
+  batch=$(PYTHONPATH="$Q" python3 - "$WORK/sources.json" "$TAPS" "$MAX_CONT" <<'PYBATCH'
+import json
+import os
+import sys
+from sources import dump_complete
+
+with open(sys.argv[1]) as f:
+    requests = json.load(f)
+taps, continuation = sys.argv[2], int(sys.argv[3])
+requests = [r for r in requests if not dump_complete(os.path.join(taps, r["dump"]))]
+if requests:
+    print(",".join(r["ids"] for r in requests))
+    print(",".join(os.path.join(taps, r["dump"]) for r in requests))
+    # The longest prompt plus its continuation, rounded up to 4096.
+    print(-(-(max(r["n_prompt"] for r in requests) + continuation) // 4096) * 4096)
+PYBATCH
+)
+  [ -n "$batch" ] || return 0
+  { IFS= read -r ids; IFS= read -r dumps; IFS= read -r len; } <<< "$batch"
+  build_tree "$DECODE" b70-decode
+  if [ "$MODEL" = qwen4 ]; then
+    (cd "$REPO" && card_run "$DECODE" "$TSNAP" --parallel 1 --max-len "$len" --ids "$ids" \
+      --n "$MAX_CONT" --dump-taps "$dumps") < /dev/null || die "taps: b70-decode failed (the lines above)"
+    return
+  fi
+  # shellcheck disable=SC2086
+  (cd "$REPO" && ${B70_BOX_RUN:+$B70_BOX_RUN --} "$DECODE" "$TSNAP" --parallel pp --max-len "$len" --ids "$ids" \
+    --n "$MAX_CONT" --dump-taps "$dumps") < /dev/null 8>&- || die "taps: b70-decode failed (the lines above)"
+}
+
 stage_taps() {
   mkdir -p "$TAPS"
-  if [ "$MODEL" = inkling ]; then
-    stage_taps_inkling
+  if [ "$MODEL" != qwen ]; then
+    if [ "$MODEL" = inkling ]; then stage_taps_inkling; else stage_taps_batched; fi
     stage_sources
     python3 -c 'import json, sys; sys.exit(len(json.load(open(sys.argv[1]))) != 0)' "$WORK/sources.json" ||
       die "taps: requests still without a complete dump (the lines above)"
     return
   fi
   if [ "$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "$WORK/sources.json")" != 0 ]; then
-    build_tree "$PROBE"
+    build_tree "$PROBE" probe_dflash_iter b70-decode   # b70-decode brings every kernel binary the engine loads
     (cd "$REPO" && card_run "$PROBE" "$TSNAP" "$DSNAP" --format int8 \
       --engine-taps "$WORK/sources.json" "$TAPS" --anchors 1)
   fi
@@ -224,11 +304,17 @@ run_stages() {
       *) die "run: unknown argument $1" ;;
     esac
   done
-  [ -n "$OUT" ] || die "OUT is not set and $CURRENT does not exist - use start"
-  WORK="$OUT.work"; TAPS="${TAPS:-$WORK/taps}"
-  mkdir -p "$WORK"
+  lock_run
+  TAPS="${TAPS:-$WORK/taps}"
+  if [ "$MODEL" = qwen4 ] && [ "$TAPS" != "$WORK/taps" ]; then
+    die "MODEL=qwen4 keeps its calibration taps in $WORK/taps"
+  fi
   ar_resolve || exit 2; ar_run_guard "$WORK" || exit 2
-  DSNAP=$(snapshot "$DRAFTER"); TSNAP=$(snapshot "$TARGET")
+  resolve_inputs
+  if [ "$MODEL" = qwen4 ] && [ ! -f "$WORK/qwen4-inputs" ]; then
+    printf '%s\n' "$DRAFTER" "$TARGET" "$RECORDINGS" "$MAX_CONT" "$DSNAP" "$TSNAP" > "$WORK/qwen4-inputs.tmp"
+    mv "$WORK/qwen4-inputs.tmp" "$WORK/qwen4-inputs"
+  fi
   echo "quantize_dflash: $(date -u +%FT%TZ) MODEL=$MODEL DRAFTER=$DRAFTER ($DSNAP) TARGET=$TARGET ($TSNAP) OUT=$OUT" \
        "TAPS=$TAPS CARD=$CARD ITERS=$ITERS NSAMPLES=$NSAMPLES ANCHORS=$ANCHORS BATCH=$BATCH" \
        "auto-round $AR_COMMIT (base ${AR_BASE:0:8}, $AR_REF)"
@@ -243,41 +329,85 @@ run_stages() {
   done
 }
 
-resolve_out() { [ -n "${OUT:-}" ] || OUT=$( [ -L "$CURRENT" ] && readlink -f "$CURRENT" || true); }
+resolve_out() {
+  [ -z "${OUT:-}" ] || return 0
+  if [ "$MODEL" = qwen4 ]; then
+    OUT="$QUANT_ROOT/$NAME-W4A16-g64-$(date +%F)"
+  else
+    OUT=$( [ -L "$CURRENT" ] && readlink -f "$CURRENT" || true)
+  fi
+}
+
+lock_run() {
+  [ -n "$OUT" ] || die "no run selected - use start or set OUT"
+  WORK="$OUT.work"
+  mkdir -p "$WORK"
+  # A detached run inherits the open lock from start; a foreground run opens it itself.
+  if [ ! "/proc/$$/fd/8" -ef "$WORK/run.lock" ]; then exec 8> "$WORK/run.lock"; fi
+  flock -n 8 || die "another process is running $OUT"
+}
+
+resolve_inputs() {
+  local saved
+  if [ "$MODEL" = qwen4 ] && [ -f "$OUT.work/qwen4-inputs" ]; then
+    mapfile -t saved < "$OUT.work/qwen4-inputs"
+    [ "${saved[0]}" = "$DRAFTER" ] && [ "${saved[1]}" = "$TARGET" ] && [ "${saved[2]}" = "$RECORDINGS" ] &&
+      [ "${saved[3]}" = "$MAX_CONT" ] || die "calibration inputs changed for $OUT - use a new OUT"
+    DSNAP="${saved[4]}"; TSNAP="${saved[5]}"
+    [ -f "$DSNAP/config.json" ] && [ -f "$TSNAP/config.json" ] ||
+      die "a pinned snapshot for $OUT is missing: $DSNAP or $TSNAP"
+  else
+    DSNAP=$(snapshot "$DRAFTER"); TSNAP=$(snapshot "$TARGET")
+  fi
+}
+
+preflight() {
+  [ -x "$VENVPY" ] || die "VENVPY=$VENVPY is not an executable python"
+  resolve_inputs
+  ar_resolve || exit 2
+  for r in $RECORDINGS; do [ -d "$r" ] || die "recording $r does not exist"; done
+  local m d
+  m=$(mem_avail_gb); [ "$m" -ge "$RAM_MIN_GB" ] || die "MemAvailable ${m} GB < RAM_MIN_GB $RAM_MIN_GB - something else is using the RAM"
+  d=$(disk_free_gb "$QUANT_ROOT"); [ "$d" -ge "$DISK_MIN_GB" ] || die "$QUANT_ROOT has ${d} GB free < DISK_MIN_GB $DISK_MIN_GB"
+}
 
 case "${1:-}" in
   start)
     mkdir -p "$QUANT_ROOT" "$LOGDIR"
     resolve_out
-    if [ -n "$OUT" ] && [ -f "$OUT.work/run.pid" ] && kill -0 "$(cat "$OUT.work/run.pid")" 2>/dev/null; then
-      die "already running (pid $(cat "$OUT.work/run.pid"), $OUT) - see: $SELF status"
-    fi
-    if [ -n "$OUT" ] && [ -f "$OUT.work/.done-check" ]; then
-      die "the run in $OUT is finished ($(cat "$OUT.work/RESULT")); for a new one: OUT=<new dir> $SELF start"
-    fi
-    snapshot "$DRAFTER" > /dev/null; snapshot "$TARGET" > /dev/null
-    ar_resolve || exit 2
-    [ -z "$OUT" ] || ar_run_guard "$OUT.work" || exit 2
-    for r in $RECORDINGS; do [ -d "$r" ] || die "recording $r does not exist"; done
-    m=$(mem_avail_gb); [ "$m" -ge "$RAM_MIN_GB" ] || die "MemAvailable ${m} GB < RAM_MIN_GB $RAM_MIN_GB - something else is using the RAM"
-    d=$(disk_free_gb "$QUANT_ROOT"); [ "$d" -ge "$DISK_MIN_GB" ] || die "$QUANT_ROOT has ${d} GB free < DISK_MIN_GB $DISK_MIN_GB"
+    new_link=""
     if [ -z "$OUT" ]; then
       OUT="$QUANT_ROOT/$NAME-W4A16-g64-$(date +%F)"
-      mkdir -p "$OUT.work"; ln -sfn "$OUT" "$CURRENT"
-      echo "new run: $OUT"
-    else
-      mkdir -p "$OUT.work"
-      echo "resuming: $OUT"
+      new_link="$CURRENT"
     fi
+    if [ "$MODEL" = qwen4 ] && [ -z "${B70_CARD_RUN:-}" ]; then die 'set B70_CARD_RUN="tools/gpu_lock.sh card"'; fi
+    preflight
+    lock_run
+    if [ "$MODEL" = qwen4 ] && [ "${TAPS:-$WORK/taps}" != "$WORK/taps" ]; then
+      die "MODEL=qwen4 keeps its calibration taps in $WORK/taps"
+    fi
+    if [ -f "$WORK/run.pid" ] && kill -0 "$(cat "$WORK/run.pid")" 2>/dev/null; then
+      die "already running (pid $(cat "$WORK/run.pid"), $OUT) - see: $SELF status"
+    fi
+    if [ -f "$WORK/.done-check" ]; then
+      die "the run in $OUT is finished ($(cat "$WORK/RESULT")); for a new one: OUT=<new dir> $SELF start"
+    fi
+    if [ -f "$OUT.work/ar_commit" ]; then
+      echo "resuming: $OUT"
+    else
+      echo "new run: $OUT"
+    fi
+    ar_run_guard "$OUT.work" || exit 2
+    if [ -n "$new_link" ]; then ln -sfn "$OUT" "$new_link"; fi
     log="$LOGDIR/run-$(date +%Y%m%d-%H%M%S).log"
     ln -sfn "$log" "$OUT.work/run.log"
     OUT="$OUT" setsid nohup "$SELF" run > "$log" 2>&1 < /dev/null &
     echo $! > "$OUT.work/run.pid"
     echo "started (pid $!), log $log"
-    echo "progress: $SELF status" ;;
+    echo "progress: MODEL=$MODEL OUT=$OUT $SELF status" ;;
   status)
     resolve_out
-    [ -n "$OUT" ] || die "no run yet ($CURRENT does not exist)"
+    [ -n "$OUT" ] && [ -d "$OUT.work" ] || die "no run found - use start or set OUT to an earlier run"
     WORK="$OUT.work"; TAPS="${TAPS:-$WORK/taps}"
     echo "run: $OUT"
     for s in "${STAGES[@]}"; do printf '  %-7s %s\n' "$s" "$(cat "$WORK/.done-$s" 2>/dev/null || echo -)"; done
@@ -293,15 +423,23 @@ case "${1:-}" in
     fi
     if [ -e "$WORK/run.log" ]; then
       echo "-- AutoRound (the block being tuned, of encoder / layers.0-4 / candidate_selector):"
-      tr '\r' '\n' < "$WORK/run.log" | grep -E "^Quantizing (encoder|layers\.[0-9]+|candidate_selector)" | tail -1
+      tr '\r' '\n' < "$WORK/run.log" | awk '/^Quantizing (encoder|layers\.[0-9]+|candidate_selector)/ { line=$0 } END { if (line) print line }'
       echo "-- last log lines:"
-      tr '\r' '\n' < "$WORK/run.log" | grep -v -E "^(Quantizing|packing|Writing)" | grep -v '^\s*$' | tail -5
+      tr '\r' '\n' < "$WORK/run.log" | awk 'NF && !/^(Quantizing|packing|Writing)/' | tail -5
     fi ;;
-  stop)   # the run CURRENT points at (the last started): TERM to its process group
-    run=$(readlink -f "$CURRENT" 2>/dev/null || true); p=$(cat "$run.work/run.pid" 2>/dev/null || true)
+  stop)   # TERM to the selected run's process group
+    resolve_out
+    [ -n "$OUT" ] || die "no run selected"
+    p=$(cat "$OUT.work/run.pid" 2>/dev/null || true)
     [ -n "$p" ] && kill -0 "$p" 2>/dev/null || die "no run is running"
     kill -TERM -- "-$p"
-    echo "stopped the run in $run (pid $p and its children); resume with: $SELF start" ;;
+    echo "stopped the run in $OUT (pid $p and its children); resume with: $SELF start" ;;
+  dry-run)
+    resolve_out
+    if [ -z "$OUT" ]; then OUT="$QUANT_ROOT/$NAME-W4A16-g64-$(date +%F)"; fi
+    preflight
+    printf '%s\n' "MODEL=$MODEL CARD=$CARD" "DRAFTER=$DSNAP" "TARGET=$TSNAP" "RECORDINGS=$RECORDINGS" \
+      "OUT=$OUT" "RAM_CAP_GB=$RAM_CAP_GB RAM_MIN_GB=$RAM_MIN_GB DISK_MIN_GB=$DISK_MIN_GB" "AutoRound $AR_COMMIT" ;;
   selftest)
     W="$QUANT_ROOT/selftest-dflash-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$W"
     env_py
@@ -312,5 +450,5 @@ case "${1:-}" in
     shift
     resolve_out
     run_stages "$@" ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

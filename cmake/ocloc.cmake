@@ -1,10 +1,17 @@
 # ocloc AOT rule. One call = one device binary for bmg-g31.
-find_program(OCLOC_EXECUTABLE ocloc REQUIRED)
+# B70_DEVICE_KERNELS=OFF compiles no device binary (no ocloc needed): add_ocloc_kernel only declares an empty
+# kernel_<name> target, so every name stays declared and every dependency on it resolves. The host tests run that way
+# (docs/18-development.md); anything that loads a .bin needs the default ON.
+option(B70_DEVICE_KERNELS "compile the device kernels with ocloc" ON)
+if(B70_DEVICE_KERNELS)
+  find_program(OCLOC_EXECUTABLE ocloc REQUIRED)
+endif()
 set(B70_KERNEL_DIR "${CMAKE_BINARY_DIR}/kernels" CACHE INTERNAL "directory of compiled device binaries")
 set(B70_OCLOC_DEVICE "bmg-g31" CACHE STRING "ocloc -device target (B70 = Battlemage G31)")
 file(MAKE_DIRECTORY "${B70_KERNEL_DIR}")
 # src/kernels is on every kernel's include path: `#include "bf16.h"` (the shared bf16 <-> fp32 pair) from any source.
 get_filename_component(B70_KERNEL_SRC_DIR "${CMAKE_CURRENT_LIST_DIR}/../src/kernels" ABSOLUTE)
+if(B70_DEVICE_KERNELS)
 # The compiler's identity (cmake/ocloc_stamp.cmake), refreshed every build and rewritten only when it changes: every
 # kernel depends on it, so a driver / IGC upgrade recompiles them all.
 set(B70_OCLOC_STAMP "${B70_KERNEL_DIR}/.ocloc-toolchain")
@@ -26,9 +33,10 @@ add_custom_target(ocloc_toolchain ALL
   BYPRODUCTS "${B70_OCLOC_STAMP}"
   COMMENT "ocloc toolchain stamp"
   VERBATIM)
+endif()
 
 # add_ocloc_kernel(<name> SOURCE <file.cl> [DEFINES A=1 B=2 ...] [DEPENDS <files>]
-#                  [OPTIONS -cl-... ...])
+#                  [OPTIONS -cl-... ...] [INTERNAL_OPTIONS -cl-intel-... ...])
 # Produces ${B70_KERNEL_DIR}/<name>.bin (ZE_MODULE_FORMAT_NATIVE). <name> is the
 # variant name the runtime asks for, e.g. gemv_M1_K5120_N5120_S1_L0.
 #
@@ -44,17 +52,22 @@ add_custom_target(ocloc_toolchain ALL
 # gemv_bf16, embed_gather, argmax) are unaffected, which the full suite proves
 # every time it stays green.
 #
-# OPTIONS appends further `-cl-` build options for one kernel. One rule:
+# OPTIONS appends further `-cl-` build options for one kernel; INTERNAL_OPTIONS goes to ocloc's -internal_options,
+# where IGC reads the switches its -options ignore (-cl-intel-no-prera-scheduling). One rule:
 # `-cl-denorms-are-zero` is FORBIDDEN project-wide -- the 27B's int4 scales go
 # subnormal and flushing them makes the device disagree with both the host
 # reference and the oracle (docs/13-loader.md, "The three data asserts, and what
 # measured them").
 function(add_ocloc_kernel NAME)
-  cmake_parse_arguments(K "" "SOURCE" "DEFINES;DEPENDS;OPTIONS" ${ARGN})
+  cmake_parse_arguments(K "" "SOURCE" "DEFINES;DEPENDS;OPTIONS;INTERNAL_OPTIONS" ${ARGN})
   set_property(GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME} "${ARGN}")   # its command line, for a twin (add_paged_twin)
   set_property(GLOBAL APPEND PROPERTY B70_KERNEL_NAMES ${NAME})   # <build>/kernel_manifest.txt (CMakeLists.txt)
   if(NOT K_SOURCE)
     message(FATAL_ERROR "add_ocloc_kernel(${NAME}): SOURCE is required")
+  endif()
+  if(NOT B70_DEVICE_KERNELS)
+    add_custom_target("kernel_${NAME}")
+    return()
   endif()
   # The project-wide options: the language version, the correctly rounded
   # divide/sqrt every host-comparable kernel needs (see above) and src/kernels
@@ -85,13 +98,18 @@ function(add_ocloc_kernel NAME)
   if(src MATCHES "(^|/)kol_pf_attn[.]cl$")
     list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/kolibri/kol_pf_pair_tile.h")
   endif()
+  set(internal "")
+  if(K_INTERNAL_OPTIONS)
+    string(REPLACE ";" " " io "${K_INTERNAL_OPTIONS}")
+    set(internal -internal_options "${io}")
+  endif()
   set(out "${B70_KERNEL_DIR}/${NAME}.bin")
   add_custom_command(
     OUTPUT "${out}"
     COMMAND ${B70_OCLOC_COMMAND} compile
             -file "${src}" -device "${B70_OCLOC_DEVICE}"
             -output "${NAME}" -output_no_suffix -out_dir "${B70_KERNEL_DIR}"
-            -options "${opts}"
+            -options "${opts}" ${internal}
     WORKING_DIRECTORY "${B70_TREE_ROOT}"
     DEPENDS "${K_SOURCE}" ${K_DEPENDS} "${B70_KERNEL_SRC_DIR}/bf16.h" "${B70_KERNEL_SRC_DIR}/tp_wire.h"
             "${B70_OCLOC_STAMP}"

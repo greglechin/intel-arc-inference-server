@@ -56,9 +56,9 @@ class Walk {
         step_{l0::CmdList::regular(ctx), 0, {}, {}, {}} {}
 
   CapturedStep run() {
+    if (spec_.kind == ListKind::WideCommit) return wide_commit();   // its launches read its host Controls only
     if (b_->control_host) step_.list.copy(b_->control.ptr(), b_->control_host, sizeof(Control));   // the host's in
     if (spec_.kind == ListKind::GdnFlush) return gdn_flush();
-    if (spec_.kind == ListKind::WideCommit) return wide_commit();
     if (rows()) {
       check_rows();
       if (tp_) check_tp();   // the shared rows: the card's 16-row list's binaries
@@ -523,7 +523,7 @@ class Walk {
     k.arg_ptr(3, b_->xn.ptr());
     k.arg_ptr(4, b_->x.ptr());
     k.arg_ptr(5, b_->inj.ptr());
-    launch(k, d_.hidden / 16, M_);
+    launch(k, d_.hidden / 16, kq::up_mix_groups(M_));
   }
 
   // A hyper-connection block's down||inject GEMV over xn -> down_f32: q4_hc_down_i8 over the int8 form -
@@ -531,23 +531,28 @@ class Walk {
   void hc_down(const l0::Mem& block, const loader::Q4HcOffsets& o) {
     require(b_->down_f32.size() >= size_t(M_) * o.down_n * 4, "down_f32 is smaller than [M][N]");
     const uint32_t mr = kq::hc_down_i8_mr(M_);
-    l0::Kernel& k = kernel(kq::hc_down_i8_variant(M_, o.down_n == d_.hc_down_rows(), false, sh(), mr), "q4_hc_down_i8",
-                           kq::hc_down_i8_wg());
+    // at up_mix_kr's rows the down writes the up-mix's activations (_A)
+    l0::Kernel& k = kernel(kq::hc_down_i8_variant(M_, o.down_n == d_.hc_down_rows(), kq::up_mix_kr(M_) != 0, sh(), mr),
+                           "q4_hc_down_i8", kq::hc_down_i8_wg());
     k.arg_ptr(0, at(block, o.down));
     k.arg_ptr(1, b_->xn.ptr());
     k.arg_ptr(2, b_->down_f32.ptr());
     launch(k, o.down_n / 16, mr ? M_ / mr : 1);
   }
-  // gemv_bf16(w, x, out) over {K, N} tiles at `w`, M rows (`rows`: M_ unless given), grid N / cols.
+  // gemv_bf16(w, x, out) over {K, N} tiles at `w`, M rows (`rows`: M_ unless given), grid N / cols - at 16 rows the
+  // ROWG build, grid (16 / G row groups, N / cols) (kernels::qwen4exp::bf16_m_variant).
   void bf16_linear(const void* w, uint32_t K, uint32_t N, const void* x, void* out, size_t out_bytes, uint32_t rows = 0) {
     const uint32_t R = rows ? rows : M_;
     require(out_bytes >= size_t(R) * N * 4, "a bf16 GEMV's output is smaller than [M][N]");
     const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(N);
-    l0::Kernel& k = kernel(kernels::gemv_bf16_variant(R, K, N, t), "gemv_bf16", t.cols * t.ksplit);
+    l0::Kernel& k = kernel(kq::bf16_m_variant(R, K, N), "gemv_bf16", t.cols * t.ksplit);
     k.arg_ptr(0, w);
     k.arg_ptr(1, x);
     k.arg_ptr(2, out);
-    launch(k, N / t.cols);
+    if (R == kWideRows)
+      launch(k, R / kq::bf16_rowg_rows(N), N / t.cols);
+    else
+      launch(k, N / t.cols);
   }
   // which kernel the int4 / int8 linears bind (runtime/gemv_kind.h): gemm_sm at M >= 2 unless forced.
   // Tensor parallel binds gemv at every M (a verify row is the M = 1 step's) - but the 16-row list's card shapes with a
@@ -594,7 +599,7 @@ class Walk {
       l0::Kernel& k = t ? kernel(send ? kq::tp_wide_out_variant(s.K, M_, sh()) : kernels::gemm_sm_variant(M_, *t),
                                  kernels::gemm_sm_entry(*t), kernels::gemm_sm_wg_size(*t))
                         : kernel(send ? kq::tp_out_gemv_variant(M_, s.K, sh()) : kernels::gemv_variant(M_, s.K, s.N, s.S, s.layout),
-                                 "gemv", kernels::gemv_wg_size(s.K, s.N, s.S, s.layout));
+                                 "gemv", kernels::gemv_wg_size(s.K, s.N, s.S, s.layout, M_));
       k.arg_ptr(0, w.mem.ptr());
       k.arg_ptr(1, w.scales->ptr());
       k.arg_ptr(2, x);
@@ -626,7 +631,17 @@ class Walk {
         ple(L);
     }
     hc(*L.hc_attn, true);
-    if (spec_.df_taps && kq::taps_at_read(sh()) && l > 0) df_tap(l - 1);   // layer l - 1's tap: this read
+    if (kq::taps_at_read(sh()) && l > 0) {   // layer l - 1's tap: this read
+      if (spec_.df_taps) df_tap(l - 1);
+      if (tap_) {
+        const auto& layers = model::kQwen4MoeDflashTaps;
+        const auto it = std::find(layers.begin(), layers.end(), l - 1);
+        if (it != layers.end()) {
+          const size_t bytes = size_t(d_.hidden) * 2;
+          step_.list.copy(at(*tap_, tap_dflash_at(d_) + size_t(it - layers.begin()) * bytes), b_->x.ptr(), bytes);
+        }
+      }
+    }
     if (d_.is_qsa(l))
       qsa(l, L);
     else
@@ -800,7 +815,7 @@ class Walk {
   // gdn_step(ctrl, qkvz_partials, ab_out, gdn_small, conv_ring, state, gdn_o [, pend]), grid (48 heads, 4 chunks).
   // `defer` (the verify and flush lists): the DEFERRED build - it first replays the rows the last commit left
   // in the layer's pending rows (Control::gdn_pend) into the state, then runs its own rows and writes their recurrence
-  // inputs to the other parity, no per-row state.
+  // inputs to the other parity, no per-row state; a work-item a state column, grid (heads, kGdnDeferChunks).
   // `qkvz`, `ab`, `o`: the rows it reads and writes (null: the buffers' own)
   void gdn_step(uint32_t l, const loader::Q4Layer& L, bool defer, void* qkvz = nullptr, void* ab = nullptr,
                 void* o = nullptr) {
@@ -815,7 +830,7 @@ class Walk {
     k.arg_ptr(5, b_->gdn_state_layer(l));
     k.arg_ptr(6, o ? o : b_->gdn_o.ptr());
     if (defer) k.arg_ptr(7, b_->gdn_pend_layer(l));
-    launch(k, c_.gdn_v_heads, kGdnChunks);
+    launch(k, c_.gdn_v_heads, defer ? kq::kGdnDeferChunks : kGdnChunks);
   }
 
   // The list over several requests: every request's DEFERRED step in one launch (gdn_step's RUNS build, grid z a
@@ -847,7 +862,7 @@ class Walk {
       k.arg_ptr(6 + 4 * z, o.state);
       k.arg_ptr(7 + 4 * z, o.pend);
     }
-    launch(k, c_.gdn_v_heads, kGdnChunks, uint32_t(own.size()));
+    launch(k, c_.gdn_v_heads, kq::kGdnDeferChunks, uint32_t(own.size()));
   }
 
   // the flush list - every GDN layer's DEFERRED step at M = 1, replayed at n_active 0: it applies the rows the
@@ -904,7 +919,7 @@ class Walk {
         l0::Kernel& k = kernel(pv, "q4_pf_ple_ring", kq::kPfPleWg);
         k.arg_ptr(0, spec_.commit_ctl);
         k.arg_ptr(1, b_->ple_gn->ptr());
-        k.arg_ptr(2, at(b_->control, offsetof(Control, wide_cur)));
+        k.arg_ptr(2, static_cast<uint8_t*>(spec_.commit_ctl) + offsetof(Control, wide_cur));
         k.arg_ptr(3, b_->ple_conv_ring());
         k.arg_ptr(4, b_->ple_ids_ring());
         launch(k, d_.hc_n() / kq::kPfPleWg, kPleRing);
@@ -921,7 +936,7 @@ class Walk {
     require(step_.kernel_count == want && step_.labels.size() == want,
             "the " + kind_name() + " list has " + std::to_string(step_.kernel_count) + " launches, not " +
                 std::to_string(want));
-    close_list();
+    step_.list.close();   // no Control copies: the device's Control is not read, so the list may run before any other
     return std::move(step_);
   }
 
@@ -1318,7 +1333,7 @@ class Walk {
       k.arg_ptr(3, b_->xn.ptr());
       k.arg_ptr(4, b_->x.ptr());
       k.arg_ptr(5, b_->inj.ptr());
-      launch(k, d_.hidden / 16, M_);
+      launch(k, d_.hidden / 16, kq::up_mix_groups(M_));
     }
     // tp's draft step: x is the step's normed row - the other card's half of the head reads it from here
     if (tp_ && spec_.kind == ListKind::Draft) step_.list.barrier_signal(tp_->draft_ready);
