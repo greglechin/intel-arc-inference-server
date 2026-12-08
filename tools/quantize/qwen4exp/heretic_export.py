@@ -100,8 +100,9 @@ WRITERS = re.compile(r"^model\.language_model\.layers\.\d+\.(mlp\.shared_expert\
 ROUTED = re.compile(r"\.mlp\.experts\.\d+\.")
 EXPERT = re.compile(r"^(.+\.mlp\.experts)\.(\d+)\.gate_proj\.qweight$")
 WINDOWS, WINDOW = 16, 1 << 15   # per routed-expert stack on an hf: source: 16 x 32 KiB from each of the two sources
+TENSOR_WINDOWS = 4              # per dense linear or BF16 tensor on an hf: source, first byte to last
 SLAB = 8                        # experts a read of a routed-expert stack (26 MB of down_proj, 52 MB of gate_up_proj)
-THREADS = 8                     # reads in flight
+THREADS = 16                    # reads in flight, each on its own connection
 PLE_TABLE = ".ple_embedding.ngram_embedding."
 MODELS = {"qwen4_moe": "Qwen4-35B-A3B", "qwen4_exp": "Qwen3.8-Flash-Next"}
 SMALL = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json")
@@ -382,6 +383,15 @@ def sample_windows(shape):
     return out
 
 
+def spread(nbytes):
+    """(start, end) byte ranges of a tensor on an hf: source: TENSOR_WINDOWS windows of WINDOW bytes from its first
+    byte to its last, or the whole of it when that is no bigger."""
+    if nbytes <= TENSOR_WINDOWS * WINDOW:
+        return [(0, nbytes)]
+    starts = [i * (nbytes - WINDOW) // (TENSOR_WINDOWS - 1) // 2 * 2 for i in range(TENSOR_WINDOWS)]
+    return [(s, s + WINDOW) for s in starts]
+
+
 def pipelined(fn, jobs):
     """fn(job) for each job in order, THREADS of them in flight and no more waiting: reads over a slow link overlap
     without a whole routed-expert stack held at once."""
@@ -516,8 +526,12 @@ def main(argv=None):
                 raise SystemExit(f"{src.label}: {name} is {have}; the routed experts are read as one stacked BF16 "
                                  f"{shape} a layer (--official-experts names another source of the official ones, "
                                  f"--keep-routed-experts keeps the base's for an edit that leaves them alone)")
+    for src in (edited, official, official_experts):   # the hub's headers fetched side by side, not one at a time
+        if isinstance(src, HfSource) and src.files is not None:
+            list(pipelined(src.header, sorted(set(src.files.values()))))
     # every tensor looked at, in both sources, before any is read: a gap found after gigabytes of reads costs them all
-    for name in [p + ".weight" for p in prefixes] + bf16:
+    looked = [p + ".weight" for p in prefixes] + bf16
+    for name in looked:
         for src in (edited, official):
             got = src.where(name)
             if got is None:
@@ -526,10 +540,29 @@ def main(argv=None):
             if name in bf16 and got[2]["dtype"] != "BF16":
                 raise SystemExit(f"{src.label}: {name} is {got[2]['dtype']}, the base has it BF16")
 
+    # On an hf: source the dense linears and BF16 tensors are compared in windows too and read in full only where one
+    # differs: at ~2 MB/s, reading all 1,429 of them from both sources (~22 GB) was most of a Flash-Next run.
+    sampled_dense = isinstance(edited, HfSource) or isinstance(official, HfSource)
+    if sampled_dense:
+        differ, jobs = set(), []
+        for name in looked:
+            e, o = (src.where(name)[2] for src in (edited, official))
+            if e["dtype"] != o["dtype"] or e["shape"] != o["shape"]:
+                differ.add(name)   # read in full, where the checks below refuse it
+            else:
+                jobs += [(name, *w) for w in spread(o["data_offsets"][1] - o["data_offsets"][0])]
+        same = pipelined(lambda j: edited.window(*j) == official.window(*j), jobs)
+        differ |= {j[0] for j, s in zip(jobs, same) if not s}
+        print(f"  dense linears and BF16 tensors: {len(differ)} of the {len(looked)} differ in a window, read in full",
+              flush=True)
+        prefixes_read, bf16_read = [p for p in prefixes if p + ".weight" in differ], [n for n in bf16 if n in differ]
+    else:
+        prefixes_read, bf16_read = prefixes, bf16
+
     new = {}        # shard -> {tensor name: tensor}
     records = []
-    for p in prefixes:
-        (we, we_at), (wo, wo_at) = [src.get(p + ".weight") for src in (edited, official)]
+    for p, ((we, we_at), (wo, wo_at)) in zip(prefixes_read, pipelined(
+            lambda p: [src.get(p + ".weight") for src in (edited, official)], prefixes_read)):
         rec = carry(a.base, wm, p, we, wo, (edited, official), (we_at, wo_at), new)
         if rec is None:
             continue
@@ -537,7 +570,7 @@ def main(argv=None):
         print(f"  {p}: edit {rec['edit_over_weight']:.3f} of |W|, kept {rec['edit_kept']:.4f}, RTN scales "
               f"{rec['groups_with_rtn_scale']:.3f}", flush=True)
     copied = []
-    for name in bf16:
+    for name in bf16_read:
         (we, we_at), (wo, wo_at) = [src.get(name) for src in (edited, official)]
         if we.shape == wo.shape and torch.equal(we.view(torch.int16), wo.view(torch.int16)):
             continue
@@ -642,7 +675,9 @@ def main(argv=None):
                    "base_index_sha256": sha256_file(os.path.join(a.base, "model.safetensors.index.json")),
                    "base_config_sha256": sha256_file(os.path.join(a.base, "config.json"))},
         "model": MODELS[model], "linears": len(prefixes), "edited_linears": len(records), "bf16_tensors": len(bf16),
-        "copied_bf16_tensors": len(copied), "families": families, "small_files": small, "files_rewritten": files,
+        "copied_bf16_tensors": len(copied),
+        "compared": f"{TENSOR_WINDOWS} windows of {WINDOW} bytes a tensor, read in full where one differs"
+        if sampled_dense else "in full", "families": families, "small_files": small, "files_rewritten": files,
         "files_linked": links,
         "routed_experts": None if model != "qwen4_exp" else
         "kept, not read (--keep-routed-experts)" if not stacks else {

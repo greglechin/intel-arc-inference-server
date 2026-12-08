@@ -416,6 +416,40 @@ def test_flash_next_build():
         shutil.rmtree(root)
 
 
+def test_flash_next_windows():
+    """hf: sources (served from the world's files): the dense linears and BF16 tensors are compared in windows first,
+    and the export is byte for byte the local run's."""
+    root = tempfile.mkdtemp(prefix="heretic_export_")
+    read = HE.HfSource.read
+
+    def local(self, file, start, end):
+        path = os.path.join(root, self.repo.split("/")[1], file)
+        if not os.path.exists(path):
+            raise HE.urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+        data = open(path, "rb").read()
+        return data if end is None else data[start:end]
+
+    try:
+        w, _, _ = make_flash_world(root)
+        run(w, "--expect-edited", "4", "--keep-routed-experts")
+        want = json.load(open(os.path.join(w["out"], "heretic_export.json")))
+        assert want["compared"] == "in full"
+        shutil.rmtree(w["out"])
+        HE.HfSource.read = local
+        run(w, "--expect-edited", "4", "--keep-routed-experts", edited="hf:t/edited@" + "0" * 40,
+            official="hf:t/official@" + "1" * 40)
+        got = json.load(open(os.path.join(w["out"], "heretic_export.json")))
+        assert got["compared"].startswith(f"{HE.TENSOR_WINDOWS} windows"), got["compared"]
+        assert {fn: r["sha256"] for fn, r in got["files_rewritten"].items()} == \
+            {fn: r["sha256"] for fn, r in want["files_rewritten"].items()}
+        assert (got["edited_linears"], got["copied_bf16_tensors"]) == (want["edited_linears"], 2)
+        assert HE.spread(10) == [(0, 10)] and len(HE.spread(1 << 30)) == HE.TENSOR_WINDOWS
+        assert HE.spread(1 << 30)[-1][1] == 1 << 30, "the last window ends at the tensor's last byte"
+    finally:
+        HE.HfSource.read = read
+        shutil.rmtree(root)
+
+
 def test_flash_next_refuses():
     root = tempfile.mkdtemp(prefix="heretic_export_")
     try:

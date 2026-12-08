@@ -292,8 +292,9 @@ stacked BF16 `mlp.experts.gate_up_proj` [E, 2I, H] (gate rows first: urakozz's g
 
 Routed experts are 245 GB a source, so when either source is `hf:` each stack is compared in 16 windows of 32 KiB
 (spread over its experts and over the rows of each, 98 MiB for all 98 stacks of both sources) and read in full only
-where a window differs. **An edit confined to experts and rows that no window touches is missed on an `hf:` source**;
-local directories are compared in full. `--official-experts` names the source of the official experts when
+where a window differs; the dense linears and BF16 tensors likewise, in 4 windows of 32 KiB each from first byte to
+last (at ~2 MB/s from ai.lan, reading all 1,429 of them from both repos was ~22 GB of the run). **An edit confined to
+bytes no window touches is missed on an `hf:` source**; local directories are compared in full. `--official-experts` names the source of the official experts when
 `--official` holds them in another form (a vLLM int4 checkpoint keeps Qwen's dense BF16 bytes but int4 g128 experts;
 the tool refuses it, as it refuses a stack that is missing, not BF16 or of another shape, before reading any tensor).
 `--keep-routed-experts` does not read them, for an edit that leaves them alone given without the stacks (Swift 1.5's
@@ -346,10 +347,11 @@ changes 21 dense linears (`self_attn.o_proj` of layers 35/39/43/47, `linear_attn
 98 stacks find exactly those five (3,396 requests, 8 min here). All 512 experts of layer 33 differ, as do the five
 sampled in each of the other four layers, so expect 21 + 2,560 linears requantised and no BF16 tensor copied. A
 one-layer run (urakozz's shard 56: layer 33 with its 512 experts, both repos over `hf:`) took 2 min 11 s and 3.2 GB
-RAM; the full run rewrites 17 of the 71 shards (24 GB new on disk) and downloads ~39 GB: heretic-2's dense and BF16
-tensors and Qwen's (11 GB each) and the five stacks from each repo (8.4 GB each). A local directory as `--official`
-saves Qwen's 11 GB only if it holds every dense and BF16 tensor the base keeps (a vLLM checkpoint that keeps the MTP
-layer apart does not; the tool looks every name up in both sources before it reads any):
+RAM (90 s and the same bytes with the dense linears compared in windows: 2 of layer 33's 22 dense and BF16 tensors
+found); the full run rewrites 17 of the 71 shards (24 GB new on disk) and downloads ~18 GB: the five stacks from each
+repo (8.4 GB each), the 21 changed dense linears from both (~1 GB) and ~0.5 GB of windows. A local directory as
+`--official` must hold every dense and BF16 tensor the base keeps (a vLLM checkpoint that keeps the MTP layer apart
+does not; the tool looks every name up in both sources before it reads any):
 
 ```
 python3 tools/quantize/qwen4exp/heretic_export.py --base <Flash-Next int4 export> --out <new dir> \
