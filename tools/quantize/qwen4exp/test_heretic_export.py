@@ -428,7 +428,7 @@ def test_flash_next_refuses():
             return p
 
         keep = "--keep-routed-experts"
-        refused(w, "is torch.float32, the base has it BF16", keep,
+        refused(w, "is F32, the base has it BF16", keep,
                 edited=variant(edited, {A_LOG: edited[A_LOG].float()}))
         refused(w, "[4] (finite: True), the base has [8]", keep, edited=variant(edited, {A_LOG: edited[A_LOG][:4]}))
         refused(w, "no " + NORM, keep, edited=variant(edited, {NORM: None}))

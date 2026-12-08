@@ -346,15 +346,15 @@ changes 21 dense linears (`self_attn.o_proj` of layers 35/39/43/47, `linear_attn
 98 stacks find exactly those five (3,396 requests, 8 min here). All 512 experts of layer 33 differ, as do the five
 sampled in each of the other four layers, so expect 21 + 2,560 linears requantised and no BF16 tensor copied. A
 one-layer run (urakozz's shard 56: layer 33 with its 512 experts, both repos over `hf:`) took 2 min 11 s and 3.2 GB
-RAM; the full run rewrites 17 of the 71 shards (24 GB new on disk) and downloads ~28 GB: heretic-2's dense and BF16
-tensors (11 GB) and the five stacks from each repo (8.4 GB each). Pass a local directory of Qwen's BF16 dense tensors
-as `--official` when there is one:
+RAM; the full run rewrites 17 of the 71 shards (24 GB new on disk) and downloads ~39 GB: heretic-2's dense and BF16
+tensors and Qwen's (11 GB each) and the five stacks from each repo (8.4 GB each). A local directory as `--official`
+saves Qwen's 11 GB only if it holds every dense and BF16 tensor the base keeps (a vLLM checkpoint that keeps the MTP
+layer apart does not; the tool looks every name up in both sources before it reads any):
 
 ```
 python3 tools/quantize/qwen4exp/heretic_export.py --base <Flash-Next int4 export> --out <new dir> \
   --edited hf:trohrbaugh/Qwen3.8-Flash-Next-heretic-2@207cd22c347a81e8d60e2f536c955da885641afb \
-  --official hf:Qwen/Qwen3.8-Flash-Next@812d96e10a0dd82b69d749e68693698cf6c36daa \
-  --official-experts hf:Qwen/Qwen3.8-Flash-Next@812d96e10a0dd82b69d749e68693698cf6c36daa
+  --official hf:Qwen/Qwen3.8-Flash-Next@812d96e10a0dd82b69d749e68693698cf6c36daa
 ```
 
 ## Qwen3.8-Flash-Next: our AutoRound export (`tools/quantize/quantize_qwen4exp.sh`)

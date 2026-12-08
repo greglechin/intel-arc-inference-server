@@ -516,15 +516,20 @@ def main(argv=None):
                 raise SystemExit(f"{src.label}: {name} is {have}; the routed experts are read as one stacked BF16 "
                                  f"{shape} a layer (--official-experts names another source of the official ones, "
                                  f"--keep-routed-experts keeps the base's for an edit that leaves them alone)")
+    # every tensor looked at, in both sources, before any is read: a gap found after gigabytes of reads costs them all
+    for name in [p + ".weight" for p in prefixes] + bf16:
+        for src in (edited, official):
+            got = src.where(name)
+            if got is None:
+                raise SystemExit(f"{src.label}: no {name} (a vLLM checkpoint that keeps the MTP layer apart lacks "
+                                 f"some: --official hf:REPO@REV reads the official weights from the hub)")
+            if name in bf16 and got[2]["dtype"] != "BF16":
+                raise SystemExit(f"{src.label}: {name} is {got[2]['dtype']}, the base has it BF16")
 
     new = {}        # shard -> {tensor name: tensor}
     records = []
     for p in prefixes:
-        got = [src.get(p + ".weight") for src in (edited, official)]
-        for src, g in zip((edited, official), got):
-            if g is None:
-                raise SystemExit(f"{src.label}: no {p}.weight")
-        (we, we_at), (wo, wo_at) = got
+        (we, we_at), (wo, wo_at) = [src.get(p + ".weight") for src in (edited, official)]
         rec = carry(a.base, wm, p, we, wo, (edited, official), (we_at, wo_at), new)
         if rec is None:
             continue
@@ -533,13 +538,7 @@ def main(argv=None):
               f"{rec['groups_with_rtn_scale']:.3f}", flush=True)
     copied = []
     for name in bf16:
-        got = [src.get(name) for src in (edited, official)]
-        for src, g in zip((edited, official), got):
-            if g is None:
-                raise SystemExit(f"{src.label}: no {name}")
-            if g[0].dtype != torch.bfloat16:
-                raise SystemExit(f"{src.label}: {name} is {g[0].dtype}, the base has it BF16")
-        (we, we_at), (wo, wo_at) = got
+        (we, we_at), (wo, wo_at) = [src.get(name) for src in (edited, official)]
         if we.shape == wo.shape and torch.equal(we.view(torch.int16), wo.view(torch.int16)):
             continue
         wb = _read(a.base, wm, name)
