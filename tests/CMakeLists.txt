@@ -146,6 +146,10 @@ add_executable(prefix_cache_test server/prefix_cache_test.cc)
 target_include_directories(prefix_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(prefix_cache_test PRIVATE b70_server)
 add_test(NAME prefix_cache_test COMMAND prefix_cache_test)
+add_executable(prefix_disk_test server/prefix_disk_test.cc)
+target_include_directories(prefix_disk_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(prefix_disk_test PRIVATE b70_server)
+add_test(NAME prefix_disk_test COMMAND prefix_disk_test)
 add_executable(prefix_server_test server/prefix_server_test.cc)
 target_include_directories(prefix_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(prefix_server_test PRIVATE b70_server)
@@ -2179,6 +2183,16 @@ fi
   b70_serve_reject(cli_reject_serve_flag_layers_zero ${B70_NO_MODEL} --layers 0 EXPECT "--layers 0 would load no layer")
   b70_serve_reject(cli_reject_serve_flag_cache_gb ${B70_NO_MODEL} --prefix-cache-gb x
     EXPECT "--prefix-cache-gb expects a non-negative integer, got 'x'")
+  b70_serve_reject(cli_reject_serve_flag_disk_missing ${B70_NO_MODEL} --prefix-cache-disk /nonexistent/b70-kv
+    EXPECT "--prefix-cache-disk: /nonexistent/b70-kv does not exist")
+  b70_serve_reject(cli_reject_serve_flag_disk_without_ram ${B70_NO_MODEL} --prefix-cache-disk ${CMAKE_CURRENT_BINARY_DIR}
+    --prefix-cache-gb 0 EXPECT "--prefix-cache-disk needs the prefix cache in RAM")
+  b70_serve_reject(cli_reject_serve_flag_disk_gb ${B70_NO_MODEL} --prefix-cache-disk ${CMAKE_CURRENT_BINARY_DIR}
+    --prefix-cache-disk-gb x EXPECT "--prefix-cache-disk-gb expects a non-negative integer, got 'x'")
+  b70_serve_reject(cli_reject_serve_flag_disk_gb_zero ${B70_NO_MODEL} --prefix-cache-disk ${CMAKE_CURRENT_BINARY_DIR}
+    --prefix-cache-disk-gb 0 EXPECT "--prefix-cache-disk-gb 0 would store nothing")
+  b70_serve_reject(cli_reject_serve_flag_disk_gb_alone ${B70_NO_MODEL} --prefix-cache-disk-gb x
+    EXPECT "--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk")
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
@@ -2196,7 +2210,8 @@ shift
 out=$("$bin" --help 2>&1) || { echo "cli_serve_help: --help did not exit 0" >&2; exit 1; }
 for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_help: --help does not name $f" >&2; exit 1; }; done
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
-    --pipeline-split --host --port --log-requests --prefix-cache-gb --prefix-split-last --layers --kv-cache
+    --pipeline-split --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb
+    --prefix-split-last --layers --kv-cache
     --prefill-backend)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
@@ -5488,6 +5503,8 @@ set(B70_HOST_TESTS
   cli_reject_repeats_zero cli_reject_serve_dflash_model_alone cli_reject_serve_dflash_no_draft_model
   cli_reject_serve_dflash_no_draft_model_hint cli_reject_serve_dflash_spec_max
   cli_reject_serve_dropped_architecture cli_reject_serve_dropped_name cli_reject_serve_flag_cache_gb
+  cli_reject_serve_flag_disk_gb cli_reject_serve_flag_disk_gb_alone cli_reject_serve_flag_disk_gb_zero
+  cli_reject_serve_flag_disk_missing cli_reject_serve_flag_disk_without_ram
   cli_reject_serve_flag_extra cli_reject_serve_flag_layers_zero cli_reject_serve_flag_needs_value
   cli_reject_serve_flag_no_model cli_reject_serve_flag_port cli_reject_serve_flag_seqs_zero
   cli_reject_serve_flag_u32 cli_reject_serve_flag_unknown cli_reject_serve_kolibri_dspark_no_model
@@ -5514,8 +5531,8 @@ set(B70_HOST_TESTS
   model_desc_test moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test
   pcie_link_test pf_moe_ref_test pipeline_args_test pipeline_plan_test pipeline_prefill_plan_test pool_plan_test
   pp_dflash_serve_test pp_prefill_protocol_test pp_serve_plan_test pp_serve_test prefix_cache_size_test
-  prefix_cache_test prefix_server_test probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test
-  qwen35_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
+  prefix_cache_test prefix_disk_test prefix_server_test probe_offload_kernel_drift_test prompt_lookup_test protocol_test
+  quant_test qwen35_test qwen4exp_f32_judge_test qwen4exp_pf_ref_test qwen4exp_plan_test qwen4exp_ple_reader_test
   qwen4exp_ple_test qwen4exp_pool_names_test qwen4exp_ref_test qwen4exp_repack_test qwen4exp_snapshot_test
   qwen4exp_test qwen4exp_variant_names_test qwen4_moe_dflash_desc_test readme_cells_test reconfigure_server_test
   replica_engine_test replica_lookup_server_test replica_server_test safetensors_test sampling_test

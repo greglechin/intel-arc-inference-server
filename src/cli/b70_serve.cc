@@ -276,6 +276,12 @@ struct Flags {
   [[=Help("auto|N", "the prefix cache in SYSTEM RAM (pinned host memory), GiB. auto:\n"
                     "min(32, half the RAM, available - 8), off below 4; 0 = off.")]]
   std::string prefix_cache_gb = "auto";   // (cli/prefix_cache_size.h)
+  [[=Help("DIR", "also keep the prefix cache's entries in DIR: they outlive their eviction from RAM and a restart\n"
+                 "(needs the RAM cache; entries are read back through it). Off without it.")]]
+  std::string prefix_cache_disk;
+  [[=Help("auto|N", "the most DIR may hold, GiB, counting every model's files in it (the oldest used go first).\n"
+                    "auto: half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB.")]]
+  std::string prefix_cache_disk_gb = "auto";
   [[=Help("", "chat requests: prefill to len - 1 and run the last id as one decode\n"
               "step, so a thinking model's next turn is a prefix cache hit right there (agentic sessions;\n"
               "off for benchmarks and the golden gates).")]]
@@ -422,6 +428,10 @@ std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix
                " pinned pages cannot be swapped\n",
                prefix_cache_gb, double(host.available) / double(cli::kGiB));
   }
+  if (prefix_cache_gb == 0 && !options.prefix_disk.dir.empty())
+    throw std::runtime_error(std::format("--prefix-cache-disk needs the prefix cache in RAM - its entries reach the disk from it and "
+                                         "come back through it - and it is off ({}); give --prefix-cache-gb N, or drop "
+                                         "--prefix-cache-disk", prefix_why));
   if (prefix_cache_gb > 0) {
     const auto t0 = std::chrono::steady_clock::now();
     if (!two_cards) l0::lock_host_memory(size_t(prefix_cache_gb) << 30);   // locked when RLIMIT_MEMLOCK covers it
@@ -453,6 +463,15 @@ std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix
                swappable / 1e9, limit / 1024);
   }
   return prefix_alloc;
+}
+
+// --parallel tp or replica-tp as resolved (auto may pick either): every layer's sums are split over a pair of cards, so
+// tp computes other numbers for the same ids than one card while its entries keep one card's layout - the disk tier
+// keys them apart. pp, replica and replica-pp run each layer whole on one card, bit for bit one card's, and share its
+// entries.
+// --host-experts is not keyed: the CPU route is bit for bit the card's (cpu/expert_q4.h), whichever way auto splits.
+void disk_namespace_tp(server::Options& options) {
+  if (!options.prefix_disk.dir.empty()) options.prefix_disk.model += " parallel tp";
 }
 
 int listen_until_stopped(server::Server& server, const server::Options& options) {
@@ -801,6 +820,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   const auto two_cards = [&]<class E>(std::type_identity<E>) {
     constexpr bool is_tp = std::is_same_v<E, ri::TpEngine>;
     const char* mode = is_tp ? "tp" : "pp";
+    if (is_tp) disk_namespace_tp(options);
     if (is_tp && draft)
       options.mtp_adaptive.cost =
           checkpoint.dflash() ? server::MtpCost::inkling_dflash2_tp() : server::MtpCost::inkling_dspark_tp();
@@ -917,6 +937,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     return listen_until_stopped(server, options);
   };
   if (pairs) {   // two tp pairs behind the replica engine: each pair its own engine over the one checkpoint
+    disk_namespace_tp(options);
     std::vector<std::unique_ptr<l0::Context>> views;
     std::vector<std::array<l0::Context*, 2>> ctx;
     size_t capacity = d0.memory_bytes();
@@ -1214,6 +1235,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
   da.pp_given = !Tp;
   da.cards = 2;
   da.seqs = cli::per_pair_requests(da.seqs, pairs);
+  if constexpr (Tp) disk_namespace_tp(options);
   l0::Context root(hw.pairs[0][0]);
   std::vector<std::unique_ptr<l0::Context>> views;
   std::vector<std::vector<l0::Context*>> ctx;
@@ -1447,6 +1469,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k);
   }
   if (da.pipe.tp()) {   // tensor parallel - every layer's half on each card (Qwen4ExpTpEngine)
+    disk_namespace_tp(options);
     runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len, {}, da.host_experts,
                                                drafter ? &drafter->d : nullptr);
     if (drafter) drafter->attach(engine, ctx, s.max_len);
@@ -2013,6 +2036,7 @@ using cli::TpServe;
 
 int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
              TemplateAdapter& chat_template) {
+  disk_namespace_tp(options);
   cli::require_two_devices_for_tp(l0::Context::gpu_count());
   l0::Context d0(cli::active_pair[0]);
   l0::Context d1(d0, cli::active_pair[1]);
@@ -2076,6 +2100,7 @@ int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
 // Level Zero context, so the prefix cache's pinned host store is device-visible to every card.
 int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, server::Options options,
                    TokAdapter& tokenizer, TemplateAdapter& chat_template) {
+  disk_namespace_tp(options);
   l0::Context root(pairs[0][0]);
   std::vector<std::unique_ptr<l0::Context>> views;   // the pairs' second and later cards
   std::vector<std::array<l0::Context*, 2>> ctx;
@@ -2372,6 +2397,55 @@ int run(int argc, char** argv) {
   // system RAM, not VRAM; auto by default (cli/prefix_cache_size.h).
   const bool prefix_auto = f.prefix_cache_gb == "auto";
   const uint32_t prefix_cache_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
+  // --prefix-cache-disk: the directory and its cap are checked before the model loads.
+  if (f.prefix_cache_disk.empty() && f.prefix_cache_disk_gb != "auto")
+    throw std::runtime_error("--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk; "
+                             "give --prefix-cache-disk DIR with it, or drop it");
+  if (!f.prefix_cache_disk.empty()) {
+    if (!prefix_auto && prefix_cache_gb == 0)
+      throw std::runtime_error("--prefix-cache-disk needs the prefix cache in RAM - its entries reach the disk from it and come "
+                               "back through it; give --prefix-cache-gb auto or N, or drop --prefix-cache-disk");
+    if (const std::string why = server::disk_dir_problem(f.prefix_cache_disk); !why.empty()) throw std::runtime_error(why);
+    std::string dir = std::filesystem::absolute(f.prefix_cache_disk).lexically_normal().string();
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    const uint64_t free_bytes = server::disk_free_bytes(dir), held = server::disk_held_bytes(dir);
+    uint64_t cap = 0;
+    if (f.prefix_cache_disk_gb == "auto") {
+      cap = server::auto_disk_cap(free_bytes, held);
+      if (cap == 0)
+        throw std::runtime_error(std::format("--prefix-cache-disk: {} has {:.1f} GB free and holds {:.1f} GB of entries; free "
+                                             "space there, name another directory, or set --prefix-cache-disk-gb N",
+                                             dir, double(free_bytes) / 1e9, double(held) / 1e9));
+      options.prefix_disk.cap_why =
+          cap == server::kAutoDiskCapMax
+              ? std::format("auto: {:d} GiB at most, of the {:.0f} GB the filesystem can give it",
+                            server::kAutoDiskCapMax >> 30, double(free_bytes + held) / 1e9)
+              : std::format("auto: half of the {:.0f} GB the filesystem can give it", double(free_bytes + held) / 1e9);
+    } else {
+      const uint32_t gb = cli::flags::parse_u32("--prefix-cache-disk-gb", f.prefix_cache_disk_gb);
+      if (gb == 0) throw std::runtime_error("--prefix-cache-disk-gb 0 would store nothing; drop --prefix-cache-disk to turn the tier off");
+      cap = uint64_t(gb) << 30;
+      options.prefix_disk.cap_why = "explicit";
+      if (cap > free_bytes + held)
+        std::print(stderr, "warning: --prefix-cache-disk-gb {:d} is more than {} can hold ({:.0f} GB free and in use by entries); "
+                           "writes stop when it is full\n", gb, dir.c_str(), double(free_bytes + held) / 1e9);
+    }
+    // The lock last, once the cap is valid: a refused flag says so whoever holds the directory.
+    if (const std::string why = server::disk_dir_lock(dir); !why.empty()) throw std::runtime_error(why);
+    options.prefix_disk.dir = dir;
+    options.prefix_disk.cap_bytes = size_t(cap);
+    // The checkpoint as resolved (an HF repo id becomes its snapshot, whose path names the revision), its files (a
+    // local directory keeps its path when weights are exported into it again) and what else changes the numbers an
+    // entry holds.
+    const std::string snapshot = loader::resolve_snapshot(path);
+    options.prefix_disk.model = std::filesystem::weakly_canonical(snapshot).string();
+    options.prefix_disk.model += std::format(" files {:016x}", server::disk_snapshot_hash(snapshot));
+    if (f.prefill_backend.given) options.prefix_disk.model += " prefill-backend " + f.prefill_backend.value;
+    if (f.layers.given) options.prefix_disk.model += " layers " + f.layers.value;
+    // The build: another build may compute other numbers for the same ids, so its entries go to a namespace of their
+    // own and an upgrade needs no cleanup: this build's files age out under the cap.
+    options.prefix_disk.model += std::format(" build {:016x}", server::disk_build_hash(kernels::kernel_dir()));
+  }
   std::string spec_arg = cli::parse_spec(f.spec);
   uint32_t spec_max = f.spec_max.value;
   const bool have_spec_max = f.spec_max.given;

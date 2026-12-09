@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -408,6 +410,122 @@ void one_request_own_keys() {
               "larger than the started one refused\n");
 }
 
+// The disk tier's cap switches in place (the cache is rebuilt over the same directory, as for prefix-cache-gb); a
+// server started without the tier refuses the key.
+void disk_cap() {
+  MockTok tok;
+  MockTemplate tmpl;
+  MockEngine first;
+  MockBatchEngine eng(2, 2048);
+  eng.pass = 256;
+  eng.spec = 3;
+  cli::InPlace in;
+  in.spec = "mtp";
+  in.spec_max = 3;
+  in.host_experts_why = "it is for another model";
+  in.set_proposer = [&](uint32_t k, bool on) { eng.spec = on ? k : 0; };
+  MallocAlloc alloc;
+  const char* tmp = std::getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/reconfigure_disk.XXXXXX";
+  CHECK(::mkdtemp(dir.data()) != nullptr);
+  server::Options o = base();
+  o.mtp_auto = true;
+  o.mtp_adaptive.max_k = 3;
+  o.prefix_cache_bytes = size_t(1) << 30;
+  o.prefix_alloc = &alloc;
+  o.prefix_disk.dir = dir;
+  o.prefix_disk.cap_bytes = size_t(4) << 30;
+  o.prefix_disk.model = "mock";
+  o.reconfigure = cli::reconfigure<Flags>(in, o);
+  {
+    server::Server s({tok, tmpl, first}, o, &eng);
+    CHECK(s.start());
+    const json j = reconfigure(s, R"({"prefix-cache-disk-gb": 2})");
+    CHECK_EQ(j.at("applied").size(), size_t(1));
+    CHECK(j.at("applied")[0] == (json{{"setting", "prefix-cache-disk-gb"}, {"from", "4"}, {"to", "2"}}));
+    const json back = reconfigure(s, R"({"prefix-cache-disk-gb": "auto"})");
+    CHECK(back.at("applied")[0] == (json{{"setting", "prefix-cache-disk-gb"}, {"from", "2"}, {"to", "4"}}));
+    const json bad = reconfigure(s, R"({"prefix-cache-disk-gb": 0})");
+    CHECK(bad.at("applied").empty());
+    CHECK(bad.at("refused")[0].at("reason") == "expects auto or a whole number of GiB above 0, as on the command line");
+    s.stop();
+  }   // its writer and pruner finish before the directory goes
+  std::filesystem::remove_all(dir);
+  server::Options without = base();
+  without.mtp_auto = true;
+  without.mtp_adaptive.max_k = 3;
+  without.prefix_cache_bytes = size_t(1) << 30;
+  without.prefix_alloc = &alloc;
+  MockBatchEngine other(2, 2048);
+  without.reconfigure = cli::reconfigure<Flags>(in, without);
+  server::Server n({tok, tmpl, first}, without, &other);
+  CHECK(n.start());
+  const json off = reconfigure(n, R"({"prefix-cache-disk-gb": 2})");
+  CHECK(off.at("refused")[0].at("reason") ==
+        "this server started without --prefix-cache-disk; the disk tier needs a restart");
+  n.stop();
+  std::printf("disk cap: prefix-cache-disk-gb switches in place, refused without the tier or at 0\n");
+}
+
+// The disk tier's directory replaced by a file after the start: a reset (one request at a time) and a reconfigure
+// (several) cannot start the tier again, keep the prefix cache in RAM, say so, and the next request is served.
+void disk_gone() {
+  MockTok tok;
+  MockTemplate tmpl;
+  StateMockEngine engine;   // a prefix cache needs an engine that saves and loads its state
+  for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
+  MallocAlloc alloc;
+  const char* tmp = std::getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/reconfigure_gone.XXXXXX";
+  CHECK(::mkdtemp(dir.data()) != nullptr);
+  // The live server's writer may be renaming a file into the directory meanwhile: delete until it is gone.
+  const auto gone = [&dir] {
+    std::error_code renamed;
+    while (std::filesystem::exists(dir)) std::filesystem::remove_all(dir, renamed);
+    std::ofstream(dir) << "not a directory";
+  };
+  server::Options o = base();
+  o.prefix_cache_bytes = size_t(1) << 30;
+  o.prefix_alloc = &alloc;
+  o.prefix_disk.dir = dir;
+  o.prefix_disk.cap_bytes = size_t(4) << 30;
+  o.prefix_disk.model = "mock";
+  const std::string warning = "the disk tier did not start again";
+  {
+    server::Server s({tok, tmpl, engine}, o);
+    CHECK(s.start());
+    const std::string first = complete(s);
+    gone();
+    const auto r = post(s, "/v1/control/reset", "");
+    CHECK(r);
+    CHECK_EQ(r->status, 200);
+    CHECK(json::parse(r->body).at("warning").get<std::string>().starts_with(warning));
+    CHECK(complete(s) == first);
+    s.stop();
+  }
+  std::filesystem::remove_all(dir);
+  CHECK(std::filesystem::create_directory(dir));
+  MockEngine one;
+  MockBatchEngine eng(2, 2048);
+  cli::InPlace in;
+  in.set_proposer = [](uint32_t, bool) {};
+  o.reconfigure = cli::reconfigure<Flags>(in, o);
+  {
+    server::Server s({tok, tmpl, one}, o, &eng);
+    CHECK(s.start());
+    const std::string first = complete(s);
+    gone();
+    const json j = reconfigure(s, R"({"prefix-cache-disk-gb": 2})");
+    CHECK_EQ(j.at("applied").size(), size_t(1));
+    CHECK(j.at("warning").get<std::string>().starts_with(warning));
+    CHECK(complete(s) == first);
+    s.stop();
+  }
+  std::filesystem::remove_all(dir);
+  std::printf("disk gone: a reset and a reconfigure keep the prefix cache in RAM, say so, and serve the next "
+              "request\n");
+}
+
 }  // namespace
 
 int main() {
@@ -418,5 +536,7 @@ int main() {
   reset_to_load();
   several_requests();
   one_request_own_keys();
+  disk_cap();
+  disk_gone();
   return 0;
 }

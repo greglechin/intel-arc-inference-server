@@ -42,6 +42,28 @@ double steady_seconds() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// The disk tier's settings while the prefix cache is on and a directory was named; null otherwise.
+const DiskConfig* disk_of(const Options& o) {
+  return o.prefix_disk.dir.empty() || o.prefix_cache_bytes == 0 ? nullptr : &o.prefix_disk;
+}
+
+// The prefix cache `make` builds over `disk`. After a reset or reconfigure (`fall_back`) a disk tier that cannot start
+// again (its directory removed or made unwritable meanwhile) leaves the cache in RAM alone rather than the server with
+// none; `off` gets why, for the log and the route's answer. At startup the error stands, as b70-serve's refusal.
+template <class Make>
+auto over_disk(const DiskConfig* disk, bool fall_back, std::string& off, const Make& make) {
+  off.clear();
+  if (!fall_back || disk == nullptr) return make(disk);
+  try {
+    return make(disk);
+  } catch (const std::exception& error) {
+    off = std::format("the disk tier did not start again ({}); the prefix cache keeps to RAM until the next reset or "
+                      "reconfigure", error.what());
+  }
+  std::print(stderr, "b70-serve: {}\n", off);
+  return make(nullptr);
+}
+
 std::string request_id(bool chat, uint64_t sequence) {
   return std::string(chat ? "chatcmpl-" : "cmpl-") + std::to_string(sequence);
 }
@@ -177,6 +199,8 @@ struct Server::Impl {
   bool turn = false;
   // The prefix cache's size at startup: what its pinned host memory holds, the most a reconfigure may ask.
   size_t prefix_bytes_started = 0;
+  size_t disk_cap_started = 0;   // the disk tier's cap at startup (0: started without one)
+  std::string disk_off;          // why the last reset or reconfigure left the disk tier off ("": it was not)
   // `--mtp auto` chooses each iteration's drafts (server::StepK) for greedy requests on an engine that
   // reports the head's probabilities - one calibration for the server (the head's, not a request's).
   bool step_k = false;
@@ -211,8 +235,9 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   }
   // under the scheduler the cache is per slot (PrefixSlots) and deps_.engine is never hooked or driven.
   impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, impl_->batch ? 0 : opts_.prefix_cache_bytes,
-                                                  opts_.prefix_alloc);
+                                                  opts_.prefix_alloc, disk_of(opts_));
   impl_->prefix_bytes_started = opts_.prefix_cache_bytes;
+  if (disk_of(opts_)) impl_->disk_cap_started = opts_.prefix_disk.cap_bytes;
   if (opts_.prefill_chunk != 0) {
     if (!impl_->batch)
       throw std::invalid_argument("--prefill-chunk sets the prompt rows of a server of several requests "
@@ -220,7 +245,7 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
     const std::string why = prefill_chunk_refusal(opts_.prefill_chunk, *impl_->batch);
     if (!why.empty()) throw std::invalid_argument(why);
   }
-  if (impl_->batch) start_scheduler();
+  if (impl_->batch) start_scheduler(false);
   impl_->svr.set_tcp_nodelay(opts_.tcp_nodelay);
   impl_->svr.Post(kChatRoute,
                   [this](const httplib::Request& request, httplib::Response& response) {
@@ -306,7 +331,7 @@ void Server::configure_spec() {
   }
 }
 
-void Server::start_scheduler() {
+void Server::start_scheduler(bool restart) {
   BatchEngineIface& b = *impl_->batch;
   SchedulerOptions so;
   so.queue_depth = opts_.queue_depth;
@@ -325,7 +350,9 @@ void Server::start_scheduler() {
   so.step_k = impl_->step_k;
   if (opts_.prefix_cache_bytes != 0) {
     if (opts_.prefix_alloc == nullptr) throw std::invalid_argument("Server: a prefix cache budget needs an allocator");
-    impl_->slot_cache = std::make_unique<PrefixSlots>(b, opts_.prefix_cache_bytes, *opts_.prefix_alloc);
+    impl_->slot_cache = over_disk(disk_of(opts_), restart, impl_->disk_off, [&](const DiskConfig* disk) {
+      return std::make_unique<PrefixSlots>(b, opts_.prefix_cache_bytes, *opts_.prefix_alloc, disk);
+    });
   }
   impl_->sched = std::make_unique<Scheduler>(b, so, impl_->slot_cache.get());
   impl_->sched->start();
@@ -339,7 +366,7 @@ void Server::restart_scheduler() {
   impl_->batch->set_hooked(opts_.prefix_cache_bytes != 0);
   impl_->batch->reset_to_load();
   configure_spec();   // over the engine's settings as they now are
-  start_scheduler();
+  start_scheduler(true);
 }
 
 bool Server::batch_turn(bool if_idle) {
@@ -402,9 +429,11 @@ bool Server::listen() {
     } else {
       ctx = std::to_string(e.max_len()) + " ids";
     }
-    const std::string prefix = opts_.prefix_cache_bytes
-                                   ? std::to_string(opts_.prefix_cache_bytes >> 30) + " GiB of system RAM"
-                                   : std::string(impl_->batch ? "per card, one host store" : "off");
+    std::string prefix = opts_.prefix_cache_bytes
+                             ? std::to_string(opts_.prefix_cache_bytes >> 30) + " GiB of system RAM"
+                             : std::string(impl_->batch ? "per card, one host store" : "off");
+    if (disk_of(opts_))
+      prefix += std::format(" + {:.0f} GB on disk ({})", opts_.prefix_disk.cap_bytes / 1e9, opts_.prefix_disk.dir);
     std::print(stderr, "b70-serve: ready on http://{}:{:d} - model {}{}{}; speculative decoding {}; context {};"
                        " prefix cache {}\n",
                opts_.host.c_str(), impl_->port, opts_.served_model.c_str(),
@@ -534,6 +563,9 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
                plan_kind_name(outcome.prefix.kind), outcome.prefix.restart,
                outcome.prompt_ids.size(), outcome.prefix.kv_bytes, outcome.prefix.restore_ms,
                outcome.prefix.prefill_ms, outcome.prefix.store_ms, outcome.prefix.deferred_store_ms);
+    if (outcome.prefix.disk_entries != 0)
+      std::print(stderr, "prefix: read {:d} entries ({:.1f} MB) back from disk in {:.1f} ms\n",
+                 outcome.prefix.disk_entries, outcome.prefix.disk_bytes / 1e6, outcome.prefix.disk_ms);
     std::fflush(stderr);
   }
   // --max-num-seqs: a request cut by the slot's end, not its max_tokens, is said.
@@ -1220,6 +1252,22 @@ void Server::own_settings(nlohmann::json& settings, Reconfigured& done) {
       opts_.prefix_cache_bytes = bytes;
     }
   }
+  if (const auto v = take("prefix-cache-disk-gb")) {
+    bool ok = false;
+    const std::optional<uint64_t> gb = number(*v, ok);
+    const size_t bytes = gb ? size_t(*gb) << 30 : impl_->disk_cap_started;
+    if (impl_->disk_cap_started == 0) {
+      done.refused.push_back({"prefix-cache-disk-gb", "this server started without --prefix-cache-disk; the disk tier needs a "
+                                                       "restart"});
+    } else if (!ok || (gb && (*gb == 0 || *gb > (size_t(1) << 20)))) {
+      done.refused.push_back({"prefix-cache-disk-gb", "expects auto or a whole number of GiB above 0, as on the command line"});
+    } else {
+      if (bytes != opts_.prefix_disk.cap_bytes)
+        done.applied.push_back({"prefix-cache-disk-gb", gib(opts_.prefix_disk.cap_bytes), gib(bytes)});
+      opts_.prefix_disk.cap_bytes = bytes;
+      opts_.prefix_disk.cap_why = "reconfigured";
+    }
+  }
   const std::string one_at_a_time = "switches in place on a server of several requests only; this one serves one at a "
                                     "time";
   if (const auto v = take("prefill-chunk")) {
@@ -1295,7 +1343,9 @@ void Server::reconfigure(const httplib::Request& request, httplib::Response& res
       } else {
         configure_spec();
         impl_->prefix.reset();
-        impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc);
+        impl_->prefix = over_disk(disk_of(opts_), true, impl_->disk_off, [&](const DiskConfig* disk) {
+          return std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc, disk);
+        });
       }
       std::string what;
       for (const Change& c : done.applied)
@@ -1306,7 +1356,9 @@ void Server::reconfigure(const httplib::Request& request, httplib::Response& res
       std::print(stderr, "b70-serve: reconfigured in place: {}{}\n", what, after);
       std::fflush(stderr);
     }
-    response.set_content(json_struct::write(done).dump(), "application/json");
+    nlohmann::json answer = json_struct::write(done);
+    if (!done.applied.empty() && !impl_->disk_off.empty()) answer["warning"] = impl_->disk_off;
+    response.set_content(answer.dump(), "application/json");
   } catch (const std::exception& error) {
     refuse(500, error.what(), "server_error");
   }
@@ -1335,7 +1387,9 @@ void Server::reset_to_load(const httplib::Request& request, httplib::Response& r
   }
   if (!impl_->batch) wait_stored();
   try {
+    const bool disk = disk_of(opts_) != nullptr;
     if (impl_->batch) {
+      if (disk && impl_->slot_cache) impl_->slot_cache->cache().forget_disk();
       restart_scheduler();
     } else {
       deps_.engine.reset_to_load();
@@ -1343,12 +1397,18 @@ void Server::reset_to_load(const httplib::Request& request, httplib::Response& r
       impl_->lookup.clear();
       impl_->lookup_history.clear();
       impl_->draft_calib = DraftCalib{};
+      if (disk && impl_->prefix->cache()) impl_->prefix->cache()->forget_disk();
       impl_->prefix.reset();
-      impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc);
+      impl_->prefix = over_disk(disk_of(opts_), true, impl_->disk_off, [&](const DiskConfig* disk) {
+        return std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc, disk);
+      });
     }
-    std::print(stderr, "b70-serve: reset to the loaded state (the prefix cache starts empty)\n");
+    std::print(stderr, "b70-serve: reset to the loaded state (the prefix cache starts empty{})\n",
+               disk ? ", its disk copies deleted" : "");
     std::fflush(stderr);
-    response.set_content(R"({"status":"reset"})", "application/json");
+    nlohmann::json answer = {{"status", "reset"}};
+    if (!impl_->disk_off.empty()) answer["warning"] = impl_->disk_off;
+    response.set_content(answer.dump(), "application/json");
   } catch (const std::exception& error) {
     refuse(500, error.what(), "server_error");
   }
