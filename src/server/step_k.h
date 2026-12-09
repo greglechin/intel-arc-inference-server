@@ -56,6 +56,11 @@ class DraftCalib {
   double weight_ = 0, decay_ = kDecay;
 };
 
+// The DFlash 2 round's stop: of k drafts with selector probabilities p[0..k), the count to verify with the most
+// expected ids per cost - draft j kept with p[j] calibrated at its position (`calib`), their running product the odds
+// the first j are all kept, priced on `c` (the cheapest verify of at least j drafts + the draft pass). k when no count does better.
+uint32_t dflash_stop(const DraftCalib& calib, const MtpCost& c, const float* p, uint32_t k);
+
 struct StepKOptions {
   uint32_t max_k = 3;
   // The per-request acceptance at each draft position (conditional on the drafts before it accepted) - what the

@@ -1987,8 +1987,8 @@ Q4LendState::Q4LendState(l0::Context& c, const loader::Q4DevicePart& part, const
         any = false;
         break;
       }
-      copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu, cls});
-      copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn, cls});
+      copies.push_back({pg, reinterpret_cast<const void*>(orig[a]), gu, cls, a});
+      copies.push_back({pd, reinterpret_cast<const void*>(orig[b]), dn, cls, b});
       placed_[size_t(i) * E + e] = 1;
       for (uint32_t L = 4 - cls; L < 5; ++L) {   // the levels that hold this class
         at[L][a] = reinterpret_cast<uint64_t>(pg);
@@ -2012,6 +2012,7 @@ void Q4LendState::append_batch() {
     ZE_CHECK(zeCommandListAppendMemoryCopy(list, c.dst, c.src, c.bytes, nullptr, 0, nullptr));
     bytes += c.bytes;
   }
+  end_[slot] = next_;
   ZE_CHECK(zeCommandListAppendBarrier(list, ev->handle(slot), 0, nullptr));
   ++inflight_;
 }
@@ -2021,6 +2022,9 @@ void Q4LendState::set_level(uint32_t level) {
 }
 void Q4LendState::write_table() {
   cur_ = at[level_];
+  if (filling_)   // the landed batches' copies (those the level does not hold already)
+    for (size_t i = 0; i < pub_; ++i)
+      if (copies[i].cls < 4 - level_) cur_[copies[i].row] = reinterpret_cast<uint64_t>(copies[i].dst);
   for (const Group& g : reqs_)
     if (g.lent)
       for (const auto& [i, v] : g.rows) cur_[i] = v;
@@ -2056,8 +2060,8 @@ uint32_t Q4LendState::add_request(const std::vector<Region>& regions) {
           break;
         }
         const size_t a = size_t(i) * 2 * E_ + e, b = a + E_;
-        g.copies.push_back({pg, reinterpret_cast<const void*>(at[0][a]), gu_, 0});
-        g.copies.push_back({pd, reinterpret_cast<const void*>(at[0][b]), dn_, 0});
+        g.copies.push_back({pg, reinterpret_cast<const void*>(at[0][a]), gu_, 0, a});
+        g.copies.push_back({pd, reinterpret_cast<const void*>(at[0][b]), dn_, 0, b});
         g.rows.push_back({a, reinterpret_cast<uint64_t>(pg)});
         g.rows.push_back({b, reinterpret_cast<uint64_t>(pd)});
         placed_[size_t(i) * E_ + e] = 1;
@@ -2085,7 +2089,7 @@ void Q4LendState::reclaim_request(uint32_t g) {
 }
 void Q4LendState::fill() {
   if (copies.empty() || filling_ || level_ == 4) return;
-  next_ = 0;
+  next_ = pub_ = 0;
   head_ = inflight_ = 0;
   append_batch();
   if (next_ < copies.size()) append_batch();
@@ -2099,29 +2103,49 @@ void Q4LendState::fill_now() {
   set_level(4);
 }
 bool Q4LendState::ready() const { return filling_ && inflight_ > 0 && ev->signalled(head_); }
-void Q4LendState::lend() {
-  while (ready()) {   // each landed batch: the next on the list
+bool Q4LendState::lend() {
+  const size_t was = pub_;
+  while (ready()) {   // each landed batch: its rows in, the next on the list
+    pub_ = end_[head_];
     head_ = (head_ + 1) % 2;
     --inflight_;
     if (next_ < copies.size()) append_batch();
   }
-  if (!filling_ || inflight_ > 0) return;
-  filling_ = false;
-  set_level(4);
+  if (filling_ && inflight_ == 0) {
+    filling_ = false;
+    set_level(4);
+    return true;
+  }
+  if (pub_ == was) return false;
+  write_table();
+  return true;
 }
-void Q4LendState::reclaim(bool staged, uint32_t walk) {
+bool Q4LendState::reclaim(bool staged, uint32_t walk) {
   // the most a prefill of this kind leaves lent
   const uint32_t cap = walk > kPfCWide ? 0 : walk > kPfC ? 1 : staged ? 2 : 3;
-  if (filling_) {   // the batches in flight land first: the table still holds the level the fill began from
+  uint32_t level = std::min(level_, cap);
+  bool landed = false;   // the table holds a fill's landed batches past its level
+  if (filling_) {   // the batches in flight land first: the table holds the fill's first level and its landed batches
     ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
+    landed = pub_ > 0;
     filling_ = false;
     inflight_ = 0;
     // the copies are placed by class, highest first: the ones level `cap` holds are in place once the fill passed them
     size_t need = 0;
     while (need < copies.size() && copies[need].cls >= 4 - cap) ++need;
-    if (cap > level_ && need > 0 && next_ >= need) set_level(cap);
+    if (cap > level_ && need > 0 && next_ >= need) level = cap;
   }
-  if (level_ > cap) set_level(cap);
+  if (level == level_ && !landed) return false;
+  set_level(level);
+  return true;
+}
+bool Q4LendState::finish() {
+  bool moved = false;
+  while (filling_) {
+    ZE_CHECK(zeCommandListHostSynchronize(list, UINT64_MAX));
+    moved = lend() || moved;
+  }
+  return moved;
 }
 const std::vector<uint64_t>& Q4LendState::rows() const { return cur_; }
 

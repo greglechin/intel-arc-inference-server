@@ -91,6 +91,7 @@ struct DecodeArgs {
   // --prefill (--ids), --prefill-length N (--bench at depth N: the pp row), --prefill-chunk C
   // (0 = kPfC), --prefill-backend as parsed (l0 only).
   bool prefill = false, pp = false, pp_backend_given = false;
+  std::vector<uint32_t> pp_lengths;   // --prefill-length a,b,...: each length timed on this load (depth = the largest)
   uint32_t pp_chunk = 0;
   runtime::PrefillBackend pp_backend = runtime::PrefillBackend::L0;
   // What else was asked for, for the refusals.
@@ -288,10 +289,8 @@ int run_decode(DecodeArgs a) {
   // happens here, outside the timed window, which is then the whole prefill() call: first launch to the
   // first generated id in cur_token (argmax_stage2 is its last launch).
   const uint32_t chunk = a.pp_chunk ? a.pp_chunk : runtime::kolibri::kPfC;
-  size_t pp_launches0 = 0;
   if (a.prefills()) {
     eng.prepare_prefill();
-    pp_launches0 = eng.prefill_launches();
     std::print(stderr, "prefill: l0 backend, chunk {:d}, flash attention, {:d} launches per chunk "
                "({}) + {:d} for the head{}\n", chunk,
                runtime::kolibri::prefill_chunk_launches(eng.model().desc, eng.model().placement),
@@ -299,52 +298,59 @@ int run_decode(DecodeArgs a) {
                devs == 2 ? "; the chunk crosses by copy, sequentially (an overlapped hand-off is not built yet)" : "");
   }
   std::print(stderr, "{}\n", eng.memory_line().c_str());
-  if (!first.empty()) {
-    ids_before_bench(eng, first, a.n, a.prefill, chunk);
-    pp_launches0 = eng.prefill_launches();
-  }
+  if (!first.empty()) ids_before_bench(eng, first, a.n, a.prefill, chunk);
   const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt
-  const auto t0 = std::chrono::steady_clock::now();
-  if (prefill)
-    eng.prefill(ids, chunk);
-  else
-    eng.ingest(ids);
-  const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  if (prefill)
-    std::print(stderr, "{}: {:d} ids in {:.1f} ms ({:.2f} t/s) - device-side, loader excluded, first prefill launch to "
-               "the first generated id; chunk {:d}, {:d} L0 launches, pos {:d}\n", a.pp ? "pp" : "prefill", ids.size(),
-               ingest_ms, ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0, chunk,
-               eng.prefill_launches() - pp_launches0, eng.pos());
-  else
-    std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n", ids.size(),
-               ingest_ms, ingest_ms / double(ids.size()), eng.pos());
-  const uint32_t n = a.bench ? a.tg : a.n;
-  eng.generate(n, [&](uint32_t id) {
-    if (a.bench) return;
-    std::print("{:d}\n", id);
-    std::fflush(stdout);
-  });
-  std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token ({:.1f}% of it inside the fence)\n", n,
-             eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
-             eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
-  if (!a.bench) return 0;
-  const double ms_per_token = eng.last_gen_ms() / double(a.tg);
-  const double gb = double(eng.model().read_per_token) / 1e9;
-  std::print(stderr, "  MBU: {:.2f} t/s x {:.3f} GB = {:.0f} GB/s (W = this load's derived read/token: top-6 + shared "
-             "experts, attention, routers, head); {:d} launches/token\n",
-             eng.last_tok_per_s(), gb, eng.last_tok_per_s() * gb, eng.launches());
-  const char* sha = std::getenv("B70_GIT_SHA");
-  if (sha == nullptr || *sha == '\0') sha = "unknown";
-  // The rows' configuration: head, attention arm, the two-card split.
-  const std::string tag = std::string(a.lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "") +
-                          (eng.model().desc.attn == model::KolAttnForm::Bf16 ? " bf16-attn" : "") +
-                          (devs == 2 ? " pipeline2-copy-s" + std::to_string(eng.split()) : "");
-  std::print("| b70-decode {} kolibri{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, tag, a.depth, a.tg,
-             eng.last_tok_per_s(), ms_per_token);
-  // the pp row, a second line as the Qwen path prints it (depth, chunk, ms, t/s).
-  if (a.pp)
-    std::print("| b70-decode {} kolibri{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, tag, a.depth, chunk,
-               ingest_ms, ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0);
+  // --prefill-length a,b,...: every length on this load, in the order given, each from the loaded state (reset
+  // between them, as --ids beside --bench)
+  const std::vector<uint32_t> lens = a.pp_lengths.size() > 1 ? a.pp_lengths : std::vector<uint32_t>{uint32_t(ids.size())};
+  if (a.bench && a.pp) warm_prompt_pass(eng, std::vector<uint32_t>(ids.begin(), ids.begin() + lens[0]), chunk, a.tg);
+  for (size_t li = 0; li < lens.size(); ++li) {
+    if (li) eng.reset();
+    const std::vector<uint32_t> run(ids.begin(), ids.begin() + lens[li]);
+    const uint32_t len = lens[li];
+    const size_t launches0 = eng.prefill_launches();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (prefill)
+      eng.prefill(run, chunk);
+    else
+      eng.ingest(run);
+    const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (prefill)
+      std::print(stderr, "{}: {:d} ids in {:.1f} ms ({:.2f} t/s) - device-side, loader excluded, first prefill launch to "
+                 "the first generated id; chunk {:d}, {:d} L0 launches, pos {:d}\n", a.pp ? "pp" : "prefill", run.size(),
+                 ingest_ms, ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0, chunk,
+                 eng.prefill_launches() - launches0, eng.pos());
+    else
+      std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n", run.size(),
+                 ingest_ms, ingest_ms / double(run.size()), eng.pos());
+    const uint32_t n = a.bench ? a.tg : a.n;
+    eng.generate(n, [&](uint32_t id) {
+      if (a.bench) return;
+      std::print("{:d}\n", id);
+      std::fflush(stdout);
+    });
+    std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token ({:.1f}% of it inside the fence)\n", n,
+               eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
+               eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
+    if (!a.bench) return 0;
+    const double ms_per_token = eng.last_gen_ms() / double(a.tg);
+    const double gb = double(eng.model().read_per_token) / 1e9;
+    std::print(stderr, "  MBU: {:.2f} t/s x {:.3f} GB = {:.0f} GB/s (W = this load's derived read/token: top-6 + shared "
+               "experts, attention, routers, head); {:d} launches/token\n",
+               eng.last_tok_per_s(), gb, eng.last_tok_per_s() * gb, eng.launches());
+    const char* sha = std::getenv("B70_GIT_SHA");
+    if (sha == nullptr || *sha == '\0') sha = "unknown";
+    // The rows' configuration: head, attention arm, the two-card split.
+    const std::string tag = std::string(a.lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "") +
+                            (eng.model().desc.attn == model::KolAttnForm::Bf16 ? " bf16-attn" : "") +
+                            (devs == 2 ? " pipeline2-copy-s" + std::to_string(eng.split()) : "");
+    std::print("| b70-decode {} kolibri{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, tag, len, a.tg,
+               eng.last_tok_per_s(), ms_per_token);
+    // the pp row, a second line as the Qwen path prints it (depth, chunk, ms, t/s).
+    if (a.pp)
+      std::print("| b70-decode {} kolibri{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, tag, len, chunk,
+                 ingest_ms, ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0);
+  }
   return 0;
 }
 

@@ -64,10 +64,17 @@
 //   DN_ACT 1 (_A)    q4_hc_down_i8's merged lanes write a_j (n < 320) and the inject value (320 <= n < 324) in place
 //                    of the raw sums; UP_ACT 1 (_A) the up-mix reads them instead of computing the 320 SiLUs in each
 //                    of its 160 work-groups (the int8 form only: the bf16 down is gemv_bf16)
-//   The lists bind _B (one work-group a row) and the down's raw sums at every M: _R<M>C16 alone lost to _B
+//   _KR8 _A          at 5..8 and 16 rows: the UP_KSL form below with every k-group its own sub-group and eight rows a
+//                    work-group (UP_KR), each weight tile read once for the rows and their chains run side by side,
+//                    over the activations the down wrote (_A, read straight from down_f32: no SLM copy, no barrier).
+//                    The 8-row up-mix was bound neither by its bytes (eight rows a work-group alone 1.04-1.06x) nor
+//                    by the 320 SiLUs a work-group (_A alone 0.99-1.04x a pair) but by each work-group's serial path;
+//                    the pair down + up-mix 24.3 -> 21.0 us at q4m's 8 rows (bench-hc-rows)
+//   The lists bind _B (one work-group a row) and the down's raw sums at 2..4 rows: _R<M>C16 alone lost to _B
 //   (0.64-0.84x); _R<M>C16 with _A is the bench's candidate pair only
 //
-// Plain OpenCL C (no sub-group functions) but q4_hc_down_i8 and the up-mix's _B.
+// Plain OpenCL C (no sub-group functions) but q4_hc_down_i8 and the up-mix's _B (its chain's activations taken by
+// sub_group_broadcast: fma32b).
 #pragma OPENCL FP_CONTRACT OFF
 
 #ifndef M
@@ -511,6 +518,30 @@ inline float fma8(__local const float* a, float8 w, float t) {
   t = fma(a[4], w.s4, t); t = fma(a[5], w.s5, t); t = fma(a[6], w.s6, t); t = fma(a[7], w.s7, t);
   return t;
 }
+// t = the fma chain over one 32-k group (k ascending, the four fma8 calls' arithmetic and order): lane l reads
+// activations k = l and 16 + l from SLM and each product takes its value by sub_group_broadcast at a constant lane -
+// two SLM reads a lane for the group in place of 32 uniform ones (bench-hc-rows, q4m 8 rows: 12.9 -> 12.5 us)
+inline float fma32b(__local const float* ak, float16 w0, float16 w1, float t) {
+  const uint l = get_sub_group_local_id();
+  const float a0 = ak[l], a1 = ak[16 + l];
+  t = fma(sub_group_broadcast(a0, 0), w0.s0, t); t = fma(sub_group_broadcast(a0, 1), w0.s1, t);
+  t = fma(sub_group_broadcast(a0, 2), w0.s2, t); t = fma(sub_group_broadcast(a0, 3), w0.s3, t);
+  t = fma(sub_group_broadcast(a0, 4), w0.s4, t); t = fma(sub_group_broadcast(a0, 5), w0.s5, t);
+  t = fma(sub_group_broadcast(a0, 6), w0.s6, t); t = fma(sub_group_broadcast(a0, 7), w0.s7, t);
+  t = fma(sub_group_broadcast(a0, 8), w0.s8, t); t = fma(sub_group_broadcast(a0, 9), w0.s9, t);
+  t = fma(sub_group_broadcast(a0, 10), w0.sa, t); t = fma(sub_group_broadcast(a0, 11), w0.sb, t);
+  t = fma(sub_group_broadcast(a0, 12), w0.sc, t); t = fma(sub_group_broadcast(a0, 13), w0.sd, t);
+  t = fma(sub_group_broadcast(a0, 14), w0.se, t); t = fma(sub_group_broadcast(a0, 15), w0.sf, t);
+  t = fma(sub_group_broadcast(a1, 0), w1.s0, t); t = fma(sub_group_broadcast(a1, 1), w1.s1, t);
+  t = fma(sub_group_broadcast(a1, 2), w1.s2, t); t = fma(sub_group_broadcast(a1, 3), w1.s3, t);
+  t = fma(sub_group_broadcast(a1, 4), w1.s4, t); t = fma(sub_group_broadcast(a1, 5), w1.s5, t);
+  t = fma(sub_group_broadcast(a1, 6), w1.s6, t); t = fma(sub_group_broadcast(a1, 7), w1.s7, t);
+  t = fma(sub_group_broadcast(a1, 8), w1.s8, t); t = fma(sub_group_broadcast(a1, 9), w1.s9, t);
+  t = fma(sub_group_broadcast(a1, 10), w1.sa, t); t = fma(sub_group_broadcast(a1, 11), w1.sb, t);
+  t = fma(sub_group_broadcast(a1, 12), w1.sc, t); t = fma(sub_group_broadcast(a1, 13), w1.sd, t);
+  t = fma(sub_group_broadcast(a1, 14), w1.se, t); t = fma(sub_group_broadcast(a1, 15), w1.sf, t);
+  return t;
+}
 // The sub-group's weights by block reads: lane l gets column n0 + l of the tile, component i its k (tile + i x 16).
 inline float16 up_i8_16k(__global const uchar* tile) {   // 16 k of an int8 tile
   return convert_float16(as_char16(intel_sub_group_block_read_uc16(tile)));
@@ -633,22 +664,37 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
 // chain acc = fma(t_g, s_g, acc) over g ascending: the _B form's arithmetic and order (bitwise). Measured at one row
 // (bench, A B interleaved): 2 / 5 / 10 slices 0.97x / 1.03x / 0.88x the three-groups-ahead form it replaced; in a tp
 // 4k plain step 9.6 -> 9.0 us a launch.
+// UP_KR (_KR<n>, the verify rows): a work-group owns UP_KR rows, grid (hidden / 16, M / UP_KR) - each sub-group's
+// weight tiles are read once for the UP_KR rows and multiplied into each row's activations (from SLM, or under _A
+// straight from down_f32), the rows' chains side by side, and slice q finishes rows q, q + UP_KSL, ...; every row's
+// chain is the one-row form's (bitwise).
 #if !UP_I8 || !UP_BLK || UP_PF || (LOW / 32) % UP_KSL != 0
 #error "q4_hc_up_mix _KS: the int8 _B form without _P, UP_KSL dividing the 10 k-groups"
 #endif
+#ifndef UP_KR
+#define UP_KR 1
+#endif
+#if UP_KR * HC > WG_UP * UP_KSL
+#error "q4_hc_up_mix _KR: the inject rows (UP_KR x 4) must fit one work-group"
+#endif
 #define UP_NG (LOW / 32 / UP_KSL)
+#define UP_XR ((UP_KR + UP_KSL - 1) / UP_KSL)   /* the rows a slice finishes */
 UP_SG __attribute__((reqd_work_group_size(WG_UP * UP_KSL, 1, 1)))
 __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const float* restrict down_f32,
                            __global const ushort* restrict up, __global const ushort* restrict xn,
                            __global ushort* restrict x, __global float* restrict inj) {
   const uint g = get_group_id(0);
-  const uint m = get_group_id(1);
+  const uint m0 = get_group_id(1) * UP_KR;
   const uint lid = get_local_id(0);
-  if (m >= n_rows(ctrl)) return;   // uniform
-  __local float a[LOW];
-  __local float tg[LOW / 32][WG_UP], sg[LOW / 32][WG_UP];
-  __local float p[WG_UP];
-  __global const float* restrict d = down_f32 + (size_t)m * UP_DOWN;
+  const uint nact = n_rows(ctrl);
+  if (m0 >= nact) return;   // uniform
+  const uint nr = min((uint)UP_KR, nact - m0);
+#if !UP_ACT
+  __local float a[UP_KR * LOW];
+#endif
+  __local float tg[UP_KR][LOW / 32][WG_UP], sg[LOW / 32][WG_UP];
+  __local float p[UP_KR][WG_UP];
+  __global const float* restrict d = down_f32 + (size_t)m0 * UP_DOWN;
   const uint q = lid / WG_UP, l = lid % WG_UP;   // the K slice; l: the (stream, column) lane of the _B form
   const uint s = l / 16, ci = l % 16;
   const uint c = g * 16 + ci, n = s * HIDDEN + c;
@@ -656,36 +702,85 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
   __global const half* restrict sc = (__global const half*)((__global const uchar*)up + (size_t)LOW * HCN);
   uchar16 pw0[UP_NG], pw1[UP_NG];
   float psc[UP_NG];
-  const float xv = bf16f(xn[(size_t)m * HCN + n]);   // read before the chain: its latency under the weights'
+  float xv[UP_XR];   // read before the chain: its latency under the weights'
+  for (uint i = 0; i < UP_XR; ++i) {
+    const uint r = q + i * UP_KSL;
+    xv[i] = r < nr ? bf16f(xn[(size_t)(m0 + r) * HCN + n]) : 0.0f;
+  }
   for (uint i = 0; i < UP_NG; ++i) {
     const uint kg = q + i * UP_KSL;
     pw0[i] = intel_sub_group_block_read_uc16(tile + kg * 512);
     pw1[i] = intel_sub_group_block_read_uc16(tile + kg * 512 + 256);
     psc[i] = vload_half((size_t)kg * HCN + n, sc);
   }
-  for (uint jj = lid; jj < LOW; jj += WG_UP * UP_KSL) a[jj] = UP_A(d[jj]);
+#if UP_ACT   // the down's activations (_A): each sub-group reads its k-groups' from down_f32, no SLM copy
+  float da0[UP_NG][UP_KR], da1[UP_NG][UP_KR];
+  for (uint i = 0; i < UP_NG; ++i)
+    for (uint r = 0; r < UP_KR; ++r) {
+      const uint kg = q + i * UP_KSL;
+      da0[i][r] = r < nr ? d[(size_t)r * UP_DOWN + kg * 32 + ci] : 0.0f;
+      da1[i][r] = r < nr ? d[(size_t)r * UP_DOWN + kg * 32 + 16 + ci] : 0.0f;
+    }
+#else
+  for (uint jj = lid; jj < UP_KR * LOW; jj += WG_UP * UP_KSL) {
+    const uint r = jj / LOW;
+    a[jj] = r < nr ? UP_A(d[(size_t)r * UP_DOWN + jj % LOW]) : 0.0f;
+  }
+#endif
 #if UP_INJECT
-  if (g == 0 && lid < HC) inj[m * HC + lid] = UP_INJ(d[LOW + lid]);
+  if (g == 0 && lid < nr * HC)
+    inj[(m0 + lid / HC) * HC + lid % HC] = UP_INJ(d[(size_t)(lid / HC) * UP_DOWN + LOW + lid % HC]);
 #else
   (void)inj;
 #endif
+#if !UP_ACT
   barrier(CLK_LOCAL_MEM_FENCE);
+#endif
   for (uint i = 0; i < UP_NG; ++i) {
     const uint kg = q + i * UP_KSL;
     const float16 w0 = convert_float16(as_char16(pw0[i])), w1 = convert_float16(as_char16(pw1[i]));
-    __local const float* ak = a + kg * 32;
-    tg[kg][l] = fma8(ak + 24, w1.hi, fma8(ak + 16, w1.lo, fma8(ak + 8, w0.hi, fma8(ak, w0.lo, 0.0f))));
+    // fma32b's chain for every row at once (k outer, the rows inner: UP_KR independent chains in flight), each row's
+    // in fma32b's order
+    float a0[UP_KR], a1[UP_KR], t[UP_KR];
+    for (uint r = 0; r < UP_KR; ++r) {
+#if UP_ACT
+      a0[r] = da0[i][r];
+      a1[r] = da1[i][r];
+#else
+      a0[r] = a[r * LOW + kg * 32 + ci];
+      a1[r] = a[r * LOW + kg * 32 + 16 + ci];
+#endif
+      t[r] = 0.0f;
+    }
+#define UP_RK(v, j, w) for (uint r = 0; r < UP_KR; ++r) t[r] = fma(sub_group_broadcast(v[r], j), w, t[r])
+    UP_RK(a0, 0, w0.s0); UP_RK(a0, 1, w0.s1); UP_RK(a0, 2, w0.s2); UP_RK(a0, 3, w0.s3); UP_RK(a0, 4, w0.s4);
+    UP_RK(a0, 5, w0.s5); UP_RK(a0, 6, w0.s6); UP_RK(a0, 7, w0.s7); UP_RK(a0, 8, w0.s8); UP_RK(a0, 9, w0.s9);
+    UP_RK(a0, 10, w0.sa); UP_RK(a0, 11, w0.sb); UP_RK(a0, 12, w0.sc); UP_RK(a0, 13, w0.sd); UP_RK(a0, 14, w0.se);
+    UP_RK(a0, 15, w0.sf); UP_RK(a1, 0, w1.s0); UP_RK(a1, 1, w1.s1); UP_RK(a1, 2, w1.s2); UP_RK(a1, 3, w1.s3);
+    UP_RK(a1, 4, w1.s4); UP_RK(a1, 5, w1.s5); UP_RK(a1, 6, w1.s6); UP_RK(a1, 7, w1.s7); UP_RK(a1, 8, w1.s8);
+    UP_RK(a1, 9, w1.s9); UP_RK(a1, 10, w1.sa); UP_RK(a1, 11, w1.sb); UP_RK(a1, 12, w1.sc); UP_RK(a1, 13, w1.sd);
+    UP_RK(a1, 14, w1.se); UP_RK(a1, 15, w1.sf);
+#undef UP_RK
+    for (uint r = 0; r < UP_KR; ++r)
+      if (r < nr) tg[r][kg][l] = t[r];
     sg[kg][l] = psc[i];
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (q == 0) {
-    float acc = 0.0f;
-    for (uint kg = 0; kg < LOW / 32; ++kg) acc = fma(tg[kg][l], sg[kg][l], acc);
-    const float gv = rf(sigmoid_t(rf(acc)));
-    p[l] = rf(gv * xv);
+  for (uint i = 0; i < UP_XR; ++i) {
+    const uint r = q + i * UP_KSL;
+    if (r < nr) {
+      float acc = 0.0f;
+      for (uint kg = 0; kg < LOW / 32; ++kg) acc = fma(tg[r][kg][l], sg[kg][l], acc);
+      const float gv = rf(sigmoid_t(rf(acc)));
+      p[r][l] = rf(gv * xv[i]);
+    }
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (lid < 16) x[(size_t)m * HIDDEN + c] = rne_bf16((((p[lid] + p[16 + lid]) + p[32 + lid]) + p[48 + lid]) / 4.0f);
+  for (uint i = lid; i < nr * 16; i += WG_UP * UP_KSL) {
+    const uint r = i / 16, cj = i % 16;
+    x[(size_t)(m0 + r) * HIDDEN + g * 16 + cj] =
+        rne_bf16((((p[r][cj] + p[r][16 + cj]) + p[r][32 + cj]) + p[r][48 + cj]) / 4.0f);
+  }
 }
 #else
 UP_SG __attribute__((reqd_work_group_size(WG_UP, 1, 1)))
@@ -709,6 +804,7 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
   __global const half* restrict sc = (__global const half*)((__global const uchar*)up + (size_t)LOW * HCN);
   uchar16 pw0[UP_PF], pw1[UP_PF];
   float psc[UP_PF];
+  const float xv = bf16f(xn[(size_t)m * HCN + n]);   // read with the weights: its latency under theirs
   for (uint kg = 0; kg < UP_PF; ++kg) {
     pw0[kg] = intel_sub_group_block_read_uc16(tile + kg * 512);
     pw1[kg] = intel_sub_group_block_read_uc16(tile + kg * 512 + 256);
@@ -728,7 +824,7 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
     const float16 w0 = pre ? convert_float16(as_char16(pw0[kg % UP_PF])) : up_i8_16k(tile + kg * 512);
     const float16 w1 = pre ? convert_float16(as_char16(pw1[kg % UP_PF])) : up_i8_16k(tile + kg * 512 + 256);
     __local const float* ak = a + kg * 32;
-    t = fma8(ak + 24, w1.hi, fma8(ak + 16, w1.lo, fma8(ak + 8, w0.hi, fma8(ak, w0.lo, t))));
+    t = fma32b(ak, w0, w1, t);
     acc = fma(t, pre ? psc[kg % UP_PF] : vload_half((size_t)kg * HCN + n, sc), acc);
   }
 #else
@@ -755,8 +851,7 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
     float t = 0.0f;
 #if UP_BLK
     const float16 w0 = up_i8_16k(tile + kg * 512), w1 = up_i8_16k(tile + kg * 512 + 256);
-    __local const float* ak = a + kg * 32;
-    t = fma8(ak + 24, w1.hi, fma8(ak + 16, w1.lo, fma8(ak + 8, w0.hi, fma8(ak, w0.lo, t))));
+    t = fma32b(a + kg * 32, w0, w1, t);
 #else
     for (uint i = 0; i < 32; ++i) t = fma(a[kg * 32 + i], (float)tile[(size_t)(kg * 32 + i) * 16], t);
 #endif
@@ -774,7 +869,11 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
 #endif
 #endif
   const float gv = rf(sigmoid_t(rf(acc)));
+#if UP_PF
+  p[lid] = rf(gv * xv);
+#else
   p[lid] = rf(gv * bf16f(xn[(size_t)m * HCN + n]));
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
   if (lid < 16) x[(size_t)m * HIDDEN + c] = rne_bf16((((p[lid] + p[16 + lid]) + p[32 + lid]) + p[48 + lid]) / 4.0f);
 }
@@ -857,15 +956,15 @@ __kernel void q4_hc_down_i8(__global const uchar* restrict w, __global const ush
       for (uint m = 0; m < DN_MR; ++m) red[q][m][lane] += red[q + stride][m][lane];
     barrier(CLK_LOCAL_MEM_FENCE);
   }
-  if (q == 0)
-    for (uint m = 0; m < DN_MR; ++m) {
-#if DN_ACT   // _A: the up-mix's a_j and inject values (columns 324.. are padding, left raw)
-      const float v = red[0][m][lane];
-      out[(size_t)m * DN_N + n] = n < LOW ? hc_act(v) : n < LOW + HC ? hc_inj(v) : v;
+#if DN_ACT   // _A: the up-mix's a_j and inject values (columns 324.. are padding, left raw); sub-group m writes row m
+  for (uint m = q; m < DN_MR; m += DN_KS) {
+    const float v = red[0][m][lane];
+    out[(size_t)m * DN_N + n] = n < LOW ? hc_act(v) : n < LOW + HC ? hc_inj(v) : v;
+  }
 #else
-      out[(size_t)m * DN_N + n] = red[0][m][lane];
+  if (q == 0)
+    for (uint m = 0; m < DN_MR; ++m) out[(size_t)m * DN_N + n] = red[0][m][lane];
 #endif
-    }
 }
 #endif  // HC_DOWN_I8
 

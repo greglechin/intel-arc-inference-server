@@ -8,12 +8,12 @@ using D = model::Inkling2Desc;
 static_assert(kPrefillAttentionRows + D::window - 1 <= kRing && kPrefillAttentionRows == kDraftRing);
 }  // namespace
 
-std::vector<PrefillChunk> prefill_chunks(const D& desc, uint32_t position, uint32_t rows, uint32_t cap) {
+std::vector<PrefillChunk> prefill_chunks(const D& desc, uint32_t position, uint32_t rows, uint32_t cap, uint32_t room) {
   std::vector<PrefillChunk> chunks;
   chunks.reserve((rows + cap - 1) / cap);
-  const uint32_t end = position + rows;
+  const uint32_t end = position + rows, last = std::max(cap, std::min(room, cap + kPrefillTailRows));
   while (position < end) {
-    const uint32_t n = std::min(cap, end - position);
+    const uint32_t n = end - position <= last ? end - position : cap;
     chunks.push_back({position, n, desc.visits});
     position += n;
   }

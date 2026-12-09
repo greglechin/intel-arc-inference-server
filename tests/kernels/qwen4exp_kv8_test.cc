@@ -19,6 +19,10 @@
 // (pf_attn_gate_kv8_<form>) at every head form built (24 / 2, 12 / 1, 16 / 2, 8 / 1), 4096 rows at pos 0, BITWISE the
 // same-named binary of that directory (another tree's) on every output byte, then timed interleaved with it (lists of
 // 20 launches, a warm-up, 3 rounds; the median in us a launch).
+// qwen4exp_kv8_test --decode-against <kernel dir>: the decode reader's int8 builds (q4_qsa_attn_M<M>_T32<heads>_KV8 +
+// its reduce) at Qwen3.8-Flash-Next's 24 / 2 M 1, Qwen4-35B-A3B's 16 / 2 M 1 and M 8 and its tp card's 8 / 1 M 8, each
+// row's list at p 131072 + m (2049..2052 listed), BITWISE the same-named binary of that directory on the partials and
+// the output, then timed interleaved with it (lists of 50 launches, a warm-up, 3 rounds; the median in us a launch).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -547,6 +551,83 @@ int bench(Dev& dv) {
 
 bool exists(const std::string& p) { return std::ifstream(p).good(); }
 
+int decode_against(Dev& dv, const std::string& dir) {
+  const uint32_t rows = 133120, pos = 131072;
+  std::vector<uint16_t> kb(size_t(rows) * KVN), vb(kb.size());
+  {
+    const std::vector<float> a = rnd(kb.size(), -1.f, 1.f, 41), b = rnd(vb.size(), -1.f, 1.f, 42);
+    for (size_t i = 0; i < kb.size(); ++i) {
+      kb[i] = rne(a[i]);
+      vb[i] = rne(b[i]);
+    }
+  }
+  const Cache8 c(kb, vb);   // 2 kv heads a position; a 1-head form reads the first half of the rows
+  l0::Mem k8 = dv.up(c.k), v8 = dv.up(c.v), ks = dv.up(c.ks), vs = dv.up(c.vs);
+  const std::vector<float> scores = rnd(pos / 4 + 1024, 0.f, 4.f, 43);
+  int ran = 0;
+  struct Form {
+    const qk::Q4Shapes* sh;
+    uint32_t m;
+    bool tp;
+  };
+  for (const Form& f : {Form{&qk::kFlashNext, 1, false}, Form{&qk::kQwen4Moe, 1, false}, Form{&qk::kQwen4Moe, 8, false},
+                        Form{&qk::kQwen4Moe, 8, true}}) {
+    const std::string v = qk::kv8_variant(f.tp ? qk::tp_qsa_attn_variant(f.m, *f.sh) : qk::qsa_attn_variant(f.m, *f.sh));
+    if (!exists(kernels::path(v)) || !exists(dir + "/" + v + ".bin")) {
+      std::printf("%s: not built here or there, skipped\n", v.c_str());
+      continue;
+    }
+    ++ran;
+    const uint32_t qh = f.tp ? f.sh->q_heads / 2 : f.sh->q_heads, kvh = f.tp ? f.sh->kv_heads / 2 : f.sh->kv_heads;
+    std::vector<uint32_t> lh(size_t(f.m) * qk::kListRow, 0);
+    for (uint32_t m = 0; m < f.m; ++m) {
+      const qr::Selection s = qr::qsa_select(scores.data(), pos + m);
+      std::copy(s.list.begin(), s.list.end(), lh.begin() + size_t(m) * qk::kListRow);
+      lh[size_t(m) * qk::kListRow + qk::kCountWord] = s.count();
+    }
+    Ctl ctl(dv.ctx);
+    ctl.at(pos, f.m);
+    l0::Mem lb = dv.up(lh), q = dv.up(rnd(size_t(f.m) * qh * HD, -2.f, 2.f, 44)),
+            g = dv.up(rnd(size_t(f.m) * qh * HD, -4.f, 4.f, 45));
+    const size_t pn = size_t(qh) * qk::kAttnTgt * f.m * qk::kAttnPart * 4, on = size_t(f.m) * qh * HD * 2;
+    l0::Mem part[2] = {dv.zeros(pn), dv.zeros(pn)}, out[2] = {dv.zeros(on), dv.zeros(on)};
+    l0::Module ma(dv.ctx, dir + "/" + v + ".bin"), mb(dv.ctx, kernels::path(v));
+    std::vector<l0::Kernel> at, rd;
+    for (int a = 0; a < 2; ++a) {
+      l0::Module& m = a == 0 ? ma : mb;
+      at.push_back(bound(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, k8, v8, lb, part[a], ks, vs}));
+      rd.push_back(bound(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part[a], g, lb, out[a]}));
+    }
+    const std::array<uint32_t, 3> ga{kvh, qk::kAttnTgt, f.m}, gr{qh, f.m, 1};
+    for (int a = 0; a < 2; ++a) timed(dv, {{&at[a], ga}, {&rd[a], gr}}, 1);
+    size_t differ = 0;
+    for (const auto* x : {part, out}) {
+      const std::vector<uint8_t> a = dv.rd<uint8_t>(x[0], x[0].size()), b = dv.rd<uint8_t>(x[1], x[1].size());
+      for (size_t i = 0; i < a.size(); ++i) differ += a[i] != b[i];
+    }
+    check(differ == 0, (v + " is not bitwise the other directory's").c_str());
+    for (int a = 0; a < 2; ++a) timed(dv, {{&at[a], ga}, {&rd[a], gr}}, 50);
+    std::vector<double> ta, tb;
+    for (int r = 0; r < 3; ++r) {
+      ta.push_back(timed(dv, {{&at[0], ga}, {&rd[0], gr}}, 50));
+      tb.push_back(timed(dv, {{&at[1], ga}, {&rd[1], gr}}, 50));
+    }
+    std::sort(ta.begin(), ta.end());
+    std::sort(tb.begin(), tb.end());
+    std::printf("%s (+ reduce), M %u: %zu bytes differ; against %.1f us, this build %.1f us (%.3fx)\n", v.c_str(), f.m,
+                differ, ta[1], tb[1], tb[1] / ta[1]);
+  }
+  if (ran == 0) {
+    std::printf("SKIP: no decode reader built in both trees\n");
+    return 77;
+  }
+  if (failures) {
+    std::printf("qwen4exp_kv8_test --decode-against: %d FAIL(s)\n", failures);
+    return 1;
+  }
+  return 0;
+}
+
 int prep_against(Dev& dv, const std::string& dir) {
   constexpr uint32_t C = 4096;
   Ctl ctl(dv.ctx);
@@ -635,6 +716,7 @@ int main(int argc, char** argv) {
   Dev dv;
   if (argc > 1 && std::string(argv[1]) == "--bench") return bench(dv);
   if (argc > 2 && std::string(argv[1]) == "--prep-against") return prep_against(dv, argv[2]);
+  if (argc > 2 && std::string(argv[1]) == "--decode-against") return decode_against(dv, argv[2]);
   writers(dv);
   decode_reader(dv);
   prompt_readers(dv);

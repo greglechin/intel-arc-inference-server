@@ -6,8 +6,9 @@
 //              gate||up is its own row of the DPAS, each slot's partial its own row's)
 //   --ref DIR  every binary also bitwise the same-named binary in DIR (another build's kernel directory: a build
 //              change against main's); with --time each binary's MoE block timed against DIR's on the random routes
-//              (their union of experts well past the L2 at every row count): a list of 48 blocks (a verify's layers),
-//              3 warm-up replays, then 3 rounds of 20 replays A / B interleaved; the median round in us a block
+//              (their union of experts well past the L2 at every row count) and on every row's same experts: a list of
+//              48 blocks (a verify's layers), 3 warm-up replays, then 3 rounds of 20 replays A / B interleaved; the
+//              median round in us a block, then the same for a list of 48 downs alone (the block's down)
 // --set q4m (default) | flash-next. Needs a B70, no checkpoint; exit 77 (SKIP) without a GPU.
 #include <algorithm>
 #include <chrono>
@@ -158,12 +159,14 @@ struct Block {
     k[3].arg_ptr(2, f.tp ? static_cast<const uint8_t*>(part.ptr()) + size_t(f.M) * (sh.top_k + 1) * sh.hidden * 4
                          : y.ptr());
   }
-  void append(l0::CmdList& list, const Form& f, const qk::Q4Shapes& sh) {
+  void append(l0::CmdList& list, const Form& f, const qk::Q4Shapes& sh, bool down_only = false) {
     const uint32_t ch = f.rows ? qk::kRowsMoeChunks : 1;
-    list.launch(k[0], 1);
-    list.launch(k[1], f.tp ? qk::tp_moe_gate_up_groups(sh) : qk::moe_gate_up_groups(sh), f.M * ch);
+    if (!down_only) {
+      list.launch(k[0], 1);
+      list.launch(k[1], f.tp ? qk::tp_moe_gate_up_groups(sh) : qk::moe_gate_up_groups(sh), f.M * ch);
+    }
     list.launch(k[2], sh.hidden / 16, (f.M * sh.top_k + 1 + sh.top_k) / (sh.top_k + 1) * ch);
-    list.launch(k[3], sh.hidden / qk::kWideMoeFinishWg, f.M);
+    if (!down_only) list.launch(k[3], sh.hidden / qk::kWideMoeFinishWg, f.M);
   }
 };
 
@@ -278,17 +281,8 @@ int main(int argc, char** argv) {
            bad.empty() ? " (" + std::to_string(forms.size()) + " binaries)" : " - differ:" + bad);
   }
   if (timing && !ref.empty()) {
-    const l0::Mem rb = d.up(routes(sh, 16, false, 3));
-    for (const Form& f : forms) {
-      const Weights& W = f.tp ? half : one;
-      Block ba(d, ref, f, sh, W, rb, xb), bb(d, dir, f, sh, W, rb, xb);
-      l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
-      for (uint32_t i = 0; i < kBlocks; ++i) {
-        ba.append(la, f, sh);
-        bb.append(lb, f, sh);
-      }
-      la.close();
-      lb.close();
+    // the A / B median of 3 rounds of 20 replays, in us a list entry
+    const auto ab = [&](l0::CmdList& la, l0::CmdList& lb, double& a, double& b) {
       for (int w = 0; w < 3; ++w) {
         time_list(d, la);
         time_list(d, lb);
@@ -307,8 +301,32 @@ int main(int argc, char** argv) {
       }
       std::sort(ra.begin(), ra.end());
       std::sort(rbt.begin(), rbt.end());
-      std::printf("  time %s: ref %.2f us, this build %.2f us a MoE block (x%.3f)\n", f.name.c_str(), ra[1], rbt[1],
-                  rbt[1] / ra[1]);
+      a = ra[1];
+      b = rbt[1];
+    };
+    for (bool same : {false, true}) {
+      const l0::Mem rb = d.up(routes(sh, 16, same, same ? 7 : 3));
+      for (const Form& f : forms) {
+        const Weights& W = f.tp ? half : one;
+        Block ba(d, ref, f, sh, W, rb, xb), bb(d, dir, f, sh, W, rb, xb);
+        l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
+        l0::CmdList da = l0::CmdList::regular(d.ctx), db = l0::CmdList::regular(d.ctx);
+        for (uint32_t i = 0; i < kBlocks; ++i) {
+          ba.append(la, f, sh);
+          bb.append(lb, f, sh);
+          ba.append(da, f, sh, true);
+          bb.append(db, f, sh, true);
+        }
+        la.close();
+        lb.close();
+        da.close();
+        db.close();
+        double a, b, a_dn, b_dn;
+        ab(la, lb, a, b);   // also leaves each block's plan and h for its downs
+        ab(da, db, a_dn, b_dn);
+        std::printf("  time %s, %s: ref %.2f us, this build %.2f us a MoE block (x%.3f); down %.2f -> %.2f us (x%.3f)\n",
+                    f.name.c_str(), same ? "same experts" : "random routes", a, b, b / a, a_dn, b_dn, b_dn / a_dn);
+      }
     }
   }
   if (failures) {

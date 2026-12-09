@@ -78,7 +78,7 @@ def readme(recipe: dict, source: str, repo: str) -> str:
   {s['quant_lm_head']} (the embedding and head are the target's); the full call is in dflash_recipe.json
 - quantised: fc, every layer's q/k/v/o_proj, gate/up/down_proj, attention_conv / mlp_conv kernel_projection,
   candidate_selector.hidden_projection; kept at source precision (bitwise): {', '.join(recipe['kept_source_precision'])}
-- calibration: the non-causal DFlash2DraftModel forward (block size {c['block_size']}, {c['anchors_per_sample']}
+- calibration: the DFlash2DraftModel forward (block size {c['block_size']}, {c['anchors_per_sample']}
   blocks per sample, {c['context_rows']} context rows) on the quantised target's taps at layers
   {c['target_layer_ids']} (`{c['target']}`), {c['samples']} samples over {c['requests_used']} requests of
   {', '.join(c['recordings'])}; held out: {', '.join(c['held_out'])}

@@ -54,6 +54,7 @@ struct TpDecodeArgs {
   runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
   bool prefill = false;         // the prompt by prefill
   bool bench_prefill = false;   // --prefill-length: print the pp row
+  std::vector<uint32_t> lengths;   // --prefill-length a,b,...: each length timed on this load (ids holds the largest)
   uint32_t chunk = 0;           // --prefill-chunk (0: the cap)
   bool mtp = false;             // --spec mtp / auto
   std::vector<uint32_t> ids_first;   // --ids beside --bench: the prompt run first (cli/ids_before_bench.h)
@@ -136,51 +137,61 @@ int run_tp_decode(const TpDecodeArgs& a) {
 
   // the run's own prompt: prefilled under --prefill (--ids) or --prefill-length (--bench)
   const bool prefill = a.bench ? a.bench_prefill : a.prefill;
-  const size_t launches0 = eng.prefill_launches();
-  const auto t0 = std::chrono::steady_clock::now();
-  if (prefill) eng.prefill(a.ids, a.chunk);
-  else eng.ingest(a.ids);
-  const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  if (prefill)
+  // --prefill-length a,b,...: every length on this load, in the order given, each from the loaded state (reset
+  // between them, as --ids beside --bench)
+  const std::vector<uint32_t> lens = a.lengths.size() > 1 ? a.lengths : std::vector<uint32_t>{uint32_t(a.ids.size())};
+  if (a.bench && a.bench_prefill)
+    warm_prompt_pass(eng, std::vector<uint32_t>(a.ids.begin(), a.ids.begin() + lens[0]), a.chunk, a.tg);
+  for (size_t li = 0; li < lens.size(); ++li) {
+    if (li) eng.reset();
+    const std::vector<uint32_t> run(a.ids.begin(), a.ids.begin() + lens[li]);
+    const uint32_t len = lens[li];
+    const size_t launches0 = eng.prefill_launches();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (prefill) eng.prefill(run, a.chunk);
+    else eng.ingest(run);
+    const double ingest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (prefill)
+      std::print(stderr,
+                 "pp: {:d} ids in {:.1f} ms ({:.2f} t/s) -- both cards, first prefill launch to the first generated id in "
+                 "cur_token; chunk {:d}, {:d} L0 launches (both cards), pos {:d}\n",
+                 run.size(), ingest_ms, ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0,
+                 a.chunk ? a.chunk : eng.prefill_chunk_cap(), eng.prefill_launches() - launches0, eng.pos());
+    else
+      std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token), pos {:d}\n", run.size(), ingest_ms,
+                 run.empty() ? 0.0 : ingest_ms / double(run.size()), eng.pos());
+    const auto report = [&](uint32_t n) {
+      std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token ({:.1f}% of it inside the fences)\n", n,
+                 eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
+                 eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
+    };
+    if (!a.bench && a.mtp) return a.run_mtp(eng);
+    if (!a.bench) {
+      eng.generate(a.n, [](uint32_t id) {
+        std::print("{:d}\n", id);
+        std::fflush(stdout);
+      });
+      report(a.n);
+      return 0;
+    }
+    eng.generate(a.tg);
+    report(a.tg);
+    const char* sha = std::getenv("B70_GIT_SHA");
+    if (sha == nullptr || *sha == '\0') sha = "unknown";
+    // The single-card row's columns; the tag names the configuration, so interleaved arms sort apart.
+    const std::string tags = std::string(a.lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "") +
+                             (a.kv == runtime::KvCache::Int8 ? " int8-kv" : "") + " tp2-" +
+                             model::tp_crossing_name(eng.crossing());
+    std::print("| b70-decode {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, tags.c_str(), len, a.tg, eng.last_tok_per_s(),
+               eng.last_gen_ms() / double(a.tg));
+    if (a.bench_prefill)   // one card's pp row, the configuration in the tag
+      std::print("| b70-decode {}{} {} pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, tags.c_str(),
+                 runtime::prefill_backend_name(a.backend), len, a.chunk ? a.chunk : eng.prefill_chunk_cap(), ingest_ms,
+                 ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0);
     std::print(stderr,
-               "pp: {:d} ids in {:.1f} ms ({:.2f} t/s) -- both cards, first prefill launch to the first generated id in "
-               "cur_token; chunk {:d}, {:d} L0 launches (both cards), pos {:d}\n",
-               a.ids.size(), ingest_ms, ingest_ms > 0.0 ? double(a.ids.size()) * 1000.0 / ingest_ms : 0.0,
-               a.chunk ? a.chunk : eng.prefill_chunk_cap(), eng.prefill_launches() - launches0, eng.pos());
-  else
-    std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token), pos {:d}\n", a.ids.size(), ingest_ms,
-               a.ids.empty() ? 0.0 : ingest_ms / double(a.ids.size()), eng.pos());
-  const auto report = [&](uint32_t n) {
-    std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token ({:.1f}% of it inside the fences)\n", n,
-               eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
-               eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
-  };
-  if (!a.bench && a.mtp) return a.run_mtp(eng);
-  if (!a.bench) {
-    eng.generate(a.n, [](uint32_t id) {
-      std::print("{:d}\n", id);
-      std::fflush(stdout);
-    });
-    report(a.n);
-    return 0;
+               "(measured, one run. The recorded figure is the median of three on an idle machine, interleaved with\n"
+               " the one-card row.)\n");
   }
-  eng.generate(a.tg);
-  report(a.tg);
-  const char* sha = std::getenv("B70_GIT_SHA");
-  if (sha == nullptr || *sha == '\0') sha = "unknown";
-  // The single-card row's columns; the tag names the configuration, so interleaved arms sort apart.
-  const std::string tags = std::string(a.lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "") +
-                           (a.kv == runtime::KvCache::Int8 ? " int8-kv" : "") + " tp2-" +
-                           model::tp_crossing_name(eng.crossing());
-  std::print("| b70-decode {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, tags.c_str(), a.depth, a.tg, eng.last_tok_per_s(),
-             eng.last_gen_ms() / double(a.tg));
-  if (a.bench_prefill)   // one card's pp row, the configuration in the tag
-    std::print("| b70-decode {}{} {} pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, tags.c_str(),
-               runtime::prefill_backend_name(a.backend), a.depth, a.chunk ? a.chunk : eng.prefill_chunk_cap(), ingest_ms,
-               ingest_ms > 0.0 ? double(a.ids.size()) * 1000.0 / ingest_ms : 0.0);
-  std::print(stderr,
-             "(measured, one run. The recorded figure is the median of three on an idle machine, interleaved with\n"
-             " the one-card row.)\n");
   return 0;
 }
 

@@ -1,9 +1,11 @@
 #include "runtime/qwen4exp/qwen4exp_ple_stage.h"
 
+#include <algorithm>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "loader/qwen4exp_ple_hash.h"
 
@@ -41,24 +43,33 @@ std::array<uint64_t, Q4PleStage::kHeads> Q4PleStage::ids_at(uint32_t p, uint32_t
   return loader::q4_ple_ids(t0, t1, t2, mult_, sizes_, offsets_);
 }
 
-void Q4PleStage::drain() {
+void Q4PleStage::retire(uint64_t ticket) {
   for (Ahead& a : ahead_)
-    if (a.live) {
-      a.live = false;
-      rd_.collect(a.ticket);
-    }
+    if (a.live && a.ticket == ticket) a.live = false;
+  std::erase(wait_, ticket);
+  rd_.collect(ticket);
 }
 
-void Q4PleStage::ahead(uint32_t pos, const uint32_t* toks, uint32_t m) {
+void Q4PleStage::drain() {
+  for (Ahead& a : ahead_)
+    if (a.live) retire(a.ticket);
+}
+
+void Q4PleStage::ahead(uint32_t pos, const uint32_t* toks, uint32_t m, uint32_t n) {
   if (m >= rows_) return;
-  Ahead& a = ahead_[m];
-  if (a.live) {   // an earlier read into the same row: it finishes before the row is read again
-    a.live = false;
-    rd_.collect(a.ticket);
+  n = std::min(n, rows_ - m);
+  for (uint32_t r = m; r < m + n; ++r)   // an earlier read into the same rows: it finishes before they are read again
+    if (ahead_[r].live) retire(ahead_[r].ticket);
+  std::vector<uint64_t> ids(size_t(n) * kHeads);
+  for (uint32_t r = m; r < m + n; ++r) {
+    ahead_[r].ids = ids_at(pos + r, toks[r], [&](uint32_t q) { return q >= pos ? toks[q - pos] : ring_[q % kRing]; });
+    std::memcpy(&ids[size_t(r - m) * kHeads], ahead_[r].ids.data(), sizeof(ahead_[r].ids));
   }
-  a.ids = ids_at(pos + m, toks[m], [&](uint32_t q) { return q >= pos ? toks[q - pos] : ring_[q % kRing]; });
-  a.ticket = rd_.issue(a.ids.data(), 1, static_cast<uint8_t*>(mem_.ptr()) + size_t(m) * kHeads * dim_);
-  a.live = true;
+  const uint64_t t = rd_.issue(ids.data(), n, static_cast<uint8_t*>(mem_.ptr()) + size_t(m) * kHeads * dim_);
+  for (uint32_t r = m; r < m + n; ++r) {
+    ahead_[r].ticket = t;
+    ahead_[r].live = true;
+  }
 }
 
 void Q4PleStage::begin(uint32_t pos, const uint32_t* toks, uint32_t n) {
@@ -74,12 +85,12 @@ void Q4PleStage::begin(uint32_t pos, const uint32_t* toks, uint32_t n) {
     std::memcpy(&last_[size_t(m) * kHeads], ids.data(), sizeof(ids));
     Ahead& a = ahead_[m];
     if (a.live) {
-      a.live = false;
-      if (a.ids == ids) {   // read ahead for this very row: finish() waits for it
-        wait_.push_back(a.ticket);
+      if (a.ids == ids) {   // read ahead for this very row: finish() waits for its ticket (once)
+        a.live = false;
+        if (std::find(wait_.begin(), wait_.end(), a.ticket) == wait_.end()) wait_.push_back(a.ticket);
         continue;
       }
-      rd_.collect(a.ticket);   // another row's read into this one: done before the row is read again
+      retire(a.ticket);   // another row's read into this one: done before the row is read again
     }
     miss.insert(miss.end(), ids.begin(), ids.end());
     miss_rows_.push_back(m);

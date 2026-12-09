@@ -25,16 +25,25 @@ std::string path(const std::string& variant);
 // make 2,048 on the same grid. The name carries _KS<n> and the work-group is 64 x n (gemv_wg_size), so a binary built
 // at another split is a missing file, not a wrong launch. add_gemv_variant (src/kernels/CMakeLists.txt) holds the same
 // rule.
-inline constexpr unsigned gemv_ksl(unsigned K, unsigned N, unsigned S, unsigned L) {
+// Qwen4-35B-A3B's qkv||z (2048 x N L0 S1) splits K the same way in the unsplit chain's order (GEMV_KSL_ORDER,
+// bitwise): _KO<n>. At one row (probe_gemv --variants, pgv_dao<n>a1 against the binary before): the tp card's N 6144
+// (384 sub-groups) over 4, 26.3 -> 12.9 us; one card's N 12288 over 2, 26.3 -> 24.4 us. Up to 4 rows: the groups'
+// terms take G x 4 x M x 64 B of SLM.
+inline constexpr bool gemv_ksl_ordered(unsigned K, unsigned N, unsigned S, unsigned L, unsigned M) {
+  return K == 2048 && (N == 6144 || N == 12288) && S == 1 && L == 0 && M <= 4;
+}
+inline constexpr unsigned gemv_ksl(unsigned K, unsigned N, unsigned S, unsigned L, unsigned M = 1) {
+  if (gemv_ksl_ordered(K, N, S, L, M)) return N == 6144 ? 4 : 2;
   return N == 8192 && S == 1 && ((K == 5120 && L == 1) || (K == 2560 && L == 0)) ? 4 : 1;
 }
-inline constexpr unsigned gemv_wg_size(unsigned K, unsigned N, unsigned S, unsigned L) {
-  return 64 * gemv_ksl(K, N, S, L);
+inline constexpr unsigned gemv_wg_size(unsigned K, unsigned N, unsigned S, unsigned L, unsigned M = 1) {
+  return 64 * gemv_ksl(K, N, S, L, M);
 }
 inline std::string gemv_variant(unsigned M, unsigned K, unsigned N, unsigned S, unsigned L) {
-  const unsigned ksl = gemv_ksl(K, N, S, L);
+  const unsigned ksl = gemv_ksl(K, N, S, L, M);
   return "gemv_M" + std::to_string(M) + "_K" + std::to_string(K) + "_N" + std::to_string(N) +
-         "_S" + std::to_string(S) + "_L" + std::to_string(L) + (ksl > 1 ? "_KS" + std::to_string(ksl) : "");
+         "_S" + std::to_string(S) + "_L" + std::to_string(L) +
+         (ksl > 1 ? (gemv_ksl_ordered(K, N, S, L, M) ? "_KO" : "_KS") + std::to_string(ksl) : "");
 }
 // **`gemv_bf16`'s tiling - two compile-time knobs, chosen per shape.** They are
 // the kernel's `COLS_PER_WG` and `KSPLIT` (src/kernels/gemv_bf16.cl); together
@@ -131,6 +140,9 @@ inline std::string gemv_i8w_variant(unsigned M, unsigned K, unsigned N) {
 //           the codes as 1 + c / 4 and the offset after the DPAS - another rounding, f32-judged.
 //   grf256  the variant's ocloc line carries -cl-intel-256-GRF-per-thread.
 //   blk2d   layout 0: the 2D block weight read, copied from gemv's production cell of the shape.
+//   ordered the in-work-group split-K in the grid split's order (gemm_sm.cl SPLITK 2: wg's 2 x wg_ksl sub-groups,
+//           each group's DPAS sum stored and added in group order): bitwise the grid form at its S, for a narrow
+//           shape's few work-groups (a tp card's halves).
 // The choices are measured ("as built"); src/kernels/CMakeLists.txt builds exactly these rows
 // (gemm_sm_names_test holds the two together).
 // The M a row is built at (`mset`): the CMake block builds exactly these (gemm_sm_built_m).
@@ -164,6 +176,7 @@ struct SmallMTuning {
   unsigned char wide_32 = kWideNone, wide_64 = kWideNone;
   // wg's K-slice sub-groups a work-group (gemm_sm.cl WG_KSL; 8 the default, any other in the name: _wg<n>).
   unsigned char wg_ksl = 8;
+  bool ordered = false;   // _ko[<n>]: SPLITK 2 at wg_ksl K sub-groups
 };
 inline constexpr SmallMTuning kSmallMTuning[] = {
     // Inkling's row-scale int8 projections. Its K=2304 does not divide the
@@ -218,6 +231,7 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {12800, 2560, 1, 1, true, true, false, false, kSmDraft8},
     {2560, 2048, 1, 1, true, true, false, false, kSmDraft8},
     {2560, 248320, 1, 3, false, true, false, false, kSmDraft7},
+    {2560, 124160, 1, 3, false, true, false, false, kSmDraft7},     // its half on a `--parallel tp` card
     // Qwen4-35B-A3B's DFlash 2 drafter loaded as int8 (its bf16 release quantised at load) at its block's 8 rows -
     // q||k||v, o, gate||up, down, fc over the five taps and the selector's; the in-work-group split-K, as z-lab's
     // drafter's int8 rows (its conv kernel projections and the context's k||v are 2048 x 512: the K 2048 rescore row below)
@@ -254,6 +268,7 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2048, 9216, 2, 0, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},    // q||gate||k||v
     {2048, 248320, 1, 2, false, false, false, false, kSmAll, 32},                       // the int8 lm_head
     {2048, 248320, 1, 3, false, false, false, false, kSmVerify8},   // the head's 2-bit candidate pass
+    {2048, 124160, 1, 3, false, false, false, false, kSmDraft7},    // its half on a `--parallel tp` card (the draft)
     {2048, 512, 1, 2, false, false, false, false, kSmVerify8},      // and the exact rescore (the full head's knobs)
     // z-lab/Qwen3.8-27B-DFlash2's int8 linears at its block's M = 8 (the draft and projection lists,
     // runtime/dflash/dflash_capture.cc) (the full head is Qwen3.8's row above, built at 7). All in-work-group split-K: the int8 form has no grid split-K, and without it a column's
@@ -296,8 +311,10 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     // Qwen3.8-Flash-Next's dense int4 projections (GPTQ layout 0, model::qwen4exp's S) and its int8 head at
     // its verify lists' M = 2..4, 5..8 (the 8-row lists) and 16 (runtime/qwen4exp/qwen4exp_capture.cc) - magic dequant (bit-identical to the shift
     // form), no lever swept; the head the in-work-group form (the int8-head choice). Its bf16 linears (a||b, the
-    // indexer, the router, the HC and the MTP head's) stay gemv_bf16.
-    {2560, 16384, 1, 0, false, true, false, false, kSmVerify16},     // GDN qkv||z
+    // indexer, the router, the HC and the MTP head's) stay gemv_bf16. 256 GRF where it won (probe_gemv --sm, card 0,
+    // bitwise): qkv||z 50.8 -> 44.6 us at 8 rows, 70.5 -> 48.6 at 16 (every M); q||gate||k||v
+    // and out_proj lose with it (32.5 -> 36.7, 15.6 -> 20.3 at 8 rows).
+    {2560, 16384, 1, 0, false, true, true, false, kSmVerify16},      // GDN qkv||z
     {2560, 13312, 2, 0, false, true, false, false, kSmVerify16},     // QSA q||gate||k||v
     {6144, 2560, 8, 0, false, true, false, false, kSmVerify16},      // GDN out_proj, QSA o_proj (S8)
     // the qwen4_exp shape sets' (kernels::qwen4exp::kShapeSets) int4 linears that no other model's row covers, at
@@ -305,17 +322,25 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     // q4m's (layout 0 / S1, S8); their q||gate||k||v, dense MLP and heads are Qwen3.8-27B's and the hidden-2048 rows
     {5120, 16384, 1, 0, false, true, false, false, kSmVerify16},     // q4d GDN qkv||z
     {6144, 5120, 8, 0, false, true, false, false, kSmVerify16},      // q4d GDN out_proj, QSA o_proj (S8)
-    {2048, 12288, 1, 0, false, true, false, false, kSmVerify16},     // q4m GDN qkv||z
-    {4096, 2048, 8, 0, false, true, false, false, kSmVerify16},      // q4m GDN out_proj, QSA o_proj (S8)
+    // q4m at 256 GRF (probe_gemv --sm, bitwise): out_proj / o_proj 9.3 -> 8.7 us at 2..8 rows, 12.1 -> 8.9 at 16;
+    // qkv||z from 16 rows (45.8 -> 31.4 us; level at 8, 28.8 -> 28.4); q||gate||k||v (S2) loses (19.4 -> 26.9 at 8)
+    {2048, 12288, 1, 0, false, true, false, true, kSmVerify16, 16},  // q4m GDN qkv||z (2D read: 35.4 -> 29.0 us at 8 rows)
+    {4096, 2048, 8, 0, false, true, true, false, kSmVerify16},       // q4m GDN out_proj, QSA o_proj (S8)
     {2560, 248320, 1, 2, true, false, false, false, kSmVerify16},    // the int8 lm_head
-    // its tp card's halves in the 16-row list alone (the card's narrow verify rows stay gemv): the one-card rows' knobs
-    {2560, 8192, 1, 0, false, true, false, false, kSmWide16},        // GDN qkv||z, the card's heads
-    {2560, 6656, 2, 0, false, true, false, false, kSmWide16},        // QSA q||gate||k||v, the card's heads
+    // its tp card's halves in the 16-row list alone (the card's narrow verify rows stay gemv): the one-card rows' knobs,
+    // 256 GRF on both (bitwise: qkv||z 38.5 -> 35.5 us at 8 rows, 57.2 -> 37.9 at 16; q||gate||k||v 18.4 -> 17.9,
+    // 28.4 -> 18.9)
+    {2560, 8192, 1, 0, false, true, true, false, kSmWide16},         // GDN qkv||z, the card's heads
+    {2560, 6656, 2, 0, false, true, true, false, kSmWide16},         // QSA q||gate||k||v, the card's heads
     {3072, 2560, 4, 0, true, true, false, false, kSmWide16},         // GDN out_proj, QSA o_proj (bound as its _tp build)
-    // q4m's card (Qwen4-35B-A3B under tp), its 16-row list and its drafter's 8-row lists; the same knobs
-    {2048, 6144, 1, 0, false, true, false, false, kSmWide16},        // q4m GDN qkv||z, the card's heads
-    {2048, 4608, 2, 0, false, true, false, false, kSmWide16},        // q4m QSA q||gate||k||v, the card's heads
-    {2048, 2048, 4, 0, true, true, false, false, kSmWide16},         // q4m GDN out_proj, QSA o_proj (its _tp build)
+    // q4m's card (Qwen4-35B-A3B under tp), its 16-row list and its drafter's 8-row lists: the 2D read and the
+    // ordered in-work-group split (probe_gemv --sm, 8 / 16 rows, bitwise: qkv||z 27.1 -> 18.3 / 42.1 -> 38.5 us,
+    // q||gate||k||v 13.5 -> 11.5 / 21.8 -> 18.3; out_proj 5.6 -> 5.4 at 8 rows without its send); 256 GRF (bitwise):
+    // qkv||z 18.3 -> 16.2 us at 8 rows, 38.4 -> 32.1 at 16 (every M), q||gate||k||v from 16 rows (18.4 -> 15.0; it
+    // loses at 5..8, 11.6 -> 12.8 at 8)
+    {2048, 6144, 1, 0, false, true, true, true, kSmWide16, 0, kWideNone, kWideNone, 8, true},    // q4m GDN qkv||z
+    {2048, 4608, 2, 0, false, true, false, true, kSmWide16, 16, kWideNone, kWideNone, 8, true},  // q4m QSA q||gate||k||v
+    {2048, 2048, 4, 0, true, true, false, true, kSmWide16},          // q4m GDN out_proj, QSA o_proj (its _tp build)
     // a tensor-parallel card's shapes (model::tp_card_desc, the folded crossing) at its verify lists'
     // M = 2..4 - each the one-card row's knobs for the per-card cell (gemv's S / layout, magic dequant, the 2D read
     // where the one-card cell has it); gate||up at gemv's grid S 8 (its SiLU the S 8 build), the int8 head's
@@ -359,9 +384,10 @@ inline constexpr const SmallMTuning* small_m_tuning(unsigned K, unsigned N, unsi
 }
 // The output's split-K slices (what the consumer folds): gemv's S, or 1 under wg.
 inline constexpr unsigned gemm_sm_out_s(const SmallMTuning& t) { return t.wg ? 1 : t.S; }
-// Work-group size and grid (N / cols, S): grid split-K 4 x 16 columns, wg 2 x 16 columns x wg_ksl (8) slices.
-inline constexpr unsigned gemm_sm_wg_size(const SmallMTuning& t) { return t.wg ? 32u * t.wg_ksl : 64; }
-inline constexpr unsigned gemm_sm_cols(const SmallMTuning& t) { return t.wg ? 32 : 64; }
+// Work-group size and grid (N / cols, S): grid split-K 4 x 16 columns, wg and ordered 2 x 16 columns x wg_ksl (8)
+// slices (ordered: grid y the S slices).
+inline constexpr unsigned gemm_sm_wg_size(const SmallMTuning& t) { return t.wg || t.ordered ? 32u * t.wg_ksl : 64; }
+inline constexpr unsigned gemm_sm_cols(const SmallMTuning& t) { return t.wg || t.ordered ? 32 : 64; }
 inline constexpr unsigned gemm_sm_grid_y(const SmallMTuning& t) { return t.wg ? 1 : t.S; }
 inline constexpr bool small_m_table_ok() {
   for (const SmallMTuning& t : kSmallMTuning) {
@@ -373,14 +399,15 @@ inline constexpr bool small_m_table_ok() {
     if (t.layout == 2 && (t.S != 1 || t.magic || t.blk2d)) return false;
     if (t.blk2d && t.layout != 0) return false;
     if (t.K % 64 != 0 || (t.K / 64) % t.S != 0 || (t.wg && (t.K / 64) % t.wg_ksl != 0)) return false;
-    if (t.wg_ksl != 8 && (!t.wg || t.wg_ksl == 0 || 32u * t.wg_ksl > 1024)) return false;
+    if (t.wg_ksl != 8 && (!(t.wg || t.ordered) || t.wg_ksl == 0 || 32u * t.wg_ksl > 1024)) return false;
+    if (t.ordered && (t.wg || t.layout > 1 || (t.K / 64 / t.S) % t.wg_ksl != 0)) return false;
     if (t.N % gemm_sm_cols(t) != 0) return false;
     if ((t.wide_32 || t.wide_64) && t.layout > 1) return false;   // gemm_sm_wide is int4 layouts 0 / 1
   }
   return true;
 }
 static_assert(small_m_table_ok(), "kSmallMTuning: a row breaks gemm_sm.cl's #error guards or changes a consumer's S");
-// gemm_sm_M<M>_K<K>_N<N>_S<S>_L<L>[_wg][_mg][_g256][_b2d] (int4; S the OUTPUT's slices, the binary's S define) /
+// gemm_sm_M<M>_K<K>_N<N>_S<S>_L<L>[_wg|_ko][_mg][_g256][_b2d] (int4; S the OUTPUT's slices, the binary's S define) /
 // gemm_sm_i8w_M<M>_K<K>_N<N>[_wg[<ksl>]] (int8): every knob is in the name, so a table row CMake does not build is a
 // missing file at capture.
 // gemm_sm_wide_M<M>_K<K>_N<N>_S<S>_L<L>[_wg][_mg][_b2d]_rc32_pf1_g256 | _sw_pf2 | _rc32_u2_sb_pf1_g256 |
@@ -397,7 +424,8 @@ inline std::string gemm_sm_variant(unsigned M, const SmallMTuning& t) {
             : a == kWideRc32U ? "_rc32_u2_sb_pf1_g256"
             : a == kWideRc32H ? "_rc32_ah_u2_sb_pf1"
                               : "_sw_pf2");
-  const std::string knobs = std::string(t.wg ? "_wg" : "") + (t.wg && t.wg_ksl != 8 ? std::to_string(t.wg_ksl) : "") +
+  const std::string knobs = std::string(t.wg ? "_wg" : "") + (t.ordered ? "_ko" : "") +
+                            ((t.wg || t.ordered) && t.wg_ksl != 8 ? std::to_string(t.wg_ksl) : "") +
                             (t.magic ? "_mg" : "") + (t.grf256 || (t.g256_from && M >= t.g256_from) ? "_g256" : "") +
                             (t.blk2d ? "_b2d" : "");
   if (t.layout == 2) return "gemm_sm_i8w" + mk + knobs;

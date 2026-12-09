@@ -162,8 +162,9 @@ struct Flags {
   [[=Help("D", "--bench / --profile: synthetic ids of context before decoding.")]] Arg<uint32_t> depth{4096};
   [[=Help("N", "--bench: ids to generate and time.")]] Arg<uint32_t> tg{256};
   [[=Help("N", "--bench only, exclusive with --depth: prefill N synthetic ids and print\n"
-               "a SECOND row with the device-side prefill time. Qwen3.8-Flash-Next takes a\n"
-               "comma list (2048,8192,32768): each length on one load, from the loaded state.")]]
+               "a SECOND row with the device-side prefill time. A comma list (4096,32768):\n"
+               "each length on one load, in that order, from the loaded state. One untimed\n"
+               "pass of the first and its --tg ids run before them.")]]
   Arg<std::string> prefill_length;
   [[=Help("C", "--prefill-length / --prefill: positions per chunk, at most 4096 (the\n"
                "session's chunk cap; above 2048 the buffers hold 4096-row chunks, planned;\n"
@@ -176,12 +177,13 @@ struct Flags {
   bool profile = false;
   [[=Help("N", "--profile: instrumented steps.")]] Arg<uint32_t> steps{32};
   [[=Help("R", "--profile: R sessions over one ingest, a per-family mean +/- spread table.")]] Arg<uint32_t> repeats{1};
-  [[=Help("FILE", "Inkling (one card) or Qwen3.8-Flash-Next (one card or pp), with --ids and --n:\n"
-                  "a plain greedy run that writes FILE (<corpus>__<label>.taps.safetensors):\n"
-                  "every position's DFlash 2 drafter taps (the prompt's last 2048 and each\n"
-                  "generated one), the head's top 64 logits and their log-sum-exp - the input\n"
-                  "of an offline drafter acceptance measurement. Qwen3.8-Flash-Next: --ids and\n"
-                  "--dump-taps take comma-separated lists, one output a prompt.")]]
+  [[=Help("FILE", "Inkling (one card), Qwen3.8-Flash-Next or Qwen4-35B-A3B (one card or pp),\n"
+                  "with --ids and --n: a plain greedy run that writes FILE\n"
+                  "(<corpus>__<label>.taps.safetensors): every position's DFlash 2 drafter taps\n"
+                  "(the prompt's last 2048 and each generated one), the head's top 64 logits and\n"
+                  "their log-sum-exp - the input of an offline drafter acceptance measurement.\n"
+                  "Qwen3.8-Flash-Next and Qwen4-35B-A3B: --ids and --dump-taps take\n"
+                  "comma-separated lists, one output a prompt.")]]
   std::string dump_taps;
   [[=Section("\nstill being measured (they go when their numbers decide):\n"),
     =Help("bf16|int8", "the KV cache's form; int8 halves it.", "bf16")]]
@@ -200,7 +202,7 @@ void usage() {
       stderr,
       "usage: b70-decode <snapshot-or-repo> --ids <file> --n <N> [--prefill] [--spec mtp|dflash]\n"
       "                                     [--max-len 16384|auto] [--parallel auto|1|pp|tp]\n"
-      "       b70-decode <snapshot-or-repo> [--ids <file> --n <N> [--prefill]] --bench [--prefill-length N] [--tg N]\n"
+      "       b70-decode <snapshot-or-repo> [--ids <file> --n <N> [--prefill]] --bench [--prefill-length N[,N...]] [--tg N]\n"
       "       b70-decode <Inkling snapshot-or-repo> --plan [--max-len auto] [--spec auto|off] [--kv-cache int8]\n"
       "                                     [--parallel pp]\n"
       "\n"
@@ -857,8 +859,9 @@ int run_inkling(const std::string& path, const Flags& f) {
     throw std::runtime_error("Inkling --prefill-chunk must be between 1 and " +
                              std::to_string(runtime::inkling2::kPrefillRows));
   const std::vector<uint32_t> lens = prefill_lengths(f.prefill_length);
-  if (lens.size() > 1) throw std::runtime_error("a --prefill-length list is Qwen3.8-Flash-Next's; Inkling takes one length");
-  const uint32_t depth = f.prefill_length.given ? lens[0] : f.depth.value;
+  if (std::find(lens.begin(), lens.end(), 0u) != lens.end())
+    throw std::runtime_error("--prefill-length 0 would prefill nothing");
+  const uint32_t depth = f.prefill_length.given ? *std::max_element(lens.begin(), lens.end()) : f.depth.value;
   uint32_t planned_chunk = prompt_pass || f.profile ? chunk : 0;   // --profile ingests by the prompt pass
   if (f.layers.given || f.pipeline_split.given ||
       (f.parallel != "auto" && f.parallel != "1" && f.parallel != "pp" && f.parallel != "tp"))
@@ -1080,22 +1083,30 @@ int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, 
     }
     return 0;
   }
+  // the chunk rows of a prompt pass of `len` ids: --prefill-chunk, else on two cards the engine's pick for the length
+  const auto rows = [&](size_t len) -> uint32_t {
+    if constexpr (std::is_same_v<E, runtime::inkling2::PpEngine>) {
+      if (!f.prefill_chunk.given)
+        return std::min(engine.prefill_rows(), runtime::inkling2::PpEngine::chunk_rows(len));
+    } else if constexpr (!std::is_same_v<E, runtime::inkling2::Engine>) {
+      if (!f.prefill_chunk.given) return E::chunk_rows(len);
+    }
+    return chunk;
+  };
   // one pass: the prompt (prefilled, or by verify rows), then n ids by the drafted loop - printed (--ids) or timed
   // (--bench). --ids beside --bench: the ids first, then the engine reset and the bench, on one load.
   const auto pass = [&](const std::vector<uint32_t>& ids, uint32_t n, bool prefill, bool bench) {
     const auto prompt_start = std::chrono::steady_clock::now();
-    if constexpr (std::is_same_v<E, runtime::inkling2::PpEngine>) {
-      if (!f.prefill_chunk.given)
-        chunk = std::min(engine.prefill_rows(), runtime::inkling2::PpEngine::chunk_rows(ids.size()));
-    } else if constexpr (!std::is_same_v<E, runtime::inkling2::Engine>) {
-      if (!f.prefill_chunk.given) chunk = E::chunk_rows(ids.size());
-    }
+    chunk = rows(ids.size());
     uint32_t next = prefill ? engine.prefill(ids, chunk) : ingest(ids);
     if (bench || prefill) {   // --ids: on stderr, beside the ids
       const double ms = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - prompt_start).count();
       std::print(bench ? stdout : stderr, "Inkling{} prompt: {} ids, {:.2f} t/s, {:.2f} ms to first id ({}-row chunks)\n",
                  kMode, ids.size(), 1000. * ids.size() / ms, ms, chunk);
+      if (bench && prefill)   // the pp line the other models print
+        std::print(stderr, "pp: {:d} ids in {:.1f} ms ({:.2f} t/s) - first prefill launch to the first generated id; "
+                   "chunk {:d}, pos {:d}\n", ids.size(), ms, 1000. * ids.size() / ms, chunk, engine.position());
     }
     std::vector<uint32_t> output;
     output.reserve(n);
@@ -1153,7 +1164,16 @@ int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, 
     engine.reset();
     std::print(stderr, "--ids done; the engine reset to its loaded state for --bench\n");
   }
-  pass(ids, n, f.bench ? f.prefill_length.given : prompt_pass, f.bench);
+  // --prefill-length a,b,...: every length on this load, in the order given, each from the loaded state
+  const std::vector<uint32_t> lens = f.prefill_length.given ? prefill_lengths(f.prefill_length)
+                                                            : std::vector<uint32_t>{uint32_t(ids.size())};
+  if (f.bench && f.prefill_length.given)
+    cli::warm_prompt_pass(engine, std::vector<uint32_t>(ids.begin(), ids.begin() + lens[0]), rows(lens[0]), n);
+  for (size_t li = 0; li < lens.size(); ++li) {
+    if (li) engine.reset();
+    pass(std::vector<uint32_t>(ids.begin(), ids.begin() + lens[li]), n, f.bench ? f.prefill_length.given : prompt_pass,
+         f.bench);
+  }
   return 0;
 }
 
@@ -1336,9 +1356,6 @@ int run(int argc, char** argv) {
   // cards - dispatched here, before the Qwen engine's pipeline and kv-cache rules (its own refusals,
   // cli/kolibri_decode.h, replace them: --parallel defaults to 2 there). A path that does not resolve is
   // not Kolibri - the flows below report it, so every rejection keeps its order.
-  if (prefill_lens.size() > 1 && !fam_q4)
-    throw std::runtime_error("a --prefill-length list (each length on one load) is Qwen3.8-Flash-Next's; " + model_name +
-                             " takes one length");
   if (fam_kol) {
     if (dflash.on)
       throw std::runtime_error("--spec dflash is built for Qwen3.8 beside its drafter; Kolibri-1 has none");
@@ -1358,6 +1375,7 @@ int run(int argc, char** argv) {
     ka.pp_given = pp_given;
     ka.prefill = prefill;           // --ids through KolibriEngine::prefill
     ka.pp = have_prefill_len;       // --prefill-length N already set depth = N above
+    ka.pp_lengths = prefill_lens;
     ka.pp_chunk = pp_chunk;
     ka.pp_backend_given = have_pp_backend;
     ka.pp_backend = pp_backend;
@@ -1481,6 +1499,7 @@ int run(int argc, char** argv) {
     ta.check_len = check_len;
     ta.prefill = prefill || have_prefill_len;
     ta.bench_prefill = have_prefill_len;
+    ta.lengths = prefill_lens;
     ta.chunk = pp_chunk;
     ta.backend = pp_path.backend;
     ta.mtp = mtp_on;   // --ids only (synthetic runs refused --spec above)
@@ -1521,6 +1540,7 @@ int run(int argc, char** argv) {
     pa.check_len = check_len;
     pa.prefill = prefill;
     pa.bench_prefill = have_prefill_len;   // --prefill-length N already set depth = N
+    pa.lengths = prefill_lens;
     pa.chunk = pp_chunk;
     pa.pf = pp_path;
     pa.mtp = mtp_on;   // --ids only (synthetic runs refused --spec mtp above)
@@ -1583,120 +1603,127 @@ int run(int argc, char** argv) {
   // launch is `argmax_stage2`, which is the only writer of `cur_token`.
   // The prefill setup (scratch, Context, and on l0-int8 the one-time rotated
   // column-scale pass) happens here, at load, outside the window.
-  size_t pp_launches_setup = 0;
   if (have_prefill_len || prefill) {
     if (have_pp_backend) eng.set_prefill_backend(pp_backend);
     eng.set_prefill_chunk_cap(settled.chunk_cap);   // the cap the plan counted
     std::print(stderr, "prefill backend: {}\n", runtime::prefill_backend_name(eng.prefill_backend()));
     cli::notice_int8_prefill(eng.prefill_backend(), *eng.model().desc);
     eng.prepare_prefill();
-    pp_launches_setup = eng.prefill_launches();
   }
   // every device byte this engine holds, before the first prefill.
   std::print(stderr, "{}\n", eng.memory_line().c_str());
   if (bench && ids_run) {
     cli::ids_before_bench(eng, prompt, n, prefill, pp_chunk);
-    pp_launches_setup = eng.prefill_launches();
   }
-  const auto t0 = std::chrono::steady_clock::now();
-  size_t pp_launches = 0;
-  if (have_prefill_len || (prefill && !bench)) {
-    runtime::prefill::profile_reset();
-    eng.prefill(ids, pp_chunk);
-    if (have_prefill_len) pp_launches = eng.prefill_launches() - pp_launches_setup;
-  } else {
-    eng.ingest(ids);
-  }
-  const double ingest_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  if (have_prefill_len)
+  // --prefill-length a,b,...: every length on this load, in the order given, each from the loaded state (reset
+  // between them, as --ids beside --bench)
+  const std::vector<uint32_t> lens =
+      prefill_lens.size() > 1 ? prefill_lens : std::vector<uint32_t>{uint32_t(ids.size())};
+  if (bench && have_prefill_len)
+    cli::warm_prompt_pass(eng, std::vector<uint32_t>(ids.begin(), ids.begin() + lens[0]), pp_chunk, tg);
+  for (size_t li = 0; li < lens.size(); ++li) {
+    if (li) eng.reset();
+    const std::vector<uint32_t> run(ids.begin(), ids.begin() + lens[li]);
+    const uint32_t len = lens[li];
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t launches0 = eng.prefill_launches();
+    if (have_prefill_len || (prefill && !bench)) {
+      runtime::prefill::profile_reset();
+      eng.prefill(run, pp_chunk);
+    } else {
+      eng.ingest(run);
+    }
+    const double ingest_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (have_prefill_len)
+      std::print(stderr,
+                 "pp: {:d} ids in {:.1f} ms ({:.2f} t/s) -- device-side, loader excluded, first"
+                 " prefill launch to the first generated id in cur_token; chunk {:d}, {:d} L0"
+                 " launches, pos {:d}\n",
+                 run.size(), ingest_ms,
+                 ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0,
+                 pp_chunk ? pp_chunk : eng.prefill_chunk_cap(), eng.prefill_launches() - launches0, eng.pos());
+    // --prefill too: the prompt pass with the MTP head or the DFlash drafter attached (--spec), which --bench refuses.
+    if (have_prefill_len || (prefill && !bench))
+      runtime::prefill::profile_report(have_prefill_len ? "--prefill-length" : "--prefill", ingest_ms);
+    if (!have_prefill_len && !(prefill && !bench))
+      std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token), pos {:d}\n", run.size(),
+                 ingest_ms, run.empty() ? 0.0 : ingest_ms / double(run.size()), eng.pos());
+    if (prefill && !bench)
+      std::print(stderr, "prefill: {:d} ids, pos {:d}\n", run.size(), eng.pos());
+
+    if (!bench && mtp_on) return generate_mtp(eng, n, mtp_auto, mtp_k, lm_head);
+    if (!bench && drafter) return generate_dflash(eng, n, dflash.max_k);
+    if (!bench) {
+      eng.generate(n, [](uint32_t id) {
+        std::print("{:d}\n", id);
+        std::fflush(stdout);   // one id per line, as it is sampled
+      });
+      report_generate(eng, n);
+      return 0;
+    }
+
+    // --bench. One shape, one row, and the decomposition that makes the row
+    // actionable. Nothing here is tuned or retried: the number printed is the
+    // number the run produced. The benchmark harness runs it three times
+    // and takes the median; the recorded step time is that median.
+    eng.generate(tg);
+    report_generate(eng, tg);
+
+    const double ms_per_token = eng.last_gen_ms() / double(tg);
+    const double host_ms = eng.last_gen_ms() - eng.last_fence_ms();
     std::print(stderr,
-               "pp: {:d} ids in {:.1f} ms ({:.2f} t/s) -- device-side, loader excluded, first"
-               " prefill launch to the first generated id in cur_token; chunk {:d}, {:d} L0"
-               " launches, pos {:d}\n",
-               ids.size(), ingest_ms,
-               ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0,
-               pp_chunk ? pp_chunk : eng.prefill_chunk_cap(), pp_launches, eng.pos());
-  // --prefill too: the prompt pass with the MTP head or the DFlash drafter attached (--spec), which --bench refuses.
-  if (have_prefill_len || (prefill && !bench))
-    runtime::prefill::profile_report(have_prefill_len ? "--prefill-length" : "--prefill", ingest_ms);
-  if (!have_prefill_len && !(prefill && !bench))
-    std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token), pos {:d}\n", ids.size(),
-               ingest_ms, ids.empty() ? 0.0 : ingest_ms / double(ids.size()), eng.pos());
-  if (prefill && !bench)
-    std::print(stderr, "prefill: {:d} ids, pos {:d}\n", ids.size(), eng.pos());
+               "  wall {:.1f} ms, fence {:.1f} ms, host {:.1f} ms  (host = wall - fence: argument-free\n"
+               "  replay, so this is submit + the four bytes of shared memory, nothing else)\n"
+               "  per token: {:.3f} ms total = {:.3f} ms fence + {:.3f} ms host\n",
+               eng.last_gen_ms(), eng.last_fence_ms(), host_ms, ms_per_token,
+               eng.last_fence_ms() / double(tg), host_ms / double(tg));
 
-  if (!bench && mtp_on) return generate_mtp(eng, n, mtp_auto, mtp_k, lm_head);
-  if (!bench && drafter) return generate_dflash(eng, n, dflash.max_k);
-  if (!bench) {
-    eng.generate(n, [](uint32_t id) {
-      std::print("{:d}\n", id);
-      std::fflush(stdout);   // one id per line, as it is sampled
-    });
-    report_generate(eng, n);
-    return 0;
+    // MBU against the two measured constants, spelled out so the reader can
+    // check the arithmetic without leaving the terminal. The kernel-count line
+    // is an *estimate* carried from probe_replay (0.52 µs/kernel; docs/15 "The dispatch gap") -
+    // it is what the captured list costs in dispatch alone, and it is printed
+    // beside the fence time to show how little of the fence it can explain.
+    const double bytes_per_token = double(eng.model().report.read_per_token) / 1e9;
+    const double achieved_gbs = eng.last_tok_per_s() * bytes_per_token;
+    const double dispatch_ms = double(eng.step().kernel_count) * 0.52e-3;
+    std::print(stderr,
+               "  MBU: {:.2f} t/s x {:.3f} GB = {:.0f} GB/s of {:.0f} GB/s measured = {:.1f}%\n"
+               "       (W is this checkpoint's own read/token, from the loader report above;\n"
+               "        roofline at {:.0f} GB/s = {:.2f} t/s = {:.3f} ms/token)\n"
+               "  dispatch floor (estimated): {:d} kernels x 0.52 us = {:.3f} ms/token,"
+               " {:.1f}% of the fence\n",
+               eng.last_tok_per_s(), bytes_per_token, achieved_gbs, kDeviceGBs,
+               100.0 * achieved_gbs / kDeviceGBs, kDeviceGBs, kDeviceGBs / bytes_per_token,
+               1000.0 * bytes_per_token / kDeviceGBs, eng.step().kernel_count, dispatch_ms,
+               100.0 * dispatch_ms / (eng.last_fence_ms() / double(tg)));
+
+    // The row's identity comes from the environment, not from a configure-time
+    // git call: a tree copied to the GPU machine WITHOUT .git cannot know
+    // its own sha. Whoever runs the bench exports it (the benchmark harness
+    // does), and an unset variable prints as `unknown` rather than as a wrong
+    // sha in a recorded measurement.
+    const char* sha = std::getenv("B70_GIT_SHA");
+    if (sha == nullptr || *sha == '\0') sha = "unknown";
+    // an int8-head row names its head; a bf16 row is byte-identical to before.
+    // likewise an int8-KV row (`int8-kv`), so the interleaved pairs sort apart.
+    const std::string head_tag = std::string(lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "") +
+                                 (kv_cache == runtime::KvCache::Int8 ? " int8-kv" : "");
+    std::print("| b70-decode {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, head_tag.c_str(), len, tg,
+               eng.last_tok_per_s(), ms_per_token);
+    // The tg row above is byte-identical to what it always was, and the pp row
+    // is a SECOND line rather than extra columns on it, so every existing parser
+    // of the benchmark record's table keeps working (interfaces.md's CLI contract;
+    // the benchmark harness reads both with --prefill-length).
+    if (have_prefill_len)
+      std::print("| b70-decode {}{} {} pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, head_tag.c_str(),
+                 runtime::prefill_backend_name(eng.prefill_backend()), len,
+                 pp_chunk ? pp_chunk : eng.prefill_chunk_cap(), ingest_ms,
+                 ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0);
+    std::print(stderr,
+               "(measured, one run. The recorded figure is the median of three on an idle machine;\n"
+               " B70_GIT_SHA names the commit; unset it prints `unknown`.)\n");
   }
-
-  // --bench. One shape, one row, and the decomposition that makes the row
-  // actionable. Nothing here is tuned or retried: the number printed is the
-  // number the run produced. The benchmark harness runs it three times
-  // and takes the median; the recorded step time is that median.
-  eng.generate(tg);
-  report_generate(eng, tg);
-
-  const double ms_per_token = eng.last_gen_ms() / double(tg);
-  const double host_ms = eng.last_gen_ms() - eng.last_fence_ms();
-  std::print(stderr,
-             "  wall {:.1f} ms, fence {:.1f} ms, host {:.1f} ms  (host = wall - fence: argument-free\n"
-             "  replay, so this is submit + the four bytes of shared memory, nothing else)\n"
-             "  per token: {:.3f} ms total = {:.3f} ms fence + {:.3f} ms host\n",
-             eng.last_gen_ms(), eng.last_fence_ms(), host_ms, ms_per_token,
-             eng.last_fence_ms() / double(tg), host_ms / double(tg));
-
-  // MBU against the two measured constants, spelled out so the reader can
-  // check the arithmetic without leaving the terminal. The kernel-count line
-  // is an *estimate* carried from probe_replay (0.52 µs/kernel; docs/15 "The dispatch gap") -
-  // it is what the captured list costs in dispatch alone, and it is printed
-  // beside the fence time to show how little of the fence it can explain.
-  const double bytes_per_token = double(eng.model().report.read_per_token) / 1e9;
-  const double achieved_gbs = eng.last_tok_per_s() * bytes_per_token;
-  const double dispatch_ms = double(eng.step().kernel_count) * 0.52e-3;
-  std::print(stderr,
-             "  MBU: {:.2f} t/s x {:.3f} GB = {:.0f} GB/s of {:.0f} GB/s measured = {:.1f}%\n"
-             "       (W is this checkpoint's own read/token, from the loader report above;\n"
-             "        roofline at {:.0f} GB/s = {:.2f} t/s = {:.3f} ms/token)\n"
-             "  dispatch floor (estimated): {:d} kernels x 0.52 us = {:.3f} ms/token,"
-             " {:.1f}% of the fence\n",
-             eng.last_tok_per_s(), bytes_per_token, achieved_gbs, kDeviceGBs,
-             100.0 * achieved_gbs / kDeviceGBs, kDeviceGBs, kDeviceGBs / bytes_per_token,
-             1000.0 * bytes_per_token / kDeviceGBs, eng.step().kernel_count, dispatch_ms,
-             100.0 * dispatch_ms / (eng.last_fence_ms() / double(tg)));
-
-  // The row's identity comes from the environment, not from a configure-time
-  // git call: a tree copied to the GPU machine WITHOUT .git cannot know
-  // its own sha. Whoever runs the bench exports it (the benchmark harness
-  // does), and an unset variable prints as `unknown` rather than as a wrong
-  // sha in a recorded measurement.
-  const char* sha = std::getenv("B70_GIT_SHA");
-  if (sha == nullptr || *sha == '\0') sha = "unknown";
-  // an int8-head row names its head; a bf16 row is byte-identical to before.
-  // likewise an int8-KV row (`int8-kv`), so the interleaved pairs sort apart.
-  const std::string head_tag = std::string(lm_head == loader::LmHeadForm::Int8 ? " int8-head" : "") +
-                               (kv_cache == runtime::KvCache::Int8 ? " int8-kv" : "");
-  std::print("| b70-decode {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, head_tag.c_str(), depth, tg,
-             eng.last_tok_per_s(), ms_per_token);
-  // The tg row above is byte-identical to what it always was, and the pp row
-  // is a SECOND line rather than extra columns on it, so every existing parser
-  // of the benchmark record's table keeps working (interfaces.md's CLI contract;
-  // the benchmark harness reads both with --prefill-length).
-  if (have_prefill_len)
-    std::print("| b70-decode {}{} {} pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, head_tag.c_str(),
-               runtime::prefill_backend_name(eng.prefill_backend()), depth,
-               pp_chunk ? pp_chunk : eng.prefill_chunk_cap(), ingest_ms,
-               ingest_ms > 0.0 ? double(ids.size()) * 1000.0 / ingest_ms : 0.0);
-  std::print(stderr,
-             "(measured, one run. The recorded figure is the median of three on an idle machine;\n"
-             " B70_GIT_SHA names the commit; unset it prints `unknown`.)\n");
   return 0;
 }
 }  // namespace

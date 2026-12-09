@@ -38,14 +38,18 @@ struct Qwen4ExpEngine::Stage {
         bool spec, uint32_t rows)
       : ctx(c), buffers(c, d, p, dev, max_len, spec, nullptr, rows, l0::MemKind::Device), queue(c), fence(queue),
         imm(l0::CmdList::immediate(c)), ctl_host(c, l0::MemKind::Host, sizeof(Control)),
-        ctl(ctl_host.as<Control>()) {
+        ctl(ctl_host.as<Control>()), ctl_in(l0::CmdList::regular(c)), ctl_out(l0::CmdList::regular(c)) {
     std::memset(ctl, 0, sizeof(Control));
     buffers.control_host = ctl;
+    ctl_in.copy(buffers.control.ptr(), ctl, sizeof(Control));
+    ctl_in.close();
+    ctl_out.copy(ctl, buffers.control.ptr(), sizeof(Control));
+    ctl_out.close();
   }
   // the device's Control in device memory, the host's copy in host memory: each captured list copies it in first and
   // back last (Qwen4ExpBuffers::control_host), a list from elsewhere (the drafter's, the prompt pass's head) is
-  // bracketed by push() / pull() - the host never touches a page the device holds (on tp a Shared Control cost
-  // ~0.6 ms a step in page migrations)
+  // bracketed by push() / pull() or, in the same submission, by ctl_in / ctl_out - the host never touches a page the
+  // device holds (on tp a Shared Control cost ~0.6 ms a step in page migrations)
   void push() { imm.copy(buffers.control.ptr(), ctl, sizeof(Control)); }
   void pull() { imm.copy(ctl, buffers.control.ptr(), sizeof(Control)); }
   l0::Context& ctx;
@@ -55,6 +59,8 @@ struct Qwen4ExpEngine::Stage {
   mutable l0::CmdList imm;
   l0::Mem ctl_host;
   Control* ctl;
+  l0::CmdList ctl_in, ctl_out;   // push() and pull() as lists, put around the draft list in its submission
+  bool commit_pending = false;    // a deferred commit's list (wide_commit) not yet submitted
   std::optional<CapturedStep> step, inj_step;
   // the decode and verify lists with the CPU's hand-offs (CpuExperts::on(M) picks them per step).
   std::optional<CapturedStep> step_cpu;
@@ -555,6 +561,12 @@ void Qwen4ExpEngine::reset_to_load() {
   if (q().cpu) q().cpu->restore_startup();
 }
 
+void Qwen4ExpEngine::settle_experts() {
+  if (!pf_lend_) return;
+  const std::unique_lock alone(run_mu_);   // the table rows change: no step of any request runs then
+  pf_lend_(true, true);
+}
+
 void Qwen4ExpEngine::reset() {
   claim();
   reset_request();
@@ -588,6 +600,7 @@ void Qwen4ExpEngine::reset_request() {
   }
   q().kv_end = 0;
   q().df_pending = nullptr;
+  for (auto& s : q().st) s->commit_pending = false;   // its ring writes are the zeroed state's
   if (drafter_) {   // a cold drafter (the request's session)
     const auto df = df_use();
     drafter_->reset(st(uint32_t(q().st.size()) - 1).imm);
@@ -658,13 +671,20 @@ void Qwen4ExpEngine::submit(const std::vector<CapturedStep*>& lists, bool wide) 
     }
   } checked{*this, pl, pl.ctl->n_active};
   // the table rows may change: no step of any request runs then
-  if (pf_lend_ && pf_lend_(false)) {
+  if (pf_lend_ && pf_lend_(false, false)) {
     const std::unique_lock alone(run_mu_);
-    pf_lend_(true);
+    pf_lend_(true, false);
   }
   const std::shared_lock running(run_mu_);
+  // device dev's list, after a deferred commit's list in the same submission
+  const auto execute = [&](uint32_t dev) {
+    Stage& s = st(dev);
+    const bool commit = std::exchange(s.commit_pending, false);
+    ze_command_list_handle_t h[2] = {commit ? s.wide_commit->list.handle() : nullptr, lists[dev]->list.handle()};
+    s.queue.execute(commit ? 2 : 1, commit ? h : h + 1, &s.fence);
+  };
   if (q().st.size() == 1) {
-    st(0).queue.execute(lists[0]->list, &st(0).fence);
+    execute(0);
     ple_release();
     st(0).fence.wait();
     if (ple_err) std::rethrow_exception(ple_err);
@@ -674,12 +694,15 @@ void Qwen4ExpEngine::submit(const std::vector<CapturedStep*>& lists, bool wide) 
   const bool send = !drop_next_;
   drop_next_ = false;
   if (send) {
-    st(0).queue.execute(lists[0]->list, &st(0).fence);
+    if (!settle(0)) fail("device 0's commit list did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
+    execute(0);
     q().pending[0] = true;
   }
-  st(1).queue.execute(lists[1]->list, &st(1).fence);
-  q().pending[1] = true;
+  // device 0's list waits for the n-gram rows ~0.2-0.35 ms in (the PLE layer's gather), device 1's for device 0's
+  // rows: the rows are released before device 1's submit (its ~25 us came before the release)
   ple_release();
+  execute(1);
+  q().pending[1] = true;
   if (!settle(1)) {
     q().link->event->host_signal();
     const bool drained = settle(1);
@@ -826,6 +849,22 @@ std::vector<uint16_t> Qwen4ExpEngine::read_debug_H() {
     const uint32_t first = model_.placement.first(i), n = model_.placement.count(i);
     st(i).imm.copy(v.data() + size_t(first) * d.hc_n(),
                    static_cast<const uint8_t*>(taps_[i]->ptr()) + size_t(first) * d.hc_n() * 2, size_t(n) * d.hc_n() * 2);
+  }
+  return v;
+}
+
+std::vector<uint16_t> Qwen4ExpEngine::read_debug_dflash() {
+  const model::Qwen4ExpDesc& d = model_.desc;
+  const auto& layers = model::kQwen4MoeDflashTaps;
+  std::vector<uint16_t> v(layers.size() * d.hidden);
+  for (uint32_t i = 0; i < q().st.size(); ++i) {
+    const uint32_t first = model_.placement.first(i), end = first + model_.placement.count(i);
+    for (size_t t = 0; t < layers.size(); ++t) {
+      const uint32_t next = layers[t] + 1;
+      if (next >= first && next < end)
+        st(i).imm.copy(v.data() + t * d.hidden,
+                       taps_[i]->as<uint8_t>() + tap_dflash_at(d) + t * d.hidden * 2, d.hidden * 2);
+    }
   }
   return v;
 }
@@ -1029,6 +1068,7 @@ MemoryComponents Qwen4ExpEngine::memory_use(uint32_t dev) const {
 
 // --- prefix-cache snapshots ------------------------------------------------------------------------------
 void Qwen4ExpEngine::settle_all(const char* what) {
+  flush_commit();
   if (pf_settle_ && !pf_shadow_ && !pf_settle_())
     throw std::runtime_error(std::string("runtime::qwen4exp::Qwen4ExpEngine::") + what + ": a prefill list is still "
                              "running after " + std::to_string(opt_.prefill_timeout_ms) + " ms");
@@ -1322,23 +1362,30 @@ const dflash::DFlashDraftOut& Qwen4ExpEngine::draft_tap(uint32_t k, float temper
   const auto df = df_use();
   const dflash::DFlashDraftOut& o = drafter_->draft_with(
       [this, &L](l0::CmdList& list) {   // a deferred projection first, in the same submit
+        // the draft list reads pos and cur_token[0] and writes cur_token[1..k] in the device's Control: the host's
+        // copy in first and back last, in the same submission
         l0::CmdList*& pending = q().df_pending;
-        ze_command_list_handle_t h[2] = {pending ? pending->handle() : nullptr, list.handle()};
-        L.push();   // the draft list reads pos and cur_token[0] and writes cur_token[1..k] in the device's Control
-        if (pending)
-          L.queue.execute(2, h, &L.fence);
-        else
-          L.queue.execute(list, &L.fence);
+        std::vector<ze_command_list_handle_t> h{L.ctl_in.handle()};
+        if (pending) h.push_back(pending->handle());
+        h.push_back(list.handle());
+        h.push_back(L.ctl_out.handle());
+        L.queue.execute(uint32_t(h.size()), h.data(), &L.fence);
         pending = nullptr;
+        // pp: device 0's deferred commit list runs beside the draft (device 1's rides its verify list, which waits
+        // for device 0's rows anyway)
+        for (uint32_t i = 0; i + 1 < q().st.size(); ++i)
+          if (std::exchange(st(i).commit_pending, false)) {
+            st(i).queue.execute(st(i).wide_commit->list, &st(i).fence);
+            q().pending[i] = true;
+          }
         L.fence.wait();
-        L.pull();
       },
       k, temperature, seed);
   // the draft list wrote the last device's cur_token[1..k]; every other device's verify list reads its own block
   for (auto& s : q().st)
     for (uint32_t i = 1; i <= k; ++i) s->ctl->cur_token[i] = L.ctl->cur_token[i];
   if (q().ple)
-    for (uint32_t i = 1; i <= k; ++i) q().ple->ahead(pos(), L.ctl->cur_token, i);
+    q().ple->ahead(pos(), L.ctl->cur_token, 1, k);   // the verify's rows 1..k, one ticket
   return o;
 }
 
@@ -1386,6 +1433,7 @@ void Qwen4ExpEngine::draft_tap_rows(const std::vector<DraftRun>& runs) {
     for (uint32_t i = 0; i < q().st.size(); ++i)
       if (!settle(i)) throw std::runtime_error(who + "request " + std::to_string(r.slot) + "'s step is still running");
     flush_projection();   // its committed rows into its ring first
+    flush_commit();
   }
   const auto at = [&](uint32_t slot) {
     use(slot);
@@ -1425,7 +1473,7 @@ void Qwen4ExpEngine::draft_tap_rows(const std::vector<DraftRun>& runs) {
   for (const DraftRun& r : runs) {
     use(r.slot);
     if (q().ple)
-      for (uint32_t i = 1; i <= r.k; ++i) q().ple->ahead(pos(), st(0).ctl->cur_token, i);
+      q().ple->ahead(pos(), st(0).ctl->cur_token, 1, r.k);
   }
 }
 
@@ -1550,8 +1598,11 @@ void Qwen4ExpEngine::verify_wide(uint32_t M, const std::vector<CapturedStep*>* g
 }
 
 std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_wide(uint32_t replays, uint32_t M) {
-  require_mtp("profile_wide");
   const bool wf = M > kVerifyRows;   // a wide-form list: the 16-row one or an 8-row one
+  if (wf)
+    require_spec("profile_wide");   // the drafter's 8-row lists too
+  else
+    require_mtp("profile_wide");    // the 1..4-row lists' head pass
   if (M != kWideRows && (M < 1 || M > (eight_ ? kDfRows : kVerifyRows)))
     throw std::out_of_range("profile_wide: M " + std::to_string(M));
   std::vector<std::unique_ptr<ProfileEvents>> prof;
@@ -1568,8 +1619,12 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_wide(uint32_
       ls.cpu = q().cpu.get();
       ls.card = i;
     }
+    if (drafter_ && wf) {   // the drafter's lists write its taps
+      ls.df_taps = drafter_->taps().ptr();
+      ls.df_layers = &drafter_->tap_layers();
+    }
     lists.push_back(build(st(i).ctx, model_, model_.parts[i], st(i).buffers, q().link ? &q().binding : nullptr, nullptr,
-                          nullptr, ls, &q().mtp_bind));
+                          nullptr, ls, q().mtp ? &q().mtp_bind : nullptr));
   }
   for (CapturedStep& l : lists) ptrs.push_back(&l);
   std::vector<std::pair<std::string, double>> out;
@@ -1702,9 +1757,9 @@ void Qwen4ExpEngine::verify_rows(const std::vector<Run>& runs) {
 
   if (submit) {
     const bool pp = submit->st1 != nullptr;
-    if (pf_lend_ && pf_lend_(false)) {
+    if (pf_lend_ && pf_lend_(false, false)) {
       const std::unique_lock alone(run_mu_);
-      pf_lend_(true);
+      pf_lend_(true, false);
     }
     const std::shared_lock running(run_mu_);
     if (pp)
@@ -1837,6 +1892,7 @@ Qwen4ExpEngine::RowVerify Qwen4ExpEngine::prepare_verify_group(uint32_t g, const
     if (q().lent) throw std::logic_error(who + "a request whose buffers are lent");
     if (q().broken) throw std::runtime_error("pipeline: a hand-off failed earlier in this session; reset() first");
     flush_projection();   // the shared verify overwrites the taps even when the request did not draft
+    flush_commit();       // the shared rows' list does not take it
     const uint32_t p = pos();
     if (p == 0) throw std::runtime_error(who + "request " + std::to_string(runs[i].slot) + " at pos 0");
     Control* c = st(0).ctl;
@@ -1874,13 +1930,17 @@ Qwen4ExpEngine::RowVerify Qwen4ExpEngine::prepare_verify_group(uint32_t g, const
 }
 
 std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const std::vector<Run>& runs, uint32_t replays) {
-  if (!rs_[0].st || runs.size() < 2 || rs_[0].st1 || !mtp())
-    throw std::logic_error("profile_rows: no verify over several requests with the MTP head on one card");
+  const bool df = drafter_ != nullptr;
+  if (!rs_[0].st || runs.size() < 2 || rs_[0].st1 || (!mtp() && !df))
+    throw std::logic_error("profile_rows: no verify over several requests on one card");
+  // beside the drafter, runs past kMaxDraft drafts take the 8-row runs' list (build_rows' lists8)
+  const bool eight = df && std::any_of(runs.begin(), runs.end(), [](const Run& r) { return r.k > kMaxDraft; });
   std::vector<uint32_t> order;
   for (const Run& r : runs) order.push_back(r.slot);
   std::sort(order.begin(), order.end());
   std::vector<RowRun> rr;
-  for (uint32_t sq : order) rr.push_back({&seqs_[sq]->st[0]->buffers, &seqs_[sq]->mtp_bind});
+  for (uint32_t sq : order)
+    rr.push_back({&seqs_[sq]->st[0]->buffers, df ? nullptr : &seqs_[sq]->mtp_bind, eight ? kDfRows : kVerifyRows});
   ProfileEvents prof(rs_[0].st->ctx);
   ListSpec ls;
   ls.kind = ListKind::Verify;
@@ -1888,11 +1948,16 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const s
   ls.opt = cap_;
   ls.runs = rr;
   ls.prof = &prof;
+  if (df) {   // the taps as build_rows' lists write them (group 0's rows)
+    ls.df_taps = drafter_->rows_taps().ptr();
+    ls.df_layers = &drafter_->tap_layers();
+  }
   CapturedStep profiled = build(rs_[0].st->ctx, model_, model_.parts[0], rs_[0].st->buffers, nullptr, nullptr, nullptr, ls);
-  auto kept = rs_[0].lists.extract(order);   // verify_rows replays the profiled list, the captured one back after
-  rs_[0].lists.emplace(order, std::move(profiled));
+  auto& lists = eight ? rs_[0].lists8 : rs_[0].lists;
+  auto kept = lists.extract(order);   // verify_rows replays the profiled list, the captured one back after
+  lists.emplace(order, std::move(profiled));
   std::vector<std::pair<std::string, double>> out;
-  for (size_t k = 0; k < rs_[0].lists.at(order).kernel_count; ++k) out.emplace_back(rs_[0].lists.at(order).labels[k], 0.0);
+  for (size_t k = 0; k < lists.at(order).kernel_count; ++k) out.emplace_back(lists.at(order).labels[k], 0.0);
   const uint32_t was = seq_;
   for (uint32_t r = 0; r < replays; ++r) {
     for (l0::Event& e : prof.events) e.reset();
@@ -1908,8 +1973,8 @@ std::vector<std::pair<std::string, double>> Qwen4ExpEngine::profile_rows(const s
     for (size_t k = 0; k < out.size(); ++k) out[k].second += prof.events[k].duration_us() / replays;
   }
   seq_ = was;
-  rs_[0].lists.erase(order);
-  rs_[0].lists.insert(std::move(kept));
+  lists.erase(order);
+  lists.insert(std::move(kept));
   return out;
 }
 
@@ -2064,14 +2129,17 @@ void Qwen4ExpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projecti
       Control* cc = s->commit_ctl->as<Control>();
       cc->pos = q().verify_pos;
       cc->n_active = j + 1;
+      std::memcpy(cc->wide_cur, s->ctl->wide_cur, sizeof(cc->wide_cur));
       if (s->commit_hctl) {
         Control* hc = s->commit_hctl->as<Control>();
         hc->pos = q().verify_pos - 1;
         hc->n_active = j + 1;
       }
-      s->queue.execute(s->wide_commit->list, &s->fence);
     }
-    for (auto& s : q().st) s->fence.wait();
+    // beside the drafter, deferred with the projection: each device's commit list rides its next list's submission,
+    // pp's device 0's runs beside the next draft (nothing between reads the rings: the draft list reads the drafter's)
+    for (auto& s : q().st) s->commit_pending = true;
+    if (!(defer_projection && drafter_)) flush_commit();
   }
   q().verify_k = kNoVerify;
   // the committed rows' taps (rows 0..j: positions verify_pos .. + j) into the drafter's ring, on the last device,
@@ -2088,6 +2156,18 @@ void Qwen4ExpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projecti
     q().df_pending = &drafter_->projection(q().verify_pos, j + 1);
     if (!defer_projection) flush_projection();
   }
+}
+
+void Qwen4ExpEngine::flush_commit() {
+  for (uint32_t i = 0; i < q().st.size(); ++i)
+    if (std::exchange(st(i).commit_pending, false)) {
+      st(i).queue.execute(st(i).wide_commit->list, &st(i).fence);
+      q().pending[i] = true;
+    }
+  for (uint32_t i = 0; i < q().st.size(); ++i)
+    if (!settle(i))
+      throw std::runtime_error("runtime::qwen4exp::Qwen4ExpEngine: device " + std::to_string(i) +
+                               "'s commit list is still running after " + std::to_string(opt_.timeout_ms) + " ms");
 }
 
 void Qwen4ExpEngine::flush_projection() {
@@ -2119,6 +2199,7 @@ void Qwen4ExpEngine::mtp_step1() {
 }
 
 void Qwen4ExpEngine::flush_gdn() {
+  flush_commit();
   if (!spec_on() || (st(0).ctl->gdn_pend & 0xFFu) == 0) return;
   for (auto& s : q().st) {
     const uint32_t n = s->ctl->n_active;

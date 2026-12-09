@@ -73,7 +73,7 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
       pos += rows;
     }
   } else {
-    chunks = prefill_chunks(lead().desc_, base, uint32_t(ids.size()), cap);
+    chunks = prefill_chunks(lead().desc_, base, uint32_t(ids.size()), cap, prefill_rows_);
   }
   const auto n = uint32_t(chunks.size());
   std::vector<int> hook_of(n, -1);   // the chunk's mid-prompt block end, by its index

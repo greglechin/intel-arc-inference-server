@@ -75,9 +75,12 @@ inline std::string rerank_variant(unsigned c = 64, unsigned H = kQwen38.H) { ret
 inline std::string candidate_half_variant(unsigned used, unsigned c) {
   return name("candidate", {kTpVocabHalf, used, c});
 }
-inline std::string rerank_half_variant(unsigned used, unsigned base, unsigned c) {
-  return name("rerank", {kQwen38.H, used, c, base});
+inline std::string rerank_half_variant(unsigned used, unsigned base, unsigned c, unsigned H = kQwen38.H) {
+  return name("rerank", {H, used, c, base});
 }
+// the two halves' top 16 a draft row merged into one list (df_rerank.cl DF_MERGE; DFlashDrafter's split head over the
+// vocabulary halves)
+inline std::string rerank_merge_variant() { return name("rerank_merge", {kR}); }
 // tp.cl's send and sum at the drafter's 8 rows over a crossing of `s` slices (1: gemm_sm_i8w; 4: the int4 split-K).
 // `M` 32: the batched draft's, on the target's 32-row landing.
 inline std::string tp_sum_variant(unsigned s, unsigned rank, unsigned M = kM) {

@@ -372,6 +372,9 @@ void test_pairs() {
     Fixture rep(true, size_t(1) << 20, false, "", 4, /*pairs=*/2);
     Fixture serial(false, 0, false);
     const json ja = json::array({msg("user", words("alpha", 30))}), jb = json::array({msg("user", words("beta", 30))});
+    // MockTok numbers a word at its first sight: both fixtures see the prompts in one order before the two threads race.
+    for (Fixture* x : {&rep, &serial})
+      for (const json* m : {&ja, &jb}) x->tok.encode(x->tmpl.render(*m, json::array(), false));
     Reply a, b;
     std::thread ta([&] { a = rep.chat(ja, 12); });
     std::thread tb([&] { b = rep.chat(jb, 12); });

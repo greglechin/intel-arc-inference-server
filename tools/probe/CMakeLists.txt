@@ -340,12 +340,13 @@ add_dependencies(probe_gemv ${PROBE_GEMV_LOADS_TARGETS})
 # `probe_gemv --variants K N S <kernel>...`: a Flash-Next tp card's half-width GEMVs and their
 # one-card shapes, built from src/kernels/gemv.cl with the load knobs that keep the arithmetic: `pgv_base` is the
 # production define set, `d` the 2D block read + xor/shift dequant, `aA` GEMV_AHEAD=A k-groups in flight.
-# Qwen4-35B-A3B's one-card qkv||z, q||gate||k||v and out_proj / o_proj at each split-K S.
+# Qwen4-35B-A3B's one-card qkv||z, q||gate||k||v and out_proj / o_proj at each split-K S, and its tp card's halves.
 set(PGV_GEMV_CL ${CMAKE_SOURCE_DIR}/src/kernels/gemv.cl)
 set(PGV_TARGETS "")
 foreach(row IN ITEMS "2560 8192 1" "2560 16384 1" "2560 6656 2" "2560 13312 2" "3072 2560 2" "6144 2560 4"
                      "2048 12288 1" "2048 12288 2" "2048 12288 4" "2048 9216 1" "2048 9216 2" "2048 9216 4"
-                     "4096 2048 2" "4096 2048 4" "4096 2048 8" "4096 2048 16")
+                     "4096 2048 2" "4096 2048 4" "4096 2048 8" "4096 2048 16"
+                     "2048 6144 1" "2048 4608 2" "2048 2048 4")
   separate_arguments(f UNIX_COMMAND "${row}")
   list(GET f 0 K)
   list(GET f 1 N)
@@ -366,7 +367,101 @@ foreach(row IN ITEMS "2560 8192 1" "2560 16384 1" "2560 6656 2" "2560 13312 2" "
     endif()
   endforeach()
 endforeach()
+# a tp card's qkv||z at one row with K split over Q sub-groups in the unsplit chain's order (GEMV_KSL_ORDER, bitwise):
+# `pgv_dao<Q>a<A>` with the 2D read, the shift dequant and A k-groups ahead; the work-group is 64 x Q (`name:wg`)
+# (and Qwen4-35B-A3B's one-card qkv||z, 768 sub-groups)
+foreach(N 6144 12288)
+  foreach(Q 2 4 8)
+    foreach(A 1 2)
+      set(_n M1_K2048_N${N}_S1)
+      add_ocloc_kernel(pgv_dao${Q}a${A}_${_n} SOURCE ${PGV_GEMV_CL} DEFINES M=1 K=2048 N=${N} S=1 LAYOUT=0
+                       GEMV_BLOCK2D=8 GEMV_DEQ_SHIFT=1 GEMV_KSL=${Q} GEMV_KSL_ORDER=1 GEMV_AHEAD=${A})
+      list(APPEND PGV_TARGETS kernel_pgv_dao${Q}a${A}_${_n})
+    endforeach()
+  endforeach()
+endforeach()
+# `pgvx0_<tag>` / `pgvx1_<tag>`: each model's M = 1 production gemv cell (its defines copied from add_gemv_variant)
+# without and with GEMV_XBCAST (the activations by sub_group_broadcast), for `probe_gemv --variants K N S[:L]`.
+# Row: tag K N S L defines (comma-separated).
+foreach(row IN ITEMS "q4m_qkvz 2048 12288 1 0 GEMV_KSL=2,GEMV_KSL_ORDER=1,GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1"
+                     "q4m_qgkv 2048 9216 2 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=2"
+                     "q4m_out 4096 2048 8 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1"
+                     "q4mtp_qkvz 2048 6144 1 0 GEMV_KSL=4,GEMV_KSL_ORDER=1,GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1"
+                     "q4mtp_qgkv 2048 4608 2 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=2"
+                     "q4mtp_out 2048 2048 4 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=2"
+                     "fn_qkvz 2560 16384 1 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=2"
+                     "fn_qgkv 2560 13312 2 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=2"
+                     "fn_out 6144 2560 8 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=2"
+                     "fntp_qkvz 2560 8192 1 0 GEMV_KSL=4,GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=5"
+                     "fntp_qgkv 2560 6656 2 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=2"
+                     "fntp_out 3072 2560 4 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=2"
+                     "q38_qkvz 5120 16384 1 1 LAYOUT=1"
+                     "q38_qkv 5120 14336 2 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1"
+                     "q38_out 6144 5120 4 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1"
+                     "q38_gu 5120 34816 8 0 GEMV_DEQ_SHIFT=1"
+                     "q38_down 17408 5120 4 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1"
+                     "q38tp_qkvz 5120 8192 1 1 GEMV_KSL=4,GEMV_AHEAD=5"
+                     "q38tp_qkv 5120 7168 2 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1"
+                     "q38tp_gu 5120 17408 8 0 GEMV_DEQ_SHIFT=1"
+                     "q38tp_out 3072 5120 4 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1"
+                     "q38tp_down 8704 5120 4 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1"
+                     "kol_qkv 2560 7168 2 0 LAYOUT=0"
+                     "kol_o 6144 2560 4 0 GEMV_BLOCK2D=8,GEMV_DEQ_SHIFT=1,GEMV_AHEAD=2"
+                     "q38_head 5120 248320 1 1 GEMV_DEQ_SHIFT=1")
+  separate_arguments(f UNIX_COMMAND "${row}")
+  list(GET f 0 tag)
+  list(GET f 1 K)
+  list(GET f 2 N)
+  list(GET f 3 S)
+  list(GET f 4 L)
+  list(GET f 5 d)
+  string(REPLACE "," ";" d "${d}")
+  foreach(X 0 1)
+    add_ocloc_kernel(pgvx${X}_${tag} SOURCE ${PGV_GEMV_CL} DEFINES M=1 K=${K} N=${N} S=${S} LAYOUT=${L} ${d}
+                     GEMV_XBCAST=${X})
+    list(APPEND PGV_TARGETS kernel_pgvx${X}_${tag})
+  endforeach()
+endforeach()
 add_dependencies(probe_gemv ${PGV_TARGETS})
+# `probe_gemv --sm M K N S <kernel>:<wg>:<cols>:<grid y>...`: gemm_sm.cl's int4 builds of a tp card's linears (q4m's,
+# Flash-Next's) at the 8- and 16-row verify, against the first named: `psm_base` the production knobs (magic dequant; the
+# out_proj's in-work-group split without its send), `b2d` the 2D read, `o<Q>` the ordered in-work-group split over Q K
+# sub-groups (SPLITK 2)
+set(PSM_TARGETS "")
+set(PSM_GEMM_SM ${CMAKE_SOURCE_DIR}/src/kernels/gemm_sm.cl)
+foreach(row IN ITEMS "8 2048 6144 1" "8 2048 4608 2" "16 2048 6144 1" "16 2048 4608 2" "8 2560 8192 1" "8 2560 6656 2"
+                     "16 2560 8192 1" "8 2048 12288 1" "8 2048 9216 2" "8 5120 7168 2")
+  separate_arguments(f UNIX_COMMAND "${row}")
+  list(GET f 0 MM)
+  list(GET f 1 K)
+  list(GET f 2 N)
+  list(GET f 3 S)
+  math(EXPR GPS "${K} / 64 / ${S}")
+  set(_n M${MM}_K${K}_N${N}_S${S})
+  set(_d M=${MM} K=${K} N=${N} S=${S} LAYOUT=0 DEQ=1)
+  add_ocloc_kernel(psm_base_${_n} SOURCE ${PSM_GEMM_SM} DEFINES ${_d})
+  add_ocloc_kernel(psm_b2d_${_n} SOURCE ${PSM_GEMM_SM} DEFINES ${_d} BLK2D=1)
+  list(APPEND PSM_TARGETS kernel_psm_base_${_n} kernel_psm_b2d_${_n})
+  foreach(Q 2 4 8)
+    math(EXPR R "${GPS} % ${Q}")
+    if(R EQUAL 0)
+      add_ocloc_kernel(psm_o${Q}_${_n} SOURCE ${PSM_GEMM_SM} DEFINES ${_d} SPLITK=2 WG_KSL=${Q})
+      add_ocloc_kernel(psm_b2do${Q}_${_n} SOURCE ${PSM_GEMM_SM} DEFINES ${_d} SPLITK=2 WG_KSL=${Q} BLK2D=1)
+      list(APPEND PSM_TARGETS kernel_psm_o${Q}_${_n} kernel_psm_b2do${Q}_${_n})
+    endif()
+  endforeach()
+endforeach()
+foreach(row IN ITEMS "8 2048 2048" "8 3072 2560")
+  separate_arguments(f UNIX_COMMAND "${row}")
+  list(GET f 0 MM)
+  list(GET f 1 K)
+  list(GET f 2 N)
+  set(_n M${MM}_K${K}_N${N}_S1)
+  add_ocloc_kernel(psm_base_${_n} SOURCE ${PSM_GEMM_SM} DEFINES M=${MM} K=${K} N=${N} S=1 LAYOUT=0 DEQ=1 SPLITK=1)
+  add_ocloc_kernel(psm_b2d_${_n} SOURCE ${PSM_GEMM_SM} DEFINES M=${MM} K=${K} N=${N} S=1 LAYOUT=0 DEQ=1 SPLITK=1 BLK2D=1)
+  list(APPEND PSM_TARGETS kernel_psm_base_${_n} kernel_psm_b2d_${_n})
+endforeach()
+add_dependencies(probe_gemv ${PSM_TARGETS})
 
 # --- probe_dpas_rate: the per-type DPAS issue rate (2026-09-22) -------------
 # `probe_dpas_rate.cl` is a PROBE
@@ -1234,7 +1329,7 @@ b70_target_kernel_dir(probe_fused_small)
 add_dependencies(probe_fused_small ${PCR_PF_KERNELS})
 add_test(NAME probe_fused_small_cli_test COMMAND python3
   ${CMAKE_CURRENT_SOURCE_DIR}/test_fused_small_cli.py $<TARGET_FILE:probe_fused_small>)
-set_tests_properties(probe_fused_small_cli_test PROPERTIES TIMEOUT 30)
+set_tests_properties(probe_fused_small_cli_test PROPERTIES LABELS host TIMEOUT 30)
 
 # --- probe_prefill_split: a full chunk's int4 linears on l0 and l0-int8, itemised ------
 # Production kernels only (pf_dequant_slab +
@@ -1859,6 +1954,19 @@ if(B70_Q4EXP)
                         b70_qwen4exp_prefill)
   b70_target_kernel_dir(probe_fn_wide_step)
   add_dependencies(probe_fn_wide_step b70-decode)
+endif()
+
+# --- qwen4_dflash_rounds ---
+# Qwen4-35B-A3B's DFlash 2 rounds on one card or tp timed by part (draft, verify, commit), beside the plain step, and
+# the 8-row verify list's launches on the device by kernel. The model and drafter planned and loaded as b70-serve does.
+if(B70_Q4EXP)
+  add_executable(qwen4_dflash_rounds qwen4_dflash_rounds.cc)
+  target_include_directories(qwen4_dflash_rounds PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(qwen4_dflash_rounds PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill b70_dflash_runtime b70_l0
+    b70_server)
+  target_compile_options(qwen4_dflash_rounds PRIVATE -freflection)
+  b70_target_kernel_dir(qwen4_dflash_rounds)
+  add_dependencies(qwen4_dflash_rounds b70-decode)
 endif()
 
 # The PLE table's reads from the drive (--n-gram-location ssd's reader), no GPU: rows/s and a batch's time at a depth.

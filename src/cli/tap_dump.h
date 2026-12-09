@@ -3,8 +3,8 @@
 // layout, tools/oracle/dflash_accept.py): ids, tap.L<id> [rows, hidden] bf16 a drafter tap, greedy (the id after each
 // position; -1 on prompt rows but the last), top_ids / top_logits (the head's top 64, ties to the lower id) and lse
 // (log-sum-exp over the live vocabulary); metadata name, n_prompt, n, tap_from, layers, vocab_used, snapshot, kv. Rows
-// are positions tap_from .. n - 1: the prompt's last kKeep and every generated one. Inkling and Qwen3.8-Flash-Next
-// write it.
+// are positions tap_from .. n - 1: the prompt's last kKeep and every generated one. Inkling, Qwen3.8-Flash-Next and
+// Qwen4-35B-A3B write it.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

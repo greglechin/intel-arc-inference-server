@@ -252,8 +252,8 @@ std::unique_ptr<Q4PfRingState> make_pf_ring(l0::Context& ctx, const loader::Q4De
 // the prefill scratch lent to the expert tier between prefills. The scratch (and the
 // read ahead's buffers) sits idle while a request decodes, so after each prefill the next-ranked missed experts of every
 // layer (the tier's rank: its order past the residents, layers in turn so the count stays even) are copied from their
-// host mirrors into it on a copy-engine list, and once that copy is done - checked before each decode step, never
-// waited for - the table rows point at the copies (lend). Before the next prefill the rows are put back (reclaim,
+// host mirrors into it on a copy-engine list, and as each batch of that copy lands - checked before each decode step,
+// never waited for - the table rows point at its copies (lend). Before the next prefill the rows are put back (reclaim,
 // after any copy still running): the prefill overwrites the scratch and reads those experts from host memory again.
 // A prefill that does not use the read ahead (fewer than kPfRingMinRows ids: the short prompt) overwrites neither its
 // buffers nor `w`: the experts lent there stay (reclaim(false); the regions marked `keep`, placed first so they hold
@@ -279,12 +279,16 @@ struct Q4LendState {
               const ExpertTier& tier, const std::vector<Region>& regions, ze_command_list_handle_t list);
   void fill();      // after a prefill
   void fill_now();  // at load: every copy, waited for, the rows in
-  // before a decode step, when ready(): the next batch appended, or after the last the copied rows in
-  void lend();
+  // before a decode step, when ready(): each landed batch's rows in and the next batch appended. True when the table's
+  // rows changed (rows() to the CPU's copy).
+  bool lend();
+  // the fill's batches waited for until the last has landed, every copied row in (lend()'s end state at once); true
+  // when the table's rows changed
+  bool finish();
   bool ready() const;   // a fill's oldest batch has landed: lend() has work
   // before a prefill: `staged` it may use the read ahead (else the kept regions' experts stay); `walk` its rows (up to
-  // kPfC the tails' and far tails' experts stay, up to kPfCWide the far tails')
-  void reclaim(bool staged, uint32_t walk = kPfC);
+  // kPfC the tails' and far tails' experts stay, up to kPfCWide the far tails'); true when the table's rows changed
+  bool reclaim(bool staged, uint32_t walk = kPfC);
   const std::vector<uint64_t>& rows() const;   // the rows the table holds now
   // Several requests: an idle request's own buffers lent too - add_request places the next-ranked missed experts past
   // every expert already placed (the scratch's, earlier requests') into `regions` and returns the group;
@@ -305,6 +309,7 @@ struct Q4LendState {
     const void* src;
     size_t bytes;
     uint8_t cls;   // the lowest of its expert's blocks' regions: 3 far tails, 2 tails, 1 kept, 0 else
+    size_t row;    // the table entry that points at it once lent
   };
   l0::Context& ctx;
   void* table = nullptr;
@@ -317,7 +322,9 @@ struct Q4LendState {
   uint32_t level_ = 0;      // the table's level (while filling: the level the fill began from)
   bool filling_ = false;
   size_t next_ = 0;         // the running fill's next copy (copies [0, next_) appended)
+  size_t pub_ = 0;          // the running fill's copies [0, pub_) landed: their rows in the table
   uint32_t head_ = 0, inflight_ = 0;   // the oldest batch's slot, the batches on the list
+  std::array<size_t, 2> end_{};        // [slot]: the copy past its batch's last
   uint32_t n_ = 0, k_ = 0, t_ = 0, f_ = 0;
   void append_batch();
   void set_level(uint32_t level);
@@ -331,7 +338,7 @@ struct Q4LendState {
   const ExpertTier* tier_ = nullptr;
   uint32_t first_ = 0, layers_ = 0, E_ = 0;
   size_t gu_ = 0, dn_ = 0;
-  std::vector<uint64_t> cur_;     // the table as written: at[level_] with the lent groups' rows
+  std::vector<uint64_t> cur_;     // the table as written: at[level_], a fill's landed copies, the lent groups' rows
   void write_table();
 };
 // The buffers of a device's prefill that hold nothing between prefills: the read ahead's two buffers and `w` (kept:

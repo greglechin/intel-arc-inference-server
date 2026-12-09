@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "l0/context.h"
+#include "l0/sync_event.h"
 #include "loader/dflash_loader.h"
 #include "runtime/capture.h"
 #include "runtime/dflash/dflash_buffers.h"
@@ -65,16 +66,19 @@ class DFlashDrafter final : public TapDrafter {
   void attach_rows(l0::Context& ctx, const DFlashTarget& target, const std::vector<const l0::Mem*>& controls);
   const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& replay, uint32_t k, float temperature,
                                    uint64_t seed) override;
-  // the draft split over two cards (Qwen3.8-Flash-Next tp): the drafter built on `layers`' card (its weights, ring,
-  // taps and projection there), the selector's codebooks and projection moved to `head`'s card beside the target's
-  // int8 head (`target.head`, read by the rerank); the layers' list over `layers_control`, the head's over
-  // `head_control` (its drafts land there). Once, in place of attach_target. A pair of lists a session: session s's
-  // over its request's Controls `layers_control[s]` / `head_control[s]` (one each without add_turn_sessions).
+  // the draft split over two cards (`--parallel tp`): the drafter built on `layers`' card (its weights, ring,
+  // taps and projection there), the selector's codebooks and projection moved to `head`'s card; the layers' list over
+  // `layers_control`, the head's over `head_control` (its drafts land there). The candidate head is split by the
+  // target's int8 vocabulary halves `halves` (card r's rows [124160 r, + 124160)): each card's 2-bit pass (card 1's
+  // rows copied from the whole copy's second half) and rescore on its half, the two lists merged on the head's card
+  // (DFlashHeadSide). The batched draft (attach_split_rows) rescores on the whole int8 head `target.head` on the head's
+  // card. Once, in place of attach_target. A pair of lists a session: session s's over its request's Controls
+  // `layers_control[s]` / `head_control[s]` (one each without add_turn_sessions).
   void attach_split(l0::Context& layers, l0::Context& head, const DFlashTarget& target,
                     const std::vector<const l0::Mem*>& layers_control, const std::vector<const l0::Mem*>& head_control,
-                    uint32_t max_len);
-  // the split draft: `layers` runs the layers' list on its card, then `head` the head's list on the other - each
-  // waits for its list
+                    uint32_t max_len, std::array<const loader::DeviceWeight*, 2> halves);
+  // the split draft: `layers` submits the layers' list on its card, then `head` the head's list on the other, which
+  // waits on the device for the layers' rows - so `layers` returns at once and `head` waits for both lists
   const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& layers,
                                    const std::function<void(l0::CmdList&)>& head, uint32_t k, float temperature,
                                    uint64_t seed) override;
@@ -105,6 +109,8 @@ class DFlashDrafter final : public TapDrafter {
   }
   l0::CmdList& rows_projection(const std::vector<RowsCommit>& commits) override;
   const CapturedStep* draft_rows_step() const { return seqs_draft_.get(); }
+  // the split draft's head-card rows (probes: its lists built again with timestamps)
+  const DFlashHeadSide& head_side() const { return hs_; }
 
   const model::DFlashDesc& desc() const { return w_.desc; }
   const loader::DFlashWeights& weights() const { return w_; }
@@ -141,9 +147,10 @@ class DFlashDrafter final : public TapDrafter {
   uint64_t key_ = 0;
   CapturedStep project_;
   std::unique_ptr<CapturedStep> draft_;
-  // the split form: the head card's rows and its list
+  // the split form: the head card's rows and its list, the vocabulary halves' two hand-offs (x, then card 0's 16)
   std::vector<std::unique_ptr<l0::Mem>> head_mem_;
   DFlashHeadSide hs_;
+  std::unique_ptr<l0::SyncEvent> x_ready_, c_ready_;
   std::unique_ptr<CapturedStep> head_;
   std::vector<CapturedStep> heads_;   // the further sessions' head lists
   Engine* engine_ = nullptr;

@@ -709,14 +709,17 @@ int main(int argc, char** argv) {
     CHECK_EQ(bd.cache[0], b0.cache[0] >= extra0 ? b0.cache[0] - extra0 : 0);
     CHECK_EQ(bd.cache[1], b0.cache[1] >= extra1 ? b0.cache[1] - extra1 : 0);
     CHECK(bd.f() <= b0.f() + 1e-12);
-    // tp: the drafter split - its layers, ring and buffers on card 0, the int8 head, the selector and the staging on
-    // card 1; the two cards' terms add up to the whole drafter beside the whole head
+    // tp: the drafter split - its layers, ring and buffers on card 0, the int8 head, the selector, the vocabulary
+    // halves' rows and the staging on card 1; the two cards' terms add up to the whole drafter beside the whole head
+    // and card 1's half of the 2-bit copy with its rows
     {
       const Q4Placement tp = Q4Placement::tp2(ours, model::Q4TpEnds::Split);
       const auto pt = rq::tp_plan(ours, tp, L, true, false, false, false, rq::kPfC, &dd, i8);
-      const size_t head = rq::tp_drafter_split_head_bytes(dd, ours.hidden, ours.vocab, L, i8);
+      const size_t head = rq::tp_drafter_split_head_bytes(dd, ours.hidden, ours.vocab, L, i8),
+                   halves = rq::tp_drafter_halves_bytes(dd, ours.hidden, ours.vocab, L, i8);
       CHECK(pt[0].dflash && pt[1].dflash && head > 0);
-      CHECK_EQ(pt[0].drafter + pt[1].drafter, want + rq::tp_drafter_head_bytes(ours));
+      CHECK(halves > size_t(124160 / 16) * (ours.hidden / 64) * 72 * 4);
+      CHECK_EQ(pt[0].drafter + pt[1].drafter, want + rq::tp_drafter_head_bytes(ours) + halves);
       CHECK(pt[0].drafter > pt[1].drafter - rq::tp_drafter_head_bytes(ours));
       std::printf("dflash tp: card 0 %.3f GB (the layers), card 1 %.3f GB (the int8 head %.3f + the head side %.3f + "
                   "the staging)\n", pt[0].drafter / 1e9, pt[1].drafter / 1e9, rq::tp_drafter_head_bytes(ours) / 1e9,
@@ -1317,9 +1320,8 @@ int main(int argc, char** argv) {
       }
       CHECK(refused);
     }
-    // its DFlash 2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2, int8 at load) - one card (replica: one card's plan a
-    // card), pp and tp, 1, 2 and 4 requests (a drafter session a further request): every pass and KV form at 65536 and
-    // the longest auto, the plan carries the drafter (and its sessions) and fits with the tier
+    // Both drafter formats on one card, pp and tp, with 1 to 8 requests. Each prefill backend and KV format
+    // fits at 65536 and the longest context the planner finds, including the drafter's session allocations.
     model::DFlashDesc qd;
     qd.version = 2;
     qd.layers = 5;
@@ -1342,84 +1344,90 @@ int main(int argc, char** argv) {
     qd.theta = 1e7;
     model::check_qwen4_moe_dflash(qd);
     model::check_dflash_target(qd, {m.name, m.layers, m.hidden, m.vocab});
-    const loader::DraftFormat i8 = loader::DraftFormat::Int8;
     size_t df_cases = 0;
-    for (const int mode : {0, 1, 2})   // one card, pp, tp
-      for (const bool pf_int8 : {false, true})
-        for (const bool kv8 : {false, true})
-          for (const uint32_t n : {1u, 2u, 4u, 8u}) {
-            if (n > rq::max_seqs(mode == 0 ? 1 : 2)) continue;   // 4 a card
-            Qwen4ExpDesc d = m;
-            d.pf_int8 = pf_int8;
-            d.kv8 = kv8;
-            d.seqs = n;
-            const bool tp = mode == 2;
-            const auto place = [&](uint32_t L) {
-              return tp          ? Q4Placement::tp2(d, model::Q4TpEnds::Split)
-                     : mode == 0 ? Q4Placement::one(d)
-                                 : Q4Placement::two(d, rq::pp_split(d, L, true, false, true, &qd, i8).split);
-            };
-            const auto budget = [&](const Q4Placement& pl, uint32_t L) {
-              return tp ? rq::tp_expert_budget(d, pl, L, true, false, true, caps, kReserve, rq::kPfC, &qd, i8)
-                        : rq::expert_budget(d, pl, L, true, false, true, caps, kReserve, rq::kPfC, &qd, i8);
-            };
-            uint32_t longest = 65536;
-            for (uint32_t L = 131072; L <= d.trained_max_len; L *= 2) {
-              try {
-                const rq::ExpertBudget b = budget(place(L), L);
-                if (b.cache[0] == 0 || (b.devices == 2 && b.cache[1] == 0)) break;
-              } catch (const std::exception&) {
-                break;
-              }
-              longest = L;
-            }
-            for (const uint32_t L : {65536u, longest}) {
-              const char* mn = mode == 0 ? "one card" : mode == 1 ? "pp" : "tp";
-              const std::string what = std::format("Qwen4-35B-A3B {} request(s), {}, {}, kv {}, DFlash at {}", n, mn,
-                                                   pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", L);
-              try {
-                const Q4Placement pl = place(L);
-                const std::vector<rq::DevicePlan> pd =
-                    tp ? rq::tp_plan(d, pl, L, true, false, false, true, rq::kPfC, &qd, i8)
-                       : rq::plan(d, pl, L, true, false, false, true, rq::kPfC, &qd, i8);
-                CHECK_EQ(pd.size(), size_t(mode == 0 ? 1 : 2));
-                size_t drafter = 0;
-                for (const rq::DevicePlan& p : pd) {
-                  CHECK(!p.mtp);
-                  drafter += p.drafter;
+    for (const loader::DraftFormat format : {loader::DraftFormat::Int8, loader::DraftFormat::Int4G64}) {
+      for (const int mode : {0, 1, 2})   // one card, pp, tp
+        for (const bool pf_int8 : {false, true})
+          for (const bool kv8 : {false, true})
+            for (const uint32_t n : {1u, 2u, 4u, 8u}) {
+              if (n > rq::max_seqs(mode == 0 ? 1 : 2)) continue;   // 4 a card
+              Qwen4ExpDesc d = m;
+              d.pf_int8 = pf_int8;
+              d.kv8 = kv8;
+              d.seqs = n;
+              const bool tp = mode == 2;
+              const auto place = [&](uint32_t L) {
+                return tp          ? Q4Placement::tp2(d, model::Q4TpEnds::Split)
+                       : mode == 0 ? Q4Placement::one(d)
+                                   : Q4Placement::two(d, rq::pp_split(d, L, true, false, true, &qd, format).split);
+              };
+              const auto budget = [&](const Q4Placement& pl, uint32_t L) {
+                return tp ? rq::tp_expert_budget(d, pl, L, true, false, true, caps, kReserve, rq::kPfC, &qd, format)
+                          : rq::expert_budget(d, pl, L, true, false, true, caps, kReserve, rq::kPfC, &qd, format);
+              };
+              uint32_t longest = 65536;
+              for (uint32_t L = 131072; L <= d.trained_max_len; L *= 2) {
+                try {
+                  const rq::ExpertBudget b = budget(place(L), L);
+                  if (b.cache[0] == 0 || (b.devices == 2 && b.cache[1] == 0)) break;
+                } catch (const std::exception&) {
+                  break;
                 }
-                CHECK(drafter >= rq::dflash_plan_bytes(qd, d.hidden, d.vocab, L, i8) +
-                                     (n > 1 ? rq::dflash_seqs_bytes(qd, d.hidden, d.vocab, L, i8, n) : 0));
-                if (n > 1 && !tp)   // one card and pp: a group's shared 16 rows' stage beside every request's 8 rows
-                  for (const rq::DevicePlan& p : pd)
-                    CHECK(p.scratch >= n * rq::scratch_sizes(d, L, rq::kDfRows).total() +
-                                           (n > 4 ? 2 : 1) * rq::scratch_sizes(d, L, rq::kWideRows).total());
-                if (n > 1 && tp)   // tp: a group's row card at 16 rows (past 4 requests two groups) beside every request's
-                  for (const rq::DevicePlan& p : pd)
-                    CHECK(p.scratch >= (n + (n > 4 ? 2 : 1)) *
-                                           rq::scratch_sizes(model::q4_tp_card(d, p.device), L, rq::kWideRows).total());
-                const rq::ExpertBudget b = budget(pl, L);
-                std::vector<rq::DevicePlan> fit;
-                if (tp) {
-                  for (uint32_t r = 0; r < 2; ++r) {
-                    std::vector<rq::DevicePlan> c{pd[r]};
-                    rq::apply_tier(c, model::q4_tp_card(d, r), rq::tp_fill_tier(d, b, r, nullptr));
-                    fit.push_back(c[0]);
+                longest = L;
+              }
+              for (const uint32_t L : {65536u, longest}) {
+                const char* mn = mode == 0 ? "one card" : mode == 1 ? "pp" : "tp";
+                const std::string what =
+                    std::format("Qwen4-35B-A3B {} request(s), {}, {}, kv {}, {} drafter at {}", n, mn,
+                                pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
+                                format == loader::DraftFormat::Int4G64 ? "int4" : "int8", L);
+                try {
+                  const Q4Placement pl = place(L);
+                  const std::vector<rq::DevicePlan> pd =
+                      tp ? rq::tp_plan(d, pl, L, true, false, false, true, rq::kPfC, &qd, format)
+                         : rq::plan(d, pl, L, true, false, false, true, rq::kPfC, &qd, format);
+                  CHECK_EQ(pd.size(), size_t(mode == 0 ? 1 : 2));
+                  size_t drafter = 0;
+                  for (const rq::DevicePlan& p : pd) {
+                    CHECK(!p.mtp);
+                    drafter += p.drafter;
                   }
-                } else {
-                  fit = pd;
-                  rq::apply_tier(fit, d, rq::fill_tier(d, b, nullptr));
+                  CHECK(drafter >= rq::dflash_plan_bytes(qd, d.hidden, d.vocab, L, format) +
+                                       (n > 1 ? rq::dflash_seqs_bytes(qd, d.hidden, d.vocab, L, format, n) : 0));
+                  if (n > 1 && !tp)   // one card and pp: a group's shared 16 rows' stage beside every request's 8 rows
+                    for (const rq::DevicePlan& p : pd)
+                      CHECK(p.scratch >= n * rq::scratch_sizes(d, L, rq::kDfRows).total() +
+                                             (n > 4 ? 2 : 1) * rq::scratch_sizes(d, L, rq::kWideRows).total());
+                  // tp: a group's row card at 16 rows (past 4 requests two groups) beside every request's
+                  if (n > 1 && tp)
+                    for (const rq::DevicePlan& p : pd)
+                      CHECK(p.scratch >=
+                            (n + (n > 4 ? 2 : 1)) *
+                                rq::scratch_sizes(model::q4_tp_card(d, p.device), L, rq::kWideRows).total());
+                  const rq::ExpertBudget b = budget(pl, L);
+                  std::vector<rq::DevicePlan> fit;
+                  if (tp) {
+                    for (uint32_t r = 0; r < 2; ++r) {
+                      std::vector<rq::DevicePlan> c{pd[r]};
+                      rq::apply_tier(c, model::q4_tp_card(d, r), rq::tp_fill_tier(d, b, r, nullptr));
+                      fit.push_back(c[0]);
+                    }
+                  } else {
+                    fit = pd;
+                    rq::apply_tier(fit, d, rq::fill_tier(d, b, nullptr));
+                  }
+                  CHECK(rq::fits(fit, caps, kReserve));
+                  ++df_cases;
+                } catch (const std::exception& e) {
+                  std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
+                  CHECK(false);
                 }
-                CHECK(rq::fits(fit, caps, kReserve));
-                ++df_cases;
-              } catch (const std::exception& e) {
-                std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
-                CHECK(false);
               }
             }
-          }
+    }
     std::printf("Qwen4-35B-A3B with its DFlash 2 drafter: %zu configurations (one card, pp, tp; l0 / l0-int8; kv bf16 / "
-                "int8; 1, 2, 4 and 8 requests; 65536 and the longest auto) planned and fit\n", df_cases);
+                "int8; int8 and int4 drafters; 1, 2, 4 and 8 requests; 65536 and the longest auto) planned and fit\n",
+                df_cases);
     // --- 19. B70_QSA_BF16=1 (Qwen4ExpDesc::idx_bf16: the bf16 indexer, Qwen4-35B-A3B on one card): a key block is
     // 256 B, the plan's kv and a prefix snapshot grow by exactly the keys' bytes; one card x l0 / l0-int8 x kv bf16 /
     // int8 x 1, 2, 4 requests x the MTP head / the DFlash drafter x the vision tower's 1.2 GB off device 0 or not

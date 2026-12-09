@@ -140,6 +140,10 @@ class Qwen4ExpEngine {
   // reset() and the expert tier back to the load's: the prefill scratch's lent experts as the load left them
   // (POST /v1/control/reset, b70-decode's --prefill-length list)
   void reset_to_load();
+  // Waits for the experts copied into the idle prefill scratch after a prompt (the fill: ~4.6 GB a Flash-Next tp card)
+  // and points the table rows at them: the steady decode state at once. A cost measure runs after it - the steps
+  // during the fill read ~4x the host-memory experts (Flash-Next tp 4k: the one-row verify 23.8 ms against 12.0 after).
+  void settle_experts();
   // The host-memory experts' CPU route (--host-experts auto or cpu, where some layer has a host mirror) of the
   // selected request (each request has its own: two in flight hand off at once); null without.
   CpuExperts* cpu_experts() { return q().cpu.get(); }
@@ -177,6 +181,8 @@ class Qwen4ExpEngine {
 
   // bf16 [layers][10240] of the last replay, each layer's row from the device holding it (debug_tap).
   std::vector<uint16_t> read_debug_H();
+  // Qwen4-35B-A3B's DFlash taps, [tap][hidden] from each tap's next layer (debug_tap).
+  std::vector<uint16_t> read_debug_dflash();
   // fp32 [layers][router_n] of the last replay: each MoE layer's router GEMV output before q4_route's bf16 rounding
   // (debug_tap; a MoE model).
   std::vector<float> read_debug_router();
@@ -442,7 +448,8 @@ class Qwen4ExpEngine {
   void read_draft_row_logits_into(float* host, uint32_t m);
   const uint32_t* rows_ids() const { return rows_ids_.data(); }
   void read_rows_logits_into(float* host, uint32_t r0, uint32_t n);
-  // probes: each launch of the runs' list (its label) and its mean us over `replays` verify_rows + commit(0)
+  // probes: each launch of the runs' list (its label) and its mean us over `replays` verify_rows + commit(0), one card
+  // with the head or the drafter (its 8-row runs' list where a run takes more than kMaxDraft drafts)
   std::vector<std::pair<std::string, double>> profile_rows(const std::vector<Run>& runs, uint32_t replays);
   // cli::SlotsEngineT's names for the requests (the engine's sequence slots)
   static constexpr uint32_t kMaxRows = kWideRows;
@@ -454,7 +461,10 @@ class Qwen4ExpEngine {
   l0::Context& context() const { return stage_ctx(0); }
   const uint32_t* verify_ids() const;   // the last device's out_token[0..k]
   // `defer_projection` (the drafter): its projection of the committed rows stays pending and runs at the front of the
-  // next draft_tap's submit (every other call that reads or rewrites the taps or the ring runs it first).
+  // next draft_tap's submit (every other call that reads or rewrites the taps or the ring runs it first), and after a
+  // wide-form list each device's commit list (the accepted rows' ring slots) at the front of its next step's or
+  // verify's submission - pp's device 0's beside the next draft_tap's list - (every other call that reads or writes
+  // the rings runs them first).
   void commit(uint32_t j, uint32_t next_token, bool defer_projection = false)
     pre(next_token < model_.desc.vocab);
   // prompt lookup: draft i's id from outside (every device's cur_token[1 + i]) before verify(k); i up to
@@ -542,6 +552,7 @@ class Qwen4ExpEngine {
   // drafter's ring, 8 rows a replay of its projection list on the last device (the prefill calls it).
   void drafter_project(const void* staging, uint32_t pos, uint32_t n);
   void flush_projection();   // a deferred commit's projection, now (on the last device)
+  void flush_commit();       // a deferred commit's lists, now (on every device)
   Control* hctl() const;
   // Several requests: the selected request's pages up to position `upto` (exclusive) taken from the pool, their table
   // entries written to every device's pool; throws naming `what` when the pool cannot cover them. Nothing with one
@@ -693,10 +704,11 @@ class Qwen4ExpEngine {
   // set by prepare_prefill (b70_qwen4exp_prefill) - releases a prefill list waiting on a hand-off that will
   // not come and waits (bounded) for every prefill list to go idle; reset() calls it.
   std::function<bool()> pf_settle_;
-  // set by prepare_prefill - pf_lend_(true) points the table rows at the experts copied into the idle prefill scratch
-  // once that copy has finished (Q4LendState::lend); pf_lend_(false) says whether some device's copy waits for that.
+  // set by prepare_prefill - pf_lend_(true, wait) points the table rows at the experts copied into the idle prefill
+  // scratch once that copy has finished (Q4LendState::lend; with `wait` after waiting for it); pf_lend_(false, _) says
+  // whether some device's copy waits for that.
   // submit() calls it before each step.
-  std::function<bool(bool apply)> pf_lend_;
+  std::function<bool(bool apply, bool wait)> pf_lend_;
   // set by prepare_prefill - the lent experts back as the load left them (reset_to_load)
   std::function<void()> pf_unlend_;
   // Inside a mid-prompt block hook: the state at the hook's point, save_state's image with the drafter's ring (host;

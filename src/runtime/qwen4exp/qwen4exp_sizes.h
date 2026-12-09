@@ -168,8 +168,12 @@ inline size_t list_at(uint32_t qsa_index) { return size_t(qsa_index) * kM * kLis
 // The residual tap (debug): bf16 [layers][M][10240] on every device (its layers' rows written), then each MoE layer's
 // router GEMV output fp32 [layers][M][router_n] (before q4_route's bf16 rounding; at tap_router_at).
 inline size_t tap_router_at(const model::Qwen4ExpDesc& d) { return size_t(d.layers) * kM * d.hc_n() * 2; }
-inline size_t tap_bytes(const model::Qwen4ExpDesc& d) {
+inline size_t tap_dflash_at(const model::Qwen4ExpDesc& d) {
   return tap_router_at(d) + (d.dense() ? 0 : size_t(d.layers) * kM * d.router_n() * 4);
+}
+inline size_t tap_bytes(const model::Qwen4ExpDesc& d) {
+  // Qwen4-35B-A3B's drafter reads the next layer's attention input.
+  return tap_dflash_at(d) + (d.model_type == "qwen4_moe" ? model::kQwen4MoeDflashTaps.size() * d.hidden * 2 : 0);
 }
 // The injected selection (debug input): host USM [qsa layers][M][kListRow] u32 per device.
 inline size_t injected_bytes(const model::Qwen4ExpDesc& d) { return size_t(d.qsa_before(d.layers)) * kM * kListRow * 4; }
@@ -983,7 +987,8 @@ inline uint32_t tp_rows_cut(uint32_t C) { return C / 2; }
 // head's layer runs at one card's shapes); `link` the crossing. With `dflash` (the drafter in place of the head) the
 // verify rows on both cards as with the head, and the drafter split in `drafter`: card 0 its layers, ring and buffers
 // (dflash_plan_bytes less the head side and the staging), card 1 the full-vocabulary int8 head its rerank reads
-// (tp_drafter_head_bytes), the head side (tp_drafter_split_head_bytes) and the prompt tap staging.
+// (tp_drafter_head_bytes), the head side (tp_drafter_split_head_bytes), the vocabulary halves' rows
+// (tp_drafter_halves_bytes) and the prompt tap staging.
 std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4Placement& p, uint32_t max_len,
                                 bool int8_head, bool mtp, bool debug_tap = false, bool prefill = false,
                                 uint32_t pf_rows = kPfC, const model::DFlashDesc* dflash = nullptr,
@@ -996,6 +1001,10 @@ size_t tp_drafter_split_head_bytes(const model::DFlashDesc& d, uint32_t target_h
                                    uint32_t max_len, loader::DraftFormat f);
 // The drafter's target head under tp on card 1: the whole int8 head (both cards' vocabulary halves, rows and scales).
 size_t tp_drafter_head_bytes(const model::Qwen4ExpDesc& one);
+// The split draft's vocabulary halves on card 1 (dflash::DFlashHeadSide::halves): card 1's rows of the 2-bit candidate
+// copy, its half's logits and tpart, and both halves' top 16 a row.
+size_t tp_drafter_halves_bytes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t head_rows,
+                               uint32_t max_len, loader::DraftFormat f);
 // The routed-expert budget under tp: expert_budget's fields with each card's cache over every layer, expert_bytes a
 // half expert (1,305,600 B), routed_total both cards' halves of every expert (f() their mean), and the reads a card's
 // (read_routed R / 2, read_non_routed its D: the hyper-connections, router, indexer and PLE whole, the rest halved).

@@ -29,9 +29,9 @@ class Q4PleStage {
   Q4PleStage& operator=(const Q4PleStage&) = delete;
   void* rows() const { return mem_.ptr(); }
 
-  // Row m of the next list (position pos + m) will carry toks[m]; toks[0..m] are known: its read starts now, so the
-  // draft steps (or whatever runs before that list) hide it.
-  void ahead(uint32_t pos, const uint32_t* toks, uint32_t m);
+  // Rows m .. m + n - 1 of the next list (position pos + r) will carry toks[r]; toks[0 .. m + n - 1] are known: their
+  // reads start now, as one ticket, so the draft steps (or whatever runs before that list) hide them.
+  void ahead(uint32_t pos, const uint32_t* toks, uint32_t m, uint32_t n = 1);
   // Right before a list of n rows at pos (row m: toks[m]): every row's 16 q rows in the staging (an ahead() read whose
   // ids still match is waited for, the rest read now); the history takes the rows. Throws the reader's I/O error.
   void stage(uint32_t pos, const uint32_t* toks, uint32_t n) {
@@ -65,6 +65,7 @@ class Q4PleStage {
   template <class At>
   std::array<uint64_t, kHeads> ids_at(uint32_t p, uint32_t t0, At at) const;
   void drain();   // every ahead() read collected (its rows written or abandoned)
+  void retire(uint64_t ticket);   // an ahead() ticket collected, once: none of its rows live, finish() no longer waits
 
   l0::Mem mem_;
   loader::Q4PleReader& rd_;

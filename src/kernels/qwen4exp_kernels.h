@@ -127,7 +127,17 @@ inline constexpr const Q4Shapes* kShapeSets[] = {&kFlashNext, &kQwen4Dense, &kQw
 inline constexpr unsigned hc_down_rows(const Q4Shapes& s) { return (s.hc_low + s.hc + 15) / 16 * 16; }
 // UP_KSL: the one-row up-mix's sub-groups over the low rank's 32-k groups - 5 of Flash-Next's 10, 4 of q4m's 8
 inline constexpr unsigned up_mix_ksl(const Q4Shapes& s) { return s.hc_low / 32 % 5 == 0 ? 5 : 4; }
-inline constexpr unsigned up_mix_wg(unsigned M, const Q4Shapes& s) { return M == 1 ? kUpMixWg * up_mix_ksl(s) : kUpMixWg; }
+// up_mix_kr: the verify rows a work-group of the up-mix at M (_KR<kr>_A: every k-group its own sub-groups, the rows'
+// chains side by side, the activations q4_hc_down_i8 _A wrote; grid (hidden / 16, M / kr)), 0: one work-group of
+// kUpMixWg a row. qwen4exp_kernels_test --bench-hc-rows, card 0, the pair down + up-mix against the forms it replaced,
+// bitwise: q4m 8 rows down||inject 24.3 -> 21.0 us, final mixer 20.5 -> 17.1; 16 rows 42.8 -> 35.8, 36.2 -> 30.9;
+// 5..7 rows 1.14-1.20x; Flash-Next 8 rows 34.4 -> 30.4, 34.4 -> 29.5, 6 rows 1.01-1.02x. Four rows a work-group
+// lost (0.90-0.97x at 4 rows), so the 2..4-row lists keep a work-group a row
+inline constexpr unsigned up_mix_kr(unsigned M) { return (M >= 5 && M <= 8) || M == 16 ? 8 : 0; }
+inline constexpr unsigned up_mix_wg(unsigned M, const Q4Shapes& s) {
+  return M == 1 ? kUpMixWg * up_mix_ksl(s) : up_mix_kr(M) ? kUpMixWg * (s.hc_low / 32) : kUpMixWg;
+}
+inline constexpr unsigned up_mix_groups(unsigned M) { return up_mix_kr(M) ? (M + up_mix_kr(M) - 1) / up_mix_kr(M) : M; }
 inline constexpr unsigned up_mix_wg(unsigned M) { return up_mix_wg(M, kFlashNext); }
 static_assert(hc_down_rows(kFlashNext) == kHcDownN && hc_down_rows(kQwen4Moe) == 272 && up_mix_wg(1) == kUpMixWg * 5 &&
               up_mix_wg(1, kQwen4Moe) == kUpMixWg * 4);
@@ -240,13 +250,17 @@ inline std::string hc_combine_norm_variant(unsigned M, HcSrc src, unsigned S, bo
 // "q4_hc_up_mix_M1_I_Q8_B" (a gated residual: 320 + 4 inject rows) | "q4_hc_up_mix_M1_Q8_B" (the final mixer) over the
 // int8 up tiles (`hc8` false: "_B" over bf16 tiles, qwen4exp_kernels_test's comparison form). _B
 // the weights by sub-group block reads, one work-group a row at every M. Grid (hidden / 16, M).
+// At up_mix_kr(M) rows a work-group "_Q8_B_KR8_A" (the int8 form; work-group up_mix_wg, grid (hidden / 16,
+// up_mix_groups(M))).
 inline std::string hc_up_mix_variant(unsigned M, bool inject, bool hc8 = true, const Q4Shapes& sh = kFlashNext) {
-  return "q4_hc_up_mix" + m_(M) + (inject ? "_I" : "") + (hc8 ? "_Q8_B" : "_B") + hc_tag(sh);
+  return "q4_hc_up_mix" + m_(M) + (inject ? "_I" : "") + (hc8 ? "_Q8_B" : "_B") +
+         (hc8 && up_mix_kr(M) ? "_KR" + std::to_string(up_mix_kr(M)) + "_A" : "") + hc_tag(sh);
 }
 // the int8 down||inject GEMV in gemv_bf16's place (its arguments, grid N / 16): "q4_hc_down_i8_M1_N336_KS32".
 // KS: the sub-groups splitting a tile's K (DN_KS; 32, was 16 - another slice and merge order,
-// judged). `act` (_A, the bench's candidate): it writes the up-mix's activations (the 320 SiLUs and
-// the 4 inject values) in place of the raw sums. The kernel bakes K = 4 x hidden: a shape set's carries its _D<hidden>.
+// judged). `act` (_A; the lists' at up_mix_kr's rows): it writes the up-mix's activations (the 320 SiLUs and
+// the 4 inject values) in place of the raw sums, sub-group m row m's. The kernel bakes K = 4 x hidden: a shape set's
+// carries its _D<hidden>.
 inline constexpr unsigned kHcDownI8Ks = 32;
 inline constexpr unsigned hc_down_i8_wg() { return 16 * kHcDownI8Ks; }
 // `mr` (_R<mr>, 0: none): a work-group mr of the M rows, grid (N / 16, M / mr) - bitwise the one-group build.
@@ -254,8 +268,11 @@ inline constexpr unsigned hc_down_i8_wg() { return 16 * kHcDownI8Ks; }
 // work-groups each looping over every row. Two rows a work-group at 4 and 16 rows: the down||inject at 16 rows q4m
 // 31.3 -> 20.7 us, Flash-Next 41.4 -> 26.7, q4d 79.5 -> 48.9 (4 and 8 rows a work-group within 2 % of it on q4m's down,
 // 10-15 % slower on the other two); at 4 rows 8.3 -> 7.8, 10.7 -> 10.4, 18.9 -> 17.6. One row a work-group lost at 4
-// rows (0.8x). Other M keep the one-group build.
-inline constexpr unsigned hc_down_i8_mr(unsigned M) { return M == 16 || M == 4 ? 2 : 0; }
+// rows (0.8x). The 8-row lists (card 0, bitwise): at 8 rows four rows a work-group, q4m down||inject 17.9 -> 11.9 us,
+// its final down 17.8 -> 7.9, Flash-Next 22.4 -> 14.3 (two rows 12.6 / 7.4 / 18.1); at 6 rows two, 10.6 -> 8.2,
+// 10.1 -> 7.3, 14.0 -> 10.9. One row a work-group lost at 5 rows (0.84-0.92x) and at 7 (0.83-1.02x): 5 and 7 rows and
+// the other M keep the one-group build.
+inline constexpr unsigned hc_down_i8_mr(unsigned M) { return M == 16 || M == 4 || M == 6 ? 2 : M == 8 ? 4 : 0; }
 inline std::string hc_down_i8_variant(unsigned M, bool inject, bool act = false, const Q4Shapes& sh = kFlashNext,
                                       unsigned mr = 0) {
   return "q4_hc_down_i8" + m_(M) + "_N" + std::to_string(inject ? hc_down_rows(sh) : sh.hc_low) + "_KS" +
@@ -982,6 +999,8 @@ inline constexpr unsigned kMtpWg = 256;
 inline std::string mtp_variant(unsigned M, bool pf = false, const Q4Shapes& sh = kFlashNext) {
   return "q4_mtp" + m_(M) + "_SINGLE" + (pf ? "_PF" : "") + hc_tag(sh);
 }
+// The DEFERRED builds' column work-groups a head: GDN_COLS 64 (src/kernels/CMakeLists.txt), a work-item a state column
+inline constexpr unsigned kGdnDeferChunks = kGdnHd / 64;
 inline std::string gdn_defer_variant(unsigned M, const Q4Shapes& sh = kFlashNext) {   // + _GK<k>V<v> off 16 / 48, as tp's
   return "gdn_step_defer_M" + std::to_string(M) + gdn_suffix(sh.gdn_k_heads, sh.gdn_v_heads) + "_G1";
 }
@@ -996,7 +1015,20 @@ inline std::string tp_gdn_defer_runs_variant(const Q4Shapes& sh = kFlashNext) {
 }
 static_assert(gdn_pend_layer_bytes(16, kGdnHeads) == 1073152, "src/kernels/CMakeLists.txt's PEND_PAR (_G1)");
 inline std::string pf_ple_verify_variant(const Q4Shapes& sh = kFlashNext) { return pf_ple_variant(kMtpVerifyRows, sh); }   // q4_pf_ple_C4
-inline std::string bf16_m_variant(unsigned M, unsigned K, unsigned N) { return gemv_bf16_variant(M, K, N, gemv_bf16_tiling(N)); }
+// The 16-row lists (kWideRows) bind their bf16 GEMVs as ROWG groups on gemv_bf16.cl's scalar chain (every row bitwise
+// the 16-row build's), G rows a group so a launch holds about 64 work-groups. gemv_bf16_test, card 0, the 16-row build
+// against its groups (us a launch): Qwen4-35B-A3B a||b 12.36 -> 3.90 (2 rows a group), the router 12.35 -> 5.40 (4),
+// the indexer 13.99 -> 8.98 (8), q||k||v 2048 x 9216 155.45 -> 109.25 (8); Flash-Next a||b 14.91 -> 4.48 (2), the router
+// 16.36 -> 10.60 (8), the indexer 16.89 -> 10.88 (8). src/kernels/CMakeLists.txt's add_gemv_bf16_rowg holds the rule too.
+// `_RGS`: ROWG on the scalar chain (kernels::gemv_bf16_variant's `_RG` builds are Qwen3.8's, on the DPAS).
+inline constexpr unsigned bf16_rowg_rows(unsigned N) {
+  const unsigned wgs = N / gemv_bf16_tiling(N).cols;
+  return wgs <= 8 ? 2 : wgs <= 20 ? 4 : 8;
+}
+inline std::string bf16_m_variant(unsigned M, unsigned K, unsigned N) {
+  return M == 16 ? gemv_bf16_variant(bf16_rowg_rows(N), K, N, gemv_bf16_tiling(N)) + "_RGS"
+                 : gemv_bf16_variant(M, K, N, gemv_bf16_tiling(N));
+}
 inline std::string fc_variant(unsigned M, const Q4Shapes& sh = kFlashNext) {   // gemv_bf16_M<M>_K2560_N2560
   return bf16_m_variant(M, sh.hidden, sh.hidden);
 }
@@ -1026,8 +1058,8 @@ inline std::vector<std::string> verify_variants(unsigned M, bool int8_head, bool
       hc_combine_norm_variant(M, HcSrc::Embed, 0, true, sh),
       hc_combine_norm_variant(M, HcSrc::Slices, S, true, sh),
       hc_combine_norm_variant(M, HcSrc::None, 0, true, sh),
-      hc_down_i8_variant(M, true, false, sh, hc_down_i8_mr(M)),
-      hc_down_i8_variant(M, false, false, sh, hc_down_i8_mr(M)),
+      hc_down_i8_variant(M, true, up_mix_kr(M) != 0, sh, hc_down_i8_mr(M)),
+      hc_down_i8_variant(M, false, up_mix_kr(M) != 0, sh, hc_down_i8_mr(M)),
       hc_up_mix_variant(M, true, true, sh),
       hc_up_mix_variant(M, false, true, sh),
       qkvz_m_variant(M, k, sh),
@@ -1127,8 +1159,8 @@ inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool
       hc_combine_norm_variant(M, HcSrc::Embed, 0, true, sh),
       hc_combine_norm_variant(M, HcSrc::Slices, S, true, sh),
       hc_combine_norm_variant(M, HcSrc::None, 0, true, sh),
-      hc_down_i8_variant(M, true, false, sh, hc_down_i8_mr(M)),
-      hc_down_i8_variant(M, false, false, sh, hc_down_i8_mr(M)),
+      hc_down_i8_variant(M, true, up_mix_kr(M) != 0, sh, hc_down_i8_mr(M)),
+      hc_down_i8_variant(M, false, up_mix_kr(M) != 0, sh, hc_down_i8_mr(M)),
       hc_up_mix_variant(M, true, true, sh),
       hc_up_mix_variant(M, false, true, sh),
       qkvz_m_variant(M, k, sh),

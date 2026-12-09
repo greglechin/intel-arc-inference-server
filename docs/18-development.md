@@ -36,14 +36,23 @@ Developer flags:
 |---|---|---|
 | `--bench` | - | time `--tg` generated ids after `--depth` ids of context (or a `--prefill-length N` prompt); prints a markdown row |
 | `--depth D` | `4096` | context before decoding, for `--bench` / `--profile` |
-| `--prefill-length N` | - | `--bench`, exclusive with `--depth`: prefill N ids and print the prefill row too. Qwen3.8-Flash-Next takes a comma list (`2048,8192,32768`): each length on one load, from the loaded state |
+| `--prefill-length N` | - | `--bench`, exclusive with `--depth`: prefill N ids and print the prefill row too. A comma list (`4096,32768`): each length on one load, in that order, from the loaded state; one untimed pass of the first length and its `--tg` ids run before them (a 4k pass timed first in a fresh process reads lower) |
 | `--tg N` | `256` | ids to generate in `--bench` |
 | `--prefill-chunk C` | `2048` | positions per prefill chunk, at most 4096 (Qwen3.8-Flash-Next: at most 16384, the buffers planned for the width) |
 | `--profile`, `--steps N`, `--repeats R` | -, `32`, `1` | per-launch timing of the decode step |
 | `--pipeline-split auto\|N` | `auto` | with `pp`: where the layers are cut |
-| `--dump-taps FILE` | - | Inkling 2 Mini (one card) or Qwen3.8-Flash-Next (one card or `pp`; `--ids` and `--dump-taps` take comma lists there, one output a prompt): write the drafter's tap rows (the prompt's last 2048 positions and each generated one), the head's top 64 logits and their log-sum-exp, for an offline drafter acceptance measurement |
+| `--dump-taps FILE` | - | Inkling 2 Mini (one card), Qwen3.8-Flash-Next or Qwen4-35B-A3B (one card or `pp`; `--ids` and `--dump-taps` take comma lists there, one output a prompt): write the drafter's tap rows (the prompt's last 2048 positions and each generated one), the head's top 64 logits and their log-sum-exp, for an offline drafter acceptance measurement |
 | `--spec-fixed-k` | off | `b70-serve`, MTP and DFlash: draft `--spec-max` ids every round and verify them all, instead of the count the measured round costs pick. The adaptive count follows timings, and verify lists of different widths can round a near tie differently, so two builds can write different text from the same greedy request; with the count fixed both sides of a served A/B write the same text. For A/B ratios only - a served number for the README or the benchmarks comes from a default run, and a change that works by moving the adaptive count's choice does not show under it |
 | `--prefill-chunk N` | the planned width | `b70-serve` with several requests (`--max-num-seqs` above 1, `--parallel replica`): the most prompt ids one request gets in a prefill call and the rows of a prompt pass, a multiple of 64 up to the width the engine planned. For A/Bs of the width, also switched in place (`POST /v1/control/reconfigure`) |
 | `--plan` | off | Inkling 2 Mini: print the memory plan from the checkpoint's headers (both cards' with `--parallel pp` or `tp`; with `--max-len`, `--spec`), then exit |
 
 Environment variables (test switches, tool settings, the Hugging Face cache): [environment-variables.md](environment-variables.md).
+
+## Host tests
+
+Tests labelled `host` need neither a GPU nor `B70_DATA`. They build and run without any device binary: configure with
+`-DB70_DEVICE_KERNELS=OFF` (default `ON`), which skips the ocloc compile and keeps every kernel name declared, then
+`cmake --build build --target host_tests` and `ctest --test-dir build -L host`. The workflow `.github/workflows/host-tests.yml`
+does exactly that on every push to `main` and every pull request, inside the Dockerfile's `toolchain` stage (GCC 16.2,
+CMake, the Intel compute stack), with the toolchain and a ccache directory kept in the GitHub Actions cache. A new test
+that needs no device joins the `B70_HOST_TESTS` list at the end of `tests/CMakeLists.txt`. With `CI` set at configure time (GitHub Actions sets it) a test that finds no Level Zero GPU is reported skipped; without it, as on the box, it fails.

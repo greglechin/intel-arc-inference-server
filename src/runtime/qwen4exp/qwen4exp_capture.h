@@ -117,7 +117,8 @@ struct ListSpec {
   const CpuExperts* cpu = nullptr;
   uint32_t card = 0;
   // WideCommit: the host Controls its launches read - the main model's {pos, n_active} = {the verify's pos, j + 1} and
-  // (the last device) the head's {pos - 1, j + 1}; the engine writes them before each commit.
+  // the verify's wide_cur (the accepted rows' ids, the PLE ring's), and (the last device) the head's {pos - 1, j + 1};
+  // the engine writes them before each commit. The list reads no other Control, so it may ride a later submission.
   void* commit_ctl = nullptr;
   void* commit_hctl = nullptr;
   // Verify or Wide, one card or pp, with the DFlash drafter in place of the MTP head (runtime/tap_drafter.h): after the

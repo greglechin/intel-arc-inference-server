@@ -30,6 +30,21 @@ int main(int argc, char** argv) {
     }
   }
 
+  // On a scratch wider than the chunk, a tail of up to kPrefillTailRows rows runs inside the last chunk; a longer one,
+  // or one with no room, is a chunk of its own.
+  const auto rows = [&](uint32_t n, uint32_t cap, uint32_t room) {
+    std::vector<uint32_t> out;
+    for (const auto& c : ink::prefill_chunks(d, 100, n, cap, room)) out.push_back(c.rows);
+    return out;
+  };
+  CHECK(rows(4097, 2048, 4096) == (std::vector<uint32_t>{2048, 2049}));
+  CHECK(rows(4352, 2048, 4096) == (std::vector<uint32_t>{2048, 2304}));
+  CHECK(rows(4353, 2048, 4096) == (std::vector<uint32_t>{2048, 2048, 257}));
+  CHECK(rows(4097, 2048, 0) == (std::vector<uint32_t>{2048, 2048, 1}));
+  CHECK(rows(4097, 4096, 4096) == (std::vector<uint32_t>{4096, 1}));
+  CHECK(rows(2100, 2048, 2200) == (std::vector<uint32_t>{2100}));
+  CHECK(rows(2201, 2048, 2200) == (std::vector<uint32_t>{2048, 153}));
+
   const auto& weights = checkpoint.layout();
   const auto decode = ink::sizes(d, weights, 8192, true);
   const auto prompt = ink::sizes(d, weights, 8192, true, 2048);

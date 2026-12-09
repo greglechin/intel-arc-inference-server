@@ -268,15 +268,13 @@ void Qwen4ExpEngine::prepare_prefill() {
     for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
       if (r->cpu) r->cpu->set_rows(i, D.lend->rows());
   }
-  pf_lend_ = [this, ps](bool apply) {
+  pf_lend_ = [this, ps](bool apply, bool wait) {
     bool due = false;
     for (uint32_t i = 0; i < ps->dev.size(); ++i)
       if (Q4LendState* L = ps->dev[i]->lend.get()) {
         due = due || L->ready();
         if (!apply) continue;
-        const bool was = L->all_lent();
-        L->lend();
-        if (!was && L->all_lent())
+        if (wait ? L->finish() : L->lend())
           for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
             if (r->cpu) r->cpu->set_rows(i, L->rows());
       }
@@ -464,9 +462,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
   const bool staged = ids.size() >= kPfRingMinRows;
   for (uint32_t i = 0; i < P.dev.size(); ++i)
     if (Q4LendState* L = P.dev[i]->lend.get()) {
-      const uint32_t was = L->level_;
-      L->reclaim(staged, wrows);
-      if (was != L->level_)   // the level's rows changed (the lent requests' rows stay laid over them)
+      if (L->reclaim(staged, wrows))   // the table's rows changed (the lent requests' rows stay laid over them)
         for (const std::unique_ptr<Seq>& r : seqs_)   // every request's CPU copy of the rows
           if (r->cpu) r->cpu->set_rows(i, L->rows());
       P.dev[i]->ring->use_level(L->level_);   // its staged rows over the experts this prompt leaves lent
@@ -1065,9 +1061,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   const bool staged = total >= kPfRingMinRows;
   for (uint32_t i = 0; i < ndev; ++i)
     if (Q4LendState* L = P.dev[i]->lend.get()) {
-      const uint32_t lv = L->level_;
-      L->reclaim(staged, wrows);
-      if (lv != L->level_)
+      if (L->reclaim(staged, wrows))
         for (const std::unique_ptr<Seq>& r : seqs_)
           if (r->cpu) r->cpu->set_rows(i, L->rows());
       P.dev[i]->ring->use_level(L->level_);
