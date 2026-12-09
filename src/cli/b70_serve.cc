@@ -280,7 +280,7 @@ struct Flags {
                  "(needs the RAM cache; entries are read back through it). Off without it.")]]
   std::string prefix_cache_disk;
   [[=Help("auto|N", "the most DIR may hold, GiB, counting every model's files in it (the oldest used go first).\n"
-                    "auto: half of what the filesystem can give it; refused below 1 GiB.")]]
+                    "auto: half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB.")]]
   std::string prefix_cache_disk_gb = "auto";
   [[=Help("", "chat requests: prefill to len - 1 and run the last id as one decode\n"
               "step, so a thinking model's next turn is a prefix cache hit right there (agentic sessions;\n"
@@ -2417,8 +2417,11 @@ int run(int argc, char** argv) {
         throw std::runtime_error(std::format("--prefix-cache-disk: {} has {:.1f} GB free and holds {:.1f} GB of entries; free "
                                              "space there, name another directory, or set --prefix-cache-disk-gb N",
                                              dir, double(free_bytes) / 1e9, double(held) / 1e9));
-      options.prefix_disk.cap_why = std::format("auto: half of the {:.0f} GB the filesystem can give it",
-                                                double(free_bytes + held) / 1e9);
+      options.prefix_disk.cap_why =
+          cap == server::kAutoDiskCapMax
+              ? std::format("auto: {:d} GiB at most, of the {:.0f} GB the filesystem can give it",
+                            server::kAutoDiskCapMax >> 30, double(free_bytes + held) / 1e9)
+              : std::format("auto: half of the {:.0f} GB the filesystem can give it", double(free_bytes + held) / 1e9);
     } else {
       const uint32_t gb = cli::flags::parse_u32("--prefix-cache-disk-gb", f.prefix_cache_disk_gb);
       if (gb == 0) throw std::runtime_error("--prefix-cache-disk-gb 0 would store nothing; drop --prefix-cache-disk to turn the tier off");

@@ -39,7 +39,7 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefill-backend l0\|l0-int8` | `l0` | the prompt pass: bf16, or int8 on the matrix engines (faster; Qwen3.8, Qwen3.8-Flash-Next and Qwen4-35B-A3B). On Qwen3.8 `int8` means every prompt linear, the context (it implies `--kv-cache int8`) and the attention scores in int8: 40-47 % faster prompts; measured against the bf16 pass, the most likely next token differs at 3 of 585 positions and 0 of 12 long exact-copy tool calls changed |
 | `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM, locked against swap when `ulimit -l` covers it; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off |
 | `--prefix-cache-disk DIR` | off | also keep the prefix cache's entries in `DIR`: they outlive their eviction from RAM and a restart, and a long session pushed out of RAM comes back from the disk instead of being read again. Needs the RAM cache (not `--prefix-cache-gb 0`); see [the disk tier](#the-disk-tier) |
-| `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, refused below 1 GiB |
+| `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers (llama.cpp's flag). `-1`: no cap, `0`: no reasoning at all. A request's own `reasoning_budget_tokens` (llama.cpp), `thinking_budget_tokens` (its alias) or `thinking_token_budget` (vLLM) wins; `-1` there means the flag's value |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
@@ -160,7 +160,7 @@ than the RAM tier is cut to the part that fits. The start line names the directo
 it found:
 
 ```
-prefix cache disk: /mnt/kvcache (namespace 3f9c01aa), cap 110.0 GB (auto: half of the 220 GB the filesystem can give it); 412 entries, 38.50 GB found
+prefix cache disk: /mnt/kvcache (namespace 3f9c01aa), cap 68.7 GB (auto: 64 GiB at most, of the 220 GB the filesystem can give it); 412 entries, 38.50 GB found
 ```
 
 A request that read entries from disk logs `prefix: read N entries (X MB) back from disk in Y ms` after its `prefix:`
@@ -169,9 +169,11 @@ line. Without the flag nothing changes: no thread, no file, no check.
 - **Sizing.** An entry is the size it has in RAM: for Qwen3.8-27B with a bf16 cache a 2048-position block is 142.6 MB
   and a snapshot 182.5 MB, and a session keeps a snapshot at every block end, so a 32k-id session takes about 5 GB
   (computed from those sizes). The cap is for the whole directory, so one `DIR` can serve several models and builds:
-  when it is over, the files with the oldest last use go first, down to 90 % of the cap, whichever model wrote them. Give
-  it the space you can spare; `auto` takes half of the filesystem's free space at the start. The RAM tier sets how much
-  of a session comes back at once: size `--prefix-cache-gb` for the longest session you want restored whole.
+  when it is over, the files with the oldest last use go first, down to 90 % of the cap, whichever model wrote them.
+  Give it the space you can spare: `auto` takes half of the filesystem's free space at the start, at most 64 GiB (about
+  24 sessions of a 70,925-id prompt on Qwen4-35B-A3B), so a disk that also holds the models keeps the rest; on a disk of
+  its own, `--prefix-cache-disk-gb N` gives it more. The RAM tier sets how much of a session comes back at once: size
+  `--prefix-cache-gb` for the longest session you want restored whole.
 - **What survives a restart.** Every entry whose file was complete, as long as the model (the snapshot path, so the
   revision, and its files' names, sizes and modification times, so weights exported again into the same directory are
   another model), `--kv-cache`, the drafter, `--prefill-backend`, whether the server runs tensor parallel (`tp`, or

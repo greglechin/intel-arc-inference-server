@@ -217,7 +217,7 @@ uint64_t disk_snapshot_hash(const std::string& snapshot) {
 
 uint64_t auto_disk_cap(uint64_t free_bytes, uint64_t held_bytes) {
   const uint64_t half = (free_bytes + held_bytes) / 2;
-  return half < (uint64_t(1) << 30) ? 0 : half;
+  return half < (uint64_t(1) << 30) ? 0 : std::min(half, kAutoDiskCapMax);
 }
 
 PrefixDisk::PrefixDisk(const DiskConfig& cfg, const DiskIdentity& id) : cfg_(cfg), id_(id), cap_(cfg.cap_bytes) {

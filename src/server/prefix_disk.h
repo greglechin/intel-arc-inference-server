@@ -79,8 +79,11 @@ uint64_t disk_snapshot_hash(const std::string& snapshot);
 // Free bytes on the filesystem holding `dir`, and the bytes `dir` already holds (every namespace).
 uint64_t disk_free_bytes(const std::string& dir);
 uint64_t disk_held_bytes(const std::string& dir);
+// The most `auto` takes, so a model disk that is also the cache disk keeps its space: about 24 sessions of a
+// 70,925-id prompt on Qwen4-35B-A3B (2.8 GB of entries each), twice the RAM tier's largest `auto`.
+constexpr uint64_t kAutoDiskCapMax = uint64_t(64) << 30;
 // The cap `--prefix-cache-disk-gb auto` takes: half of what the filesystem can give the directory (its free space
-// and what the directory already holds), 0 when that is under 1 GiB.
+// and what the directory already holds), at most kAutoDiskCapMax, 0 when that is under 1 GiB.
 uint64_t auto_disk_cap(uint64_t free_bytes, uint64_t held_bytes);
 
 class PrefixDisk {

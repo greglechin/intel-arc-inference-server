@@ -504,14 +504,15 @@ and the plan takes the next best snapshot; a restore needing more than the RAM t
 a shorter one or to a cold prompt. The reads are on the request path; the log line `prefix: read N entries (X MB) back
 from disk in Y ms` follows the `prefix:` line of such a request.
 
-A second thread keeps the whole `DIR` under the cap (`--prefix-cache-disk-gb`): when it is over, it deletes the files
-with the oldest modification time, from every namespace (so an older model's files age out), down to 90 % of the cap.
-A file's modification time is the last use of its entry: a writer touches it when the entry is stored again, matched
-by a plan or restored. A pruned entry is dropped from the tree when the cache next looks. At shutdown the writer
-finishes what is queued, then the memory goes back. Every queued entry is one the RAM tier holds, so that is at most the
-RAM tier: the stores' steady flow queues at most 64 entries and 2 GiB, but the entries a prefill held back until its
-copies landed are queued past those limits (several GB after a long prompt). `POST /v1/control/reset` deletes the
-namespace's files, so the next run is cold, and a reconfigure rescans them.
+A second thread keeps the whole `DIR` under the cap (`--prefix-cache-disk-gb`; `auto` is half of what the filesystem can
+give it, at most 64 GiB): when it is over, it deletes the files with the oldest modification time, from every namespace
+(so an older model's files age out), down to 90 % of the cap. A file's modification time is the last use of its entry: a
+writer touches it when the entry is stored again, matched by a plan or restored. A pruned entry is dropped from the tree
+when the cache next looks. At shutdown the writer finishes what is queued, then the memory goes back. Every queued entry
+is one the RAM tier holds, so that is at most the RAM tier: the stores' steady flow queues at most 64 entries and 2 GiB,
+but the entries a prefill held back until its copies landed are queued past those limits (several GB after a long
+prompt). `POST /v1/control/reset` deletes the namespace's files, so the next run is cold, and a reconfigure rescans
+them.
 
 The server also owns the tokenizer and chat template. Both are host code on the request path: encode once per
 request, detokenise once per token, off the card's critical path and overlapping the next replay. Details are in

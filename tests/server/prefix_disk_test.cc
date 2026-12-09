@@ -733,6 +733,16 @@ void test_snapshot_hash() {
   std::printf("snapshot hash: the same files the same, a weights file written again another OK\n");
 }
 
+// auto: half of what the filesystem can give the directory, at most 64 GiB, off under 1 GiB.
+void test_auto_cap() {
+  const uint64_t gib = uint64_t(1) << 30;
+  CHECK_EQ(server::auto_disk_cap(10 * gib, 0), 5 * gib);
+  CHECK_EQ(server::auto_disk_cap(1000 * gib, 20 * gib), server::kAutoDiskCapMax);
+  CHECK_EQ(server::kAutoDiskCapMax, 64 * gib);
+  CHECK_EQ(server::auto_disk_cap(gib, 0), uint64_t(0));
+  std::printf("auto cap: half the filesystem's space, at most 64 GiB, off under 1 GiB OK\n");
+}
+
 int main() {
   test_restart();
   test_evict_and_promote();
@@ -749,6 +759,7 @@ int main() {
   test_prune_and_read();
   test_dir_lock();
   test_snapshot_hash();
+  test_auto_cap();
   std::printf("prefix_disk_test OK\n");
   return 0;
 }
