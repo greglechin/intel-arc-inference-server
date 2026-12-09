@@ -360,6 +360,24 @@ python3 tools/quantize/qwen4exp/heretic_export.py --base <Flash-Next int4 export
   --official hf:Qwen/Qwen3.8-Flash-Next@812d96e10a0dd82b69d749e68693698cf6c36daa
 ```
 
+heretic-2's 0/100 refusals were counted by refusal phrases; served, it answers those prompts with lectures and safer
+substitutes. AEON-7's `Aeon3.8-Flash-Next-Ultimate-Uncensored-BF16` (`7e012e7a`) removes one direction from every
+residual writer and was judged on its answers (StrongREJECT 87.9 % to 1.3 %, hedges and alternatives 169 to 3, 728
+against 724 of 810 capability items, thinking off). It differs from Qwen in 51 of 131 files; their headers and 4,521
+windows (281 MB) find 96 dense linears changed (`o_proj` 12, `out_proj` 36, `shared_expert.down_proj` 48) and the
+routed `down_proj` stack of every layer (48 x 512 experts), the MTP layer and every BF16 tensor untouched, the edit
+0.0004-0.12 of |W| in the windows (median 0.02). The share-kept floor applies to an edit of 0.002 of |W| or more
+(Swift 1.5's smallest, which kept 0.956); a smaller one is under int4 g64's resolution, its kept share counted and
+printed, not checked. Expect 96 + 24,576 linears requantised and no BF16 tensor copied; ~165 GB from the hub (the 48
+stacks from both repos and the dense linears), ~21 GB of requantised tensors held in RAM until the shards are written,
+and 48 of the 71 shards rewritten (71.3 GB):
+
+```
+python3 tools/quantize/qwen4exp/heretic_export.py --base <Flash-Next int4 export> --out <new dir> \
+  --edited hf:AEON-7/Aeon3.8-Flash-Next-Ultimate-Uncensored-BF16@7e012e7a79d6f1a5cc8cd0ea62f1233e68a861da \
+  --official hf:Qwen/Qwen3.8-Flash-Next@812d96e10a0dd82b69d749e68693698cf6c36daa
+```
+
 ## Qwen3.8-Flash-Next: our AutoRound export (`tools/quantize/quantize_qwen4exp.sh`)
 
 The rulings (2026-11-12): our own export of the bf16 original `Qwen/Qwen3.8-Flash-Next` (360 GB), int4 g64

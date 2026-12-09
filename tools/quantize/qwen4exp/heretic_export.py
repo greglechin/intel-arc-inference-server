@@ -112,6 +112,9 @@ QZ = 0x77777777
 BASE_ERR_MAX = 0.3   # |dequant(base) - official| / |official|: 0.10-0.17 on the real exports, ~1.4 for another model
 EDIT_MAX = 1.0       # |edited - official| / |official|: 0.002-0.37 for the real edits, 1.29-1.62 for another weight
 KEPT_MIN = 0.9       # share of the edit the requantised linear must carry: 0.956-1.001 measured, 0.87 in the dead zone
+EDIT_RESOLVED = 0.002   # KEPT_MIN applies to an edit of at least this share of |W| (Swift 1.5's smallest, kept 0.956):
+                        # a smaller one is under int4 g64's resolution, its kept share counted, not checked
+                        # (AEON-7's Flash-Next edit measures 0.0004-0.12 of |W| in sampled windows)
 HF_REV = re.compile(r"^hf:([^@]+)@([0-9a-f]{40})$")
 
 
@@ -451,7 +454,7 @@ def carry(base, wm, p, we, wo, sources, at, new):
     q, s, fresh = requantise(we, s_base)
     deq = dequant(q, s)
     kept = ((deq - deq_base) * delta).sum().item() / (delta * delta).sum().item()
-    if kept < KEPT_MIN:
+    if kept < KEPT_MIN and edit >= EDIT_RESOLVED:
         raise SystemExit(f"{p}: the requantised linear keeps {kept:.3f} of the edit (at least {KEPT_MIN})")
     qweight, scales = pack(q), s.to(torch.float16).t().contiguous()
     new.setdefault(wm[p + ".qweight"], {})[p + ".qweight"] = qweight
@@ -646,6 +649,10 @@ def main(argv=None):
     for kind, counts in families.items():
         for fam, count in counts.items():
             print(f"  {kind} {count:3d} x {fam}")
+    small_edits = [r["edit_kept"] for r in records + routed if r["edit_over_weight"] < EDIT_RESOLVED]
+    if small_edits:
+        print(f"  {len(small_edits)} of the {len(records) + len(routed)} requantised linears have an edit under "
+              f"{EDIT_RESOLVED} of |W|: kept {min(small_edits):.3f}-{max(small_edits):.3f}, not checked", flush=True)
 
     # Tokenizer, chat template and sampling defaults stay the base's: the edit's copies are compared and recorded only.
     small = {}
@@ -685,7 +692,7 @@ def main(argv=None):
                    "base_index_sha256": sha256_file(os.path.join(a.base, "model.safetensors.index.json")),
                    "base_config_sha256": sha256_file(os.path.join(a.base, "config.json"))},
         "model": MODELS[model], "linears": len(prefixes), "edited_linears": len(records), "bf16_tensors": len(bf16),
-        "copied_bf16_tensors": len(copied),
+        "copied_bf16_tensors": len(copied), "edits_under_resolution": len(small_edits),
         "compared": f"{TENSOR_WINDOWS} windows of {WINDOW} bytes a tensor, read in full where one differs"
         if sampled_dense else "in full", "families": families, "small_files": small, "files_rewritten": files,
         "files_linked": links,

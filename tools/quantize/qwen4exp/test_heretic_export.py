@@ -211,6 +211,31 @@ def test_build():
         shutil.rmtree(root)
 
 
+def test_kept_floor():
+    """The kept-share floor refuses an edit of EDIT_RESOLVED of |W| or more that the requantised linear loses; a
+    smaller edit is requantised and counted (with the floor above anything reachable, so it decides alone)."""
+    root = tempfile.mkdtemp(prefix="heretic_export_")
+    floor = HE.KEPT_MIN
+    try:
+        w, official, _ = make_world(root)
+        HE.KEPT_MIN = 2.0
+        refused(w, "of the edit (at least 2.0)")
+        n = NAMES[0] + ".weight"
+        wo = official[n].float()
+        d = torch.zeros_like(wo)
+        d[0, :64] = wo.norm() * 0.001 / 8   # one group of one row: 0.001 of |W|
+        tiny = os.path.join(root, "tiny")
+        os.makedirs(tiny)
+        save_file({**official, n: (wo + d).to(torch.bfloat16)}, os.path.join(tiny, "model.safetensors"))
+        run(w, edited=tiny)
+        prov = json.load(open(os.path.join(w["out"], "heretic_export.json")))
+        (rec,) = prov["tensors"]
+        assert 0 < rec["edit_over_weight"] < HE.EDIT_RESOLVED and prov["edits_under_resolution"] == 1, rec
+    finally:
+        HE.KEPT_MIN = floor
+        shutil.rmtree(root)
+
+
 def test_hf_source():
     root = tempfile.mkdtemp(prefix="heretic_export_")
     try:
