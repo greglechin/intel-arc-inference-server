@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
   qwen4exp_rig::open(rig, 2);
   model::Qwen4ExpDesc dd = loader::qwen4exp_checkpoint_desc(snap, 0);
   const model::Q4Placement pl = model::Q4Placement::tp2(dd, model::Q4TpEnds::Split);
-  const std::array<size_t, runtime::kPpDevices> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
+  const std::array<size_t, model::kQ4TpCards> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
   const std::vector<uint32_t> prof = loader::load_q4_profile(snap, dd);
   struct Tier {
     uint32_t seqs;

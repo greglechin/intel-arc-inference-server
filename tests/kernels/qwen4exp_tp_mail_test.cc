@@ -1,0 +1,530 @@
+// The tp MoE crossing of the wide-form verify lists (M 5..8, 16) as one launch: q4_moe_finish_mail (the card's combine
+// stored straight into the peer's box, tp_mail.h) BITWISE the four launches it replaces - q4_moe_finish_part, tp_send,
+// tp_sum, q4_moe_finish_sum - on two cards, each its own random slot partials and route weights. Per shape set and M:
+// both paths run on both cards; each card's y equal between the paths, the two cards' y equal, the boxes empty again
+// and the state words clear after two calls of the new one.
+// The decode and verify lists' form (M 1..4, the per-row binary's q4_moe_finish_mail over the down's slot-major
+// slots): each of its rows bitwise the wide form's at M 5 on the same partials (one arithmetic at every row count).
+// `--bench` (M 8): a list of 40 crossings a card (the verify's layers; the boxes alternate as the mixer crossing
+// between two MoE layers would allow), the four-launch path against the one, interleaved after a warm-up pair:
+// microseconds a crossing (both cards' lists submitted together, wall time to both fences).
+// The HC tail (q4_moe_union.cl HC_TAIL, _HCT): q4_moe_finish_mail with the next gated residual's combine and norm in its
+// launch BITWISE the mailbox launch + q4_hc_combine_norm _Y on each card (H and xn, M 5, 8, 16; the boxes empty, the
+// state clear); `--bench` also times the two against the one at M 8 and 16 (40 a list, as above).
+// Needs two B70s with peer access; exit 77 otherwise.
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "kernels/kernels.h"
+#include "kernels/qwen4exp_kernels.h"
+#include "l0/cmdlist.h"
+#include "l0/context.h"
+#include "l0/fence.h"
+#include "l0/kernel.h"
+#include "l0/memory.h"
+#include "l0/module.h"
+#include "l0/queue.h"
+#include "runtime/tp_protocol.h"
+
+namespace {
+namespace qk = kernels::qwen4exp;
+namespace tp = runtime::tp;
+constexpr uint32_t kSpin = 1u << 22, kRw = 32, kRwW = 16, kRwSg = 26, kRows = 16, kLayers = 40;
+
+int failures = 0;
+void report(const std::string& what, bool ok) {
+  std::printf("  %s%s\n", ok ? "" : "FAIL ", what.c_str());
+  if (!ok) ++failures;
+}
+
+struct Card {
+  l0::Context& ctx;
+  uint32_t rank;
+  l0::Queue q{ctx};
+  l0::Fence f{q};
+  l0::CmdList imm = l0::CmdList::immediate(ctx);
+  std::vector<std::unique_ptr<l0::Module>> mods;
+  std::vector<std::unique_ptr<l0::Kernel>> ks;
+  Card(l0::Context& c, uint32_t r) : ctx(c), rank(r) {}
+  l0::Mem zeros(size_t bytes, l0::MemKind kind = l0::MemKind::Device) {
+    l0::Mem m(ctx, kind, bytes, 4096);
+    if (kind == l0::MemKind::Shared)
+      std::memset(m.ptr(), 0, bytes);
+    else
+      imm.fill(m.ptr(), 0u, bytes);
+    return m;
+  }
+  template <class T>
+  l0::Mem up(const std::vector<T>& v) {
+    l0::Mem m(ctx, l0::MemKind::Device, v.size() * sizeof(T), 4096);
+    imm.copy(m.ptr(), v.data(), v.size() * sizeof(T));
+    return m;
+  }
+  template <class T>
+  std::vector<T> read(const l0::Mem& m) {
+    std::vector<T> v(m.size() / sizeof(T));
+    imm.copy(v.data(), m.ptr(), m.size());
+    return v;
+  }
+  l0::Kernel& kernel(const std::string& variant, const char* name, uint32_t wg) {
+    mods.push_back(std::make_unique<l0::Module>(ctx, kernels::path(variant)));
+    ks.push_back(std::make_unique<l0::Kernel>(*mods.back(), name));
+    ks.back()->group_size(wg);
+    return *ks.back();
+  }
+};
+
+// one card's buffers at shape `sh`, M rows
+struct Bufs {
+  l0::Mem part, route, sums, land, sctr, fctr, box, state, y_old, y_new;
+  Bufs(Card& c, const qk::Q4Shapes& sh, uint32_t M, std::mt19937& rng)
+      : part(c.up(rand_part(sh, M, rng))),
+        route(c.up(rand_route(sh, M))),
+        sums(c.zeros(size_t(M) * 2 * sh.hidden * 4)),
+        land(c.zeros(layout(sh).total_bytes())),
+        sctr(c.zeros(layout(sh).counter_bytes())),
+        fctr(c.zeros(layout(sh).counter_bytes())),
+        box(c.zeros(size_t(2) * kRows * 2 * sh.hidden * 4)),
+        state(c.zeros(tp::kStateWords * 4, l0::MemKind::Shared)),
+        y_old(c.zeros(size_t(M) * sh.hidden * 2)),
+        y_new(c.zeros(size_t(M) * sh.hidden * 2)) {}
+  static tp::Layout layout(const qk::Q4Shapes& sh) {
+    return tp::Layout{2 * sh.hidden, 1, qk::tp_wide_moe_fold_g(sh), kRows};
+  }
+  static std::vector<float> rand_part(const qk::Q4Shapes& sh, uint32_t M, std::mt19937& rng) {
+    std::normal_distribution<float> n(0.f, 0.05f);
+    std::vector<float> v(size_t(M) * (sh.top_k + 1) * sh.hidden);
+    for (float& x : v) x = n(rng);
+    return v;
+  }
+  // the same on both cards (both route on the same bits)
+  static std::vector<uint32_t> rand_route(const qk::Q4Shapes& sh, uint32_t M) {
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> u(0.01f, 0.3f);
+    std::vector<uint32_t> v(size_t(M) * kRw, 0u);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t k = 0; k < sh.top_k; ++k) {
+        const float w = u(rng);
+        std::memcpy(&v[m * kRw + kRwW + k], &w, 4);
+      }
+      const float g = u(rng) * 3.f;
+      std::memcpy(&v[m * kRw + kRwSg], &g, 4);
+    }
+    return v;
+  }
+};
+
+struct Paths {
+  l0::Kernel *part, *send, *sum, *fin, *mail;
+};
+
+Paths kernels_for(Card& c, const qk::Q4Shapes& sh, uint32_t M) {
+  const std::string mv = qk::tp_wide_moe_variant(M, false, false, sh);
+  const std::string xv = qk::tp_wide_moe_cross_variant(c.rank, M, sh);
+  return {&c.kernel(mv, "q4_moe_finish_part", qk::kWideMoeFinishWg), &c.kernel(xv, "tp_send", qk::kTpWg),
+          &c.kernel(xv, "tp_sum", qk::kTpWg), &c.kernel(mv, "q4_moe_finish_sum", qk::kWideMoeFinishWg),
+          &c.kernel(mv, "q4_moe_finish_mail", qk::kWideMoeFinishWg)};
+}
+
+// the four launches, appended to `l`
+void old_path(l0::CmdList& l, const Paths& p, const qk::Q4Shapes& sh, uint32_t M, Bufs& me, Bufs& peer) {
+  p.part->arg_ptr(0, me.route.ptr());
+  p.part->arg_ptr(1, me.part.ptr());
+  p.part->arg_ptr(2, me.sums.ptr());
+  l.launch(*p.part, sh.hidden / qk::kWideMoeFinishWg, M);
+  p.send->arg_ptr(0, me.sums.ptr());
+  p.send->arg_ptr(1, peer.land.ptr());
+  p.send->arg_ptr(2, me.sctr.ptr());
+  p.send->arg_ptr(3, me.sums.ptr());
+  l.launch(*p.send, qk::tp_wide_moe_fold_g(sh), M);
+  p.sum->arg_ptr(0, me.sums.ptr());
+  p.sum->arg_ptr(1, me.land.ptr());
+  p.sum->arg_ptr(2, me.sums.ptr());
+  p.sum->arg_ptr(3, me.fctr.ptr());
+  p.sum->arg_ptr(4, me.state.ptr());
+  p.sum->arg<uint32_t>(5, kSpin);
+  l.launch(*p.sum, qk::tp_wide_moe_fold_g(sh), M);
+  p.fin->arg_ptr(0, me.route.ptr());
+  p.fin->arg_ptr(1, me.sums.ptr());
+  p.fin->arg_ptr(2, me.y_old.ptr());
+  l.launch(*p.fin, sh.hidden / qk::kWideMoeFinishWg, M);
+}
+
+// the one launch into box half `half`
+void new_path(l0::CmdList& l, const Paths& p, const qk::Q4Shapes& sh, uint32_t M, Bufs& me, Bufs& peer, uint32_t rank,
+              uint32_t half) {
+  const size_t off = size_t(half) * kRows * 2 * sh.hidden * 4;
+  p.mail->arg_ptr(0, me.route.ptr());
+  p.mail->arg_ptr(1, me.part.ptr());
+  p.mail->arg_ptr(2, static_cast<uint8_t*>(peer.box.ptr()) + off);
+  p.mail->arg_ptr(3, static_cast<uint8_t*>(me.box.ptr()) + off);
+  p.mail->arg_ptr(4, me.state.ptr());
+  p.mail->arg<uint32_t>(5, kSpin);
+  p.mail->arg<uint32_t>(6, rank);
+  p.mail->arg_ptr(7, me.y_new.ptr());
+  l.launch(*p.mail, sh.hidden / qk::kWideMoeFinishWg, M);
+}
+
+bool run_both(Card* c[2], l0::CmdList* l[2]) {
+  for (int r = 0; r < 2; ++r) c[r]->q.execute(*l[r], &c[r]->f);
+  bool ok = true;
+  for (int r = 0; r < 2; ++r) ok &= c[r]->f.wait_for(uint64_t(30) * 1000000000ull);
+  return ok;
+}
+
+void check(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
+  if (!std::ifstream(kernels::path(qk::tp_wide_moe_variant(M, false, false, sh))).good()) {
+    std::printf("%s M %u: not built, skipped\n", sh.name, M);
+    return;
+  }
+  std::printf("%s M %u\n", sh.name, M);
+  std::mt19937 rng(1234 + M);
+  std::unique_ptr<Bufs> b[2] = {std::make_unique<Bufs>(*c[0], sh, M, rng), std::make_unique<Bufs>(*c[1], sh, M, rng)};
+  Paths p[2] = {kernels_for(*c[0], sh, M), kernels_for(*c[1], sh, M)};
+  l0::CmdList lo[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  l0::CmdList ln[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  for (uint32_t r = 0; r < 2; ++r) {
+    old_path(lo[r], p[r], sh, M, *b[r], *b[1 - r]);
+    lo[r].close();
+    new_path(ln[r], p[r], sh, M, *b[r], *b[1 - r], r, 0);
+    ln[r].close();
+  }
+  l0::CmdList* lop[2] = {&lo[0], &lo[1]};
+  l0::CmdList* lnp[2] = {&ln[0], &ln[1]};
+  report("the four-launch path finished", run_both(c, lop));
+  for (int call = 1; call <= 2; ++call) {
+    report("the mailbox call " + std::to_string(call) + " finished", run_both(c, lnp));
+    std::vector<uint16_t> yo[2], yn[2];
+    for (uint32_t r = 0; r < 2; ++r) {
+      yo[r] = c[r]->read<uint16_t>(b[r]->y_old);
+      yn[r] = c[r]->read<uint16_t>(b[r]->y_new);
+      const std::vector<uint32_t> box = c[r]->read<uint32_t>(b[r]->box);
+      const uint32_t* st = b[r]->state.as<uint32_t>();
+      report("card " + std::to_string(r) + ": y bitwise the four launches'", yo[r] == yn[r]);
+      report("card " + std::to_string(r) + ": the box empty after the call",
+             std::all_of(box.begin(), box.end(), [](uint32_t w) { return w == 0u; }));
+      report("card " + std::to_string(r) + ": state clear (status " + std::to_string(st[tp::kStatus]) + ")",
+             st[tp::kStatus] == 0u);
+    }
+    report("the two cards' y equal", yn[0] == yn[1]);
+  }
+}
+
+// The HC tail's per-card state: H, the inject weights, the norm weights, xn, a Control with n_active M.
+struct Tail {
+  l0::Mem H, inj, w, xn, ctrl;
+  Tail(Card& c, const qk::Q4Shapes& sh, uint32_t M, uint32_t seed)
+      : H(c.up(rand_bf16(size_t(M) * sh.hc_n(), seed))),
+        inj(c.up(bf16_vals(size_t(M) * 4, 0.25f, 2.f, seed + 1))),
+        w(c.up(bf16_vals(sh.hc_n(), 0.5f, 1.5f, seed + 2))),
+        xn(c.zeros(size_t(M) * sh.hc_n() * 2)),
+        ctrl(c.zeros(256, l0::MemKind::Shared)) {
+    ctrl.as<uint32_t>()[1] = M;   // CTRL_NACT
+  }
+  static std::vector<float> bf16_vals(size_t n, float lo, float hi, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> u(lo, hi);
+    std::vector<float> v(n);
+    for (float& x : v) {
+      uint32_t b;
+      const float f = u(rng);
+      std::memcpy(&b, &f, 4);
+      b &= 0xFFFF0000u;
+      std::memcpy(&x, &b, 4);
+    }
+    return v;
+  }
+  static std::vector<uint16_t> rand_bf16(size_t n, uint32_t seed) {
+    std::vector<uint16_t> v(n);
+    const std::vector<float> f = bf16_vals(n, -2.f, 2.f, seed);
+    for (size_t i = 0; i < n; ++i) {
+      uint32_t b;
+      std::memcpy(&b, &f[i], 4);
+      v[i] = uint16_t(b >> 16);
+    }
+    return v;
+  }
+};
+
+// the mailbox launch + the combine into `la`, the _HCT launch into `lb`
+void tail_paths(l0::CmdList& la, l0::CmdList& lb, const qk::Q4Shapes& sh, uint32_t M, Bufs& me, Bufs& peer,
+                Tail& ta, Tail& tb, uint32_t rank, uint32_t half, const Paths& p, l0::Kernel& comb, l0::Kernel& tail) {
+  new_path(la, p, sh, M, me, peer, rank, half);
+  comb.arg_ptr(0, ta.ctrl.ptr());
+  comb.arg_ptr(1, ta.H.ptr());
+  comb.arg_ptr(2, me.y_new.ptr());
+  comb.arg_ptr(3, ta.inj.ptr());
+  comb.arg_ptr(4, ta.w.ptr());
+  comb.arg_ptr(5, ta.xn.ptr());
+  la.launch(comb, sh.hc, M);
+  const size_t off = size_t(half) * kRows * 2 * sh.hidden * 4;
+  tail.arg_ptr(0, me.route.ptr());
+  tail.arg_ptr(1, me.part.ptr());
+  tail.arg_ptr(2, static_cast<uint8_t*>(peer.box.ptr()) + off);
+  tail.arg_ptr(3, static_cast<uint8_t*>(me.box.ptr()) + off);
+  tail.arg_ptr(4, me.state.ptr());
+  tail.arg<uint32_t>(5, kSpin);
+  tail.arg<uint32_t>(6, rank);
+  tail.arg_ptr(7, tb.ctrl.ptr());
+  tail.arg_ptr(8, tb.H.ptr());
+  tail.arg_ptr(9, tb.inj.ptr());
+  tail.arg_ptr(10, tb.w.ptr());
+  tail.arg_ptr(11, tb.xn.ptr());
+  lb.launch(tail, 1, M);
+}
+
+void check_tail(Card* c[2], const qk::Q4Shapes& sh, uint32_t M, bool timed) {
+  const std::string tv = qk::tp_wide_moe_tail_variant(M, sh), cv = qk::hc_combine_norm_variant(M, qk::HcSrc::Y, 0, true, sh);
+  if (!std::ifstream(kernels::path(tv)).good() || !std::ifstream(kernels::path(cv)).good()) {
+    std::printf("%s HC tail M %u: not built, skipped\n", sh.name, M);
+    return;
+  }
+  std::printf("%s HC tail M %u\n", sh.name, M);
+  std::mt19937 rng(4321 + M);
+  std::unique_ptr<Bufs> b[2] = {std::make_unique<Bufs>(*c[0], sh, M, rng), std::make_unique<Bufs>(*c[1], sh, M, rng)};
+  std::unique_ptr<Tail> ta[2], tb[2];
+  Paths p[2] = {kernels_for(*c[0], sh, M), kernels_for(*c[1], sh, M)};
+  l0::Kernel* comb[2];
+  l0::Kernel* tail[2];
+  const uint32_t n = timed ? kLayers : 1;
+  l0::CmdList la[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  l0::CmdList lb[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  for (uint32_t r = 0; r < 2; ++r) {
+    ta[r] = std::make_unique<Tail>(*c[r], sh, M, 50 + r);
+    tb[r] = std::make_unique<Tail>(*c[r], sh, M, 50 + r);
+    comb[r] = &c[r]->kernel(cv, "q4_hc_combine_norm", qk::kHcWg);
+    tail[r] = &c[r]->kernel(tv, "q4_moe_finish_mail", qk::kHcTailWg);
+    for (uint32_t i = 0; i < n; ++i)
+      tail_paths(la[r], lb[r], sh, M, *b[r], *b[1 - r], *ta[r], *tb[r], r, i & 1u, p[r], *comb[r], *tail[r]);
+    la[r].close();
+    lb[r].close();
+  }
+  l0::CmdList* lap[2] = {&la[0], &la[1]};
+  l0::CmdList* lbp[2] = {&lb[0], &lb[1]};
+  if (!timed) {
+    report("the mailbox + combine finished", run_both(c, lap));
+    report("the HC tail finished", run_both(c, lbp));
+    for (uint32_t r = 0; r < 2; ++r) {
+      const std::vector<uint32_t> box = c[r]->read<uint32_t>(b[r]->box);
+      report("card " + std::to_string(r) + ": H bitwise the mailbox + combine's",
+             c[r]->read<uint16_t>(ta[r]->H) == c[r]->read<uint16_t>(tb[r]->H));
+      report("card " + std::to_string(r) + ": xn bitwise the mailbox + combine's",
+             c[r]->read<uint16_t>(ta[r]->xn) == c[r]->read<uint16_t>(tb[r]->xn));
+      report("card " + std::to_string(r) + ": the box empty after the call",
+             std::all_of(box.begin(), box.end(), [](uint32_t w) { return w == 0u; }));
+      report("card " + std::to_string(r) + ": state clear", b[r]->state.as<uint32_t>()[tp::kStatus] == 0u);
+    }
+    return;
+  }
+  const auto time = [&](l0::CmdList* l[2]) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!run_both(c, l)) ++failures;
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kLayers;
+  };
+  for (int w = 0; w < 4; ++w) {
+    time(lap);
+    time(lbp);
+  }
+  std::vector<double> t1, t2;
+  for (int i = 0; i < 30; ++i) {
+    t1.push_back(time(lap));
+    t2.push_back(time(lbp));
+  }
+  std::sort(t1.begin(), t1.end());
+  std::sort(t2.begin(), t2.end());
+  std::printf("BENCH %s M %u: a block (%u in a list, both cards) mailbox + combine %.2f us, the HC tail %.2f us (x%.3f); "
+              "medians of 30 interleaved; state %u / %u\n",
+              sh.name, M, kLayers, t1[15], t2[15], t2[15] / t1[15], b[0]->state.as<uint32_t>()[tp::kStatus],
+              b[1]->state.as<uint32_t>()[tp::kStatus]);
+  if (b[0]->state.as<uint32_t>()[tp::kStatus] || b[1]->state.as<uint32_t>()[tp::kStatus]) ++failures;
+}
+
+// q4_moe_finish_mail of the M-row lists (M 1..4) against the wide M 5 one: the same partials, slot-major for the former
+void narrow(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
+  const std::string nv = qk::tp_moe_mail_variant(false, M, false, false, sh);
+  if (!std::ifstream(kernels::path(nv)).good() ||
+      !std::ifstream(kernels::path(qk::tp_wide_moe_variant(5, false, false, sh))).good()) {
+    std::printf("%s narrow M %u: not built, skipped\n", sh.name, M);
+    return;
+  }
+  std::printf("%s narrow M %u against the wide M 5\n", sh.name, M);
+  const uint32_t W = 5, S = sh.top_k + 1, H = sh.hidden;
+  std::mt19937 rng(77 + M);
+  std::unique_ptr<Bufs> b[2] = {std::make_unique<Bufs>(*c[0], sh, W, rng), std::make_unique<Bufs>(*c[1], sh, W, rng)};
+  Paths p[2] = {kernels_for(*c[0], sh, W), kernels_for(*c[1], sh, W)};
+  std::unique_ptr<l0::Mem> slots[2], yn[2];
+  l0::Kernel* nk[2];
+  for (uint32_t r = 0; r < 2; ++r) {   // [W][S][H] -> [S][M][H]
+    const std::vector<float> part = c[r]->read<float>(b[r]->part);
+    std::vector<float> sm(size_t(S) * M * H);
+    for (uint32_t m = 0; m < M; ++m)
+      for (uint32_t k = 0; k < S; ++k)
+        std::copy_n(&part[(size_t(m) * S + k) * H], H, &sm[(size_t(k) * M + m) * H]);
+    slots[r] = std::make_unique<l0::Mem>(c[r]->up(sm));
+    yn[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(M) * H * 2));
+    nk[r] = &c[r]->kernel(nv, "q4_moe_finish_mail", qk::kTpFinishWg);
+  }
+  l0::CmdList lw[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  l0::CmdList ln[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  for (uint32_t r = 0; r < 2; ++r) {
+    new_path(lw[r], p[r], sh, W, *b[r], *b[1 - r], r, 0);
+    lw[r].close();
+    l0::Kernel& k = *nk[r];
+    k.arg_ptr(0, b[r]->route.ptr());
+    k.arg_ptr(1, slots[r]->ptr());
+    k.arg_ptr(2, b[1 - r]->box.ptr());
+    k.arg_ptr(3, b[r]->box.ptr());
+    k.arg_ptr(4, b[r]->state.ptr());
+    k.arg<uint32_t>(5, kSpin);
+    k.arg<uint32_t>(6, r);
+    k.arg_ptr(7, yn[r]->ptr());
+    ln[r].launch(k, H / qk::kTpFinishWg, M);
+    ln[r].close();
+  }
+  l0::CmdList* lwp[2] = {&lw[0], &lw[1]};
+  l0::CmdList* lnp[2] = {&ln[0], &ln[1]};
+  report("the wide call finished", run_both(c, lwp));
+  report("the narrow call finished", run_both(c, lnp));
+  for (uint32_t r = 0; r < 2; ++r) {
+    const std::vector<uint16_t> w = c[r]->read<uint16_t>(b[r]->y_new), n = c[r]->read<uint16_t>(*yn[r]);
+    report("card " + std::to_string(r) + ": rows 0.." + std::to_string(M - 1) + " bitwise the wide list's",
+           std::equal(n.begin(), n.end(), w.begin()));
+    report("card " + std::to_string(r) + ": state clear", b[r]->state.as<uint32_t>()[tp::kStatus] == 0u);
+  }
+}
+
+void bench(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
+  if (!std::ifstream(kernels::path(qk::tp_wide_moe_variant(M, false, false, sh))).good()) return;
+  std::mt19937 rng(99);
+  std::unique_ptr<Bufs> b[2] = {std::make_unique<Bufs>(*c[0], sh, M, rng), std::make_unique<Bufs>(*c[1], sh, M, rng)};
+  Paths p[2] = {kernels_for(*c[0], sh, M), kernels_for(*c[1], sh, M)};
+  l0::CmdList lo[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  l0::CmdList ln[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  for (uint32_t r = 0; r < 2; ++r) {
+    for (uint32_t i = 0; i < kLayers; ++i) {
+      old_path(lo[r], p[r], sh, M, *b[r], *b[1 - r]);
+      new_path(ln[r], p[r], sh, M, *b[r], *b[1 - r], r, i & 1u);
+    }
+    lo[r].close();
+    ln[r].close();
+  }
+  l0::CmdList* lop[2] = {&lo[0], &lo[1]};
+  l0::CmdList* lnp[2] = {&ln[0], &ln[1]};
+  const auto time = [&](l0::CmdList* l[2]) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = run_both(c, l);
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    if (!ok) ++failures;
+    return us / kLayers;
+  };
+  for (int w = 0; w < 4; ++w) {
+    time(lop);
+    time(lnp);
+  }
+  std::vector<double> to, tn;
+  for (int i = 0; i < 30; ++i) {
+    to.push_back(time(lop));
+    tn.push_back(time(lnp));
+  }
+  std::sort(to.begin(), to.end());
+  std::sort(tn.begin(), tn.end());
+  const uint32_t* s0 = b[0]->state.as<uint32_t>();
+  const uint32_t* s1 = b[1]->state.as<uint32_t>();
+  std::printf("BENCH %s M %u: a crossing (%u in a list, both cards) four launches %.2f us, the mailbox %.2f us "
+              "(x%.3f); medians of 30 interleaved; state %u / %u\n",
+              sh.name, M, kLayers, to[15], tn[15], tn[15] / to[15], s0[tp::kStatus], s1[tp::kStatus]);
+  if (s0[tp::kStatus] || s1[tp::kStatus]) ++failures;
+}
+// the mailbox's 40-crossing list (M 8) on both cards beside 32 MiB copies on each, until `seconds` pass: every list's
+// state clear and its y the first list's
+void stress(Card* c[2], const qk::Q4Shapes& sh, double seconds) {
+  constexpr uint32_t M = 8;
+  std::mt19937 rng(7);
+  std::unique_ptr<Bufs> b[2] = {std::make_unique<Bufs>(*c[0], sh, M, rng), std::make_unique<Bufs>(*c[1], sh, M, rng)};
+  Paths p[2] = {kernels_for(*c[0], sh, M), kernels_for(*c[1], sh, M)};
+  l0::CmdList ln[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+  std::unique_ptr<l0::Mem> src[2], dst[2];
+  std::unique_ptr<l0::Queue> lq[2];
+  std::unique_ptr<l0::Fence> lf[2];
+  std::vector<l0::CmdList> load;
+  for (uint32_t r = 0; r < 2; ++r) {
+    for (uint32_t i = 0; i < kLayers; ++i) new_path(ln[r], p[r], sh, M, *b[r], *b[1 - r], r, i & 1u);
+    ln[r].close();
+    src[r] = std::make_unique<l0::Mem>(c[r]->zeros(32u << 20));
+    dst[r] = std::make_unique<l0::Mem>(c[r]->zeros(32u << 20));
+    lq[r] = std::make_unique<l0::Queue>(c[r]->ctx);
+    lf[r] = std::make_unique<l0::Fence>(*lq[r]);
+    load.push_back(l0::CmdList::regular(c[r]->ctx));
+    for (int i = 0; i < 8; ++i) load.back().copy(dst[r]->ptr(), src[r]->ptr(), 32u << 20);
+    load.back().close();
+  }
+  l0::CmdList* lnp[2] = {&ln[0], &ln[1]};
+  std::vector<uint16_t> y0[2];
+  uint64_t lists = 0, bad = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds) {
+    for (uint32_t r = 0; r < 2; ++r) lq[r]->execute(load[r], lf[r].get());
+    const bool done = run_both(c, lnp);
+    for (uint32_t r = 0; r < 2; ++r) lf[r]->wait_for(uint64_t(30) * 1000000000ull);
+    bool ok = done;
+    for (uint32_t r = 0; r < 2; ++r) {
+      const std::vector<uint16_t> y = c[r]->read<uint16_t>(b[r]->y_new);
+      if (y0[r].empty()) y0[r] = y;
+      uint32_t* st = b[r]->state.as<uint32_t>();
+      if (st[tp::kStatus] != 0u || y != y0[r]) {
+        ok = false;
+        std::printf("FAIL list %llu card %u: status %u, y %s\n", (unsigned long long)lists, r, st[tp::kStatus],
+                    y == y0[r] ? "same" : "differs");
+        std::memset(st, 0, tp::kStateWords * 4);
+        c[r]->imm.fill(b[r]->box.ptr(), 0u, b[r]->box.size());
+      }
+    }
+    bad += !ok;
+    ++lists;
+  }
+  std::printf("STRESS %s: %llu of %llu lists failed (%u crossings a list)\n", sh.name, (unsigned long long)bad,
+              (unsigned long long)lists, kLayers);
+  if (bad) ++failures;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (l0::Context::gpu_count() < 2) {
+    std::printf("SKIP: two GPUs needed\n");
+    return 77;
+  }
+  l0::Context d0(0u);
+  l0::Context d1(d0, 1u);
+  if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0)) {
+    std::printf("SKIP: no peer access both ways\n");
+    return 77;
+  }
+  Card c0(d0, 0), c1(d1, 1);
+  Card* c[2] = {&c0, &c1};
+  const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
+  if (argc > 2 && std::string(argv[1]) == "--stress") {
+    stress(c, qk::kQwen4Moe, std::atof(argv[2]));
+    std::printf("qwen4exp_tp_mail_test: %s\n", failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+  }
+  for (const qk::Q4Shapes* sh : {&qk::kQwen4Moe, &qk::kFlashNext}) {
+    if (do_bench) {
+      bench(c, *sh, 8);
+      for (uint32_t M : {8u, 16u}) check_tail(c, *sh, M, true);
+      continue;
+    }
+    for (uint32_t M : {5u, 8u, 16u}) check(c, *sh, M);
+    for (uint32_t M : {5u, 8u, 16u}) check_tail(c, *sh, M, false);
+    for (uint32_t M : {1u, 4u}) narrow(c, *sh, M);
+  }
+  std::printf("qwen4exp_tp_mail_test: %s\n", failures ? "FAIL" : "PASS");
+  return failures ? 1 : 0;
+}

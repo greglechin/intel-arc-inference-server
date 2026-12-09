@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
   }
   for (bool int8 : {false, true})
     for (const auto& v : kd::dspark_draft_variants(int8)) all.insert(v);
-  for (const char* probe : {"df_attn_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k4", "df_attn_M8_Q32KV8_D128_R2048_W2048_P128_dpas_g256"})
+  for (const char* probe : {"df_attn_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k4", "df_attn_M8_Q32KV8_D128_R2048_W2048_P64_dpas_g256"})
     all.insert(probe);
   for (const auto& v : kd::kVariants)
     if (!all.count(std::string(v.name))) {

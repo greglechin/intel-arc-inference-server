@@ -290,7 +290,7 @@ void check_prefill_chunk_cap(const model::ModelDesc& desc, uint32_t chunk_cap);
 // C <= 2048, kCMax for C <= 4096; above 4096, or a cap the model refuses, throws
 // std::invalid_argument with the reason.
 uint32_t prefill_chunk_cap_for(uint32_t chunk, const model::ModelDesc& desc);
-// The cap an engine uses when nobody set one (Engine / PipelineEngine::set_prefill_chunk_cap):
+// The cap an engine uses when nobody set one (Engine::set_prefill_chunk_cap):
 // kCDefault. Only a test moves it, for its whole process (testing:: below, through the
 // `--chunk-cap N` argument of tests/chunk_cap_arg.h) - how the gate tests run the same
 // binaries at 4096. No CLI flag, server option or environment variable reaches it

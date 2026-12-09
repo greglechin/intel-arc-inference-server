@@ -27,6 +27,10 @@ int main() {
   for (model::KolAttnForm a : {model::KolAttnForm::Int4, model::KolAttnForm::Bf16})
     for (bool int8 : {false, true})
       for (const std::string& v : kernels::kolibri::decode_variants(a, int8)) bound.insert(v);
+  // the sampled rows' candidates (KolibriEngine::read_top_logits_into), read beside the lists
+  CHECK(kernels::kolibri::candidate_variant() == "df_candidate_R7_N128000_U127998_K" +
+        std::to_string(kernels::kolibri::kCandidates));
+  bound.insert(kernels::kolibri::candidate_variant());
   for (const std::string& v : bound)
     if (!built.count(v)) {
       std::fprintf(stderr, "the Kolibri decode list binds %s, which the CMake Kolibri block does not build\n", v.c_str());

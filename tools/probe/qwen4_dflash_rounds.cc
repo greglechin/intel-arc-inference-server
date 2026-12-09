@@ -1,4 +1,4 @@
-// Qwen4-35B-A3B's DFlash 2 rounds on one card, pp or tp, timed by part, and the verify list's launches on the device:
+// Qwen4-35B-A3B's DFlash 2 rounds on one card or tp, timed by part, and the verify list's launches on the device:
 // the model and the drafter planned and loaded as b70-serve does (cli::qwen4exp::settle with the drafter, the int8
 // head, the n-gram table on the drive), the prompt prefilled, then
 //   - 64 plain greedy ids (generate): the plain step's t/s;
@@ -6,7 +6,8 @@
 //     adapter's order): each part's median ms, the ids a round and ids / s over the rounds, and an FNV-1a hash of
 //     the committed ids (two builds' rounds the same text);
 //   - the 8-row verify list's launches timed on the device (8 replays), summed by kernel entry and device, then the
-//     linears' and crossings' (gemm_sm, gemv, tp_send, tp_sum) by binary;
+//     linears' and crossings' (gemm_sm, gemv, tp_send, tp_sum) by binary; each card's span (its first launch's start
+//     to its last one's end) against its launches' sum: the time between launches on the device;
 //   - tp: the split draft's lists built again with a timestamp a launch (a projection of 3 committed rows and the
 //     layers' list on card 0, the head's on card 1), 16 replays through the drafter: each list's wall and launches.
 // With `stop` the rounds at the deepest K also count each draft's selector probability (softmax of its 16 scores at
@@ -16,13 +17,15 @@
 // ids a round, ids / s and the ids hash (the target's greedy ids: the same as the deepest K's where a verify row is
 // bitwise whatever the list's rows). The plain step and the profiles are not run then, but under tp the 4-row list
 // and the 5-row one (the 8-row lists' form) are profiled as the 8-row one is.
-// With `rows` (one card) two requests (the prompt, and its first half) step together as b70-serve's several requests
-// do: one batched draft of both blocks, one verify over their rows (the 16-row list, 8 rows a request at K 7), each
-// request's accepted prefix and deferred commit - 16 warm-up steps and `rounds` timed: each part's median ms, ids a
-// step and ids / s of both, the ids hash; then that list's launches profiled by kernel.
+// With `rows` (one card or tp; four requests' room) requests whose prompts are cuts of the prompt step together as
+// b70-serve's several requests do: one batched draft of their blocks, one verify over their rows, each request's
+// accepted prefix and deferred commit - two requests at K 7 (8 rows each), two at K 3, three at K 3 and at K 7 / 3 / 3
+// (one at 8 rows), four at K 3, each 16
+// warm-up steps and `rounds` timed: each part's median ms, ids a step and ids / s of all, the ids hash; one card then
+// profiles the two requests' K 7 list by kernel.
 // `prompt.ids` may name several files, comma-separated: each runs in turn on the one load (the drafter's acceptance on
 // several texts without a load each).
-// With `list` the third argument names a list of prompts ("<category> <ids file> <max ids>" a line, the files beside
+// With `list` (tools/probe/dflash_list.h) the third argument names a list of prompts ("<category> <ids file> <max ids>" a line, the files beside
 // the list): after `rounds` warm-up rounds on the first, each prompt is generated greedily to its end (an EOS id,
 // generation_config.json's 248046 / 248044, or its max ids) three times - at the deepest K, then with b70-serve's stop
 // over Qwen3.8-Flash-Next's calibration seed, then over Qwen4-35B-A3B's - each stop arm with its own calibration and
@@ -31,9 +34,12 @@
 // deepest-K round its drafts' selector probabilities and how many the target kept (the seed's input,
 // tools/oracle/gen_dflash2_seed.py --model qwen4).
 // `--kv-cache int8` (anywhere on the line) runs over the int8 cache as b70-serve's flag does; `--max-len N` the
-// session's length (default 16384; a 32k prompt needs more).
-//   qwen4_dflash_rounds <checkpoint> <drafter> <prompt.ids>[,...]|<prompts.list> one|pp|tp <rounds>
-//                       [weights-cache-dir|-] [stop|rows|list] [--kv-cache bf16|int8] [--max-len N]
+// session's length (default 16384; a 32k prompt needs more). `--launches` also prints every profiled launch in list
+// order with its mean device time (the verify lists' and the draft's), and on one card profiles the draft's
+// lists (the projection of 3 committed rows and the draft list on the drafter's card) as tp's are; it also times the
+// plain list's launches (profile_decode).
+//   qwen4_dflash_rounds <checkpoint> <drafter> <prompt.ids>[,...]|<prompts.list> one|tp <rounds>
+//                       [weights-cache-dir|-] [stop|rows|list] [--kv-cache bf16|int8] [--max-len N] [--launches]
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -41,6 +47,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -53,6 +60,7 @@
 #include "l0/queue.h"
 #include "loader/flash_next_dflash.h"
 #include "server/adaptive_k.h"
+#include "dflash_list.h"
 #include "server/flash_next_dflash2_calib_seed.h"
 #include "server/qwen4_dflash2_calib_seed.h"
 #include "server/spec_accept.h"
@@ -62,26 +70,9 @@ namespace {
 
 namespace cq = cli::qwen4exp;
 namespace rq = runtime::qwen4exp;
-using Clock = std::chrono::steady_clock;
-using Ids = std::vector<uint32_t>;
+using namespace probe_dflash;
 
-double since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
-
-double median(std::vector<double> x) {
-  std::sort(x.begin(), x.end());
-  return x.empty() ? 0.0 : x[x.size() / 2];
-}
-
-// draft j's selector probability at T 1 (b70-serve's stop reads it so, greedy or not)
-float selector_p(const runtime::dflash::DFlashDraftOut& o, uint32_t j) {
-  return float(server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, 1.0f).prob(o.ids[j]));
-}
-
-// a deepest-K round: its drafts' selector probabilities and how many the target kept
-struct Round {
-  std::array<float, server::DraftCalib::kPositions> p;
-  uint32_t kept;
-};
+bool g_launches = false;   // --launches
 
 // `rounds` greedy rounds from the prompt after 16 warm-up rounds: at the deepest K, or with `live` the count
 // server::dflash_stop chooses (calibrated by `calib`, which observes the verified drafts up to the first rejection, and
@@ -158,39 +149,6 @@ void rounds_from(E& e, const Ids& prompt, uint32_t rounds, server::LiveCost* liv
   std::printf("\n");
 }
 
-// each row count's verify (and its one-id commit) at the prompt's depth, 8 timed of 9, the median, and the draft pass
-// at the deepest K - b70-serve's load-time measure (PipelineEngineAdapterT::measure_costs) at this prompt; `settle`:
-// after the experts lent after the prompt are in place, as that measure now runs (else the first widths timed during
-// that copy)
-template <class E>
-std::pair<std::array<double, server::LiveCost::kRows>, double> price(E& e, const Ids& prompt, bool settle = true) {
-  e.reset();
-  e.prefill(prompt);
-  if (settle) e.settle_experts();
-  const uint32_t K = std::min(e.max_draft(), e.max_verify_k());
-  std::array<double, server::LiveCost::kRows> ms{};
-  for (uint32_t rows = 1; rows <= K + 1; ++rows) {
-    std::vector<double> t;
-    for (uint32_t i = 0; i + 1 < rows; ++i) e.set_draft_input(i, prompt[i]);
-    for (uint32_t i = 0; i <= 8; ++i) {
-      const auto t0 = Clock::now();
-      e.verify(rows - 1);
-      e.commit(0, prompt[i]);
-      if (i) t.push_back(since(t0));
-    }
-    ms[rows - 1] = median(t);
-  }
-  std::vector<double> t;
-  for (uint32_t i = 0; i <= 8; ++i) {
-    const auto t0 = Clock::now();
-    (void)e.draft_tap(K, 0.0f, 0);
-    if (i) t.push_back(since(t0));
-    e.verify(K);
-    e.commit(0, prompt[i]);
-  }
-  return {ms, median(t)};
-}
-
 // server::dflash_stop replayed over the deepest K's rounds `rec` (one text whatever count a round verifies; under tp a
 // narrow list's argmax can part from the 8-row list's at a near tie): each round's count from the stop on the verify
 // price `ms` (by rows) and the draft pass, its ids min(kept, count) + 1 at the price of count + 1 rows and the pass, the
@@ -221,18 +179,28 @@ double replay(const std::vector<Round>& rec, const server::DraftCalib::SeedTable
 void by_kernel(const std::vector<std::pair<std::string, double>>& prof, uint32_t M) {
   std::map<std::string, std::pair<double, int>> by;   // "d<dev> <entry>" -> us, launches
   std::map<std::string, std::pair<double, int>> bin;  // "d<dev> <variant>" of the linears and crossings
+  std::map<std::string, std::pair<double, int>> dev_sum;   // "d<dev>" -> us, launches
   double total = 0;
   for (const auto& [label, us] : prof) {
     if (label == "host wall ms") {
       std::printf("%u-row list: %.3f ms wall (profiled)\n", M, us / 1000);
       continue;
     }
+    if (label.ends_with(" span")) {   // after the launches: the card's first start to its last end
+      const std::string d = label.substr(0, label.find(' '));
+      std::printf("%u-row list %s: %.3f ms span on the device, %.3f ms of %d launches, %.3f ms between them\n", M,
+                  d.c_str(), us / 1000, dev_sum[d].first / 1000, dev_sum[d].second, (us - dev_sum[d].first) / 1000);
+      continue;
+    }
+    if (g_launches) std::printf("launch %u-row %9.3f us  %s\n", M, us, label.c_str());
     std::istringstream in(label);
     std::string dev, where, entry, variant;
     in >> dev >> where >> entry >> variant;
     auto& b = by[dev + " " + entry];
     b.first += us;
     ++b.second;
+    dev_sum[dev].first += us;
+    ++dev_sum[dev].second;
     total += us;
     if (entry == "gemm_sm" || entry == "gemv" || entry == "tp_send" || entry == "tp_sum") {
       auto& v = bin[dev + " " + variant];
@@ -296,138 +264,51 @@ void run(E& e, const Ids& prompt, uint32_t rounds, bool stop, const server::Draf
   e.prefill(prompt);
   e.generate(64);
   std::printf("plain: 64 ids, %.2f t/s, %.3f ms a step\n", e.last_tok_per_s(), 1000.0 / e.last_tok_per_s());
+  if (g_launches) {   // the plain list's launches on the device (8 replays), against the step's wall above
+    const auto sum = [](const std::vector<double>& us) { return std::accumulate(us.begin(), us.end(), 0.0) / 1000; };
+    if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>) {
+      const std::vector<double> a = e.profile_decode(0, 8), b = e.profile_decode(1, 8);
+      std::printf("plain list on the devices: card 0 %.3f ms of %zu launches, card 1 %.3f ms of %zu\n", sum(a), a.size(),
+                  sum(b), b.size());
+    } else {
+      const std::vector<double> a = e.profile_decode(8);
+      std::printf("plain list on the device: %.3f ms of %zu launches\n", sum(a), a.size());
+    }
+  }
   rounds_from(e, prompt, rounds, nullptr, nullptr, nullptr);
   by_kernel(e.profile_wide(8, rq::kDfRows), rq::kDfRows);
   std::fflush(stdout);
 }
 
-// a prompt generated to its end (`list`): at the deepest K, or with `live` the stop's count over `calib`
-struct Gen {
-  Ids ids;
-  uint32_t rounds = 0;
-  double ms = 0;
-  std::vector<uint32_t> at_k = std::vector<uint32_t>(server::DraftCalib::kPositions + 1, 0);
-  std::vector<Round> rec;
-};
-
+// `rows`: several requests' steps on the rows' lists (the header): each step of `ks` (one entry a request, its drafts)
 template <class E>
-Gen to_end(E& e, const Ids& prompt, uint32_t max_ids, server::LiveCost* live, server::DraftCalib* calib) {
-  e.reset();
-  e.prefill(prompt);
-  Gen g;
-  bool end = false;
-  while (!end && g.ids.size() < max_ids) {
-    uint32_t k = std::min(e.max_draft(), e.max_verify_k());
-    const uint32_t n = e.pos();
-    const auto t0 = Clock::now();
-    const runtime::dflash::DFlashDraftOut& o = e.draft_tap(k, 0.0f, 0);
-    const double t_draft = since(t0);
-    std::array<float, server::DraftCalib::kPositions> p{};
-    for (uint32_t j = 0; j < k; ++j) p[j] = selector_p(o, j);
-    if (live) {
-      live->draft(n, k, t_draft);
-      k = server::dflash_stop(*calib, live->at(n), p.data(), k);
-    }
-    const auto t1 = Clock::now();
-    e.verify(k);
-    const uint32_t* v = e.verify_ids();
-    if (live) live->verify(n, k + 1, since(t1));
-    uint32_t j = 0;
-    while (j < k && o.ids[j] == v[j]) ++j;
-    for (uint32_t i = 0; live && i < k && i <= j; ++i) calib->observe(i, p[i], i < j);
-    if (!live) g.rec.push_back({p, j});
-    e.commit(j, v[j], true);
-    g.ms += since(t0);
-    ++g.rounds;
-    ++g.at_k[k];
-    for (uint32_t i = 0; i <= j && !end; ++i) {
-      g.ids.push_back(v[i]);
-      end = v[i] == 248046 || v[i] == 248044;
-    }
-  }
-  return g;
-}
-
-template <class E>
-void run_list(E& e, const std::string& list, uint32_t vocab, const std::string& name, uint32_t warm) {
-  struct Prompt {
-    std::string cat, file;
-    uint32_t max_ids;
-  };
-  std::vector<Prompt> ps;
-  std::ifstream in(list);
-  const std::string dir = list.substr(0, list.find_last_of('/') + 1);
-  for (Prompt p; in >> p.cat >> p.file >> p.max_ids;) ps.push_back(p);
-  if (ps.empty()) throw std::runtime_error("no prompts in " + list);
-  const Ids first = cq::read_ids(dir + ps[0].file, vocab, name);
-  const auto [ms, draft_ms] = price(e, first);
-  std::printf("price: verify by rows at pos %zu (ms):", first.size());
-  for (double m : ms) std::printf(" %.3f", m);
-  std::printf("; the draft pass %.3f ms\n", draft_ms);
-  (void)to_end(e, first, warm * (server::DraftCalib::kPositions + 1), nullptr, nullptr);   // the warm-up
-  struct Arm {
-    const char* name;
-    server::LiveCost live;
-    server::DraftCalib calib;
-  };
-  const auto prior = [] {
-    return server::LiveCost({{server::LiveCost::kFirstDepth, server::MtpCost::flash_next_dflash().padded()}});
-  };
-  Arm arms[2] = {{"fn", prior(), server::DraftCalib{server::kFlashNextDflash2CalibSeed, 100.0}},
-                 {"q4", prior(), server::DraftCalib{server::kQwen4Dflash2CalibSeed, 100.0}}};
-  for (Arm& a : arms) a.live.seed(server::LiveCost::kFirstDepth, ms, draft_ms);
-  for (const Prompt& p : ps) {
-    const Ids prompt = cq::read_ids(dir + p.file, vocab, name);
-    const auto report = [&](const char* arm, const Gen& g) {
-      std::printf("prompt %s %s %s: %zu ids, %u rounds, %.3f ms, %.3f ids a round, %.2f ids/s, verified:",
-                  p.cat.c_str(), p.file.c_str(), arm, g.ids.size(), g.rounds, g.ms, double(g.ids.size()) / g.rounds,
-                  g.ids.size() * 1000.0 / g.ms);
-      for (uint32_t c : g.at_k) std::printf(" %u", c);
-      std::printf("\nids %s %s %s:", p.cat.c_str(), p.file.c_str(), arm);
-      for (uint32_t id : g.ids) std::printf(" %u", id);
-      std::printf("\n");
-    };
-    const Gen deep = to_end(e, prompt, p.max_ids, nullptr, nullptr);
-    report("deep", deep);
-    for (const Round& r : deep.rec) {
-      std::printf("rec %s %s %u", p.cat.c_str(), p.file.c_str(), r.kept);
-      for (float x : r.p) std::printf(" %.6f", x);
-      std::printf("\n");
-    }
-    for (Arm& a : arms) report(a.name, to_end(e, prompt, p.max_ids, &a.live, &a.calib));
-    std::fflush(stdout);
-  }
-}
-
-// `rows`: two requests' steps on the rows' lists (the header)
-void run_rows(rq::Qwen4ExpEngine& e, const Ids& prompt, uint32_t rounds) {
-  const Ids p[2] = {prompt, Ids(prompt.begin(), prompt.begin() + prompt.size() / 2)};
-  for (uint32_t r = 0; r < 2; ++r) {
-    e.select(r);
-    e.reset();
-    e.prefill(p[r]);
-  }
-  const uint32_t K = e.rows_max_k(2);
+void rows_steps(E& e, const std::vector<uint32_t>& ks, uint32_t rounds) {
+  const uint32_t n = uint32_t(ks.size());
   std::vector<double> draft, verify, commit;
   double all = 0;
   uint32_t ids = 0;
   uint64_t hash = 1469598103934665603ull;
   for (uint32_t s = 0; s < 16 + rounds; ++s) {
     const auto t0 = Clock::now();
-    e.draft_tap_rows({{0, K, 0.0f, 0}, {1, K, 0.0f, 0}});
-    Ids d[2];
-    for (uint32_t r = 0; r < 2; ++r) d[r].assign(e.tap_readback(r).ids, e.tap_readback(r).ids + K);
+    std::vector<typename E::DraftRun> dr;
+    for (uint32_t r = 0; r < n; ++r) dr.push_back({r, ks[r], 0.0f, 0});
+    e.draft_tap_rows(dr);
+    std::vector<Ids> d(n);
+    for (uint32_t r = 0; r < n; ++r) d[r].assign(e.tap_readback(r).ids, e.tap_readback(r).ids + ks[r]);
     const auto t1 = Clock::now();
-    e.verify_rows({{0, K}, {1, K}});
-    const Ids v(e.rows_ids(), e.rows_ids() + 2 * (K + 1));
+    std::vector<typename E::Run> runs;
+    for (uint32_t r = 0; r < n; ++r) runs.push_back({r, ks[r]});
+    e.verify_rows(runs);
+    const uint32_t* v = e.rows_ids();
     const auto t2 = Clock::now();
-    uint32_t n = 0;
-    for (uint32_t r = 0; r < 2; ++r) {
-      const uint32_t* x = v.data() + r * (K + 1);
+    uint32_t got = 0, at = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+      const uint32_t* x = v + at;
       uint32_t j = 0;
-      while (j < K && d[r][j] == x[j]) ++j;
+      while (j < ks[r] && d[r][j] == x[j]) ++j;
       for (uint32_t i = 0; i <= j; ++i) hash = (hash ^ x[i]) * 1099511628211ull;
-      n += j + 1;
+      got += j + 1;
+      at += ks[r] + 1;
       e.select(r);
       e.commit(j, x[j], true);
     }
@@ -436,16 +317,106 @@ void run_rows(rq::Qwen4ExpEngine& e, const Ids& prompt, uint32_t rounds) {
     verify.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
     commit.push_back(since(t2));
     all += since(t0);
-    ids += n;
+    ids += got;
   }
-  std::printf("two requests' steps: %u at K %u; draft %.3f ms, verify %.3f ms, commit %.3f ms (medians); %.2f ids a "
-              "step, %.2f ids/s over the steps\n", rounds, K, median(draft), median(verify), median(commit),
-              double(ids) / rounds, ids * 1000.0 / all);
-  std::printf("ids hash %016llx (every step's committed ids, request 0 then 1)\n", static_cast<unsigned long long>(hash));
-  std::vector<std::pair<std::string, double>> prof;
-  for (auto& [label, us] : e.profile_rows({{0, K}, {1, K}}, 8)) prof.emplace_back("d0 " + label, us);
-  by_kernel(prof, rq::kWideRows);
+  std::string label;
+  for (uint32_t k : ks) label += (label.empty() ? "" : "/") + std::to_string(k);
+  std::printf("%u requests' steps at K %s: %u; draft %.3f ms, verify %.3f ms, commit %.3f ms (medians); %.2f ids a "
+              "step, %.2f ids/s over the steps; ids hash %016llx\n", n, label.c_str(), rounds, median(draft),
+              median(verify), median(commit), double(ids) / rounds, ids * 1000.0 / all,
+              static_cast<unsigned long long>(hash));
+  std::fflush(stdout);
 }
+
+// each request's prompt a cut of the one prompt (the whole, then 1/2, 3/4, 5/8 of it)
+std::array<size_t, 4> rows_cuts(size_t n) { return {n, n / 2, n * 3 / 4, n * 5 / 8}; }
+
+// The KV pages the four requests hold at once: each its cut and 16 + `rounds` steps of up to kDfRows rows. The
+// engine's default pool, one request's context shared, is too small for them (16384: 8 pages; a 4096-id prompt's
+// four requests take 9 by the four-request steps).
+uint32_t rows_pool_pages(const std::vector<std::pair<std::string, Ids>>& prompts, uint32_t rounds, uint32_t max_len) {
+  uint32_t most = 0;
+  for (const auto& [path, prompt] : prompts) {
+    uint32_t n = 0;
+    for (size_t c : rows_cuts(prompt.size()))
+      n += runtime::kv_pages(uint32_t(std::min<size_t>(c + size_t(16 + rounds) * rq::kDfRows, max_len)));
+    most = std::max(most, n);
+  }
+  return most;
+}
+
+// each request's prompt a cut (rows_cuts), prefilled; then the steps
+template <class E>
+void run_rows(E& e, const Ids& prompt, uint32_t rounds, uint32_t seqs, bool one = false) {
+  const std::array<size_t, 4> cut = rows_cuts(prompt.size());
+  const auto fill = [&](uint32_t n) {
+    for (uint32_t r = 0; r < n; ++r) {
+      e.select(r);
+      e.reset();
+      e.prefill(Ids(prompt.begin(), prompt.begin() + cut[r]));
+    }
+  };
+  const uint32_t K = e.rows_max_k(2);
+  fill(2);
+  rows_steps(e, {K, K}, rounds);
+  fill(2);
+  rows_steps(e, {rq::kMaxDraft, rq::kMaxDraft}, rounds);
+  if constexpr (std::is_same_v<E, rq::Qwen4ExpEngine>) if (one) {   // one card's 16-row list profiled
+    std::vector<std::pair<std::string, double>> prof;
+    for (auto& [label, us] : e.profile_rows({{0, K}, {1, K}}, 8)) prof.emplace_back("d0 " + label, us);
+    by_kernel(prof, rq::kWideRows);
+  }
+  for (uint32_t n = 3; n <= seqs; ++n) {
+    fill(n);
+    rows_steps(e, std::vector<uint32_t>(n, rq::kMaxDraft), rounds);
+    if (n == 3 && e.rows_max_k(3) > rq::kMaxDraft) {   // the request on the whole prompt at 8 rows
+      fill(n);
+      rows_steps(e, {e.rows_max_k(3), rq::kMaxDraft, rq::kMaxDraft}, rounds);
+    }
+  }
+}
+
+// a draft list built again with a timestamp event a launch: its host wall (submit to done) and its launches by entry
+// and in order, summed over the replays
+struct DraftPart {
+  const char* name;
+  runtime::CapturedStep* step;
+  runtime::ProfileEvents* prof;
+  double wall = 0;
+  std::map<std::string, std::pair<double, int>> by{};
+  std::vector<double> us = std::vector<double>(step->kernel_count, 0.0);
+
+  void timed(l0::Queue& q) {
+    for (l0::Event& ev : prof->events) ev.reset();
+    const auto t0 = Clock::now();
+    q.execute(step->list);
+    q.synchronize();
+    wall += since(t0);
+  }
+  void add() {
+    for (size_t k = 0; k < step->kernel_count; ++k) {
+      std::istringstream in(step->labels[k]);
+      std::string where, entry;
+      in >> where >> entry;
+      auto& b = by[entry];
+      b.first += prof->events[k].duration_us();
+      ++b.second;
+      us[k] += prof->events[k].duration_us();
+    }
+  }
+  void print(uint32_t replays) const {
+    double sum = 0;
+    for (const auto& [k, v] : by) sum += v.first;
+    for (size_t k = 0; g_launches && k < step->kernel_count; ++k)
+      std::printf("launch draft %s %9.3f us  %s\n", name, us[k] / replays, step->labels[k].c_str());
+    std::printf("draft %s: %.3f ms wall, %.3f ms of %zu launches (profiled, %u replays)\n", name, wall / replays,
+                sum / 1000 / replays, step->kernel_count, replays);
+    std::vector<std::pair<double, std::string>> rows;
+    for (const auto& [k, v] : by) rows.emplace_back(v.first, k + " x" + std::to_string(v.second / replays));
+    std::sort(rows.rbegin(), rows.rend());
+    for (const auto& [t, n] : rows) std::printf("  %8.3f ms  %s\n", t / 1000 / replays, n.c_str());
+  }
+};
 
 // tp: the split draft's three lists (the deferred projection at 3 rows, the layers' on card 0, the head's on card 1)
 // built again with a timestamp event a launch, replayed `replays` times - the layers' and head's through the drafter's
@@ -465,47 +436,40 @@ void profile_draft(rq::Qwen4ExpTpEngine& e, cq::Q4Drafter& dr, l0::Context& c0, 
   runtime::CapturedStep head =
       rd::build_dflash_draft_head(c1, d.weights(), t, d.buffers(), e.control_block(1), d.head_side(), 0, oh);
   l0::Queue q0(c0), q1(c1);
-  struct Part {
-    const char* name;
-    runtime::CapturedStep* step;
-    runtime::ProfileEvents* prof;
-    double wall = 0;
-    std::map<std::string, std::pair<double, int>> by;
-  };
-  Part parts[3] = {{"projection (3 rows)", &proj, &pp, 0, {}}, {"layers (card 0)", &lay, &pl, 0, {}},
-                    {"head (card 1)", &head, &ph, 0, {}}};
-  const auto timed = [](l0::Queue& q, Part& p) {
-    for (l0::Event& ev : p.prof->events) ev.reset();
-    const auto t0 = Clock::now();
-    q.execute(p.step->list);
-    q.synchronize();
-    p.wall += since(t0);
-  };
+  DraftPart parts[3] = {{"projection (3 rows)", &proj, &pp}, {"layers (card 0)", &lay, &pl},
+                        {"head (card 1)", &head, &ph}};
   for (uint32_t i = 0; i < replays; ++i) {
     d.projection(e.pos() - 3, 3);
-    timed(q0, parts[0]);
-    d.draft_with([&](l0::CmdList&) { timed(q0, parts[1]); }, [&](l0::CmdList&) { timed(q1, parts[2]); },
+    parts[0].timed(q0);
+    d.draft_with([&](l0::CmdList&) { parts[1].timed(q0); }, [&](l0::CmdList&) { parts[2].timed(q1); },
                  e.max_draft(), 0.0f, 0);
-    for (Part& p : parts)
-      for (size_t k = 0; k < p.step->kernel_count; ++k) {
-        std::istringstream in(p.step->labels[k]);
-        std::string where, entry;
-        in >> where >> entry;
-        auto& b = p.by[entry];
-        b.first += p.prof->events[k].duration_us();
-        ++b.second;
-      }
+    for (DraftPart& p : parts) p.add();
   }
-  for (Part& p : parts) {
-    double sum = 0;
-    for (const auto& [k, v] : p.by) sum += v.first;
-    std::printf("draft %s: %.3f ms wall, %.3f ms of %zu launches (profiled, %u replays)\n", p.name, p.wall / replays,
-                sum / 1000 / replays, p.step->kernel_count, replays);
-    std::vector<std::pair<double, std::string>> rows;
-    for (const auto& [k, v] : p.by) rows.emplace_back(v.first, k + " x" + std::to_string(v.second / replays));
-    std::sort(rows.rbegin(), rows.rend());
-    for (const auto& [us, name] : rows) std::printf("  %8.3f ms  %s\n", us / 1000 / replays, name.c_str());
+  for (const DraftPart& p : parts) p.print(replays);
+  std::fflush(stdout);
+}
+
+// one card: the draft's two lists - the deferred projection at 3 rows and the draft list over the card's Control - built again with a timestamp event a launch, replayed `replays`
+// times through the drafter's draft (its Control set as a round's).
+void profile_draft(rq::Qwen4ExpEngine& e, cq::Q4Drafter& dr, l0::Context& c, uint32_t replays) {
+  namespace rd = runtime::dflash;
+  rd::DFlashDrafter& d = dr.d;
+  runtime::ProfileEvents pp(c), pd(c);
+  runtime::CaptureOptions op, od;
+  op.profile = &pp;
+  od.profile = &pd;
+  runtime::CapturedStep proj = rd::build_dflash_project(c, d.weights(), d.buffers(), op);
+  runtime::CapturedStep draft =
+      rd::build_dflash_draft(c, d.weights(), dr.target(e.model()), d.buffers(), e.control_block(), od);
+  l0::Queue q(c);
+  DraftPart parts[2] = {{"projection (3 rows)", &proj, &pp}, {"draft list", &draft, &pd}};
+  for (uint32_t i = 0; i < replays; ++i) {
+    d.projection(e.pos() - 3, 3);
+    parts[0].timed(q);
+    d.draft_with([&](l0::CmdList&) { parts[1].timed(q); }, e.max_draft(), 0.0f, 0);
+    for (DraftPart& p : parts) p.add();
   }
+  for (const DraftPart& p : parts) p.print(replays);
   std::fflush(stdout);
 }
 
@@ -517,7 +481,9 @@ int main(int argc_in, char** argv_in) {
   std::vector<char*> args;
   for (int i = 0; i < argc_in; ++i) {
     const std::string w = argv_in[i];
-    if ((w == "--kv-cache" || w == "--max-len") && i + 1 < argc_in) {
+    if (w == "--launches") {
+      g_launches = true;
+    } else if ((w == "--kv-cache" || w == "--max-len") && i + 1 < argc_in) {
       const std::string v = argv_in[++i];
       if (w == "--max-len") max_len = uint32_t(std::stoul(v));
       else if (v == "int8" || v == "bf16") kv8 = v == "int8";
@@ -531,30 +497,28 @@ int main(int argc_in, char** argv_in) {
   const std::string last = argc == 8 ? argv[7] : "";
   if (argc < 6 || argc > 8 || (argc == 8 && last != "stop" && last != "rows" && last != "list")) {
     std::fprintf(stderr, "usage: qwen4_dflash_rounds <checkpoint> <drafter> <prompt.ids>[,...]|<prompts.list> "
-                 "one|pp|tp <rounds> [weights-cache-dir|-] [stop|rows|list] [--kv-cache bf16|int8] [--max-len N]\n");
+                 "one|tp <rounds> [weights-cache-dir|-] [stop|rows|list] [--kv-cache bf16|int8] [--max-len N] [--launches]\n");
     return 2;
   }
   const bool stop = last == "stop", rows = last == "rows", list = last == "list";
   const std::string mode = argv[4];
-  if ((mode != "one" && mode != "pp" && mode != "tp") || (rows && mode != "one")) return 2;
+  if (mode != "one" && mode != "tp") return 2;
   const uint32_t rounds = uint32_t(std::stoul(argv[5]));
   cq::DecodeArgs a;
   a.path = loader::resolve_snapshot(argv[1]);
-  a.pipe.mode = mode == "tp" ? cli::Parallel::Tp : mode == "pp" ? cli::Parallel::Pp : cli::Parallel::One;
-  a.pipe.devices = mode == "pp" ? 2 : 1;
-  a.pp_given = mode == "pp";
+  a.pipe.mode = mode == "tp" ? cli::Parallel::Tp : cli::Parallel::One;
   a.lm_head = loader::LmHeadForm::Int8;
   a.prefill = true;
   a.max_len = cli::MaxLenArg{false, max_len};
   a.kv8 = kv8;
   if (rows) {
-    a.seqs = 2;
+    a.seqs = 4;
     a.host_experts = rq::CpuExperts::Mode::Off;   // the rows' lists are built without the CPU experts route
   }
   if (argc >= 7 && std::string(argv[6]) != "-") a.weights_cache = argv[6];
   loader::DraftFormat f{};
   const loader::DFlashCheckpoint ck = loader::flash_next::open(argv[2], f);
-  const model::Qwen4ExpDesc full = cq::checkpoint_desc(a.path, a.kv8, a.pf_int8());
+  model::Qwen4ExpDesc full = cq::checkpoint_desc(a.path, a.kv8, a.pf_int8());
   const model::DFlashTargetShape shape{full.name, full.layers, full.hidden, full.vocab};
   loader::flash_next::check(ck, shape);
   a.dflash = ck.desc();
@@ -563,13 +527,14 @@ int main(int argc_in, char** argv_in) {
   for (std::istringstream in(list ? std::string() : argv[3]); std::getline(in, prompts.emplace_back().first, ',');)
     prompts.back().second = cq::read_ids(prompts.back().first, full.vocab, model::q4_model_name(full));
   prompts.pop_back();
+  if (rows) full.pool_pages = rows_pool_pages(prompts, rounds, max_len);   // planned with the rest of the card
   const loader::Q4PleHost ple(loader::q4_ple_dir(a.path));
   a.cards = mode == "one" ? 1 : 2;
   auto c0 = std::make_unique<l0::Context>(0u);
   auto c1 = mode == "one" ? nullptr : std::make_unique<l0::Context>(*c0, 1u);
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1) ctx.push_back(c1.get());
-  const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), (c1 ? c1 : c0)->memory_bytes()};
+  const std::array<size_t, model::kQ4TpCards> dev{c0->memory_bytes(), (c1 ? c1 : c0)->memory_bytes()};
   const cq::Settled s = cq::settle(full, a, dev, a.path, &ple);
   loader::Q4LoadedModel model = [&] {
     cli::StdoutToStderr redirect;
@@ -578,6 +543,7 @@ int main(int argc_in, char** argv_in) {
                                  a.weights_cache);
   }();
   model.desc.seqs = s.desc.seqs;
+  model.desc.pool_pages = s.desc.pool_pages;
   cq::Q4Drafter drafter(ctx, model, a.pipe.tp(),
                         loader::load_drafter(cq::Q4Drafter::card(ctx, a.pipe.tp()), argv[2], shape,
                                              *model.parts[0].embed, f),
@@ -586,6 +552,9 @@ int main(int argc_in, char** argv_in) {
               loader::draft_format_name(f));
   const auto& seed =
       model::q4_model_name(full) == "Qwen4-35B-A3B" ? server::kQwen4Dflash2CalibSeed : server::kFlashNextDflash2CalibSeed;
+  // `list`: the stop arms over Qwen3.8-Flash-Next's seed and Qwen4-35B-A3B's
+  const auto read = [&](const std::string& path) { return cq::read_ids(path, full.vocab, model::q4_model_name(full)); };
+  const std::vector<SeedArm> arms = {{"fn", &server::kFlashNextDflash2CalibSeed}, {"q4", &server::kQwen4Dflash2CalibSeed}};
   const auto each = [&](auto&& body) {
     for (const auto& [path, prompt] : prompts) {
       std::printf("prompt %s, %zu ids\n", path.c_str(), prompt.size());
@@ -596,28 +565,35 @@ int main(int argc_in, char** argv_in) {
     rq::Qwen4ExpTpEngine e(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts, &drafter.d);
     drafter.attach(e, ctx, s.max_len);
     e.prepare_prefill();
+    if (rows) e.build_rows();
     if (list)
-      run_list(e, argv[3], full.vocab, model::q4_model_name(full), rounds);
+      run_list(e, argv[3], read, rounds, arms, server::MtpCost::flash_next_dflash());
     else
       each([&](const Ids& prompt) {
+        if (rows) {
+          run_rows(e, prompt, rounds, 4);
+          return;
+        }
         run(e, prompt, rounds, stop, seed);
         if (!stop) profile_draft(e, drafter, *c0, *c1, 16);
       });
     return 0;
   }
-  rq::Qwen4ExpEngine e(ctx, std::move(model), s.max_len, false, runtime::PipelineOptions{}, {}, a.host_experts,
+  rq::Qwen4ExpEngine e(*c0, std::move(model), s.max_len, false, runtime::PipelineOptions{}, {}, a.host_experts,
                        &drafter.d);
   drafter.attach(e, ctx, s.max_len);
   if (rows) e.build_rows();
   e.prepare_prefill();
   if (list)
-    run_list(e, argv[3], full.vocab, model::q4_model_name(full), rounds);
+    run_list(e, argv[3], read, rounds, arms, server::MtpCost::flash_next_dflash());
   else
     each([&](const Ids& prompt) {
-      if (rows)
-        run_rows(e, prompt, rounds);
-      else
+      if (rows) {
+        run_rows(e, prompt, rounds, 4, mode == "one");
+      } else {
         run(e, prompt, rounds, stop, seed);
+        if (!stop && g_launches) profile_draft(e, drafter, *ctx.back(), 16);
+      }
     });
   return 0;
 }

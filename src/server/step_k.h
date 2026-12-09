@@ -70,8 +70,8 @@ struct StepKOptions {
   double decay = 0.9;
   uint32_t probe_every = 4;   // after this many plain iterations in a row, one iteration drafts
   MtpCost cost;
-  // The costs the server measures as it serves (LiveCost::at), in place of `cost` when set - refreshed at each round's
-  // position, as AdaptiveKOptions::live does for AdaptiveK.
+  // The server's round costs (LiveCost::at: the model's table by depth), in place of `cost` when set - read at each
+  // round's position, as AdaptiveKOptions::live does for AdaptiveK.
   std::function<MtpCost(uint32_t pos)> live;
 };
 

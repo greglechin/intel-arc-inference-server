@@ -3,14 +3,14 @@
 // synth: 5 real-width layers - 4 sliding, 1 full) carry it before the real checkpoint; the golden gate itself is
 // kolibri_golden_test's `prefill` mode.
 //
-//   kolibri_prefill_test <checkpoint> <ids> [all | split | pp] [int8] [pp2[:split]]
+//   kolibri_prefill_test <checkpoint> <ids> [all | split] [int8]
 //
 // The prompt: <ids> cycled to kN = 4500 positions (3 chunks: the third starts at 4096, where every sliding
 // layer's ring wraps) - any legal ids do for these gates (tests/golden/prompts/kolibri_bench.ids).
 //
-//   mode `all` (default; one card, or two with pp2):
-//     1. the walk: prefill_chunk_launches(desc, placement) per chunk (2 + 45 x layers) and the head's 5;
-//        the plan's prefill term (prefill_sizes + the prefill link) equals the allocation, per device;
+//   mode `all` (default):
+//     1. the walk: prefill_chunk_launches(desc) per chunk (2 + 45 x layers) and the head's 5;
+//        the plan's prefill term (prefill_sizes) equals the allocation;
 //     2. K3, determinism, bitwise: two immediate prefills (reset between) leave the same KV rows of every full layer, the
 //        ring of every sliding layer, the last logits, the last chunk's route rows and the first token -
 //        no sum is atomic, the combine is ascending-id, a grouped GEMM row does not depend on its tile;
@@ -38,21 +38,13 @@
 //     calls split at 64, 1000, 2048, 4097 - KV, rings, the last logits and the first token. Gated: the
 //     multiples of 64 bitwise (bar; the flash tiles and the 8-row groups line up), the others
 //     within the split test's bars (logits cosine >= 0.9995, layers 0-1 every row >= 0.999, median >=
-//     0.9998, p01 >= 0.99) - each printed as bitwise or not. On two cards with pp2.
-//   mode `pp` (two GPUs; last clause): --pp 2 --pipeline-split <s> (pp2:<s>, default 3)
-//     against --pp 1 on the same checkpoint, BITWISE: one prefill (KV, rings, routes, logits, the first
-//     token, both Control blocks equal after the mirror), recorded + replayed, a split continuation
-//     (1000 + rest), chunks of 16; each card's prefill launches are prefill_device_launches'; P4 - device 0's
-//     half of a chunk dropped (drop_next_handoff): the prefill throws within its 5 s bound naming device 1,
-//     the next prefill is refused until reset(), which recovers bitwise.
+//     0.9998, p01 >= 0.99) - each printed as bitwise or not.
 //
-// Exit 77 (SKIP) when the checkpoint is absent, does not fit the asked placement, or pp needs two GPUs.
+// Exit 77 (SKIP) when the checkpoint is absent or does not fit one card.
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -129,7 +121,7 @@ struct Snap {
 Snap snap(rk::KolibriEngine& e, uint32_t n, bool routes) {
   const model::Kolibri1Desc& d = e.model().desc;
   Snap s;
-  const runtime::Control c = e.control(e.devices() - 1);
+  const runtime::Control c = e.control();
   s.first_token = c.cur_token[0];
   s.pos = c.pos;
   for (uint32_t l = 0; l < d.layers; ++l) {
@@ -203,16 +195,13 @@ int run_all(rk::KolibriEngine& e, const Ids& prompt) {
   e.reset();
   e.prefill(prompt);
   const size_t chunks = (n + rk::kPfC - 1) / rk::kPfC;
-  const size_t per_chunk = rk::prefill_chunk_launches(d, e.model().placement);
+  const size_t per_chunk = rk::prefill_chunk_launches(d);
   CHECK_EQ(per_chunk, size_t(2 + 45 * d.layers));
   CHECK_EQ(e.prefill_launches() - l0, chunks * per_chunk + rk::kPrefillHeadLaunches);
   CHECK_EQ(e.pos(), n);
-  for (uint32_t i = 0; i < e.devices(); ++i)
-    CHECK_EQ(e.memory_use(i).prefill_scratch,
-             rk::prefill_sizes(d).total() + (e.devices() > 1 ? rk::pf_link_bytes(d, i) : 0));
-  std::printf("1. walk: %zu chunk(s) x %zu + %zu launches on %u device(s); prefill scratch %.3f GB a device = the "
-              "plan's\n%s\n", chunks, per_chunk, rk::kPrefillHeadLaunches, e.devices(),
-              rk::prefill_sizes(d).total() / 1e9, e.memory_line().c_str());
+  CHECK_EQ(e.memory_use().prefill_scratch, rk::prefill_sizes(d).total());
+  std::printf("1. walk: %zu chunk(s) x %zu + %zu launches; prefill scratch %.3f GB = the plan's\n%s\n", chunks,
+              per_chunk, rk::kPrefillHeadLaunches, rk::prefill_sizes(d).total() / 1e9, e.memory_line().c_str());
   const Snap a = snap(e, n, true);
 
   // ---- 2. determinism ----------------------------------------------------------------------
@@ -295,14 +284,14 @@ int run_all(rk::KolibriEngine& e, const Ids& prompt) {
     std::partial_sort(s.begin(), s.begin() + 2, s.end(), std::greater<float>());
     const float ulp = std::fabs(common::bf16_to_f32(uint16_t(common::f32_to_bf16(s[0]) + 1)) - s[0]);
     determined[j] = s[0] - s[1] >= ulp;
-    dtok[j] = e.control(e.devices() - 1).cur_token[0];
+    dtok[j] = e.control().cur_token[0];
     e.ingest({dtok[j]});
   }
   uint32_t agree = 0, det = 0, det_agree = 0;
   e.reset();
   e.prefill(prompt);
   for (uint32_t j = 0; j < kGen; ++j) {
-    const uint32_t got = e.control(e.devices() - 1).cur_token[0];
+    const uint32_t got = e.control().cur_token[0];
     agree += got == dtok[j];
     if (determined[j]) {
       ++det;
@@ -342,82 +331,6 @@ int run_split(rk::KolibriEngine& e, const Ids& ids) {
   return ok ? 0 : 1;
 }
 
-// One card against two, bitwise (last clause). Both engines on the same checkpoint.
-int run_pp(kolibri_rig::Rig& rig, const std::string& snapdir, kolibri_rig::Options o, const Ids& ids) {
-  struct Run {
-    Snap one, rep, cont, c16;
-  };
-  const auto runs = [&](rk::KolibriEngine& e) {
-    Run r;
-    const uint32_t n = uint32_t(ids.size());
-    e.reset();
-    e.prefill(ids);
-    r.one = snap(e, n, true);
-    if (e.devices() == 2) {
-      const runtime::Control c0 = e.control(0), c1 = e.control(1);
-      CHECK(std::memcmp(&c0, &c1, sizeof c0) == 0);   // the mirror after the head
-      for (uint32_t i = 0; i < 2; ++i) std::printf("   device %u: %zu prefill launches\n", i, e.prefill_launches(i));
-    }
-    e.reset();
-    e.prefill(ids);
-    r.rep = snap(e, n, true);   // a second immediate prefill (the recorded arm went with prefill replay)
-    e.reset();
-    e.prefill(Ids(ids.begin(), ids.begin() + 1000));
-    e.prefill(Ids(ids.begin() + 1000, ids.end()));
-    r.cont = snap(e, n, false);
-    e.reset();
-    e.prefill(ids, 16);
-    r.c16 = snap(e, n, false);
-    return r;
-  };
-  kolibri_rig::Options o2 = o;   // two cards at the asked split (pp2:<s>), else 3 (the synthetic's 5 layers)
-  o2.devices = 2;
-  o2.split = o.split ? o.split : 3;
-  o2.prefill_timeout_ms = 5000;   // P4's bound below
-  o.devices = 1;
-  o.split = 0;
-  kolibri_rig::build(rig, snapdir, o);
-  const Run one = runs(*rig.eng);
-  kolibri_rig::build(rig, snapdir, o2);
-  const model::Kolibri1Desc& d = rig.eng->model().desc;
-  for (uint32_t i = 0; i < 2; ++i) CHECK(rig.eng->prefill_launches(i) == 0);
-  const Run two = runs(*rig.eng);
-  const bool a = two.one == one.one, b = two.rep == one.rep && two.rep == one.one, c = two.cont == one.cont,
-             e = two.c16 == one.c16;
-  // P4 on the prefill hand-off: device 0's half of the first chunk dropped - the prefill throws within its
-  // bound (5 s here), the next one says reset() first, reset() recovers bitwise.
-  bool p4 = false;
-  {
-    rk::KolibriEngine& en = *rig.eng;
-    en.reset();
-    en.drop_next_handoff();
-    const auto t0 = std::chrono::steady_clock::now();
-    std::string what;
-    try {
-      en.prefill(ids);
-    } catch (const std::exception& ex) {
-      what = ex.what();
-    }
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    bool refused = false;
-    try {
-      en.prefill(ids);
-    } catch (const std::exception&) {
-      refused = true;
-    }
-    en.reset();
-    en.prefill(ids);
-    const bool back = snap(en, uint32_t(ids.size()), true) == one.one;
-    p4 = !what.empty() && what.find("device 1") != std::string::npos && s < 30.0 && refused && back;
-    std::printf("P4: a dropped prefill hand-off threw after %.1f s (\"%.120s\"); the next prefill %s; reset() "
-                "recovers %s\n", s, what.c_str(), refused ? "refused" : "RAN", back ? "bitwise" : "DIFFERENTLY");
-  }
-  std::printf("pp: --pp 2 --pipeline-split %u vs --pp 1 (%u layers): one prefill %s, recorded + replayed %s, split "
-              "continuation (1000 + rest) %s, chunks of 16 %s\n", rig.eng->split(), d.layers,
-              a ? "bitwise" : "DIFFERS", b ? "bitwise" : "DIFFERS", c ? "bitwise" : "DIFFERS", e ? "bitwise" : "DIFFERS");
-  return a && b && c && e && p4 ? 0 : 1;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -428,30 +341,20 @@ int main(int argc, char** argv) {
     return 77;
   }
   const std::string mode = argc > 3 ? argv[3] : "all";
-  CHECK(mode == "all" || mode == "split" || mode == "pp");
+  CHECK(mode == "all" || mode == "split");
   kolibri_rig::Options o;
   o.max_len = kMaxLen;
   for (int i = 4; i < argc; ++i) {
     const std::string x = argv[i];
     if (x == "int8") {
       o.int8_head = true;
-    } else if (x == "pp2") {
-      o.devices = 2;
-    } else if (x.rfind("pp2:", 0) == 0) {
-      o.devices = 2;
-      o.split = uint32_t(std::strtoul(x.c_str() + 4, nullptr, 10));
     } else {
-      std::fprintf(stderr, "kolibri_prefill_test: unknown flag %s (int8, pp2[:split])\n", x.c_str());
+      std::fprintf(stderr, "kolibri_prefill_test: unknown flag %s (int8)\n", x.c_str());
       return 2;
     }
   }
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(snapdir);
-  if ((mode == "pp" || o.devices == 2) && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: two cards needed, Level Zero shows %u\n", l0::Context::gpu_count());
-    return 77;
-  }
-  if ((mode == "pp" || o.devices == 1) &&
-      !rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), true)) {
+  if (!rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), true)) {
     std::printf("SKIP: %s (%u layers) does not fit one card with the prefill scratch\n", snapdir.c_str(), pre.layers);
     return 77;
   }
@@ -460,18 +363,12 @@ int main(int argc, char** argv) {
   Ids ids(kN);
   for (uint32_t i = 0; i < kN; ++i) ids[i] = base[i % base.size()];
   kolibri_rig::Rig rig;
-  if (mode == "pp") {
-    const int rc = run_pp(rig, snapdir, o, ids);
-    std::printf("kolibri_prefill_test pp %s\n", rc == 0 ? "OK" : "FAILED");
-    return rc;
-  }
   kolibri_rig::build(rig, snapdir, o);
   rk::KolibriEngine& e = *rig.eng;
   std::printf("kolibri_prefill_test %s: %zu ids, %u layers (%s attention arm), lm_head %s, flash attention "
-              "(both halves), %u device(s)%s; %zu decode launches\n", mode.c_str(), ids.size(),
+              "(both halves); %zu decode launches\n", mode.c_str(), ids.size(),
               e.model().desc.layers, model::kol_attn_form_name(e.model().desc.attn), o.int8_head ? "int8" : "bf16",
-              e.devices(),
-              e.devices() == 2 ? (std::string(", split ") + std::to_string(e.split())).c_str() : "", e.launches());
+              e.launches());
   const int rc = mode == "split" ? run_split(e, ids) : run_all(e, ids);
   std::printf("kolibri_prefill_test %s %s\n", mode.c_str(), rc == 0 ? "OK" : "FAILED");
   return rc;

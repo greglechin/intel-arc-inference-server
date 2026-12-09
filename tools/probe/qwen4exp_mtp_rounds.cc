@@ -3,7 +3,7 @@
 // table on the drive, --weights-cache), request 0 prefills `prompt`, then `rounds` greedy rounds at K 3 after 20
 // warm-up rounds - draft(3), verify(3), the accepted prefix, commit - each part's mean ms and the ids a round. Two
 // runs, N 1 and N 4, split a served lone request's cost on the pool between the engine's rounds and the server's path.
-//   qwen4exp_mtp_rounds <checkpoint> pp|tp <seqs> <rounds> <weights-cache-dir> <prompt.ids> [K] [auto|gpu|cpu]
+//   qwen4exp_mtp_rounds <checkpoint> tp <seqs> <rounds> <weights-cache-dir> <prompt.ids> [K] [auto|gpu|cpu]
 // (K 3 and --host-experts auto by default; --max-len auto, b70-serve's)
 #include <chrono>
 #include <cstdio>
@@ -12,7 +12,6 @@
 #include "check.h"
 #include "cli/hardware_gate.h"
 #include "cli/qwen4exp_decode.h"
-#include "runtime/qwen4exp/qwen4exp_engine.h"
 #include "runtime/qwen4exp/qwen4exp_tp_engine.h"
 #include "runtime/qwen4exp_rig.h"
 
@@ -48,19 +47,18 @@ void rounds(E& e, uint32_t n, uint32_t K, const char* what) {
 
 int main(int argc, char** argv) {
   if (argc < 7) {
-    std::fprintf(stderr, "usage: %s <checkpoint> pp|tp <seqs> <rounds> <weights-cache-dir> <prompt.ids>\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <checkpoint> tp <seqs> <rounds> <weights-cache-dir> <prompt.ids>\n", argv[0]);
     return 2;
   }
   namespace cq = cli::qwen4exp;
   const std::string snap = qwen4exp_rig::qwen4exp_snapshot(argv[1]);
   if (snap.empty()) return 77;
   const std::string mode = argv[2];
-  CHECK(mode == "pp" || mode == "tp");
+  CHECK(mode == "tp");
   cq::DecodeArgs a;
   a.path = snap;
-  a.pipe.mode = mode == "tp" ? cli::Parallel::Tp : cli::Parallel::Pp;
-  a.pipe.devices = mode == "tp" ? 1 : 2;
-  a.pp_given = true;
+  a.pipe.mode = cli::Parallel::Tp;
+  a.parallel_given = true;
   a.lm_head = loader::LmHeadForm::Int8;
   a.load_mtp = true;
   a.prefill = true;
@@ -78,7 +76,7 @@ int main(int argc, char** argv) {
   auto c0 = std::make_unique<l0::Context>(0u);
   auto c1 = std::make_unique<l0::Context>(*c0, 1u);
   std::vector<l0::Context*> ctx = {c0.get(), c1.get()};
-  const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1->memory_bytes()};
+  const std::array<size_t, model::kQ4TpCards> dev{c0->memory_bytes(), c1->memory_bytes()};
   const cq::Settled s = cq::settle(full, a, dev, a.path, &ple);
   loader::Q4LoadedModel model = loader::load_qwen4exp(
       ctx, a.path, s.max_len, s.placement, a.lm_head, 0, true, s.tier ? &*s.tier : nullptr,
@@ -86,19 +84,10 @@ int main(int argc, char** argv) {
   model.desc.seqs = s.desc.seqs;
   const std::string what = mode + " --max-num-seqs " + std::to_string(a.seqs) + ", max_len " + std::to_string(s.max_len) +
                            ", K " + std::to_string(K);
-  if (mode == "tp") {
-    runtime::qwen4exp::Qwen4ExpTpEngine e(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts);
-    e.prepare_prefill();
-    e.read_host_experts();
-    e.prefill(prompt);
-    rounds(e, n, K, what.c_str());
-  } else {
-    runtime::PipelineOptions opt;
-    runtime::qwen4exp::Qwen4ExpEngine e(ctx, std::move(model), s.max_len, false, opt, {}, a.host_experts);
-    e.prepare_prefill();
-    e.read_host_experts();
-    e.prefill(prompt);
-    rounds(e, n, K, what.c_str());
-  }
+  runtime::qwen4exp::Qwen4ExpTpEngine e(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts);
+  e.prepare_prefill();
+  e.read_host_experts();
+  e.prefill(prompt);
+  rounds(e, n, K, what.c_str());
   return 0;
 }

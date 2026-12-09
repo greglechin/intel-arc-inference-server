@@ -8,7 +8,6 @@
 #include "l0/memory.h"
 #include "loader/loader.h"
 #include "runtime/buffers.h"
-#include "runtime/pipeline_plan.h"
 #include "runtime/prefill/context.h"
 #include "runtime/prefill/kernels.h"
 #include "runtime/prefill_backend.h"
@@ -97,41 +96,6 @@ void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::L
   // a slot's positions: its page table's with a KV page pool (PrefillSlot::positions), else max_len
   pre(size_t(pos) + C + (slot ? slot->kv_base : 0) <= size_t(slot && slot->positions ? slot->positions : max_len))
   // the taps' sites cover every layer and none is the final norm's fold
-  pre(!taps || (taps->dst && taps->sites && taps->sites->size() == size_t(m.desc->layers) + 1 &&
-                taps->sites->back().empty()));
-
-// pipeline parallel prefill across two B70s: step_chunk restricted to one pipeline
-// stage's layers [st.first, st.last), on the device `cx` / `s` / `m` belong to - `m` a stage
-// model (runtime/pipeline_place.h: its layer_small holds the stage's layers, indexed by
-// layer - first) and the four state buffers the stage's own (PersistentBuffers' stage
-// constructor; `kv` laid out for st.fa layers). For every layer the same launches, arguments
-// and order as step_chunk, so the two stages compute exactly what one card does (P1):
-//
-//   stage 0  pf_embed_gather of `ids` (C ids; the caller's buffer, so two chunks' ids can be
-//            in flight), layers [0, s), then layer s's pf_res_fold - the cut. Device 0 hands
-//            off `s.resid` (C rows) and `s.norm_sumsq`.
-//   stage 1  `ids` null: layer s from its pf_norm_finish over the resid and norm sums the
-//            caller copied into `s` from the hand-off, then layers (s, L). step_head after
-//            the last chunk, as on one card.
-//
-// L0 backends and the flash attention only; `ctrl` is any Control block holding the chunk's
-// pos / n_active (the pipeline keeps one per chunk in flight). Throws, by name, for another
-// attention or cache path; the bounds below are its contract.
-//
-// `taps` (a drafter across the split): step_chunk's, for the sites this stage walks - each device writes
-// its own taps' columns of the one staging ([row - r0][tap][hidden], on the drafter's device: device 0's copies go
-// into the other card's memory). Null is the walk above, unchanged.
-void step_stage(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m,
-                uint32_t max_len, void* ctrl, uint32_t pos, uint32_t C, const void* ids,
-                l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
-                l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q,
-                const PpStage& st, const PrefillTaps* taps = nullptr)
-  pre((q != nullptr) == (backend == PrefillBackend::L0Int8))
-  pre(C > 0 && C <= s.chunk_cap())
-  pre(size_t(pos) + C <= size_t(max_len))
-  // two stages: layers [0, s) and [s, layers); the first embeds (ids given), the second resumes from the hand-off
-  pre(st.first < st.last && st.last <= m.desc->layers && (st.has_embed() || st.has_head(*m.desc)))
-  pre(st.has_embed() == (ids != nullptr))
   pre(!taps || (taps->dst && taps->sites && taps->sites->size() == size_t(m.desc->layers) + 1 &&
                 taps->sites->back().empty()));
 
@@ -257,7 +221,7 @@ size_t step_mtp_kv_launches(uint32_t pos, uint32_t C);
 // per model - the layer counts and the gate||up slab count are the descriptor's.
 // `pos` is the chunk's first position - a short chunk deep in the cache splits its
 // attention (flash_split_span) and adds the merge per FA layer.
-// `one_card`: step_chunk's walk (false: the tp card's four-launch GDN form; a pipeline's two stages add up to true).
+// `one_card`: step_chunk's walk (false: the tp card's four-launch GDN form).
 size_t step_chunk_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
                            KvCache kv = KvCache::Bf16, uint32_t pos = 0, bool one_card = true);
 // step_pass's launches on one card: step_chunk_launches at the pass's rows, its one run's per-run launches replaced
@@ -265,7 +229,7 @@ size_t step_chunk_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t
 size_t step_pass_launches(const model::ModelDesc& d, PrefillBackend b, std::span<const std::pair<uint32_t, uint32_t>> runs,
                           KvCache kv = KvCache::Bf16);
 inline constexpr size_t kStepHeadLaunches = 5;   // 2 norm + lm_head + 2 argmax
-// on a dense model's one-card walk (and a pipeline stage's and a tp card's unit) l0-int8's linears (the
+// on a dense model's one-card walk (and a tp card's unit) l0-int8's linears (the
 // MLP's, and the mixer's: walk_layers, step_tp_unit) take the bf16 l0 walk on a chunk of at most this many rows
 // - pf_gemm_q4, or the slab walk with pf_gemm_small - instead of the h8 walk, whose per-chunk rotated int8
 // rebuild of every weight costs a full chunk's time whatever the rows (tools/probe/probe_int8_short.cc). Not
@@ -277,16 +241,5 @@ inline constexpr uint32_t kInt8Bf16MlpMaxRows = 640;
 inline PrefillBackend dense_mlp_backend(PrefillBackend b, uint32_t C) {
   return b == PrefillBackend::L0Int8 && C <= kInt8Bf16MlpMaxRows ? PrefillBackend::L0 : b;
 }
-// one layer's launches, and a stage's: its
-// layers, the embed on stage 0 and the cut's fold, less the fold stage 1 resumes after - so
-// the two stages add up to step_chunk_launches plus step_cut_extra_launches (the pipeline
-// asserts it). `pos` as there.
-size_t step_layer_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
-                           model::LayerKind kind, KvCache kv = KvCache::Bf16, uint32_t pos = 0);
-size_t step_stage_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
-                           const PpStage& st, KvCache kv = KvCache::Bf16, uint32_t pos = 0);
-// What the cut adds over one card: the input norm is one fused pf_res_norm on one card, at the cut the
-// fold on stage 0 plus the norm-finish on stage 1 - one launch more.
-size_t step_cut_extra_launches(const model::ModelDesc& d);
 
 }  // namespace runtime::prefill

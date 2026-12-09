@@ -52,13 +52,11 @@
 #include "cli/inkling2_decode.h"
 #include "runtime/inkling2/inkling2_engine.h"
 #include "runtime/inkling2/inkling2_window.h"
-#include "runtime/inkling2/inkling2_pp_engine.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
-#include "cli/kolibri_decode.h"
 #include "cli/qwen4exp_decode.h"
 #include "cli/max_len.h"
 #include "cli/pipeline_args.h"
-#include "cli/pipeline_decode.h"
+#include "cli/parallel_auto.h"
 #include "cli/tp_decode.h"
 #include "cli/spec_args.h"
 #include "kernels/kernels.h"
@@ -109,7 +107,7 @@ using cli::flags::Help;
 using cli::flags::Hidden;
 using cli::flags::Section;
 struct Flags {
-  [[=Help("", "print Inkling's memory plan from checkpoint headers (both cards' with --parallel pp or tp)")]] bool plan = false;
+  [[=Help("", "print Inkling's memory plan from checkpoint headers (both cards' with --parallel tp)")]] bool plan = false;
   [[=Help("<file>", "whitespace-separated token ids")]] std::string ids;
   [[=Help("<N>", "ids to generate, greedily; t/s on stderr")]] Arg<uint32_t> n;
   [[=Help("", "run the prompt through the engine's prefill instead of one decode replay per id")]] bool prefill = false;
@@ -130,17 +128,14 @@ struct Flags {
   [[=Help("L", "KV cache and RoPE capacity. The default is auto for Inkling and 16384 for other\n"
                "models. Auto finds the largest length that fits.")]]
   Arg<std::string> max_len{"16384"};
-  [[=Help("P", "auto: one card when the model and the context fit it, else pp; 1;\n"
-               "pp: the layers over two cards (--prefill runs the two-card chunk\n"
-               "pipeline). Kolibri-1 defaults to two cards.\n"
-               "tp (Qwen3.8): tensor parallel, every layer split over two cards\n"
+  [[=Help("P", "auto: one card when the model and the context fit it, else tp; 1;\n"
+               "tp: tensor parallel, every layer split over two cards\n"
                "(--prefill and --spec mtp / auto run on both cards).")]]
   std::string parallel = "auto";
-  [[=Help("auto|N", "pp: device 0 runs layers [0, N); an override, it implies pp.")]] Arg<std::string> pipeline_split{"auto"};
-  [[=Help("N|auto", "Kolibri-1 / Qwen3.8-Flash-Next: load only the first N layers\n"
+  [[=Help("N|auto", "Qwen3.8-Flash-Next: load only the first N layers\n"
                     "(development mode; Flash-Next also takes auto). Flash-Next without it loads whole: the\n"
                     "experts that do not fit the cards are read from pinned host memory.")]]
-  Arg<std::string> layers;   // Kolibri-1, Qwen3.8-Flash-Next
+  Arg<std::string> layers;   // Qwen3.8-Flash-Next
   [[=Help("auto|gpu|cpu", "how experts held in host RAM are served: auto picks per step from a\n"
                           "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
                           "computes them on the CPU.")]]
@@ -201,10 +196,10 @@ void usage() {
   std::print(
       stderr,
       "usage: b70-decode <snapshot-or-repo> --ids <file> --n <N> [--prefill] [--spec mtp|dflash]\n"
-      "                                     [--max-len 16384|auto] [--parallel auto|1|pp|tp]\n"
+      "                                     [--max-len 16384|auto] [--parallel auto|1|tp]\n"
       "       b70-decode <snapshot-or-repo> [--ids <file> --n <N> [--prefill]] --bench [--prefill-length N[,N...]] [--tg N]\n"
       "       b70-decode <Inkling snapshot-or-repo> --plan [--max-len auto] [--spec auto|off] [--kv-cache int8]\n"
-      "                                     [--parallel pp]\n"
+      "                                     [--parallel tp]\n"
       "\n"
       "  ids in, ids out (no tokenizer: tools/oracle/tokenize.py turns text into an --ids file);\n"
       "  stdout is one generated id per line, everything else goes to stderr. The model is chosen\n"
@@ -654,12 +649,11 @@ int run_profile(l0::Context& ctx, const loader::LoadedModel& model,
 // long-context checks diff (queue row 6). The last positions of max_len fall back to K = 0
 // (max_verify_k), and ids past --n are not printed.
 //
-// the same loop over runtime::PipelineEngine (`--parallel pp --spec mtp`): the engines share the
+// the same loop over runtime::TpEngine (`--parallel tp --spec mtp`): the engines share the
 // draft / verify / commit contract; the pending id is read through pending_of.
 uint32_t pending_of(runtime::Engine& e) {
   return e.buffers().control.as<runtime::Control>()->cur_token[0];
 }
-uint32_t pending_of(runtime::PipelineEngine& e) { return e.pending(); }
 uint32_t pending_of(runtime::TpEngine& e) { return e.pending(); }
 
 template <class Eng>
@@ -863,9 +857,8 @@ int run_inkling(const std::string& path, const Flags& f) {
     throw std::runtime_error("--prefill-length 0 would prefill nothing");
   const uint32_t depth = f.prefill_length.given ? *std::max_element(lens.begin(), lens.end()) : f.depth.value;
   uint32_t planned_chunk = prompt_pass || f.profile ? chunk : 0;   // --profile ingests by the prompt pass
-  if (f.layers.given || f.pipeline_split.given ||
-      (f.parallel != "auto" && f.parallel != "1" && f.parallel != "pp" && f.parallel != "tp"))
-    throw std::runtime_error("Inkling decode runs on one card, --parallel pp or --parallel tp");
+  if (f.layers.given || (f.parallel != "auto" && f.parallel != "1" && f.parallel != "tp"))
+    throw std::runtime_error("Inkling decode runs on one card or --parallel tp");
   // The int8 prompt pass runs on the int8 cache (its scores read the int8 keys), as on a dense model.
   const auto kv_flag = f.kv_cache.empty() ? runtime::KvCache::Bf16 : cli::parse_kv_cache_arg(f.kv_cache);
   const bool kv8 = cli::int8_pass_kv(backend, true, f.kv_cache, kv_flag) == runtime::KvCache::Int8;
@@ -881,7 +874,7 @@ int run_inkling(const std::string& path, const Flags& f) {
     throw std::runtime_error("Inkling requires a positive generation length and --spec-max from 1 to 7");
   if (f.profile && f.repeats.value == 0) throw std::runtime_error("Inkling --repeats must be positive");
 
-  if (!f.dump_taps.empty() && (f.ids.empty() || f.bench || f.parallel == "pp" || f.parallel == "tp" || f.spec_max.given ||
+  if (!f.dump_taps.empty() && (f.ids.empty() || f.bench || f.parallel == "tp" || f.spec_max.given ||
                                spec == "dflash"))
     throw std::runtime_error("--dump-taps takes --ids and --n on one card");
   const loader::Inkling2Checkpoint checkpoint(path, spec == "dflash" ? f.draft_model.value : "");
@@ -919,29 +912,20 @@ int run_inkling(const std::string& path, const Flags& f) {
            runtime::inkling2::sizes(desc, weights, length.value, draft, planned_chunk, kv8, int8_pass).memory().total() <=
                card - reserve;
   };
-  // --parallel auto: one card when the asked context fits it, else pp.
-  const bool tp = f.parallel == "tp";
-  const bool pp = f.parallel == "pp" ||
+  // --parallel auto: one card when the asked context fits it, else tp.
+  const bool tp = f.parallel == "tp" ||
                   (f.parallel == "auto" && !length.is_auto && !one_card_fits() && hw.cards >= 2);
-  if (pp || tp) cli::require_two_devices(hw.cards);
+  if (tp) cli::require_two_devices_for_tp(hw.cards);
   std::optional<l0::Context> ctx1;
-  if (pp || tp) ctx1.emplace(ctx, 1);
-  const size_t cards = pp || tp ? std::min(card, ctx1->memory_bytes()) : card;
-  // pp without --prefill-chunk: the context at 2,048-row chunks, then 4,096 where both cards still hold it.
-  const bool pp_rows = pp && prompt_pass && !f.prefill_chunk.given;
-  if (pp_rows) planned_chunk = 2048;
+  if (tp) ctx1.emplace(ctx, 1);
+  const size_t cards = tp ? std::min(card, ctx1->memory_bytes()) : card;
   if (length.is_auto)
-    length.value = tp   ? runtime::inkling2::tp_max_len_that_fits(desc, weights, cards, reserve, draft, planned_chunk,
-                                                                  kv8, int8_pass)
-                   : pp ? runtime::inkling2::pp_max_len_that_fits(desc, weights, cards, reserve, draft, planned_chunk,
-                                                                  kv8, int8_pass)
-                        : runtime::inkling2::max_len_that_fits(desc, weights, card, reserve, draft, planned_chunk, kv8,
-                                                               int8_pass);
+    length.value = tp ? runtime::inkling2::tp_max_len_that_fits(desc, weights, cards, reserve, draft, planned_chunk,
+                                                                kv8, int8_pass)
+                      : runtime::inkling2::max_len_that_fits(desc, weights, card, reserve, draft, planned_chunk, kv8,
+                                                             int8_pass);
   if (ids.empty() || ids.size() + needed > length.value || (!first.empty() && first.size() + f.n.value > length.value))
     throw std::runtime_error("Set --max-len to fit the prompt and generated tokens");
-  if (pp_rows)
-    planned_chunk = std::max(planned_chunk, runtime::inkling2::pp_prefill_rows(desc, weights, cards, reserve,
-                                                                               length.value, draft, kv8, int8_pass));
   if (tp) {
     const uint32_t fits = runtime::inkling2::tp_max_len_that_fits(desc, weights, cards, reserve, draft, planned_chunk,
                                                                   kv8, int8_pass);
@@ -949,31 +933,18 @@ int run_inkling(const std::string& path, const Flags& f) {
       throw std::runtime_error("Inkling does not fit two cards under --parallel tp at --max-len " +
                                std::to_string(length.value) + ". Use --max-len auto or at most " + std::to_string(fits) +
                                ".");
-  } else if (pp) {
-    const uint32_t fits = runtime::inkling2::pp_max_len_that_fits(desc, weights, cards, reserve, draft, planned_chunk,
-                                                                  kv8, int8_pass);
-    if (fits < length.value)
-      throw std::runtime_error("Inkling does not fit two cards at --max-len " + std::to_string(length.value) +
-                               " with the " + (kv8 ? "int8" : "bf16") + " KV cache. Use --max-len auto or at most " +
-                               std::to_string(fits) + (kv8 ? "." : ", or add --kv-cache int8."));
   } else if (!one_card_fits()) {
     throw std::runtime_error(cli::inkling2::no_fit(desc, weights, card, reserve, draft, planned_chunk, length.value, kv8,
                                                    int8_pass));
   }
 
   std::optional<runtime::inkling2::Engine> one;
-  std::optional<runtime::inkling2::PpEngine> two;
   std::optional<runtime::inkling2::TpEngine> split;
   if (tp) {
     split.emplace(ctx, *ctx1, checkpoint, length.value, draft, planned_chunk, kv8, int8_pass);
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(("Inkling tp, card " + std::to_string(i)).c_str(),
                                                          split->memory(i), i ? ctx1->memory_bytes() : card));
-  } else if (pp) {
-    two.emplace(ctx, *ctx1, checkpoint, length.value, draft, planned_chunk, kv8, int8_pass);
-    for (uint32_t i = 0; i < 2; ++i)
-      std::print(stderr, "{}\n", runtime::format_memory(("Inkling pp, card " + std::to_string(i)).c_str(),
-                                                         two->memory(i), i ? ctx1->memory_bytes() : card));
   } else {
     one.emplace(ctx, checkpoint, length.value, draft, planned_chunk, kv8, int8_pass);
     if (!f.dump_taps.empty()) return dump_inkling_taps(*one, f, ids, n, chunk, path, desc.draft.taps);
@@ -985,17 +956,14 @@ int run_inkling(const std::string& path, const Flags& f) {
     std::print(stderr, "Inkling prompt pass: int8 - the attention linears int8 (rotated), int8 attention scores on the "
                "int8 cache, the pass's intermediate rows in bf16; the experts as in the bf16 pass\n");
   if (tp) return run_inkling_on(*split, f, ids, n, cap, draft, prompt_pass, chunk, first);
-  return pp ? run_inkling_on(*two, f, ids, n, cap, draft, prompt_pass, chunk, first)
-            : run_inkling_on(*one, f, ids, n, cap, draft, prompt_pass, chunk, first);
+  return run_inkling_on(*one, f, ids, n, cap, draft, prompt_pass, chunk, first);
 }
 
 // run_inkling's loops over one card's engine or the two-card one (the same calls).
 template <class E>
 int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, uint32_t n, uint32_t cap, bool draft,
                    bool prompt_pass, uint32_t chunk, const std::vector<uint32_t>& first) {
-  constexpr const char* kMode = std::is_same_v<E, runtime::inkling2::PpEngine>   ? " pp"
-                               : std::is_same_v<E, runtime::inkling2::TpEngine> ? " tp"
-                                                                                : "";
+  constexpr const char* kMode = std::is_same_v<E, runtime::inkling2::TpEngine> ? " tp" : "";
   const auto ingest = [&](const std::vector<uint32_t>& ids) {
     uint32_t next = 0;
     for (size_t i = 0; i < ids.size();) {
@@ -1085,10 +1053,7 @@ int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, 
   }
   // the chunk rows of a prompt pass of `len` ids: --prefill-chunk, else on two cards the engine's pick for the length
   const auto rows = [&](size_t len) -> uint32_t {
-    if constexpr (std::is_same_v<E, runtime::inkling2::PpEngine>) {
-      if (!f.prefill_chunk.given)
-        return std::min(engine.prefill_rows(), runtime::inkling2::PpEngine::chunk_rows(len));
-    } else if constexpr (!std::is_same_v<E, runtime::inkling2::Engine>) {
+    if constexpr (!std::is_same_v<E, runtime::inkling2::Engine>) {
       if (!f.prefill_chunk.given) return E::chunk_rows(len);
     }
     return chunk;
@@ -1113,9 +1078,7 @@ int run_inkling_on(E& engine, const Flags& f, const std::vector<uint32_t>& ids, 
     namespace ri = runtime::inkling2;
     const bool df2 = engine.dflash();
     runtime::inkling2::DraftWindow window(
-        std::is_same_v<E, ri::PpEngine>   ? std::span<const ri::DepthCost>(df2 ? ri::kPpDflashCosts.data() : ri::kPpCosts.data(),
-                                                                           df2 ? ri::kPpDflashCosts.size() : ri::kPpCosts.size())
-        : std::is_same_v<E, ri::TpEngine> ? std::span<const ri::DepthCost>(df2 ? ri::kTpDflashCosts.data() : ri::kTpCosts.data(),
+        std::is_same_v<E, ri::TpEngine> ? std::span<const ri::DepthCost>(df2 ? ri::kTpDflashCosts.data() : ri::kTpCosts.data(),
                                                                            df2 ? ri::kTpDflashCosts.size() : ri::kTpCosts.size())
         : df2 ? std::span<const ri::DepthCost>(ri::kOneCardDflashCosts) : std::span<const ri::DepthCost>(ri::kOneCardCosts));
     uint32_t iterations = 0, proposed = 0, accepted = 0, plain_steps = 0;
@@ -1194,7 +1157,7 @@ int run(int argc, char** argv) {
     return cli::inkling2::plan(path, cli::parse_max_len(f.max_len.given ? f.max_len.value : "auto"),
                                f.spec.given ? f.spec.value : "auto",
                                !f.kv_cache.empty() && cli::parse_kv_cache_arg(f.kv_cache) == runtime::KvCache::Int8,
-                               f.parallel == "pp", f.parallel == "tp");
+                               f.parallel == "tp");
   }
   const auto host_experts = cli::qwen4exp::host_experts_mode(f.host_experts);
   if (f.host_experts != "auto" && !cli::qwen4exp::is_qwen4exp(path))
@@ -1236,7 +1199,6 @@ int run(int argc, char** argv) {
   runtime::KvCache kv_cache = f.kv_cache.empty() ? runtime::default_kv_cache() : cli::parse_kv_cache_arg(f.kv_cache);
   cli::PipelineArgs pipe;
   cli::parse_parallel(f.parallel, pipe);
-  if (f.pipeline_split.given) cli::parse_pipeline_split(f.pipeline_split.value, pipe);
   const bool have_layers = f.layers.given;
   const bool layers_auto = have_layers && f.layers.value == "auto";   // Qwen3.8-Flash-Next's planner N
   const uint32_t layers = have_layers && !layers_auto ? cli::flags::parse_u32("--layers", f.layers.value) : 0;
@@ -1276,22 +1238,16 @@ int run(int argc, char** argv) {
                              " --profile time the plain list (mtp_gpu_test --bench times MTP)");
   if (have_spec_max && !have_spec) throw std::runtime_error("--spec-max caps a proposer's drafts: name it with --spec");
   cli::refuse_replica_in_decode(pipe);   // two requests at once is b70-serve's
-  cli::resolve_overrides(pipe);   // --pipeline-split under --parallel auto: pp
-  const bool pp_given = pipe.given();
+  const bool parallel_given = pipe.given();
   // The model family decides which proposers exist (cli/spec_args.h).
-  const bool fam_kol = cli::kolibri::is_kolibri(path);
-  const bool fam_q4 = !fam_kol && cli::qwen4exp::is_qwen4exp(path);
-  const std::string model_name = fam_kol ? "Kolibri-1" : fam_q4 ? "Qwen3.8-Flash-Next" : "this model";
-  const cli::Spec spec =
-      cli::resolve_spec(spec_arg, fam_q4 ? cli::SpecFamily::Qwen4Exp : fam_kol ? cli::SpecFamily::None : cli::SpecFamily::Qwen,
-                        model_name, have_spec_max, spec_max, dflash.have_model);
+  const bool fam_q4 = cli::qwen4exp::is_qwen4exp(path);
+  const cli::Spec spec = cli::resolve_spec(spec_arg, have_spec_max, spec_max, dflash.have_model);
   const bool mtp_on = spec.kind == cli::SpecKind::Mtp;
   const bool mtp_auto = mtp_on && spec.adaptive;
   const uint32_t mtp_k = mtp_on ? spec.max_k : 0;
   // --parallel tp's refusals, before any device (cli/pipeline_args.h check_tp).
   // --spec mtp / auto run under tensor parallel (the head whole on each card); DFlash only in b70-serve
-  cli::check_tp(pipe, {spec.kind == cli::SpecKind::DFlash, profile,
-                       fam_kol});   // Qwen3.8-Flash-Next runs --parallel tp too (cli/qwen4exp_decode.h)
+  cli::check_tp(pipe, {spec.kind == cli::SpecKind::DFlash, profile});
   // The prefill flags (interfaces.md's CLI contract). They are pure
   // argument validation and are checked BEFORE l0::Context like every other
   // rejection, so `b70_cli_reject` can grade them without a device - and so a
@@ -1351,41 +1307,8 @@ int run(int argc, char** argv) {
   dflash.on = spec.kind == cli::SpecKind::DFlash;
   if (dflash.on) dflash.max_k = spec.max_k;
   cli::dflash::check_flags(dflash);
-  if (dflash.on) cli::dflash::check_engine(dflash, pipe.on(), kv_cache);
-  // Kolibri-1 (model_type kolibri1) runs runtime::kolibri::KolibriEngine on one or two
-  // cards - dispatched here, before the Qwen engine's pipeline and kv-cache rules (its own refusals,
-  // cli/kolibri_decode.h, replace them: --parallel defaults to 2 there). A path that does not resolve is
-  // not Kolibri - the flows below report it, so every rejection keeps its order.
-  if (fam_kol) {
-    if (dflash.on)
-      throw std::runtime_error("--spec dflash is built for Qwen3.8 beside its drafter; Kolibri-1 has none");
-    if (layers_auto) throw std::runtime_error("--layers auto is Qwen3.8-Flash-Next's; Kolibri-1 takes --layers N");
-    cli::kolibri::DecodeArgs ka;
-    ka.path = path;
-    ka.ids_path = ids_path;
-    ka.n = n;
-    ka.bench = bench;
-    ka.depth = depth;
-    ka.tg = tg;
-    ka.max_len = max_len_arg;
-    ka.reserve = mem_reserve;
-    ka.lm_head = lm_head;
-    ka.layers = layers;
-    ka.pipe = pipe;
-    ka.pp_given = pp_given;
-    ka.prefill = prefill;           // --ids through KolibriEngine::prefill
-    ka.pp = have_prefill_len;       // --prefill-length N already set depth = N above
-    ka.pp_lengths = prefill_lens;
-    ka.pp_chunk = pp_chunk;
-    ka.pp_backend_given = have_pp_backend;
-    ka.pp_backend = pp_backend;
-    ka.mtp = mtp_on;
-    ka.kv8 = kv_cache == runtime::KvCache::Int8;
-    ka.profile = profile;
-    return cli::kolibri::run_decode<StdoutToStderr>(ka);
-  }
-  // Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpEngine on one or two cards -
-  // dispatched here, beside Kolibri-1 and before the Qwen engine's pipeline and kv-cache rules (its own refusals,
+  // Qwen3.8-Flash-Next (model_type qwen4_exp) runs runtime::qwen4exp::Qwen4ExpEngine (one card) or Qwen4ExpTpEngine -
+  // dispatched here, before the Qwen engine's parallel and kv-cache rules (its own refusals,
   // cli/qwen4exp_decode.h: l0-int8 beside int8 KV, --spec mtp, the whole
   // model without --layers). A path that does not resolve is not this family - the flows below report it.
   if (f.max_num_seqs.given && !fam_q4)
@@ -1407,7 +1330,7 @@ int run(int argc, char** argv) {
     qa.layers = layers;
     qa.layers_auto = layers_auto;
     qa.pipe = pipe;
-    qa.pp_given = pp_given;
+    qa.parallel_given = parallel_given;
     qa.prefill = prefill || !f.dump_taps.empty();   // --ids through Qwen4ExpEngine::prefill
     qa.dump_taps = f.dump_taps;
     qa.host_experts = host_experts;
@@ -1426,17 +1349,14 @@ int run(int argc, char** argv) {
     return cli::qwen4exp::run_decode<StdoutToStderr>(qa);
   }
   if (have_layers)
-    throw std::runtime_error("--layers belongs to Kolibri-1's and Qwen3.8-Flash-Next's development modes (load only "
-                             "the first N layers); this checkpoint is neither model_type kolibri1 nor "
-                             "qwen4_exp");
+    throw std::runtime_error("--layers belongs to Qwen3.8-Flash-Next's development mode (load only the first N "
+                             "layers); this checkpoint is not model_type qwen4_exp");
   runtime::PrefillPath pp_path = cli::prefill_path(
       have_prefill_len || prefill,
       have_pp_backend ? pp_backend : runtime::prefill::default_prefill_backend());
   if (have_prefill_len || prefill) cli::check_int8_prefill_kv8(pp_path.backend, kv_cache, int8_dense);
   if (profile && kv_cache == runtime::KvCache::Int8)
     throw std::runtime_error("--profile captures its own bf16-KV list; it has no --kv-cache int8");
-  // --parallel's refusals are argument-only, so they come before the device too.
-  cli::check_pipeline(pipe, {prefill, have_prefill_len, mtp_on, profile});
 
   // Everything that can be judged without the device or the 19 GB checkpoint is
   // judged first: failing on a typo'd --ids path after a 13-second load is a
@@ -1473,7 +1393,6 @@ int run(int argc, char** argv) {
   }
   const model::ModelDesc& desc =
       loader::check_checkpoint(snapshot_dir, cli::load_len(max_len_arg, trained), pipe.tp());
-  if (pipe.on() && !pipe.split_auto) runtime::require_split(desc, pipe.split);
   const uint32_t asked_cap = have_prefill_len || prefill ? runtime::prefill_chunk_cap_for(pp_chunk, desc) : 0;
   if (dflash.on) cli::dflash::resolve_format(dflash, &desc);
   if (synthetic) {
@@ -1482,6 +1401,17 @@ int run(int argc, char** argv) {
   }
 
   const cli::Hardware hw = cli::hardware_gate();
+  // --parallel auto (the zero-config cleanup): one card when the model and the asked context fit it, else
+  // tensor parallel (cli::fits_one_card, from the checkpoint's descriptor before the load).
+  if (pipe.mode == cli::Parallel::Auto &&
+      !cli::fits_one_card(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path, hw.card_bytes, mem_reserve)) {
+    std::print(stderr, "parallel: auto -> tp (the model and the context do not fit one card)\n");
+    if (hw.cards < 2)
+      throw std::runtime_error("--parallel auto: this model at this --max-len does not fit one card and Level Zero "
+                               "shows one - a shorter --max-len, or both cards visible (ZE_AFFINITY_MASK=0,1)");
+    pipe.mode = cli::Parallel::Tp;
+    cli::check_tp(pipe, {dflash.on, profile});
+  }
   // tensor parallel, its own flow (cli/tp_decode.h).
   if (pipe.tp()) {
     cli::TpDecodeArgs ta;
@@ -1508,47 +1438,6 @@ int run(int argc, char** argv) {
     ta.run_mtp = [&](runtime::TpEngine& e) { return generate_mtp(e, n, mtp_auto, mtp_k, lm_head, true); };
     return cli::run_tp_decode<StdoutToStderr>(ta);
   }
-  // --parallel auto (the zero-config cleanup): one card when the model and the asked context fit it, else
-  // pipeline parallel (cli::parallel_auto, from the checkpoint's descriptor before the load).
-  if (pipe.mode == cli::Parallel::Auto) {
-    pipe.devices = cli::parallel_auto(snapshot_dir, max_len_arg, mtp_on, kv_cache, pp_path,
-                                      hw.card_bytes, mem_reserve);
-    if (pipe.on()) {
-      std::print(stderr, "parallel: auto -> pp (the model and the context do not fit one card)\n");
-      if (hw.cards < 2)
-        throw std::runtime_error("--parallel auto: this model at this --max-len does not fit one card and Level Zero "
-                                 "shows one - a shorter --max-len, or both cards visible (ZE_AFFINITY_MASK=0,1)");
-      cli::check_pipeline(pipe, {prefill, have_prefill_len, mtp_on, profile});
-      if (dflash.on) cli::dflash::check_engine(dflash, true, kv_cache);
-    }
-  }
-  // two devices, its own flow (cli/pipeline_decode.h); --parallel 1 goes on below.
-  if (pipe.on()) {
-    cli::PipelineDecodeArgs pa;
-    pa.path = snapshot_dir;
-    pa.ids = ids;
-    pa.bench = bench;
-    pa.n = n;
-    pa.depth = depth;
-    pa.tg = tg;
-    pa.max_len = max_len_arg;
-    pa.trained = trained;
-    pa.reserve = mem_reserve;
-    pa.lm_head = lm_head;
-    pa.kv = kv_cache;
-    pa.pipe = pipe;
-    pa.check_len = check_len;
-    pa.prefill = prefill;
-    pa.bench_prefill = have_prefill_len;   // --prefill-length N already set depth = N
-    pa.lengths = prefill_lens;
-    pa.chunk = pp_chunk;
-    pa.pf = pp_path;
-    pa.mtp = mtp_on;   // --ids only (synthetic runs refused --spec mtp above)
-    if (bench) pa.ids_first = prompt;
-    pa.run_mtp = [&](runtime::PipelineEngine& e) { return generate_mtp(e, n, mtp_auto, mtp_k, lm_head); };
-    return cli::run_pipeline_decode<StdoutToStderr>(pa);
-  }
-
   l0::Context ctx(cli::active_pair[0]);
 
   loader::LoadedModel model = [&] {

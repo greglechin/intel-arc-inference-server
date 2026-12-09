@@ -1,6 +1,6 @@
 // Inkling 2 Mini's prefix-cache snapshots on the card, through the server's own path
 // (server::PrefixSession over cli::inkling2::Inkling2EngineAdapterT over runtime::inkling2::Engine):
-//   inkling2_snapshot_test <snapshot> [kv8] [pp]
+//   inkling2_snapshot_test <snapshot> [kv8]
 // For the plain decode and the drafted one (DSpark, K 7, greedy), each against the same request run cold (reset, one
 // prefill) on the same engine, bitwise:
 //   - a follow-up turn (the first turn's prompt + its output + new ids) restores the first turn's request-end snapshot;
@@ -9,8 +9,7 @@
 //   - --prefix-split-last's form: the last prompt id through one decode replay; the same prompt again restores its
 //     len - 1 snapshot and equals it;
 //   - a reset after a long session (25,000 ids), then a short prompt, equals that prompt right after the engine's start.
-// The int8 cache (`kv8`) runs the same with its own store key; `pp` runs it all on the two-card engine (both cards;
-// its mid-prompt snapshots from the shadows while the next chunks run). No snapshot: SKIP (77).
+// The int8 cache (`kv8`) runs the same with its own store key. No snapshot: SKIP (77).
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -20,7 +19,7 @@
 #include "check.h"
 #include "cli/inkling2_serve.h"
 #include "l0/context.h"
-#include "runtime/inkling2/inkling2_pp_engine.h"
+#include "runtime/inkling2/inkling2_engine.h"
 #include "server/prefix_cache.h"
 
 namespace {
@@ -127,17 +126,11 @@ int main(int argc, char** argv) {
     std::printf("SKIP: no Inkling 2 Mini snapshot\n");
     return 77;
   }
-  bool kv8 = false, pp = false;
+  bool kv8 = false;
   std::string dflash;   // dflash=DIR: the DFlash 2 drafter in DSpark's place, one card
   for (int i = 2; i < argc; ++i) {
     kv8 = kv8 || std::string(argv[i]) == "kv8";
-    pp = pp || std::string(argv[i]) == "pp";
     if (std::string_view(argv[i]).starts_with("dflash=")) dflash = argv[i] + 7;
-  }
-  CHECK(dflash.empty() || !pp);
-  if (pp && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: pp needs two cards\n");
-    return 77;
   }
   const loader::Inkling2Checkpoint checkpoint(argv[1], dflash);
   CHECK(checkpoint.has_drafter());
@@ -162,14 +155,8 @@ int main(int argc, char** argv) {
     if (after.out != fresh.out) ++bad;
     CHECK_EQ(bad, 0);
   };
-  if (pp) {
-    l0::Context card1(ctx, 1);
-    runtime::inkling2::PpEngine engine(ctx, card1, checkpoint, 32768, true, runtime::inkling2::kPrefillRows, kv8);
-    run(engine);
-  } else {
-    runtime::inkling2::Engine engine(ctx, checkpoint, 32768, true, runtime::inkling2::kPrefillRows, kv8);
-    run(engine);
-  }
-  std::printf("inkling2_snapshot_test OK (%s cache%s)\n", kv8 ? "int8" : "bf16", pp ? ", pp" : "");
+  runtime::inkling2::Engine engine(ctx, checkpoint, 32768, true, runtime::inkling2::kPrefillRows, kv8);
+  run(engine);
+  std::printf("inkling2_snapshot_test OK (%s cache)\n", kv8 ? "int8" : "bf16");
   return 0;
 }

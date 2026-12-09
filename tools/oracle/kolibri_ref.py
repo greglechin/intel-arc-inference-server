@@ -52,6 +52,14 @@ third_party/kolibri1/modeling_kolibri1.py in bf16 with eager attention, prompt a
 
 The KV cache keeps every position for full layers and the last W - 1 = 512 for sliding layers (the
 ring the engine keeps), so a cached decode reads exactly what a full forward reads.
+
+Bienenelfe 1.1 (model_type `kolibri1_1`, `Aleph-Alpha/Bienenelfe-1.1` dequantised to bf16; plugin
+3.0.0, third_party/kolibri1_1/modeling_kolibri1_1.py the port) is read by the same code with three
+changes: the `mlp_only_layers` run a dense SwiGLU MLP (`mlp.{gate,up,down}_proj`, no routing); the
+`indexed_attention` layers are sparse (third_party/kolibri1_1/indexed_attention.py: NVFP4 K/V, per-row
+key selection - the one implementation the port uses too); and a sparse layer whose
+`kv_source_layers` entry names another layer attends that layer's K/V. Layer-major runs keep each row
+batch's owner K/V and index-layer pools until the readers have run.
 """
 import os
 import sys
@@ -78,7 +86,9 @@ _spec.loader.exec_module(cpu_bf16)
 import torch.nn.functional as F  # noqa: E402
 
 THIRD_PARTY = os.path.join(_HERE, "third_party", "kolibri1")
-LAYER_TYPES = ("sliding_attention", "full_attention")
+THIRD_PARTY_1_1 = os.path.join(_HERE, "third_party", "kolibri1_1")
+LAYER_TYPES = ("sliding_attention", "full_attention", "indexed_attention")
+MODEL_TYPES = ("kolibri1", "kolibri1_1")
 
 
 def _load(name: str):
@@ -90,6 +100,10 @@ def _load(name: str):
 
 _dequant = _load("dequant")
 _stream = None
+# the sparse attention of Bienenelfe 1.1: plain torch, shared with the port
+_spec = _ilu.spec_from_file_location("kolibri1_1_indexed_attention", os.path.join(THIRD_PARTY_1_1, "indexed_attention.py"))
+IA = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(IA)
 
 
 def stream_mod():
@@ -124,11 +138,23 @@ class KConfig:
     bos_token_id: int | None = None
     eos_token_ids: list = field(default_factory=list)
     group_size: int | None = None      # GPTQ group size when the checkpoint is quantised
+    model_type: str = "kolibri1"
+    # Bienenelfe 1.1 (kolibri1_1); the defaults are Kolibri 1's: no dense layers, every layer its own K/V
+    mlp_only_layers: list = field(default_factory=list)
+    mlp_only_intermediate_size: int | None = None
+    index_layers: list = field(default_factory=list)
+    kv_source_layers: list = field(default_factory=list)
+    index_topk: int = 2048
+    index_pool_size: int = 16384
+    index_compression: int = 16
+    index_num_local_tokens: int = 128
+    index_num_sink_tokens: int = 8
+    index_num_heads: int = 12
 
     @classmethod
     def from_dict(cls, d: dict) -> "KConfig":
-        if d.get("model_type") not in (None, "kolibri1"):
-            raise ValueError(f"model_type {d.get('model_type')!r} is not kolibri1")
+        if d.get("model_type") not in (None, *MODEL_TYPES):
+            raise ValueError(f"model_type {d.get('model_type')!r} is not one of {MODEL_TYPES}")
         if d.get("hidden_act", "silu") != "silu":
             raise ValueError(f"hidden_act {d.get('hidden_act')!r}: Kolibri 1's experts are SiLU")
         if d.get("attention_bias"):
@@ -152,11 +178,26 @@ class KConfig:
             if q.get("quant_method") not in ("gptq", "auto-round"):
                 raise ValueError(f"quant_method {q.get('quant_method')!r}")
             kw["group_size"] = int(q["group_size"])
+        kw["model_type"] = d.get("model_type") or "kolibri1"
         c = cls(**kw)
         if not c.layer_types:
             raise ValueError("config.json has no layer_types")
-        if len(c.layer_types) != c.num_hidden_layers or set(c.layer_types) - set(LAYER_TYPES):
+        if not c.kv_source_layers:
+            c.kv_source_layers = list(range(c.num_hidden_layers))
+        allowed = set(LAYER_TYPES) if c.model_type == "kolibri1_1" else set(LAYER_TYPES[:2])
+        if len(c.layer_types) != c.num_hidden_layers or set(c.layer_types) - allowed:
             raise ValueError(f"layer_types: {c.layer_types}")
+        if c.model_type == "kolibri1_1":
+            sparse = [i for i in range(c.num_hidden_layers) if c.is_sparse(i)]
+            if sparse and (not c.index_layers or c.index_layers[0] != sparse[0] or not set(c.index_layers) <= set(sparse)):
+                raise ValueError(f"index_layers {c.index_layers}: sparse layers starting at {sparse[:1]}")
+            if c.index_num_heads != c.n_rep:
+                raise ValueError(f"index_num_heads {c.index_num_heads}: the query heads of K/V head 0 are {c.n_rep}")
+            if any(s != i and not (c.is_sparse(i) and s < i and c.owns_kv(s) and c.is_sparse(s))
+                   for i, s in enumerate(c.kv_source_layers)):
+                raise ValueError(f"kv_source_layers {c.kv_source_layers}: a sparse layer reads an earlier sparse owner")
+            if c.mlp_only_layers and not c.mlp_only_intermediate_size:
+                raise ValueError("mlp_only_layers needs mlp_only_intermediate_size")
         if "sliding_attention" in c.layer_types and not (c.sliding_window and c.sliding_window > 0):
             raise ValueError("sliding layers need sliding_window > 0")
         if c.num_attention_heads % c.num_key_value_heads:
@@ -177,6 +218,20 @@ class KConfig:
     def is_sliding(self, i: int) -> bool:
         return self.layer_types[i] == "sliding_attention"
 
+    def is_sparse(self, i: int) -> bool:
+        """Bienenelfe 1.1's non-sliding layers (Kolibri 1 has none: its full layers are dense)."""
+        return self.model_type == "kolibri1_1" and not self.is_sliding(i)
+
+    def is_dense(self, i: int) -> bool:
+        return i in self.mlp_only_layers
+
+    def owns_kv(self, i: int) -> bool:
+        return self.kv_source_layers[i] == i
+
+    def pool_source(self, i: int) -> int:
+        """The index layer whose pool sparse layer i selects from (itself for an index layer)."""
+        return max(j for j in self.index_layers if j <= i)
+
     @property
     def head_fp32(self) -> bool:
         return self.head_dtype in ("float32", "fp32")
@@ -191,7 +246,12 @@ def expected_names(c: KConfig) -> list[str]:
         p = f"model.layers.{i}."
         out += [p + n + ".weight" for n in ("input_layernorm", "post_attn_norm", "post_attention_layernorm",
                                             "post_ffn_norm")]
-        out += [p + f"self_attn.{n}.weight" for n in ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm")]
+        attn = ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm") if c.owns_kv(i) else \
+            ("q_proj", "o_proj", "q_norm")
+        out += [p + f"self_attn.{n}.weight" for n in attn]
+        if c.is_dense(i):
+            out += [p + f"mlp.{n}_proj.weight" for n in ("gate", "up", "down")]
+            continue
         out += [p + "mlp.gate.weight", p + "moe.router.expert_bias"]
         out += [p + f"mlp.shared_experts.{n}_proj.weight" for n in ("gate", "up", "down")]
         for e in range(c.num_experts):
@@ -403,10 +463,15 @@ def load_dense_layer(src, c: KConfig, i: int) -> dict:
     p = f"model.layers.{i}."
     d = {n: src.tensor(p + n + ".weight") for n in ("input_layernorm", "post_attn_norm",
                                                      "post_attention_layernorm", "post_ffn_norm")}
-    for n in ("q_proj", "k_proj", "v_proj", "o_proj"):
+    for n in ("q_proj", "k_proj", "v_proj", "o_proj") if c.owns_kv(i) else ("q_proj", "o_proj"):
         d[n] = src.linear(p + "self_attn." + n)
     d["q_norm"] = src.tensor(p + "self_attn.q_norm.weight")
-    d["k_norm"] = src.tensor(p + "self_attn.k_norm.weight")
+    if c.owns_kv(i):
+        d["k_norm"] = src.tensor(p + "self_attn.k_norm.weight")
+    if c.is_dense(i):
+        for n in ("gate", "up", "down"):
+            d["dense." + n] = src.linear(p + f"mlp.{n}_proj")
+        return d
     d["gate"] = src.tensor(p + "mlp.gate.weight")
     d["expert_bias"] = src.tensor(p + "moe.router.expert_bias")
     for n in ("gate", "up", "down"):
@@ -466,10 +531,13 @@ class KolibriRef:
 
     # one decoder layer, a batch of B rows of T tokens -----------------------------------------
     def attn(self, i: int, lw: LayerWeights, x: torch.Tensor, q_idx: torch.Tensor, cos, sin, cache,
-             pad: torch.Tensor | None = None) -> torch.Tensor:
+             pad: torch.Tensor | None = None, side: dict | None = None) -> torch.Tensor:
         """x [B, T, D] (input_layernorm output); q_idx [T] absolute positions; cache: None (no cache)
-        or the per-layer list (B == 1). pad [B, T] bool (True = a real token) masks padded keys."""
+        or the per-layer list (B == 1). pad [B, T] bool (True = a real token) masks padded keys.
+        side: what Bienenelfe 1.1's sparse layers hand on to later layers of the same rows."""
         c, ops = self.c, self.ops
+        if c.is_sparse(i):
+            return self.sparse_attn(i, lw, x, q_idx, cache, pad, side)
         B, T, _ = x.shape
         d, H, Hkv = c.head_dim, c.num_attention_heads, c.num_key_value_heads
         q = ops.linear(x, lw["q_proj"]).view(B, T, H, d)
@@ -495,6 +563,46 @@ class KolibriRef:
         o = attention(ops, q, k, v, ok, c.n_rep)
         return ops.linear(o, lw["o_proj"])
 
+    def sparse_attn(self, i: int, lw: LayerWeights, x: torch.Tensor, q_idx: torch.Tensor, cache, pad, side: dict):
+        """Bienenelfe 1.1's sparse layer: NoPE, no window, NVFP4 K/V and each row's selected keys
+        (indexed_attention.py). An owner that a later layer reads puts its K/V (all cached positions)
+        into `side`, the reader takes it from there; an index layer puts its pool, the others take
+        their index layer's."""
+        c, ops = self.c, self.ops
+        B, T, _ = x.shape
+        d, H, Hkv = c.head_dim, c.num_attention_heads, c.num_key_value_heads
+        q = rms_norm(ops, ops.linear(x, lw["q_proj"]).view(B, T, H, d), lw["q_norm"], c.rms_norm_eps).transpose(1, 2)
+        if c.owns_kv(i):
+            k = rms_norm(ops, ops.linear(x, lw["k_proj"]).view(B, T, Hkv, d), lw["k_norm"], c.rms_norm_eps)
+            k, v, k_idx = k.transpose(1, 2), ops.linear(x, lw["v_proj"]).view(B, T, Hkv, d).transpose(1, 2), q_idx
+            if cache is not None:
+                if cache[i] is not None:
+                    pk, pv, pidx = cache[i]
+                    k, v, k_idx = torch.cat([pk, k], 2), torch.cat([pv, v], 2), torch.cat([pidx, q_idx])
+                cache[i] = (k, v, k_idx)
+            if i in c.kv_source_layers[i + 1:]:          # kept only for the layers that read it
+                side[("kv", i)] = (k, v, k_idx)
+        else:
+            k, v, k_idx = side[("kv", c.kv_source_layers[i])]
+        kq, vq = IA.nvfp4_round(k), IA.nvfp4_round(v)
+        qr = IA.nvfp4_round(q[:, : c.index_num_heads]).float()
+        index = i in c.index_layers
+        pools = None if index else side[("pool", c.pool_source(i))]
+        K = k.shape[2]
+        ok = torch.zeros(B, 1, T, K, dtype=torch.bool, device=ops.device)
+        new_pools = []
+        for b in range(B):
+            cols = torch.arange(K) if pad is None else torch.nonzero(pad[b]).flatten()
+            hi = torch.searchsorted(k_idx[cols].contiguous(), q_idx.contiguous(), right=True)
+            vis, pool = IA.select(qr[b], kq[b, 0, cols].float(), k[b, 0, cols].float(), hi, c,
+                                  pool=None if pools is None else pools[b], source=index)
+            ok[b, 0][:, cols.to(ops.device)] = vis
+            new_pools.append(pool)
+        if index:
+            side[("pool", i)] = new_pools
+        o = attention(ops, q, kq, vq, ok, c.n_rep)
+        return ops.linear(o, lw["o_proj"])
+
     def ffn(self, i: int, lw: LayerWeights, x: torch.Tensor) -> tuple[torch.Tensor, Route]:
         """x [N, D] (post_attention_layernorm output) -> (MoE output [N, D], the routing)."""
         c, ops = self.c, self.ops
@@ -504,13 +612,23 @@ class KolibriRef:
                 lambda xs: mlp(ops, xs, lw["shared.gate"], lw["shared.up"], lw["shared.down"]))
         return y, rt
 
-    def decoder_layer(self, i, lw, h, q_idx, cos, sin, cache, rec=None, pad=None, on_route=None):
+    def decoder_layer(self, i, lw, h, q_idx, cos, sin, cache, rec=None, pad=None, on_route=None, side=None):
         c, ops = self.c, self.ops
         B, T, D = h.shape
-        a = self.attn(i, lw, rms_norm(ops, h, lw["input_layernorm"], c.rms_norm_eps), q_idx, cos, sin, cache, pad)
+        a = self.attn(i, lw, rms_norm(ops, h, lw["input_layernorm"], c.rms_norm_eps), q_idx, cos, sin, cache, pad,
+                      side)
         a = rms_norm(ops, a, lw["post_attn_norm"], c.rms_norm_eps)
         h = h + a
         x = rms_norm(ops, h, lw["post_attention_layernorm"], c.rms_norm_eps)
+        if c.is_dense(i):                         # Bienenelfe 1.1's dense prefix: no routing
+            m = mlp(ops, x, lw["dense.gate"], lw["dense.up"], lw["dense.down"])
+            m = rms_norm(ops, m, lw["post_ffn_norm"], c.rms_norm_eps)
+            h = h + m
+            if rec:
+                rec.add(f"mixer.L{i}", a[0])
+                rec.add(f"mlp.L{i}", m[0])
+                rec.add(f"resid.L{i}", h[0])
+            return h
         m, rt = self.ffn(i, lw, x.reshape(B * T, D))
         m = rms_norm(ops, m.view(B, T, D), lw["post_ffn_norm"], c.rms_norm_eps)
         h = h + m
@@ -538,9 +656,10 @@ class KolibriRef:
             rec.add("rope.cos", cos)
             rec.add("rope.sin", sin)
         h = ops.w(self.embed[ids])[None]
+        side = {}
         for i in range(c.num_hidden_layers):
             lw = self.layer(i)
-            h = self.decoder_layer(i, lw, h, pos, cos, sin, cache, rec)
+            h = self.decoder_layer(i, lw, h, pos, cos, sin, cache, rec, side=side)
             del lw
         return self.head(rms_norm(ops, h[0], self.norm_w, c.rms_norm_eps))
 
@@ -558,11 +677,11 @@ class KolibriRef:
             ids = torch.as_tensor(ids, dtype=torch.long).flatten()
             pos = torch.arange(pos0, pos0 + ids.numel())
             cos, sin = rope_cos_sin(ops, pos, c.head_dim, c.rope_theta)
-            st.append([ops.w(self.embed[ids])[None], pos, cos, sin, cache])
+            st.append([ops.w(self.embed[ids])[None], pos, cos, sin, cache, {}])
         for i in range(c.num_hidden_layers):
             lw = self.layer(i)
             for s in st:
-                s[0] = self.decoder_layer(i, lw, s[0], s[1], s[2], s[3], s[4])
+                s[0] = self.decoder_layer(i, lw, s[0], s[1], s[2], s[3], s[4], side=s[5])
             del lw
         out = []
         for s in st:
@@ -613,10 +732,11 @@ class KolibriRef:
             h[a:a + 64] = self.embed[seqs[a:a + 64]].to(ops.dt)
         pos = torch.arange(T)
         cos, sin = rope_cos_sin(ops, pos, c.head_dim, c.rope_theta)
+        sides = {a: {} for a in range(0, N, rows)}       # per row batch: Bienenelfe 1.1's owner K/V and pools
         for i in range(c.num_hidden_layers):
             t0 = time.time()
             lw = self.layer(i)
-            if load_all_experts:
+            if load_all_experts and not c.is_dense(i):
                 for e in range(c.num_experts):
                     lw.cache[e] = tuple(ops.w(t) for t in lw.expert(e))
             for a in range(0, N, rows):
@@ -625,7 +745,8 @@ class KolibriRef:
                 if on_route is not None:
                     seq_ix = torch.arange(a, b).repeat_interleave(T)
                     cb = (lambda layer, rt, s=seq_ix: on_route(layer, s, rt))
-                out = self.decoder_layer(i, lw, h[a:b].to(ops.device), pos, cos, sin, None, on_route=cb)
+                out = self.decoder_layer(i, lw, h[a:b].to(ops.device), pos, cos, sin, None, on_route=cb,
+                                         side=sides[a])
                 h[a:b] = out.to("cpu")
             del lw
             if log:
@@ -645,34 +766,39 @@ def nll(logits: torch.Tensor, ids) -> torch.Tensor:
 # --------------------------------------------------------------------------------------------
 # the transformers port (third_party/kolibri1), for cross-checks
 
-def hf_module():
-    """third_party/kolibri1/modeling_kolibri1.py, imported as a package (its relative import)."""
-    name = "kolibri1_vendored"
-    if name + ".modeling_kolibri1" in sys.modules:
-        return sys.modules[name + ".modeling_kolibri1"]
+def hf_module(model_type: str = "kolibri1"):
+    """The port as a package (its relative imports): third_party/kolibri1/modeling_kolibri1.py, or for
+    kolibri1_1 third_party/kolibri1_1/modeling_kolibri1_1.py (which imports the kolibri1 files)."""
+    name = model_type + "_vendored"
+    mod = f"{name}.modeling_{model_type}"
+    if mod in sys.modules:
+        return sys.modules[mod]
     pkg = types.ModuleType(name)
-    pkg.__path__ = [THIRD_PARTY]
+    pkg.__path__ = [THIRD_PARTY_1_1, THIRD_PARTY] if model_type == "kolibri1_1" else [THIRD_PARTY]
     sys.modules[name] = pkg
-    return importlib.import_module(name + ".modeling_kolibri1")
+    return importlib.import_module(mod)
 
 
 def hf_config(config: dict, dtype=torch.bfloat16, attn: str = "eager"):
-    hf_module()
-    conf_mod = sys.modules["kolibri1_vendored.configuration_kolibri1"]
+    model_type = config.get("model_type") or "kolibri1"
+    hf_module(model_type)
+    conf_mod = sys.modules[f"{model_type}_vendored.configuration_{model_type}"]
     keep = {k: v for k, v in config.items() if k not in ("auto_map", "architectures", "quantization_config",
                                                            "transformers_version", "model_type", "torch_dtype")}
     keep["dtype"] = str(dtype).replace("torch.", "")
-    cfg = conf_mod.Kolibri1Config(**keep)
+    cfg = getattr(conf_mod, "Kolibri1_1Config" if model_type == "kolibri1_1" else "Kolibri1Config")(**keep)
     cfg._attn_implementation = attn
     return cfg
 
 
 def build_hf(config: dict, device: str = "cpu", dtype=torch.bfloat16, attn: str = "eager"):
-    """Kolibri1ForCausalLM from a config.json dict, in `dtype`."""
-    m = hf_module()
+    """Kolibri1ForCausalLM (Kolibri1_1ForCausalLM for kolibri1_1) from a config.json dict, in `dtype`."""
+    model_type = config.get("model_type") or "kolibri1"
+    m = hf_module(model_type)
     cfg = hf_config(config, dtype, attn)
     with torch.device(device):
-        model = m.Kolibri1ForCausalLM(cfg).to(dtype)
+        model = getattr(m, "Kolibri1_1ForCausalLM" if model_type == "kolibri1_1" else "Kolibri1ForCausalLM")(cfg)
+        model = model.to(dtype)
     model.eval()
     return model, cfg
 

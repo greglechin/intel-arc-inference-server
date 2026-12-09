@@ -47,8 +47,8 @@ TpEngine::TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling
   const std::array<l0::Context*, 2> ctx{&card0, &card1};
   for (uint32_t r = 0; r < 2; ++r) {
     split_[r] = std::make_unique<TpWeights>(tp_weights(checkpoint.desc(), checkpoint.layout(), r));
-    cards_[r].reset(new Engine(*ctx[r], checkpoint, max_len, draft, prefill_rows, kv8, int8_pass, Stage{},
-                               split_[r]->layout, Tp{r, 2}, pool));
+    cards_[r].reset(new Engine(*ctx[r], checkpoint, max_len, draft, prefill_rows, kv8, int8_pass, split_[r]->layout,
+                               Tp{r, 2}, pool));
   }
   const std::array<std::pair<l0::Context*, Buffers*>, 2> both{{{&card0, &cards_[0]->buffers_},
                                                                {&card1, &cards_[1]->buffers_}}};
@@ -84,7 +84,7 @@ MemoryComponents TpEngine::memory(uint32_t i) const {
     return pool_sizes(e.desc_, e.weights_, pool_, e.buffers_.weights.draft != nullptr, e.prefill_rows_, e.kv8_,
                       e.int8_pass_, e.tp_).memory();
   return sizes(e.desc_, e.weights_, e.max_len_, e.buffers_.weights.draft != nullptr, e.prefill_rows_, e.kv8_,
-               e.int8_pass_, e.stage_, e.tp_).memory();
+               e.int8_pass_, e.tp_).memory();
 }
 
 void TpEngine::reset() {
@@ -511,7 +511,7 @@ void TpEngine::save_state(void* host) {
                   const Engine& e = *cards_[c];
                   const std::byte* from = static_cast<const std::byte*>(r.mem->ptr()) + r.offset;
                   if (shadow_ >= 0) {   // inside a mid-prompt hook: the block end's image (record_visit_shadow)
-                    const auto& shadow = *e.buffers_.handoff.snapshot_shadow;
+                    const auto& shadow = *e.buffers_.shadow.snapshot_shadow;
                     // the selected request's part of the tensor at its offset in the image
                     const size_t part = r.mem->size() / e.slots() * e.selected();
                     from = static_cast<const std::byte*>(shadow.ptr()) + shadow_ * (shadow.size() / 2) +

@@ -18,11 +18,11 @@
 // c exits whole. A work-group owns one (kv head j, slice, row): work-item d = dim d (16 sub-groups x 16 lanes), the
 // 12 q heads of kv head j (GQA 12) in SLM. A wave: sub-group sg owns list entry w0 + sg - its position read from
 // the list, its K row two sub-group block reads (dims lane + 16 t, t = 0..15) - and for each q head the 16-fma dot
-// (t ascending) then the 16-lane shuffle tree; the 12 x 16 raw dots go through SLM; then EVERY sub-group runs the
-// same online softmax over the wave (identical inputs, identical bits): scores x 1/16, nmx = max(mx, wave max),
-// resc = exp(mx - nmx), weights exp(s - nmx), sm = fma(sm, resc, sum ascending), acc = fma(acc, resc, sum_s w_s v_s
-// ascending) - with the V value of dim d read per position (a gathered row: one coalesced 512 B row per position
-// across the work-group). Positions are consumed in list order = ascending (the reference's masked-row order).
+// (t ascending) then the 16-lane shuffle tree; the 12 x 16 raw dots go through SLM; then sub-group qh runs q head
+// qh's online softmax over the wave once for the work-group: scores x 1/16, nmx = max(mx, wave max), resc = exp(mx -
+// nmx), weights exp(s - nmx) (lane s), sm = fma(sm, resc, sum ascending); the weights and resc go through SLM and every
+// work-item takes acc = fma(acc, resc, sum_s w_s v_s ascending) - with the V value of dim d read per position (a
+// gathered row: one coalesced 512 B row per position across the work-group). Positions are consumed in list order = ascending (the reference's masked-row order).
 // **q4_qsa_reduce:** the row's live slices merged ascending (kol_attn_reduce's merge), o = acc / sm, then the
 // reference's tail: out = rne(f32(rne(o)) x rne(sigmoid(gate))) (`attn_output * torch.sigmoid(gate)` in bf16,
 // M:889-892; the sigmoid through exp_torch, Sleef's expf u10).
@@ -83,6 +83,9 @@
 #define WG HD
 #ifndef SSCALE
 #define SSCALE 0.0625f         /* 1 / sqrt(256) */
+#endif
+#if GQA > NSG
+#error "q4_qsa_attn: one sub-group a q head of the kv head runs the wave's softmax (GQA <= 16)"
 #endif
 #if GQA * KV_HEADS != Q_HEADS || HD != 256
 #error "q4_qsa_attn: GQA = Q_HEADS / KV_HEADS (a shape set passes it with Q4_Q_HEADS / Q4_KV_HEADS), HD 256 (the 16 x 16 lanes)"
@@ -161,11 +164,14 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 
   __local float qpack[GQA * HD];          // the 12 q heads of kv head j
   __local float sc[GQA][WAVE_P];          // the wave's raw dots
+  __local float wsh[GQA][WAVE_P];         // the wave's weights a head (sub-group qh's lanes)
+  __local float rsh[GQA];                 // the wave's rescale a head
   for (uint i = lid; i < GQA * HD; i += WG) qpack[i] = attn_q[((size_t)m * Q_HEADS + j * GQA) * HD + i];
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  float mx[GQA], sm[GQA], acc[GQA];
-  for (uint q = 0; q < GQA; ++q) { mx[q] = -INFINITY; sm[q] = 0.0f; acc[q] = 0.0f; }
+  // q head sgid's running max and sum (sub-groups below GQA, the same value in every lane); every lane its dim's acc
+  float mx = -INFINITY, sm = 0.0f, acc[GQA];
+  for (uint q = 0; q < GQA; ++q) acc[q] = 0.0f;
 
 #if KV8
   // A wave's reads are issued one wave ahead of their use (two waves of int8 rows fit in registers): sub-group sgid's
@@ -266,35 +272,38 @@ __kernel void q4_qsa_attn(__global const uint* restrict ctrl, __global const flo
 #endif
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    for (uint qh = 0; qh < GQA; ++qh) {
-      const float mine = (w0 + lane < end) ? sc[qh][lane] * SSCALE : -INFINITY;
-      const float nmx = fmax(mx[qh], sub_group_reduce_max(mine));
+    if (sgid < GQA) {   // uniform: the wave's softmax once a work-group, q head sgid in sub-group sgid
+      const float mine = (w0 + lane < end) ? sc[sgid][lane] * SSCALE : -INFINITY;
+      const float nmx = fmax(mx, sub_group_reduce_max(mine));
       float resc, wl;
       if (nmx > -INFINITY) {
-        resc = exp(mx[qh] - nmx);
+        resc = exp(mx - nmx);
         wl = exp(mine - nmx);
       } else {
         resc = 1.0f;
         wl = 0.0f;
       }
-      float ssum = 0.0f, tsum = 0.0f;
-      for (uint s = 0; s < WAVE_P; ++s) {   // ascending s
-        const float ws = intel_sub_group_shuffle(wl, s);
-        ssum += ws;
-        tsum = fma(ws, vreg[s], tsum);
-      }
+      float ssum = 0.0f;
+      for (uint s = 0; s < WAVE_P; ++s) ssum += intel_sub_group_shuffle(wl, s);   // ascending s
       if (nmx > -INFINITY) {
-        sm[qh] = fma(sm[qh], resc, ssum);
-        mx[qh] = nmx;
+        sm = fma(sm, resc, ssum);
+        mx = nmx;
       }
-      acc[qh] = fma(acc[qh], resc, tsum);
+      wsh[sgid][lane] = wl;
+      if (lane == 0) rsh[sgid] = resc;
     }
-    barrier(CLK_LOCAL_MEM_FENCE);   // sc is rewritten by the next wave
+    barrier(CLK_LOCAL_MEM_FENCE);   // sc is rewritten by the next wave; wsh / rsh after the next wave's first barrier
+    for (uint qh = 0; qh < GQA; ++qh) {
+      const float wl = as_float(intel_sub_group_block_read((__local const uint*)&wsh[qh][0]));
+      float tsum = 0.0f;
+      for (uint s = 0; s < WAVE_P; ++s) tsum = fma(intel_sub_group_shuffle(wl, s), vreg[s], tsum);   // ascending s
+      acc[qh] = fma(acc[qh], rsh[qh], tsum);
+    }
   }
   for (uint qh = 0; qh < GQA; ++qh) {
     __global float* restrict out = part + (((size_t)(j * GQA + qh) * TGT + blk) * M + m) * PART;
     out[2 + lid] = acc[qh];
-    if (lid == 0) { out[0] = mx[qh]; out[1] = sm[qh]; }
+    if (sgid == qh && lane == 0) { out[0] = mx; out[1] = sm; }
   }
 }
 

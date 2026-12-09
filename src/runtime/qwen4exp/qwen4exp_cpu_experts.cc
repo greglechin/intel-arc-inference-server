@@ -268,7 +268,7 @@ bool CpuExperts::route() {
       dec[size_t(M) * (kMaxN + 1) + n] = mode_ == Mode::All ? n : best;
     }
     // Which row counts hand off at all is the startup measurement's: a drift's observed cost (b70-decode at one row:
-    // 106 -> 236-380 us an expert against PCIe's 232) turned one row off and pp's plain step went 15.2 -> 22.2 ms
+    // 106 -> 236-380 us an expert against PCIe's 232) turned one row off and a two-card plain step went 15.2 -> 22.2 ms
     // (2026-12-03), while lists kept on ran 15.2 under the same observation. A drift re-splits the misses (dec) only.
     on_[M] = mode_ == Mode::All || (mode_ == Mode::Adaptive && startup_cpu_us_[M] + h < p);
   }

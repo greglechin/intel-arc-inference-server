@@ -1,7 +1,7 @@
-// the expert tier on the card (GPU only; labels checkpoint;qwen4exp, + pp for two cards), on the
+// the expert tier on the card (GPU only; labels checkpoint;qwen4exp, + tp for two cards), on the
 // synthetic real-width checkpoint (ours: 4 layers, 512 experts, the MTP head).
 //
-//   qwen4exp_tier_test <checkpoint> <ids> 1|pp2   O0 / O1 - residency never changes arithmetic. Placements: the
+//   qwen4exp_tier_test <checkpoint> <ids> 1   O0 / O1 - residency never changes arithmetic. Placements: the
 //       the table with every expert in VRAM ("all", the reference), none (every expert read from pinned host
 //       memory), random:0.5:7 and an adversarial one (each layer's most-routed half of the experts - by the
 //       reference run's prefill routes - in host memory, the rest in VRAM, so an arena slot is never
@@ -12,17 +12,16 @@
 //           8 generated ids;
 //         with the MTP head: the same prefill, then verify at M = 2, 3, 4 from one position (every row's logits,
 //           routes, selections and id, every layer's state), commit(1), 4 generated ids and the state.
-//       pp2: --parallel pp, split 2 - device 1's layers [2, 4) read their host experts through device 1's table (the
-//       regression test of the table launches' host indirect-access flag). These runs set B70_Q4_EXPERT_CHECK=off:
-//       the load check's own flagged kernel could make device 1's mirrors resident before the lists run and hide a
-//       launch without the flag (the check mode covers the check).
+//       These runs set B70_Q4_EXPERT_CHECK=off: the load check's own flagged kernel could make the mirrors resident
+//       before the lists run and hide a table launch without the host indirect-access flag (the check mode covers
+//       the check).
 //   qwen4exp_tier_test <checkpoint> <ids> check    O3 - the load check (q4_expert_check at engine construction)
 //       refuses a wrong upload: under random:0.5:7, after the load, one word of a host mirror, one word of a VRAM
 //       arena, or two table entries swapped - the construction throws naming that layer and expert; the untouched
 //       load constructs and reports its words checked.
 //       after each plain decode step the engine's miss count (read_step_misses: the route rows
 //       against the device's expert table) equals the count from the placement's own table (ExpertTier::resident).
-//   ... 1|pp2 cpu   the same with every host-memory expert computed on the CPU (CpuExperts::Mode::All: the
+//   ... 1 cpu   the same with every host-memory expert computed on the CPU (CpuExperts::Mode::All: the
 //       decode and verify lists' hand-off at M = 1..4), still bitwise the reference run.
 //   qwen4exp_tier_test <checkpoint> <ids> tp2 [cpu]   --parallel tp (Qwen4ExpTpEngine; each card's half experts in its
 //       own tier, the same forced placement on both cards), plain and with the MTP head (whole on card 1). The prompt
@@ -30,11 +29,11 @@
 //       forced decode steps (each step's logits, both cards' H and route rows), 8 generated ids; with the head, verify
 //       at M = 2, 3, 4 (every row's logits and id), the 16-row list where both engines build it (the drafts the forced
 //       ids, the last repeated), commit(1), 4 generated ids. Each placement (all, none,
-//       random:0.5:7) bitwise tp's "all" run of the same kind, the first difference named; and every run's ids the pp2
-//       reference run's (the same flow on Qwen4ExpEngine, split 2) - tp's rule against pp - through the 4-row
-//       verifies (the 16-row list's MoE and linears are not pp's arithmetic under tp: past them the ids are printed). With `cpu` every host-memory
+//       random:0.5:7) bitwise tp's "all" run of the same kind, the first difference named; and every run's ids the one-card
+//       reference run's (the same flow on Qwen4ExpEngine) - tp's rule against one card - through the 4-row verifies
+//       (the 16-row list's MoE and linears are not one card's arithmetic under tp: past them the ids are printed). With `cpu` every host-memory
 //       half expert is computed on the CPU (each card's partial, the all-reduce unchanged).
-// Exit 77 (SKIP) without the checkpoint or, for pp2 / tp2, with one GPU.
+// Exit 77 (SKIP) without the checkpoint or, for tp2, with one GPU.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -156,14 +155,14 @@ Rec run(rq::Qwen4ExpEngine& e, const Ids& prompt, const Ids& force, std::vector<
 // rig.eng over a load at `tier` (null: the loader's own, every expert resident).
 void build(qwen4exp_rig::Rig& rig, const std::string& snap, const qwen4exp_rig::Options& o, const rq::ExpertTier* tier) {
   rig.eng.reset();
-  qwen4exp_rig::open(rig, o.devices);
+  qwen4exp_rig::open(rig, 1);
   const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, 0);
-  loader::Q4LoadedModel m = loader::load_qwen4exp(rig.ctx, snap, o.max_len, qwen4exp_rig::placement(d, o),
+  loader::Q4LoadedModel m = loader::load_qwen4exp(rig.ctx, snap, o.max_len, model::Q4Placement::one(d),
                                                   loader::LmHeadForm::Int8, 0, o.mtp, tier);
   runtime::PipelineOptions po;
   po.timeout_ms = o.timeout_ms;
   po.prefill_timeout_ms = o.prefill_timeout_ms;
-  rig.eng = std::make_unique<rq::Qwen4ExpEngine>(rig.ctx, std::move(m), o.max_len, false, po,
+  rig.eng = std::make_unique<rq::Qwen4ExpEngine>(*rig.c0, std::move(m), o.max_len, false, po,
                                                  runtime::CaptureOptions{}, g_cpu);
 }
 
@@ -171,13 +170,11 @@ rq::ExpertTier forced(const model::Qwen4ExpDesc& d, const char* spec) {
   return rq::fill_tier(d, rq::ExpertBudget{}, nullptr, spec);
 }
 
-int residency(const std::string& snap, const Ids& prompt, const Ids& force, uint32_t devices) {
+int residency(const std::string& snap, const Ids& prompt, const Ids& force) {
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::Options o;
   o.max_len = kMaxLen;
   o.int8_head = true;
-  o.devices = devices;
-  o.split = devices == 2 ? 2 : 0;
   const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, 0);
   std::vector<uint32_t> counts(size_t(d.layers) * d.experts, 0);
   ::setenv("B70_Q4_EXPERT_CHECK", "off", 1);   // the header: nothing flagged runs before the lists
@@ -186,7 +183,7 @@ int residency(const std::string& snap, const Ids& prompt, const Ids& force, uint
     o.mtp = mtp;
     build(rig, snap, o, nullptr);
     ref[mtp] = run(*rig.eng, prompt, force, mtp ? nullptr : &counts);
-    std::printf("O0 %s, %u card(s): the reference (all resident), %zu parts recorded\n", mtp ? "with the MTP head" : "plain", devices,
+    std::printf("O0 %s: the reference (all resident), %zu parts recorded\n", mtp ? "with the MTP head" : "plain",
                 ref[mtp].parts.size());
   }
   // adversarial: each layer's most-routed half in host memory (ties to the lower id, as fill_tier's ranking)
@@ -211,8 +208,8 @@ int residency(const std::string& snap, const Ids& prompt, const Ids& force, uint
       const Rec got = run(*rig.eng, prompt, force, nullptr);
       const std::string diff = first_difference(got, ref[mtp]);
       if (!mtp) std::printf("  %u misses over %zu plain steps, each the placement's count\n", g_misses, force.size());
-      std::printf("O1 %s %s, %u card(s): %zu experts in host memory (%zu B), %zu words checked at load (B70_Q4_EXPERT_CHECK=off) - %s%s\n",
-                  name.c_str(), mtp ? "with the MTP head" : "plain", devices,
+      std::printf("O1 %s %s: %zu experts in host memory (%zu B), %zu words checked at load (B70_Q4_EXPERT_CHECK=off) - %s%s\n",
+                  name.c_str(), mtp ? "with the MTP head" : "plain",
                   size_t(d.layers) * d.experts - std::count(tier.vram.begin(), tier.vram.end(), uint8_t(1)),
                   rig.eng->model().mirror_bytes, rig.eng->expert_words_checked(),
                   diff.empty() ? "BITWISE the reference's" : "DIFFERS first at ", diff.c_str());
@@ -222,7 +219,7 @@ int residency(const std::string& snap, const Ids& prompt, const Ids& force, uint
 }
 
 // tp2's flow on either engine (the header): the prompt fed by decode, the steps' records into `r` (tp: also both
-// cards' H and route rows) and every id it produced into `ids` (the pp comparison).
+// cards' H and route rows) and every id it produced into `ids` (the one-card comparison).
 template <class E>
 void run_fed(E& e, const Ids& prompt, const Ids& force, Rec& r, Ids& ids) {
   const uint32_t V = e.model().desc.vocab;
@@ -281,20 +278,20 @@ int tensor_parallel(const std::string& snap, const Ids& prompt, const Ids& force
   qwen4exp_rig::Options o;
   o.max_len = kMaxLen;
   o.int8_head = true;
-  o.devices = 2;
-  o.split = 2;
   const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, 0);
   ::setenv("B70_Q4_EXPERT_CHECK", "off", 1);   // as residency(): nothing flagged runs before the lists
   const Ids fed(prompt.begin(), prompt.begin() + kTpPrompt);
-  Ids pp_ids[2];
+  Ids one_ids[2];
   for (const bool mtp : {false, true}) {
     o.mtp = mtp;
     build(rig, snap, o, nullptr);
     Rec unused;
-    run_fed(*rig.eng, fed, force, unused, pp_ids[mtp]);
-    std::printf("tp2: pp2's reference %s, %zu ids recorded\n", mtp ? "with the MTP head" : "plain", pp_ids[mtp].size());
+    run_fed(*rig.eng, fed, force, unused, one_ids[mtp]);
+    std::printf("tp2: one card's reference %s, %zu ids recorded\n", mtp ? "with the MTP head" : "plain",
+                one_ids[mtp].size());
   }
   rig.eng.reset();
+  qwen4exp_rig::open(rig, 2);
   const std::vector<std::pair<std::string, rq::ExpertTier>> placements = {
       {"all", forced(d, "all")}, {"none", forced(d, "none")}, {"random:0.5:7", forced(d, "random:0.5:7")}};
   Rec ref[2];
@@ -311,14 +308,14 @@ int tensor_parallel(const std::string& snap, const Ids& prompt, const Ids& force
       run_fed(*e, fed, force, got, ids);
       const char* kind = mtp ? "with the MTP head" : "plain";
       const size_t host = size_t(d.layers) * d.experts - std::count(tier.vram.begin(), tier.vram.end(), uint8_t(1));
-      const bool same_ids = ids == pp_ids[mtp];
+      const bool same_ids = ids == one_ids[mtp];
       const size_t gate = mtp ? size_t(rq::kMaxDraft) * (rq::kMaxDraft + 3) / 2 : ids.size();   // M = 2, 3, 4's ids
-      const bool gated = ids.size() >= gate && pp_ids[mtp].size() >= gate &&
-                         std::equal(ids.begin(), ids.begin() + gate, pp_ids[mtp].begin());
+      const bool gated = ids.size() >= gate && one_ids[mtp].size() >= gate &&
+                         std::equal(ids.begin(), ids.begin() + gate, one_ids[mtp].begin());
       bad += !gated;
-      const char* how = same_ids ? "the pp2 reference run's"
-                        : gated  ? "the pp2 reference run's through the 4-row verifies, then differ"
-                                 : "DIFFER from the pp2 reference run's";
+      const char* how = same_ids ? "the one-card reference run's"
+                        : gated  ? "the one-card reference run's through the 4-row verifies, then differ"
+                                 : "DIFFER from the one-card reference run's";
       if (name == "all") {
         ref[mtp] = std::move(got);
         std::printf("tp2 %s %s: the reference; ids %s\n", name.c_str(), kind, how);
@@ -372,7 +369,7 @@ int check(const std::string& snap) {
       named = vram[0];
     }
     try {
-      rq::Qwen4ExpEngine e(rig.ctx, std::move(m), kMaxLen);
+      rq::Qwen4ExpEngine e(*rig.c0, std::move(m), kMaxLen);
       const bool ok = what == "nothing" && e.expert_words_checked() != 0;
       std::printf("O3 %s corrupted: the engine constructed (%zu words checked, %.1f ms with the sampling) - %s\n",
                   what.c_str(), e.expert_words_checked(), e.model().expert_check_ms, ok ? "as it should" : "FAIL");
@@ -392,7 +389,7 @@ int check(const std::string& snap) {
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <ids> 1|pp2|tp2|check [cpu]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <checkpoint> <ids> 1|tp2|check [cpu]\n", argv[0]);
     return 2;
   }
   std::string why;
@@ -403,7 +400,7 @@ int main(int argc, char** argv) {
   }
   const std::string mode = argv[3];
   if (argc > 4 && std::string(argv[4]) == "cpu") g_cpu = rq::CpuExperts::Mode::All;
-  if ((mode == "pp2" || mode == "tp2") && l0::Context::gpu_count() < 2) {
+  if (mode == "tp2" && l0::Context::gpu_count() < 2) {
     std::printf("SKIP: two GPUs needed, Level Zero shows %u\n", l0::Context::gpu_count());
     return 77;
   }
@@ -416,7 +413,7 @@ int main(int argc, char** argv) {
   const Ids force(src.begin(), src.begin() + 8);
   const int bad = mode == "check" ? check(snap)
                   : mode == "tp2" ? tensor_parallel(snap, prompt, force)
-                                  : residency(snap, prompt, force, mode == "pp2" ? 2 : 1);
+                                  : residency(snap, prompt, force);
   if (bad) {
     std::fprintf(stderr, "qwen4exp_tier_test %s: %d FAIL(s)\n", mode.c_str(), bad);
     return 1;

@@ -1,14 +1,14 @@
 // KolibriEngine's prefix-cache snapshot calls on the card
 // with a checkpoint - GPU only (labels checkpoint;kolibri). The synthetic checkpoints
 // (tools/oracle/kolibri_ref.py synth: 5 real-width layers - 4 sliding, 1 full) carry it before the int4
-// export exists; the real one runs on two cards after it. The host side (the layouts, the adapter, request path)
+// export exists. The host side (the layouts, the adapter, request path)
 // is kolibri_snapshot_test's.
 //
-//   kolibri_snapshot_gpu_test <checkpoint> <ids> [pp2[:split]] [cross]
+//   kolibri_snapshot_gpu_test <checkpoint> <ids>
 //
 // The prompt: <ids> cycled to kN = 5000 positions (3 chunks; the window wraps the 4096-slot ring); 32 greedy
 // ids after it. The block hook is set in every run (so every run's chunks end at the same block ends).
-//   default (one card, or two with pp2):
+//   on one card:
 //     0. state_bytes() / kv_bytes(n) are the plan's (41,943,040 B and n x 20,480 B at the real shapes);
 //     a. a restore at a BLOCK END (4096, from the hook's own saves of the cold run): reset, load_kv(0, 4096)
 //        + load_state(at 4096), prefill the tail, 32 greedy ids - the ids, the last logits, every full
@@ -19,13 +19,10 @@
 //        prefill of the whole prompt it differs only where Kolibri's split rule allows, a split at 2049 not
 //        being a multiple of 64);
 //     c. the same at 300 (< 512: the state's rows below position 0 are zeros the window never reads).
-//   cross (two GPUs; rule): a snapshot taken under --pp 2 (split pp2:<s>, default 3) restores under
-//     --pp 1 and continues bitwise as the two-card session does, and the reverse - one host layout.
-// Exit 77 (SKIP) when the checkpoint is absent, does not fit the asked placement, or two GPUs are needed.
+// Exit 77 (SKIP) when the checkpoint is absent or does not fit one card.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -133,36 +130,6 @@ int run_default(rk::KolibriEngine& e, const Ids& prompt) {
   return ok ? 0 : 1;
 }
 
-int run_cross(kolibri_rig::Rig& rig, const std::string& snapdir, kolibri_rig::Options o, const Ids& prompt) {
-  bool ok = true;
-  const uint32_t at = 2049;
-  for (int dir = 0; dir < 2; ++dir) {
-    kolibri_rig::Options from = o, to = o;
-    from.devices = dir == 0 ? 2 : 1;
-    to.devices = dir == 0 ? 1 : 2;
-    if (from.devices == 2 && !from.split) from.split = 3;
-    if (to.devices == 2 && !to.split) to.split = 3;
-    kolibri_rig::build(rig, snapdir, from);
-    rk::KolibriEngine& a = *rig.eng;
-    a.reset();
-    a.prefill(slice(prompt, 0, at));
-    const Saved s = save(a);
-    const size_t state_bytes = a.state_bytes(), kv_bytes = a.kv_bytes(at);
-    a.prefill(slice(prompt, at, kN));
-    const Out ref = finish(a, at - 512);
-    kolibri_rig::build(rig, snapdir, to);
-    rk::KolibriEngine& b = *rig.eng;
-    CHECK_EQ(b.state_bytes(), state_bytes);
-    CHECK_EQ(b.kv_bytes(at), kv_bytes);
-    b.reset();
-    restore(b, s, at);
-    b.prefill(slice(prompt, at, kN));
-    ok = report(dir == 0 ? "--pp 2 snapshot restored under --pp 1" : "--pp 1 snapshot restored under --pp 2",
-                finish(b, at - 512), ref) && ok;
-  }
-  return ok ? 0 : 1;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -174,27 +141,8 @@ int main(int argc, char** argv) {
   }
   kolibri_rig::Options o;
   o.max_len = kMaxLen;
-  bool cross = false;
-  for (int i = 3; i < argc; ++i) {
-    const std::string x = argv[i];
-    if (x == "pp2") {
-      o.devices = 2;
-    } else if (x.rfind("pp2:", 0) == 0) {
-      o.devices = 2;
-      o.split = uint32_t(std::strtoul(x.c_str() + 4, nullptr, 10));
-    } else if (x == "cross") {
-      cross = true;
-    } else {
-      std::fprintf(stderr, "kolibri_snapshot_gpu_test: unknown flag %s (pp2[:split], cross)\n", x.c_str());
-      return 2;
-    }
-  }
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(snapdir);
-  if ((cross || o.devices == 2) && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: two cards needed, Level Zero shows %u\n", l0::Context::gpu_count());
-    return 77;
-  }
-  if ((cross || o.devices == 1) && !rk::fits_one_card(pre, false, size_t(32530000000ull), size_t(1.5e9), true)) {
+  if (!rk::fits_one_card(pre, false, size_t(32530000000ull), size_t(1.5e9), true)) {
     std::printf("SKIP: %s (%u layers) does not fit one card with the prefill scratch\n", snapdir.c_str(), pre.layers);
     return 77;
   }
@@ -203,15 +151,9 @@ int main(int argc, char** argv) {
   Ids ids(kN);
   for (uint32_t i = 0; i < kN; ++i) ids[i] = base[i % base.size()];
   kolibri_rig::Rig rig;
-  if (cross) {
-    const int rc = run_cross(rig, snapdir, o, ids);
-    std::printf("kolibri_snapshot_gpu_test cross %s\n", rc == 0 ? "OK" : "FAILED");
-    return rc;
-  }
   kolibri_rig::build(rig, snapdir, o);
   rk::KolibriEngine& e = *rig.eng;
-  std::printf("kolibri_snapshot_gpu_test: %u ids, %u layers, %u device(s)%s\n", kN, e.model().desc.layers, e.devices(),
-              e.devices() == 2 ? (std::string(", split ") + std::to_string(e.split())).c_str() : "");
+  std::printf("kolibri_snapshot_gpu_test: %u ids, %u layers\n", kN, e.model().desc.layers);
   const int rc = run_default(e, ids);
   std::printf("kolibri_snapshot_gpu_test %s\n", rc == 0 ? "OK" : "FAILED");
   return rc;

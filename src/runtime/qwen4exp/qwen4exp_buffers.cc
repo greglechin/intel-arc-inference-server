@@ -21,7 +21,7 @@ uint32_t kind_index(const model::Qwen4ExpDesc& d, uint32_t first, uint32_t layer
 size_t kv_rows_bytes(const model::Qwen4ExpDesc& d, uint32_t max_len) { return size_t(max_len) * kv_row_bytes(d); }
 }  // namespace
 
-#define Q4_PS persistent_sizes(d, p, dev, len)
+#define Q4_PS persistent_sizes(d, p, len)
 #define Q4_SS scratch_sizes(scratch ? *scratch : d, len, mtp ? mtp_rows : kM)
 Qwen4ExpBuffers::Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p,
                                  uint32_t dev, uint32_t len, bool mtp, const model::Qwen4ExpDesc* scratch,
@@ -70,7 +70,7 @@ Qwen4ExpBuffers::Qwen4ExpBuffers(l0::Context& ctx, const model::Qwen4ExpDesc& d,
   if (len % d.idx_compress != 0)
     throw std::invalid_argument("Qwen4ExpBuffers: max_len " + std::to_string(len) + " is not whole indexer blocks");
   if (mtp) {   // the verify's pending GDN rows and (the PLE layer's device) its PLE rows
-    const VerifySizes vs = verify_sizes(d, p, dev, mtp_rows);
+    const VerifySizes vs = verify_sizes(d, p, mtp_rows);
     gdn_pend = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, vs.gdn_pend);
     if (holds_ple()) {
       ple_gated = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, vs.ple_gated);
@@ -94,7 +94,7 @@ static void require_kind(const Qwen4ExpBuffers& b, uint32_t layer, bool qsa, con
 void* Qwen4ExpBuffers::k_layer(uint32_t layer) const {
   require_kind(*this, layer, true, "k_layer");
   if (pool) return pool->k_layer(layer);
-  const uint32_t i = kind_index(desc, placement.first(device), layer);
+  const uint32_t i = kind_index(desc, 0, layer);
   return static_cast<uint8_t*>(kv.ptr()) + size_t(i) * 2 * kv_rows_bytes(desc, max_len);
 }
 void* Qwen4ExpBuffers::v_layer(uint32_t layer) const {
@@ -104,7 +104,7 @@ void* Qwen4ExpBuffers::v_layer(uint32_t layer) const {
 void* Qwen4ExpBuffers::k_scale_layer(uint32_t layer) const {
   require_kind(*this, layer, true, "k_scale_layer");
   if (pool) return pool->k_scale_layer(layer);
-  const uint32_t i = kind_index(desc, placement.first(device), layer);
+  const uint32_t i = kind_index(desc, 0, layer);
   return static_cast<uint8_t*>(kv_scale.ptr()) + size_t(i) * 2 * max_len * kv_scale_row_bytes(desc);
 }
 void* Qwen4ExpBuffers::v_scale_layer(uint32_t layer) const {
@@ -114,22 +114,22 @@ void* Qwen4ExpBuffers::v_scale_layer(uint32_t layer) const {
 void* Qwen4ExpBuffers::idx_keys_layer(uint32_t layer) const {
   require_kind(*this, layer, true, "idx_keys_layer");
   if (pool) return pool->idx_keys_layer(layer);
-  const uint32_t i = kind_index(desc, placement.first(device), layer);
+  const uint32_t i = kind_index(desc, 0, layer);
   return static_cast<uint8_t*>(idx_keys.ptr()) + size_t(i) * (max_len / desc.idx_compress) * idx_key_slot_bytes(desc);
 }
 void* Qwen4ExpBuffers::tail_layer(uint32_t layer) const {
   require_kind(*this, layer, true, "tail_layer");
-  const uint32_t i = kind_index(desc, placement.first(device), layer);
+  const uint32_t i = kind_index(desc, 0, layer);
   return static_cast<uint8_t*>(idx_tail.ptr()) + size_t(i) * kIdxTail * desc.idx_dim * 2;
 }
 void* Qwen4ExpBuffers::gdn_state_layer(uint32_t layer) const {
   require_kind(*this, layer, false, "gdn_state_layer");
-  const uint32_t i = kind_index(desc, placement.first(device), layer);
+  const uint32_t i = kind_index(desc, 0, layer);
   return static_cast<uint8_t*>(gdn_state.ptr()) + size_t(i) * gdn_state_bytes_per_layer(desc);
 }
 void* Qwen4ExpBuffers::conv_ring_layer(uint32_t layer) const {
   require_kind(*this, layer, false, "conv_ring_layer");
-  const uint32_t i = kind_index(desc, placement.first(device), layer);
+  const uint32_t i = kind_index(desc, 0, layer);
   return static_cast<uint8_t*>(conv_ring.ptr()) + size_t(i) * conv_ring_bytes_per_layer(desc);
 }
 
@@ -137,13 +137,13 @@ void* Qwen4ExpBuffers::gdn_pend_layer(uint32_t layer) const {
   require_kind(*this, layer, false, "gdn_pend_layer");
   if (!gdn_pend)
     throw std::logic_error("Qwen4ExpBuffers::gdn_pend_layer: no pending rows (the MTP head is not loaded)");
-  const uint32_t i = kind_index(desc, placement.first(device), layer);
+  const uint32_t i = kind_index(desc, 0, layer);
   return static_cast<uint8_t*>(gdn_pend->ptr()) + size_t(i) * 2 * gdn_pend_layer_bytes(desc);
 }
 void* Qwen4ExpBuffers::wide_idx_layer(uint32_t layer) const {
   require_kind(*this, layer, true, "wide_idx_layer");
   if (!wide_idx) throw std::logic_error("Qwen4ExpBuffers::wide_idx_layer: no 16-row list rows");
-  const uint32_t i = kind_index(desc, placement.first(device), layer);
+  const uint32_t i = kind_index(desc, 0, layer);
   return static_cast<uint8_t*>(wide_idx->ptr()) + size_t(i) * rows * desc.idx_n() * 4;
 }
 
@@ -170,7 +170,7 @@ void Qwen4ExpBuffers::zero(l0::CmdList& imm, uint32_t kv_end) {
   });
   if (!rows) return;
   const uint32_t nb = (kv_end + desc.idx_compress - 1) / desc.idx_compress;
-  for (uint32_t l = placement.first(device); l < placement.end(device); ++l) {
+  for (uint32_t l = 0; l < placement.layers; ++l) {
     if (!desc.is_qsa(l)) continue;
     zero_kv_rows(imm, k_layer(l), kv_row_bytes(desc), max_len, kv_end);
     zero_kv_rows(imm, k_scale_layer(l), kv_scale_row_bytes(desc), max_len, kv_end);
@@ -236,7 +236,7 @@ void Qwen4ExpMtpBuffers::zero(l0::CmdList& imm, uint32_t kv_end) {
 }
 
 // --- the KV page pool (several requests) ---------------------------------------------------------------------
-#define Q4_PO pool_sizes(d, p, dev, len, hd)
+#define Q4_PO pool_sizes(d, p, len, hd)
 Qwen4ExpPool::Qwen4ExpPool(l0::Context& ctx, const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                            uint32_t len, const model::Qwen4ExpDesc* hd)
     : kv(ctx, l0::MemKind::Device, Q4_PO.kv),
@@ -263,10 +263,10 @@ Qwen4ExpPool::Qwen4ExpPool(l0::Context& ctx, const model::Qwen4ExpDesc& d, const
 #undef Q4_PO
 
 static uint32_t pool_index(const Qwen4ExpPool& p, uint32_t layer, const char* what) {
-  if (layer < p.placement.first(p.device) || layer >= p.placement.end(p.device) || !p.desc.is_qsa(layer))
+  if (layer >= p.placement.layers || !p.desc.is_qsa(layer))
     throw std::logic_error(std::string("Qwen4ExpPool::") + what + ": layer " + std::to_string(layer) +
                            " is not a QSA layer of device " + std::to_string(p.device));
-  return kind_index(p.desc, p.placement.first(p.device), layer);
+  return kind_index(p.desc, 0, layer);
 }
 void* Qwen4ExpPool::k_layer(uint32_t layer) const {
   return static_cast<uint8_t*>(kv.ptr()) + size_t(pool_index(*this, layer, "k_layer")) * 2 * kv_rows_bytes(desc, rows);
@@ -299,7 +299,7 @@ void Qwen4ExpPool::zero_rows(l0::CmdList& imm, uint32_t page, uint32_t n) const 
     imm.fill(static_cast<uint8_t*>(k) + r0 * row, 0u, bytes);              // K
     imm.fill(static_cast<uint8_t*>(k) + (all + r0) * row, 0u, bytes);      // V
   };
-  for (uint32_t l = placement.first(device); l < placement.end(device); ++l) {
+  for (uint32_t l = 0; l < placement.layers; ++l) {
     if (!desc.is_qsa(l)) continue;
     zero_kv(k_layer(l), kv_row_bytes(desc), rows);
     zero_kv(k_scale_layer(l), kv_scale_row_bytes(desc), rows);

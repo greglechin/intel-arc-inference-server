@@ -1,8 +1,8 @@
 // Inkling 2 Mini's --max-num-seqs plans (host, the checkpoint's headers; no device): every prompt pass (l0, l0-int8)
-// x KV form (bf16, int8; l0-int8 runs on int8) x mode (one card N 1..4, replica N 2..8, tp N 1..8, pp N 1) x drafter
+// x KV form (bf16, int8; l0-int8 runs on int8) x mode (one card N 1..4, replica N 2..8, tp N 1..8) x drafter
 // (DFlash 2, off; DSpark at N = 1) x --max-len auto / 1,048,576, on two 32 GB cards:
 //   inkling2_pool_plan_test <snapshot> <DFlash 2 drafter folder>
-// --max-len auto starts in every combination; 1,048,576 starts under tp and pp with the int8 cache and is refused
+// --max-len auto starts in every combination; 1,048,576 starts under tp with the int8 cache and is refused
 // elsewhere with its reason; a pool's every request reaches its cap and the pool fits with the reserve while one more
 // page does not; N above a mode's limit, DSpark beside N > 1 and the DFlash 2 drafter beside tp N > 4 are refused.
 // Prints the pools (the docs' table).
@@ -161,18 +161,10 @@ int main(int argc, char** argv) {
               if (!why.empty()) std::printf("tp N %u, l0-int8, drafter %s, --max-len 1048576: %s\n", n, who, why.c_str());
             }
           }
-          // pp N 1
-          ++combos;
-          const uint32_t pp = ri::pp_max_len_that_fits(cd, w, kCapacity, kReserve, draft, 2048, kv8, int8_pass);
-          CHECK(pp > 0);
-          // pp's one request (today's planner): 1,048,576 with the int8 cache; beside the int8 pass's s4 experts (6.5 /
-          // 5.1 GB) without the drafter only
-          CHECK(!full || !kv8 || int8_pass || pp >= kMillion);
-          if (!full) std::printf("pp N 1, %s %s, drafter %s: %u positions\n", pass, form, who, pp);
         }
       }
     }
-  // N above the modes' limits, pp above 1 and DSpark beside N > 1 are refused before the device
+  // N above the modes' limits and DSpark beside N > 1 are refused before the device
   CHECK(!refusal([] { cli::inkling2::check_seqs("1", 5, "auto"); }).empty());
   CHECK(refusal([] { cli::inkling2::check_seqs("1", 4, "auto"); }).empty());
   CHECK(!refusal([] { cli::inkling2::check_seqs("replica", 9, "auto"); }).empty());
@@ -183,8 +175,7 @@ int main(int argc, char** argv) {
   CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 5, "dflash"); }).empty());
   CHECK(refusal([] { cli::inkling2::check_seqs("tp", 4, "dflash"); }).empty());
   CHECK(refusal([] { cli::inkling2::check_seqs("tp", 8, "auto"); }).empty());   // auto: the drafter off above four
-  CHECK(!refusal([] { cli::inkling2::check_seqs("pp", 2, "auto"); }).empty());
-  CHECK(refusal([] { cli::inkling2::check_seqs("pp", 1, "mtp"); }).empty());
+  CHECK(refusal([] { cli::inkling2::check_seqs("1", 1, "mtp"); }).empty());
   CHECK(!refusal([] { cli::inkling2::check_seqs("tp", 2, "mtp"); }).empty());
   std::printf("one card N 4: %u pages bf16 / %u int8; tp N 4: %u / %u (l0, DFlash 2)\n", one[0][4], one[1][4], two[0][4],
               two[1][4]);

@@ -27,7 +27,7 @@
 //   gout         fp32 [S][M][N]: the largest block linear output (int4 grid split-K, otherwise S=1)
 //   co           fp32 [S][M][kproj_n] (DFlash 2): a conv's kernel projection (one live at a time)
 //   q            fp32 [M][q_n]; kb, vb fp32 [M][kv_n] (the block's own K / V - never the ring's)
-//   part         fp32 [q heads][ring / 128][M][head_dim + 2]: df_attn_part's blocks
+//   part         fp32 [q heads][ring / 64][M][head_dim + 2]: df_attn_part's blocks
 //   kv           fp32 [layers][S][M][2 kv_n]: the projection's k || v rows
 //   logits       fp32 [R][head_rows]; tpart fp32 [R][ceil(head_rows / 4096)][16][2]; cand u32 / unary fp32 [R][16]
 //   hid          fp32 [S][M][selector rank] (DFlash 2; Kolibri DSpark: [M][Markov rank] of ones - its walk is df_select V2's)

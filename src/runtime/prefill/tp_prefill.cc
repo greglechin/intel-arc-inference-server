@@ -169,7 +169,7 @@ struct TpPfCard {
   l0::Mem own_b;     // bf16 [kPair][cap][hidden]: own rounded (tp_pack) - what crosses and what this card folds
   l0::Mem land;      // bf16 [kPair][kLandSlots][cap][hidden]: the peer's halves, written only by the peer
   l0::Mem head_rows; // bf16 [kMaxPassRuns][hidden]: prefill_runs' ending runs' normed last rows (the MTP head)
-  // Host USM (pipeline_prefill.cc's PfDevice::ctl reason): the host writes the pair's Controls and ids while nothing
+  // Host USM: the host writes the pair's Controls and ids while nothing
   // runs, and the walk's attention reads pos / n_active per chunk.
   l0::Mem ctl;       // Control [kPair][kMaxPassRuns]: each chunk's runs (prefill(): run 0)
   l0::Mem ids;       // u32 [kPair][cap]

@@ -6,8 +6,8 @@
 // kernels::qwen4exp::moe_down_union_wg), so a list binds this binary in place of the per-row one:
 //
 //   q4_moe_gate_up(route, x, w_gu, w_sh_gu, h)     grid (11 x NT_UP / 4, M), WG 64 x UP_KS
-//   q4_moe_down(route, h, w_dn, w_sh_dn, y [, land, ctr])   grid (HIDDEN / 16, M), WG 16 x 11 (q4_moe.cl's: x DN_KS)
-// (MOE_TP_PART: q4_moe.cl's q4_moe_finish is bound from the per-row binary; this file has no finish.)
+//   q4_moe_down(route, h, w_dn, w_sh_dn, y)        grid (HIDDEN / 16, M), WG 16 x 11 (q4_moe.cl's: x DN_KS)
+// (MOE_TP_PART: q4_moe.cl's q4_moe_finish_mail is bound from the per-row binary; this file has no finish.)
 // (UNION_COUNT, test-only: both entries take a last argument `cnt` u32 [2][MOE_E + 1] and add one per read of an
 // expert's tiles - gate||up cnt[e] once a work-group (the shared expert at cnt[MOE_E]), down cnt[MOE_E + 1 + e] once a
 // (work-group, K slice); tests/kernels/qwen4exp_moe_union_test.cc proves each chosen expert is read once a verify.)
@@ -21,8 +21,7 @@
 //             k-group and each pair's own tile_dot chain against its row; h[row][slot] as q4_moe_gate_up writes it.
 //   down      work-group (n_tile, 0) does the whole n-tile for every row (the work-groups of rows 1.. exit at once):
 //             sub-group s takes the sets s, s + 11, ... over every K slice, each pair's partial into SLM, then each
-//             row's K-slice tree and q4_moe_down's epilogue (the combine; under MOE_TP_PART each slot's fp32 partial
-//             and the send of the M chunks (n_tile, m) of this n-tile to the peer, tp_send's protocol per chunk).
+//             row's K-slice tree and q4_moe_down's epilogue (the combine; under MOE_TP_PART each slot's fp32 partial).
 // The weights are found only through Q4_EXPERT_GU / Q4_EXPERT_DN (q4_moe.cl's pair, the _TBL table row form included),
 // so an expert in pinned host memory is read once over the link too.
 #pragma OPENCL FP_CONTRACT OFF
@@ -494,18 +493,12 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
   }
 }
 
-// MOE_TP_PART: q4_moe.cl's tensor-parallel half (DN_KS 1) - y fp32 [SLOTS][M][HIDDEN] and the chunks to the peer.
+// MOE_TP_PART: q4_moe.cl's tensor-parallel half (DN_KS 1, `_TP_L`) - y fp32 [SLOTS][M][HIDDEN], kept on the card
+// (q4_moe.cl's q4_moe_finish_mail crosses each card's combine).
 #if MOE_TP_PART
-#ifndef RANK
-#error "q4_moe_union MOE_TP_PART: RANK (the card)"
-#endif
 #if DN_KS != 1
 #error "q4_moe_union MOE_TP_PART: DN_KS 1 (a card's 5 groups in one partial)"
 #endif
-#define TP_MROWS 8
-#define DATA_WORDS (SLOTS * TP_MROWS * HIDDEN)
-#define J_CHUNKS (NT_DN * TP_MROWS)
-#include "tp_wire.h"
 #define Y_T __global float* restrict
 #else
 #define Y_T __global ushort* restrict
@@ -515,9 +508,6 @@ __attribute__((reqd_work_group_size(WG_DN, 1, 1)))
 Q4_SG16
 __kernel void q4_moe_down(__global const uint* restrict route, __global const ushort* restrict h,
                           __global const uint* restrict w, SH_T restrict w_sh, Y_T y
-#if MOE_TP_PART
-                          , __global uint* land, __global uint* ctr
-#endif
                           CNT_ARG
 #if CPU_ROUTE
                           CPU_ARGS, __global const uint* restrict w_gu, __global const float* restrict cpu_y
@@ -531,15 +521,6 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
   const uint lane = lid % SG;
   const uint sg = lid / SG;
   const uint n_tile = get_group_id(0);
-#if MOE_TP_PART
-  // tp_send for the chunks (n_tile, m), m < M (q4_moe_down's per-chunk protocol, the M chunks of this n-tile from one
-  // work-group): the call numbers first, then each (row, slot)'s 16 words here and in the peer's landing as soon as its
-  // set is done (DN_KS 1: no K tree), so the link writes spread over the launch; then the stamp lines and the flags.
-  __local uint s_n[M];
-  if (lid == 0)
-    for (uint m = 0; m < M; ++m) s_n[m] = tp_next(ctr, n_tile, m);
-  barrier(CLK_LOCAL_MEM_FENCE);
-#endif
   uint id[PREG], own[PREG], fl[PREG], rk[PREG], mf[PREG], mpos[PREG];
   const uint nd = q4_union_sg(route, lane, id, own, fl, rk);
   for (uint set = sg; set <= nd; set += SLOTS) {   // uniform across the sub-group
@@ -556,7 +537,6 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
         const float v = cpu_y[(size_t)rs * HIDDEN + n_tile * SG + lane];
         const size_t ey = ((size_t)slot * M + m) * HIDDEN + n_tile * SG + lane;
         y[ey] = v;
-        land[(s_n[m] & 1u) * DATA_WORDS + ey] = as_uint(v);
 #else
         red[rs * DN_KS][lane] = cpu_y[(size_t)rs * HIDDEN + n_tile * SG + lane];
         for (uint q = 1; q < DN_KS; ++q) red[rs * DN_KS + q][lane] = -0.0f;
@@ -594,7 +574,6 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
             const uint m = rs[r] / SLOTS, slot = rs[r] % SLOTS;
             const size_t ey = ((size_t)slot * M + m) * HIDDEN + n_tile * SG + lane;
             y[ey] = acc[r];
-            land[(s_n[m] & 1u) * DATA_WORDS + ey] = as_uint(acc[r]);
           }
 #else
         #pragma unroll
@@ -613,22 +592,7 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 #endif
-#if MOE_TP_PART
-  for (uint i = lid; i < M * TP_TRAILER_STRIDE; i += WG_DN) {
-    const uint m = i / TP_TRAILER_STRIDE;
-    const uint n = s_n[m];
-    land[TRAILER(n & 1u, n_tile * TP_MROWS + m) + i % TP_TRAILER_STRIDE] = n;
-  }
-  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
-  barrier(CLK_GLOBAL_MEM_FENCE);
-  if (lid == 0) {
-    for (uint m = 0; m < M; ++m) {
-      const uint n = s_n[m];
-      *(volatile __global uint*)(land + FLAG(n & 1u, n_tile * TP_MROWS + m)) = n;
-    }
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
-  }
-#else
+#if !MOE_TP_PART
   for (uint i = lid; i < M * SG; i += WG_DN) {
     const uint m = i / SG, ln = i % SG;
     const __global uint* restrict rr = route + (size_t)m * RW;
@@ -662,6 +626,7 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 //     s of work-group (n_tile, y) the set 11 y + s - each pair's K-slice tree into part fp32 [M][SLOTS][HIDDEN] (a
 //     CPU set's: its cpu_y sum, the tree's value with the -0 slices).
 //   q4_moe_finish(route, part, y)                      grid (HIDDEN / 256, M), WG 256: q4_moe_down's epilogue.
+//   (HC_TAIL, _HCT: the finish alone - q4_moe_finish / q4_moe_finish_mail with the next combine and norm, below.)
 //   (MOE_TP_FIN, tp: q4_moe_finish_part / q4_moe_finish_sum, the combine split around the crossing - below.)
 #if MOE_TP_PART || defined(UNION_COUNT)
 #error "q4_moe_union UNION_PLAN: the one-card form"
@@ -694,6 +659,33 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 #define PL_SET(d) (1u + 4u * (d))
 #define PL_PAIRS (1u + 4u * (NPAIR + 1u))
 #define WG_PLAN 256
+#if NPAIR >= WG_PLAN
+#error "q4_moe_union UNION_PLAN: q4_moe_plan holds a pair a work-item and set 0 .. nd a work-item (NPAIR < 256)"
+#endif
+// The work-group's exclusive prefix sum of v in work-item order (sub-group scans, then the sub-groups' totals in SLM);
+// *total the sum. Every work-item calls it.
+inline uint plan_scan(uint v, __local uint* s_sg, uint* total) {
+  const uint sg = get_sub_group_id();
+  const uint x = sub_group_scan_exclusive_add(v);
+  if (get_sub_group_local_id() == SG - 1) s_sg[sg] = x + v;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint before = 0, all = 0;
+  for (uint i = 0; i < WG_PLAN / SG; ++i) {
+    const uint t = s_sg[i];
+    before += i < sg ? t : 0u;
+    all += t;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);   // s_sg is reused by the next scan
+  *total = all;
+  return before + x;
+}
+#if !HC_TAIL   // an _HCT build holds only the finish (its other entries are the plain build's)
+// A pair a work-item (p = the local id): its id, its owner (the first pair with its id) and its place among that set's
+// pairs (the earlier pairs with its id), the first pairs ranked by work-group scans; the same plan words as the union
+// derived in one sub-group's registers, without every sub-group repeating that derivation (kernels test, 48 plans,
+// random routes: q4m 16 rows 18.4 -> 8.0 us, 8 rows 9.4 -> 5.3). Each set's count from its first pair's later pairs,
+// not a local atomic: with one in the module IGC compiled q4m's one-card 16-row gate||up another way (2548 -> 2126
+// instructions, its block 346 -> 380 us).
 __attribute__((reqd_work_group_size(WG_PLAN, 1, 1)))
 Q4_SG16
 __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* restrict plan
@@ -701,43 +693,62 @@ __kernel void q4_moe_plan(__global const uint* restrict route, __global uint* re
                           , __global const uint* restrict w_gu, ulong mlo, ulong msz, __global const uint* restrict dec
 #endif
                           ) {
-  __local uint s_cnt[NPAIR + 1], s_off[NPAIR + 1];
-  const uint lane = get_sub_group_local_id(), sg = get_sub_group_id(), nsg = WG_PLAN / SG;
-  uint id[PREG], own[PREG], fl[PREG], rk[PREG], mf[PREG], mpos[PREG];
-  const uint nd = q4_union_sg(route, lane, id, own, fl, rk);
-  for (uint d = sg; d <= nd; d += nsg) {   // uniform across the sub-group
-    uint e = 0;
-    const uint n = d == 0 ? M : q4_union_set(lane, d - 1, id, own, fl, rk, &e, mf, mpos);
-    if (lane == 0) s_cnt[d] = n;
+  __local uint s_id[NPAIR], s_rk[NPAIR + 1], s_e[NPAIR + 1], s_cnt[NPAIR + 1], s_cpu[NPAIR + 1], s_sg[WG_PLAN / SG];
+  const uint p = get_local_id(0);
+  const bool live = p < NPAIR;
+  uint id = 0;
+  if (live) {
+    id = min(route[(size_t)(p / MOE_K) * RW + R_IDS + p % MOE_K], (uint)(MOE_E - 1));
+    s_id[p] = id;
+  }
+  if (p == 0) {   // set 0, the shared expert: every row
+    s_cnt[0] = M;
+    s_e[0] = 0;
+    s_cpu[0] = 0;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (get_local_id(0) == 0) {
-    uint o = 0;
-    for (uint d = 0; d <= nd; ++d) {
-      s_off[d] = o;
-      o += s_cnt[d];
-    }
-    plan[PL_ND] = nd;
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint d = sg; d <= nd; d += nsg) {
-    uint e = 0, cpu = 0;
-    const uint n = d == 0 ? M : q4_union_set(lane, d - 1, id, own, fl, rk, &e, mf, mpos);
+  uint own = p, k = 0, after = 0;   // after: the later pairs with its id
+  if (live)
+    for (uint q = 0; q < NPAIR; ++q)
+      if (s_id[q] == id) {
+        own = q < p && k == 0 ? q : own;
+        k += q < p ? 1u : 0u;
+        after += q > p ? 1u : 0u;
+      }
+  const uint fl = live && own == p ? 1u : 0u;
+  uint nd;
+  const uint rk = plan_scan(fl, s_sg, &nd);
 #if CPU_ROUTE
-    if (d > 0) cpu = q4_union_cpu(lane, d - 1, id, fl, rk, w_gu, mlo, msz, dec) ? 1u : 0u;
+  const uint hf = fl && q4_on_host(w_gu, id, mlo, msz) ? 1u : 0u;
+  uint nh;
+  const uint hr = plan_scan(hf, s_sg, &nh);
 #endif
-    const uint o = s_off[d];
-    for (uint k = 0; k < n; ++k) {
-      const uint p = d == 0 ? 0u : q4_pair_at(lane, k, mf, mpos);
-      if (lane == 0) plan[PL_PAIRS + o + k] = d == 0 ? k * SLOTS + SHARED_SLOT : (p / MOE_K) * SLOTS + p % MOE_K;
-    }
-    if (lane == 0) {
-      plan[PL_SET(d)] = e;
-      plan[PL_SET(d) + 1] = o;
-      plan[PL_SET(d) + 2] = n;
-      plan[PL_SET(d) + 3] = cpu;
-    }
+  if (fl) {
+    s_rk[p] = rk;
+    s_e[rk + 1] = id;
+    s_cnt[rk + 1] = 1u + after;
+#if CPU_ROUTE
+    s_cpu[rk + 1] = hf && hr < dec[nh] ? 1u : 0u;
+#else
+    s_cpu[rk + 1] = 0;
+#endif
   }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint d = live ? 1u + s_rk[own] : 0u;
+  const uint n = p <= nd ? s_cnt[p] : 0u;
+  uint all;
+  const uint o = plan_scan(n, s_sg, &all);
+  if (p <= nd) {
+    s_rk[p] = o;   // s_rk now the sets' first places (the ranks were read above)
+    plan[PL_SET(p)] = s_e[p];
+    plan[PL_SET(p) + 1] = o;
+    plan[PL_SET(p) + 2] = n;
+    plan[PL_SET(p) + 3] = s_cpu[p];
+  }
+  if (p == 0) plan[PL_ND] = nd;
+  if (p < M) plan[PL_PAIRS + p] = p * SLOTS + SHARED_SLOT;   // set 0, the shared expert: every row
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (live) plan[PL_PAIRS + s_rk[d] + k] = (p / MOE_K) * SLOTS + p % MOE_K;
 }
 
 
@@ -861,14 +872,10 @@ __kernel void q4_moe_down(__global const uint* restrict plan, __global const ush
   }
 }
 
+#endif  // !HC_TAIL
+
 #define WG_FIN 256
-__attribute__((reqd_work_group_size(WG_FIN, 1, 1)))
-__kernel void q4_moe_finish(__global const uint* restrict route, __global const float* restrict part,
-                            __global ushort* restrict y) {
-  const uint m = get_group_id(1);
-  const size_t col = (size_t)get_group_id(0) * WG_FIN + get_local_id(0);
-  const __global uint* restrict rr = route + (size_t)m * RW;
-  const __global float* restrict pm = part + (size_t)m * SLOTS * HIDDEN + col;
+inline ushort q4_fin_col(const __global uint* restrict rr, const __global float* restrict pm) {
   float sum = 0.0f;
   for (uint k = 0; k < MOE_K; ++k) {
     const float t = rf(rf(pm[(size_t)k * HIDDEN]) * as_float(rr[R_W + k]));
@@ -876,8 +883,34 @@ __kernel void q4_moe_finish(__global const uint* restrict route, __global const 
   }
   const ushort r_b = rne_bf16(sum);
   const ushort sh_b = rne_bf16(rf(pm[(size_t)SHARED_SLOT * HIDDEN]) * as_float(rr[R_SG]));
-  y[(size_t)m * HIDDEN + col] = rne_bf16(bf16f(r_b) + bf16f(sh_b));
+  return rne_bf16(bf16f(r_b) + bf16f(sh_b));
 }
+#if HC_TAIL
+// HC_TAIL (_HCT): the next gated residual's combine and norm in this launch (q4_hc_tail.h) - grid (1, M), WG 1024,
+// q4_moe_finish(route, part, ctrl, H, inj, norm_w, xn): y stays in SLM, H and xn as q4_hc_combine_norm _Y writes them.
+#include "qwen4exp/q4_hc_tail.h"
+__attribute__((reqd_work_group_size(HCT_WG, 1, 1)))
+__kernel void q4_moe_finish(__global const uint* restrict route, __global const float* restrict part,
+                            __global const uint* restrict ctrl, __global ushort* restrict H,
+                            __global const float* restrict inj, __global const float* restrict norm_w,
+                            __global ushort* restrict xn) {
+  __local ushort yrow[HIDDEN];
+  __local float red[HCT_WG];
+  const uint m = get_group_id(1), lid = get_local_id(0);
+  const __global uint* restrict rr = route + (size_t)m * RW;
+  for (uint col = lid; col < HIDDEN; col += HCT_WG) yrow[col] = q4_fin_col(rr, part + (size_t)m * SLOTS * HIDDEN + col);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (m < hct_rows(ctrl)) hc_tail(m, lid, yrow, red, H, inj, norm_w, xn);   // uniform
+}
+#else
+__attribute__((reqd_work_group_size(WG_FIN, 1, 1)))
+__kernel void q4_moe_finish(__global const uint* restrict route, __global const float* restrict part,
+                            __global ushort* restrict y) {
+  const uint m = get_group_id(1);
+  const size_t col = (size_t)get_group_id(0) * WG_FIN + get_local_id(0);
+  y[(size_t)m * HIDDEN + col] = q4_fin_col(route + (size_t)m * RW, part + (size_t)m * SLOTS * HIDDEN + col);
+}
+#endif
 
 #if MOE_TP_FIN
 // The tp card's half (INTER the card's width): each card combines its own partials before the crossing, so 2 rows of
@@ -886,6 +919,7 @@ __kernel void q4_moe_finish(__global const uint* restrict route, __global const 
 // cards' (card 0's first) in place; q4_moe_finish_sum then rounds as q4_moe_finish does from its slot sums. Not
 // bitwise the per-slot crossing (a slot's two halves are weighted before they are added, its rounding moves after the
 // sum) - judged against the f32 reference.
+#if !HC_TAIL
 __attribute__((reqd_work_group_size(WG_FIN, 1, 1)))
 __kernel void q4_moe_finish_part(__global const uint* restrict route, __global const float* restrict part,
                                  __global float* restrict sums) {
@@ -909,5 +943,71 @@ __kernel void q4_moe_finish_sum(__global const uint* restrict route, __global co
   const ushort sh_b = rne_bf16(rf(sums[((size_t)m * 2 + 1) * HIDDEN + col]) * as_float(rr[R_SG]));
   y[(size_t)m * HIDDEN + col] = rne_bf16(bf16f(r_b) + bf16f(sh_b));
 }
+#endif  // !HC_TAIL
+
+// q4_moe_finish_mail(route, part, peer_box, box, state, spin_limit, rank, y) - grid (HIDDEN / 256, M), WG 256: the
+// three launches above and the crossing between them as one, bitwise. Each lane forms its column's routed sum and
+// shared partial as q4_moe_finish_part does, stores both straight into the peer's box (tp_mail.h: fp32 [M][2][HIDDEN],
+// no fence), waits for the peer's two in its own box, adds the two cards' as tp_sum does (card 0's first, from 0) and
+// rounds as q4_moe_finish_sum does.
+#define TP_MROWS 16   /* tp_wire.h's counters: unused here (tp_mail.h has no call numbers) */
+#include "tp_wire.h"
+#include "tp_mail.h"
+// q4_moe_finish_mail's column: the card's two sums out, the peer's in, the roundings.
+inline ushort q4_fin_mail_col(const __global uint* restrict rr, const __global float* restrict pm,
+                              __global uint* peer_box, __global uint* box, __global uint* state, uint spin_limit,
+                              uint rank, size_t at) {
+  float sum = 0.0f;
+  for (uint k = 0; k < MOE_K; ++k) sum = sum + pm[(size_t)k * HIDDEN] * as_float(rr[R_W + k]);
+  const float sh = pm[(size_t)SHARED_SLOT * HIDDEN];
+  mail_put(peer_box + at, sum);
+  mail_put(peer_box + at + HIDDEN, sh);
+  const float2 peer = mail_take2(box, at, at + HIDDEN, state, spin_limit, (uint)at);
+  float r = 0.f, s = 0.f;
+  if (rank == 0u) {
+    r += sum;
+    r += peer.x;
+    s += sh;
+    s += peer.y;
+  } else {
+    r += peer.x;
+    r += sum;
+    s += peer.y;
+    s += sh;
+  }
+  const ushort r_b = rne_bf16(r);
+  const ushort sh_b = rne_bf16(rf(s) * as_float(rr[R_SG]));
+  return rne_bf16(bf16f(r_b) + bf16f(sh_b));
+}
+#if HC_TAIL
+// _HCT: q4_moe_finish_mail(route, part, peer_box, box, state, spin_limit, rank, ctrl, H, inj, norm_w, xn), grid (1, M),
+// WG 1024 - the crossing for every row, then the next gated residual's combine and norm (q4_hc_tail.h).
+__attribute__((reqd_work_group_size(HCT_WG, 1, 1)))
+__kernel void q4_moe_finish_mail(__global const uint* restrict route, __global const float* restrict part,
+                                 __global uint* peer_box, __global uint* box, __global uint* state, uint spin_limit,
+                                 uint rank, __global const uint* restrict ctrl, __global ushort* restrict H,
+                                 __global const float* restrict inj, __global const float* restrict norm_w,
+                                 __global ushort* restrict xn) {
+  __local ushort yrow[HIDDEN];
+  __local float red[HCT_WG];
+  const uint m = get_group_id(1), lid = get_local_id(0);
+  const __global uint* restrict rr = route + (size_t)m * RW;
+  for (uint col = lid; col < HIDDEN; col += HCT_WG)
+    yrow[col] = q4_fin_mail_col(rr, part + (size_t)m * SLOTS * HIDDEN + col, peer_box, box, state, spin_limit, rank,
+                                (size_t)m * 2 * HIDDEN + col);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (m < hct_rows(ctrl)) hc_tail(m, lid, yrow, red, H, inj, norm_w, xn);   // uniform
+}
+#else
+__attribute__((reqd_work_group_size(WG_FIN, 1, 1)))
+__kernel void q4_moe_finish_mail(__global const uint* restrict route, __global const float* restrict part,
+                                 __global uint* peer_box, __global uint* box, __global uint* state, uint spin_limit,
+                                 uint rank, __global ushort* restrict y) {
+  const uint m = get_group_id(1);
+  const size_t col = (size_t)get_group_id(0) * WG_FIN + get_local_id(0);
+  y[(size_t)m * HIDDEN + col] = q4_fin_mail_col(route + (size_t)m * RW, part + (size_t)m * SLOTS * HIDDEN + col,
+                                                peer_box, box, state, spin_limit, rank, (size_t)m * 2 * HIDDEN + col);
+}
+#endif
 #endif  // MOE_TP_FIN
 #endif  // UNION_PLAN

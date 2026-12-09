@@ -267,8 +267,9 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     // of the same form, the head 256 GRF from 32 rows
     {2048, 9216, 2, 0, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},    // q||gate||k||v
     {2048, 248320, 1, 2, false, false, false, false, kSmAll, 32},                       // the int8 lm_head
-    {2048, 248320, 1, 3, false, false, false, false, kSmVerify8},   // the head's 2-bit candidate pass
-    {2048, 124160, 1, 3, false, false, false, false, kSmDraft7},    // its half on a `--parallel tp` card (the draft)
+    // the head's 2-bit candidate pass, magic dequant (a draft's 7 rows 331 -> 290 us, a tp half 163 -> 147)
+    {2048, 248320, 1, 3, false, true, false, false, kSmVerify8},
+    {2048, 124160, 1, 3, false, true, false, false, kSmDraft7},    // its half on a `--parallel tp` card (the draft)
     {2048, 512, 1, 2, false, false, false, false, kSmVerify8},      // and the exact rescore (the full head's knobs)
     // z-lab/Qwen3.8-27B-DFlash2's int8 linears at its block's M = 8 (the draft and projection lists,
     // runtime/dflash/dflash_capture.cc) (the full head is Qwen3.8's row above, built at 7). All in-work-group split-K: the int8 form has no grid split-K, and without it a column's
@@ -327,6 +328,10 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2048, 12288, 1, 0, false, true, false, true, kSmVerify16, 16},  // q4m GDN qkv||z (2D read: 35.4 -> 29.0 us at 8 rows)
     {4096, 2048, 8, 0, false, true, true, false, kSmVerify16},       // q4m GDN out_proj, QSA o_proj (S8)
     {2560, 248320, 1, 2, true, false, false, false, kSmVerify16},    // the int8 lm_head
+    // the int8 head's vocabulary half on a tp card (Flash-Next's, q4m's) at the verify lists' 2..8 and 16 rows: the
+    // one-card head's knobs (gemv_i8w_M16 on q4m's half took 1,569 us at 16 rows, 584 at 8)
+    {2560, 124160, 1, 2, true, false, false, false, kSmVerify16},
+    {2048, 124160, 1, 2, false, false, false, false, kSmVerify16},
     // its tp card's halves in the 16-row list alone (the card's narrow verify rows stay gemv): the one-card rows' knobs,
     // 256 GRF on both (bitwise: qkv||z 38.5 -> 35.5 us at 8 rows, 57.2 -> 37.9 at 16; q||gate||k||v 18.4 -> 17.9,
     // 28.4 -> 18.9)

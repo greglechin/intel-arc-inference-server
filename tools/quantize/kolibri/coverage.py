@@ -15,7 +15,8 @@ the starved experts; nothing is written for the next stage.
 
 Writes coverage.json (counts before / after per layer x expert, the per-category counts, the
 deficits, the top-up rows' article ids), coverage.txt (a summary) and calib_final.safetensors (the
-calibration rows + the top-up rows, category de_topup) - what `rtn` and `tune` read.
+calibration rows + the top-up rows, category de_topup) - what `rtn` and `tune` read. Bienenelfe
+1.1's dense layers (mlp_only_layers, no experts) are left out of the floor and the tables.
 """
 import argparse
 import os
@@ -76,9 +77,11 @@ def greedy_topup(deficit: torch.Tensor, per_row: torch.Tensor) -> list:
     return chosen
 
 
-def summary(counts: torch.Tensor, floor: int) -> list:
+def summary(counts: torch.Tensor, floor: int, moe: torch.Tensor) -> list:
     out = []
     for i in range(counts.shape[0]):
+        if not bool(moe[i]):
+            continue
         x = counts[i].float()
         out.append({"layer": i, "min": int(x.min()), "median": float(x.median()), "max": int(x.max()),
                     "starved": int((counts[i] < floor).sum()), "unused": int((counts[i] == 0).sum())})
@@ -107,12 +110,14 @@ def main() -> None:
     T = ids.shape[1]
     ref = ref_mod.KolibriRef(src.cfg, src, mode="bf16", device=a.device)
     L, E = src.cfg.num_hidden_layers, src.cfg.num_experts
+    moe = torch.tensor([not src.cfg.is_dense(i) for i in range(L)])[:, None]
+    n_moe = int(moe.sum())
     C.log(f"routing {ids.shape[0]} calibration rows x {T} tokens through {L} layers ({a.device})")
     cnt = route_rows(ref, ids, cats, C.CATS, a.rows_per_fwd, per_row=False)
     before = cnt.total.clone()
-    deficit = (a.floor - before).clamp(min=0)
+    deficit = (a.floor - before).clamp(min=0) * moe
     starved_before = [(i, e) for i, e in (deficit > 0).nonzero().tolist()]
-    C.log(f"{len(starved_before)} of {L * E} experts under {a.floor} tokens; deficit {int(deficit.sum())} tokens")
+    C.log(f"{len(starved_before)} of {n_moe * E} experts under {a.floor} tokens; deficit {int(deficit.sum())} tokens")
 
     manifest_path = os.path.join(os.path.dirname(os.path.abspath(a.calib)), "calib_manifest.json")
     used = set(C.read_json(manifest_path).get("calib_doc_ids", [])) if os.path.exists(manifest_path) else set()
@@ -156,18 +161,18 @@ def main() -> None:
         rnd += 1
 
     after = by_cat_after.sum(0)
-    starved_after = [(i, e, int(after[i, e])) for i, e in (after < a.floor).nonzero().tolist()]
+    starved_after = [(i, e, int(after[i, e])) for i, e in ((after < a.floor) & moe).nonzero().tolist()]
     report = {
         "floor": a.floor, "rows": ids.shape[0], "seqlen": T, "topup_rows": len(added_ids), "rounds": rnd,
         "starved_before": len(starved_before), "starved_after": len(starved_after),
         "starved_after_list": starved_after[:2000], "topup_doc_ids": added_docs,
-        "per_layer_before": summary(before, a.floor), "per_layer_after": summary(after, a.floor),
+        "per_layer_before": summary(before, a.floor, moe), "per_layer_after": summary(after, a.floor, moe),
         "counts_before": before.tolist(), "counts_after": after.tolist(),
         "counts_by_cat": {c: by_cat_after[i].tolist() for i, c in enumerate(C.CATS) if int(by_cat_after[i].sum())},
     }
     C.write_json(os.path.join(a.out, "coverage.json"), report)
     lines = [f"floor {a.floor} tokens per expert per layer; {ids.shape[0]} rows + {len(added_ids)} top-up rows",
-             f"starved before {len(starved_before)}, after {len(starved_after)} (of {L * E})",
+             f"starved before {len(starved_before)}, after {len(starved_after)} (of {n_moe * E})",
              "layer  min-before  min-after  median-after  max-after  starved-before  starved-after"]
     for b, x in zip(report["per_layer_before"], report["per_layer_after"]):
         lines.append(f"{x['layer']:5d}  {b['min']:10d}  {x['min']:9d}  {x['median']:12.0f}  {x['max']:9d}  "

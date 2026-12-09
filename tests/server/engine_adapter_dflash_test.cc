@@ -1,11 +1,11 @@
-// (`b70-serve --spec dflash --pp 2`) without a device: cli::pp::PipelineEngineAdapterT's DFlash path -
-// EngineAdapter::step_dflash's logic over runtime::PipelineEngine's host calls - over FakeTapPipe, a device-free
-// engine with PipelineEngine's interface and a tap drafter's contract:
+// `b70-serve --spec dflash` without a device: cli::pp::PipelineEngineAdapterT's DFlash path (runtime::TpEngine's) -
+// EngineAdapter::step_dflash's logic over an engine's host calls - over FakeTapPipe, a device-free engine with that
+// interface and a tap drafter's contract:
 //
 //   - the target: one session (the state a hash of every id consumed, the KV the ids per position), the next id the
 //     argmax of a logits row over a word list - a function of the state and the KV;
 //   - the drafter: a ring of `kW` slots, slot p % kW holding position p's projection (a hash of the ids up to p),
-//     filled as PipelineEngine fills its drafter's: a prefill call projects the window of its end, commit(j) the
+//     filled as the engines fill their drafter's: a prefill call projects the window of its end, commit(j) the
 //     verify's rows 0..j, reset() zeroes it; the snapshot carries it and drafter_key() names it;
 //     draft_tap(k, T, seed): with a ring that holds the true projections of the window before the anchor, draft
 //     j >= 2 is the true continuation unless mix(ring, pos, j) % 4 == 0, draft 1 always; with a stale ring every
@@ -58,6 +58,7 @@ uint64_t mix(uint64_t h, uint64_t v) {
 
 struct FakeTapPipe {
   static constexpr uint32_t kBlock = 16;
+  static constexpr uint32_t kTopLogits = 64;   // the adapter names it; the fake reads no top rows
   static constexpr uint32_t kMaxDraft = 3;   // the MTP head's (none here)
   using BlockHook = std::function<void(uint32_t, bool)>;
 
@@ -476,6 +477,6 @@ int main() {
   test_prefix();
   test_exact_repeat();
   test_refusals();
-  std::printf("pp_dflash_serve_test OK\n");
+  std::printf("engine_adapter_dflash_test OK\n");
   return 0;
 }

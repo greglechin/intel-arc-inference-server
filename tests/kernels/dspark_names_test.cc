@@ -44,7 +44,7 @@ int main() {
   CHECK(kk::verify_attn_rows(3, 0) == 3 && kk::verify_attn_rows(3, 1) == 0);
   CHECK(kk::verify_attn_rows(8, 0) == 4 && kk::verify_attn_rows(8, 1) == 4);
   CHECK(kk::verify_attn_rows(5, 0) == 4 && kk::verify_attn_rows(5, 1) == 1);
-  CHECK(kd::dspark_attn_variant() == "df_attn_M8_Q20KV4_D128_R2048_W2048_P128_C");
+  CHECK(kd::dspark_attn_variant() == "df_attn_M8_Q20KV4_D128_R2048_W2048_P64_C");
   CHECK(kd::dspark_topk_variant() == "df_topk_R7_N128000_U127998");
   CHECK(kd::select_variant(true, kd::kDSpark) == "df_select_M8_K16_Q16_RK256_V128000");
   CHECK(kd::prep_variant(kd::kDSpark) == "df_prep_M8_H2560_I6144_Q20KV4_D128_G16T2_R2048_V128000");

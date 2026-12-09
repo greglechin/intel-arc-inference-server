@@ -45,7 +45,7 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
   const auto add = [&](const std::vector<std::string>& v) { b.insert(v.begin(), v.end()); };
   for (bool int8 : {false, true})
     for (bool ple_bf16 : {false, true}) {
-      for (bool two : {false, true}) add(kq::decode_variants(d, int8, two, ple_bf16));
+      add(kq::decode_variants(d, int8, ple_bf16));
       for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) add(kq::verify_variants(d, M, int8, ple_bf16));
       add(kq::wide_variants(d, int8, ple_bf16));
       if (!d.dense())   // a MoE set's 8-row lists (a DFlash drafter's verify, with the head's KV pass for its check)
@@ -61,8 +61,9 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
   if (d.experts)
     for (bool table : {false, true})   // the W4A8 gate||up qwen4exp_pf_glue_test --q4m-w4a8 times against the walk's
       b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * d.moe_inter) + (table ? "_TBL" : ""));
-  if (!d.dense())   // the list over several requests' verifies (Qwen4ExpEngine::verify_rows)
-    for (bool table : {false, true}) b.insert(kq::rows_moe_variant(kq::kWideRows, table, sh));
+  if (!d.dense())   // the lists over several requests' verifies (Qwen4ExpEngine::verify_rows): 16 rows, and 8 for two
+    for (unsigned M : {kq::kDfRows, kq::kWideRows})   // requests at 4 rows beside the drafter
+      for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
   if (!d.dense()) b.insert(kq::gdn_defer_runs_variant(sh));
   if (!d.dense())   // one draft step over several requests (Qwen4ExpEngine::draft_rows): the head layer at a row each
     for (bool int8 : {false, true})
@@ -99,8 +100,7 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
         add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, M, true), d.kv8));
     }
-  for (unsigned rank : {0u, 1u})
-    for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_variant(true, rank, M, M > 1, true, sh));
+  for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_mail_variant(true, M, M > 1, true, sh));
   if (!d.dense()) {   // the 16-row list a card (B70_VERIFY_M8), q4m's 8-row ones, the CPU route's MoE beside
     std::vector<unsigned> rows{kq::kWideRows};
     if (&sh == &kq::kQwen4Moe)
@@ -211,9 +211,8 @@ int main(int argc, char** argv) {
   CHECK(d.linear(model::Q4LinearId::GdnQkvz).shape.S == 1 && d.qkvg_s == 2 && d.gdn_out_s == 8 && d.o_s == 8);
   std::set<std::string> bound;
   for (bool int8 : {false, true})
-    for (bool two : {false, true})
-      for (bool ple_bf16 : {false, true})
-        for (const std::string& v : kq::decode_variants(d, int8, two, ple_bf16)) bound.insert(v);
+    for (bool ple_bf16 : {false, true})
+      for (const std::string& v : kq::decode_variants(d, int8, ple_bf16)) bound.insert(v);
   for (const std::string& v : bound)
     if (!built.count(v)) {
       std::fprintf(stderr, "the Qwen3.8-Flash-Next decode list binds %s, which no CMake line builds\n", v.c_str());

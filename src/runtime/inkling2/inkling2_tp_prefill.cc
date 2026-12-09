@@ -17,7 +17,7 @@
 // convolution histories); each unit's crossing then has the other chunk's unit to hide behind. Both cards record the same units in the same order.
 // With the prefix cache's hook a chunk that ends at a mid-prompt block end copies each visit's state slots into a
 // shadow right after the visit (the next chunk rewrites them a visit later) and the host stores that block end while
-// the next chunks run, as under pp: the copies of block end h are recorded only after the hook stored h - 2.
+// the next chunks run: the copies of block end h are recorded only after the hook stored h - 2.
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>

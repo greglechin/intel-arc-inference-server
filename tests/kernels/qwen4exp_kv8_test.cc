@@ -19,10 +19,11 @@
 // (pf_attn_gate_kv8_<form>) at every head form built (24 / 2, 12 / 1, 16 / 2, 8 / 1), 4096 rows at pos 0, BITWISE the
 // same-named binary of that directory (another tree's) on every output byte, then timed interleaved with it (lists of
 // 20 launches, a warm-up, 3 rounds; the median in us a launch).
-// qwen4exp_kv8_test --decode-against <kernel dir>: the decode reader's int8 builds (q4_qsa_attn_M<M>_T32<heads>_KV8 +
-// its reduce) at Qwen3.8-Flash-Next's 24 / 2 M 1, Qwen4-35B-A3B's 16 / 2 M 1 and M 8 and its tp card's 8 / 1 M 8, each
-// row's list at p 131072 + m (2049..2052 listed), BITWISE the same-named binary of that directory on the partials and
-// the output, then timed interleaved with it (lists of 50 launches, a warm-up, 3 rounds; the median in us a launch).
+// qwen4exp_kv8_test --decode-against <kernel dir>: the decode reader (q4_qsa_attn_M<M>_T32<heads>[_KV8] + its reduce),
+// int8 and bf16 cache, at Qwen3.8-Flash-Next's and Qwen4-35B-A3B's heads, one card and a tp card, M 1 / 8 / 16 (the
+// forms built in both trees), each row's list at p 131072 + m (2049..2052 listed), BITWISE the same-named binary of
+// that directory on the partials and the output, then timed interleaved with it (lists of 50 launches, a warm-up, 3
+// rounds; the median in us a launch).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -562,17 +563,22 @@ int decode_against(Dev& dv, const std::string& dir) {
     }
   }
   const Cache8 c(kb, vb);   // 2 kv heads a position; a 1-head form reads the first half of the rows
-  l0::Mem k8 = dv.up(c.k), v8 = dv.up(c.v), ks = dv.up(c.ks), vs = dv.up(c.vs);
+  l0::Mem k8 = dv.up(c.k), v8 = dv.up(c.v), ks = dv.up(c.ks), vs = dv.up(c.vs), K = dv.up(kb), V = dv.up(vb);
   const std::vector<float> scores = rnd(pos / 4 + 1024, 0.f, 4.f, 43);
   int ran = 0;
   struct Form {
     const qk::Q4Shapes* sh;
     uint32_t m;
-    bool tp;
+    bool tp, i8;
   };
-  for (const Form& f : {Form{&qk::kFlashNext, 1, false}, Form{&qk::kQwen4Moe, 1, false}, Form{&qk::kQwen4Moe, 8, false},
-                        Form{&qk::kQwen4Moe, 8, true}}) {
-    const std::string v = qk::kv8_variant(f.tp ? qk::tp_qsa_attn_variant(f.m, *f.sh) : qk::qsa_attn_variant(f.m, *f.sh));
+  std::vector<Form> forms;
+  for (const bool i8 : {true, false})
+    for (const qk::Q4Shapes* sh : {&qk::kFlashNext, &qk::kQwen4Moe})
+      for (const uint32_t m : {1u, 8u, 16u})
+        for (const bool tp : {false, true}) forms.push_back(Form{sh, m, tp, i8});
+  for (const Form& f : forms) {
+    const std::string v0 = f.tp ? qk::tp_qsa_attn_variant(f.m, *f.sh) : qk::qsa_attn_variant(f.m, *f.sh);
+    const std::string v = f.i8 ? qk::kv8_variant(v0) : v0;
     if (!exists(kernels::path(v)) || !exists(dir + "/" + v + ".bin")) {
       std::printf("%s: not built here or there, skipped\n", v.c_str());
       continue;
@@ -595,7 +601,8 @@ int decode_against(Dev& dv, const std::string& dir) {
     std::vector<l0::Kernel> at, rd;
     for (int a = 0; a < 2; ++a) {
       l0::Module& m = a == 0 ? ma : mb;
-      at.push_back(bound(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, k8, v8, lb, part[a], ks, vs}));
+      if (f.i8) at.push_back(bound(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, k8, v8, lb, part[a], ks, vs}));
+      else at.push_back(bound(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, K, V, lb, part[a]}));
       rd.push_back(bound(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part[a], g, lb, out[a]}));
     }
     const std::array<uint32_t, 3> ga{kvh, qk::kAttnTgt, f.m}, gr{qh, f.m, 1};

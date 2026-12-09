@@ -17,7 +17,7 @@
 
 namespace runtime {
 
-// One card's half (Engine's members for one device, PipelineEngine::Stage's shape) and its crossing buffers.
+// One card's half (Engine's members for one device) and its crossing buffers.
 struct TpEngine::Card {
   // `wide_seqs`: the sequences of an engine with the 16- and 32-row lists (0: none) - their landing and counters, the
   // folded row and the decode scratch at their rows, every sequence's pending delta-net rows.
@@ -92,6 +92,7 @@ struct TpEngine::Card {
   // delta-net rows (sequence q at q x two parities); null without those lists.
   std::unique_ptr<l0::Mem> land_w, send_ctr_w, fold_ctr_w, gdn_pend;
   l0::CmdList ctl_in, ctl_out;     // the two copies run() puts around a submission
+  std::unique_ptr<TopLogits> top;  // read_top_logits_into's kernels (made at the first call)
   // the link every list is captured with (kept for deep lists) and the 16- and 32-row lists' (their landing and
   // counters), the MTP head's buffers (null without the head; with several slots every slot's head states and hh
   // rows, MtpDims::tp_sizes' `seqs`).

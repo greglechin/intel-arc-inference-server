@@ -29,24 +29,26 @@ struct MtpCost {
   // `--parallel tp`'s table (the int8 head's halves, the head's layer whole on each card), in units of the
   // TP plain step - its verify rows cross at M rows and its drafts read half the head, so the ratios move.
   static MtpCost tp_int8_head();
-  // Qwen3.8-Flash-Next served on two cards (--parallel pp, the expert tier): every verify row reads its own 10
+  // Qwen3.8-Flash-Next with the expert tier (measured served with its layers over two cards): every verify row reads its own 10
   // experts a layer, some from host memory, so a row costs far more than on the dense models. In units of the plain
   // step with the head loaded.
   static MtpCost flash_next();
   // Qwen3.8-Flash-Next under --parallel tp: its verify rows read each card's halves of their experts (and cross twice a
   // layer), the head drafts whole on the second card. In units of tp's plain step with the head loaded.
   static MtpCost tp_flash_next();
-  // Qwen4-35B-A3B on one card (the MTP head): b70-serve's fixed table - its ids depend on K, so its rounds are not
-  // timed (b70_serve.cc fixed_round_costs).
+  // Qwen4-35B-A3B on one card (the MTP head): b70-serve's fixed table (b70_serve.cc fixed_round_costs).
   static MtpCost qwen4_35b_one_card();
-  // Qwen4-35B-A3B on two cards, the same way: --parallel pp (the head on card 1) and --parallel tp (its plain step and
-  // verify rows split over both cards), each in its mode's plain steps.
-  static MtpCost qwen4_35b_pp();
+  // Qwen4-35B-A3B on --parallel tp, the same way (its plain step and verify rows split over both cards), in its plain
+  // steps.
   static MtpCost qwen4_35b_tp();
-  // Qwen3.8-Flash-Next with its DFlash 2 drafter on --parallel pp or one card: the verify rows (the 4-row lists, then
-  // the 8-row ones) and one drafter pass whatever K, as b70-serve measures them at load; the prior only: the server
-  // serves on its own measured costs (LiveCost).
+  // Qwen3.8-Flash-Next with its DFlash 2 drafter on one card: the verify rows (the 4-row lists, then
+  // the 8-row ones) and one drafter pass whatever K.
   static MtpCost flash_next_dflash();
+  // ... under --parallel tp, in tp's plain steps.
+  static MtpCost tp_flash_next_dflash();
+  // Qwen4-35B-A3B with its DFlash 2 drafter, one card and --parallel tp, in the mode's plain steps.
+  static MtpCost qwen4_35b_dflash_one_card();
+  static MtpCost qwen4_35b_dflash_tp();
   // DFlash under tensor parallel (the packed W4A16 drafter split over both cards, the 2-bit candidate
   // head, fp32 crossings) - tp_dflash_test cost at depth 4096.
   static MtpCost tp_dflash();
@@ -86,7 +88,7 @@ struct MtpCost {
   static MtpCost inkling_dspark();
   // with the DFlash 2 drafter (runtime::inkling2::kOneCardDflashCost, depth 4096): a verify of 2..8
   // rows 1.170 .. 1.960 plain steps (11.7 ms), the drafter's pass 1.70 ms = 0.145 (the packed int4 drafter, the 2-bit
-  // candidate head), flat in K. b70-serve's prior only: it serves on its own measured costs (LiveCost).
+  // candidate head), flat in K.
   static MtpCost inkling_dflash2();
   // ... under `--parallel tp`, the drafter's head rows split over the cards (runtime::inkling2::kTpDflashCost): 1.097 ..
   // 1.778, the drafter's pass 0.213 (2.13 ms against tp's 10.0 ms plain step).
@@ -124,9 +126,15 @@ struct RowCost {
 // the scheduler's deal over a cost table: the drafts go one at a time to the row whose next draft is
 // likeliest kept (alpha^(k+1) - its request's acceptance; the earlier row on a tie), each up to its `want`, so every
 // count of drafts has its most expected ids; the deal keeps the count with the most expected ids per `cost` of the
-// step, its rows (each draft one, each row's pending id one) within `budget`. Rows in age order; returns their drafts.
+// step, its rows (each draft one, each row's pending id one) within `budget`. A draft whose count costs infinity (no
+// list of the engine's takes it) is not dealt and its row takes no more. Rows in age order; returns their drafts.
 std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::vector<uint32_t>& want, uint32_t budget,
                                    const std::function<double(const std::vector<uint32_t>&)>& cost);
+// The same deal over each row's own odds: kept[n][j] the odds that row n's first j + 1 drafts are all kept (alpha^(j+1)
+// above; after the draft pass, the running product of the drafts' calibrated selector probabilities), kept[n] at least
+// want[n] long.
+std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept, const std::vector<uint32_t>& want,
+                                   uint32_t budget, const std::function<double(const std::vector<uint32_t>&)>& cost);
 
 // A (depth, table) list ascending (AdaptiveKOptions::by_depth): the table at pos, interpolated between the depths, the
 // ends held. Every table has the first's rows.
@@ -140,45 +148,27 @@ struct AdaptiveKOptions {
   uint32_t warmup = 2;         // iterations at K = max before the policy chooses
   double hysteresis = 0.03;    // a new K must beat the current K's rate by this fraction
   uint32_t probe_every = 4;    // at K = 0: one K = 1 iteration after this many plain ones ...
-  uint32_t probe_max = 32;     // ... doubling after each probe that leaves K at 0 at measured costs, up to this many
-  // The server times each iteration for observe(): only for an engine whose output does not depend on K (Flash-Next's
-  // verify rows are its plain step's arithmetic) - elsewhere a timed K would make a request's output irreproducible.
-  bool measure = false;
-  // Inkling: an untimed request's probe whose draft is rejected doubles the gap to the next (a kept one
-  // keeps probe_every), not only a timed request's that did not pay - otherwise it probes every probe_every plain
-  // steps for good; and with no warm-up the first iteration's K is the prior's best, not the deepest.
+  uint32_t probe_max = 32;     // ... doubling after each rejected probe (probe_backoff), up to this many
+  // Inkling: a probe whose draft is rejected doubles the gap to the next (a kept one keeps probe_every) - otherwise it
+  // probes every probe_every plain steps for good; and with no warm-up the first iteration's K is the prior's best,
+  // not the deepest.
   bool probe_backoff = false;
   // b70-serve --spec-fixed-k (development): K = max_k every iteration, so a served A/B's two sides draft and verify the
-  // same rows and write the same text (the adaptive K follows the measured costs: a faster build picks other Ks).
+  // same rows and write the same text (the adaptive K follows the drafts' acceptance, which one side's other ids move).
   bool fixed = false;
   MtpCost cost;
   // Costs that move with the context (Inkling under pp: its drafter's full layer and the full visits read every
   // position): (depth, table) ascending; next(pos) uses the table interpolated at pos (the ends held) in place of cost.
   // Each table has cost's rows.
   std::vector<std::pair<uint32_t, MtpCost>> by_depth;
-  // The costs the server measures as it serves (LiveCost::at), in place of cost and by_depth when set.
+  // The server's round costs (LiveCost::at: the model's table by depth), in place of cost and by_depth when set.
   std::function<MtpCost(uint32_t pos)> live;
 };
 
-// A load-time cost measurement's timings, taken by their median (LiveCost::seed's input): one stall from another job
-// on the machine moves a mean, and a width the stall prices too high is not chosen, so no round retimes it (Qwen4-35B-A3B
-// on one card beside other jobs: a 2-row verify seeded at 2.87 plain steps, mean of 8, and the server verified 7 drafts
-// in 99 % of its rounds).
-class TimingMedian {
- public:
-  void add(double ms) { ms_.push_back(ms); }
-  double get() const {
-    if (ms_.empty()) return 0.0;
-    std::vector<double> v = ms_;
-    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
-    return v[v.size() / 2];
-  }
-
- private:
-  std::vector<double> ms_;
-};
-
-// A speculative round's costs as the server measures them (Inkling 2 Mini): the wall time of each verify width (1..8
+// A speculative round's costs: b70-serve prices every round on `prior` (the model's table by depth, `row_prior` for
+// several requests' rows) and times nothing into it - a verify row is not bitwise the plain step's, so a K chosen on
+// measured times would make a request's ids depend on the machine's timing. The timing below is the probes'
+// (tools/probe/dflash_list.h, qwen4_dflash_rounds.cc): the wall time of each verify width (1..8
 // rows, 1 the plain step) and of the draft pass at each K, a running average over the last ~kWindow rounds at depths
 // 4096 x 2^i (4,096 .. 1,048,576; a round counts at the nearest), in plain steps of the same depth, interpolated
 // between the depths at a round's position. `prior` (a (depth, table) list ascending, plain-step units, the rows
@@ -194,7 +184,7 @@ class TimingMedian {
 // unit every width is priced in and keeps its average.
 //
 // The several-requests path (the scheduler's deal over BatchEngineIface::row_cost) verifies up to kWideRows rows in one
-// step, so the same class also times the wide verifies (rows 8 / 16 / 32, seed_wide) and answers them as a RowCost
+// step, so the same class also times the wide verifies (rows 8 / 16 / 32) and answers them as a RowCost
 // (row_cost) - `row_prior` stands in for a wide width no round timed. One class, both readers.
 class LiveCost {
  public:
@@ -205,14 +195,8 @@ class LiveCost {
   // wide_rebase false: verify_ms's 8 rows are extrapolated from narrower lists, so the wide prior is kept as given
   // rather than rescaled by them.
   void seed(uint32_t pos, const std::array<double, kRows>& verify_ms, double draft_ms, bool wide_rebase = true);
-  // The several-requests wide verifies, timed at load: v16_ms / v32_ms the 16- / 32-row step.
-  void seed_wide(uint32_t pos, double v16_ms, double v32_ms);
   void verify(uint32_t pos, uint32_t rows, double ms);   // rows 1..kWideRows
   void draft(uint32_t pos, uint32_t k, double ms);
-  // From here on no round's time enters it: at() and row_cost() are the prior and the seeds, the same on every run (an
-  // engine whose verify rows are not bitwise its plain step's writes other ids at another K, so a K chosen on
-  // measured times would make a request's output differ from run to run).
-  void hold();
   MtpCost at(uint32_t pos) const;
   RowCost row_cost(uint32_t pos) const;   // the several-requests deal's table at pos
 
@@ -235,7 +219,6 @@ class LiveCost {
   std::vector<std::pair<uint32_t, MtpCost>> prior_;
   RowCost row_prior_;
   std::array<Depth, kDepths> d_{};
-  bool held_ = false;
   mutable std::mutex mu_;
 };
 
@@ -244,10 +227,7 @@ class AdaptiveK {
   explicit AdaptiveK(const AdaptiveKOptions& opts);
 
   uint32_t next(uint32_t pos = 0);                // K for the coming iteration at the request's position
-  // What that iteration did (j of k kept) and, when the caller timed it, its seconds: the request's own iterations then
-  // replace the table's cost of K (its seconds at K over its plain steps', once it has run both) - an iteration's cost
-  // depends on the text (a verify row reads its own experts, some from host memory).
-  void observe(uint32_t k, uint32_t accepted, double seconds = 0);
+  void observe(uint32_t k, uint32_t accepted);   // what that iteration did: j of k kept
 
   double alpha() const { return s_ / t_; }
   uint32_t current() const { return cur_; }
@@ -255,7 +235,7 @@ class AdaptiveK {
 
   // E[ids](K) = (1 - alpha^(K+1)) / (1 - alpha); ids per plain-step cost.
   static double expected_ids(double alpha, uint32_t k);
-  double cost(uint32_t k) const;                  // the measured cost of K in plain steps, else the table's
+  double cost(uint32_t k) const;                  // the table's cost of K in plain steps
   double rate(double alpha, uint32_t k) const;
   uint32_t best(double alpha) const;
 
@@ -267,8 +247,6 @@ class AdaptiveK {
   uint32_t cur_;               // the policy's K
   uint32_t plain_run_ = 0;     // plain iterations since the last draft at K = 0
   uint32_t probe_gap_;         // the plain iterations before the next K = 1 probe
-  std::vector<double> sec_;    // [k]: this request's seconds an iteration at K (an EMA, decay); 0 = not run
-  bool timed_ = false;         // an iteration came with its seconds
 };
 
 }  // namespace server

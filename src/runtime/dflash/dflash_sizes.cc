@@ -48,7 +48,7 @@ DFlashSizes sizes(const model::DFlashDesc& d, uint32_t target_hidden, uint32_t h
   s.co = d.v2() ? M * d.kproj_n() * 4 : 0;
   s.q = M * d.q_n() * 4;
   s.kb = s.vb = M * d.kv_n() * 4;
-  // df_attn_part's blocks of 128 ring offsets over the largest ring (a full layer: max_len)
+  // df_attn_part's blocks of 64 ring offsets over the largest ring (a full layer: max_len)
   uint32_t slots = 0;
   for (uint32_t l = 0; l < d.layers; ++l) slots = std::max(slots, ring_slots(d, l, max_len));
   s.part = size_t(d.q_heads) * ((slots + kd::kAttnPb - 1) / kd::kAttnPb) * M * (d.head_dim + 2) * 4;

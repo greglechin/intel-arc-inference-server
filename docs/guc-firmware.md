@@ -1,6 +1,6 @@
 # GuC firmware for two cards
 
-Running one model over two B70s (`--parallel tp` or `pp`) needs the cards' GuC firmware at version 70.83.0 or newer.
+Running one model over two B70s (`--parallel tp`) needs the cards' GuC firmware at version 70.83.0 or newer.
 One card runs on any version.
 
 ## What the GuC is

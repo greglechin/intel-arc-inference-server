@@ -1,6 +1,6 @@
-// (b70-serve --pp 2) without a device: cli::pp::PipelineEngineAdapterT - the adapter
-// b70-serve builds over runtime::PipelineEngine - over FakeEngine, a device-free engine with
-// PipelineEngine's interface and its two-device structure:
+// The engine adapter without a device: cli::pp::PipelineEngineAdapterT - the adapter b70-serve builds over its
+// engines with host-side calls (TpEngine, Qwen4ExpEngine) - over FakeEngine, a device-free engine with that
+// interface and a two-device structure:
 //
 //   - the model's layers split over "devices" (12 layers, FA at every fourth as ModelDesc; one
 //     device holds them all, two hold [0, 5) and [5, 12)); each device keeps its own layers'
@@ -16,8 +16,8 @@
 //     commit(j) moves live and pos on both devices; draft(k) chains the head over its own KV
 //     (right most of the time, by construction);
 //   - snapshots in Engine's layouts: the live slot of every GDN layer (device 0's
-//     then device 1's), the conv rings, the head's hidden row; the KV runs of
-//     runtime::pp_kv_runs (two devices) or Engine's kv_runs restated (one device) - so a
+//     then device 1's), the conv rings, the head's hidden row; the KV runs in the one-card
+//     host order (two devices) or Engine's kv_runs restated (one device) - so a
 //     snapshot taken on one "card" must restore on two and vice versa.
 //
 //   1. one device and two: prefill + 48 ids, ids and every snapshot byte equal;
@@ -97,9 +97,10 @@ struct Dev {
   Ctl ctl;
 };
 
-// PipelineEngine's interface (what PipelineEngineAdapterT calls), device-free.
+// The engine interface PipelineEngineAdapterT calls, device-free.
 struct FakeEngine {
-  static constexpr uint32_t kBlock = 16;   // PipelineEngine::kBlock is 2048; small for the test
+  static constexpr uint32_t kBlock = 16;   // the engines' kBlock is 2048; small for the test
+  static constexpr uint32_t kTopLogits = 64;   // the adapter names it; the fake reads no top rows
   static constexpr uint32_t kChunk = 24;
   static constexpr uint32_t kMaxDraft = 3;
   using BlockHook = std::function<void(uint32_t, bool)>;
@@ -230,7 +231,7 @@ struct FakeEngine {
     mirror();
   }
 
-  // A plain step at pos with the pending id (Engine::replay / PipelineEngine::step_once).
+  // A plain step at pos with the pending id (Engine::replay / the engines' step_once).
   void plain() {
     const uint32_t p = c().pos, x = c().cur[0];
     CHECK(c().live == 0 || mtp_on);
@@ -449,11 +450,28 @@ struct FakeEngine {
   };
   std::vector<Run> runs(uint32_t b, uint32_t e) {
     std::vector<Run> out;
-    if (dev.size() == 2) {   // runtime::pp_kv_runs: what PipelineEngine's save_kv / load_kv walk
-      for (const runtime::PpKvRun& r : runtime::pp_kv_runs({dev[0].lay, dev[1].lay}, mtp_on ? &head_lay : nullptr, b, e)) {
-        std::vector<uint8_t>& m = r.head ? (r.tensor == 0 ? hk : hv) : (r.tensor == 0 ? dev[r.device].k : dev[r.device].v);
-        CHECK(r.offset + r.bytes <= m.size());
-        out.push_back({m.data() + r.offset, r.bytes});
+    if (dev.size() == 2) {   // the one-card host order over two devices: per tensor device 0's FA rows, device 1's,
+                             // the head's layer, then at int8 the scales the same way
+      const size_t n = e - b;
+      if (n == 0) return out;
+      const auto add = [&](std::vector<uint8_t>& m, size_t off, size_t bytes) {
+        CHECK(off + bytes <= m.size());
+        out.push_back({m.data() + off, bytes});
+      };
+      for (uint32_t t = 0; t < 2; ++t) {
+        for (Dev& d : dev)
+          for (uint32_t l = 0; l < d.lay.layers; ++l)
+            add(t == 0 ? d.k : d.v, d.lay.rows_offset(l) + size_t(b) * d.lay.row_bytes(), n * d.lay.row_bytes());
+        if (mtp_on)
+          add(t == 0 ? hk : hv, head_lay.rows_offset(0) + size_t(b) * head_lay.row_bytes(), n * head_lay.row_bytes());
+        if (dev[0].lay.scale_row_bytes() == 0) continue;
+        for (Dev& d : dev)
+          for (uint32_t l = 0; l < d.lay.layers; ++l)
+            add(t == 0 ? d.k : d.v, d.lay.scales_offset(l) + size_t(b) * d.lay.scale_row_bytes(),
+                n * d.lay.scale_row_bytes());
+        if (mtp_on)
+          add(t == 0 ? hk : hv, head_lay.scales_offset(0) + size_t(b) * head_lay.scale_row_bytes(),
+              n * head_lay.scale_row_bytes());
       }
       return out;
     }
@@ -922,6 +940,6 @@ int main() {
   case_prefix();
   case_server();
   case_pending_id();
-  std::printf("pp_serve_test OK\n");
+  std::printf("engine_adapter_test OK\n");
   return 0;
 }

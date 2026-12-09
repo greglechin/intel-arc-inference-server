@@ -69,6 +69,7 @@ Code from other projects keeps its own license. Neither the AGPL nor the commerc
 | `third_party/json/` | nlohmann/json | MIT |
 | `third_party/minja/` | minja (with local patches, listed in `third_party/VERSIONS`) | MIT |
 | `tools/oracle/third_party/kolibri1/` | a transformers port of Aleph Alpha's vLLM plugin | Apache-2.0 |
+| `tools/oracle/third_party/kolibri1_1/` | a transformers port of Aleph Alpha's vLLM plugin | Apache-2.0 |
 
 A file that names another license in its own `SPDX-License-Identifier` header stays under that license. Today these are
 `tools/oracle/dflash_ref.py` and `tools/oracle/kolibri_ref.py`, which follow Apache-2.0 reference code closely.

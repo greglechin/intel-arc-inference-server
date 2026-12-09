@@ -125,6 +125,7 @@ Engine::Engine(l0::Context& ctx, loader::LoadedModel model, uint32_t max_len, bo
       fence_(queue_),
       imm_(l0::CmdList::immediate(ctx)),
       control_(buffers_.control.as<Control>()) {
+  top_variant_ = TopLogits::variant(model::Qwen35::kVocab, model_.desc->vocab_used);
   const std::vector<uint32_t> lens = checked_slots(model_, max_len, std::move(slot_lens), pool_pages);
   // the drafter's slots and the deferred GDN rows are made exactly when the plan counts them.
   const EngineSizes es = EngineDims::sizes(*model_.desc, kv,
@@ -898,6 +899,15 @@ void Engine::drop_rows_commits() {
 }
 
 void Engine::replay_aux(l0::CmdList& list) {
+  Seq& s = seq();
+  const bool alone = std::ranges::all_of(seqs_, [&](const Seq& o) { return &o == &s || !o.pending; });
+  if (alone && rows_commits_.empty() && s.pending) {   // the pending projection in the same submission
+    ze_command_list_handle_t lists[2] = {(profile_projection_ ? profile_projection_ : s.pending)->handle(), list.handle()};
+    queue_.execute(2, lists, &fence_);
+    fence_.wait();
+    s.pending = nullptr;
+    return;
+  }
   flush_projection();
   queue_.execute(list, &fence_);
   fence_.wait();
@@ -935,6 +945,33 @@ const float* Engine::verify_logits_device() const {
   require_spec("verify_logits_device");
   return buffers_.logits.as<float>();
 }
+uint32_t Engine::top_logits_width(uint32_t vocab_used) const {
+  return !top_variant_.empty() && vocab_used == model_.desc->vocab_used ? kTopLogits : 0;
+}
+
+void Engine::read_top_logits_into(uint32_t* ids, float* logits, uint32_t rows) {
+  const Seq& s = seq();   // a plain row step's rows too (verify_rows without a proposer)
+  const uint32_t r0 = s.from_rows ? s.rows_row0 : 0;
+  if (rows == 0 || (r0 + rows) * size_t(model::Qwen35::kVocab) * 4 > buffers_.logits.size())
+    throw std::out_of_range("read_top_logits_into: " + std::to_string(rows) + " rows");
+  read_top_logits_at(buffers_.logits.as<float>() + size_t(r0) * model::Qwen35::kVocab, rows, ids, logits);
+}
+
+void Engine::read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i) {
+  require_mtp("read_draft_top_logits_into");
+  if (i >= kMaxDraft) throw std::out_of_range("read_draft_top_logits_into: draft " + std::to_string(i));
+  read_top_logits_at(mtp_->logits.as<float>() + size_t(i) * model::Qwen35::kVocab, 1, ids, logits);
+}
+
+void Engine::read_top_logits_at(const float* device, uint32_t rows, uint32_t* ids, float* logits) {
+  if (top_variant_.empty()) throw std::logic_error("read_top_logits_at: no candidate binary at this vocabulary");
+  constexpr size_t V = model::Qwen35::kVocab;
+  if (rows == 0 || TopLogits::scratch_bytes(V, rows) > buffers_.attn_part.size())
+    throw std::out_of_range("read_top_logits_at: " + std::to_string(rows) + " rows");
+  if (!top_) top_ = std::make_unique<TopLogits>(ctx_, top_variant_, uint32_t(V));
+  top_->read(imm_, device, rows, buffers_.attn_part.ptr(), 0, ids, logits, kTopLogits);
+}
+
 const CapturedStep& Engine::verify_step(uint32_t M) const {
   require_spec("verify_step");
   return seq().verify_steps.at(M - 1);

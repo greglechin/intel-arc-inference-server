@@ -724,28 +724,28 @@ if(B70_DFLASH AND B70_VERIFY_M8 AND B70_MTP)
   target_link_libraries(probe_df_attn_seqs PRIVATE b70_l0)
   b70_target_kernel_dir(probe_df_attn_seqs)
   foreach(V dpas_k4 dpas_k4_g256 dpas_g256 dpas_g256_SEQS H1_B4 H1_B4_SEQS)
-    add_dependencies(probe_df_attn_seqs kernel_df_attn_M8_Q32KV8_D128_R2048_W2048_P128_${V})
+    add_dependencies(probe_df_attn_seqs kernel_df_attn_M8_Q32KV8_D128_R2048_W2048_P64_${V})
   endforeach()
   # the KS 4 part with its K / V atoms by 2D block reads (BLK2D), at KS 1 / 2 / 4, 256 GRF
   foreach(_ks 1 2 4)
-    add_ocloc_kernel(pdfa_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k${_ks}_g256_blk SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_attn_dpas.cl
+    add_ocloc_kernel(pdfa_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k${_ks}_g256_blk SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_attn_dpas.cl
                      DEFINES CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=2 CTRL_OUT=10 CTRL_DEBUG=18 DCTL_K=0 DCTL_PPOS=1 DCTL_PN=2
-                             DCTL_TEMP=3 DCTL_SEED_LO=4 DCTL_SEED_HI=5 M=8 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=128
+                             DCTL_TEMP=3 DCTL_SEED_LO=4 DCTL_SEED_HI=5 M=8 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=64
                              KS=${_ks} BLK2D=1
                      OPTIONS -cl-intel-256-GRF-per-thread)
-    add_dependencies(probe_df_attn_seqs kernel_pdfa_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k${_ks}_g256_blk)
+    add_dependencies(probe_df_attn_seqs kernel_pdfa_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k${_ks}_g256_blk)
   endforeach()
   # and KS 2 without the 2D reads (256 GRF) / with them at 128 GRF
-  add_ocloc_kernel(pdfa_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k2_g256 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_attn_dpas.cl
+  add_ocloc_kernel(pdfa_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k2_g256 SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_attn_dpas.cl
                    DEFINES CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=2 CTRL_OUT=10 CTRL_DEBUG=18 DCTL_K=0 DCTL_PPOS=1 DCTL_PN=2
-                           DCTL_TEMP=3 DCTL_SEED_LO=4 DCTL_SEED_HI=5 M=8 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=128 KS=2
+                           DCTL_TEMP=3 DCTL_SEED_LO=4 DCTL_SEED_HI=5 M=8 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=64 KS=2
                    OPTIONS -cl-intel-256-GRF-per-thread)
-  add_ocloc_kernel(pdfa_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k2_blk SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_attn_dpas.cl
+  add_ocloc_kernel(pdfa_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k2_blk SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/dflash/df_attn_dpas.cl
                    DEFINES CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=2 CTRL_OUT=10 CTRL_DEBUG=18 DCTL_K=0 DCTL_PPOS=1 DCTL_PN=2
-                           DCTL_TEMP=3 DCTL_SEED_LO=4 DCTL_SEED_HI=5 M=8 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=128 KS=2
+                           DCTL_TEMP=3 DCTL_SEED_LO=4 DCTL_SEED_HI=5 M=8 NH=32 NKV=8 HD=128 RING=2048 WIN=2048 PB=64 KS=2
                            BLK2D=1)
-  add_dependencies(probe_df_attn_seqs kernel_pdfa_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k2_g256
-                   kernel_pdfa_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k2_blk)
+  add_dependencies(probe_df_attn_seqs kernel_pdfa_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k2_g256
+                   kernel_pdfa_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k2_blk)
 endif()
 # --- probe_draft_cost: one DFlash2 block's GEMVs (int8 / bf16 / int4) ---
 # Random weights of
@@ -1773,14 +1773,6 @@ b70_target_kernel_dir(probe_ink_w4a8)
 add_dependencies(probe_ink_w4a8 ${PIW_TARGETS} kernel_pf_moe_q4gemm_K2304_N2304_BF16_INK_NVFP4
                  kernel_pf_moe_q4gemm_K1152_N2304_BF16_INK_NVFP4)
 
-# --- probe_ink_pp_step: where Inkling's pp plain decode step spends its time over one card's (both cards).
-add_executable(probe_ink_pp_step probe_ink_pp_step.cc)
-target_include_directories(probe_ink_pp_step PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(probe_ink_pp_step PRIVATE b70_inkling2_runtime)
-foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
-  add_dependencies(probe_ink_pp_step kernel_${name})
-endforeach()
-
 # --- probe_ink_replay: Inkling one card, a replayed decode list's time outside its kernels (host, launches).
 add_executable(probe_ink_replay probe_ink_replay.cc)
 target_include_directories(probe_ink_replay PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -1877,14 +1869,6 @@ foreach(_t 32 64 256)
                    DEFINES ${_pida_defs} FULL_TARGETS=${_t})
   add_dependencies(probe_ink_draft_attn kernel_df_attn_M8_Q24KV8_D128_FULL_T${_t}
                    kernel_df_attn_M8_Q24KV8_D128_FULL_dpas_T${_t})
-endforeach()
-
-# --- probe_ink_pp_race: the intermittent pp mismatch at 2,048-row chunks, repeated per arm (both cards).
-add_executable(probe_ink_pp_race probe_ink_pp_race.cc)
-target_include_directories(probe_ink_pp_race PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(probe_ink_pp_race PRIVATE b70_inkling2_runtime)
-foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
-  add_dependencies(probe_ink_pp_race kernel_${name})
 endforeach()
 
 # --- probe_d2h_check: each card's copies into host memory checked byte for byte (both cards).
@@ -2039,3 +2023,7 @@ target_link_libraries(probe_ink_rows_step PRIVATE b70_inkling2_runtime)
 foreach(name IN LISTS B70_INKLING_KERNELS B70_INKLING_PREFILL_KERNELS)
   add_dependencies(probe_ink_rows_step kernel_${name})
 endforeach()
+
+# a logged request's generated ids through the loop guard (host only)
+add_executable(loop_guard_replay loop_guard_replay.cc)
+target_link_libraries(loop_guard_replay PRIVATE b70_server b70_tokenizer)

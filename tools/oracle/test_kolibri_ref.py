@@ -81,6 +81,8 @@ def shape_of(c, name: str):
     if tail in proj:
         return proj[tail]
     width = c.shared_expert_intermediate_size if "shared_experts" in name else c.moe_intermediate_size
+    if tail in ("mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"):      # 1.1's dense layers
+        width = c.mlp_only_intermediate_size
     return (D, width) if name.endswith("down_proj.weight") else (width, D)
 
 
@@ -147,7 +149,7 @@ def test_real_index():
     with open(os.path.join(dname, "model.safetensors.index.json"), encoding="utf-8") as f:
         wm = json.load(f)["weight_map"]
     have = {n[:-len(".qweight")] + ".weight" if n.endswith(".qweight") else n for n in wm
-            if not n.endswith((".scales", ".qzeros", ".g_idx"))}
+            if not n.endswith((".scales", ".qzeros", ".g_idx", ".weight_scale_inv"))}
     want = set(ref.expected_names(c))
     assert have == want, (sorted(want - have)[:5], sorted(have - want)[:5])
     print(f"  {dname}: {len(wm)} entries, every expected name present")
@@ -604,12 +606,327 @@ def test_cli_run_and_hfcheck():
     print(f"  run wrote {len(keys)} tensors; hfcheck, ppl and facts ran")
 
 
+# --------------------------------------------------------------------------------------------
+# Bienenelfe 1.1 (kolibri1_1): the dense prefix, the sparse layers, K/V sharing
+
+REAL_CONFIG_1_1 = os.path.join(ref.THIRD_PARTY_1_1, "config.json")
+IDX = "indexed_attention"
+# small enough that every rule binds at ~80 positions: the selection (8 + 4 local + 2 sinks < 80) and
+# the summary pool (pool 32 < 80, blocks of 16)
+SPARSE_SMALL = dict(index_topk=8, index_pool_size=32, index_compression=16, index_num_local_tokens=4,
+                    index_num_sink_tokens=2)
+
+
+def tiny11_dict(**over) -> dict:
+    """20 layers: dense 0-1, sparse 4 (index, owner), 9 (reads 4's pool and K/V), 14 (index, reads 4's
+    K/V), 19 (owner, reads 14's pool), the rest sliding."""
+    with open(REAL_CONFIG_1_1, encoding="utf-8") as f:
+        d = json.load(f)
+    n = 20
+    kv = list(range(n))
+    kv[9] = kv[14] = 4
+    d.update(hidden_size=64, num_hidden_layers=n, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+             num_experts=12, num_experts_per_tok=6, moe_intermediate_size=32, shared_expert_intermediate_size=24,
+             mlp_only_layers=[0, 1], mlp_only_intermediate_size=48, vocab_size=256, max_position_embeddings=4096,
+             sliding_window=5, layer_types=[IDX if (i + 1) % 5 == 0 else S for i in range(n)], index_layers=[4, 14],
+             kv_source_layers=kv, index_num_heads=2, eos_token_id=255, pad_token_id=254, **SPARSE_SMALL)
+    d.update(over)
+    return d
+
+
+def tiny11(seed=0, **over):
+    d = tiny11_dict(**over)
+    c = ref.KConfig.from_dict(d)
+    return d, c, random_sd(c, seed)
+
+
+def nvfp4_by_levels(x: torch.Tensor) -> torch.Tensor:
+    """NVFP4 round trip by the nearest E2M1 level (ties to the even code), the plugin's reference_pack
+    (tests/kernels/test_summary_policies.py) decoded: an independent form of indexed_attention.nvfp4_round."""
+    b = x.float().reshape(-1, 16)
+    s = (b.abs().amax(-1, keepdim=True) / 6).clamp(min=2 ** -9).to(torch.float8_e4m3fn).float()
+    n = b / s
+    levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    dist = (n.abs()[..., None] - levels).abs()
+    tied = dist == dist.amin(-1, keepdim=True)
+    order = torch.tensor([0, 4, 1, 5, 2, 6, 3, 7])          # even codes first
+    code = torch.where(tied, order, 99).argmin(-1)
+    return (torch.copysign(levels[code], n) * s).reshape(x.shape)
+
+
+def selection_by_rows(q, k0q, k0, hi, cfg, pool_rows=None, source=True):
+    """The plugin's selection, transcribed row by row from tests/kernels/test_mma_routing_scan.py
+    (_scores, _summary_reference, _pool_reference and the asserts of
+    test_compressed_layer_routes_from_exact_scores): python sets, ties by (score desc, index asc)."""
+    G, d = q.shape[0], q.shape[2]
+    topk, P, C = cfg.index_topk, cfg.index_pool_size, cfg.index_compression
+    L, S = cfg.index_num_local_tokens, cfg.index_num_sink_tokens
+
+    def scores(qr, keys):
+        return (torch.relu(qr @ keys.T).sum(0) * (d ** -0.5 / G)).tolist()
+    vis, pools = [], []
+    for r in range(q.shape[1]):
+        h = int(hi[r])
+        if source:
+            if h > P:
+                n = k0.shape[0] // C
+                means = k0[: n * C].float().reshape(n, C, -1).sum(1) / C
+                bs = scores(q[:, r], nvfp4_by_levels(means))
+                live = [b for b in range(n) if (b + 1) * C <= h]
+                blocks = sorted(live, key=lambda b: (-bs[b], b))[: P // C]
+                pool = {b * C + e for b in blocks for e in range(C)}
+            else:
+                pool = set(range(h))
+            pools.append(pool)
+        else:
+            pool = pool_rows[r]
+        if h <= topk + L + S:
+            vis.append(set(range(h)))
+            continue
+        ts = scores(q[:, r], k0q)
+        ranked = [t for t in sorted(pool) if S <= t < h - L]
+        chosen = sorted(ranked, key=lambda t: (-ts[t], t))[:topk]
+        vis.append(set(chosen) | set(range(h - L, h)) | set(range(S)))
+    return vis, pools
+
+
+def test_kolibri1_1_real_config():
+    c = ref.KConfig.from_file(REAL_CONFIG_1_1)
+    sparse = [i for i in range(c.num_hidden_layers) if c.is_sparse(i)]
+    assert sparse == list(range(4, 50, 5)) and c.index_layers == [4, 14, 19, 29] and c.mlp_only_layers == [0, 1]
+    readers = {i: s for i, s in enumerate(c.kv_source_layers) if s != i}
+    assert readers == {9: 4, 14: 4, 49: 4, 34: 29, 39: 29, 44: 29}, readers
+    assert [c.pool_source(i) for i in sparse] == [4, 4, 14, 19, 19, 29, 29, 29, 29, 29]
+    assert (c.index_topk, c.index_pool_size, c.index_compression, c.index_num_local_tokens,
+            c.index_num_sink_tokens, c.index_num_heads) == (2048, 16384, 16, 128, 8, 12)
+    names = ref.expected_names(c)
+    # the fp8 index's 111,473 entries less its 55,446 weight_scale_inv
+    assert len(names) == 56027 == len(set(names)), len(names)
+    cfg = ref.hf_config(json.load(open(REAL_CONFIG_1_1, encoding="utf-8")))
+    assert cfg.model_type == "kolibri1_1" and cfg.kv_source_layers == c.kv_source_layers
+    print(f"  sparse {sparse}, index {c.index_layers}, K/V readers {readers}; {len(names)} tensor names")
+
+
+def test_kolibri1_1_nvfp4():
+    """nvfp4_round == the nearest-level form (ties at every quarter step, the E4M3 scale range down to
+    the floor), and == the plugin's own rounded_nvfp4 when AA_PLUGIN names its checkout."""
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(64, 128, generator=g)
+    x[:16] = (torch.randint(-24, 25, (16, 128), generator=g) * 0.25)       # ties, unit scales (amax 6)
+    x[:16, ::16] = 6
+    x[16:32] *= torch.logspace(-4, 3, 16)[:, None]
+    x = x.bfloat16()
+    ours = ref.IA.nvfp4_round(x)
+    assert ours.dtype == torch.bfloat16 and torch.equal(ours.float(), nvfp4_by_levels(x))
+    assert torch.equal(ours.float(), ref.IA.nvfp4_round(x.float()))        # exact in bf16
+    plugin = os.environ.get("AA_PLUGIN")
+    if plugin:
+        spec = importlib.util.spec_from_file_location("aa_fp4", os.path.join(plugin, "tests", "kernels",
+                                                                             "test_fp4_cache.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        assert torch.equal(ours.float(), m.rounded_nvfp4(x).float())
+    print("  NVFP4 round trip == nearest E2M1 level, ties even" + (" == the plugin's rounded_nvfp4" if plugin else
+                                                                    " (AA_PLUGIN not set: plugin not compared)"))
+
+
+def test_kolibri1_1_selection():
+    """indexed_attention.select == the row-by-row transcription: summary pools (rows past the pool),
+    identity pools, local window and sinks, the top-k with ties to the lower token, and a non-index
+    layer selecting from the index layer's pool."""
+    c = ref.KConfig.from_dict(tiny11_dict())
+    G, d, T = 2, 16, 90
+    g = torch.Generator().manual_seed(5)
+    for ties in (False, True):
+        q = ref.IA.nvfp4_round(torch.randn(G, T, d, generator=g)).float()
+        k = torch.randn(T, d, generator=g).bfloat16()
+        if ties:                       # many equal scores: tokens repeat in groups of 4, half the heads cancel
+            k = k[torch.arange(T) // 4 * 4]
+            q[1] = -q[0]
+        k0q = ref.IA.nvfp4_round(k).float()
+        hi = torch.arange(1, T + 1)
+        vis, pool = ref.IA.select(q, k0q, k.float(), hi, c)
+        want, pools = selection_by_rows(q, k0q, k, hi, c)
+        for r in range(T):
+            assert set(torch.nonzero(vis[r]).flatten().tolist()) == want[r], (ties, r)
+            if pool is not None and hi[r] > c.index_pool_size:
+                assert set(torch.nonzero(pool[r] & (torch.arange(T) < hi[r])).flatten().tolist()) == pools[r]
+        q2 = ref.IA.nvfp4_round(torch.randn(G, T, d, generator=g)).float()
+        vis2, _ = ref.IA.select(q2, k0q, k.float(), hi, c, pool=pool, source=False)
+        want2, _ = selection_by_rows(q2, k0q, k, hi, c, pool_rows=pools, source=False)
+        assert all(set(torch.nonzero(vis2[r]).flatten().tolist()) == want2[r] for r in range(T))
+    print(f"  {T} rows x 2 layers x (random, tied scores): the same key sets")
+
+
+def test_kolibri1_1_attention_transcribed():
+    """The port's sparse layers, one at a time as AutoRound calls them (kv_rows given, no cache), ==
+    attention over each row's transcribed key set: layer 4 (index, owner) then layer 9 (reads 4's
+    K/V and pool) - softmax over the NVFP4-dequantised keys of the selected positions only."""
+    d, c, sd = tiny11(seed=21)
+    model = hf_model(d, sd, torch.float32)
+    T = 80
+    g = torch.Generator().manual_seed(2)
+    ids = torch.randint(0, 250, (2, T), generator=g)
+    H, Hkv, hd, G = c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.index_num_heads
+    sa = {i: model.model.layers[i].self_attn for i in (4, 9)}
+    xs = {i: torch.randn(2, T, c.hidden_size, generator=g) for i in (4, 9)}
+    with torch.no_grad():
+        out = {i: sa[i](xs[i], kv_rows=ids) for i in (4, 9)}
+        k4 = sa[4].k_norm(sa[4].k_proj(xs[4]).view(2, T, Hkv, hd))          # [B, T, Hkv, d]
+        v4 = sa[4].v_proj(xs[4]).view(2, T, Hkv, hd)
+        pools = {}
+        for i in (4, 9):
+            q = sa[i].q_norm(sa[i].q_proj(xs[i]).view(2, T, H, hd))
+            want = torch.zeros(2, T, H * hd)
+            for b in range(2):
+                kq, vq = ref.IA.nvfp4_round(k4[b]), ref.IA.nvfp4_round(v4[b])
+                qr = ref.IA.nvfp4_round(q[b, :, :G].transpose(0, 1)).float()
+                vis, pl = selection_by_rows(qr, kq[:, 0].float(), k4[b, :, 0], torch.arange(1, T + 1), c,
+                                            pool_rows=pools.get(b), source=i == 4)
+                if i == 4:
+                    pools[b] = pl
+                for r in range(T):
+                    keys = sorted(vis[r])
+                    for h in range(H):
+                        s = (kq[keys, h // (H // Hkv)] @ q[b, r, h]) * hd ** -0.5
+                        want[b, r, h * hd:(h + 1) * hd] = torch.softmax(s, 0) @ vq[keys, h // (H // Hkv)]
+            want = sa[i].o_proj(want)
+            err = float((out[i] - want).abs().max())
+            assert err < 1e-4, (i, err)
+    print("  layer 4 (index, owner) and layer 9 (its K/V and pool): == per-row attention over the transcribed "
+          "key sets (fp32)")
+
+
+def test_kolibri1_1_hf_bf16():
+    """bf16, eager: the port == the reference bit for bit - prompt forward past the pool and the
+    selection, and cached decode one token at a time (K/V read from the owner's cache layer)."""
+    d, c, sd = tiny11(seed=22)
+    ids = torch.randint(0, 250, (80,), generator=torch.Generator().manual_seed(1)).tolist()
+    model = hf_model(d, sd, torch.bfloat16)
+    r = ref.KolibriRef(c, ref.DictSource(sd), mode="bf16", prefetch=False)
+    with torch.no_grad():
+        hf_full = model(torch.tensor([ids]), use_cache=False).logits[0].float()
+    ours = r.forward(ids, 0, r.new_cache())
+    assert torch.equal(hf_full, ours), float((hf_full - ours).abs().max())
+    assert torch.equal(_port_steps(model, ids, 50), _ref_steps(r, ids, 50)), "cached decode"
+    dense = sum(1 for n in sd if ".mlp.gate_proj." in n)
+    print(f"  bitwise: 80-position prompt and 50 + 30 cached decode; {dense} dense MLPs, sparse layers "
+          f"{[i for i in range(c.num_hidden_layers) if c.is_sparse(i)]}")
+
+
+def test_kolibri1_1_layerwise_replay():
+    """AutoRound's way: every row through layer 0, then layer 1, ... - each layer called alone with the
+    rows in another order and batching, kv_rows the rows' ids - == the model's forward."""
+    d, c, sd = tiny11(seed=23)
+    model = hf_model(d, sd, torch.float32)
+    ids = torch.randint(0, 250, (4, 80), generator=torch.Generator().manual_seed(4))
+    with torch.no_grad():
+        want = model(ids, use_cache=False).logits
+        m = model.model
+        h = m.embed_tokens(ids)
+        pos = torch.arange(80)[None]
+        pe = m.rotary_emb(h, pos)
+        for i, layer in enumerate(m.layers):
+            order = torch.randperm(4, generator=torch.Generator().manual_seed(i))
+            out = torch.empty_like(h)
+            for a in range(0, 4, 2):
+                rows = order[a:a + 2]
+                out[rows] = layer(h[rows], position_ids=pos, position_embeddings=pe, kv_rows=ids[rows])
+            h = out
+        got = model.head(m.norm(h))
+    assert torch.allclose(got, want, rtol=1e-4, atol=1e-4), float((got - want).abs().max())
+    try:
+        m.layers[9](h[:1], position_ids=pos, position_embeddings=pe, kv_rows=ids[:1] + 1)
+    except RuntimeError as e:
+        assert "never computed" in str(e)
+    else:
+        raise AssertionError("a row whose K/V was never computed was not refused")
+    print("  layer by layer, shuffled batches of 2 == forward; unknown rows are refused")
+
+
+def test_kolibri1_1_generate_and_batch():
+    d, c, sd = tiny11(seed=24)
+    ids = torch.randint(0, 250, (40,), generator=torch.Generator().manual_seed(6)).tolist()
+    model = hf_model(d, sd, torch.bfloat16)
+    r = ref.KolibriRef(c, ref.DictSource(sd), mode="bf16", prefetch=False)
+    with torch.no_grad():
+        g = model.generate(torch.tensor([ids]), max_new_tokens=8, do_sample=False, eos_token_id=None,
+                           pad_token_id=254)[0, len(ids):].tolist()
+    assert g == r.generate(ids, 8)[1], g
+    am = torch.tensor([[1] * 40, [0] * 6 + [1] * 34])
+    batch = torch.tensor([ids, [254] * 6 + ids[:34]])
+    with torch.no_grad():
+        gb = model.generate(batch, attention_mask=am, max_new_tokens=4, do_sample=False, eos_token_id=None,
+                            pad_token_id=254)
+        g1 = model.generate(torch.tensor([ids[:34]]), max_new_tokens=4, do_sample=False, eos_token_id=None,
+                            pad_token_id=254)
+    assert gb[1, 40:].tolist() == g1[0, 34:].tolist()
+    many = r.forward_many([(ids, 0, r.new_cache()), (ids[:33], 0, r.new_cache())])
+    assert torch.equal(many[0], r.forward(ids, 0, r.new_cache())[-1])
+    assert torch.equal(many[1], r.forward(ids[:33], 0, r.new_cache())[-1])
+    seqs = torch.randint(0, 250, (3, 80), generator=torch.Generator().manual_seed(7))
+    rr = ref.KolibriRef(c, ref.DictSource(sd), mode="f32", prefetch=False)
+    h = rr.run_batch(seqs, rows=2)
+    for n in range(3):
+        want = rr.forward(seqs[n].tolist(), 0, rr.new_cache())
+        assert torch.allclose(rr.head(h[n]), want, rtol=1e-4, atol=1e-4)
+    print(f"  generate() == reference greedy ({g[:4]}...); left padding ok; forward_many and run_batch (rows 2) "
+          "== forward")
+
+
+def test_kolibri1_1_transformers():
+    """A second implementation: transformers' own kolibri1_1 (5.27 and later; fused experts, its own
+    indexer) loads the same checkpoint and gives the same logits, fp32, one row at a time (its batched
+    selection depends on the other rows of the batch: 1e-2 on row 1 of a two-row batch here, where the
+    port and the reference do not)."""
+    try:
+        from transformers.models.kolibri1_1 import Kolibri1_1ForCausalLM  # noqa: F401
+        from transformers import AutoModelForCausalLM
+    except ImportError:
+        _skip("this transformers has no kolibri1_1")
+    worst = 0.0
+    for seed, n in ((30, 80), (31, 120)):
+        d, c, sd = tiny11(seed=seed)
+        native = {k: v for k, v in d.items() if k not in ("auto_map", "architectures")}
+        with tempfile.TemporaryDirectory() as tmp:
+            write_checkpoint(tmp, native, sd)
+            theirs = AutoModelForCausalLM.from_pretrained(tmp, dtype=torch.float32, attn_implementation="eager")
+        theirs.eval()
+        ours = hf_model(d, sd, torch.float32)
+        ids = torch.randint(0, 250, (2, n), generator=torch.Generator().manual_seed(seed))
+        for row in ids:
+            with torch.no_grad():
+                a = theirs(row[None], use_cache=False).logits
+                b = ours(row[None], use_cache=False).logits
+            worst = max(worst, float((a - b).abs().max()))
+    assert worst < 1e-4, worst
+    print(f"  transformers' kolibri1_1 == the port: max |logit diff| {worst:.1e} (80 and 120 positions)")
+
+
+def test_kolibri1_1_checkpoint():
+    """A bf16 1.1 checkpoint read by Checkpoint (names, dense layers, no K/V on the readers) and an
+    int4 export of its experts, as check.py and the evaluation read them."""
+    d, c, sd = tiny11(seed=25)
+    ids = torch.randint(0, 250, (40,)).tolist()
+    want = ref.KolibriRef(c, ref.DictSource(sd), prefetch=False).forward(ids, 0, [None] * c.num_hidden_layers)
+    with tempfile.TemporaryDirectory() as tmp:
+        write_checkpoint(tmp, d, sd)
+        src = ref.Checkpoint(tmp)
+        assert src.cfg.model_type == "kolibri1_1" and not src.has("model.layers.9.self_attn.k_proj.weight")
+        got = ref.KolibriRef(src.cfg, src).forward(ids, 0, [None] * c.num_hidden_layers)
+    assert torch.equal(got, want)
+    print(f"  {len(sd)} tensors (no k/v_proj, k_norm on layers 9, 14; dense MLPs on 0, 1) read back bitwise")
+
+
 TESTS = [test_real_config, test_real_index, test_port_names_and_modules, test_norm_plain_weight,
          test_sandwich_norms, test_nope_full_rope_sliding, test_window_513_edge,
          test_router_logit_plus_bias_sigmoid_weights, test_router_ties_lower_id, test_shared_expert_ungated,
          test_qk_norm_per_head, test_combine_ascending_fp32, test_ring_cache_and_decode, test_determinism,
          test_hf_bf16, test_hf_f32, test_hf_generate_and_sdpa, test_checkpoint_and_stream, test_gptq_checkpoint,
-         test_run_batch, test_cli_run_and_hfcheck]
+         test_run_batch, test_cli_run_and_hfcheck, test_kolibri1_1_real_config, test_kolibri1_1_nvfp4,
+         test_kolibri1_1_selection, test_kolibri1_1_attention_transcribed, test_kolibri1_1_hf_bf16,
+         test_kolibri1_1_layerwise_replay, test_kolibri1_1_generate_and_batch, test_kolibri1_1_transformers,
+         test_kolibri1_1_checkpoint]
 
 
 def main() -> None:

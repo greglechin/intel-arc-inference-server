@@ -1,5 +1,5 @@
 #pragma once
-// b70-decode's --bench / --profile prompt, and b70-serve's load-time measurement of Inkling's round costs.
+// b70-decode's --bench / --profile prompt.
 #include <cstddef>
 #include <cstdint>
 

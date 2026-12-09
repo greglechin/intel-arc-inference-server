@@ -48,7 +48,7 @@ int main() {
   CHECK(kd::prep_variant(kd::kInkling) == "df_prep_M8_H2304_I6912_Q32KV8_D128_G16T2_R2048_V201024");
   CHECK(kd::proj_wide_variant(kd::kInkling) == "df_proj_wide_H2304_KV8_D128_R2048");
   CHECK(kd::attn_variant(kd::kInkling, 1, 4) == kd::attn_variant(kd::kQwen38, 1, 4));
-  CHECK(kd::attn_dpas_variant(kd::kInkling, 2) == "df_attn_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k2_g256_blk");
+  CHECK(kd::attn_dpas_variant(kd::kInkling, 2) == "df_attn_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k2_g256_blk");
   CHECK(kd::inkling_select_variant() == "df_select_M8_K16_Q16_RK256_V201024_CAP30");
   CHECK(kd::inkling_select_variant(true) == "df_select_M8_K16_Q16_RK256_V201024_H12_CAP30");
   CHECK(kd::prep_variant(kd::kInkling, true) == "df_prep_M8_H2304_I6912_Q32KV8_D128_G16T2_R2048_V201024_F8Q4R4U4C12H12K4");

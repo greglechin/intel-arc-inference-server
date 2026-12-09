@@ -709,9 +709,10 @@ reference, through one closed list replayed once per case. After every replay `o
 
 Rejected: a global atomic max (determinism); one work-group scanning all 248320 logits (993 KB of streaming on one
 Xe-core of 32); `work_group_reduce_max`, which cannot carry the index and whose order cannot be stated; packing
-(value, index) into a `ulong` (not needed). Sampling with temperature, top-p and top-k is not this kernel; it runs
-on the host at about 0.54 ms/token, and greedy decoding is
-unaffected by it.
+(value, index) into a `ulong` (not needed). Sampling with temperature, top-p and top-k is not this kernel. A sampled
+row's best 64 ids and logits are found on the card by `df_candidate_stage1` (each 4,096-logit chunk's best 64) and
+`df_candidate_values` (the row's best 64 of those, best first), both in `dflash/df_candidate.cl`; only those 512 bytes
+come back, and the host draws the token from them. Greedy decoding does not use them.
 
 Measured: 4.39 µs per token for both stages, with the same method and short-burst caveat as
 `embed_gather`. These two token-boundary kernels are the only numbers in this doc small enough to stop thinking
@@ -1511,8 +1512,8 @@ in a directory or file of `src/kernels/` and are described in their source heade
 | `kolibri/` | Kolibri-1: sliding-window and full attention, experts |
 | `qwen4exp/` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: the block-selection attention, experts, hyper-connections, per-layer embeddings, multi-token head (below) |
 | `inkling2/` | Inkling 2 Mini: the FP32 residual and depth mix, the rows into the attention cache, the int8 prompt linears, the drafter's inputs |
-| `dflash/` | the DFlash 2 drafter: its attention over the context ring, the candidate lists and the selector walk |
-| `tp.cl`, `prefill/pf_tp.cl` | tensor parallel: the all-reduce after each row-parallel linear by P2P writes, and one card's half of the argmax |
+| `dflash/` | the DFlash 2 drafter: its attention over the context ring, the candidate lists and the selector walk; `df_candidate.cl` also gives every model's sampled rows their top 64 (or 128) candidates |
+| `tp.cl`, `prefill/pf_tp.cl`, `tp_mail.h` | tensor parallel: the all-reduce after each row-parallel linear by P2P writes, and one card's half of the argmax. `tp_mail.h` is the mailbox form, a flag in every word: Inkling's all-reduce in one launch (`tp_mail`) and the MoE crossing inside `q4_moe_finish_mail` |
 | `noop.cl`, `ctrl_read.cl`, `bw_sum.cl` | measurement helpers: per-launch fixed cost, a control-block read, a read-only bandwidth probe |
 
 ### Flash-Next and Qwen4-35B-A3B (`qwen4exp/`)
@@ -1526,11 +1527,11 @@ experts of width 640 and 24 on 2. The GatedDeltaNet layers run the Qwen3.8 kerne
 
 | source | what it does |
 |---|---|
-| `q4_hc.cl` | the hyper-connections: a gated residual is a combine + grouped norm, a bf16 GEMV and an up-mix. The mixers run in int8 (`q4_hc_down_i8`), and the prompt pass does the up-mix on the matrix engine |
+| `q4_hc.cl` | the hyper-connections: a gated residual is a combine + grouped norm, a down GEMV and an up-mix. The mixers run in int8. The down (`q4_hc_down_i8`) sums each group of 32 terms on the bf16 matrix engine at every row count (`DN_DPAS`), so a row comes out the same whichever list computes it; the up-mix stays a scalar chain in decode, and the prompt pass does it on the matrix engine |
 | `q4_qsa.cl` | the sparse-attention indexer (int4 x int4 on DPAS after a 128-point Hadamard): the query prep and compressed keys, the block scores, and the select of the top 512 blocks plus the open block |
 | `q4_qsa_attn.cl` | decode attention over the selected position list: waves of 16 positions, a fixed-order online softmax, slices merged ascending |
 | `q4_pf_attn.cl` | the prompt pass's attention for rows past the dense range, each row over its own selection |
-| `q4_moe.cl`, `q4_moe_union.cl` | the softmax route (exact ties to the lower id) and the shared-expert block; the union form reads each distinct expert once for every verify row that chose it, bitwise the per-row form |
+| `q4_moe.cl`, `q4_moe_union.cl` | the softmax route (exact ties to the lower id) and the shared-expert block; the union form reads each distinct expert once for every verify row that chose it, bitwise the per-row form. Under `tp`, `q4_moe_finish_mail` combines the card's experts and crosses the row to the other card through the mailbox in one launch |
 | `q4_pf_moe.cl` | the routed experts over a prompt chunk: sort, gather, dequantise, combine around the grouped GEMMs of `prefill/pf_moe_gemm.cl` |
 | `q4_ple.cl`, `q4_pf_ple.cl` | the n-gram embedding: the gather from the int8 table in host memory by a device-computed index, and the block with its conv ring |
 | `q4_mtp.cl` | the MTP head's fusion of the embedding and the hidden state |
@@ -1546,4 +1547,11 @@ for an 8192-row chunk 8-32k deep.
 The verify lists (2 to 8 rows, and the 16-row list that several requests share under DFlash 2) bind the union MoE and the
 row-list attention; the 5..8-row forms of both were rebuilt without private arrays, which removed their register
 spills. Tensor-parallel cards bind the same kernels at the half widths (12 query heads on 1 key-value head, the
-experts at half width, each slot's fp32 partial sent to the peer card).
+experts at half width); each card keeps its experts' partials and `q4_moe_finish_mail` crosses only the combined row.
+
+The hyper-connection down moved to the matrix engine's bf16 form at every row count, not only at 8 rows. The int8
+weights and the bf16 activations convert exactly, so only the order of the fp32 sums inside each group of 32 changes.
+At 8 rows the Qwen4-35B-A3B down went from 11.2 to 7.2 µs and the 8-row verify got 2 % cheaper; at one row 6.0 to
+5.7 µs. A first form on the matrix engine at 8 rows only was taken back: the tests require a verify row to be the same
+bits in every list (the plain step, the 2- to 4-, 5- to 8- and 16-row lists, the lists across requests), and rows
+from the two forms differed in the last bits.

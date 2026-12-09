@@ -1209,7 +1209,7 @@ class StateDump:
             if tc.layer_types[i] == "linear_attention":
                 out[b + "gdn"] = layer.recurrent_states[0][0].float().clone().contiguous()
                 live = layer.conv_states[0][0, :, -min(n, 3):].t().float()
-                out[b + "conv"] = ring(live, 16)
+                out[b + "conv"] = ring(live, 32)   # the engine's GDN conv ring (qwen4exp_sizes.h kConvRing)
             else:
                 out[b + "k"] = layer.keys[0].transpose(0, 1).flatten(1).float().contiguous()
                 out[b + "v"] = layer.values[0].transpose(0, 1).flatten(1).float().contiguous()

@@ -707,11 +707,7 @@ int main() {
   CHECK_EQ(loader::q4_device_weight_bytes(d, one, 0, true, true),
            sum + loader::q4_final_mixer_bytes(d) + loader::q4_lm_head_bytes(d, true) +
                loader::q4_mtp_bytes(d));
-  const model::Q4Placement two = model::Q4Placement::two(d, 24);
-  CHECK_EQ(loader::q4_device_weight_bytes(d, two, 0, true, false) + loader::q4_device_weight_bytes(d, two, 1, true, false),
-           loader::q4_device_weight_bytes(d, one, 0, true, false));
-  CHECK(!loader::q4_device_has_qsa(d, model::Q4Placement::two(d, 2), 0, false) &&
-        loader::q4_device_has_qsa(d, model::Q4Placement::two(d, 2), 1, false));
+  CHECK(loader::q4_device_has_qsa(d, one, 0, false));
   const std::vector<float> rope = loader::q4_rope_table(d, 4);
   CHECK(rope.size() == size_t(4) * 2 * 32 && rope[0] == 1.0f && rope[32] == 0.0f);
   std::printf("qwen4exp_repack_test OK (derived, the real descriptor): experts %zu B a layer, HC %zu B a layer, "

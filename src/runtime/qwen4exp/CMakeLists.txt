@@ -1,9 +1,9 @@
 # Qwen3.8-Flash-Next's runtime, beside runtime::Engine and runtime/kolibri.
 #
-# b70_qwen4exp_plan: the weights' and the persistent state's sizes, the planner (--layers auto, --max-len auto)
-# and the split by bytes as device-free arithmetic (qwen4exp_sizes.cc) - host only, so
-# tests/runtime/qwen4exp_plan_test.cc runs on the Mac. It reuses runtime::format_memory, the max_len grid and
-# pp_balance from b70_plan, and the loader's byte formulas (header-only loader/qwen4exp_layout.h,
+# b70_qwen4exp_plan: the weights' and the persistent state's sizes and the planner (--layers auto, --max-len auto)
+# as device-free arithmetic (qwen4exp_sizes.cc) - host only, so
+# tests/runtime/qwen4exp_plan_test.cc runs on the Mac. It reuses runtime::format_memory and the max_len grid
+# from b70_plan, and the loader's byte formulas (header-only loader/qwen4exp_layout.h,
 # loader/qwen4exp_ple_hash.h). The engine (b70_qwen4exp_runtime) is added here.
 add_library(b70_qwen4exp_plan STATIC qwen4exp_sizes.cc)
 target_include_directories(b70_qwen4exp_plan PUBLIC ${CMAKE_SOURCE_DIR}/src)
@@ -11,7 +11,7 @@ target_include_directories(b70_qwen4exp_plan PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_qwen4exp_plan PUBLIC b70_qwen4exp_model b70_plan b70_dflash_plan)
 
 # b70_qwen4exp_runtime - the buffers, the capture and the decode loop on one or two devices (Level
-# Zero). It links b70_runtime for pieces (runtime::PipelineLink, StageLink) and
+# Zero). It links b70_runtime for pieces (runtime::CapturedStep, the tp links) and
 # the loader (load_qwen4exp's parts, the PLE table in host USM).
 add_library(b70_qwen4exp_runtime STATIC qwen4exp_buffers.cc qwen4exp_capture.cc qwen4exp_cpu_experts.cc qwen4exp_engine.cc
             qwen4exp_tp_engine.cc qwen4exp_ple_stage.cc)

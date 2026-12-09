@@ -3,6 +3,7 @@
 """A synthetic Kolibri-1 checkpoint at the REAL widths, in the int4 export's form.
 
     make_synth.py <out-dir> --layers N --attn int4|bf16 --tokenizer <dir> [--seed 0]
+                  [--model-type kolibri1 | kolibri1_1]
 
 The tests need a checkpoint the engine and the reference both read before the real one exists
 : every tensor named, typed and shaped as `tools/quantize_kolibri1.sh` (AutoRound
@@ -28,6 +29,12 @@ linears N(0,1) / sqrt(K), the router 3 N(0,1) / sqrt(K), embedding N(0,1), lm_he
 One layer is generated, packed and written at a time (one shard per layer; shard 1 holds the
 embedding, lm_head and the final norm), so the peak is about two layers' packed bytes (~2 GB),
 not the model. Size: 2.0 GB + 0.83 GB per layer (int4 arm; + 0.05 GB per layer in the bf16 arm).
+
+--model-type kolibri1_1 (Bienenelfe 1.1, default 10 layers: dense MLPs on layers 0 and 1, the
+sparse index layer 4 and layer 9, which reads layer 4's K/V): its config.json prefix keeps the
+index_layers, kv_source_layers and mlp_only_layers below N; a layer reading another's K/V has no
+k_proj, v_proj or k_norm; the dense layers' mlp.{gate,up,down}_proj (width 3584) stay bf16, named
+in extra_config as the export names them.
 
 Afterwards `check.py <out-dir> --attn <arm>` must print ACCEPTED (names, dtypes, shapes, qzeros, g64
 scales, quantization_config); the packer's arithmetic is test_kolibri_quant.py's test_synth_*.
@@ -92,23 +99,33 @@ def dequant(qweight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
 # --------------------------------------------------------------------------------------------
 # the config
 
-def synth_config(layers: int, attn: str) -> dict:
+def synth_config(layers: int, attn: str, model_type: str = "kolibri1") -> dict:
     """The vendored config.json at `layers` layers (layer_types the real pattern's prefix) with the
     quantization_config AutoRound 0.17.0 writes for the arm."""
     if attn not in ("int4", "bf16"):
         raise ValueError(f"attn {attn!r}: int4 or bf16")
-    d = C.read_json(os.path.join(C.PORT_DIR, "config.json"))
+    d = C.read_json(os.path.join(C.VARIANTS[model_type]["port"], "config.json"))
     real = list(d["layer_types"])
     if not 1 <= layers <= len(real):
         raise ValueError(f"--layers {layers}: 1..{len(real)}")
     d["num_hidden_layers"] = layers
     d["layer_types"] = real[:layers]
+    if model_type == "kolibri1_1":
+        d["kv_source_layers"] = d["kv_source_layers"][:layers]
+        d["index_layers"] = [i for i in d["index_layers"] if i < layers]
+        d["mlp_only_layers"] = [i for i in d["mlp_only_layers"] if i < layers]
+    dense = d.get("mlp_only_layers", [])
+    kv_source = d.get("kv_source_layers", list(range(layers)))
     extra = {}
     for i in range(layers):
         p = f"model.layers.{i}."
-        extra[".*model\\.layers\\.%d\\.mlp\\.gate.*" % i] = {"bits": 16, "data_type": "float"}
+        if i in dense:
+            for n in ("gate_proj", "up_proj", "down_proj"):
+                extra[p + "mlp." + n] = {"bits": 16, "data_type": "float"}
+        else:
+            extra[".*model\\.layers\\.%d\\.mlp\\.gate.*" % i] = {"bits": 16, "data_type": "float"}
         if attn == "bf16":
-            for n in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            for n in ("q_proj", "k_proj", "v_proj", "o_proj") if kv_source[i] == i else ("q_proj", "o_proj"):
                 extra[p + "self_attn." + n] = {"bits": 16, "data_type": "float"}
     d["quantization_config"] = {
         "quant_method": "auto-round", "packing_format": "auto_round:auto_gptq", "bits": 4,
@@ -140,14 +157,22 @@ def layer_tensors(c, i: int, attn: str, seed: int) -> dict:
     out = {}
     for n in ("input_layernorm", "post_attn_norm", "post_attention_layernorm", "post_ffn_norm"):
         out[p + n + ".weight"] = (1 + 0.2 * torch.randn(D, generator=g)).to(torch.bfloat16)
-    for n in ("q_norm", "k_norm"):
+    own = c.owns_kv(i)
+    for n in ("q_norm", "k_norm") if own else ("q_norm",):
         out[p + f"self_attn.{n}.weight"] = (1 + 0.2 * torch.randn(hd, generator=g)).to(torch.bfloat16)
     for n, (rows, cols) in (("q_proj", (qn, D)), ("k_proj", (kvn, D)), ("v_proj", (kvn, D)), ("o_proj", (D, qn))):
+        if not own and n in ("k_proj", "v_proj"):
+            continue
         w = _randn(g, (rows, cols), 1 / math.sqrt(cols))
         if attn == "int4":
             _int4(out, p + "self_attn." + n, w)
         else:
             out[p + f"self_attn.{n}.weight"] = w
+    if c.is_dense(i):
+        DI = c.mlp_only_intermediate_size
+        for n, (rows, cols) in (("gate_proj", (DI, D)), ("up_proj", (DI, D)), ("down_proj", (D, DI))):
+            out[p + f"mlp.{n}.weight"] = _randn(g, (rows, cols), 1 / math.sqrt(cols))
+        return out
     out[p + "mlp.gate.weight"] = _randn(g, (E, D), 3 / math.sqrt(D))
     out[p + "moe.router.expert_bias"] = (0.5 * torch.randn(E, generator=g)).to(torch.bfloat16)
     for n, (rows, cols) in (("gate_proj", (SI, D)), ("up_proj", (SI, D)), ("down_proj", (D, SI))):
@@ -169,14 +194,16 @@ def top_tensors(c, seed: int) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
-    ap.add_argument("--layers", type=int, default=5)
+    ap.add_argument("--layers", type=int, help="default 5 (kolibri1), 10 (kolibri1_1)")
+    ap.add_argument("--model-type", choices=sorted(C.VARIANTS), default="kolibri1")
     ap.add_argument("--attn", choices=("int4", "bf16"), required=True)
     ap.add_argument("--tokenizer", required=True, help="a directory with tokenizer.json / tokenizer_config.json")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     from safetensors.torch import save_file
     ref = C.kolibri_ref()
-    cfg = synth_config(a.layers, a.attn)
+    a.layers = a.layers or (5 if a.model_type == "kolibri1" else 10)
+    cfg = synth_config(a.layers, a.attn, a.model_type)
     c = ref.KConfig.from_dict({k: v for k, v in cfg.items() if k != "quantization_config"})
     os.makedirs(a.out, exist_ok=True)
     n_shards = 1 + c.num_hidden_layers
@@ -213,14 +240,16 @@ def main() -> None:
     for fn in ("tokenizer.json", "tokenizer_config.json", "generation_config.json"):
         src = os.path.join(a.tokenizer, fn)
         if not os.path.exists(src):
-            src = os.path.join(C.PORT_DIR, fn)
+            src = os.path.join(C.VARIANTS[a.model_type]["port"], fn)
+            src = src if os.path.exists(src) else os.path.join(C.PORT_DIR, fn)      # 1.1's tokenizer is Kolibri-1's
         if os.path.exists(src):
             shutil.copy(src, os.path.join(a.out, fn))
         else:
             print(f"make_synth: no {fn} in {a.tokenizer} or {C.PORT_DIR} - not copied "
                   f"(tokenize.py needs it; the engine does not)", file=sys.stderr)
     print(f"wrote {a.out}: {len(wm)} tensors in {n_shards} shards, {total / 1e9:.2f} GB, "
-          f"{a.layers} layers ({c.layer_types.count('full_attention')} full), attention {a.attn}, "
+          f"{a.layers} layers ({sum(1 for t in c.layer_types if t != 'sliding_attention')} full or sparse), "
+          f"attention {a.attn}, "
           f"{time.time() - t0:.0f}s")
     print(json.dumps({"layers": a.layers, "attn": a.attn, "bytes": total}))
 

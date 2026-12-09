@@ -65,7 +65,7 @@ def bars(lang: dict) -> dict:
             "en": en is not None and en <= C.BAR_EN}
 
 
-def table(results: dict) -> str:
+def table(results: dict, published: list) -> str:
     lines = ["arm                       set        tokens      KL      top-1   ppl bf16  ppl quant"]
     for arm, r in results.items():
         for name, m in list(r["sets"].items()) + [(f"[{k.upper()}]", v) for k, v in r["lang"].items()]:
@@ -75,8 +75,8 @@ def table(results: dict) -> str:
         lines.append(f"{arm:25s} bars: KL DE < {C.BAR_DE_TARGET} target {'PASS' if b['de_target'] else 'fail'}, "
                      f"< {C.BAR_DE_MIN} minimum {'PASS' if b['de_minimum'] else 'FAIL'}, "
                      f"EN <= {C.BAR_EN} {'PASS' if b['en'] else 'FAIL'}")
-    lines.append("published: " + "; ".join(f"{n}: KL DE {d}, top-1 DE {t}" + (f", KL EN {e}, top-1 EN {te}" if e else "")
-                                           for n, d, t, e, te in C.PUBLISHED))
+    lines.append("published: " + ("; ".join(f"{n}: KL DE {d}, top-1 DE {t}" + (f", KL EN {e}, top-1 EN {te}" if e else "")
+                                            for n, d, t, e, te in published) or "none for this model"))
     return "\n".join(lines)
 
 
@@ -91,6 +91,7 @@ def main() -> None:
     a = ap.parse_args()
     ref_mod = C.kolibri_ref()
     snapshot = C.resolve_model(a.model)
+    published = C.variant(snapshot)["published"]
     os.makedirs(a.out, exist_ok=True)
     sets = {}
     for name in C.EVAL_SETS:
@@ -128,8 +129,8 @@ def main() -> None:
         lang = {k: finish(v) for k, v in lang_sum.items()}
         results[arm] = {"export": export, "sets": per, "lang": lang, "bars": bars(lang)}
         C.write_json(out_path, {"model": snapshot, "arms": results, "bars": {"de_target": C.BAR_DE_TARGET,
-                                "de_minimum": C.BAR_DE_MIN, "en": C.BAR_EN}, "published": C.PUBLISHED})
-    t = table(results)
+                                "de_minimum": C.BAR_DE_MIN, "en": C.BAR_EN}, "published": published})
+    t = table(results, published)
     with open(os.path.join(a.out, "eval.txt"), "w", encoding="utf-8") as f:
         f.write(t + "\n")
     print(t)

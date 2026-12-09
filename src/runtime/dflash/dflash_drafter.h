@@ -53,7 +53,7 @@ class DFlashDrafter final : public TapDrafter {
                     uint32_t n) override;
   bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const WideScratch& s, const void* taps, uint32_t pos,
                     uint32_t n) override;
-  // the same beside any target (runtime::PipelineEngine's device 1) - runtime/tap_drafter.h.
+  // the same beside any target that is not a runtime::Engine - runtime/tap_drafter.h.
   void attach_target(l0::Context& ctx, const loader::LoadedModel& target, const l0::Mem& control, uint32_t max_len) override;
   // the same beside a target given by its parts (Qwen3.8-Flash-Next: device 0's embedding, the last device's head)
   void attach_target(l0::Context& ctx, const DFlashTarget& target, const l0::Mem& control, uint32_t max_len);

@@ -3,7 +3,7 @@
 // --mtp: 4 real-width layers and the head, its bf16 experts RTN int4 g64 at load) carry it; our export's --layers 18
 // when present.
 //
-//   qwen4exp_mtp_test <checkpoint> <fixture dir> <ids> [m1] [m2] [m3] [cost] [wide] [eight] [seqs] [pp2[:split]]
+//   qwen4exp_mtp_test <checkpoint> <fixture dir> <ids> [m1] [m2] [m3] [cost] [wide] [eight] [seqs]
 //                     [layers:N] [int8] [kv8] [ingest] [rows] (kv8: the int8 KV cache; rows: the verify lists' per-row
 //                     MoE, the pair against the union-read one)
 //
@@ -82,6 +82,7 @@
 
 #include "check.h"
 #include "golden_common.h"
+#include "golden/forced_judge.h"
 #include "server/greedy_tie.h"
 #include "qwen4exp_rig.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
@@ -386,14 +387,31 @@ greedy_tie::Result tie_verdict(rq::Qwen4ExpEngine& e, const Ids& prompt, size_t 
 // rounding moves it (the speculative run parts from plain at id 40 of prompt 120, rank 5, 13.8 ulps below the top, after
 // gemm_sm rows bitwise to 7 digits: the 35B's routing flips on last-bit differences - half its expert sets differ
 // between bf16 and fp32), and the 16-row list's rows past 2048 positions (the M-row and one-row int4 scores selecting
-// apart, as on Flash-Next) are held to the median decision row's cosine. Every other model keeps the bars above.
+// apart, as on Flash-Next) are held to the median decision row's cosine.
+//
+// Qwen3.8-Flash-Next on real weights (our export, --layers 18): the gemm_sm rows parting from the M = 1 steps reach past
+// 3 ulps since the prompt pass's hyper-connection up-mix runs on the matrix engine (adce69df, kept by the f32 judge at
+// 11.84 ulp of a bar of 20): from the state that prompt pass leaves after 120 ids, the speculative run parts from plain
+// at id 17, rank 3, 5.891 ulps below the top (2.661 before it), and the 16-row list's rows 12..15 read cosine 0.9972334 -
+// 0.9986004 (1.0000000 before): every row's ids the plain steps', its rows 0..11 with routes bitwise at every layer,
+// each later row's first differing route weights at another layer (a last-bit rounding carried through near-tie
+// routes; 1.0000000 at 64, 1000 and 2100 ids). Its ids are held to the golden near-miss bar (kNearMissUlp, 10 ulps)
+// and the 16-row rows to cosine 0.997. The synthetics keep the bars above.
 struct Bars {
   double tie_ulps = 3.0;    // kTieSetUlps
   double wide_cos = 0.998;  // W1
 };
 Bars g_bars;
 void set_bars(const model::Qwen4ExpDesc& d, const std::string& snapdir) {
-  if (d.name != "qwen4-35b-a3b" || golden::exists(snapdir + "/qwen4exp_synth.json")) return;
+  if (golden::exists(snapdir + "/qwen4exp_synth.json")) return;
+  if (d.name == "qwen3.8-flash-next") {
+    g_bars.tie_ulps = golden::kNearMissUlp;
+    g_bars.wide_cos = 0.997;
+    std::printf("bars: Qwen3.8-Flash-Next's gemm_sm rows - ids within %.0f bf16 ulps of the top (the golden near-miss "
+                "bar), the 16-row list's rows at cosine >= %.3f\n", g_bars.tie_ulps, g_bars.wide_cos);
+    return;
+  }
+  if (d.name != "qwen4-35b-a3b") return;
   g_bars.tie_ulps = 29.0;
   g_bars.wide_cos = 0.986;
   std::printf("bars: Qwen4-35B-A3B's measured bf16-vs-fp32 spread - ids within %.0f bf16 ulps of the top, the 16-row "
@@ -637,12 +655,14 @@ int run_seqs(rq::Qwen4ExpEngine& e, const Ids& base) {
   constexpr uint32_t kIters = 12;
   int bad = 0;
   const std::vector<rq::DevicePlan> plan = rq::plan(e.model().desc, e.model().placement, e.max_len(), false, true);
-  for (uint32_t dev = 0; dev < e.devices(); ++dev) {
-    const runtime::MemoryComponents m = e.memory_use(dev);
-    std::printf("seqs: device %u kv %zu / plan %zu, decode state %zu / %zu\n", dev, m.kv, plan[dev].kv, m.decode_state,
-                plan[dev].decode_state);
-    if (m.kv != plan[dev].kv || m.decode_state != plan[dev].decode_state) {
-      std::fprintf(stderr, "seqs: device %u's allocation is not its plan\n", dev);
+  e.build_rows();   // the shared rows' stage the plan counts (b70-serve builds it)
+  CHECK(e.rows_built());
+  {
+    const runtime::MemoryComponents m = e.memory_use();
+    std::printf("seqs: kv %zu / plan %zu, decode state %zu / %zu\n", m.kv, plan[0].kv, m.decode_state,
+                plan[0].decode_state);
+    if (m.kv != plan[0].kv || m.decode_state != plan[0].decode_state) {
+      std::fprintf(stderr, "seqs: the allocation is not its plan\n");
       ++bad;
     }
   }
@@ -820,8 +840,8 @@ int run_wide(rq::Qwen4ExpEngine& e, const Ids& base, uint32_t W = rq::kWideRows)
   const model::Qwen4ExpDesc& d = e.model().desc;
   const uint32_t K = W - 1, V = d.vocab;
   int bad = 0;
-  std::printf("%s: the %u-row list %zu launches over %u device(s)\n", name, W,
-              W == rq::kWideRows ? e.wide_list_launches() : e.verify_list_launches(W), e.devices());
+  std::printf("%s: the %u-row list %zu launches\n", name, W,
+              W == rq::kWideRows ? e.wide_list_launches() : e.verify_list_launches(W));
   for (const size_t len : {size_t(120), size_t(2100)}) {
     const Ids prompt = cycle(base, len);
     e.reset();
@@ -952,8 +972,8 @@ int run_wide(rq::Qwen4ExpEngine& e, const Ids& base, uint32_t W = rq::kWideRows)
   }
   std::sort(plain.begin(), plain.end());
   std::sort(wide.begin(), wide.end());
-  std::printf("W4 cost (%u layers, %u device(s), pos ~%u): plain step %.3f ms, %u-row verify %.3f ms (x%.2f)\n",
-              d.layers, e.devices(), e.pos(), plain[4], W, wide[4], wide[4] / plain[4]);
+  std::printf("W4 cost (%u layers, pos ~%u): plain step %.3f ms, %u-row verify %.3f ms (x%.2f)\n",
+              d.layers, e.pos(), plain[4], W, wide[4], wide[4] / plain[4]);
   std::printf("%s %s\n", name, bad ? "FAILED" : "OK");
   return bad;
 }
@@ -981,7 +1001,7 @@ void run_cost(rq::Qwen4ExpEngine& e, const Ids& base, const char* arm) {
     std::sort(x.begin(), x.end());
     return x.empty() ? 0.0 : x[x.size() / 2];
   };
-  std::printf("cost [%s] (%u layers, %u device(s), flash attention): verify M = 1 %.3f ms", arm, d.layers, e.devices(),
+  std::printf("cost [%s] (%u layers, flash attention): verify M = 1 %.3f ms", arm, d.layers,
               median(v[0]));
   for (uint32_t k = 1; k <= rq::kMaxDraft; ++k)
     std::printf(", M = %u %.3f ms (x%.2f)", k + 1, median(v[k]), median(v[k]) / median(v[0]));
@@ -1032,11 +1052,7 @@ int main(int argc, char** argv) {
     else if (x == "eight") eight = true;
     else if (x == "seqs") seqs = true;
     else if (x == "arm:auto") auto_only = true;   // the default (gemm_sm) arm alone: its engines the process's first
-    else if (x == "pp2") o.devices = 2;
-    else if (x.rfind("pp2:", 0) == 0) {
-      o.devices = 2;
-      o.split = uint32_t(std::strtoul(x.c_str() + 4, nullptr, 10));
-    } else if (x.rfind("layers:", 0) == 0) {
+    else if (x.rfind("layers:", 0) == 0) {
       o.layers = uint32_t(std::strtoul(x.c_str() + 7, nullptr, 10));
     } else if (x == "int8") {
       o.int8_head = true;
@@ -1047,16 +1063,12 @@ int main(int argc, char** argv) {
     } else if (x == "rows") {
       o.per_row_moe = true;
     } else {
-      std::fprintf(stderr, "qwen4exp_mtp_test: unknown flag %s (m1 m2 m3 cost wide eight seqs arm:auto pp2[:split] "
+      std::fprintf(stderr, "qwen4exp_mtp_test: unknown flag %s (m1 m2 m3 cost wide eight seqs arm:auto "
                    "layers:N int8 kv8 ingest rows)\n", x.c_str());
       return 2;
     }
   }
   if (!m1 && !m2 && !m3 && !cost && !wide && !eight && !seqs) m1 = m2 = m3 = cost = wide = eight = true;
-  if (o.devices == 2 && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: two cards needed, Level Zero shows %u\n", l0::Context::gpu_count());
-    return 77;
-  }
   const model::Qwen4ExpDesc pre = loader::qwen4exp_checkpoint_desc(snapdir, o.layers);
   set_bars(pre, snapdir);
   const Ids base = qwen4exp_rig::read_ids(argc > 3 ? argv[3] : "", pre.vocab);
@@ -1074,9 +1086,9 @@ int main(int argc, char** argv) {
         o.mtp = true;
         o.eight_rows = eight && !bitwise;
         qwen4exp_rig::build(rig, snapdir, o);
-        std::printf("engine [%s]: %u layers, %u device(s), the head (%s norm, %s selection); verify launches M = 1..4: "
+        std::printf("engine [%s]: %u layers, the head (%s norm, %s selection); verify launches M = 1..4: "
                     "%zu %zu %zu %zu; draft steps %zu / %zu\n", bitwise ? "gemv" : "gemm_sm", rig.eng->model().desc.layers,
-                    rig.eng->devices(), "single", "reuse",
+                    "single", "reuse",
                     rig.eng->verify_list_launches(1), rig.eng->verify_list_launches(2), rig.eng->verify_list_launches(3),
                     rig.eng->verify_list_launches(4), rig.eng->draft_list_launches(0), rig.eng->draft_list_launches(1));
         if (m2) bad += run_m2(*rig.eng, base, bitwise);

@@ -1,5 +1,5 @@
 // Kolibri DSpark on the card (NOT YET RUN - waits for the first card run): KolibriEngine's verify lists against its
-// plain decode list, on a synthetic checkpoint or the real one, one card or two (pp2[:split]). No drafter: the drafts are the
+// plain decode list, on a synthetic checkpoint. No drafter: the drafts are the
 // plain run's own ids (every one accepted) or, every other iteration, with the last one wrong (a partial commit).
 //
 //   1. The reference: prefill the prompt, then N plain greedy ids and each step's logits row.
@@ -8,12 +8,11 @@
 //      0.99999 (bar; expected bitwise: every kernel computes row m as at M = 1 - the count is printed), then
 //      commit(j, t) by greedy acceptance; the ids, the partial commits included, equal the plain run's token for token
 //      (greedy lossless), and the plain steps through the M = 1 verify list (generate with the lists on) too.
-//   3. The verify list's launches: verify_device_launches' at every M captured.
-// SKIP 77 without the checkpoint, or two cards for pp2.
+//   3. The verify list's launches: verify_list_launches' at every M captured.
+// SKIP 77 without the checkpoint, or when it does not fit one card.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -50,24 +49,15 @@ int main(int argc, char** argv) {
   o.max_len = kMaxLen;
   for (int i = 3; i < argc; ++i) {
     const std::string x = argv[i];
-    if (x == "pp2") {
-      o.devices = 2;
-    } else if (x.rfind("pp2:", 0) == 0) {
-      o.devices = 2;
-      o.split = uint32_t(std::strtoul(x.c_str() + 4, nullptr, 10));
-    } else if (x == "int8") {
+    if (x == "int8") {
       o.int8_head = true;
     } else {
-      std::fprintf(stderr, "kolibri_verify_test: unknown flag %s (pp2[:split], int8)\n", x.c_str());
+      std::fprintf(stderr, "kolibri_verify_test: unknown flag %s (int8)\n", x.c_str());
       return 2;
     }
   }
-  if (o.devices == 2 && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: two cards needed, Level Zero shows %u\n", l0::Context::gpu_count());
-    return 77;
-  }
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(snapdir);
-  if (o.devices == 1 && !rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), true)) {
+  if (!rk::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), true)) {
     std::printf("SKIP: %s (%u layers) does not fit one card\n", snapdir.c_str(), pre.layers);
     return 77;
   }
@@ -91,7 +81,7 @@ int main(int argc, char** argv) {
       const std::vector<float> row = e.read_logits();
       ref_logits.insert(ref_logits.end(), row.begin(), row.end());
     }
-    std::printf("1. the reference: %u plain ids after a %zu-id prompt (%u card(s))\n", kN, prompt.size(), o.devices);
+    std::printf("1. the reference: %u plain ids after a %zu-id prompt\n", kN, prompt.size());
   }
 
   // --- 2. the verify lists -------------------------------------------------------------------------------------------
@@ -144,13 +134,8 @@ int main(int argc, char** argv) {
     std::printf("2. %u verifies (%u partial commits): ids == the plain run's; %zu rows compared, %zu bitwise, worst cosine "
                 "%.7f\n", it, partial, compared, bitwise, worst);
     // --- 3. launches ---
-    for (uint32_t M = 2; M <= 8; ++M) {
-      size_t want = 0;
-      for (uint32_t dev = 0; dev < e.devices(); ++dev)
-        want += rk::verify_device_launches(e.model().desc, e.model().placement, dev, M);
-      CHECK_EQ(e.verify_launches(M), want);
-    }
-    std::printf("3. the verify lists' launches at M 2..8 are verify_device_launches'\n");
+    for (uint32_t M = 2; M <= 8; ++M) CHECK_EQ(e.verify_launches(M), rk::verify_list_launches(e.model().desc, M));
+    std::printf("3. the verify lists' launches at M 2..8 are verify_list_launches'\n");
   }
   std::printf("kolibri_verify_test: OK\n");
   return 0;

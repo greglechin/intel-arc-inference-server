@@ -44,15 +44,6 @@ endif()
 # b70-decode --spec mtp runs b70-serve's per-request policy (server::AdaptiveK, host
 # code in b70_server).
 target_link_libraries(b70-decode PRIVATE b70_server)
-# Kolibri-1's engine (runtime/kolibri, src/cli/kolibri_decode.h), dispatched on model_type.
-target_link_libraries(b70-decode PRIVATE b70_kolibri_runtime)
-# and Kolibri-1's prefill (b70_kolibri_prefill: KolibriEngine::prefill, its walk and scratch).
-target_link_libraries(b70-decode PRIVATE b70_kolibri_prefill)
-# b70-serve serves Kolibri-1 through its own engine (cli/kolibri_serve.h over
-# runtime::kolibri::KolibriEngine, whose prefill every request runs). Appended, as the lines above.
-if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_kolibri_runtime b70_kolibri_prefill)
-endif()
 # and Qwen3.8-Flash-Next's engine (runtime/qwen4exp, src/cli/qwen4exp_decode.h), dispatched on model_type;
 # b70-serve refuses it before the device (b70-serve serves it now): the loader's model_type check only.
 target_link_libraries(b70-decode PRIVATE b70_qwen4exp_runtime)
@@ -61,8 +52,8 @@ if(TARGET b70-serve)
 endif()
 # and Qwen3.8-Flash-Next's prefill (b70_qwen4exp_prefill: Qwen4ExpEngine::prefill, its walk and scratch).
 target_link_libraries(b70-decode PRIVATE b70_qwen4exp_prefill)
-# b70-serve serves Qwen3.8-Flash-Next (src/cli/qwen4exp_serve.h; runtime::qwen4exp::Qwen4ExpEngine behind spec
-# the pipeline-parallel cli::pp::PipelineEngineAdapterT, whose prefill every request runs). Appended, as the lines above.
+# b70-serve serves Qwen3.8-Flash-Next (src/cli/qwen4exp_serve.h; runtime::qwen4exp::Qwen4ExpEngine behind
+# cli::pp::PipelineEngineAdapterT, whose prefill every request runs). Appended, as the lines above.
 if(TARGET b70-serve)
   target_link_libraries(b70-serve PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill)
 endif()

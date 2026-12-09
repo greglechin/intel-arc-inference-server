@@ -70,9 +70,9 @@ inline std::optional<double> slowest_card_link_gts(const std::filesystem::path& 
 inline std::string tp_four_cards_message(std::optional<double> link_gts) {
   if (link_gts && *link_gts > 7.5 && *link_gts < 8.5)
     return "dude, you really don't want tp across four cards on PCIe 3.0 - every layer would trade a lot of data over "
-           "the slow bus and your experience would be terrible; use --parallel replica-tp or replica-pp instead (and we "
+           "the slow bus and your experience would be terrible; use --parallel replica-tp instead (and we "
            "don't support tp on four cards anyway)";
-  return "tp across four cards is not supported; use --parallel replica-tp or replica-pp";
+  return "tp across four cards is not supported; use --parallel replica-tp";
 }
 
 }  // namespace cli

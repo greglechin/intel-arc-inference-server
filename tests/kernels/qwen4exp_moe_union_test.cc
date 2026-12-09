@@ -1,7 +1,6 @@
 // Qwen3.8-Flash-Next's union-read MoE (src/kernels/qwen4exp/q4_moe_union.cl, the _U binaries) is
 // BITWISE the per-row form (q4_moe.cl at the same M) at the real shapes - one card's I 640 (_SH4, direct and
-// the expert tier's table form) and a tensor-parallel card's I 320 halves (_TP_R0 / _R1, direct and table: the fp32
-// slots, the peer's landing and the call counters) - on random int4 expert blocks (layout 1), random rows and routes:
+// the expert tier's table form) and a tensor-parallel card's I 320 halves (_TP_L, direct and table: the fp32 slots) - on random int4 expert blocks (layout 1), random rows and routes:
 //   same        every row the same ten experts
 //   permuted    the same ten in a different slot order a row (an expert at a different rank in each row)
 //   disjoint    ten different experts a row
@@ -182,22 +181,15 @@ std::vector<Case> cases(uint32_t M, uint32_t seed) {
 
 struct Out {
   std::vector<uint16_t> h, y;
-  std::vector<uint32_t> slots, land, ctr, cnt;
+  std::vector<uint32_t> slots, cnt;
 };
-// The landing of a tp MoE (tp_wire.h at SLOTS 11, TP_MROWS 8, FOLD_G 160): two data slots, the trailers, the flags.
-size_t land_words() {
-  const size_t data = size_t(kS) * 8 * kD, j = size_t(kD / 16) * 8;
-  const size_t flag_base = (2 * data + 2 * j * 16 + 1023) / 1024 * 1024;
-  return flag_base + 2 * j * 16;
-}
-
-// gate||up then down of one binary at M rows; tp: the card's fp32 slots, the landing and the counters.
+// gate||up then down of one binary at M rows; tp: the card's fp32 slots.
 Out run(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, bool count, const Weights& W,
         const l0::Mem& rb, const l0::Mem& xb, uint32_t inter) {
   l0::Module mod(d.ctx, kernels::path(variant));
   l0::Mem hb = d.zeros(size_t(M) * kS * inter * 2);
   l0::Mem yb = d.zeros(tp ? size_t(kS) * M * kD * 4 : size_t(M) * kD * 2);
-  l0::Mem land = d.zeros(land_words() * 4), ctr = d.zeros(size_t(kD / 16) * 8 * 4), cnt = d.zeros(2 * (kE + 1) * 4);
+  l0::Mem cnt = d.zeros(2 * (kE + 1) * 4);
   const void* sgu = W.sh_gu.ptr();
   const void* sdn = W.sh_dn.ptr();
   l0::Kernel gu(mod, "q4_moe_gate_up"), dn(mod, "q4_moe_down");
@@ -211,10 +203,9 @@ Out run(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, bool 
   const void* ga[5] = {rb.ptr(), xb.ptr(), W.gu(tbl), sgu, hb.ptr()};
   for (uint32_t i = 0; i < 5; ++i) gu.arg_ptr(i, ga[i]);
   if (count) gu.arg_ptr(5, cnt.ptr());
-  const void* da[7] = {rb.ptr(), hb.ptr(), W.dn(tbl), sdn, yb.ptr(), land.ptr(), ctr.ptr()};
-  const uint32_t na = tp ? 7 : 5;
-  for (uint32_t i = 0; i < na; ++i) dn.arg_ptr(i, da[i]);
-  if (count) dn.arg_ptr(na, cnt.ptr());
+  const void* da[5] = {rb.ptr(), hb.ptr(), W.dn(tbl), sdn, yb.ptr()};
+  for (uint32_t i = 0; i < 5; ++i) dn.arg_ptr(i, da[i]);
+  if (count) dn.arg_ptr(5, cnt.ptr());
   l0::CmdList list = l0::CmdList::regular(d.ctx);
   list.launch(gu, kS * (2 * inter / 16 / 4), M);
   list.launch(dn, kD / 16, M);
@@ -225,8 +216,6 @@ Out run(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, bool 
   o.h = d.read<uint16_t>(hb);
   if (tp) {
     o.slots = d.read<uint32_t>(yb);
-    o.land = d.read<uint32_t>(land);
-    o.ctr = d.read<uint32_t>(ctr);
   } else {
     o.y = d.read<uint16_t>(yb);
   }
@@ -237,7 +226,7 @@ Out run(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, bool 
 // Equal, and not trivially (the outputs were written: h, and y or the slots, hold nonzero values).
 bool same(const Out& a, const Out& b) {
   const auto written = [](const auto& v) { return std::any_of(v.begin(), v.end(), [](auto x) { return x != 0; }); };
-  return a.h == b.h && a.y == b.y && a.slots == b.slots && a.land == b.land && a.ctr == b.ctr && written(a.h) &&
+  return a.h == b.h && a.y == b.y && a.slots == b.slots && written(a.h) &&
          (written(a.y) || written(a.slots));
 }
 
@@ -262,7 +251,6 @@ double time_pair(Dev& d, const std::string& variant, uint32_t M, bool tp, bool t
                  const l0::Mem& xb, uint32_t inter, int reps, int which = 0) {
   l0::Module mod(d.ctx, kernels::path(variant));
   l0::Mem hb = d.zeros(size_t(M) * kS * inter * 2), yb = d.zeros(size_t(kS) * M * kD * 4);
-  l0::Mem land = d.zeros(land_words() * 4), ctr = d.zeros(size_t(kD / 16) * 8 * 4);
   l0::Kernel gu(mod, "q4_moe_gate_up"), dn(mod, "q4_moe_down");
   if (tbl) {
     gu.indirect_host();
@@ -273,8 +261,8 @@ double time_pair(Dev& d, const std::string& variant, uint32_t M, bool tp, bool t
                 : tp ? qk::tp_moe_down_wg() : qk::moe_down_wg());
   const void* ga[5] = {rb.ptr(), xb.ptr(), W.gu(tbl), W.sh_gu.ptr(), hb.ptr()};
   for (uint32_t i = 0; i < 5; ++i) gu.arg_ptr(i, ga[i]);
-  const void* da[7] = {rb.ptr(), hb.ptr(), W.dn(tbl), W.sh_dn.ptr(), yb.ptr(), land.ptr(), ctr.ptr()};
-  for (uint32_t i = 0; i < (tp ? 7u : 5u); ++i) dn.arg_ptr(i, da[i]);
+  const void* da[5] = {rb.ptr(), hb.ptr(), W.dn(tbl), W.sh_dn.ptr(), yb.ptr()};
+  for (uint32_t i = 0; i < 5; ++i) dn.arg_ptr(i, da[i]);
   l0::CmdList list = l0::CmdList::regular(d.ctx);
   for (int i = 0; i < 50; ++i) {   // 50 MoE blocks back to back (a verify's 48 layers)
     if (which != 2) list.launch(gu, kS * (2 * inter / 16 / 4), M);
@@ -311,30 +299,29 @@ int main(int argc, char** argv) {
         const Out b = run(d, qk::moe_variant(M, false, tbl, true), M, false, tbl, false, pp, rb, xb, qk::kInter);
         if (!same(a, b)) bad += " " + qk::moe_variant(M, false, tbl, true);
       }
-      for (unsigned rank : {0u, 1u})
-        for (bool tbl : {false, true}) {
-          const Out a = run(d, qk::tp_moe_variant(tbl, rank, M), M, true, tbl, false, tpw, rb, xb, qk::kTpInter);
-          const Out b = run(d, qk::tp_moe_variant(tbl, rank, M, true), M, true, tbl, false, tpw, rb, xb, qk::kTpInter);
-          if (!same(a, b)) bad += " " + qk::tp_moe_variant(tbl, rank, M, true);
-        }
-      report("M " + std::to_string(M) + " " + c.name + ": h, y / the tp slots, landing and counters bitwise the per-row form",
-             bad.empty(), bad.empty() ? " (2 one-card + 4 tp binaries)" : " - differ:" + bad);
+      for (bool tbl : {false, true}) {
+        const Out a = run(d, qk::tp_moe_mail_variant(tbl, M), M, true, tbl, false, tpw, rb, xb, qk::kTpInter);
+        const Out b = run(d, qk::tp_moe_mail_variant(tbl, M, true), M, true, tbl, false, tpw, rb, xb, qk::kTpInter);
+        if (!same(a, b)) bad += " " + qk::tp_moe_mail_variant(tbl, M, true);
+      }
+      report("M " + std::to_string(M) + " " + c.name + ": h, y / the tp slots bitwise the per-row form",
+             bad.empty(), bad.empty() ? " (2 one-card + 2 tp binaries)" : " - differ:" + bad);
       if (M == 4) {
         std::string det;
         const Out a = run(d, qk::moe_variant(M, false, true), M, false, true, false, pp, rb, xb, qk::kInter);
         const Out b = run(d, qk::moe_variant(M, false, true, true) + "_CNT", M, false, true, true, pp, rb, xb,
                           qk::kInter);
         report("M 4 " + c.name + ": one card, each chosen expert read once", counts_ok(b.cnt, c.route, M, qk::kInter, qk::kDnKs, det) && same(a, b), det);
-        const Out t0 = run(d, qk::tp_moe_variant(true, 0, M), M, true, true, false, tpw, rb, xb, qk::kTpInter);
-        const Out t1 = run(d, qk::tp_moe_variant(true, 0, M, true) + "_CNT", M, true, true, true, tpw, rb, xb,
+        const Out t0 = run(d, qk::tp_moe_mail_variant(true, M), M, true, true, false, tpw, rb, xb, qk::kTpInter);
+        const Out t1 = run(d, qk::tp_moe_mail_variant(true, M, true) + "_CNT", M, true, true, true, tpw, rb, xb,
                            qk::kTpInter);
         report("M 4 " + c.name + ": tp card 0, each chosen expert read once", counts_ok(t1.cnt, c.route, M, qk::kTpInter, 1, det) && same(t0, t1), det);
       }
     }
   }
   if (timing) {
-    for (const std::string& v : {qk::moe_variant(4, false), qk::moe_variant(4, false, false, true), qk::tp_moe_variant(false, 0, 4),
-                                 qk::tp_moe_variant(false, 0, 4, true)}) {
+    for (const std::string& v : {qk::moe_variant(4, false), qk::moe_variant(4, false, false, true), qk::tp_moe_mail_variant(false, 4),
+                                 qk::tp_moe_mail_variant(false, 4, true)}) {
       l0::Module mod(d.ctx, kernels::path(v));
       for (const char* e : {"q4_moe_gate_up", "q4_moe_down"}) {
         l0::Kernel k(mod, e);
@@ -356,8 +343,8 @@ int main(int argc, char** argv) {
         std::printf("  [%s]", cs[ci].name.c_str());
         const Weights& W = tp ? tpw : pp;
         const uint32_t I = tp ? qk::kTpInter : qk::kInter;
-        const std::string a = tp ? qk::tp_moe_variant(tbl, 0, 4) : qk::moe_variant(4, false, tbl);
-        const std::string b = tp ? qk::tp_moe_variant(tbl, 0, 4, true) : qk::moe_variant(4, false, tbl, true);
+        const std::string a = tp ? qk::tp_moe_mail_variant(tbl, 4) : qk::moe_variant(4, false, tbl);
+        const std::string b = tp ? qk::tp_moe_mail_variant(tbl, 4, true) : qk::moe_variant(4, false, tbl, true);
         double ta = 0, tb = 0;
         for (int r = 0; r < 3; ++r) {   // interleaved pairs after the first round's warm-up
           const double x = time_pair(d, a, 4, tp, tbl, W, rb, xb, I, 9), y = time_pair(d, b, 4, tp, tbl, W, rb, xb, I, 9);

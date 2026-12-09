@@ -2,6 +2,7 @@
 // host only: the cost model, the cost table's parser, K up on high acceptance, down to
 // 0 / 1 on low, the K = 0 probe, hysteresis against flapping, determinism.
 #include <cstdio>
+#include <limits>
 #include <print>
 #include <random>
 #include <stdexcept>
@@ -10,6 +11,7 @@
 
 #include "check.h"
 #include "runtime/inkling2/inkling2_window.h"
+#include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "server/adaptive_k.h"
 #include "server/step_k.h"
 
@@ -141,31 +143,6 @@ void test_flash_next_cost() {
   CHECK_EQ(t.best(0.88), 3U);
 }
 
-// The request's own costs replace the table's once it has run both K and plain steps, and a probe that leaves K at 0
-// waits twice as long for the next: prose whose K = 1 costs 1.9 plain steps at acceptance 0.62 stays plain, its probes
-// spreading out (the table said 1.58 - K 1 would pay).
-void test_measured_cost() {
-  AdaptiveKOptions o;
-  o.cost = MtpCost::tp_flash_next();
-  o.max_k = 1;
-  AdaptiveK p(o);
-  CHECK_EQ(p.best(0.62), 1U);   // the table's choice
-  Geometric g(7, 0.62);
-  std::vector<uint32_t> ks;
-  for (int i = 0; i < 400; ++i) {
-    const uint32_t k = p.next();
-    p.observe(k, g(k), k ? 0.019 * 1.9 : 0.019);   // K 1 measured at 1.9 plain steps
-    ks.push_back(k);
-  }
-  CHECK_NEAR(p.cost(1), 1.9, 1e-9);
-  CHECK_EQ(p.best(0.62), 0U);
-  size_t probes = 0;
-  for (size_t i = 200; i < ks.size(); ++i) probes += ks[i];
-  CHECK(probes <= 200 / 32 + 2);   // the gap at its cap
-  std::print("measured costs: K 1 at 1.9 plain steps, acceptance 0.62: plain, {} probes in the last 200 iterations\n",
-             probes);
-}
-
 // Inkling's served policy (b70-serve's options) at its measured table - an untimed request's rejected
 // probes spread out toward the cap at low acceptance, and high acceptance still takes K up.
 void test_inkling_policy() {
@@ -211,7 +188,7 @@ void test_inkling_tables_equal() {
 // table at the iteration's position - drafting where drafts are cheap, plain where the drafter's pass costs 5 steps.
 void test_depth_costs() {
   namespace ink = runtime::inkling2;
-  const auto& t = ink::kPpCosts;
+  const auto& t = ink::kOneCardCosts;
   CHECK_EQ(ink::cost_at(t, 0).draft, t.front().cost.draft);
   CHECK_EQ(ink::cost_at(t, 1u << 30).draft, t.back().cost.draft);
   const uint32_t mid = (t[0].depth + t[1].depth) / 2;
@@ -394,6 +371,29 @@ void test_deal_by_cost() {
   CHECK((server::deal_by_cost({0.8, 0.8, 0.8, 0.8}, {3, 3, 3, 3}, 32, cost(mtp)) == std::vector<uint32_t>{3, 3, 3, 3}));
   // nothing asked: plain rows
   CHECK((server::deal_by_cost({0.9, 0.9}, {0, 0}, 32, cost(df)) == std::vector<uint32_t>{0, 0}));
+  // Qwen4's 16-row lists beside the drafter (every split one price, runtime::qwen4exp::verify_row_widths): three
+  // requests take one at 8 rows - the likeliest to keep its drafts, whatever their order - four 4 rows each
+  const auto lists = [](const std::vector<uint32_t>& k) {
+    return runtime::qwen4exp::verify_row_widths(k, true, true).empty() ? std::numeric_limits<double>::infinity() : 1.0;
+  };
+  CHECK((server::deal_by_cost({0.6, 0.85, 0.7}, {7, 7, 7}, 16, lists) == std::vector<uint32_t>{3, 7, 3}));
+  CHECK((server::deal_by_cost({0.8, 0.8, 0.8, 0.8}, {7, 7, 7, 7}, 16, lists) == std::vector<uint32_t>{3, 3, 3, 3}));
+  CHECK((server::deal_by_cost({0.9, 0.5, 0.5, 0.5}, {7, 7, 7, 7}, 16, lists) == std::vector<uint32_t>{3, 3, 3, 3}));
+  CHECK((server::deal_by_cost({0.8, 0.8}, {7, 7}, 16, lists) == std::vector<uint32_t>{7, 7}));
+  // two requests at 4 rows each in their 8-row list at its price (runtime::qwen4exp::kRowsPrice8): low acceptance
+  // keeps the 8-row list, high pays for the 16
+  const auto priced = [&](const std::vector<uint32_t>& k) {
+    const bool two4 = k.size() == 2 && k[0] <= runtime::qwen4exp::kMaxDraft && k[1] <= runtime::qwen4exp::kMaxDraft;
+    return two4 ? runtime::qwen4exp::kRowsPrice8 : lists(k);
+  };
+  CHECK((server::deal_by_cost({0.5, 0.5}, {7, 7}, 16, priced) == std::vector<uint32_t>{3, 3}));
+  CHECK((server::deal_by_cost({0.95, 0.95}, {7, 7}, 16, priced) == std::vector<uint32_t>{7, 7}));
+  // after the draft pass, each row's own odds (the running product of its drafts' calibrated selector probabilities):
+  // two sure rows keep the 16-row list, two whose drafts fade past the third take the 8-row list
+  using Odds = std::vector<std::vector<double>>;
+  const std::vector<double> sure{0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.93}, fading{0.9, 0.8, 0.7, 0.1, 0.05, 0.02, 0.01};
+  CHECK((server::deal_by_cost(Odds{sure, sure}, {7, 7}, 16, priced) == std::vector<uint32_t>{7, 7}));
+  CHECK((server::deal_by_cost(Odds{fading, fading}, {7, 7}, 16, priced) == std::vector<uint32_t>{3, 3}));
   std::printf("deal_by_cost: K 7 x 4 at 0.85 (32 rows), three low-acceptance rows cut to %u rows, three at 0.6 in %u rows OK\n",
               rows(low), rows(mid));
 }
@@ -470,21 +470,12 @@ void test_live_cost() {
   // restarted at 8 rounds of 11 / 3 ms plus the new one, over the plain step's seed (the unit does not age)
   CHECK_NEAR(ls.at(4096).verify[3], (8 * 11.0 + 11.5) / 9 / 10, 1e-9);
   CHECK_NEAR(ls.at(4096).draft[2], (8 * 3.0 + 3.3) / 9 / 10, 1e-9);
-  // Held: the rounds' times are dropped, the table stays the prior's.
-  LiveCost lh({{4096, head.padded()}});
-  lh.hold();
-  for (int i = 0; i < 64; ++i) {
-    lh.verify(4096, 4, 20.0);
-    lh.draft(4096, 3, 9.0);
-  }
-  CHECK_NEAR(lh.at(4096).verify[3], 1.10, 1e-12);
-  CHECK_NEAR(lh.at(4096).draft[2], 0.3, 1e-12);
-  std::print("live costs: seeded, averaged, a stall dropped, the deep plain step estimated, a stale width re-read, "
-             "held at the prior; AdaptiveK reads them\n");
+  std::print("live costs: seeded, averaged, a stall dropped, the deep plain step estimated, a stale width re-read; "
+             "AdaptiveK reads them\n");
 }
 
 // The several-requests deal's table (LiveCost::row_cost): the 8/16/32-row verifies the prior until timed, a
-// load-time wide seed, rounds averaged in, an untimed width on the prior; StepK reads the live table at its round's
+// rounds averaged in, an untimed width on the prior; StepK reads the live table at its round's
 // position in place of its own cost.
 void test_live_cost_rows() {
   MtpCost shallow;
@@ -502,9 +493,6 @@ void test_live_cost_rows() {
   live.seed(4096, {10, 11, 12, 13, 14, 15, 16, 18}, 3.0);   // plain 10 ms, 8 rows 1.8, draft 0.3
   CHECK_NEAR(live.row_cost(4096).v8, 1.8, 1e-12);           // re-based to the measured 8-row
   CHECK_NEAR(live.row_cost(4096).v16, 1.74 * 1.8 / 1.44, 1e-12);   // the prior scaled by the v8 correction
-  live.seed_wide(4096, 30.0, 50.0);   // 16 rows 3.0 plain, 32 rows 5.0
-  CHECK_NEAR(live.row_cost(4096).v16, 3.0, 1e-12);
-  CHECK_NEAR(live.row_cost(4096).v32, 5.0, 1e-12);
   for (int i = 0; i < 400; ++i) live.verify(4096, 32, 40.0);   // averaged in: 4.0 plain steps
   CHECK_NEAR(live.row_cost(4096).v32, 4.0, 1e-3);
   CHECK_NEAR(live.row_cost(4096).mtp_draft, 0.3, 1e-9);   // the timed draft over the measured plain step
@@ -532,7 +520,6 @@ int main() {
   test_inkling_tables_equal();
   test_live_cost();
   test_live_cost_rows();
-  test_measured_cost();
   test_up_on_high_acceptance();
   test_down_on_low_acceptance();
   test_recovers();

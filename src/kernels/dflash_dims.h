@@ -7,13 +7,15 @@ inline constexpr unsigned kM = 8;          // the block's rows (the list's M): a
 inline constexpr unsigned kR = kM - 1;     // the head's rows (mask rows 1..7)
 inline constexpr unsigned kTopK = 16, kQs = 16;
 inline constexpr unsigned kWg = 256;       // df_prep's, df_topk's, df_select's work-group
-inline constexpr unsigned kAttnPb = 128, kAttnWg = 128;   // df_attn_part: ring offsets per block, its work-group
+inline constexpr unsigned kAttnPb = 64, kAttnWg = 128;   // df_attn_part: ring offsets per block, its work-group
 // the batched draft's blocks - one a sequence slot of a card (runtime::SlotDims::kMaxSeqs).
 inline constexpr unsigned kSeqs = 4;
 // the batched draft's widest list - kSeqs blocks of kM rows, block z at rows kM z .. (the int4 drafter
 // with the candidate head; the other forms keep one list of kM rows).
 inline constexpr unsigned kSeqsRows = kSeqs * kM;
 inline constexpr unsigned kTopkChunk = 4096;              // df_topk_stage1's logits per work-group
+// df_rerank's work-group at C candidates a row: a 16-lane sub-group a candidate, 512 lanes past 64 candidates
+inline constexpr unsigned rerank_wg(unsigned c) { return c * 16 <= 1024 ? c * 16 : 512; }
 
 // Grid split-K for the int4 layout-1 block linears. Consumers fold these slices inside their existing launch.
 inline constexpr unsigned int4_slices(unsigned K, unsigned N) {

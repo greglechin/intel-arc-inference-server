@@ -153,6 +153,308 @@ void point_mass_case(const Sampling& s, const char* name) {
   }
 }
 
+// The candidate rows (the device's top 64 a verify row, one card's list or tp's two halves' lists): filter_top is
+// filter_probs bit for bit, and every acceptance gives the same result with the same RNG use, across seeds.
+void candidate_rows_case() {
+  constexpr uint32_t V = 248320, used = 248077, half = 124160, C = 64, R = 8, K = R - 1;
+  std::mt19937_64 g(1313);
+  std::normal_distribution<float> normal(0.0f, 3.0f);
+  std::vector<float> p(size_t(R) * V), q(size_t(K) * V);
+  for (float& v : p) v = normal(g);
+  for (float& v : q) v = normal(g);
+  for (uint32_t r = 0; r < R; ++r) {
+    float* row = p.data() + size_t(r) * V;
+    for (uint32_t i = used; i < V; ++i) row[i] = 100.0f;   // the padded rows: never candidates
+    // ties at the top: a run of equal logits across both halves, and (rows 1, 5) one past the 20th place
+    for (uint32_t t = 0; t < 6; ++t) row[(t * 41257 + r * 977) % used] = 12.0f;
+    if (r % 4 == 1)
+      for (uint32_t t = 0; t < 30; ++t) row[(t * 8191 + 3) % used] = 9.5f;
+    if (r == 3) row[17] = 40.0f;   // one dominant id
+  }
+  const auto before = [](const float* row) {
+    return [row](uint32_t a, uint32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); };
+  };
+  // one card: the row's best C below `used`, best first; tp: each half's best C, card 0's list first
+  const auto candidates = [&](const std::vector<float>& rows_in, uint32_t n, std::vector<uint32_t>& ids1,
+                              std::vector<float>& val1, std::vector<uint32_t>& ids2, std::vector<float>& val2) {
+    ids1.resize(size_t(n) * C), ids2.resize(size_t(n) * 2 * C);
+    val1.resize(ids1.size()), val2.resize(ids2.size());
+    for (uint32_t r = 0; r < n; ++r) {
+      const float* row = rows_in.data() + size_t(r) * V;
+      std::vector<uint32_t> all(used);
+      for (uint32_t i = 0; i < used; ++i) all[i] = i;
+      std::partial_sort(all.begin(), all.begin() + C, all.end(), before(row));
+      for (uint32_t c = 0; c < C; ++c) {
+        ids1[r * C + c] = all[c];
+        val1[r * C + c] = row[all[c]];
+      }
+      for (uint32_t h = 0; h < 2; ++h) {
+        std::vector<uint32_t> part;
+        for (uint32_t i = h * half; i < std::min(used, (h + 1) * half); ++i) part.push_back(i);
+        std::partial_sort(part.begin(), part.begin() + C, part.end(), before(row));
+        for (uint32_t c = 0; c < C; ++c) {
+          ids2[r * 2 * C + h * C + c] = part[c];
+          val2[r * 2 * C + h * C + c] = row[part[c]];
+        }
+      }
+    }
+  };
+  std::vector<uint32_t> ids1, ids2, qids1, qids2;
+  std::vector<float> val1, val2, qval1, qval2;
+  candidates(p, R, ids1, val1, ids2, val2);
+  candidates(q, K, qids1, qval1, qids2, qval2);   // the MTP head's draft rows
+  const server::TopRows one{ids1.data(), val1.data(), C, C}, two{ids2.data(), val2.data(), 2 * C, C};
+  const server::TopRows qone{qids1.data(), qval1.data(), C, C}, qtwo{qids2.data(), qval2.data(), 2 * C, C};
+  std::vector<Sampling> modes(4);
+  for (Sampling& s : modes) s.greedy = false;
+  modes[0].temperature = 0.7f, modes[0].top_k = 20, modes[0].top_p = 0.95f;   // the Qwen defaults
+  modes[1].temperature = 1.0f, modes[1].top_k = 64, modes[1].top_p = 1.0f;
+  modes[2].temperature = 0.6f, modes[2].top_k = 20, modes[2].top_p = 0.8f, modes[2].min_p = 0.05f;
+  modes[3].temperature = 1.3f, modes[3].top_k = 5, modes[3].top_p = 0.9f, modes[3].softcap = 30.0f,
+  modes[3].logit_mult = 0.5f;
+  CHECK(!server::top_rows_exact(modes[0], 19));
+  Sampling off = modes[0];
+  off.top_k = 0;
+  CHECK(!server::top_rows_exact(off, C));
+  off.top_k = 20;
+  off.presence_penalty = 0.5f;
+  CHECK(!server::top_rows_exact(off, C));
+  for (const Sampling& s : modes) {
+    CHECK(server::top_rows_exact(s, C));
+    for (uint32_t r = 0; r < R; ++r) {
+      const server::FilteredProbs f = server::filter_probs(p.data() + size_t(r) * V, used, s);
+      for (const server::TopRows* t : {&one, &two}) {
+        const server::FilteredProbs c = server::filter_top(t->ids + r * t->c, t->logits + r * t->c, t->c, used, s);
+        CHECK(c.ids == f.ids);
+        CHECK(c.probs == f.probs);
+        CHECK(c.mass == f.mass);
+      }
+    }
+    for (uint64_t seed = 0; seed < 100; ++seed) {
+      // a plain step's draw from each row (the k = 0 row, the first id): sample()'s id and the next RNG word
+      for (uint32_t r = 0; r < R; ++r) {
+        std::mt19937_64 a(seed);
+        const uint32_t id = server::draw(server::filter_probs(p.data() + size_t(r) * V, used, s), a);
+        const uint64_t na = a();
+        for (const server::TopRows* t : {&one, &two}) {
+          std::mt19937_64 b(seed);
+          CHECK_EQ(server::draw(*t, r, used, s, b), id);
+          CHECK_EQ(na, b());
+        }
+      }
+      std::mt19937_64 dg(seed * 7919 + 1);
+      uint32_t d[K];
+      std::vector<uint32_t> hist{ids1[0]};
+      // drafts: the drafter's sparse q over each row's 16 best (a skewed q), a draw from it
+      server::SparseQ sq[K];
+      for (uint32_t i = 0; i < K; ++i) {
+        float sc[16];
+        for (uint32_t c = 0; c < 16; ++c) sc[c] = float(dg() % 1000) / 200.0f;
+        sq[i] = server::dflash_q(&ids1[(i + 1) * C], sc, 16, server::dflash_temperature(s));
+        std::discrete_distribution<uint32_t> pick(sq[i].probs, sq[i].probs + 16);
+        d[i] = sq[i].ids[pick(dg)];
+        hist.push_back(d[i]);
+      }
+      // MTP's rule: drafts drawn from the head's whole rows q
+      std::mt19937_64 qa(seed + 1);
+      uint32_t dq[K];
+      for (uint32_t i = 0; i < K; ++i) dq[i] = server::sample_draft(q.data() + size_t(i) * V, used, s, qa);
+      // the whole rows' results and each one's next RNG word
+      std::mt19937_64 a(seed);
+      const server::AcceptResult ra = server::accept_sparse(p.data(), sq, d, K, used, V, s, a, hist);
+      const uint64_t na = a();
+      a.seed(seed);
+      const server::AcceptResult pa = server::accept_point_mass(p.data(), d, K, used, V, s, a, hist);
+      const uint64_t npa = a();
+      a.seed(seed);
+      const server::AcceptResult sa = server::accept_sampled(p.data(), q.data(), dq, K, used, V, s, a, hist);
+      const uint64_t nsa = a();
+      for (const server::TopRows* t : {&one, &two}) {
+        std::mt19937_64 b(seed);
+        const server::AcceptResult rb = server::accept_sparse(*t, sq, d, K, used, s, b);
+        CHECK_EQ(ra.accepted, rb.accepted);
+        CHECK_EQ(ra.next_token, rb.next_token);
+        CHECK_EQ(na, b());
+        b.seed(seed);
+        const server::AcceptResult pb = server::accept_point_mass(*t, d, K, used, s, b);
+        CHECK_EQ(pa.accepted, pb.accepted);
+        CHECK_EQ(pa.next_token, pb.next_token);
+        CHECK_EQ(npa, b());
+        b.seed(seed);
+        const server::AcceptResult sb = server::accept_sampled(*t, q.data(), dq, K, used, V, s, b);
+        CHECK_EQ(sa.accepted, sb.accepted);
+        CHECK_EQ(sa.next_token, sb.next_token);
+        CHECK_EQ(nsa, b());
+      }
+      // the head's draft rows as candidates too: the same drafts drawn, the same acceptance
+      for (const auto& [t, tq] : {std::pair{&one, &qone}, std::pair{&two, &qtwo}}) {
+        std::mt19937_64 qb(seed + 1);
+        for (uint32_t i = 0; i < K; ++i) CHECK_EQ(server::sample_draft(*tq, i, used, s, qb), dq[i]);
+        std::mt19937_64 b(seed);
+        const server::AcceptResult sb = server::accept_sampled(*t, *tq, dq, K, used, s, b);
+        CHECK_EQ(sa.accepted, sb.accepted);
+        CHECK_EQ(sa.next_token, sb.next_token);
+        CHECK_EQ(nsa, b());
+      }
+    }
+  }
+  std::printf("candidate rows: filter_top == filter_probs bit for bit, accept_sparse / accept_point_mass / "
+              "accept_sampled the same results and RNG use over 100 seeds x 4 samplings, one card and tp halves; the head's "
+              "draft rows as candidates: the same drafts and acceptance; a plain step's draw the same id\n");
+}
+
+// Inkling 2 Mini's candidate rows: the device ranks the raw head rows (200064 a row, 200058 live) and the host caps the
+// 64 values as read_logits caps the whole row (30 tanh(x / 30)); the capped rows' filter is the whole capped rows' bit for
+// bit (the cap is monotone: the raw best are the capped best), and the acceptances agree.
+void capped_candidate_rows_case() {
+  constexpr uint32_t N = 200064, used = 200058, C = 64, R = 8, K = R - 1;
+  constexpr float cap = 30.0f;
+  std::mt19937_64 g(2027);
+  std::normal_distribution<float> normal(0.0f, 4.0f);
+  std::vector<float> raw(size_t(R) * N);
+  for (float& v : raw) v = normal(g);
+  for (uint32_t r = 0; r < R; ++r) {
+    float* row = raw.data() + size_t(r) * N;
+    for (uint32_t i = used; i < N; ++i) row[i] = 200.0f;   // the padded rows: never candidates
+    for (uint32_t t = 0; t < 6; ++t) row[(t * 33331 + r * 977) % used] = 14.0f;   // ties at the top
+    if (r == 2) row[11] = 90.0f;   // one dominant id, past the cap's knee
+  }
+  const auto capped = [&](float x) { return cap * std::tanh(x / cap); };
+  std::vector<float> p(size_t(R) * used);   // read_logits' rows: the live ids, capped
+  std::vector<uint32_t> ids(size_t(R) * C);
+  std::vector<float> val(ids.size());
+  for (uint32_t r = 0; r < R; ++r) {
+    const float* row = raw.data() + size_t(r) * N;
+    for (uint32_t i = 0; i < used; ++i) p[size_t(r) * used + i] = capped(row[i]);
+    std::vector<uint32_t> all(used);
+    for (uint32_t i = 0; i < used; ++i) all[i] = i;
+    std::partial_sort(all.begin(), all.begin() + C, all.end(),
+                      [row](uint32_t a, uint32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+    for (uint32_t c = 0; c < C; ++c) {
+      ids[r * C + c] = all[c];
+      val[r * C + c] = capped(row[all[c]]);
+    }
+  }
+  const server::TopRows top{ids.data(), val.data(), C, C};
+  Sampling s;
+  s.greedy = false;
+  s.temperature = 0.7f, s.top_k = 20, s.top_p = 0.95f;
+  for (uint32_t r = 0; r < R; ++r) {
+    const server::FilteredProbs f = server::filter_probs(p.data() + size_t(r) * used, used, s);
+    const server::FilteredProbs c = server::filter_top(top.ids + r * C, top.logits + r * C, C, used, s);
+    CHECK(c.ids == f.ids);
+    CHECK(c.probs == f.probs);
+    CHECK(c.mass == f.mass);
+  }
+  for (uint64_t seed = 0; seed < 100; ++seed) {
+    std::mt19937_64 dg(seed * 7919 + 1);
+    uint32_t d[K];
+    server::SparseQ sq[K];
+    for (uint32_t i = 0; i < K; ++i) {
+      float sc[16];
+      for (uint32_t c = 0; c < 16; ++c) sc[c] = float(dg() % 1000) / 200.0f;
+      sq[i] = server::dflash_q(&ids[(i + 1) * C], sc, 16, server::dflash_temperature(s));
+      std::discrete_distribution<uint32_t> pick(sq[i].probs, sq[i].probs + 16);
+      d[i] = sq[i].ids[pick(dg)];
+    }
+    std::mt19937_64 a(seed), b(seed);
+    const server::AcceptResult ra = server::accept_sparse(p.data(), sq, d, K, used, used, s, a);
+    const server::AcceptResult rb = server::accept_sparse(top, sq, d, K, used, s, b);
+    CHECK_EQ(ra.accepted, rb.accepted);
+    CHECK_EQ(ra.next_token, rb.next_token);
+    CHECK_EQ(a(), b());
+    a.seed(seed), b.seed(seed);
+    const server::AcceptResult pa = server::accept_point_mass(p.data(), d, K, used, used, s, a);
+    const server::AcceptResult pb = server::accept_point_mass(top, d, K, used, s, b);
+    CHECK_EQ(pa.accepted, pb.accepted);
+    CHECK_EQ(pa.next_token, pb.next_token);
+    CHECK_EQ(a(), b());
+  }
+  std::printf("capped candidate rows (Inkling): filter_top == filter_probs bit for bit on the capped values, "
+              "accept_sparse / accept_point_mass the same results and RNG use over 100 seeds\n");
+}
+
+// The candidate count sized from the model's default top-k (runtime::TopLogits' C): a request with top-k at most C takes
+// the candidate path, above C (or none, or a penalty) the whole rows. Kolibri's C 128 at its default sampling (top-k
+// 128, T 1.0, top-p 0.97): its 128 candidates a row (the head's 128000 rows, the tokenizer's 127998 live) filter and
+// draw as the whole row, bit for bit, the acceptance too.
+void kolibri_candidate_rows_case() {
+  constexpr uint32_t V = 128000, used = 127998, C = 128, R = 4, K = R - 1;
+  for (uint32_t c : {64u, 128u}) {
+    Sampling s;
+    s.greedy = false;
+    for (uint32_t k : {1u, 20u, 64u, 65u, 128u, 129u}) {
+      s.top_k = k;
+      CHECK_EQ(server::top_rows_exact(s, c), k <= c);
+    }
+    s.top_k = 0;
+    CHECK(!server::top_rows_exact(s, c));
+    s.top_k = c;
+    s.repetition_penalty = 1.1f;
+    CHECK(!server::top_rows_exact(s, c));
+  }
+  std::mt19937_64 g(4242);
+  std::normal_distribution<float> normal(0.0f, 3.0f);
+  std::vector<float> p(size_t(R) * V);
+  for (float& v : p) v = normal(g);
+  for (uint32_t r = 0; r < R; ++r) {
+    float* row = p.data() + size_t(r) * V;
+    row[used] = row[used + 1] = 50.0f;   // the rows the tokenizer does not define: never candidates
+    for (uint32_t t = 0; t < 8; ++t) row[(t * 15913 + r * 101) % used] = 11.0f;   // ties at the top
+  }
+  std::vector<uint32_t> ids(size_t(R) * C);
+  std::vector<float> val(ids.size());
+  for (uint32_t r = 0; r < R; ++r) {
+    const float* row = p.data() + size_t(r) * V;
+    std::vector<uint32_t> all(used);
+    for (uint32_t i = 0; i < used; ++i) all[i] = i;
+    std::partial_sort(all.begin(), all.begin() + C, all.end(),
+                      [row](uint32_t a, uint32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+    for (uint32_t c = 0; c < C; ++c) {
+      ids[r * C + c] = all[c];
+      val[r * C + c] = row[all[c]];
+    }
+  }
+  const server::TopRows top{ids.data(), val.data(), C, C};
+  Sampling s;
+  s.greedy = false;
+  s.temperature = 1.0f, s.top_k = 128, s.top_p = 0.97f;
+  CHECK(server::top_rows_exact(s, C));
+  for (uint32_t r = 0; r < R; ++r) {
+    const server::FilteredProbs f = server::filter_probs(p.data() + size_t(r) * V, used, s);
+    const server::FilteredProbs t = server::filter_top(ids.data() + r * C, val.data() + r * C, C, used, s);
+    CHECK(t.ids == f.ids);
+    CHECK(t.probs == f.probs);
+    CHECK(t.mass == f.mass);
+  }
+  for (uint64_t seed = 0; seed < 50; ++seed) {
+    for (uint32_t r = 0; r < R; ++r) {
+      std::mt19937_64 a(seed), b(seed);
+      CHECK_EQ(server::draw(top, r, used, s, b), server::draw(server::filter_probs(p.data() + size_t(r) * V, used, s), a));
+      CHECK_EQ(a(), b());
+    }
+    // DSpark's sparse q over each row's 16 best, a draw from it, then accept_sparse on the whole rows and the candidates
+    std::mt19937_64 dg(seed + 77);
+    uint32_t d[K];
+    server::SparseQ sq[K];
+    for (uint32_t i = 0; i < K; ++i) {
+      float sc[16];
+      for (uint32_t c = 0; c < 16; ++c) sc[c] = float(dg() % 1000) / 200.0f;
+      sq[i] = server::dflash_q(&ids[(i + 1) * C], sc, 16, server::dflash_temperature(s));
+      std::discrete_distribution<uint32_t> pick(sq[i].probs, sq[i].probs + 16);
+      d[i] = sq[i].ids[pick(dg)];
+    }
+    std::mt19937_64 a(seed), b(seed);
+    const server::AcceptResult ra = server::accept_sparse(p.data(), sq, d, K, used, V, s, a);
+    const server::AcceptResult rb = server::accept_sparse(top, sq, d, K, used, s, b);
+    CHECK_EQ(ra.accepted, rb.accepted);
+    CHECK_EQ(ra.next_token, rb.next_token);
+    CHECK_EQ(a(), b());
+  }
+  std::printf("candidate count: top-k <= C takes the candidate path (C 64 and 128), above C / none / a penalty the "
+              "whole rows; Kolibri's 128 candidates at its default sampling: the same filter, draws and acceptance\n");
+}
+
 }  // namespace
 
 int main() {
@@ -626,6 +928,15 @@ int main() {
     }
     ++cases;
   }
-  std::printf("spec_accept_test: %d/12 cases passed\n", cases);
-  return cases == 12 ? 0 : 1;
+  // 13. The candidate rows: filter_top and the acceptances on them as on the whole rows.
+  candidate_rows_case();
+  ++cases;
+  // 14. Inkling's: the raw rows ranked, the values capped on the host.
+  capped_candidate_rows_case();
+  ++cases;
+  // 15. The candidate count: top-k <= C routes to the candidates; Kolibri's 128 at its default sampling.
+  kolibri_candidate_rows_case();
+  ++cases;
+  std::printf("spec_accept_test: %d/15 cases passed\n", cases);
+  return cases == 15 ? 0 : 1;
 }

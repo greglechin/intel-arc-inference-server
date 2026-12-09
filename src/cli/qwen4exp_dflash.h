@@ -75,21 +75,20 @@ struct Q4Drafter {
     t.vocab_used = m.desc.vocab_used;
     return t;
   }
-  // one card / pp: each request's draft list over its last device's Control, and their batched draft
+  // one card: each request's draft list over its Control, and their batched draft
   void attach(runtime::qwen4exp::Qwen4ExpEngine& e, const std::vector<l0::Context*>& ctx, uint32_t max_len) {
-    const uint32_t last = e.devices() - 1;
     e.select(0);
-    d.attach_target(*ctx.back(), target(e.model()), e.control_block(last), max_len);
+    d.attach_target(*ctx.back(), target(e.model()), e.control_block(), max_len);
     if (e.seqs() > 1) {
       std::vector<const l0::Mem*> more;
       for (uint32_t r = 1; r < e.seqs(); ++r) {
         e.select(r);
-        more.push_back(&e.control_block(last));
+        more.push_back(&e.control_block());
       }
       e.select(0);
       d.attach_sessions(*ctx.back(), target(e.model()), more);
       if (rows_drafter(e)) {
-        more.insert(more.begin(), &e.control_block(last));   // the batched draft (beside the row lists)
+        more.insert(more.begin(), &e.control_block());   // the batched draft (beside the row lists)
         d.attach_rows(*ctx.back(), target(e.model()), more);
       }
     }

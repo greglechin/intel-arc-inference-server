@@ -73,6 +73,12 @@ class TpEngine {
   std::span<const uint32_t> verify(std::span<const uint32_t> tokens);
   void commit(uint32_t rows);
   void read_logits(uint32_t row, std::span<float> out);
+  // Engine::read_top_logits on the lead card's rows (both halves gathered there, read_logits').
+  static constexpr uint32_t kTopLogits = Engine::kTopLogits;
+  uint32_t top_logits_width(uint32_t vocab_used) const { return lead().top_logits_width(vocab_used); }
+  void read_top_logits(uint32_t row0, uint32_t rows, uint32_t* ids, float* logits) {
+    lead().read_top_logits(row0, rows, ids, logits);
+  }
   // Both cards draw with the same key, so their drafts stay equal.
   std::span<const uint32_t> propose(uint32_t anchor, uint32_t count, float temperature = 0.f, uint64_t seed = 0);
   const dflash::DFlashDraftOut& draft_out() const { return lead().draft_out(); }

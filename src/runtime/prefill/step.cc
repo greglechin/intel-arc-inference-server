@@ -71,9 +71,8 @@ bool resid_in_gemm(const model::ModelDesc&, LinearId, PrefillBackend backend) {
 // nothing has been written into `partials` yet -- and 1 everywhere else, because
 // every producer on this path is S = 1.
 //
-// its two halves are also launched apart - a pipeline stage that hands off ends
-// with the next layer's fold (pf_res_fold: resid += partials and the norm sums), and the
-// next device starts that layer at its pf_norm_finish over the resid and sums it received.
+// its two halves are also launched apart: pf_res_fold (resid += partials and the norm sums), then
+// pf_norm_finish over the resid and those sums.
 void pf_res_fold(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t s_prev,
                  const void* partials, void* resid, uint32_t M) {
   const uint32_t g = PrefillScratch::kNormGroups;
@@ -228,46 +227,27 @@ void mlp_body(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel
   pf_linear(cx, kc, s, m, l, LinearId::Down, s.x.as<uint16_t>(), C, backend, q, out, false, resid);
 }
 
-// The layers [w.first, w.last) of one chunk - step_chunk's whole model, or one
-// pipeline stage's: for every layer the same launches, arguments and order. GDN / FA state
-// slices count from 0 in `gdn_state_mem` / `kv`, which hold the walk's own layers.
-struct Walk {
-  uint32_t first, last;
-  bool resume;   // layer `first`'s pf_res_fold ran on the previous device
-  bool cut;      // end with layer `last`'s pf_res_fold: the next device resumes there
-};
+// Every layer of one chunk (step_pass's walk). GDN / FA state slices count from 0 in `gdn_state_mem` / `kv`.
 void walk_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m,
                  std::span<const PassRun> pass, l0::Mem& gdn_state_mem,
                  l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem, l0::Mem& kv_v_mem, const KvLayout& kv,
-                 PrefillBackend backend, Int8State* q, const Walk& w, uint32_t& gdn, uint32_t& fa) {
+                 PrefillBackend backend, Int8State* q, uint32_t& gdn, uint32_t& fa) {
   const model::ModelDesc& d = *m.desc;
   // every run's state, ring and KV range (step.h, PrefillSlot; the buffers' own for a run without a slot).
   std::vector<WalkRun> runs;
   runs.reserve(pass.size());
   for (const PassRun& r : pass) runs.push_back(walk_run(r, gdn_state_mem, conv_ring_mem));
   const uint32_t C = pass.back().row0 + pass.back().rows;   // the pass's rows
-  bool resume = w.resume;
   // the previous layer's down folded its sums into resid in its store, so this layer's norm has nothing to
-  // fold. The walk's last down keeps partials: the final norm, the MTP head and the cut read them as before.
+  // fold. The walk's last down keeps partials: the final norm and the MTP head read them as before.
   bool folded = false;
   for (const model::LayerDesc& L : d.layer_descs()) {
     const uint32_t l = L.index;
-    if (l < w.first || l >= w.last) continue;
-    // The stage model's small tensors and expert blocks are indexed by layer - first (the
-    // whole model's: first = 0).
-    const loader::SmallTensors& small = m.layer_small[l - w.first];
+    const loader::SmallTensors& small = m.layer_small[l];
     const void* const in_norm = at_const(small.norms, s.desc().small_layout().norms_off_input);
-    if (resume) {
-      // this layer's fold ran on the previous device; its resid and norm sums
-      // arrived by the hand-off. The norm-finish half, then on as one card does.
-      pf_norm_finish(cx, kc, s, in_norm, s.resid.ptr(), s.x.ptr(), C);
-      profile_wait(cx, Phase::kNorm);
-      resume = false;
-    } else {
-      // S_PREV: nothing to fold before layer 0, or after a layer whose down folded into resid in its GEMM.
-      pf_res_norm(cx, kc, s, l == 0 || folded ? 0u : 1u, in_norm, s.partials.ptr(),
-                  s.resid.ptr(), s.x.ptr(), C);                     // x stride hidden
-    }
+    // S_PREV: nothing to fold before layer 0, or after a layer whose down folded into resid in its GEMM.
+    pf_res_norm(cx, kc, s, l == 0 || folded ? 0u : 1u, in_norm, s.partials.ptr(),
+                s.resid.ptr(), s.x.ptr(), C);                     // x stride hidden
     // a drafter's taps of layer l - 1's output - each run's rows r0.. into its staging, one 2D copy
     // per tap (step.h, PrefillTaps).
     for (const WalkRun& r : runs) {
@@ -284,7 +264,7 @@ void walk_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMo
     const bool mix_fold =
         resid_in_gemm(d, L.kind == model::LayerKind::GDN ? LinearId::OutProj : LinearId::OProj, mixer_b);
     mixer_body(cx, kc, s, m, runs, C, L, small, kv_k_mem, kv_v_mem, kv, mixer_b, q, gdn, fa,
-               true, nullptr,   // one card and a pipeline stage: the same GDN form (bitwise rings)
+               true, nullptr,
                mix_fold ? s.resid.as<uint16_t>() : nullptr);
 
     // The MLP half (mlp_body has why its normed rows go to `mixer_out`).
@@ -292,14 +272,9 @@ void walk_layers(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMo
                 s.partials.ptr(), s.resid.ptr(), s.mixer_out.ptr(), C);   // stride hidden
     // a short chunk's MLP on the bf16 walk (step_tp_unit binds it the same way).
     const PrefillBackend mlp_b = dense_mlp_backend(backend, C);
-    folded = l + 1 < w.last && resid_in_gemm(d, LinearId::Down, mlp_b);
+    folded = l + 1 < d.layers && resid_in_gemm(d, LinearId::Down, mlp_b);
     mlp_body(cx, kc, s, m, l, C, mlp_b, q, nullptr, folded ? s.resid.as<uint16_t>() : nullptr);
   }
-  // the cut - layer `last`'s fold, on this device. It reads no weight, and the
-  // next device starts that layer at its norm-finish over what this one hands off.
-  if (w.cut)
-    pf_res_fold(cx, kc, s, w.last == 0 ? 0u : 1u, s.partials.ptr(),
-                s.resid.ptr(), C);
 }
 
 }  // namespace
@@ -349,7 +324,7 @@ void step_pass(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMode
 
   uint32_t gdn = 0, fa = 0;
   walk_layers(cx, kc, s, m, runs, gdn_state_mem, conv_ring_mem, kv_k_mem, kv_v_mem, kv, backend, q,
-              Walk{0, d.layers, false, false}, gdn, fa);
+              gdn, fa);
   contract_assert(gdn == d.gdn_layers && fa == d.fa_layers);   // the layer table's GDN and FA layers
 }
 
@@ -360,41 +335,6 @@ void step_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedMod
                 const PrefillSlot* slot) {
   const PassRun run{0, C, pos, ctrl, slot, taps};
   step_pass(cx, kc, s, m, max_len, {&run, 1}, gdn_state_mem, conv_ring_mem, kv_k_mem, kv_v_mem, kv, backend, q);
-}
-
-void step_stage(Context& cx, KernelCache& kc, PrefillScratch& s, const LoadedModel& m,
-                uint32_t max_len, void* ctrl, uint32_t pos, uint32_t C, const void* ids,
-                l0::Mem& gdn_state_mem, l0::Mem& conv_ring_mem, l0::Mem& kv_k_mem,
-                l0::Mem& kv_v_mem, const KvLayout& kv, PrefillBackend backend, Int8State* q,
-                const PpStage& st, const PrefillTaps* taps) {
-  require(attn_mode() == AttnMode::Flash,
-          "a pipeline stage runs the flash attention only (the composed reference has no "
-          "two-card walk)");
-  const model::ModelDesc& d = *m.desc;
-  contract_assert(&s.desc() == &d);   // the prefill scratch sized for this model
-  // The stage model holds exactly layers [st.first, st.last).
-  contract_assert(m.layer_small.size() == st.layers());
-  // The stage's state: its own GDN and FA layers, the single-card strides.
-  const bool kv8 = kv.form == KvCache::Int8;
-  const size_t kv_stride = size_t(max_len) * d.fa_kv_heads * Qwen35::kFaHeadDim * (kv8 ? 1 : 2);
-  const size_t gdn_state_stride =
-      size_t(d.gdn_v_heads) * Qwen35::kGdnHeadDim * Qwen35::kGdnHeadDim * 4;
-  const size_t conv_ring_stride = size_t(PersistentBuffers::kConvRing) * d.gdn_conv_dim() * 2;
-  // The KV layout, the GDN state and the conv ring are the stage's FA / GDN layers at this max_len.
-  contract_assert(kv.max_len == max_len && kv.layers == st.fa && kv.layer_rows() == kv_stride &&
-                  kv.bytes() == kv_k_mem.size() && kv.bytes() == kv_v_mem.size());
-  contract_assert(gdn_state_stride * st.gdn == gdn_state_mem.size() &&
-                  conv_ring_stride * st.gdn == conv_ring_mem.size());
-  if (kv8) require_kv8_path(backend);
-
-  if (st.has_embed())
-    cx.launch(kc(kernels::pf_embed_gather_variant(s.desc().hidden), "pf_embed_gather"), 1, C, 1,
-              {PtrArg(ids), PtrArg(m.embed.ptr()), PtrArg(s.resid.ptr()), arg_val(C)});
-  uint32_t gdn = 0, fa = 0;
-  const PassRun run{0, C, pos, ctrl, nullptr, taps};
-  walk_layers(cx, kc, s, m, {&run, 1}, gdn_state_mem, conv_ring_mem, kv_k_mem, kv_v_mem, kv,
-              backend, q, Walk{st.first, st.last, !st.has_embed(), !st.has_head(d)}, gdn, fa);
-  contract_assert(gdn == st.gdn && fa == st.fa);   // the stage's layer kinds
 }
 
 // --- tensor parallel, one card's chunk as units (step.h) ---------------------------------------------
@@ -767,7 +707,7 @@ size_t step_mtp_kv_launches(uint32_t pos, uint32_t C) {
 namespace {
 // One int4 linear's launches on backend b at C rows: the slab walk's 2 x N / 1024, or 1 when L0
 // runs it as pf_gemm_q4 (including SLM gate/up); an h8 linear is linear_i8's walk, its quantiser included, at the
-// Int8State's max_k (prefill_int8_max_k, on one card and on a pipeline stage).
+// Int8State's max_k (prefill_int8_max_k).
 size_t linear_launches(const model::ModelDesc& d, LinearId id, PrefillBackend b, uint32_t C) {
   if (b == PrefillBackend::L0Int8) return linear_i8_launches(d.shape(id), prefill_int8_max_k(d));
   if (pf_q4_tile(C, id == LinearId::GateUp) != nullptr) return 1;
@@ -820,33 +760,6 @@ size_t step_pass_launches(const model::ModelDesc& d, PrefillBackend b,
              run_launches(d, b, runs.front().first, C, kv);
   for (const auto& [pos, rows] : runs) n += run_launches(d, b, pos, rows, kv);
   return n;
-}
-
-// one layer's launches, the terms step_chunk_launches adds up.
-size_t step_layer_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
-                           model::LayerKind kind, KvCache kv, uint32_t pos) {
-  const bool gdn = kind == model::LayerKind::GDN;
-  const size_t widen = !gdn && kv == KvCache::Int8 && !kv8_split_in_place(d, pos, C) ? 1 : 0;
-  b = dense_mlp_backend(b, C);   // walk_layers' binding (step_tp_unit is not counted here)
-  // a pipeline stage's layer (step_stage_launches): the one-card GDN walk, so a stage's rows are one card's bitwise
-  return (gdn ? l0_gdn_layer_launches(d, b, C, true) : l0_fa_layer_launches(d, b, C, pos, kv)) + widen;
-}
-
-size_t step_stage_launches(const model::ModelDesc& d, PrefillBackend b, uint32_t C,
-                           const PpStage& st, KvCache kv, uint32_t pos) {
-  size_t n = 0;
-  for (const model::LayerDesc& L : d.layer_descs())
-    if (L.index >= st.first && L.index < st.last) n += step_layer_launches(d, b, C, L.kind, kv, pos);
-  n += st.has_embed() ? 1 : 0;   // pf_embed_gather
-  // (layer `first`'s pf_res_fold ran on the previous device: its norm is the lone pf_norm_finish, one launch as
-  // the fused pf_res_norm it replaces)
-  n += st.has_head(d) ? 0 : 1;   // the cut: layer `last`'s pf_res_fold
-  return n;
-}
-
-size_t step_cut_extra_launches(const model::ModelDesc&) {
-  // the input norm split into fold + norm-finish
-  return 2 - kResNormLaunches;
 }
 
 }  // namespace runtime::prefill

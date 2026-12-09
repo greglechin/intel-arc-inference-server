@@ -1,8 +1,6 @@
 #pragma once
-// a Kolibri-1 engine on one or two cards for the card tests (kolibri_decode_test,
-// kolibri_golden_test, kolibri_partial_test, kolibri_pp_test) - the CLI's flow (cli/kolibri_decode.h)
-// without its argument parsing: the descriptor from the checkpoint, the placement, the load straight
-// onto the devices, the engine.
+// a Kolibri-1 engine on one card for the card tests (kolibri_decode_test, kolibri_golden_test,
+// kolibri_partial_test): the load straight onto the card, the engine.
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -20,18 +18,14 @@ namespace kolibri_rig {
 struct Options {
   uint32_t max_len = 16384;
   bool int8_head = false;
-  uint32_t devices = 1;
-  uint32_t split = 0;   // 0 with two devices: runtime::kolibri::pp_split at max_len
   uint32_t layers = 0;  // development mode
   bool debug_tap = false;
   runtime::kolibri::TapAt tap_at = runtime::kolibri::TapAt::LayerOut;   // the debug tap's point
-  uint32_t timeout_ms = 30000;   // runtime::PipelineOptions' bound on a step's fence wait
-  uint32_t prefill_timeout_ms = 120000;   // its bound on one prefill wait
+  uint32_t prefill_timeout_ms = 120000;   // runtime::PipelineOptions' bound on one prefill wait
 };
 
 struct Rig {
-  std::unique_ptr<l0::Context> c0, c1;
-  std::vector<l0::Context*> ctx;
+  std::unique_ptr<l0::Context> c0;
   std::unique_ptr<runtime::kolibri::KolibriEngine> eng;
 };
 
@@ -45,29 +39,17 @@ inline std::string kolibri_snapshot(const std::string& arg) {
   }
 }
 
-// Contexts are opened once per process and reused (the caller keeps the Rig alive across engines).
-inline void open(Rig& r, uint32_t devices) {
-  if (!r.c0) r.c0 = std::make_unique<l0::Context>(0u);
-  if (devices == 2 && !r.c1) r.c1 = std::make_unique<l0::Context>(*r.c0, 1u);
-  r.ctx = {r.c0.get()};
-  if (devices == 2) r.ctx.push_back(r.c1.get());
-}
-
+// The context is opened once per process and reused (the caller keeps the Rig alive across engines).
 inline void build(Rig& r, const std::string& snap, const Options& o) {
   r.eng.reset();
-  open(r, o.devices);
-  const model::Kolibri1Desc d = loader::kolibri1_checkpoint_desc(snap, o.layers);
-  model::KolPlacement p = model::KolPlacement::one(d);
-  if (o.devices == 2)
-    p = model::KolPlacement::two(d, o.split ? o.split : runtime::kolibri::pp_split(d, o.max_len, o.int8_head).split);
-  loader::KolLoadedModel m = loader::load_kolibri1(r.ctx, snap, o.max_len, p,
+  if (!r.c0) r.c0 = std::make_unique<l0::Context>(0u);
+  loader::KolLoadedModel m = loader::load_kolibri1(*r.c0, snap, o.max_len,
                                                    o.int8_head ? loader::LmHeadForm::Int8 : loader::LmHeadForm::Checkpoint,
                                                    o.layers);
   runtime::PipelineOptions po;
-  po.timeout_ms = o.timeout_ms;
   po.prefill_timeout_ms = o.prefill_timeout_ms;
   r.eng = std::make_unique<runtime::kolibri::KolibriEngine>(
-      r.ctx, std::move(m), o.max_len, runtime::kolibri::DebugTap{o.debug_tap, o.tap_at}, po);
+      *r.c0, std::move(m), o.max_len, runtime::kolibri::DebugTap{o.debug_tap, o.tap_at}, po);
 }
 
 // The ids of a whitespace-separated file, each < vocab.
