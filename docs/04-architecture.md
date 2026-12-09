@@ -496,13 +496,14 @@ for bit the card's) and is not part of it.
 At start the tier reads the headers of its namespace (not the payloads) and rebuilds the tree: every file becomes an
 entry with no RAM behind it, hung under its parent by id; a file with no parent, a header that fails its checks or a
 size that is not the file's is deleted. An entry the RAM evicts, because its file is complete, stays in the tree the
-same way. `plan()` takes the deepest snapshot whose ids are a prefix of the prompt as before; if the entries its
-restore needs are not in RAM it reads them in, in order, through the same allocator a store uses (so into the locked
-pieces, evicting the entries used least), checks each file's ids, sizes and payload checksum, and holds each until
-the restore has read it. A file that is gone or fails a check is deleted, the entries that hung under it go with it,
-and the plan takes the next best snapshot; a restore needing more than the RAM tier can hold falls back the same way, to
-a shorter one or to a cold prompt. The reads are on the request path; the log line `prefix: read N entries (X MB) back
-from disk in Y ms` follows the `prefix:` line of such a request.
+same way. `plan()` takes the deepest snapshot whose ids are a prefix of the prompt as before; if the entries its restore
+needs are not in RAM it reads them in, in order, through the same allocator a store uses (so into the locked pieces,
+evicting the entries used least), checks each file's ids, sizes and payload checksum, and holds each until the restore
+has read it. A file that is gone or fails a check is deleted, the entries that hung under it go with it, and the plan
+takes the next best snapshot; a restore needing more than the RAM tier can hold falls back the same way, to a shorter
+one or to a cold prompt. The reads are on the request path; the log line `prefix: read N entries (X MB) back from disk
+in Y ms` follows the `prefix:` line of such a request. With several requests they run on the scheduler's thread as the
+request is admitted (`PrefixSlots::begin`), so the requests already running pause for the read.
 
 A second thread keeps the whole `DIR` under the cap (`--prefix-cache-disk-gb`; `auto` is half of what the filesystem can
 give it, at most 64 GiB): when it is over, it deletes the files with the oldest modification time, from every namespace

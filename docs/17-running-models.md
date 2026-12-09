@@ -184,6 +184,10 @@ line. Without the flag nothing changes: no thread, no file, no check.
   at the start or when it is first read, and costs one earlier restore point. The write is to a temporary name, synced
   and renamed, so killing the server leaves no half file. Stop the server with `SIGTERM` to let it finish the writes it
   has queued: at most what the RAM tier holds, several GB right after a long prompt.
+- **Several requests.** With `--max-num-seqs` above 1 (and under `replica`) a request that is restored from disk reads
+  its entries on the scheduler's thread as it is admitted, so the requests already running pause for that read: 0.61 s
+  for the 35 entries (1.54 GB) a 70,925-id prompt read back from an NVMe drive. A restore from RAM reads nothing from
+  the disk and pauses nothing.
 - **Not blocking.** A store never waits for the disk. When the writer is behind or the disk is full the entry stays in RAM
   only and the log says so once; the next store that passes over the entry offers it again. An entry is not written when
   it would leave the filesystem under 64 MB free (until the pruner or you free some space).
