@@ -2408,7 +2408,6 @@ int run(int argc, char** argv) {
     if (const std::string why = server::disk_dir_problem(f.prefix_cache_disk); !why.empty()) throw std::runtime_error(why);
     std::string dir = std::filesystem::absolute(f.prefix_cache_disk).lexically_normal().string();
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
-    if (const std::string why = server::disk_dir_lock(dir); !why.empty()) throw std::runtime_error(why);
     const uint64_t free_bytes = server::disk_free_bytes(dir), held = server::disk_held_bytes(dir);
     uint64_t cap = 0;
     if (f.prefix_cache_disk_gb == "auto") {
@@ -2431,6 +2430,8 @@ int run(int argc, char** argv) {
         std::print(stderr, "warning: --prefix-cache-disk-gb {:d} is more than {} can hold ({:.0f} GB free and in use by entries); "
                            "writes stop when it is full\n", gb, dir.c_str(), double(free_bytes + held) / 1e9);
     }
+    // The lock last, once the cap is valid: a refused flag says so whoever holds the directory.
+    if (const std::string why = server::disk_dir_lock(dir); !why.empty()) throw std::runtime_error(why);
     options.prefix_disk.dir = dir;
     options.prefix_disk.cap_bytes = size_t(cap);
     // The checkpoint as resolved (an HF repo id becomes its snapshot, whose path names the revision), its files (a
