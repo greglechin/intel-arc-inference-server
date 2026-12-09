@@ -325,11 +325,14 @@ void test_disk_restart(bool late_kv) {
   conv.push_back(msg("user", "second question"));
   Fixture off{0};
   const auto expected = off.chat(conv, 7);
-  Fixture second(size_t(1) << 20, true, dir);
-  const auto r2 = second.chat(conv, 7);
+  Fixture::Reply r2;
+  {
+    Fixture second(size_t(1) << 20, true, dir);
+    r2 = second.chat(conv, 7);
+    CHECK_EQ(second.engine.state_loads, size_t(1));
+  }   // its writer finishes before the directory goes
   CHECK(r2.content == expected.content && r2.out_ids == expected.out_ids);
   CHECK_EQ(r2.cached, uint32_t(r1.prompt_ids.size() + 9));
-  CHECK_EQ(second.engine.state_loads, size_t(1));
   std::filesystem::remove_all(dir);
   std::printf("disk restart%s: a new server over the directory restores turn 2 at %u ids from disk, the reply a "
               "cache-off server's\n", late_kv ? " (KV copies landing as the prefill returns)" : "", r2.cached);

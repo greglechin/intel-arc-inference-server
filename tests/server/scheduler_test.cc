@@ -649,20 +649,22 @@ void test_disk_restart() {
     drain(s);
     same_as_alone("disk, first run", a, oa);
   }   // the writer finishes before the cache's memory goes back
-  MockBatchEngine eng(1);
-  server::PrefixSlots cache(eng, 1 << 20, alloc, &disk);
-  CHECK(cache.cache().disk_entries() > 0);
-  CHECK_EQ(cache.cache().entries(), size_t(0));
-  Scheduler s(eng, opts(), &cache);
-  Out od;
-  CHECK(s.submit(make(d, od, eng)) != nullptr);
-  drain(s);
-  same_as_alone("disk, restored after a restart", d, od);
-  CHECK_EQ(cache.last_kind(0), server::PrefixCache::Plan::Restore);
-  CHECK(od.fin.cached_tokens > 0);
-  std::printf("disk tier: the next turn restored from disk after a restart, cached %u of %zu\n", od.fin.cached_tokens,
-              d.prompt.size());
-  s.stop();
+  {
+    MockBatchEngine eng(1);
+    server::PrefixSlots cache(eng, 1 << 20, alloc, &disk);
+    CHECK(cache.cache().disk_entries() > 0);
+    CHECK_EQ(cache.cache().entries(), size_t(0));
+    Scheduler s(eng, opts(), &cache);
+    Out od;
+    CHECK(s.submit(make(d, od, eng)) != nullptr);
+    drain(s);
+    same_as_alone("disk, restored after a restart", d, od);
+    CHECK_EQ(cache.last_kind(0), server::PrefixCache::Plan::Restore);
+    CHECK(od.fin.cached_tokens > 0);
+    std::printf("disk tier: the next turn restored from disk after a restart, cached %u of %zu\n", od.fin.cached_tokens,
+                d.prompt.size());
+    s.stop();
+  }   // the writer finishes before the directory goes
   std::filesystem::remove_all(dir);
 }
 

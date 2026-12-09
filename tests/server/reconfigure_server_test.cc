@@ -437,17 +437,19 @@ void disk_cap() {
   o.prefix_disk.cap_bytes = size_t(4) << 30;
   o.prefix_disk.model = "mock";
   o.reconfigure = cli::reconfigure<Flags>(in, o);
-  server::Server s({tok, tmpl, first}, o, &eng);
-  CHECK(s.start());
-  const json j = reconfigure(s, R"({"prefix-cache-disk-gb": 2})");
-  CHECK_EQ(j.at("applied").size(), size_t(1));
-  CHECK(j.at("applied")[0] == (json{{"setting", "prefix-cache-disk-gb"}, {"from", "4"}, {"to", "2"}}));
-  const json back = reconfigure(s, R"({"prefix-cache-disk-gb": "auto"})");
-  CHECK(back.at("applied")[0] == (json{{"setting", "prefix-cache-disk-gb"}, {"from", "2"}, {"to", "4"}}));
-  const json bad = reconfigure(s, R"({"prefix-cache-disk-gb": 0})");
-  CHECK(bad.at("applied").empty());
-  CHECK(bad.at("refused")[0].at("reason") == "expects auto or a whole number of GiB above 0, as on the command line");
-  s.stop();
+  {
+    server::Server s({tok, tmpl, first}, o, &eng);
+    CHECK(s.start());
+    const json j = reconfigure(s, R"({"prefix-cache-disk-gb": 2})");
+    CHECK_EQ(j.at("applied").size(), size_t(1));
+    CHECK(j.at("applied")[0] == (json{{"setting", "prefix-cache-disk-gb"}, {"from", "4"}, {"to", "2"}}));
+    const json back = reconfigure(s, R"({"prefix-cache-disk-gb": "auto"})");
+    CHECK(back.at("applied")[0] == (json{{"setting", "prefix-cache-disk-gb"}, {"from", "2"}, {"to", "4"}}));
+    const json bad = reconfigure(s, R"({"prefix-cache-disk-gb": 0})");
+    CHECK(bad.at("applied").empty());
+    CHECK(bad.at("refused")[0].at("reason") == "expects auto or a whole number of GiB above 0, as on the command line");
+    s.stop();
+  }   // its writer and pruner finish before the directory goes
   std::filesystem::remove_all(dir);
   server::Options without = base();
   without.mtp_auto = true;
@@ -476,8 +478,10 @@ void disk_gone() {
   const char* tmp = std::getenv("TMPDIR");
   std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/reconfigure_gone.XXXXXX";
   CHECK(::mkdtemp(dir.data()) != nullptr);
+  // The live server's writer may be renaming a file into the directory meanwhile: delete until it is gone.
   const auto gone = [&dir] {
-    std::filesystem::remove_all(dir);
+    std::error_code renamed;
+    while (std::filesystem::exists(dir)) std::filesystem::remove_all(dir, renamed);
     std::ofstream(dir) << "not a directory";
   };
   server::Options o = base();
@@ -506,15 +510,17 @@ void disk_gone() {
   cli::InPlace in;
   in.set_proposer = [](uint32_t, bool) {};
   o.reconfigure = cli::reconfigure<Flags>(in, o);
-  server::Server s({tok, tmpl, one}, o, &eng);
-  CHECK(s.start());
-  const std::string first = complete(s);
-  gone();
-  const json j = reconfigure(s, R"({"prefix-cache-disk-gb": 2})");
-  CHECK_EQ(j.at("applied").size(), size_t(1));
-  CHECK(j.at("warning").get<std::string>().starts_with(warning));
-  CHECK(complete(s) == first);
-  s.stop();
+  {
+    server::Server s({tok, tmpl, one}, o, &eng);
+    CHECK(s.start());
+    const std::string first = complete(s);
+    gone();
+    const json j = reconfigure(s, R"({"prefix-cache-disk-gb": 2})");
+    CHECK_EQ(j.at("applied").size(), size_t(1));
+    CHECK(j.at("warning").get<std::string>().starts_with(warning));
+    CHECK(complete(s) == first);
+    s.stop();
+  }
   std::filesystem::remove_all(dir);
   std::printf("disk gone: a reset and a reconfigure keep the prefix cache in RAM, say so, and serve the next "
               "request\n");
