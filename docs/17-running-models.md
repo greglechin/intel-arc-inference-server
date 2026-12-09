@@ -173,7 +173,8 @@ line. Without the flag nothing changes: no thread, no file, no check.
   it the space you can spare; `auto` takes half of the filesystem's free space at the start. The RAM tier sets how much
   of a session comes back at once: size `--prefix-cache-gb` for the longest session you want restored whole.
 - **What survives a restart.** Every entry whose file was complete, as long as the model (the snapshot path, so the
-  revision), `--kv-cache`, the drafter, `--prefill-backend`, whether the server runs tensor parallel (`tp`, or
+  revision, and its files' names, sizes and modification times, so weights exported again into the same directory are
+  another model), `--kv-cache`, the drafter, `--prefill-backend`, whether the server runs tensor parallel (`tp`, or
   `replica-tp`'s pairs; `pp`, `replica` and `replica-pp` share one card's files) and the build (the executable and every
   compiled kernel, byte for byte) are the ones that wrote it. A server started with another of them reads and writes
   another subdirectory of `DIR` and never uses these files, so neither an upgrade nor a settings change needs a cleanup:

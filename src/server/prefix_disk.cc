@@ -201,6 +201,20 @@ uint64_t disk_build_hash(const std::string& kernel_dir) {
   return build;
 }
 
+uint64_t disk_snapshot_hash(const std::string& snapshot) {
+  std::vector<std::string> files;
+  for (const auto& e : fs::directory_iterator(snapshot)) {
+    struct stat st{};
+    if (::stat(e.path().c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;   // follows the hub's blob links
+    files.push_back(std::format("{} {:d} {:d}.{:09d}", e.path().filename().string(), st.st_size, st.st_mtim.tv_sec,
+                                st.st_mtim.tv_nsec));
+  }
+  std::ranges::sort(files);
+  uint64_t h = 0;
+  for (const std::string& f : files) h = disk_checksum(f.data(), f.size(), h);
+  return h;
+}
+
 uint64_t auto_disk_cap(uint64_t free_bytes, uint64_t held_bytes) {
   const uint64_t half = (free_bytes + held_bytes) / 2;
   return half < (uint64_t(1) << 30) ? 0 : half;

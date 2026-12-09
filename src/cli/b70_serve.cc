@@ -2430,9 +2430,12 @@ int run(int argc, char** argv) {
     }
     options.prefix_disk.dir = dir;
     options.prefix_disk.cap_bytes = size_t(cap);
-    // The checkpoint as resolved (an HF repo id becomes its snapshot, whose path names the revision) and what else
-    // changes the numbers an entry holds.
-    options.prefix_disk.model = std::filesystem::weakly_canonical(loader::resolve_snapshot(path)).string();
+    // The checkpoint as resolved (an HF repo id becomes its snapshot, whose path names the revision), its files (a
+    // local directory keeps its path when weights are exported into it again) and what else changes the numbers an
+    // entry holds.
+    const std::string snapshot = loader::resolve_snapshot(path);
+    options.prefix_disk.model = std::filesystem::weakly_canonical(snapshot).string();
+    options.prefix_disk.model += std::format(" files {:016x}", server::disk_snapshot_hash(snapshot));
     if (f.prefill_backend.given) options.prefix_disk.model += " prefill-backend " + f.prefill_backend.value;
     if (f.layers.given) options.prefix_disk.model += " layers " + f.layers.value;
     // The build: another build may compute other numbers for the same ids, so its entries go to a namespace of their

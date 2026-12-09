@@ -718,6 +718,21 @@ void test_dir_lock() {
   CHECK(server::disk_dir_lock(t.path).find("another server uses") != std::string::npos);
 }
 
+// A checkpoint's files key the namespace: the same directory gives the same hash, and a weights file written into it
+// again (the same size, a later modification time) gives another.
+void test_snapshot_hash() {
+  TempDir t;
+  std::ofstream(t.path + "/config.json") << "{}";
+  const fs::path weights = fs::path(t.path) / "model.safetensors";
+  std::ofstream(weights) << "weights";
+  const uint64_t h = server::disk_snapshot_hash(t.path);
+  CHECK_EQ(server::disk_snapshot_hash(t.path), h);
+  std::ofstream(weights) << "WEIGHTS";
+  fs::last_write_time(weights, fs::last_write_time(weights) + std::chrono::seconds(10));
+  CHECK(server::disk_snapshot_hash(t.path) != h);
+  std::printf("snapshot hash: the same files the same, a weights file written again another OK\n");
+}
+
 int main() {
   test_restart();
   test_evict_and_promote();
@@ -733,6 +748,7 @@ int main() {
   test_forget_and_temporaries();
   test_prune_and_read();
   test_dir_lock();
+  test_snapshot_hash();
   std::printf("prefix_disk_test OK\n");
   return 0;
 }
