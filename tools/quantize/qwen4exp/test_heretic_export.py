@@ -619,7 +619,24 @@ def test_routed_experts():
         info = prov["routed_experts"]
         assert info["official"] == w["experts"] and info["compared"] == "in full" and info["stacks"] == 4
         assert info["stacks_read_in_full"] == sorted(x + s for x in (X0, XM) for s in (".down_proj", ".gate_up_proj"))
-        print("  edit kept", {r["name"].split("experts.")[1]: round(r["edit_kept"], 4) for r in prov["tensors_routed"]})
+        recs = prov["tensors_routed"]
+        assert set(info["stack_kept"]) == {X0 + ".down_proj", X0 + ".gate_up_proj"}
+        down = [r for r in recs if r["name"].endswith("down_proj")]
+        want = sum(r["edit_kept"] * r["edit_sq"] for r in down) / sum(r["edit_sq"] for r in down)
+        assert abs(info["stack_kept"][X0 + ".down_proj"]["kept"] - want) < 1e-9
+        assert info["kept_min_stack"] == min(k["kept"] for k in info["stack_kept"].values())
+        print("  edit kept", {r["name"].split("experts.")[1]: round(r["edit_kept"], 4) for r in recs})
+
+        # an expert under the floor does not end the run: its stack is counted and the switch decides
+        floor = HE.KEPT_MIN
+        HE.KEPT_MIN = 2.0
+        try:
+            run(w, "--official-experts", w["experts"], out=os.path.join(root, "out2"))
+        finally:
+            HE.KEPT_MIN = floor
+        info = json.load(open(os.path.join(root, "out2", "heretic_export.json")))["routed_experts"]
+        assert {n: k["under_floor"] for n, k in info["stack_kept"].items()} == \
+            {X0 + ".down_proj": 2, X0 + ".gate_up_proj": 1} and info["kept_min_stack"] < 2
     finally:
         shutil.rmtree(root)
 

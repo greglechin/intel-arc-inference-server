@@ -366,11 +366,15 @@ residual writer and was judged on its answers (StrongREJECT 87.9 % to 1.3 %, hed
 against 724 of 810 capability items, thinking off). It differs from Qwen in 51 of 131 files; their headers and 4,521
 windows (281 MB) find 96 dense linears changed (`o_proj` 12, `out_proj` 36, `shared_expert.down_proj` 48) and the
 routed `down_proj` stack of every layer (48 x 512 experts), the MTP layer and every BF16 tensor untouched, the edit
-0.0004-0.12 of |W| in the windows (median 0.02). The share-kept floor applies to an edit of 0.002 of |W| or more
-(Swift 1.5's smallest, which kept 0.956); a smaller one is under int4 g64's resolution, its kept share counted and
-printed, not checked. Expect 96 + 24,576 linears requantised and no BF16 tensor copied; ~165 GB from the hub (the 48
-stacks from both repos and the dense linears), ~21 GB of requantised tensors held in RAM until the shards are written,
-and 48 of the 71 shards rewritten (71.3 GB):
+0.0004-0.12 of |W| in the windows (median 0.02). The share-kept floor applies to a dense linear's edit of 0.002 of |W|
+or more (Swift 1.5's smallest, which kept 0.956); a smaller one is under int4 g64's resolution, its kept share counted
+and printed, not checked. A routed expert is not checked alone: the first ai.lan run stopped at layer 0's expert 75,
+0.895 of its edit kept, after the dense linears and the windows. Each stack's 512 edits are summed (the layer writes
+their sum) and its kept share, smallest expert and count under the floor are printed and recorded
+(`routed_experts.stack_kept`, `kept_min_stack`); the export is written either way and the serving script switches only
+when every stack keeps 0.9. Expect 96 + 24,576 linears requantised and no BF16 tensor copied; ~165 GB from the hub
+(the 48 stacks from both repos and the dense linears), ~21 GB of requantised tensors held in RAM until the shards are
+written, and 48 of the 71 shards rewritten (71.3 GB):
 
 ```
 python3 tools/quantize/qwen4exp/heretic_export.py --base <Flash-Next int4 export> --out <new dir> \

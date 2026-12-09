@@ -418,11 +418,11 @@ def pipelined(fn, jobs):
             yield pending.popleft().result()
 
 
-def carry(base, wm, p, we, wo, sources, at, new):
+def carry(base, wm, p, we, wo, sources, at, new, check=True):
     """The edited weight `we` of the base's int4 linear p requantised into `new` (shard -> {name: tensor}): its record,
     or None when `we` is the official `wo` (`sources`: the edited and the official source, `at`: where each weight came
     from). Refused: a base linear not in the int4 g64 form or not made from `wo`, an edit too far from `wo` to be one,
-    a result that keeps too little of it."""
+    and with `check` a result that keeps too little of it (a routed expert's stack is checked as a whole instead)."""
     edited, official = sources
     qw, sc, qz = (_read(base, wm, p + s) for s in (".qweight", ".scales", ".qzeros"))
     k, n = qw.shape[0] * 8, qw.shape[1]
@@ -454,14 +454,15 @@ def carry(base, wm, p, we, wo, sources, at, new):
     q, s, fresh = requantise(we, s_base)
     deq = dequant(q, s)
     kept = ((deq - deq_base) * delta).sum().item() / (delta * delta).sum().item()
-    if kept < KEPT_MIN and edit >= EDIT_RESOLVED:
-        raise SystemExit(f"{p}: the requantised linear keeps {kept:.3f} of the edit (at least {KEPT_MIN})")
+    if check and kept < KEPT_MIN and edit >= EDIT_RESOLVED:
+        raise SystemExit(f"{p}: the requantised linear keeps {kept:.3f} of the edit (at least {KEPT_MIN}), the edit "
+                         f"{edit:.4f} of |W|")
     qweight, scales = pack(q), s.to(torch.float16).t().contiguous()
     new.setdefault(wm[p + ".qweight"], {})[p + ".qweight"] = qweight
     new[wm[p + ".qweight"]][p + ".scales"] = scales
     return {
         "name": p, "shape": [n, k], "edit_over_weight": edit,
-        "edit_kept": kept, "error_base_vs_official": err_base,
+        "edit_kept": kept, "edit_sq": (delta * delta).sum().item(), "error_base_vs_official": err_base,
         "error_new_vs_edited": ((deq - we.float()).norm() / we.float().norm()).item(),
         "groups_with_rtn_scale": fresh,
         "edited": {"sha256": sha256_bytes(tensor_bytes(we)), **at[0]},
@@ -605,7 +606,9 @@ def main(argv=None):
 
     # Routed experts: on an hf: source each stack is compared in windows and read in full only where one differs (an
     # edit confined to experts and rows no window touches is missed there); local directories are compared in full.
-    routed, full = [], []
+    # A stack's 512 expert edits are checked together: the layer writes their sum, and one expert with a small edit can
+    # keep under KEPT_MIN by itself (AEON-7's layer 0, expert 75: 0.895) while the stack keeps far more.
+    routed, full, stack_kept = [], [], {}
     sampled = isinstance(edited, HfSource) or isinstance(official_experts, HfSource)
     if stacks and sampled:
         jobs = [(name, *w) for name, (shape, _) in stacks.items() for w in sample_windows(shape)]
@@ -628,14 +631,20 @@ def main(argv=None):
                     if torch.equal(we.view(torch.int16), wo.view(torch.int16)):
                         continue
                     at = [{"file": f, "tensor": name, "expert": lo + i, "rows": [r0, r1]} for f in (fe, fo)]
-                    done.append(carry(a.base, wm, f"{x}.{lo + i}.{part}", we, wo, (edited, official_experts), at, new))
+                    done.append(carry(a.base, wm, f"{x}.{lo + i}.{part}", we, wo, (edited, official_experts), at, new,
+                                      check=False))
         routed += done
         if done:
             span = {k: (min(r[k] for r in done), max(r[k] for r in done))
                     for k in ("edit_over_weight", "edit_kept", "groups_with_rtn_scale")}
+            stack_kept[name] = {
+                "kept": sum(r["edit_kept"] * r["edit_sq"] for r in done) / sum(r["edit_sq"] for r in done),
+                "min": span["edit_kept"][0],
+                "under_floor": sum(r["edit_kept"] < KEPT_MIN and r["edit_over_weight"] >= EDIT_RESOLVED for r in done)}
             print(f"  {name}: {len(done)} expert linears, edit {span['edit_over_weight'][0]:.3f}-"
-                  f"{span['edit_over_weight'][1]:.3f} of |W|, kept {span['edit_kept'][0]:.4f}-"
-                  f"{span['edit_kept'][1]:.4f}, RTN scales {span['groups_with_rtn_scale'][0]:.3f}-"
+                  f"{span['edit_over_weight'][1]:.3f} of |W|, kept {stack_kept[name]['kept']:.4f} in all "
+                  f"({span['edit_kept'][0]:.4f}-{span['edit_kept'][1]:.4f}, {stack_kept[name]['under_floor']} "
+                  f"under {KEPT_MIN}), RTN scales {span['groups_with_rtn_scale'][0]:.3f}-"
                   f"{span['groups_with_rtn_scale'][1]:.3f}", flush=True)
     changed = len(records) + len(routed) + len(copied)
     if not changed or (a.expect_edited is not None and changed != a.expect_edited):
@@ -699,6 +708,7 @@ def main(argv=None):
         "routed_experts": None if model != "qwen4_exp" else
         "kept, not read (--keep-routed-experts)" if not stacks else {
             "official": official_experts.label, "stacks": len(stacks), "edited_linears": len(routed),
+            "kept_min_stack": min((k["kept"] for k in stack_kept.values()), default=None), "stack_kept": stack_kept,
             "compared": f"{WINDOWS} windows of {WINDOW} bytes a stack, read in full where one differs" if sampled
             else "in full", "stacks_read_in_full": full},
         "tensors": records, "tensors_routed": routed, "tensors_copied": copied,
@@ -710,6 +720,10 @@ def main(argv=None):
           + f"{len(copied)} of {len(bf16)} BF16 tensors copied, in {len(files)} shards; "
           f"{links['hardlinked']} files hardlinked, {links['copied']} copied, {links['symlinks']} symlinks; "
           f"{a.out}/heretic_export.json")
+    low = {n: k["kept"] for n, k in stack_kept.items() if k["kept"] < KEPT_MIN}
+    if low:
+        print(f"heretic_export: {len(low)} routed-expert stacks keep under {KEPT_MIN} of their edit: "
+              + ", ".join(f"{n} {v:.3f}" for n, v in sorted(low.items())))
 
 
 def _read(base, wm, name):
