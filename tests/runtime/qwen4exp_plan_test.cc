@@ -1434,6 +1434,7 @@ int main(int argc, char** argv) {
     // (rq::less_vision, as section 17), at 65536 and the longest auto keeps an expert cache at: the plan builds and
     // fits with the tier; pp, tp and another model's shapes are refused naming the switch
     {
+      const loader::DraftFormat i8 = loader::DraftFormat::Int8;
       Qwen4ExpDesc bf = m;
       bf.idx_bf16 = true;
       CHECK_EQ(rq::idx_key_slot_bytes(m), size_t(72));
