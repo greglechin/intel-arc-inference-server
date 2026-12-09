@@ -684,8 +684,7 @@ bool PrefixCache::promote(Entry* e) {
              e->is_block ? "block" : "snapshot", e->end,
              r == PrefixDisk::Read::Missing ? "gone (pruned?)" : "damaged and was deleted");
   to_stub(e);
-  e->on_disk = false;
-  e->file.clear();
+  e->on_disk = false;                    // nothing to delete; mark_dead() takes its name out of by_file_
   mark_dead(e);
   return false;
 }
