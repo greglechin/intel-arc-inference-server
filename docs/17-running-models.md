@@ -173,14 +173,14 @@ line. Without the flag nothing changes: no thread, no file, no check.
   it the space you can spare; `auto` takes half of the filesystem's free space at the start. The RAM tier sets how much
   of a session comes back at once: size `--prefix-cache-gb` for the longest session you want restored whole.
 - **What survives a restart.** Every entry whose file was complete, as long as the model (the snapshot path, so the
-  revision), `--kv-cache`, the drafter, `--prefill-backend`, whether the server runs `--parallel tp` (`pp` and
-  `replica` share one card's files) and the build (the executable and every compiled kernel, byte for byte) are the
-  ones that wrote it. A server started with another of them reads and writes another
-  subdirectory of `DIR` and never uses these files, so neither an upgrade nor a settings change needs a cleanup: the
-  files no server reads any more age out under the cap. A file that is damaged, truncated
-  or not complete is deleted at the start or when it is first read, and costs one earlier restore point. The write is to
-  a temporary name, synced and renamed, so killing the server leaves no half file. Stop the server with `SIGTERM` to let
-  it finish the writes it has queued: at most what the RAM tier holds, several GB right after a long prompt.
+  revision), `--kv-cache`, the drafter, `--prefill-backend`, whether the server runs tensor parallel (`tp`, or
+  `replica-tp`'s pairs; `pp`, `replica` and `replica-pp` share one card's files) and the build (the executable and every
+  compiled kernel, byte for byte) are the ones that wrote it. A server started with another of them reads and writes
+  another subdirectory of `DIR` and never uses these files, so neither an upgrade nor a settings change needs a cleanup:
+  the files no server reads any more age out under the cap. A file that is damaged, truncated or not complete is deleted
+  at the start or when it is first read, and costs one earlier restore point. The write is to a temporary name, synced
+  and renamed, so killing the server leaves no half file. Stop the server with `SIGTERM` to let it finish the writes it
+  has queued: at most what the RAM tier holds, several GB right after a long prompt.
 - **Not blocking.** A store never waits for the disk. When the writer is behind or the disk is full the entry stays in RAM
   only and the log says so once; the next store that passes over the entry offers it again. An entry is not written when
   it would leave the filesystem under 64 MB free (until the pruner or you free some space).

@@ -465,9 +465,10 @@ std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix
   return prefix_alloc;
 }
 
-// --parallel tp as resolved (Flash-Next's auto may pick it): every layer's sums are split over the two cards, so tp
-// computes other numbers for the same ids than one card while its entries keep one card's layout - the disk tier
-// keys them apart. pp and replica run each layer whole on one card, bit for bit one card's, and share its entries.
+// --parallel tp or replica-tp as resolved (auto may pick either): every layer's sums are split over a pair of cards, so
+// tp computes other numbers for the same ids than one card while its entries keep one card's layout - the disk tier
+// keys them apart. pp, replica and replica-pp run each layer whole on one card, bit for bit one card's, and share its
+// entries.
 // --host-experts is not keyed: the CPU route is bit for bit the card's (cpu/expert_q4.h), whichever way auto splits.
 void disk_namespace_tp(server::Options& options) {
   if (!options.prefix_disk.dir.empty()) options.prefix_disk.model += " parallel tp";
@@ -936,6 +937,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     return listen_until_stopped(server, options);
   };
   if (pairs) {   // two tp pairs behind the replica engine: each pair its own engine over the one checkpoint
+    disk_namespace_tp(options);
     std::vector<std::unique_ptr<l0::Context>> views;
     std::vector<std::array<l0::Context*, 2>> ctx;
     size_t capacity = d0.memory_bytes();
@@ -1233,6 +1235,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
   da.pp_given = !Tp;
   da.cards = 2;
   da.seqs = cli::per_pair_requests(da.seqs, pairs);
+  if constexpr (Tp) disk_namespace_tp(options);
   l0::Context root(hw.pairs[0][0]);
   std::vector<std::unique_ptr<l0::Context>> views;
   std::vector<std::vector<l0::Context*>> ctx;
@@ -2097,6 +2100,7 @@ int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
 // Level Zero context, so the prefix cache's pinned host store is device-visible to every card.
 int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, server::Options options,
                    TokAdapter& tokenizer, TemplateAdapter& chat_template) {
+  disk_namespace_tp(options);
   l0::Context root(pairs[0][0]);
   std::vector<std::unique_ptr<l0::Context>> views;   // the pairs' second and later cards
   std::vector<std::array<l0::Context*, 2>> ctx;
