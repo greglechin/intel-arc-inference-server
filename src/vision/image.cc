@@ -26,6 +26,8 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
 
+#include <webp/decode.h>
+
 namespace vision {
 namespace {
 
@@ -57,7 +59,7 @@ int base64_value(char c) {
 
 // ---------------------------------------------------------------- container sniffing
 
-enum class Format { Png, Jpeg, Gif, Bmp };
+enum class Format { Png, Jpeg, Gif, Bmp, Webp };
 
 bool starts_with(std::span<const uint8_t> b, std::string_view magic) {
   return b.size() >= magic.size() && std::memcmp(b.data(), magic.data(), magic.size()) == 0;
@@ -69,9 +71,9 @@ Format sniff(std::span<const uint8_t> b) {
   if (starts_with(b, "\xff\xd8\xff")) return Format::Jpeg;
   if (starts_with(b, "GIF87a") || starts_with(b, "GIF89a")) return Format::Gif;
   if (starts_with(b, "BM")) return Format::Bmp;
+  if (b.size() >= 12 && starts_with(b, "RIFF") && std::memcmp(b.data() + 8, "WEBP", 4) == 0) return Format::Webp;
   const char* name = "an unrecognised format";
-  if (b.size() >= 12 && starts_with(b, "RIFF") && std::memcmp(b.data() + 8, "WEBP", 4) == 0) name = "WebP";
-  else if (starts_with(b, std::string_view("II*\0", 4)) || starts_with(b, std::string_view("MM\0*", 4))) name = "TIFF";
+  if (starts_with(b, std::string_view("II*\0", 4)) || starts_with(b, std::string_view("MM\0*", 4))) name = "TIFF";
   else if (b.size() >= 12 && std::memcmp(b.data() + 4, "ftyp", 4) == 0) name = "AVIF/HEIC";
   else if (starts_with(b, "8BPS")) name = "PSD";
   else if (starts_with(b, "%PDF")) name = "PDF";
@@ -82,19 +84,24 @@ Format sniff(std::span<const uint8_t> b) {
 
 // A file cannot hold more pixels per byte than its format's densest coding: deflate's 1032:1 on a 1-bit pixel for PNG,
 // 64 pixels per bit of Huffman code for JPEG, one LZW code of 12 bits per 4094 pixels for GIF, uncompressed BMP. A
-// header that claims more is refused before the decoder allocates the picture it describes.
+// header that claims more is refused before the decoder allocates the picture it describes. WebP has no such bound (a
+// lossless prefix code of one symbol takes no bits), so only the megapixel limit applies to it.
 uint64_t max_pixels_per_byte(Format f) {
   switch (f) {
     case Format::Png: return 8256;
     case Format::Jpeg: return 512;
     case Format::Gif: return 2730;
     case Format::Bmp: return 8;
+    case Format::Webp: return max_decoded_pixels;
   }
   return 0;
 }
 
 uint32_t be16(const uint8_t* p) { return uint32_t(p[0]) << 8 | p[1]; }
 uint32_t be32(const uint8_t* p) { return be16(p) << 16 | be16(p + 2); }
+uint32_t le32(const uint8_t* p) {
+  return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
 
 // The orientation in a TIFF stream (EXIF's body): IFD0's tag 0x0112, 0 when absent or unreadable.
 int tiff_orientation(const uint8_t* p, size_t n) {
@@ -127,7 +134,8 @@ void each_png_chunk(std::span<const uint8_t> b, Fn fn) {
   }
 }
 
-// What PIL's getexif() finds: the first APP1 "Exif" segment of a JPEG, the eXIf chunk of a PNG.
+// What PIL's getexif() finds: the first APP1 "Exif" segment of a JPEG, the eXIf chunk of a PNG, the EXIF chunk of a
+// WebP (whose "Exif\0\0" prefix, when a writer keeps it, PIL skips).
 int exif_orientation(Format f, std::span<const uint8_t> b) {
   if (f == Format::Jpeg) {
     for (size_t o = 2; o + 4 <= b.size() && b[o] == 0xff;) {
@@ -147,6 +155,16 @@ int exif_orientation(Format f, std::span<const uint8_t> b) {
       return type != "eXIf";
     });
     return orientation;
+  } else if (f == Format::Webp) {
+    for (size_t o = 12; o + 8 <= b.size();) {
+      const size_t len = le32(&b[o + 4]);
+      if (len > b.size() - o - 8) break;
+      if (std::memcmp(&b[o], "EXIF", 4) == 0) {
+        const size_t skip = len >= 6 && std::memcmp(&b[o + 8], "Exif\0\0", 6) == 0 ? 6 : 0;
+        return tiff_orientation(&b[o + 8 + skip], len - skip);
+      }
+      o += 8 + len + (len & 1);
+    }
   }
   return 0;
 }
@@ -315,7 +333,7 @@ std::vector<uint8_t> decode_data_url(std::string_view url) {
 
 Picture decode_picture(std::span<const uint8_t> bytes) {
   const Format format = sniff(bytes);
-  static const char* const names[] = {"PNG", "JPEG", "GIF", "BMP"};
+  static const char* const names[] = {"PNG", "JPEG", "GIF", "BMP", "WebP"};
   const std::string name = names[int(format)];
   if (bytes.size() > size_t(std::numeric_limits<int>::max()))
     refuse(name + " image is larger than 2 GiB");
@@ -325,7 +343,14 @@ Picture decode_picture(std::span<const uint8_t> bytes) {
            std::to_string(max_decoded_pixels / 1'000'000) + " megapixels: send a smaller image");
   };
   int w = 0, h = 0, comp = 0;
-  if (!stbi_info_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp)) {
+  if (format == Format::Webp) {
+    WebPBitstreamFeatures features;
+    if (WebPGetFeatures(bytes.data(), bytes.size(), &features) != VP8_STATUS_OK)
+      refuse("WebP image cannot be decoded: its header is truncated or corrupt");
+    if (features.has_animation) refuse("WebP image is animated, which this server cannot decode: send a still image");
+    w = features.width;
+    h = features.height;
+  } else if (!stbi_info_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp)) {
     // stb refuses a PNG whose decoded buffer would pass 1 GiB without saying that it is the size
     if (format == Format::Png && bytes.size() >= 24 && uint64_t(be32(&bytes[16])) * be32(&bytes[20]) > max_decoded_pixels)
       too_big(be32(&bytes[16]), be32(&bytes[20]));
@@ -350,12 +375,18 @@ Picture decode_picture(std::span<const uint8_t> bytes) {
   im.width = uint32_t(w);
   im.height = uint32_t(h);
   im.rgb.resize(pixels * 3);
-  // Every 16-bit PNG keeps its high byte, as stb's 8-bit load does. PIL does the same for colour, but opens 16-bit gray
-  // as I;16, whose conversion to RGB clips at 255: a picture of any brightness would reach the model white.
-  std::unique_ptr<stbi_uc, StbiFree> px(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, 3));
-  if (!px) refuse(name + " image cannot be decoded: " + stbi_failure_reason());
-  if (uint32_t(w) != im.width || uint32_t(h) != im.height) refuse(name + " image changed size while decoding");
-  std::memcpy(im.rgb.data(), px.get(), im.rgb.size());
+  // libwebp is the decoder PIL uses, with the same defaults; RGB output drops alpha as convert("RGB") does.
+  if (format == Format::Webp) {
+    if (!WebPDecodeRGBInto(bytes.data(), bytes.size(), im.rgb.data(), im.rgb.size(), 3 * w))
+      refuse("WebP image cannot be decoded: it is truncated or corrupt");
+  } else {
+    // Every 16-bit PNG keeps its high byte, as stb's 8-bit load does. PIL does the same for colour, but opens 16-bit
+    // gray as I;16, whose conversion to RGB clips at 255: a picture of any brightness would reach the model white.
+    std::unique_ptr<stbi_uc, StbiFree> px(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, 3));
+    if (!px) refuse(name + " image cannot be decoded: " + stbi_failure_reason());
+    if (uint32_t(w) != im.width || uint32_t(h) != im.height) refuse(name + " image changed size while decoding");
+    std::memcpy(im.rgb.data(), px.get(), im.rgb.size());
+  }
   const auto key = transparency_key(format, bytes);
   // stb leaves a GIF's transparent pixels black; PIL gives them the palette colour of the transparent index, i.e. the key.
   if (key && format == Format::Gif) {

@@ -17,7 +17,8 @@ on the way to RGB (a white page), keeps each sample's high byte, as PIL does for
                      and the limits, plus random sizes: `height width factor min max -> height width`, or `-> error`
   cases.json         one entry per image: the input file (PNG in every colour type and bit depth PIL reads, interlaced,
                      with tRNS, with an eXIf orientation; JPEG as 4:4:4 / 4:2:2 / 4:2:0, gray, progressive, CMYK and
-                     with each EXIF orientation; GIF; BMP), the processor config it ran under (the real one, or small
+                     with each EXIF orientation; WebP lossy and lossless, with alpha and with an EXIF orientation; GIF;
+                     BMP), the processor config it ran under (the real one, or small
                      pixel limits so the arrays stay small), image_grid_thw, the sha256 of the float32 pixel_values and of
                      their bf16 rounding (what the model's `pixel_values.type(bfloat16)` gives), the image digest the
                      engine keys its prefix cache with, and the sha256 of the decoded RGB bytes
@@ -25,6 +26,7 @@ on the way to RGB (a white page), keeps each sample's high byte, as PIL does for
                      patches), or <name>.rows: every 16th patch and the last, listed in cases.json
   <name>.rgb         the decoded RGB bytes (JPEG, where the engine's decode differs from libjpeg-turbo's by a few levels
                      and the test compares within a stated tolerance)
+  webp_animated.webp two frames, which the engine refuses (not a case)
 """
 import base64
 import hashlib
@@ -187,6 +189,22 @@ def exif_bytes(orientation):
     return ex
 
 
+def webp(im, **kw):
+    b = io.BytesIO()
+    im.save(b, "WEBP", **kw)
+    return b.getvalue()
+
+
+def exif_prefixed(data):
+    """The WebP with its EXIF chunk's body behind the "Exif\\0\\0" prefix some writers keep (PIL's writer drops it)."""
+    o = data.index(b"EXIF")
+    n = struct.unpack("<I", data[o + 4:o + 8])[0]
+    body = b"Exif\x00\x00" + data[o + 8:o + 8 + n]
+    chunk = b"EXIF" + struct.pack("<I", len(body)) + body + b"\x00" * (len(body) & 1)
+    out = data[:o] + chunk + data[o + 8 + n + (n & 1):]
+    return out[:4] + struct.pack("<I", len(out) - 8) + out[8:]
+
+
 # (name, format, bytes, config key, jpeg flag). The default config is the checkpoint's; "small" keeps the arrays
 # small: SMALL is 1024..4096 pixels (4 to 16 patches), TINY up to 8 patches, MICRO exactly 32 x 32 (4 patches).
 SMALL = {"min_pixels": 1024, "max_pixels": 4096}
@@ -269,6 +287,16 @@ add("jpeg_cmyk", "jpeg", jpeg(s.convert("CMYK"), quality=85), MICRO)
 add("jpeg_optimized_q30", "jpeg", jpeg(s, quality=30, optimize=True), MICRO)
 for o in range(1, 9):
     add(f"jpeg_exif_orientation_{o}", "jpeg", jpeg(scene(64, 32, 42), quality=92, exif=exif_bytes(o).tobytes()), TINY)
+# WebP: lossy (odd sizes reach the chroma upsampler's last row and column), lossless, each with an alpha channel that
+# convert("RGB") drops (lossless keeps the colour under transparent pixels: exact), and EXIF orientations
+add("webp_lossy", "webp", webp(s, quality=80), SMALL)
+add("webp_lossy_77x45", "webp", webp(scene(77, 45, 43), quality=90), MICRO)
+add("webp_lossy_alpha", "webp", webp(Image.fromarray(alpha, "RGBA"), quality=80), MICRO)
+add("webp_lossless", "webp", webp(s, lossless=True), SMALL)
+add("webp_lossless_alpha", "webp", webp(Image.fromarray(alpha, "RGBA"), lossless=True, exact=True), MICRO)
+add("webp_exif_orientation_6", "webp", webp(scene(64, 32, 44), quality=90, exif=exif_bytes(6)), TINY)
+add("webp_exif_prefixed_orientation_8", "webp",
+    exif_prefixed(webp(scene(64, 32, 45), quality=90, exif=exif_bytes(8))), TINY)
 b = io.BytesIO(); s.save(b, "GIF"); add("gif", "gif", b.getvalue(), MICRO)
 q = s.quantize(16)
 b = io.BytesIO(); q.save(b, "GIF", transparency=3); add("gif_transparent_index", "gif", b.getvalue(), MICRO)
@@ -300,7 +328,7 @@ def digest(grid, bf16_bytes):
     return sha(struct.pack("<3I", *grid) + b"".join(chunks))
 
 
-EXT = {"png": "png", "jpeg": "jpg", "gif": "gif", "bmp": "bmp"}
+EXT = {"png": "png", "jpeg": "jpg", "gif": "gif", "bmp": "bmp", "webp": "webp"}
 out_cases = []
 for name, fmt, data, config in cases:
     with open(os.path.join(OUT, f"{name}.{EXT[fmt]}"), "wb") as f:
@@ -343,6 +371,11 @@ for name, fmt, data, config in cases:
             f.write(rgb_bytes)
         entry["rgb_file"] = f"{name}.rgb"
     out_cases.append(entry)
+
+frames = [scene(48, 32, 46), scene(48, 32, 47)]
+b = io.BytesIO(); frames[0].save(b, "WEBP", save_all=True, append_images=frames[1:], duration=100)
+with open(os.path.join(OUT, "webp_animated.webp"), "wb") as f:
+    f.write(b.getvalue())
 
 with open(os.path.join(OUT, "cases.json"), "w") as f:
     json.dump({"transformers": transformers.__version__, "torch": torch.__version__, "pillow": PIL.__version__,

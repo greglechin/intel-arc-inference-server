@@ -278,7 +278,7 @@ void fixture_cases(Tally& t) {
     CHECK(im.rgb.size() == size_t(im.width) * im.height * 3);
 
     if (!is_jpeg) {
-      // PNG, GIF and BMP decode to PIL's bytes exactly
+      // PNG, WebP, GIF and BMP decode to PIL's bytes exactly
       if (sha_hex(im.rgb.data(), im.rgb.size()) != entry.at("rgb_sha256").str()) {
         std::fprintf(stderr, "%s: decoded RGB differs from PIL's\n", name.c_str());
         std::exit(1);
@@ -368,20 +368,26 @@ void refusal_cases() {
   std::vector<uint8_t> jpeg = {0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0xff, 0xff, 0xff, 0xff, 1, 1, 0x11, 0, 0xff, 0xd9};
   expect_refusal([&] { vision::decode_image(jpeg); }, "megapixels");
 
-  // formats named in the refusal
+  // an animated WebP, and one whose header is cut short
+  expect_refusal([] { vision::decode_image(read_file("webp_animated.webp")); }, "animated");
   const auto webp = std::vector<uint8_t>{'R', 'I', 'F', 'F', 8, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '};
-  expect_refusal([&] { vision::decode_image(webp); }, "WebP");
-  expect_refusal([&] { vision::decode_image(webp); }, "PNG or JPEG");
+  expect_refusal([&] { vision::decode_image(webp); }, "WebP image cannot be decoded");
+
+  // formats named in the refusal
   expect_refusal([] { vision::decode_image(std::vector<uint8_t>{'I', 'I', '*', 0, 8, 0, 0, 0}); }, "TIFF");
+  expect_refusal([] { vision::decode_image(std::vector<uint8_t>{'I', 'I', '*', 0, 8, 0, 0, 0}); }, "PNG or JPEG");
   expect_refusal([] { vision::decode_image(std::vector<uint8_t>{0, 0, 0, 0x20, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f'}); }, "AVIF");
   expect_refusal([] { vision::decode_image(std::vector<uint8_t>{'h', 'e', 'l', 'l', 'o'}); }, "unrecognised");
   expect_refusal([] { vision::decode_image(std::vector<uint8_t>{}); }, "unrecognised");
   expect_refusal([] { vision::decode_image(std::vector<uint8_t>{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}); }, "PNG");
 
-  // a PNG or JPEG cut off anywhere is refused (PIL refuses it too); stb would decode the JPEG with gray where data is missing
-  for (const char* name : {"rgb_interlaced.png", "rgba16.png", "palette4.png", "jpeg_420.jpg", "jpeg_progressive_420.jpg", "jpeg_gray.jpg"}) {
+  // a PNG, JPEG or WebP cut off anywhere is refused (PIL refuses it too); stb would decode the JPEG with gray where
+  // data is missing
+  for (const char* name : {"rgb_interlaced.png", "rgba16.png", "palette4.png", "jpeg_420.jpg",
+                           "jpeg_progressive_420.jpg", "jpeg_gray.jpg", "webp_lossy.webp",
+                           "webp_lossless_alpha.webp"}) {
     const auto full = read_file(name);
-    const char* format = std::strstr(name, ".png") ? "PNG" : "JPEG";
+    const char* format = std::strstr(name, ".png") ? "PNG" : std::strstr(name, ".webp") ? "WebP" : "JPEG";
     vision::decode_image(full);
     for (double frac : {0.3, 0.6, 0.9, 0.99}) {
       const std::vector<uint8_t> cut(full.begin(), full.begin() + size_t(double(full.size()) * frac));
@@ -394,7 +400,8 @@ void refusal_cases() {
   size_t tried = 0, refused = 0;
   for (const char* name : {"rgb_interlaced.png", "palette4.png", "rgba16.png", "gray16.png", "png_exif_orientation_6.png",
                            "jpeg_420.jpg", "jpeg_progressive_420.jpg", "jpeg_gray.jpg", "jpeg_cmyk.jpg", "jpeg_exif_orientation_6.jpg",
-                           "gif.gif", "bmp24.bmp", "bmp_palette8.bmp"}) {
+                           "webp_lossy.webp", "webp_lossless_alpha.webp", "webp_exif_orientation_6.webp", "gif.gif",
+                           "bmp24.bmp", "bmp_palette8.bmp"}) {
     const auto full = read_file(name);
     auto attempt = [&](const std::vector<uint8_t>& data) {
       ++tried;
@@ -432,8 +439,9 @@ int main(int argc, char** argv) {
   data_url_cases();
   Tally t;
   fixture_cases(t);
-  std::printf("fixtures: %d images; %d bit-exact decodes (PNG, GIF, BMP) and patches, %d refused for aspect ratio; %d JPEG: patches "
-              "from PIL's pixels bit-exact, own decode within %d levels (end to end within %.4f)\n",
+  std::printf("fixtures: %d images; %d bit-exact decodes (PNG, WebP, GIF, BMP) and patches, %d refused for aspect "
+              "ratio; %d JPEG: patches from PIL's pixels bit-exact, own decode within %d levels (end to end within "
+              "%.4f)\n",
               t.images, t.exact, t.refused, t.jpeg, t.jpeg_decode_max, double(t.jpeg_patch_max));
   digest_cases();
   refusal_cases();

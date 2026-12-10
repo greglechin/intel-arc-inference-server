@@ -183,7 +183,7 @@ void fixture_cases(Tally& t) {
     if (entry.find("bf16_file") != nullptr) ++t.arrays;
 
     if (!is_jpeg) {
-      // PNG, GIF and BMP decode to PIL's bytes exactly
+      // PNG, WebP, GIF and BMP decode to PIL's bytes exactly
       if (sha_hex(im.rgb.data(), im.rgb.size()) != entry.at("rgb_sha256").str()) {
         std::fprintf(stderr, "%s: decoded RGB differs from PIL's\n", name.c_str());
         std::exit(1);
@@ -287,9 +287,9 @@ int main(int argc, char** argv) {
   grid_cases();
   Tally t;
   fixture_cases(t);
-  std::printf("fixtures: %d images; %d bit-exact decodes (PNG, GIF, BMP) and patches (%d with a transparency key, %d "
-              "kept whole); %d JPEG: patches from PIL's pixels bit-exact, own decode within %d levels (end to end "
-              "within %.4f)\n",
+  std::printf("fixtures: %d images; %d bit-exact decodes (PNG, WebP, GIF, BMP) and patches (%d with a transparency "
+              "key, %d kept whole); %d JPEG: patches from PIL's pixels bit-exact, own decode within %d levels (end to "
+              "end within %.4f)\n",
               t.images, t.exact, t.keyed, t.arrays, t.jpeg, t.jpeg_decode_max, double(t.jpeg_patch_max));
   picture_cases();
   std::printf("inkling_image_test: ok\n");
