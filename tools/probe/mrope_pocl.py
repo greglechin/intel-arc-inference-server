@@ -79,8 +79,8 @@ class Ctx:
         Q8KV1 attention prep exists only as the _MR twin) builds the _MR one with the M-RoPE defines dropped."""
         if f" -output {name} " not in self.ninja:
             twin = re.sub(r"(Q\d+KV\d+)", r"\1_MR", name, count=1)
-            if twin == name:
-                sys.exit(f"{name}: no ocloc command in build.ninja")
+            if twin == name or f" -output {twin} " not in self.ninja:
+                sys.exit(f"{name}: no ocloc command in build.ninja, for it or an _MR twin")
             return self.build(twin, tuple(drop) + ("-DMROPE=1", "-DMROPE_ROWS=1"), add)
         key = (name, tuple(drop), tuple(add))
         if key not in self.cache:
@@ -544,7 +544,8 @@ def main():
         decode_prep_case(c, rep, qh, kvh, 2, 301, -37, rng, "paged shifted", paged=True)
 
     print("decode / verify attention prep over a row table (attn.cl `_ROWS`, one request's shift a row):")
-    for qh, kvh, m_rows in ((24, 4, 2), (24, 4, 5), (16, 2, 3), (12, 2, 8)):
+    # the row-table builds are runtime::Engine's (Qwen3.8-27B's 24 / 4 and its tp card's 12 / 2)
+    for qh, kvh, m_rows in ((24, 4, 2), (24, 4, 5), (12, 2, 8)):
         rows_prep_case(c, rep, qh, kvh, m_rows, rng)
 
     print("prompt-pass attention prep (pf_attn_prep.cl), a chunk that starts inside an image:")
@@ -579,7 +580,7 @@ def main():
         kv8_case(c, rep, f"attn_prep_M16_Q{qh}KV{kvh}_KV8", qh, kvh, 16, 301, rng, False)
         kv8_case(c, rep, f"pf_attn_prep_kv8_Q{qh}KV{kvh}", qh, kvh, 70, 258, rng, True)
         kv8_case(c, rep, f"pf_attn_prep_kv8_Q{qh}KV{kvh}_I8S", qh, kvh, 70, 258, rng, True)
-    for qh, kvh, m_rows in ((24, 4, 2), (16, 2, 3), (12, 2, 4)):
+    for qh, kvh, m_rows in ((24, 4, 2), (12, 2, 4)):
         rows_prep_case(c, rep, qh, kvh, m_rows, rng, kv8=True)
 
     print("indexer prep (q4_qsa.cl), decode and prompt-pass forms (Flash-Next's binaries are these):")
