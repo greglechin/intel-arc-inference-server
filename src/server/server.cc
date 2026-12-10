@@ -1226,14 +1226,15 @@ void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Re
     const Request parsed = parse_request(request.body, body.contains("messages"));
     const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
     std::vector<uint32_t> ids;
+    std::vector<std::string> images;
     {
       std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
       std::vector<PromptPiece> pieces;
-      std::vector<std::string> images;
       const std::string prompt = render_prompt(parsed, pieces, images);
-      ids = with_images(pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false),
-                        images, max_len).ids;
+      ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
     }
+    // the images encode outside the prompt lock, as submit_batched's do
+    ids = with_images(std::move(ids), images, max_len).ids;
     response.set_content(nlohmann::json{{"count", ids.size()}, {"max_model_len", max_len}, {"tokens", ids}}.dump(),
                          "application/json");
   } catch (const BadRequest& error) {
