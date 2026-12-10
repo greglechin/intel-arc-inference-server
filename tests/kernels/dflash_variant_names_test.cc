@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "check.h"
+#include "kernel_manifest.h"
 #include "common/json.h"
 #include "kernels/dflash_kernels.h"
 #include "model/dflash.h"
@@ -92,8 +93,8 @@ int main(int argc, char** argv) {
   bound.insert(wide.begin(), wide.end());
   int bad = 0;
   for (const std::string& v : bound)
-    if (!std::ifstream(kernels::path(v)).good()) {
-      std::fprintf(stderr, "the DFlash lists bind %s, which is missing from the kernel directory\n", v.c_str());
+    if (!kernel_declared(v)) {
+      std::fprintf(stderr, "the DFlash lists bind %s, which no CMake line declares\n", v.c_str());
       ++bad;
     }
   // The table's rows against every drafter's lists: Qwen3.8's above, its tp halves, Flash-Next's, Qwen4-35B-A3B's,
@@ -110,6 +111,13 @@ int main(int argc, char** argv) {
   for (const auto& v : kd::flash_next_draft_variants(true, true)) all.insert(v);
   for (const auto& v : kd::qwen4_moe_draft_variants()) all.insert(v);
   for (const auto& v : kd::qwen4_moe_seqs_variants()) all.insert(v);   // its batched draft (several requests)
+  // the head split by the cards' vocabulary halves under tp (Flash-Next's and Qwen4-35B-A3B's drafters): each half's
+  // rerank and the merge of the two halves' lists
+  for (unsigned H : {kd::kFlashNext.H, kd::kQwen4Moe.H})
+    for (unsigned rank : {0u, 1u})
+      all.insert(kd::rerank_half_variant(rank ? kd::kFlashNext.used - kd::kTpVocabHalf : kd::kTpVocabHalf,
+                                         rank * kd::kTpVocabHalf, kd::kQwen4MoeCandidates, H));
+  all.insert(kd::rerank_merge_variant());
   for (bool int4 : {false, true})
     for (const auto& v : kd::inkling_dflash2_variants(int4)) all.insert(v);
   for (const auto& v : kd::inkling_dflash2_seqs_variants()) all.insert(v);
@@ -119,7 +127,7 @@ int main(int argc, char** argv) {
   }
   for (bool int8 : {false, true})
     for (const auto& v : kd::dspark_draft_variants(int8)) all.insert(v);
-  for (const char* probe : {"df_attn_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k4", "df_attn_M8_Q32KV8_D128_R2048_W2048_P128_dpas_g256"})
+  for (const char* probe : {"df_attn_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k4", "df_attn_M8_Q32KV8_D128_R2048_W2048_P64_dpas_g256"})
     all.insert(probe);
   for (const auto& v : kd::kVariants)
     if (!all.count(std::string(v.name))) {

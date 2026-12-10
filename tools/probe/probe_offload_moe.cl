@@ -2,7 +2,7 @@
 // checks the committed copy). Offload probe: src/kernels/qwen4exp/q4_moe.cl with exactly its two expert-address lines
 // (Q4_EXPERT_GU / Q4_EXPERT_DN) replaced by a u64 pointer-table read - `w` is the layer's table: gate||up
 // pointers [0, 512), down pointers [512, 1024); the down launch is bound at table + 512 entries.
-// source sha256 8a5535a9231a5f6952c62f56c6882ebc9ac6d1993f09da2b867885d97c7ee401
+// source sha256 710c758771c59bd06692174601e8e622bb47baedc88ea5e4764b7791d2e5f8f7
 // q4_moe.cl - Qwen3.8-Flash-Next's MoE block at 512 experts / top-10 / 640 - the
 // router's softmax route and the 11-slot block (10 routed + the shared expert). Two families, each compiled only
 // when its defines are given (kol_moe.cl's arrangement; moe.cl's semantics - Qwen3.5-MoE's softmax router - at
@@ -85,8 +85,13 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
 #if !defined(ROUTE_K) || !defined(ROUTE_WG) || !defined(ROUTE_LN)
 #error "q4_route: ROUTE_K, ROUTE_WG and ROUTE_LN must be defined"
 #endif
-#if ROUTE_K < 1 || ROUTE_K > 15 || ROUTE_E != 2 * ROUTE_WG || ROUTE_LN < ROUTE_E + 1
-#error "q4_route: 1 <= TOP_K <= 15 (the route row's ids), two experts a lane, the row holds the shared gate"
+// ROUTE_EPL experts a lane - 2 (every Flash-Next binary: the define unset), or 1 where two a
+// lane leave fewer than TOP_K + 1 sub-groups for the threshold (256 experts top 8: 256 lanes, 16 sub-groups).
+#ifndef ROUTE_EPL
+#define ROUTE_EPL 2
+#endif
+#if ROUTE_K < 1 || ROUTE_K > 15 || ROUTE_E != ROUTE_EPL * ROUTE_WG || ROUTE_LN < ROUTE_E + 1 || (ROUTE_EPL != 1 && ROUTE_EPL != 2)
+#error "q4_route: 1 <= TOP_K <= 15 (the route row's ids), one or two experts a lane, the row holds the shared gate"
 #endif
 // ROUTE_SG 1 (the prefill's q4_route_..._P768 binary only - moe.cl's ROUTE_SG at 512 experts / top 10;
 // tests/kernels/qwen4exp_pf_glue_test.cc compares its every word with decode's binary, the form below): ONE SUB-GROUP
@@ -193,7 +198,7 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
   __local uint n_cand;
   __local uint cand[ROUTE_E];    // the experts with p >= T, in any order
   const __global float* restrict lr = logits + (size_t)m * ROUTE_LN;
-  for (uint q = 0; q < 2; ++q) {
+  for (uint q = 0; q < ROUTE_EPL; ++q) {
     const uint e = lane + q * ROUTE_WG;
     sl[e] = rf(lr[e]);
     red[e] = sl[e];
@@ -213,8 +218,8 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
   }
   const float mx = red[0];
   barrier(CLK_LOCAL_MEM_FENCE);
-  float ex[2];
-  for (uint q = 0; q < 2; ++q) {
+  float ex[ROUTE_EPL];
+  for (uint q = 0; q < ROUTE_EPL; ++q) {
     const uint e = lane + q * ROUTE_WG;
     ex[q] = exp_torch(sl[e] - mx);
     red[e] = ex[q];
@@ -225,12 +230,16 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   const float sum = red[0];
-  float p[2];
-  for (uint q = 0; q < 2; ++q) {
+  float p[ROUTE_EPL];
+  for (uint q = 0; q < ROUTE_EPL; ++q) {
     p[q] = ex[q] / sum;
     sl[lane + q * ROUTE_WG] = p[q];
   }
+#if ROUTE_EPL == 2
   const float gm = sub_group_reduce_max(fmax(p[0], p[1]));   // exact in any order
+#else
+  const float gm = sub_group_reduce_max(p[0]);
+#endif
   if (lane % SG == 0) gmax[lane / SG] = gm;
   barrier(CLK_LOCAL_MEM_FENCE);
   if (lane < ROUTE_NG) {   // T: the maximum of RANK TOP_K among the ROUTE_NG maxima
@@ -241,7 +250,7 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   const float t = thr;
-  for (uint q = 0; q < 2; ++q)
+  for (uint q = 0; q < ROUTE_EPL; ++q)
     if (p[q] >= t) cand[atomic_inc(&n_cand)] = lane + q * ROUTE_WG;
   barrier(CLK_LOCAL_MEM_FENCE);
   const uint nc = n_cand;
@@ -458,20 +467,12 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
   }
 }
 
-// MOE_TP_PART (a tensor-parallel card's half of every expert, DN_KS 1): y is fp32 [SLOTS][M][HIDDEN],
+// MOE_TP_PART (a tensor-parallel card's half of every expert, DN_KS 1, `_TP_L`): y is fp32 [SLOTS][M][HIDDEN],
 // each slot's dot over the card's K half (card 0 groups 0..4, card 1 groups 5..9: one card's two DN_KS 2 partials,
-// bit for bit); the all-reduce adds them slot by slot (card 0's first: one card's reduction) and q4_moe_finish
-// applies this kernel's epilogue. Every existing binary leaves it unset.
-// The all-reduce is wired into the two kernels (tp.cl's protocol, tp_wire.h; RANK the card): each down work-group is
-// one chunk of the MoE's landing (its 16 columns, every slot: FOLD_G = HIDDEN / 16) and sends it to the peer as
-// tp_send does; q4_moe_finish waits for its 16 chunks as tp_sum does and adds the two cards' slots in tp_sum's order.
+// bit for bit), kept on the card; q4_moe_finish_mail crosses each card's combine of its own slots through the mailbox
+// (tp_mail.h) - q4_moe_union.cl's wide-list arithmetic at every row count. Every other binary leaves it unset.
 #if MOE_TP_PART
-#ifndef RANK
-#error "q4_moe MOE_TP_PART: RANK (the card: the order of the slot sums)"
-#endif
-#define TP_MROWS 8
-#define DATA_WORDS (SLOTS * TP_MROWS * HIDDEN)
-#define J_CHUNKS (NT_DN * TP_MROWS)
+#define TP_MROWS 8   /* tp_wire.h's counters: unused here (tp_mail.h has no call numbers) */
 #include "tp_wire.h"
 #define Y_T __global float* restrict
 #else
@@ -482,9 +483,6 @@ __attribute__((reqd_work_group_size(WG_DN, 1, 1)))
 Q4_SG16
 __kernel void q4_moe_down(__global const uint* restrict route, __global const ushort* restrict h,
                           __global const uint* restrict w, SH_T restrict w_sh, Y_T y
-#if MOE_TP_PART
-                          , __global uint* land, __global uint* ctr
-#endif
 #if CPU_ROUTE
                           CPU_ARGS, __global const uint* restrict w_gu, __global const float* restrict cpu_y
 #endif
@@ -530,22 +528,7 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 #if DN_KS != 1
 #error "q4_moe MOE_TP_PART: DN_KS 1 (a card's 5 groups in one partial)"
 #endif
-  // tp_send for chunk n_tile: the slot's 16 words here and in the peer's landing, the stamp line, the flag.
-  __local uint s_n;
-  if (lid == 0) s_n = tp_next(ctr, n_tile, m);
-  barrier(CLK_LOCAL_MEM_FENCE);
-  const uint n = s_n;
-  const size_t e = ((size_t)slot * M + m) * HIDDEN + n_tile * SG + lane;
-  y[e] = red[sg][lane];
-  land[(n & 1u) * DATA_WORDS + e] = as_uint(red[sg][lane]);
-  const uint j = n_tile * TP_MROWS + m;
-  if (lid < TP_TRAILER_STRIDE) land[TRAILER(n & 1u, j) + lid] = n;
-  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
-  barrier(CLK_GLOBAL_MEM_FENCE);
-  if (lid == 0) {
-    *(volatile __global uint*)(land + FLAG(n & 1u, j)) = n;
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
-  }
+  y[((size_t)slot * M + m) * HIDDEN + n_tile * SG + lane] = red[sg][lane];
 #else
   if (sg == 0) {
     float sum = 0.0f;
@@ -561,63 +544,42 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
 }
 #if MOE_TP_PART
 #if HIDDEN % 256 != 0
-#error "q4_moe_finish: HIDDEN must be whole 256-column work-groups (its grid is HIDDEN / 256)"
+#error "q4_moe_finish_mail: HIDDEN must be whole 256-column work-groups (its grid is HIDDEN / 256)"
 #endif
-// q4_moe_finish(route, slots, land, ctr, state, spin_limit, y) - grid (HIDDEN / 256, M), WG 256: tp_sum's wait for
-// the peer's 16 chunks under this work-group (lane c < 16 waits for chunk 16 g + c), each slot the two cards' values
-// summed from 0 (card 0's first), then q4_moe_down's epilogue, token for token: y bf16 [M][HIDDEN].
+// q4_moe_finish_mail(route, slots, peer_box, box, state, spin_limit, rank, y) - grid (HIDDEN / 256, M), WG 256:
+// q4_moe_union.cl's wide-list crossing over the down's slots fp32 [SLOTS][M][HIDDEN] - the card's routed sum (each
+// slot's partial times its weight, in slot order) and shared partial into the peer's box (tp_mail.h, [M][2][HIDDEN]),
+// the peer's two from this card's box, added card 0's first from 0, then rounded as q4_moe_finish_sum does.
+#include "tp_mail.h"
 __attribute__((reqd_work_group_size(256, 1, 1)))
-__kernel void q4_moe_finish(__global const uint* restrict route, __global const float* restrict slots,
-                            __global const uint* land, __global uint* ctr, __global uint* state, uint spin_limit,
-                            __global ushort* restrict y) {
-  const uint n = get_global_id(0);
+__kernel void q4_moe_finish_mail(__global const uint* restrict route, __global const float* restrict slots,
+                                 __global uint* peer_box, __global uint* box, __global uint* state, uint spin_limit,
+                                 uint rank, __global ushort* restrict y) {
   const uint m = get_group_id(1);
-  const uint lid = get_local_id(0);
-  __local uint s_want[256 / SG];
-  if (lid < 256 / SG) {
-    const uint c = get_group_id(0) * (256 / SG) + lid;
-    const uint j = c * TP_MROWS + m;
-    const uint want = tp_next(ctr, c, m);
-    s_want[lid] = want;
-    const uint slot = want & 1u;
-    if (SYS_LOAD(state, memory_order_relaxed) == 0u) {   // after a failure: no spin, the host throws anyway
-      uint got = 0u, i = 0u;
-      do {
-        got = SYS_LOAD(land + FLAG(slot, j), memory_order_acquire);
-      } while (got != want && ++i < spin_limit);
-      const uint stamp = got == want ? tp_stamp(state, land + TRAILER(slot, j), want, spin_limit)
-                                     : SYS_LOAD(land + TRAILER(slot, j), memory_order_acquire);
-      const uint status = got != want ? 1u : (stamp != want ? 2u : 0u);
-      if (status != 0u) tp_record(state, status, got, stamp, want, j);
-      if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
-  __global const uint* src = land + (s_want[lid / SG] & 1u) * DATA_WORDS;
+  const size_t col = get_global_id(0);
   const __global uint* restrict rr = route + (size_t)m * RW;
-  float v[SLOTS];
-  for (uint k = 0; k < SLOTS; ++k) {
-    const size_t e = ((size_t)k * M + m) * HIDDEN + n;
-    const float a = slots[e], b = as_float(SYS_LOAD(src + e, memory_order_relaxed));
-    float acc = 0.f;
-#if RANK == 0
-    acc += a;
-    acc += b;
-#else
-    acc += b;
-    acc += a;
-#endif
-    v[k] = acc;
-  }
   float sum = 0.0f;
-  for (uint k = 0; k < MOE_K; ++k) {
-    const float t = rf(rf(v[k]) * as_float(rr[R_W + k]));
-    sum = sum + t;
+  for (uint k = 0; k < MOE_K; ++k) sum = sum + slots[((size_t)k * M + m) * HIDDEN + col] * as_float(rr[R_W + k]);
+  const float sh = slots[((size_t)SHARED_SLOT * M + m) * HIDDEN + col];
+  const size_t at = (size_t)m * 2 * HIDDEN + col;
+  mail_put(peer_box + at, sum);
+  mail_put(peer_box + at + HIDDEN, sh);
+  const float2 peer = mail_take2(box, at, at + HIDDEN, state, spin_limit, (uint)at);
+  float r = 0.f, s = 0.f;
+  if (rank == 0u) {
+    r += sum;
+    r += peer.x;
+    s += sh;
+    s += peer.y;
+  } else {
+    r += peer.x;
+    r += sum;
+    s += peer.y;
+    s += sh;
   }
-  const ushort r_b = rne_bf16(sum);
-  const ushort sh_b = rne_bf16(rf(v[SHARED_SLOT]) * as_float(rr[R_SG]));
-  y[(size_t)m * HIDDEN + n] = rne_bf16(bf16f(r_b) + bf16f(sh_b));
+  const ushort r_b = rne_bf16(r);
+  const ushort sh_b = rne_bf16(rf(s) * as_float(rr[R_SG]));
+  y[(size_t)m * HIDDEN + col] = rne_bf16(bf16f(r_b) + bf16f(sh_b));
 }
 #endif
 #endif  // MOE_E

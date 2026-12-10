@@ -60,6 +60,15 @@
 //     chunk, ...). A request goes to the slot holding its prefix (affinity), else to the card
 //     with the most free slots; each card's rows are dealt drafts against that card's own
 //     budget (card_row_budget);
+//   - several pairs of cards (BatchEngineIface::pairs(), four cards): running requests, free slots and pool pages
+//     are counted per pair (a pair's cards are one pool group). A new request is queued on one pair: the one
+//     with a free slot beyond its queue holding the longest prefix of it, else the fewest running and queued
+//     requests, else (every pair full) the pair holding its prefix if its queue has room, else the least loaded
+//     (queue_depth a pair). Each pair grants from its own queue, so a full pair never holds back a request
+//     another pair has room for; a request its pair's pool cannot hold runs cold on another pair that has room;
+//     a paused request waits at the head of its own pair's queue; a pair with free slots and no queue takes the
+//     oldest request waiting on a pair with none (it runs cold). Idle sessions
+//     are evicted within their pair;
 //   - per-slot failures: an engine that throws SlotsFailed fails only the rows it names; a
 //     callback (on_token / on_done) that throws ends its own request with Error and nothing
 //     else - the other rows of the step still get their ids, the engine stays usable.
@@ -106,7 +115,7 @@ struct SchedulerOptions {
   // with pass_rows()); 0 = the engine's own cut and pass.
   uint32_t prefill_rows = 0;
   double burst_hold_s = 0.005;   // Batched: admission waits this long after the first arrival
-  size_t queue_depth = 4;        // requests waiting beyond the free slots; more get nullptr
+  size_t queue_depth = 4;        // requests waiting beyond the free slots (a pair's, with several pairs); more get nullptr
   std::vector<uint32_t> eos_ids;
   std::function<double()> clock; // seconds; empty = std::chrono::steady_clock
   // a speculative engine only: each request's K policy (max_k clamped to the
@@ -160,6 +169,15 @@ struct SchedRequest {
   // Tick thread, in order: every id the request keeps (an EOS that ends it is not passed).
   // Return false to end the request with Stop (a stop string found in the text).
   std::function<bool(uint32_t)> on_token;
+  // Tick thread, before a speculative iteration's ids go to on_token: the drafts verified and the ones kept.
+  std::function<void(uint32_t drafted, uint32_t kept)> on_step;
+  // The loop guard / thinking budget (server/loop_guard.h): after an id on_token kept, force_due() true means the
+  // request's reasoning is to end here. The scheduler hands back the slot's unconsumed ids, calls take_forced(room) - the
+  // ids to write, at most `room`, none when they do not fit - feeds them through the slot's decode replay
+  // (a Chunk::replay) and passes each to on_token as a generated id. With the budget 0 it is asked before the first
+  // id too. Unset: never.
+  std::function<bool()> force_due;
+  std::function<std::vector<uint32_t>(uint32_t room)> take_forced;
   std::function<void(const Finish&)> on_done;   // exactly once, after the last on_token
 };
 
@@ -253,7 +271,8 @@ struct SlotCacheIface {
 // (the prompt-end snapshot there) and fed(slot, last id) after the replay.
 class PrefixSlots : public SlotCacheIface {
  public:
-  PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc);
+  // `disk`: the disk tier's directory and cap (null: no disk tier).
+  PrefixSlots(BatchEngineIface& engine, size_t budget_bytes, HostAlloc& alloc, const DiskConfig* disk = nullptr);
   uint32_t match(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt) override;
   void prefilled(uint32_t slot, uint32_t end, bool last) override;
@@ -326,6 +345,9 @@ class Scheduler {
   void pack_pass(PrefillCall& call);   // a pass engine's call over call.jobs (oldest first)
   void prefill_done(PrefillCall& call, std::exception_ptr error);
   void peek_first(const std::shared_ptr<Job>& job);
+  // The guard's close of the reasoning for requests whose on_token left force_due() true, after their step's runs are
+  // consumed: `at_start` before the first id (budget 0).
+  void force(const std::shared_ptr<Job>& job, bool at_start = false);
   bool overlapped_prefills(bool after_step);   // join the finished chunks, start the next ones
   bool card_busy(uint32_t card) const;         // replica x slots: a chunk still runs on the card
   std::vector<bool> chunk_on_card() const;     // replica x slots: a chunk not yet joined on the card
@@ -338,7 +360,12 @@ class Scheduler {
                     const std::function<std::vector<std::vector<uint32_t>>()>& step);
   bool spec_cards();
   void finish(const std::shared_ptr<Job>& job, Finish::Reason reason, std::string error = {});
-  int pick_slot(const Job& job) const;   // -1: no free slot the prompt fits
+  int pick_slot(const Job& job, int avoid = -1, int only = -1) const;   // -1: no free slot the prompt fits
+  // several pairs (BatchEngineIface::pairs): what a slot's request counts against, where a new request queues
+  uint32_t pair_of(uint32_t slot) const;
+  int pick_pair(const Job& job, const std::vector<size_t>& queued) const;   // -1: every pair's queue is full
+  void place_waiting();
+  void steal(uint32_t pair, size_t n, std::vector<std::shared_ptr<Job>>& into);
   // a KV page pool: the reservation, the eviction of idle sessions, a running request's growth.
   uint32_t reserve_upto(const Job& job, uint32_t slot) const;
   int oldest_idle(uint32_t keep) const;

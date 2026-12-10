@@ -4,6 +4,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace server {
 
@@ -13,15 +14,77 @@ double FilteredProbs::prob(uint32_t id) const {
   return 0.0;
 }
 
+namespace {
+// filter_probs' part after the top-k: `z_raw` are the logits of f.ids (k of them, in order); the softmax at the
+// temperature, min_p and the top-p cut into f.probs and f.mass, f.ids cut with them.
+void weigh(FilteredProbs& f, const std::vector<float>& z_raw, const Sampling& s) {
+  std::vector<uint32_t>& idx = f.ids;
+  const uint32_t k = static_cast<uint32_t>(idx.size());
+  const float temperature = s.temperature > 0.0f ? s.temperature : 1.0f;
+  // the model's logit transform (Sampling's multiplier and softcap, fp32) on the k candidates only - it
+  // is monotone, so the top-k / top-p order by the raw logits is the transformed order. Unset (1, 0): the raw logits,
+  // exactly as before.
+  const bool shaped = s.softcap > 0.0f || s.logit_mult != 1.0f;
+  const auto shape = [&s](float z) {
+    const float x = z * s.logit_mult;
+    return s.softcap > 0.0f ? s.softcap * std::tanh(x / s.softcap) : x;
+  };
+  const float top_logit = shaped ? shape(z_raw[0]) : z_raw[0];
+  std::vector<double>& probs = f.probs;
+  probs.resize(k);
+  double sum = 0.0;
+  for (uint32_t i = 0; i < k; ++i) {
+    const float z = shaped ? shape(z_raw[i]) : z_raw[i];
+    probs[i] = std::exp(static_cast<double>((z - top_logit) / temperature));
+    sum += probs[i];
+  }
+  for (double& p : probs) p /= sum;
+
+  // min_p: the candidates are in descending probability, so the ones under min_p x the top's are a suffix; the rest
+  // are renormalised before top-p, as vLLM's min_p masks the logits and top-p then reads the softmax of what is left
+  if (s.min_p > 0.0f) {
+    const double floor = static_cast<double>(s.min_p) * probs[0];
+    uint32_t keep = k;
+    while (keep > 1 && probs[keep - 1] < floor) --keep;
+    if (keep < k) {
+      probs.resize(keep);
+      idx.resize(keep);
+      sum = 0.0;
+      for (double p : probs) sum += p;
+      for (double& p : probs) p /= sum;
+    }
+  }
+
+  double cumulative = 0.0;
+  uint32_t kept = static_cast<uint32_t>(probs.size());
+  const double top_p = std::clamp(static_cast<double>(s.top_p), 0.0, 1.0);
+  for (uint32_t i = 0; i < probs.size(); ++i) {
+    cumulative += probs[i];
+    if (cumulative >= top_p) {
+      kept = i + 1;
+      break;
+    }
+  }
+  kept = std::max<uint32_t>(kept, 1);
+  probs.resize(kept);
+  idx.resize(kept);
+  f.mass = 0.0;
+  for (double p : probs) f.mass += p;
+}
+}  // namespace
+
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail) {
   std::vector<float> penalised;
-  if (s.repetition_penalty != 1.0f && (s.seen || !tail.empty())) {
+  if (s.penalised() && (s.seen || !tail.empty())) {
     penalised.assign(logits, logits + vocab_used);
-    std::vector<uint32_t> ids;
-    if (s.seen) ids = s.seen->distinct();
-    ids.insert(ids.end(), tail.begin(), tail.end());
-    apply_repetition_penalty(penalised.data(), vocab_used, ids, s.repetition_penalty);
+    if (s.repetition_penalty != 1.0f) {
+      std::vector<uint32_t> ids;
+      if (s.seen) ids = s.seen->distinct();
+      ids.insert(ids.end(), tail.begin(), tail.end());
+      apply_repetition_penalty(penalised.data(), vocab_used, ids, s.repetition_penalty);
+    }
+    apply_additive_penalties(penalised.data(), vocab_used, s.seen, tail, s.presence_penalty, s.frequency_penalty);
     logits = penalised.data();
   }
   const uint32_t k = std::min(s.top_k == 0 ? vocab_used : s.top_k, vocab_used);
@@ -53,42 +116,33 @@ FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampl
     std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), before);
     idx.resize(k);
   }
+  std::vector<float> z(k);
+  for (uint32_t i = 0; i < k; ++i) z[i] = logits[idx[i]];
+  weigh(f, z, s);
+  return f;
+}
 
-  const float temperature = s.temperature > 0.0f ? s.temperature : 1.0f;
-  // the model's logit transform (Sampling's multiplier and softcap, fp32) on the k candidates only - it
-  // is monotone, so the top-k / top-p order by the raw logits is the transformed order. Unset (1, 0): the raw logits,
-  // exactly as before.
-  const bool shaped = s.softcap > 0.0f || s.logit_mult != 1.0f;
-  const auto shape = [&s](float z) {
-    const float x = z * s.logit_mult;
-    return s.softcap > 0.0f ? s.softcap * std::tanh(x / s.softcap) : x;
-  };
-  const float top_logit = shaped ? shape(logits[idx[0]]) : logits[idx[0]];
-  std::vector<double>& probs = f.probs;
-  probs.resize(k);
-  double sum = 0.0;
+FilteredProbs filter_top(const uint32_t* ids, const float* logits, uint32_t c, uint32_t vocab_used,
+                         const Sampling& s) {
+  const uint32_t k = std::min(s.top_k == 0 ? vocab_used : s.top_k, vocab_used);
+  std::vector<uint32_t> at;   // the candidates' places, in filter_probs' order (descending logit, equal logits by id)
+  at.reserve(c);
+  for (uint32_t i = 0; i < c; ++i)
+    if (ids[i] < vocab_used) at.push_back(i);
+  if (at.size() < k)
+    throw std::logic_error("server::filter_top: " + std::to_string(at.size()) + " candidates for top-k " +
+                           std::to_string(k));
+  std::partial_sort(at.begin(), at.begin() + k, at.end(), [&](uint32_t a, uint32_t b) {
+    return logits[a] > logits[b] || (logits[a] == logits[b] && ids[a] < ids[b]);
+  });
+  FilteredProbs f;
+  f.ids.resize(k);
+  std::vector<float> z(k);
   for (uint32_t i = 0; i < k; ++i) {
-    const float z = shaped ? shape(logits[idx[i]]) : logits[idx[i]];
-    probs[i] = std::exp(static_cast<double>((z - top_logit) / temperature));
-    sum += probs[i];
+    f.ids[i] = ids[at[i]];
+    z[i] = logits[at[i]];
   }
-  for (double& p : probs) p /= sum;
-
-  double cumulative = 0.0;
-  uint32_t kept = k;
-  const double top_p = std::clamp(static_cast<double>(s.top_p), 0.0, 1.0);
-  for (uint32_t i = 0; i < k; ++i) {
-    cumulative += probs[i];
-    if (cumulative >= top_p) {
-      kept = i + 1;
-      break;
-    }
-  }
-  kept = std::max<uint32_t>(kept, 1);
-  probs.resize(kept);
-  idx.resize(kept);
-  f.mass = 0.0;
-  for (double p : probs) f.mass += p;
+  weigh(f, z, s);
   return f;
 }
 
@@ -102,6 +156,23 @@ void apply_repetition_penalty(float* logits, uint32_t vocab_used, const std::vec
   }
   for (size_t i = 0; i < ids.size(); ++i)
     if (ids[i] < vocab_used) logits[ids[i]] = scores[i];
+}
+
+void apply_additive_penalties(float* logits, uint32_t vocab_used, const SeenIds* seen, std::span<const uint32_t> tail,
+                              float presence, float frequency) {
+  if (presence == 0.0f && frequency == 0.0f) return;
+  std::unordered_map<uint32_t, uint32_t> in_tail;
+  for (uint32_t id : tail) ++in_tail[id];
+  const auto apply = [&](uint32_t id, uint32_t count) {
+    if (id < vocab_used) logits[id] -= presence * (count > 0 ? 1.0f : 0.0f) + frequency * static_cast<float>(count);
+  };
+  if (seen)
+    for (const auto& [id, count] : seen->output_counts()) {
+      const auto t = in_tail.find(id);
+      apply(id, count + (t == in_tail.end() ? 0 : t->second));
+    }
+  for (const auto& [id, count] : in_tail)
+    if (!seen || seen->output_count(id) == 0) apply(id, count);
 }
 
 uint32_t draw(const FilteredProbs& f, std::mt19937_64& rng) {
@@ -127,13 +198,15 @@ uint32_t sample_draft(const float* q_row, uint32_t vocab_used, const Sampling& s
   return draw(filter_probs(q_row, vocab_used, s, tail), rng);
 }
 
-AcceptResult accept_sampled(const float* p_rows, const float* q_rows, const uint32_t* drafts,
-                            uint32_t k, uint32_t vocab_used, size_t row_stride,
-                            const Sampling& s, std::mt19937_64& rng, std::span<const uint32_t> history) {
+namespace {
+// The acceptance rules over the target's filtered rows `p(i)` (row i's FilteredProbs): the whole rows' filter_probs or
+// the candidate rows' filter_top, one rule and one RNG order either way.
+template <class P, class Q>
+AcceptResult sampled_rule(const P& p_row, const Q& q_row, const uint32_t* drafts, uint32_t k, std::mt19937_64& rng) {
   std::uniform_real_distribution<double> uniform(0.0, 1.0);
   for (uint32_t i = 0; i < k; ++i) {
-    const FilteredProbs p = filter_probs(p_rows + i * row_stride, vocab_used, s, row_tail(history, i));
-    const FilteredProbs q = filter_probs(q_rows + i * row_stride, vocab_used, s, row_tail(history, i));
+    const FilteredProbs p = p_row(i);
+    const FilteredProbs q = q_row(i);
     const double qd = q.prob(drafts[i]);
     if (!(qd > 0.0))
       throw std::logic_error("server::accept_sampled: draft " + std::to_string(i) + " (id " +
@@ -154,7 +227,98 @@ AcceptResult accept_sampled(const float* p_rows, const float* q_rows, const uint
     std::discrete_distribution<uint32_t> d(residual.begin(), residual.end());
     return {i, p.ids[d(rng)]};
   }
-  return {k, draw(filter_probs(p_rows + k * row_stride, vocab_used, s, row_tail(history, k)), rng)};
+  return {k, draw(p_row(k), rng)};
+}
+
+template <class P>
+AcceptResult sparse_rule(const P& p_row, const SparseQ* q, const uint32_t* drafts, uint32_t k, std::mt19937_64& rng) {
+  std::uniform_real_distribution<double> uniform(0.0, 1.0);
+  for (uint32_t i = 0; i < k; ++i) {
+    const double qd = q[i].prob(drafts[i]);
+    if (!(qd > 0.0))
+      throw std::logic_error("server::accept_sparse: draft " + std::to_string(i) + " (id " +
+                             std::to_string(drafts[i]) +
+                             ") has q = 0 - it is not one of the row's candidates the walk could draw");
+    const FilteredProbs p = p_row(i);
+    const double pd = p.prob(drafts[i]);
+    if (uniform(rng) < std::min(1.0, pd / qd)) continue;   // accepted with probability min(1, p/q)
+    std::vector<double> residual(p.ids.size());
+    double total = 0.0;
+    for (size_t r = 0; r < p.ids.size(); ++r) {
+      residual[r] = std::max(0.0, p.probs[r] / p.mass - q[i].prob(p.ids[r]));
+      total += residual[r];
+    }
+    if (!(total > 0.0)) return {i, draw(p, rng)};
+    std::discrete_distribution<uint32_t> d(residual.begin(), residual.end());
+    return {i, p.ids[d(rng)]};
+  }
+  return {k, draw(p_row(k), rng)};
+}
+
+template <class P>
+AcceptResult point_mass_rule(const P& p_row, const uint32_t* drafts, uint32_t k, std::mt19937_64& rng) {
+  std::uniform_real_distribution<double> uniform(0.0, 1.0);
+  for (uint32_t i = 0; i < k; ++i) {
+    const FilteredProbs p = p_row(i);
+    const double pd = p.prob(drafts[i]);
+    if (uniform(rng) < pd) continue;   // accepted with probability p(d_i)
+    // Rejected: p without d_i, renormalised (max(0, p - q) with q the point mass on d_i).
+    std::vector<double> residual(p.ids.size());
+    double total = 0.0;
+    for (size_t r = 0; r < p.ids.size(); ++r) {
+      residual[r] = p.ids[r] == drafts[i] ? 0.0 : p.probs[r];
+      total += residual[r];
+    }
+    if (!(total > 0.0)) return {i, draw(p, rng)};   // p(d_i) == 1: cannot follow a rejection
+    std::discrete_distribution<uint32_t> d(residual.begin(), residual.end());
+    return {i, p.ids[d(rng)]};
+  }
+  return {k, draw(p_row(k), rng)};
+}
+
+// row i of the whole rows, its penalty over history[0 .. i]; row i of the candidate rows
+auto full_rows(const float* p_rows, uint32_t vocab_used, size_t row_stride, const Sampling& s,
+               std::span<const uint32_t> history) {
+  return [=, &s](uint32_t i) {
+    return filter_probs(p_rows + i * row_stride, vocab_used, s, row_tail(history, i));
+  };
+}
+auto top_rows(const TopRows& p, uint32_t vocab_used, const Sampling& s) {
+  if (!top_rows_exact(s, p.cover))
+    throw std::logic_error("server: the candidate rows cover " + std::to_string(p.cover) +
+                           " ids, the request's top-k is " + std::to_string(s.top_k) +
+                           (s.penalised() ? " with a penalty" : ""));
+  return [&p, vocab_used, &s](uint32_t i) {
+    return filter_top(p.ids + size_t(i) * p.c, p.logits + size_t(i) * p.c, p.c, vocab_used, s);
+  };
+}
+}  // namespace
+
+bool top_rows_exact(const Sampling& s, uint32_t cover) { return !s.penalised() && s.top_k > 0 && s.top_k <= cover; }
+
+AcceptResult accept_sampled(const float* p_rows, const float* q_rows, const uint32_t* drafts,
+                            uint32_t k, uint32_t vocab_used, size_t row_stride,
+                            const Sampling& s, std::mt19937_64& rng, std::span<const uint32_t> history) {
+  return sampled_rule(full_rows(p_rows, vocab_used, row_stride, s, history),
+                      full_rows(q_rows, vocab_used, row_stride, s, history), drafts, k, rng);
+}
+
+AcceptResult accept_sampled(const TopRows& p, const float* q_rows, const uint32_t* drafts, uint32_t k,
+                            uint32_t vocab_used, size_t row_stride, const Sampling& s, std::mt19937_64& rng) {
+  return sampled_rule(top_rows(p, vocab_used, s), full_rows(q_rows, vocab_used, row_stride, s, {}), drafts, k, rng);
+}
+
+AcceptResult accept_sampled(const TopRows& p, const TopRows& q, const uint32_t* drafts, uint32_t k,
+                            uint32_t vocab_used, const Sampling& s, std::mt19937_64& rng) {
+  return sampled_rule(top_rows(p, vocab_used, s), top_rows(q, vocab_used, s), drafts, k, rng);
+}
+
+uint32_t draw(const TopRows& p, uint32_t i, uint32_t vocab_used, const Sampling& s, std::mt19937_64& rng) {
+  return draw(top_rows(p, vocab_used, s)(i), rng);
+}
+
+uint32_t sample_draft(const TopRows& q, uint32_t i, uint32_t vocab_used, const Sampling& s, std::mt19937_64& rng) {
+  return draw(q, i, vocab_used, s, rng);
 }
 
 double SparseQ::prob(uint32_t id) const {
@@ -187,49 +351,23 @@ float dflash_temperature(const Sampling& s) { return s.temperature > 0.0f ? s.te
 AcceptResult accept_sparse(const float* p_rows, const SparseQ* q, const uint32_t* drafts, uint32_t k,
                            uint32_t vocab_used, size_t row_stride, const Sampling& s, std::mt19937_64& rng,
                            std::span<const uint32_t> history) {
-  std::uniform_real_distribution<double> uniform(0.0, 1.0);
-  for (uint32_t i = 0; i < k; ++i) {
-    const double qd = q[i].prob(drafts[i]);
-    if (!(qd > 0.0))
-      throw std::logic_error("server::accept_sparse: draft " + std::to_string(i) + " (id " +
-                             std::to_string(drafts[i]) +
-                             ") has q = 0 - it is not one of the row's candidates the walk could draw");
-    const FilteredProbs p = filter_probs(p_rows + i * row_stride, vocab_used, s, row_tail(history, i));
-    const double pd = p.prob(drafts[i]);
-    if (uniform(rng) < std::min(1.0, pd / qd)) continue;   // accepted with probability min(1, p/q)
-    std::vector<double> residual(p.ids.size());
-    double total = 0.0;
-    for (size_t r = 0; r < p.ids.size(); ++r) {
-      residual[r] = std::max(0.0, p.probs[r] / p.mass - q[i].prob(p.ids[r]));
-      total += residual[r];
-    }
-    if (!(total > 0.0)) return {i, draw(p, rng)};
-    std::discrete_distribution<uint32_t> d(residual.begin(), residual.end());
-    return {i, p.ids[d(rng)]};
-  }
-  return {k, draw(filter_probs(p_rows + k * row_stride, vocab_used, s, row_tail(history, k)), rng)};
+  return sparse_rule(full_rows(p_rows, vocab_used, row_stride, s, history), q, drafts, k, rng);
+}
+
+AcceptResult accept_sparse(const TopRows& p, const SparseQ* q, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
+                           const Sampling& s, std::mt19937_64& rng) {
+  return sparse_rule(top_rows(p, vocab_used, s), q, drafts, k, rng);
 }
 
 AcceptResult accept_point_mass(const float* p_rows, const uint32_t* drafts, uint32_t k,
                                uint32_t vocab_used, size_t row_stride, const Sampling& s,
                                std::mt19937_64& rng, std::span<const uint32_t> history) {
-  std::uniform_real_distribution<double> uniform(0.0, 1.0);
-  for (uint32_t i = 0; i < k; ++i) {
-    const FilteredProbs p = filter_probs(p_rows + i * row_stride, vocab_used, s, row_tail(history, i));
-    const double pd = p.prob(drafts[i]);
-    if (uniform(rng) < pd) continue;   // accepted with probability p(d_i)
-    // Rejected: p without d_i, renormalised (max(0, p - q) with q the point mass on d_i).
-    std::vector<double> residual(p.ids.size());
-    double total = 0.0;
-    for (size_t r = 0; r < p.ids.size(); ++r) {
-      residual[r] = p.ids[r] == drafts[i] ? 0.0 : p.probs[r];
-      total += residual[r];
-    }
-    if (!(total > 0.0)) return {i, draw(p, rng)};   // p(d_i) == 1: cannot follow a rejection
-    std::discrete_distribution<uint32_t> d(residual.begin(), residual.end());
-    return {i, p.ids[d(rng)]};
-  }
-  return {k, draw(filter_probs(p_rows + k * row_stride, vocab_used, s, row_tail(history, k)), rng)};
+  return point_mass_rule(full_rows(p_rows, vocab_used, row_stride, s, history), drafts, k, rng);
+}
+
+AcceptResult accept_point_mass(const TopRows& p, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
+                               const Sampling& s, std::mt19937_64& rng) {
+  return point_mass_rule(top_rows(p, vocab_used, s), drafts, k, rng);
 }
 
 }  // namespace server

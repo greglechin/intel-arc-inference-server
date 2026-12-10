@@ -461,7 +461,8 @@ inline void gemv_i8w(const int8_t* q, const float* scales, uint32_t K, uint32_t 
     }
   });
 }
-// C3: exact int8 rows, four contiguous dot slices, then the best 16 real ids (before logit processing).
+// C3: exact int8 rows, 16 interleaved dot slices (slice l: k = l, l + 16, ... ascending) summed in slice order, then
+// the best 16 real ids (before logit processing).
 // w: the head's N rows (the loader's order at width N); ids at or past `used` are never gathered.
 inline std::vector<Cand> rerank_candidates(const int8_t* w, const float* scales, uint32_t K, uint32_t N,
                                            uint32_t used, const uint16_t* x, const uint32_t* ids, float mult,
@@ -471,10 +472,9 @@ inline std::vector<Cand> rerank_candidates(const int8_t* w, const float* scales,
     const uint32_t id = ids[c];
     if (id >= used) continue;
     float sum = 0;
-    for (unsigned s = 0; s < 4; ++s) {
+    for (unsigned s = 0; s < 16; ++s) {
       float a = 0;
-      for (unsigned k = s * (K / 4); k < (s + 1) * (K / 4); ++k)
-        a = a + float(w[i8_index(K, N, k, id)]) * bf(x[k]);
+      for (unsigned k = s; k < K; k += 16) a = a + float(w[i8_index(K, N, k, id)]) * bf(x[k]);
       sum = sum + a;
     }
     const float v = sum * scales[id];

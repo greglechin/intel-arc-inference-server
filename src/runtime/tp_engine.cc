@@ -9,7 +9,6 @@
 
 #include "l0/error.h"
 #include "model/qwen35.h"
-#include "runtime/pipeline_place.h"
 #include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/tp_engine_card.h"
 #include "runtime/tp_gather.h"
@@ -19,6 +18,24 @@ namespace runtime {
 namespace {
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
+
+size_t weight_bytes(const loader::DeviceWeight& w) { return w.mem.size() + (w.scales ? w.scales->size() : 0); }
+
+// Every device byte a card's model holds: weights, small tensors, the embedding, the final norm, the RoPE table,
+// the MTP head (LoadReport::mtp_bytes' allocations) - memory_line()'s `model` term.
+size_t model_device_bytes(const loader::LoadedModel& m) {
+  size_t t = m.embed.size() + m.final_norm.size() + m.rope.size();
+  for (const auto& kv : m.linears) t += weight_bytes(kv.second);
+  for (const loader::SmallTensors& s : m.layer_small) t += s.norms.size() + s.gdn.size();
+  for (const auto& kv : m.ab_prefill) t += weight_bytes(kv.second);
+  if (m.mtp) {
+    const loader::MtpHead& h = *m.mtp;
+    t += weight_bytes(h.fc) + weight_bytes(h.qkv) + weight_bytes(h.o) + h.norms.size() + h.fa.size();
+    if (h.gate_up) t += weight_bytes(*h.gate_up);
+    if (h.down) t += weight_bytes(*h.down);
+  }
+  return t;
+}
 
 const char* status_name(uint32_t s) {
   return s == tp::kTimeout ? "timed out (the flag never reached the call)"
@@ -135,6 +152,7 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     // The card's real rows: card 0's half is all real, card 1's ends at the tokenizer's count (argmax.cl's mask).
     const uint32_t first = r * rows;
     link.vocab_used = desc->vocab_used > first ? std::min(rows, desc->vocab_used - first) : 0;
+    top_variant_[r] = TopLogits::variant(rows, link.vocab_used);
     // the head's descriptor - the one-card model's (the head is whole on each card; tp_card_desc is cut
     // from model::qwen38(), the one model TP is built for).
     link.head = mtp_ ? &model::qwen38() : nullptr;
@@ -990,6 +1008,7 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) const {
   tp::KvSplit ks{};
   if (mtp_) ks = tp::kv_split(d.fa_layers, model::kTpSize * d.fa_kv_heads, cd(0).mtp->kv_lay.kv_heads, kv_, n);
   const size_t out_tensor = 2 * tensor + ks.head_tensor();
+  std::vector<uint8_t> staged;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     const PersistentBuffers& p = cd(r).persist;
     size_t at = 0;   // in the card's own layout
@@ -997,9 +1016,15 @@ void TpEngine::save_kv(uint32_t begin, uint32_t end, void* host) const {
       const size_t t = at / tensor, in = at % tensor;
       const size_t unit = in < rows ? p.kv_lay.row_bytes() : p.kv_lay.scale_row_bytes();
       uint8_t* dst = h + t * out_tensor + 2 * in + (in < rows ? 0 : ks.rows_head) + r * unit;
-      // a card's K (V) is at most 16 layers x 262144 positions (the trained context; a pool's too) x 1 KiB = 4 GiB
-      contract_assert(run.end <= kCopyRowsReach);
-      copy_rows(snap_copy(r), dst, 2 * unit, run.dev, unit, unit, run.bytes / unit);
+      if (run.end <= kCopyRowsReach) {
+        copy_rows(snap_copy(r), dst, 2 * unit, run.dev, unit, unit, run.bytes / unit);
+      } else {   // past 4 GiB (a page pool of several requests, 645,120 positions at --max-num-seqs 4): a plain copy
+                 // to the host, then the rows to their places, as load_kv writes them
+        staged.resize(run.bytes);
+        snap_copy(r).copy(staged.data(), run.dev, run.bytes);
+        snap_copy(r).host_synchronize();
+        for (size_t i = 0; i < run.bytes / unit; ++i) std::memcpy(dst + i * 2 * unit, staged.data() + i * unit, unit);
+      }
       at += run.bytes;
     }
   }
@@ -1557,6 +1582,53 @@ void TpEngine::read_draft_logits_into(float* host, uint32_t i) const {
   for (uint32_t r = 0; r < model::kTpSize; ++r)
     cd(r).imm.copy(host + size_t(r) * N, cd(r).mtp->logits.as<float>() + size_t(i) * model::Qwen35::kVocab,
                    size_t(N) * sizeof(float));
+}
+
+uint32_t TpEngine::top_logits_width(uint32_t vocab_used) const {
+  if (vocab_used != cd(0).model.desc->vocab_used) return 0;
+  for (const std::string& v : top_variant_)
+    if (v.empty()) return 0;
+  return model::kTpSize * kTopLogits;
+}
+
+void TpEngine::read_top_logits_into(uint32_t* ids, float* logits, uint32_t rows) {
+  // a run's rows of the last verify_rows until its commit; a plain step or a prompt after it writes row 0
+  const Seq& s = seq();
+  top_rows_at(s.from_rows && s.verify_k != kNoVerify ? s.rows_row0 : 0, rows, ids, logits);
+}
+
+void TpEngine::read_draft_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t m) {
+  // the row draft lists' logits are the decode scratch's rows (read_draft_rows_logits_into)
+  top_rows_at(m, 1, ids, logits);
+}
+
+void TpEngine::top_rows_at(uint32_t row0, uint32_t rows, uint32_t* ids, float* logits) {
+  if (top_variant_[0].empty() || top_variant_[1].empty())
+    throw std::logic_error("read_top_logits_into: no candidate binary at this vocabulary");
+  const uint32_t N = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {
+    Card& c = cd(r);
+    if (rows == 0 || size_t(row0 + rows) * N * 4 > c.buffers.logits.size() ||
+        TopLogits::scratch_bytes(N, rows) > c.buffers.attn_part.size())
+      throw std::out_of_range("read_top_logits_into: " + std::to_string(rows) + " rows");
+    if (!c.top) c.top = std::make_unique<TopLogits>(c.ctx, top_variant_[r], N);
+    c.top->read(c.imm, c.buffers.logits.as<float>() + size_t(row0) * N, rows, c.buffers.attn_part.ptr(), r * N,
+                ids + r * kTopLogits, logits + r * kTopLogits, model::kTpSize * kTopLogits);
+  }
+}
+
+void TpEngine::read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i) {
+  require_mtp("read_draft_top_logits_into");
+  if (top_variant_[0].empty() || top_variant_[1].empty())
+    throw std::logic_error("read_draft_top_logits_into: no candidate binary at this vocabulary");
+  if (i >= kMaxDraft) throw std::out_of_range("runtime::TpEngine::read_draft_top_logits_into: row " + std::to_string(i));
+  const uint32_t N = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {
+    Card& c = cd(r);
+    if (!c.top) c.top = std::make_unique<TopLogits>(c.ctx, top_variant_[r], N);
+    c.top->read(c.imm, c.mtp->logits.as<float>() + size_t(i) * model::Qwen35::kVocab, 1, c.buffers.attn_part.ptr(),
+                r * N, ids + r * kTopLogits, logits + r * kTopLogits, model::kTpSize * kTopLogits);
+  }
 }
 
 float* TpEngine::host_rows(size_t floats) {

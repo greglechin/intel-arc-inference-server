@@ -270,7 +270,8 @@ int dflash_main(const std::string& snapshot, const std::string& golden, const st
   std::printf("D2: the batched draft of four requests: each request's first draft its own draft's, the rest near it "
               "(the batched attention's key split and its 32-row linears round apart from the 8-row pass)\n");
   // D3: rounds together against each alone
-  const auto lone_rounds = [&](uint32_t slot, uint32_t k, uint32_t n, std::vector<std::vector<float>>* last_rows) {
+  // rows[i]: the lone verify row that chose out[i] (rows[0] empty: the prompt pass chose it)
+  const auto lone_rounds = [&](uint32_t slot, uint32_t k, uint32_t n, std::vector<std::vector<float>>& rows_out) {
     e.select(slot);
     e.reset();
     uint32_t next = e.prefill(prompts[slot], chunk);
@@ -282,9 +283,10 @@ int dflash_main(const std::string& snapshot, const std::string& golden, const st
       const auto pred = e.verify(rows);
       uint32_t acc = 1;
       while (acc <= k && rows[acc] == pred[acc - 1]) ++acc;
-      if (last_rows) {
-        last_rows->assign(acc, std::vector<float>(D::vocab_used));
-        for (uint32_t r = 0; r < acc; ++r) e.read_logits(r, (*last_rows)[r]);
+      if (rows_out.empty()) rows_out.emplace_back();
+      for (uint32_t r = 0; r < acc; ++r) {
+        rows_out.emplace_back(D::vocab_used);
+        e.read_logits(r, rows_out.back());
       }
       out.insert(out.end(), rows.begin(), rows.begin() + acc);
       next = pred[acc - 1];
@@ -324,29 +326,14 @@ int dflash_main(const std::string& snapshot, const std::string& golden, const st
       }
     }
     for (uint32_t s = 0; s < n; ++s) {
-      const auto own = lone_rounds(s, k, 8, nullptr);
+      std::vector<std::vector<float>> rows;
+      const auto own = lone_rounds(s, k, 8, rows);
       const size_t len = std::min(own.size(), together[s].size());
       size_t i = 0;
       while (i < len && own[i] == together[s][i]) ++i;
       std::printf("D3: %u requests at K %u, request %u: %zu of %zu ids equal its rounds alone\n", n, k, s, i, len);
-      if (i < len) {   // judged on the lone run's row where it parts
-        std::vector<std::vector<float>> rows;
-        e.select(s);
-        e.reset();
-        (void)e.prefill(prompts[s], chunk);
-        // replay the shared prefix one id a step to the parting row
-        uint32_t id = own[0];
-        for (size_t j = 1; j < i; ++j) {
-          CHECK(e.verify({&id, 1})[0] == own[j]);
-          e.commit(1);
-          id = own[j];
-        }
-        std::vector<float> row(D::vocab_used);
-        e.verify({&id, 1});
-        e.read_logits(0, row);
-        e.commit(1);
-        (void)near_tie(row, own[i], together[s][i]);   // printed: J1 is the row step's judge
-      }
+      // judged on the lone run's own row where it parts (a one-row replay rounds apart from its K + 1-row verifies)
+      if (i < len) (void)near_tie(rows[i], own[i], together[s][i]);   // printed: J1 is the row step's judge
     }
   }
   // D4: a request three positions from its cap drafts in the batched pass as alone (the block's rows past the cap

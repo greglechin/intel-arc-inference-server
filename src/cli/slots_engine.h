@@ -34,7 +34,7 @@
 // the rows' and drafts' logits gathered from both cards' halves, the drafts written into both cards' Controls, the
 // DFlash drafts one slot after another (TpEngine::draft_tap_rows), a prompt cut at the pair's rows (two chunks).
 #include <algorithm>
-#include <chrono>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -57,6 +57,7 @@
 #include "server/adaptive_k.h"
 #include "server/batch_engine.h"
 #include "server/spec_accept.h"
+#include "server/step_k.h"
 
 namespace cli {
 
@@ -98,6 +99,13 @@ template <> struct SlotsTraits<runtime::Engine> {
   }
   static void draft(runtime::Engine& e, Adapter& a, float* host, uint32_t t) {
     a.imm.copy(host, e.mtp_logits_device() + size_t(t) * V, V * sizeof(float));
+  }
+  // ... the same draft rows as candidates (the engine's kTopLogits best ids and logits a row)
+  static void draft_row_top(runtime::Engine& e, uint32_t* ids, float* logits, uint32_t m) {
+    e.read_top_logits_at(e.rows_logits_device() + size_t(m) * V, 1, ids, logits);
+  }
+  static void draft_top(runtime::Engine& e, uint32_t* ids, float* logits, uint32_t t) {
+    e.read_draft_top_logits_into(ids, logits, t);
   }
   // DFlash: the drafter, its sampled form, the batched pass and a slot's readback
   static bool dflash(runtime::Engine& e) { return e.tap_drafter() != nullptr; }
@@ -155,6 +163,12 @@ template <> struct SlotsTraits<runtime::TpEngine> {
     e.read_draft_rows_logits_into(host, m);
   }
   static void draft(runtime::TpEngine& e, Adapter&, float* host, uint32_t t) { e.read_draft_logits_into(host, t); }
+  static void draft_row_top(runtime::TpEngine& e, uint32_t* ids, float* logits, uint32_t m) {
+    e.read_draft_rows_top_logits_into(ids, logits, m);
+  }
+  static void draft_top(runtime::TpEngine& e, uint32_t* ids, float* logits, uint32_t t) {
+    e.read_draft_top_logits_into(ids, logits, t);
+  }
   static bool dflash(runtime::TpEngine& e) { return e.has_drafter(); }
   static bool samples(runtime::TpEngine& e) { return e.tap_samples(); }
   static void draft_rows(runtime::TpEngine& e, const std::vector<SlotDraft>& runs, const std::vector<uint32_t>&) {
@@ -442,20 +456,35 @@ class SlotsEngineT : public server::BatchEngineIface {
     return active > mtp_active_max_ ? active : step_rows(active);
   }
   double row_cost(const std::vector<uint32_t>& ks) override {
-    if constexpr (Traits::kLookupInside) {   // Inkling's 8-row lists: the costs it measures (the plain step the unit)
+    // Qwen4 beside the drafter verifies every step of several requests in one 16-row list, its rows split by the drafts
+    // (two requests 8 each, three one at 8, four 4 each), or two requests at 4 rows each in an 8-row list at its
+    // measured price; a draft past what the lists take costs infinity - the deal gives the 8 rows of three to the
+    // request likeliest to keep its drafts, and two requests the 8-row list unless their drafts pay for the 16.
+    if constexpr (requires { Traits::row_price(e_, ks); })
+      if (df_) return Traits::row_price(e_, ks);
+    if constexpr (Traits::kLookupInside) {   // Inkling's 8-row lists: the model's table (the plain step the unit)
       if (!live_) return 0;
       server::RowCost c = live_->row_cost(live_pos_);
       c.dflash = df_;
       return c.step(ks);
     }
     if (e_.max_rows() <= E::kMaxRows) return 0;   // the 8-row lists: the round-robin deal
-    // The deal's cost table is the server's own measured one (LiveCost::row_cost) when set; the hardcoded table is
-    // only its prior.
+    // The deal's cost table is the mode's (LiveCost::row_cost) when set, else Qwen3.8's.
     if (live_) return live_->row_cost(live_pos_).step(ks);
     return server::RowCost{df_}.step(ks);
   }
-  // The round costs this engine times into `live_` as the server serves (EngineAdapter's); the lone-row steps are
-  // timed by the slot's own adapter, the batched steps here.
+  // The confidence cut of a step of several rows beside the drafter: after the draft pass each row's drafts are kept
+  // at the running product of their selector probabilities calibrated by position (server::DraftCalib from `seed`, the
+  // model's drafter's measured rates, then the rows this engine verifies), and the step verifies the count of each
+  // row's drafts with the most expected ids per cost of the step (row_cost; server::deal_by_cost) - a row whose drafts
+  // are unlikely to be kept verifies fewer, down to its pending id alone, where that makes the step's list cheaper. A
+  // lone row's round takes its adapter's stop over the same seed (the one-request server's).
+  void set_draft_calib(const server::DraftCalib::SeedTable& seed) {
+    calib_.emplace(seed, 100.0);
+    if constexpr (requires(EngineAdapter& a) { a.set_draft_stop(true, seed); })
+      for (auto& a : adapters_) a->set_draft_stop(true, seed);
+  }
+  // The round costs the deal and the lone rows' stops price at (server::LiveCost: the model's table).
   void set_live_costs(server::LiveCost* live) {
     live_ = live;
     for (auto& a : adapters_) a->set_live_costs(live);
@@ -484,7 +513,7 @@ class SlotsEngineT : public server::BatchEngineIface {
       if (r.choose != nullptr) return {a.step_chosen(*r.sampling, r.k, *r.choose)};   // the per-step choice
       if (a.mtp_k() > 0) {
         auto run = a.step_many(*r.sampling, r.k);
-        if (Traits::kLookupInside && r.drafted != nullptr) *r.drafted = a.drafted(r.k);   // its stop rule's count
+        if (r.drafted != nullptr) *r.drafted = a.drafted(r.k);   // its stop rule's count
         return {run};
       }
       return {{a.step(*r.sampling)}};
@@ -567,6 +596,21 @@ class SlotsEngineT : public server::BatchEngineIface {
     return {};
   }
   // The MTP head's (and prompt lookup's) batched iteration - Qwen3.8's engines.
+  // A sampled row's p after a row step's verify (its k drafts' k + 1 rows at r0, a plain row's one): the request's
+  // candidate rows where its adapter reads them (PipelineEngineAdapterT::read_top / EngineAdapter::read_top on the
+  // selected slot's rows of the step, Inkling's read_top at the step's row r0), else the whole rows into p_host.
+  std::optional<server::TopRows> row_p(EngineAdapter& a, uint32_t slot, const server::Sampling& s, float* p_host,
+                                       uint32_t r0, uint32_t k) {
+    if constexpr (requires { a.read_top(s, k, r0); }) {
+      if (std::optional<server::TopRows> top = a.read_top(s, k + 1, r0)) return top;
+    } else if constexpr (requires { a.read_top(s, k); }) {
+      e_.select(slot);
+      if (std::optional<server::TopRows> top = a.read_top(s, k + 1)) return top;
+    }
+    Traits::rows(e_, a, p_host, r0, k + 1);
+    return std::nullopt;
+  }
+
   std::vector<std::vector<uint32_t>> batched_mtp(const std::vector<SpecRow>& rows) {
     ++batched_steps_;
     flush_all();   // every slot committed: the row lists' saved rows are rewritten below
@@ -643,10 +687,25 @@ class SlotsEngineT : public server::BatchEngineIface {
     // The repetition penalty's tail for a sampled draft: the row's pending id and the drafts it has drawn so far.
     std::vector<std::vector<uint32_t>> hist(rows.size());
     for (size_t i : mtp) hist[i] = {xs[i]};
-    // `read` fills the draft's logits row into the host row given
-    auto sample_q = [&](size_t i, uint32_t t, const std::function<void(EngineAdapter&, float*)>& read) {
+    // A sampled row's draft rows as candidates (512 B a draft instead of ~1 MB) where its p rows are read so too
+    // (row_p: the adapter's read_top rule): row q_row[i] + t of q_ids / q_logits, `wq` wide.
+    const uint32_t wq = e_.top_logits_width(vocab_used_);
+    std::vector<uint32_t> q_ids(q_used * wq);
+    std::vector<float> q_logits(q_used * wq);
+    const auto q_top = [&](size_t i) { return wq != 0 && server::top_rows_exact(*rows[i].sampling, E::kTopLogits); };
+    const auto tq = [&](size_t i) {
+      return server::TopRows{q_ids.data() + q_row[i] * wq, q_logits.data() + q_row[i] * wq, wq, E::kTopLogits};
+    };
+    // `read` fills the draft's logits row into the host row given, `read_top` its candidates into the ids and logits
+    auto sample_q = [&](size_t i, uint32_t t, const std::function<void(EngineAdapter&, float*)>& read,
+                        const std::function<void(uint32_t*, float*)>& read_top) {
       const SpecRow& r = rows[i];
       EngineAdapter& a = *adapters_.at(r.slot);
+      if (q_top(i)) {
+        read_top(q_ids.data() + (q_row[i] + t) * wq, q_logits.data() + (q_row[i] + t) * wq);
+        hist[i].push_back(server::sample_draft(tq(i), t, vocab_used_, *r.sampling, a.rng));
+        return hist[i].back();
+      }
       float* q = q_host + (q_row[i] + t) * V;
       read(a, q);
       hist[i].push_back(server::sample_draft(q, vocab_used_, *r.sampling, a.rng, hist[i]));
@@ -655,25 +714,23 @@ class SlotsEngineT : public server::BatchEngineIface {
     if (mtp.size() >= 2 && deepest > 0 && mtp.size() <= E::kMaxDraftRows) {
       std::vector<typename Traits::Run> dr;
       for (size_t i : mtp) dr.push_back({rows[i].slot, ks[i]});
-      const auto td = std::chrono::steady_clock::now();
       e_.draft_rows(dr, [&](size_t m, uint32_t t, uint32_t argmax) {
         const size_t i = mtp[m];
         if (rows[i].sampling->greedy || t >= ks[i]) return argmax;
-        return sample_q(i, t, [&](EngineAdapter& a, float* q) { Traits::draft_row(e_, a, q, uint32_t(m)); });
+        return sample_q(i, t, [&](EngineAdapter& a, float* q) { Traits::draft_row(e_, a, q, uint32_t(m)); },
+                        [&](uint32_t* id, float* lg) { Traits::draft_row_top(e_, id, lg, uint32_t(m)); });
       });
-      if (live_) live_->draft(live_pos_, deepest, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count());
     } else {
-      const auto td = std::chrono::steady_clock::now();
       for (size_t i : mtp) {
         e_.select(rows[i].slot);
         if (rows[i].sampling->greedy)
           e_.draft(ks[i]);
         else
           e_.draft(ks[i], [&](uint32_t t) {
-            return sample_q(i, t, [&](EngineAdapter& a, float* q) { Traits::draft(e_, a, q, t); });
+            return sample_q(i, t, [&](EngineAdapter& a, float* q) { Traits::draft(e_, a, q, t); },
+                            [&](uint32_t* id, float* lg) { Traits::draft_top(e_, id, lg, t); });
           });
       }
-      if (live_) live_->draft(live_pos_, deepest, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count());
     }
     for (size_t i : mtp) {
       e_.select(rows[i].slot);
@@ -689,13 +746,7 @@ class SlotsEngineT : public server::BatchEngineIface {
       runs.push_back({row.slot, k});
       live_pos_ = std::max(live_pos_, e_.pos());
     }
-    {
-      uint32_t total_rows = 0;
-      for (const auto& r : runs) total_rows += r.k + 1;
-      const auto tv = std::chrono::steady_clock::now();
-      e_.verify_rows(runs);
-      if (live_) live_->verify(live_pos_, total_rows, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count());
-    }
+    e_.verify_rows(runs);
     const uint32_t* ids = e_.rows_ids();
     std::vector<std::vector<uint32_t>> out(rows.size());
     uint32_t r0 = 0;
@@ -708,17 +759,25 @@ class SlotsEngineT : public server::BatchEngineIface {
         acc = server::accept_greedy(ids + r0, drafts[i].data(), k);
       } else {
         a.seed_rng(*r.sampling);
-        Traits::rows(e_, a, p_host, r0, k + 1);
+        const std::optional<server::TopRows> top = row_p(a, r.slot, *r.sampling, p_host, r0, k);
         std::vector<uint32_t> history{xs[i]};   // the repetition penalty's tail: the pending id, then the drafts
         history.insert(history.end(), drafts[i].begin(), drafts[i].begin() + k);
         if (k == 0) {
           acc.accepted = 0;
-          acc.next_token = sample(p_host, vocab_used_, *r.sampling, a.rng, history);
+          acc.next_token = top ? server::draw(*top, 0, vocab_used_, *r.sampling, a.rng)
+                               : sample(p_host, vocab_used_, *r.sampling, a.rng, history);
         } else if (looked[i]) {
-          acc = server::accept_point_mass(p_host, drafts[i].data(), k, vocab_used_, V, *r.sampling, a.rng, history);
+          acc = top ? server::accept_point_mass(*top, drafts[i].data(), k, vocab_used_, *r.sampling, a.rng)
+                    : server::accept_point_mass(p_host, drafts[i].data(), k, vocab_used_, V, *r.sampling, a.rng,
+                                                history);
         } else {
-          acc = server::accept_sampled(p_host, q_host + q_row[i] * V, drafts[i].data(), k, vocab_used_, V,
-                                       *r.sampling, a.rng, history);
+          const float* q = q_host + q_row[i] * V;
+          if (top && q_top(i))
+            acc = server::accept_sampled(*top, tq(i), drafts[i].data(), k, vocab_used_, *r.sampling, a.rng);
+          else
+            acc = top ? server::accept_sampled(*top, q, drafts[i].data(), k, vocab_used_, V, *r.sampling, a.rng)
+                      : server::accept_sampled(p_host, q, drafts[i].data(), k, vocab_used_, V, *r.sampling, a.rng,
+                                               history);
         }
       }
       Pending& pd = pending_[r.slot];
@@ -793,26 +852,41 @@ class SlotsEngineT : public server::BatchEngineIface {
       draft.push_back(d);
       anchors.push_back(xs[i]);
     }
-    if (!draft.empty()) {
-      const auto td = std::chrono::steady_clock::now();
-      Traits::draft_rows(e_, draft, anchors);
-      uint32_t dd = 0;
-      for (const auto& r : runs) dd = std::max(dd, r.k);
-      if (live_) live_->draft(live_pos_, dd, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count());
-    }
+    if (!draft.empty()) Traits::draft_rows(e_, draft, anchors);
     for (size_t i = 0; i < rows.size(); ++i)
       if (runs[i].k > 0 && !looked[i]) {
         const runtime::dflash::DFlashDraftOut& o = Traits::readback(e_, rows[i].slot);
         drafts[i].assign(o.ids, o.ids + runs[i].k);
       }
-    const uint32_t* ids = nullptr;
-    {
-      uint32_t total_rows = 0;
-      for (const auto& r : runs) total_rows += r.k + 1;
-      const auto tv = std::chrono::steady_clock::now();
-      ids = Traits::verify_rows(e_, runs, xs, drafts);
-      if (live_) live_->verify(live_pos_, total_rows, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count());
+    std::vector<std::array<float, server::DraftCalib::kPositions>> p(rows.size());
+    const bool cut = calib_ && !draft.empty() && std::ranges::none_of(looked, [](bool b) { return b; }) &&
+                     row_cost(std::vector<uint32_t>(rows.size(), 0)) > 0;
+    if (cut) {   // the confidence cut (set_draft_calib)
+      std::vector<std::vector<double>> kept(rows.size());
+      std::vector<uint32_t> want(rows.size());
+      uint32_t budget = 0;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        want[i] = std::min(runs[i].k, server::DraftCalib::kPositions);
+        budget += want[i] + 1;
+        if (want[i] == 0) continue;
+        const runtime::dflash::DFlashDraftOut& o = Traits::readback(e_, rows[i].slot);
+        double s = 1.0;
+        for (uint32_t j = 0; j < want[i]; ++j) {
+          p[i][j] = float(server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK,
+                                           temps[i] > 0 ? temps[i] : 1.0f)
+                              .prob(o.ids[j]));
+          kept[i].push_back(s *= calib_->rate(j, p[i][j]));
+        }
+      }
+      const std::vector<uint32_t> ks =
+          server::deal_by_cost(kept, want, budget, [&](const std::vector<uint32_t>& x) { return row_cost(x); });
+      for (size_t i = 0; i < rows.size(); ++i) {
+        runs[i].k = ks[i];
+        drafts[i].resize(ks[i]);
+        if (rows[i].drafted != nullptr) *rows[i].drafted = ks[i];
+      }
     }
+    const uint32_t* ids = Traits::verify_rows(e_, runs, xs, drafts);
     std::vector<std::vector<uint32_t>> out(rows.size());
     uint32_t r0 = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -824,23 +898,28 @@ class SlotsEngineT : public server::BatchEngineIface {
         acc = server::accept_greedy(ids + r0, drafts[i].data(), k);
       } else {
         Traits::seed_rng(a, *r.sampling);
-        Traits::rows(e_, a, p_host, r0, k + 1);
+        const std::optional<server::TopRows> top = row_p(a, r.slot, *r.sampling, p_host, r0, k);
         std::vector<uint32_t> history{xs[i]};   // the repetition penalty's tail: the pending id, then the drafts
         history.insert(history.end(), drafts[i].begin(), drafts[i].begin() + k);
         if (k == 0) {
-          acc.next_token = sample(p_host, vocab_used_, *r.sampling, Traits::rng(a), history);
+          acc.next_token = top ? server::draw(*top, 0, vocab_used_, *r.sampling, Traits::rng(a))
+                               : sample(p_host, vocab_used_, *r.sampling, Traits::rng(a), history);
         } else if (looked[i]) {   // deterministic drafts: the point-mass rule
-          acc = server::accept_point_mass(p_host, drafts[i].data(), k, vocab_used_, V, *r.sampling, Traits::rng(a),
-                                          history);
+          acc = top ? server::accept_point_mass(*top, drafts[i].data(), k, vocab_used_, *r.sampling, Traits::rng(a))
+                    : server::accept_point_mass(p_host, drafts[i].data(), k, vocab_used_, V, *r.sampling,
+                                                Traits::rng(a), history);
         } else {
           const runtime::dflash::DFlashDraftOut& o = Traits::readback(e_, r.slot);
           server::SparseQ q[E::kMaxRows];
           for (uint32_t j = 0; j < k; ++j)
             q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, temps[i]);
-          acc = server::accept_sparse(p_host, q, drafts[i].data(), k, vocab_used_, V, *r.sampling, Traits::rng(a),
-                                      history);
+          acc = top ? server::accept_sparse(*top, q, drafts[i].data(), k, vocab_used_, *r.sampling, Traits::rng(a))
+                    : server::accept_sparse(p_host, q, drafts[i].data(), k, vocab_used_, V, *r.sampling,
+                                            Traits::rng(a), history);
         }
       }
+      if (cut)   // the verified drafts up to the first rejection
+        for (uint32_t j = 0; j < k && j <= acc.accepted; ++j) calib_->observe(j, p[i][j], j < acc.accepted);
       Pending& pd = pending_[r.slot];
       pd.on = true;
       e_.select(r.slot);
@@ -876,7 +955,8 @@ class SlotsEngineT : public server::BatchEngineIface {
   std::vector<Pending> pending_;
   std::unique_ptr<l0::Mem> host_;
   uint64_t batched_steps_ = 0, lone_steps_ = 0;
-  server::LiveCost* live_ = nullptr;        // set_live_costs; the batched steps timed into it
+  server::LiveCost* live_ = nullptr;        // set_live_costs
+  std::optional<server::DraftCalib> calib_;   // set_draft_calib
   uint32_t live_pos_ = server::LiveCost::kFirstDepth;   // the rows' depth the deal prices at
 };
 

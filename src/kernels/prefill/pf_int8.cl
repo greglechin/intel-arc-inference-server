@@ -304,6 +304,16 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #ifndef B16_EPI
 #define B16_EPI 0
 #endif
+// I8_GROUP 1 (the kernels test's hyper-connection up-mix bench only): per-group scales in the k loop instead of
+// whole-K int32 sums - each 32-k dpas sums into a fresh int32 atom, folded at once into fp32 as
+// acc += f32(i32) x (xs[m][k / 64] x ws[k / 32][n]) (activations in groups of 64, the weights' groups of 32); the
+// plain epilogue stores acc. xs is [M][K / 64], ws [K / 32][N].
+#ifndef I8_GROUP
+#define I8_GROUP 0
+#endif
+#if I8_GROUP && (SILU_EPI || RESID_EPI || B16_EPI)
+#error "pf_gemm_i8: the per-group form has the plain epilogue only"
+#endif
 // pw8_gemm (tools/probe/probe_w8a8.cl), the gsweep tile: WG 256 x 128, 32
 // sub-groups 8 (m) x 4 (n), per sub-group 32 m x 32 n, B int8 VNNI-4, int32
 // accumulation over the whole K. Mainloop and plain epilogue copied verbatim
@@ -315,8 +325,14 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #ifndef I8_RASTER
 #define I8_RASTER 0
 #endif
+#ifndef HC8_FIN
+#define HC8_FIN 0
+#endif
+#if HC8_FIN
+#pragma OPENCL FP_CONTRACT OFF
+#endif
 #define CHUNK 64
-#define WG_M 256
+#define WG_M (HC8_FIN ? 128 : 256)
 #define SG_M 32
 #define NA 4
 #if I8_WIDE
@@ -337,7 +353,7 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
 #endif
 
-__attribute__((reqd_work_group_size(512, 1, 1)))
+__attribute__((reqd_work_group_size((WG_M / SG_M) * 4 * SG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const float* restrict xs,
                          __global const uint* restrict w8, __global const float* restrict ws,
@@ -345,6 +361,9 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
                          uint ldc
 #if SILU_SIG
                          , __global const ushort* restrict sig
+#elif HC8_FIN
+                         , __global const ushort* restrict xn, __global const ushort* restrict sig,
+                           __global const float* restrict rs, __global const float* restrict nw
 #endif
                          ) {
 #if I8_RASTER
@@ -365,12 +384,19 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
   const int b_w = (int)(N * 4u), b_h = (int)(K / 4u), b_p = (int)(ldb * 4u);
   const int c_w = (int)(N * 4u), c_h = (int)M, c_p = (int)(ldc * 4u);
   const uint NCH = K / CHUNK;
-
+#if I8_GROUP
+  float8 acc[NA][NB];
+  #pragma unroll
+  for (int a = 0; a < NA; ++a)
+    #pragma unroll
+    for (int b = 0; b < NB; ++b) acc[a][b] = (float8)(0.0f);
+#else
   int8 acc[NA][NB];
   #pragma unroll
   for (int a = 0; a < NA; ++a)
     #pragma unroll
     for (int b = 0; b < NB; ++b) acc[a][b] = (int8)(0);
+#endif
 
   #pragma unroll
   for (int pf = 0; pf < 2; ++pf) {
@@ -426,6 +452,13 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
                                                        (int2)((int)(nb + 32u * (uint)p), (int)mb));
     }
 #endif
+#if I8_GROUP
+    float8 xg[NA];
+    #pragma unroll
+    for (int a = 0; a < NA; ++a)
+      #pragma unroll
+      for (int r = 0; r < 8; ++r) xg[a][r] = xs[(size_t)(mb + 8u * (uint)a + (uint)r) * NCH + ch];
+#endif
     #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
       short8 af[NA];
@@ -434,9 +467,18 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
       #pragma unroll
       for (int b = 0; b < NB; ++b) {
         const int8 bv = as_int8(vload8(0, wv[b] + (uint)(8 * ks)));
+#if I8_GROUP
+        const float wg = as_float(intel_sub_group_block_read(
+            (__global const uint*)(ws + (size_t)(2u * ch + (uint)ks) * N + nb + 16u * (uint)b)));
+        #pragma unroll
+        for (int a = 0; a < NA; ++a)
+          acc[a][b] = fma(convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(af[a], bv, (int8)(0))), xg[a] * wg,
+                          acc[a][b]);
+#else
         #pragma unroll
         for (int a = 0; a < NA; ++a)
           acc[a][b] = intel_sub_group_i8_i8_matrix_mad_k32(af[a], bv, acc[a][b]);
+#endif
       }
     }
     intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE);
@@ -481,6 +523,48 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
   }
 #undef PF_SILU_ROW_I8
 #undef PF_SILU
+#elif HC8_FIN
+  const uint lane = get_sub_group_local_id(), col = nb / 4u;
+  float ws_[4], norm[4];
+#pragma unroll
+  for (uint b = 0; b < 4; ++b) {
+    ws_[b] = ws[nb + 16u * b + lane];
+    norm[b] = nw ? nw[b * HC8_FIN + col + lane] : 0.0f;
+  }
+#pragma unroll
+  for (uint a = 0; a < NA; ++a) {
+    const uint row = mb + 8u * a;
+    ushort xv[4][8], ov[8];
+    float r01 = 0.0f, r23 = 0.0f;
+    if (nw) {
+      const size_t i = (size_t)(row + (lane & 7u)) * 4u + (lane >> 3u);
+      r01 = rs[i];
+      r23 = rs[i + 2u];
+    }
+#pragma unroll
+    for (uint b = 0; b < 4; ++b) {
+      intel_sub_group_2d_block_read_16b_8r16x1c((__global void*)xn, N * 2u, M, N * 2u,
+                                               (int2)(b * HC8_FIN + col, row), xv[b]);
+      if (nw)
+#pragma unroll
+        for (uint r = 0; r < 8; ++r)
+          xv[b][r] = rne_bf16(bf16f(xv[b][r]) *
+                              intel_sub_group_shuffle(b < 2 ? r01 : r23, 8u * (b & 1u) + r) * norm[b]);
+    }
+#pragma unroll
+    for (uint r = 0; r < 8; ++r) {
+      const float xsc = xs[row + r];
+      float p[4];
+#pragma unroll
+      for (uint b = 0; b < 4; ++b) {
+        const float u = (float)acc[a][b][r] * (xsc * ws_[b]);
+        p[b] = bf16f(rne_bf16(bf16f(sig[rne_bf16(u)]) * bf16f(xv[b][r])));
+      }
+      ov[r] = rne_bf16((((p[0] + p[1]) + p[2]) + p[3]) * 0.25f);
+    }
+    intel_sub_group_2d_block_write_16b_8r16x1c((__global void*)C, 2 * HC8_FIN, M, 2u * ldc,
+                                              (int2)(col, row), ov);
+  }
 #elif RESID_EPI
 #if !I8_WIDE
 #error "pf_gemm_i8: the residual fold is the wide tile's (atom pairs of 32 columns)"
@@ -532,6 +616,14 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
                                                  (int2)((int)(nb + 16u * (uint)b), (int)(mb + 8u * (uint)a)), ov);
     }
   }
+#elif I8_GROUP
+  #pragma unroll
+  for (int b = 0; b < NB; ++b)
+    #pragma unroll
+    for (int a = 0; a < NA; ++a)
+      intel_sub_group_2d_block_write_32b_8r16x1c(
+          (__global void*)C, c_w, c_h, c_p,
+          (int2)((int)(nb + 16u * (uint)b), (int)(mb + 8u * (uint)a)), (__private uint*)&acc[a][b]);
 #else
   // pw8_gemm's epilogue, unchanged.
   // epilogue: out = (float)acc * (ws[n] * xs[m]); the column is the lane

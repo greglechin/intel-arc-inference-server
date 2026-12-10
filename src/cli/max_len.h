@@ -238,9 +238,9 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
 // 4096 (the three-argument form below) - Qwen3.8 one card, MTP on: max_len 157,184 at 2048 against 133,120 at 4096,
 // prompts 4k 1,850 -> 1,974 t/s (+6.7 %), 30k 1,586 -> 1,685 (+6.2 %). The longer context stays with l0-int8 (its int8
 // cache), two cards, or an explicit --max-len N (4096 only when it fits beside N, as before). Kolibri-1 and Flash-Next settle elsewhere, unchanged. Qwen3.8's two-card
-// servers plan 4096 too (b70_serve.cc; both keep the full 262,144 context at it, tp_plan_test / pp_serve_plan_test):
+// servers plan 4096 too (b70_serve.cc; tp keeps the full 262,144 context at it, tp_plan_test):
 // tp at 4096 rows a card for one request (served cold first token 16k 6.06 -> 5.69 s, 32k 13.28 -> 12.31 s, 4k and
-// decode level), pp 4096-row chunks from 32k ids on (runtime::PipelineEngine::chunk_rows).
+// decode level).
 // The int8 prompt pass (l0-int8) under --max-len auto plans at 4096 the same way, and runs the 4096-row chunks to
 // a prompt's end: its weights' requant runs once a chunk. Qwen3.8 one card, the default
 // server (DFlash drafter, int8 cache): max_len 262,144 -> 245,504, cold prompts' first token 4k 1.49 -> 1.33 s,

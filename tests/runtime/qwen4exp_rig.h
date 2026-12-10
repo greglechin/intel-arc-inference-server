@@ -1,8 +1,8 @@
 #pragma once
-// a Qwen3.8-Flash-Next engine on one or two cards for the card tests (qwen4exp_decode_test,
-// qwen4exp_golden_test, qwen4exp_partial_test, qwen4exp_pp_test) - the CLI's flow (cli/qwen4exp_decode.h) without
-// its argument parsing: the descriptor from the checkpoint, the placement, the load straight onto the devices
-// (the PLE table pinned in host USM), the engine. kolibri_rig.h's arrangement.
+// a Qwen3.8-Flash-Next engine on one card for the card tests (qwen4exp_decode_test, qwen4exp_golden_test,
+// qwen4exp_partial_test) - the CLI's flow (cli/qwen4exp_decode.h) without its argument parsing: the descriptor from
+// the checkpoint, the placement, the load straight onto the card (the PLE table pinned in host USM), the engine.
+// kolibri_rig.h's arrangement; the two-card tests open the second card here too (open(r, 2)).
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -21,8 +21,6 @@ namespace qwen4exp_rig {
 struct Options {
   uint32_t max_len = 16384;
   bool int8_head = false;
-  uint32_t devices = 1;
-  uint32_t split = 0;   // 0 with two devices: runtime::qwen4exp::pp_split at max_len
   uint32_t layers = 0;  // development mode (0: the checkpoint's)
   bool debug_tap = false;
   uint32_t timeout_ms = 60000;
@@ -38,6 +36,7 @@ struct Options {
   uint32_t pool_pages = 0;   // with seqs > 1, the KV page pool's pages (Qwen4ExpDesc::pool_pages; 0: the default)
   const runtime::qwen4exp::ExpertTier* tier = nullptr;   // the expert tier (null: every expert resident)
   bool pf_int8 = false; // the l0-int8 prompt pass (--prefill-backend l0-int8, Qwen4ExpDesc::pf_int8)
+  bool hc_slabs = false;   // the hyper-connection slabs made at load (Q4LoadedModel::hc_slab_bytes at hc_slab_plan)
 };
 
 struct Rig {
@@ -72,16 +71,11 @@ inline void open(Rig& r, uint32_t devices) {
   if (devices == 2) r.ctx.push_back(r.c1.get());
 }
 
-inline model::Q4Placement placement(const model::Qwen4ExpDesc& d, const Options& o) {
-  if (o.devices == 1) return model::Q4Placement::one(d);
-  return model::Q4Placement::two(d, o.split ? o.split : runtime::qwen4exp::pp_split(d, o.max_len, o.int8_head, o.mtp).split);
-}
-
 inline void build(Rig& r, const std::string& snap, const Options& o) {
   r.eng.reset();
-  open(r, o.devices);
+  open(r, 1);
   const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, o.layers, o.kv8, o.pf_int8);
-  const model::Q4Placement p = placement(d, o);
+  const model::Q4Placement p = model::Q4Placement::one(d);
   loader::Q4LoadedModel m = loader::load_qwen4exp(r.ctx, snap, o.max_len, p,
                                                   o.int8_head ? loader::LmHeadForm::Int8 : loader::LmHeadForm::Checkpoint,
                                                   o.layers, o.mtp, o.tier, nullptr, o.pf_rows, o.kv8, false, o.pf_int8);
@@ -94,7 +88,10 @@ inline void build(Rig& r, const std::string& snap, const Options& o) {
   cap.eight_rows = o.eight_rows;
   m.desc.seqs = o.seqs;
   m.desc.pool_pages = o.pool_pages;
-  r.eng = std::make_unique<runtime::qwen4exp::Qwen4ExpEngine>(r.ctx, std::move(m), o.max_len, o.debug_tap, po, cap);
+  if (o.hc_slabs)
+    for (const loader::Q4DevicePart& part : m.parts)
+      m.hc_slab_bytes[part.device] = runtime::qwen4exp::hc_slab_plan(m.desc, part.first, part.end).bytes;
+  r.eng = std::make_unique<runtime::qwen4exp::Qwen4ExpEngine>(*r.c0, std::move(m), o.max_len, o.debug_tap, po, cap);
 }
 
 // The ids of a whitespace-separated file, each < vocab.
@@ -109,8 +106,7 @@ inline std::vector<uint32_t> read_ids(const std::string& p, uint32_t vocab) {
   return ids;
 }
 
-// Every state a replay leaves that the next one reads or a gate compares - per layer, in layer order, whichever
-// device holds it: the route rows, the selections and their diagnostics, every layer's persistent bytes (KV, the
+// Every state a replay leaves that the next one reads or a gate compares - per layer, in layer order: the route rows, the selections and their diagnostics, every layer's persistent bytes (KV, the
 // compressed keys and tail rings, the GDN state and conv rings, the PLE rings), the PLE ids.
 struct State {
   std::vector<float> logits;

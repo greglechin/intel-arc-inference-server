@@ -6,7 +6,7 @@
 // then, after `--reused`, the names other blocks build that the lists bind by name (decode list, prefill
 // binaries, Qwen3.8's argmax_stage1_M<2..4>). Every bound name is built; every binary of that block is bound (nothing
 // dead). Then the launch counts the capture asserts (runtime::qwen4exp::verify_device_launches / draft_launches /
-// mtp_prefill_launches) at 48 layers and the synthetic's 4, one card and two:
+// mtp_prefill_launches) at 48 layers and the synthetic's 4, one card:
 //   verify at M: the decode list at M (791 at 48 layers) + 2 on the PLE layer at M > 1 (q4_pf_ple's three for
 //     q4_ple_block) + the head's KV pass 10 + M on the last device;
 //   a draft step: 27, + 2 when it selects (step 0);
@@ -48,10 +48,8 @@ int main(int argc, char** argv) {
     const model::Qwen4ExpDesc c = model::q4_tp_card(f, 0);
     CHECK_EQ(rq::gdn_pend_layer_bytes(f), kernels::gdn_pend_layer_bytes(16, 48));
     CHECK_EQ(rq::gdn_pend_layer_bytes(c), kernels::gdn_pend_layer_bytes(8, 24));
-    CHECK_EQ(rq::gdn_pend_bytes(f, model::Q4Placement::one(f), 0), size_t(36) * 2 * 1073152);   // 77.3 MB
-    const model::Q4Placement two = model::Q4Placement::two(f, 24);
-    CHECK_EQ(rq::gdn_pend_bytes(f, two, 0) + rq::gdn_pend_bytes(f, two, 1), size_t(36) * 2 * 1073152);
-    CHECK_EQ(rq::gdn_pend_bytes(c, model::Q4Placement::one(c), 0), size_t(36) * 2 * 536576);
+    CHECK_EQ(rq::gdn_pend_bytes(f, model::Q4Placement::one(f)), size_t(36) * 2 * 1073152);   // 77.3 MB
+    CHECK_EQ(rq::gdn_pend_bytes(c, model::Q4Placement::one(c)), size_t(36) * 2 * 536576);
   }
   CHECK_EQ(kq::fc_variant(4), std::string("gemv_bf16_M4_K2560_N2560"));
   CHECK_EQ(kq::pf_ple_verify_variant(), std::string("q4_pf_ple_C4"));
@@ -59,7 +57,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(kq::lm_head_m_variant(2, true), std::string("gemv_i8w_M2_K2560_N248320"));
   // the lists' rule (gemv_kind) - gemm_sm at M >= 2, gemv at M = 1
   CHECK_EQ(kq::qkvg_m_variant(3, true, kernels::gemv_kind(3)), std::string("gemm_sm_M3_K2560_N13312_S2_L0_mg"));
-  CHECK_EQ(kq::qkvz_m_variant(2, kernels::gemv_kind(2)), std::string("gemm_sm_M2_K2560_N16384_S1_L0_mg"));
+  CHECK_EQ(kq::qkvz_m_variant(2, kernels::gemv_kind(2)), std::string("gemm_sm_M2_K2560_N16384_S1_L0_mg_g256"));
   CHECK_EQ(kq::out_m_variant(4, kernels::gemv_kind(4)), std::string("gemm_sm_M4_K6144_N2560_S8_L0_mg"));
   CHECK_EQ(kq::lm_head_m_variant(2, true, kernels::gemv_kind(2)), std::string("gemm_sm_i8w_M2_K2560_N248320_wg"));
   CHECK_EQ(kq::qkvz_m_variant(1, kernels::gemv_kind(1)), std::string("gemv_M1_K2560_N16384_S1_L0"));
@@ -76,6 +74,9 @@ int main(int argc, char** argv) {
           bound.insert(v);
       }
       for (const std::string& v : kq::draft_variants(int8)) bound.insert(v);
+      bound.insert(kq::gdn_defer_runs_variant());   // the list over several requests' verifies
+      for (unsigned M = 2; M <= kq::kMtpVerifyRows; ++M)   // a draft step over several requests
+        for (const std::string& v : kq::draft_rows_variants(M, int8, kernels::gemv_kind(M))) bound.insert(v);
       for (unsigned C : {kq::kPfC, kq::kPfCWide})   // both chunk sizes' head pass
         for (const std::string& v : kq::mtp_prefill_variants(C)) bound.insert(v);
     }
@@ -95,17 +96,12 @@ int main(int argc, char** argv) {
 
   // The launch counts (derived).
   const model::Qwen4ExpDesc& full = model::qwen4exp();
-  const model::Q4Placement one = model::Q4Placement::one(full), two = model::Q4Placement::two(full, 24);
+  const model::Q4Placement one = model::Q4Placement::one(full);
   CHECK_EQ(rq::decode_launches(full, one), size_t(791));
   for (uint32_t M = 1; M <= rq::kVerifyRows; ++M) {
     const size_t want = 791 + (M > 1 ? 2 : 0) + 10 + M;
     CHECK_EQ(rq::verify_launches(full, one, M), want);
-    // two cards: device 0 holds the PLE layer (+2 at M > 1) and ends with _Y_NN; device 1 the head pass
-    CHECK_EQ(rq::verify_device_launches(full, two, 0, M), rq::device_launches(full, two, 0) + (M > 1 ? 2 : 0));
-    CHECK_EQ(rq::verify_device_launches(full, two, 1, M), rq::device_launches(full, two, 1) + 10 + M);
-    std::printf("verify at M = %u: %zu launches at 48 layers on one card, %zu + %zu on two\n", M,
-                rq::verify_launches(full, one, M),
-                rq::verify_device_launches(full, two, 0, M), rq::verify_device_launches(full, two, 1, M));
+    std::printf("verify at M = %u: %zu launches at 48 layers on one card\n", M, rq::verify_launches(full, one, M));
   }
   const model::Qwen4ExpDesc d4 = rq::truncated(full, 4);
   CHECK_EQ(rq::decode_launches(d4, model::Q4Placement::one(d4)), size_t(76));

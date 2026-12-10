@@ -4,7 +4,7 @@
 // and loaded as b70-serve does (cli::qwen4exp::settle with the prefill scratch and the MTP head, the int8 head,
 // --max-len auto).
 //
-//   probe_fn_wide_step <checkpoint> <ids file> pp|tp <depth>[,<depth>...] [profile]
+//   probe_fn_wide_step <checkpoint> <ids file> tp <depth>[,<depth>...] [profile]
 //
 // `profile`: after each depth's rounds, the 16-row list's, the 8-row list's and the 4-row list's launches timed on the
 // device (4 replays), summed by kernel and device.
@@ -16,9 +16,8 @@
 //     (256-id call - 1-chunk call) / (256 / C - 1), which leaves out a call's fixed cost;
 //   - 4 interleaved rounds of a plain step (verify(0), then commit(0)), a 2-row and a 4-row verify (the next ids of the
 //     text as drafts, verify(1) / verify(3), then commit(0)).
-//   - where the engine builds it, a 16-row verify beside them (the text's next 15 ids as drafts, verify(15)), and under
-//     pp the 8-row lists at M = 5..8 (the DFlash drafter's lists, captured here beside the head: their head's KV pass
-//     is the head engine's, which the drafter's lists do not run; CaptureOptions::eight_rows).
+//   - where the engine builds it, a 16-row verify beside them (the text's next 15 ids as drafts, verify(15)), and
+//     where the engine builds them the 8-row lists at M = 5..8 (the DFlash drafter's lists).
 // The plain step and the verifies are the medians of their 16 samples over the four C. Depths move by ~1.2k ids
 // over a depth's run (printed).
 #include <algorithm>
@@ -153,6 +152,7 @@ void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const cha
             std::printf("  %u-row list: %.2f ms wall\n", PM, us / 1000);
             continue;
           }
+          if (label.ends_with(" span")) continue;
           std::istringstream in(label);
           std::string dev, where, entry;
           in >> dev >> where >> entry;
@@ -177,12 +177,12 @@ void run(Eng& e, const Ids& text, const std::vector<uint32_t>& depths, const cha
 
 int main(int argc, char** argv) {
   if (argc != 5 && !(argc == 6 && std::string(argv[5]) == "profile")) {
-    std::fprintf(stderr, "usage: probe_fn_wide_step <checkpoint> <ids file> pp|tp <depth>[,<depth>...] [profile]\n");
+    std::fprintf(stderr, "usage: probe_fn_wide_step <checkpoint> <ids file> tp <depth>[,<depth>...] [profile]\n");
     return 2;
   }
   const bool profile = argc == 6;
   const std::string mode = argv[3];
-  if (mode != "pp" && mode != "tp") return 2;
+  if (mode != "tp") return 2;
   std::vector<uint32_t> depths;
   for (const std::string& s : cq::split_list(argv[4])) depths.push_back(uint32_t(std::stoul(s)));
   cq::DecodeArgs a;
@@ -193,9 +193,8 @@ int main(int argc, char** argv) {
   a.lm_head = loader::LmHeadForm::Int8;
   a.prefill = true;
   a.load_mtp = true;
-  a.pp_given = true;
-  a.pipe.mode = mode == "tp" ? cli::Parallel::Tp : cli::Parallel::Pp;
-  a.pipe.devices = mode == "tp" ? 1 : 2;
+  a.parallel_given = true;
+  a.pipe.mode = cli::Parallel::Tp;
   const model::Qwen4ExpDesc full = loader::qwen4exp_checkpoint_desc(a.path, 0, false);
   const Ids text = cq::read_ids(argv[2], full.vocab, model::q4_model_name(full));
   for (const uint32_t D : depths)
@@ -206,7 +205,7 @@ int main(int argc, char** argv) {
   l0::Context c0(0u);
   l0::Context c1(c0, 1u);
   std::vector<l0::Context*> ctx = {&c0, &c1};
-  const std::array<size_t, runtime::kPpDevices> dev{c0.memory_bytes(), c1.memory_bytes()};
+  const std::array<size_t, model::kQ4TpCards> dev{c0.memory_bytes(), c1.memory_bytes()};
   const loader::Q4PleHost ple(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
   const cq::Settled s = cq::settle(full, a, dev, a.path, &ple);
   loader::Q4LoadedModel model = [&] {
@@ -215,17 +214,9 @@ int main(int argc, char** argv) {
                                  s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, false);
   }();
   std::printf("probe_fn_wide_step: %s, max_len %u, prefill scratch %u rows\n", mode.c_str(), s.max_len, s.pf_rows);
-  if (mode == "tp") {
-    rq::Qwen4ExpTpEngine e(c0, c1, std::move(model), s.max_len, {}, a.host_experts);
-    e.prepare_prefill();
-    std::fprintf(stderr, "experts: the host-memory experts read once in %.0f ms\n", e.read_host_experts());
-    run(e, text, depths, "tp", profile);
-  } else {
-    runtime::CaptureOptions cap;
-    cap.eight_rows = true;   // the 8-row lists beside the head
-    rq::Qwen4ExpEngine e(ctx, std::move(model), s.max_len, false, runtime::PipelineOptions{}, cap, a.host_experts);
-    e.prepare_prefill();
-    run(e, text, depths, "pp", profile);
-  }
+  rq::Qwen4ExpTpEngine e(c0, c1, std::move(model), s.max_len, {}, a.host_experts);
+  e.prepare_prefill();
+  std::fprintf(stderr, "experts: the host-memory experts read once in %.0f ms\n", e.read_host_experts());
+  run(e, text, depths, "tp", profile);
   return 0;
 }

@@ -26,10 +26,10 @@ reference data root where a test or tool reads from it (docs/environment-variabl
   other model's byte test and one timing, or note it in that model's board item or plan with the measured
   numbers, or say in one line why it does not apply. Closed negatives are carried the same way.
 - A change to a model's planner, scratch sizes or prompt walk is carried to every pass and mode it reaches
-  (`--prefill-backend l0` / `l0-int8`, `--kv-cache bf16` / `int8`, one card / `pp` / `tp`) in the same change, and
+  (`--prefill-backend l0` / `l0-int8`, `--kv-cache bf16` / `int8`, one card / `tp`) in the same change, and
   the host-only plan test covers every such combination at the default and the largest context: a combination that
   refuses to start is a regression, even on an opt-in flag.
-- The two-card modes stay in step: a prompt-pass or decode feature built for `pp` or `tp` (chunk widths and their
+- One card and `tp` stay in step: a prompt-pass or decode feature built for one of them (chunk widths and their
   context cut-offs, overlap, prefix cache hooks, buffer sizing) is built for the other in the same change, unless one
   line with a measured number says why it does not apply there.
 

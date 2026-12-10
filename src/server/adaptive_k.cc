@@ -31,7 +31,7 @@ MtpCost MtpCost::tp_int8_head() {
   return c;
 }
 
-// Qwen3.8-Flash-Next, --parallel pp with the expert tier: served 2026-11-16 at a fixed K, medians
+// Qwen3.8-Flash-Next with the expert tier, its layers over two cards: served 2026-11-16 at a fixed K, medians
 // of 3 rounds on 6 real-text prompts and 5 tool calls, one iteration against a plain step of the same prompt: K = 1
 // 1.4-2.1, K = 3 2.0-2.8 (median 2.4) on real text, 3.6 on a short story (h 0.75: each verify row reads its own missed
 // experts from host memory). The table sits in the upper part of the real-text range, so a request whose drafts are
@@ -72,17 +72,8 @@ MtpCost MtpCost::qwen4_35b_one_card() {
 // a draft step over the rows 0.13.
 RowCost RowCost::qwen4_35b_one_card() { return {.mtp_draft = 0.13, .v8 = 1.86, .v16 = 3.89, .v32 = 7.95}; }
 
-// Qwen4-35B-A3B on --parallel pp, the MTP head on card 1: the server's timed costs over served golden, tool-call and
-// depth prompts (2026-12-05, 4.1k rounds at 4096 positions): the plain step 7.35 ms, a verify of 2 / 3 / 4 rows 8.82 /
-// 10.37 / 11.50 ms, a draft 0.93 ms.
-MtpCost MtpCost::qwen4_35b_pp() {
-  MtpCost c;
-  c.verify = {1.00, 1.20, 1.41, 1.56};
-  c.draft = {0.13, 0.25, 0.38};
-  return c;
-}
-
-// Qwen4-35B-A3B on --parallel tp, the same way (4.5k rounds): a verify of 2 / 3 / 4 rows 8.83 / 11.63 / 12.15 ms, a
+// Qwen4-35B-A3B on --parallel tp: the server's timed costs over served golden, tool-call and depth prompts (2026-12-05,
+// 4.5k rounds at 4096 positions): a verify of 2 / 3 / 4 rows 8.83 / 11.63 / 12.15 ms, a
 // draft 0.57 ms, in the plain step of 9.46 ms the load measured (no served round runs it: tp always drafts).
 MtpCost MtpCost::qwen4_35b_tp() {
   MtpCost c;
@@ -91,12 +82,39 @@ MtpCost MtpCost::qwen4_35b_tp() {
   return c;
 }
 
-// Qwen3.8-Flash-Next with the DFlash 2 drafter, --parallel pp: b70-serve's load-time measurement (depth 4096, 2026-11-29,
+// Qwen3.8-Flash-Next with the DFlash 2 drafter, its layers over two cards: b70-serve's load-time measurement (depth 4096, 2026-11-29,
 // a 23.1 ms plain step): 2..4 rows in the 4-row lists, 5..8 in the 8-row lists, the draft pass 0.087.
 MtpCost MtpCost::flash_next_dflash() {
   MtpCost c;
   c.verify = {1.00, 0.85, 0.99, 1.16, 1.38, 1.40, 1.76, 1.92};
   c.draft.assign(7, 0.087);
+  return c;
+}
+
+// Qwen3.8-Flash-Next with the DFlash 2 drafter under tp: b70-serve's load-time measurement (depth 4096, the medians of
+// seven loads 2026-12-08..09, a 12.6..14.0 ms plain step; one load's 8-row verify read 1.96 to 2.48 plain steps). The
+// draft pass scaled by the faster drafter head's top-64 and rescore (qwen4_dflash_rounds, 4k: 1.655 -> 1.573 ms).
+MtpCost MtpCost::tp_flash_next_dflash() {
+  MtpCost c;
+  c.verify = {1.000, 1.175, 1.429, 1.608, 1.664, 1.797, 1.975, 2.089};
+  c.draft.assign(7, 0.120);
+  return c;
+}
+
+// Qwen4-35B-A3B with the DFlash 2 drafter: b70-serve's load-time measurement (depth 4096, the medians of six loads on
+// one card, a 7.4 ms plain step, and of twelve under tp, 5.8 ms, 2026-12-09). The draft pass scaled by the faster
+// drafter head (qwen4_dflash_rounds, 4k: one card 1.362 -> 1.186 ms, tp 1.166 -> 1.059).
+MtpCost MtpCost::qwen4_35b_dflash_one_card() {
+  MtpCost c;
+  c.verify = {1.000, 1.136, 1.284, 1.335, 1.433, 1.533, 1.622, 1.702};
+  c.draft.assign(7, 0.149);
+  return c;
+}
+
+MtpCost MtpCost::qwen4_35b_dflash_tp() {
+  MtpCost c;
+  c.verify = {1.000, 1.228, 1.449, 1.547, 1.494, 1.607, 1.722, 1.818};
+  c.draft.assign(7, 0.169);
   return c;
 }
 
@@ -201,8 +219,7 @@ AdaptiveK::AdaptiveK(const AdaptiveKOptions& opts)
       s_(opts.prior * opts.prior_weight),
       t_(opts.prior_weight),
       cur_(max_k_),
-      probe_gap_(opts.probe_every),
-      sec_(max_k_ + 1, 0.0) {
+      probe_gap_(opts.probe_every) {
   if (!(opts.prior_weight > 0) || !(opts.prior > 0 && opts.prior <= 1))
     throw std::invalid_argument("AdaptiveK: the prior needs 0 < prior <= 1 and a weight > 0");
   if (o_.probe_backoff && o_.warmup == 0) cur_ = best(alpha());
@@ -226,24 +243,41 @@ double RowCost::step(const std::vector<uint32_t>& ks) const {
 
 std::vector<uint32_t> deal_by_cost(const std::vector<double>& alpha, const std::vector<uint32_t>& want, uint32_t budget,
                                    const std::function<double(const std::vector<uint32_t>&)>& cost) {
-  std::vector<uint32_t> k(alpha.size(), 0);
+  std::vector<std::vector<double>> kept(alpha.size());
+  for (size_t n = 0; n < alpha.size(); ++n)
+    for (uint32_t j = 0; j < want[n]; ++j) kept[n].push_back(std::pow(alpha[n], j + 1.0));
+  return deal_by_cost(kept, want, budget, cost);
+}
+
+std::vector<uint32_t> deal_by_cost(const std::vector<std::vector<double>>& kept, const std::vector<uint32_t>& want,
+                                   uint32_t budget, const std::function<double(const std::vector<uint32_t>&)>& cost) {
+  std::vector<uint32_t> k(kept.size(), 0);
   const auto rate = [&] {
     double e = 0;
-    for (size_t n = 0; n < k.size(); ++n) e += AdaptiveK::expected_ids(alpha[n], k[n]);
+    for (size_t n = 0; n < k.size(); ++n) {
+      e += 1.0;
+      for (uint32_t j = 0; j < k[n]; ++j) e += kept[n][j];
+    }
     return e / cost(k);
   };
-  std::vector<uint32_t> best = k;
+  std::vector<uint32_t> best = k, cap = want;
   double best_rate = rate();
-  for (size_t rows = k.size(); rows < budget; ++rows) {
+  for (size_t rows = k.size(); rows < budget;) {
     size_t pick = k.size();
     double gain = -1;
     for (size_t n = 0; n < k.size(); ++n)
-      if (k[n] < want[n] && std::pow(alpha[n], k[n] + 1.0) > gain) {
-        gain = std::pow(alpha[n], k[n] + 1.0);
+      if (k[n] < cap[n] && kept[n][k[n]] > gain) {
+        gain = kept[n][k[n]];
         pick = n;
       }
     if (pick == k.size()) break;
     ++k[pick];
+    if (std::isinf(cost(k))) {   // no list of the engine's takes this draft: the row stays at its drafts
+      --k[pick];
+      cap[pick] = k[pick];
+      continue;
+    }
+    ++rows;
     if (const double r = rate(); r > best_rate) {
       best_rate = r;
       best = k;
@@ -257,9 +291,7 @@ double AdaptiveK::expected_ids(double alpha, uint32_t k) {
   return (1.0 - std::pow(alpha, static_cast<double>(k + 1))) / (1.0 - alpha);
 }
 
-double AdaptiveK::cost(uint32_t k) const {
-  return k > 0 && sec_[k] > 0 && sec_[0] > 0 ? sec_[k] / sec_[0] : o_.cost.cost(k);
-}
+double AdaptiveK::cost(uint32_t k) const { return o_.cost.cost(k); }
 
 double AdaptiveK::rate(double alpha, uint32_t k) const {
   return expected_ids(alpha, k) / cost(k);
@@ -300,21 +332,15 @@ uint32_t AdaptiveK::next(uint32_t pos) {
   else if (!o_.by_depth.empty())
     o_.cost = cost_at_depth(o_.by_depth, pos);
   if (iters_ < o_.warmup) return max_k_;
-  // Timed but no plain step yet: one, so the costs the request measures have their unit (it never runs one at K > 0).
-  if (timed_ && sec_[0] == 0 && cur_ > 0) return 0;
   if (cur_ == 0 && max_k_ > 0 && o_.probe_every > 0 && plain_run_ >= probe_gap_) return 1;
   return cur_;
 }
 
-void AdaptiveK::observe(uint32_t k, uint32_t accepted, double seconds) {
+void AdaptiveK::observe(uint32_t k, uint32_t accepted) {
   if (accepted > k)
     throw std::invalid_argument("AdaptiveK::observe: " + std::to_string(accepted) +
                                 " drafts kept of " + std::to_string(k));
   ++iters_;
-  if (seconds > 0 && k <= max_k_) {
-    sec_[k] = sec_[k] > 0 ? o_.decay * sec_[k] + (1 - o_.decay) * seconds : seconds;
-    timed_ = true;
-  }
   const bool probe = k > 0 && cur_ == 0 && iters_ > o_.warmup;
   if (k == 0) {
     ++plain_run_;   // no drafts, nothing learned
@@ -331,10 +357,8 @@ void AdaptiveK::observe(uint32_t k, uint32_t accepted, double seconds) {
   if (b != cur_ && rate(a, b) > rate(a, cur_) * (1.0 + o_.hysteresis)) cur_ = b;
   if (cur_ > 0)
     probe_gap_ = o_.probe_every;
-  else if (probe && o_.probe_backoff)   // untimed: a rejected probe waits longer, a kept one keeps the short gap
+  else if (probe && o_.probe_backoff)   // a rejected probe waits longer, a kept one keeps the short gap
     probe_gap_ = accepted == 0 ? std::min(probe_gap_ * 2, std::max(o_.probe_max, o_.probe_every)) : o_.probe_every;
-  else if (probe && sec_[1] > 0 && sec_[0] > 0)   // the probe did not pay at this request's own cost: wait longer
-    probe_gap_ = std::min(probe_gap_ * 2, std::max(o_.probe_max, o_.probe_every));
 }
 
 LiveCost::LiveCost(std::vector<std::pair<uint32_t, MtpCost>> prior, RowCost row_prior)
@@ -366,7 +390,7 @@ void LiveCost::seed(uint32_t pos, const std::array<double, kRows>& verify_ms, do
     for (auto& d : c.draft) d *= draft_ms / verify_ms[0] / p.draft.back();
   }
   // The wide prior re-bases to the measured plain step like the depth prior (v8 measured, the wider widths scaled by
-  // the same ratio until seed_wide times them).
+  // the same ratio).
   const double r8 = wide_rebase ? verify_ms[7] / verify_ms[0] / row_prior_.v8 : 1.0;
   const double rd = draft_ms / verify_ms[0] / row_prior_.mtp_draft;
   row_prior_.v8 *= r8;
@@ -380,17 +404,9 @@ void LiveCost::seed(uint32_t pos, const std::array<double, kRows>& verify_ms, do
   d.draft.back() = {draft_ms, kWindow / 4, d.rounds};
 }
 
-void LiveCost::seed_wide(uint32_t pos, double v16_ms, double v32_ms) {
-  const std::lock_guard lock(mu_);
-  Depth& d = d_[depth_index(pos)];
-  d.verify[15] = {v16_ms, kWindow / 4, d.rounds};   // 16 rows
-  d.verify[31] = {v32_ms, kWindow / 4, d.rounds};   // 32 rows
-}
-
 void LiveCost::verify(uint32_t pos, uint32_t rows, double ms) {
   if (rows == 0 || rows > kWideRows) return;
   const std::lock_guard lock(mu_);
-  if (held_) return;
   const uint32_t i = depth_index(pos);
   Depth& d = d_[i];
   Mean& m = d.verify[rows - 1];
@@ -404,17 +420,11 @@ void LiveCost::verify(uint32_t pos, uint32_t rows, double ms) {
 void LiveCost::draft(uint32_t pos, uint32_t k, double ms) {
   if (k == 0 || k > kRows - 1) return;
   const std::lock_guard lock(mu_);
-  if (held_) return;
   const uint32_t i = depth_index(pos);
   Depth& d = d_[i];
   Mean& m = d.draft[k - 1];
   if (m.n && !d.fresh(m)) restart(m, d, cost(i).draft[k - 1]);
   m.add(ms, d.rounds);
-}
-
-void LiveCost::hold() {
-  const std::lock_guard lock(mu_);
-  held_ = true;
 }
 
 // A stale mean starts over from what it reads as (`plain_steps`, the prior or the timed Ks' drafts) at a seed's

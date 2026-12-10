@@ -10,6 +10,7 @@
 #include <string>
 
 #include "check.h"
+#include "kernel_manifest.h"
 #include "kernels/dflash_kernels.h"
 #include "kernels/kernels.h"
 #include "kernels/qwen4exp_kernels.h"
@@ -18,31 +19,33 @@ int main() {
   namespace kd = kernels::dflash;
   size_t n = 0;
   auto built = [&](const std::string& v) {
-    if (!std::ifstream(kernels::path(v)).good()) {
-      std::fprintf(stderr, "not compiled: %s (%s)\n", v.c_str(), kernels::path(v).c_str());
+    if (!kernel_declared(v)) {
+      std::fprintf(stderr, "not declared by CMake: %s\n", v.c_str());
       std::exit(1);
     }
     ++n;
   };
   const std::vector<std::string> v = kd::qwen4_moe_draft_variants();
   for (const std::string& s : v) built(s);
+  for (const std::string& s : kd::qwen4_moe_draft_variants(true)) built(s);   // the packed int4 export
+  CHECK(kd::linear_variant(2, kd::kM, 10240, 2048) == "gemm_sm_M8_K10240_N2048_S1_L1_wg_mg");
   built(kernels::qwen4exp::tap_mean_variant(kernels::qwen4exp::kQwen4Moe));
   built(kernels::qwen4exp::tap_mean_variant(kernels::qwen4exp::kQwen4Moe, 1));
   CHECK(kd::prep_variant(kd::kQwen4Moe) == "df_prep_M8_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320");
   CHECK(kd::proj_wide_variant(kd::kQwen4Moe) == "df_proj_wide_H2048_KV2_D128_R2048");
-  CHECK(kd::attn_variant(kd::kQwen4Moe, 1, 4) == "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_H1_B4_C");
+  CHECK(kd::attn_variant(kd::kQwen4Moe, 1, 4) == "df_attn_M8_Q16KV2_D128_R2048_W2048_P64_H1_B4_C");
   CHECK(kd::attn_dpas_variant(kd::kQwen4Moe, kd::kQwen4MoeAttnKs) ==
-        "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_dpas_k2_g256_blk");
+        "df_attn_M8_Q16KV2_D128_R2048_W2048_P64_dpas_k2_g256_blk");
   CHECK(kd::select_variant(true, kd::kQwen4Moe) == "df_select_M8_K16_Q16_RK256_V248320");
   // several requests' batched draft (one card): the SEQS forms at its shapes, the selector walk Qwen3.8's
   for (const std::string& x : kd::qwen4_moe_seqs_variants()) built(x);
   CHECK(kd::qwen4_moe_seqs_variants() ==
         std::vector<std::string>({"df_prep_M8_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320_SEQS",
-                                  "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_dpas_g256_SEQS",
-                                  "df_attn_M8_Q16KV2_D128_R2048_W2048_P128_H1_B4_C_SEQS",
+                                  "df_attn_M8_Q16KV2_D128_R2048_W2048_P64_dpas_g256_SEQS",
+                                  "df_attn_M8_Q16KV2_D128_R2048_W2048_P64_H1_B4_C_SEQS",
                                   "df_select_M8_K16_Q16_RK256_V248320_SEQS"}));
   for (const char* want : {"gemm_sm_i8w_M8_K10240_N2048_wg", "gemm_sm_i8w_M8_K2048_N12288_wg",
-                           "gemm_sm_i8w_M8_K2048_N512", "gemm_sm_M7_K2048_N248320_S1_L3",
+                           "gemm_sm_i8w_M8_K2048_N512", "gemm_sm_M7_K2048_N248320_S1_L3_mg",
                            "df_candidate_R7_N248320_U248077_K64", "df_rerank_R7_K2048_U248077_C64_Q4"}) {
     bool found = false;
     for (const std::string& s : v) found = found || s == want;

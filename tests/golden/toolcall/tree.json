@@ -318,7 +318,6 @@
   "tools/quantize/README.md",
   "tools/quantize/auto-round-local.patch",
   "tools/quantize/simulate_w4a8.py",
-  "tools/quantize_qwen38_mxfp4.sh",
   "tools/quantize_qwen38_rtn.sh",
   "tools/quantize_qwen38_tuned.sh",
   "tools/rotate/check_rotation.py",

@@ -226,16 +226,28 @@ KOL_PF_DEQUANT(kol_pf_dequant_dn, PF_INTER, PF_D)
 #if INK_PREFILL
 // The expert GEMMs' rows arrive as bf16 (pf_moe_q4gemm's OUT_BF16_LANES: each sum rounded once).
 // The softcapped SwiGLU of the gate||up GEMM's rows (atom 2p gate, 2p + 1 its up):
-// h = rne(4 tanh(g / 4) sigmoid(g) 25 tanh(u / 25)), the GEMM epilogue's former text. As a pass of its own it is
-// ~5x cheaper: inside the GEMM the transcendentals ran at the GEMM's few 256-register threads.
-// Four outputs a work-item (16-byte loads and an 8-byte store).
+// h = rne(4 tanh(g / 4) sigmoid(g) 25 tanh(u / 25)). As a pass of its own it is ~5x cheaper than in the GEMM's epilogue:
+// there the transcendentals ran at the GEMM's few 256-register threads. With q = e^(-|g| / 2) and p = e^(-2 |u| / 25),
+// tanh(|g| / 4) = (1 - q) / (1 + q), tanh(|u| / 25) = (1 - p) / (1 + p) and sigmoid(g) = 1 / (1 + q^2) (g >= 0) or
+// q^2 / (1 + q^2), so the three functions are two exps and one divide; below 1/16 a tanh is its series (1 - q loses
+// too many bits there). Against tanh / exp / divide each: 1.7e-5 of the outputs one bf16 step apart, none further
+// (a real 4,096-id chunk's rows at layers 2, 12, 22), and 0.57 ms a layer at 4k instead of 0.95-0.98.
+// Four outputs a work-item (16-byte loads and an 8-byte store). The grid is sized for the sort's worst case; rows
+// past hdr[H_ROWS] belong to no tile and no work item of the down GEMM reads them, so their work-groups return at once.
 // SWIGLU_WG: its work-group (96; a `--parallel tp` card's 576 columns take 48).
 #ifndef SWIGLU_WG
 #define SWIGLU_WG 96
 #endif
+// tanh(a) for 0 <= a < 1/16: its series to a^7 (the next term is ~1e-12 of a)
+inline float ink_tanh_small(float a) {
+  const float s = a * a;
+  return a + a * s * (-1.f / 3.f + s * (2.f / 15.f + s * (-17.f / 315.f)));
+}
 __attribute__((reqd_work_group_size(SWIGLU_WG, 1, 1)))
-__kernel void ink_prefill_swiglu(__global const ushort* restrict gu, __global ushort* restrict h) {
+__kernel void ink_prefill_swiglu(__global const ushort* restrict gu, __global const uint* restrict hdr,
+                                 __global ushort* restrict h) {
   const uint i = 4 * get_global_id(0), r = get_global_id(1);
+  if (r >= hdr[H_ROWS]) return;
   const size_t at = (size_t)r * 2 * PF_INTER + i / 16 * 32 + i % 16;
   const ushort4 gb = vload4(0, gu + at), ub = vload4(0, gu + at + 16);
   const float4 g4 = (float4)(bf16f(gb.s0), bf16f(gb.s1), bf16f(gb.s2), bf16f(gb.s3));
@@ -245,8 +257,12 @@ __kernel void ink_prefill_swiglu(__global const ushort* restrict gu, __global us
   for (uint c = 0; c < 4; ++c) {
     const float g = c == 0 ? g4.s0 : c == 1 ? g4.s1 : c == 2 ? g4.s2 : g4.s3;
     const float u = c == 0 ? u4.s0 : c == 1 ? u4.s1 : c == 2 ? u4.s2 : u4.s3;
-    const float a = tanh(g / 4.f) * 4.f, b = tanh(u / 25.f) * 25.f;
-    out[c] = rne_bf16(a * (1.f / (1.f + exp(-g))) * b);
+    const float a = fabs(g) * 0.25f, b = fabs(u) * 0.04f;
+    const float q = exp(-2.f * a), p = exp(-2.f * b), q2 = q * q;
+    const float num = (a < 0.0625f ? ink_tanh_small(a) : 1.f - q) * (b < 0.0625f ? ink_tanh_small(b) : 1.f - p) *
+                      (g < 0.f ? q2 : 1.f);
+    const float den = (a < 0.0625f ? 1.f : 1.f + q) * (b < 0.0625f ? 1.f : 1.f + p) * (1.f + q2);
+    out[c] = rne_bf16(as_float(as_uint(100.f * num / den) | ((as_uint(g) ^ as_uint(u)) & 0x80000000u)));
   }
   vstore4(vload4(0, out), 0, h + (size_t)r * PF_INTER + i);
 }

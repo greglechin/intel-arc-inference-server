@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""README.md's tables are for people: every number cell is one plain figure, optionally bold and with a size label in
+"""README.md's measured tables (its Performance section) are for people: every number cell is one plain figure, optionally bold and with a size label in
 brackets ("**5,592** (32k, int8)"). Ranges, (min-max), +- and counts belong in docs/benchmarks.md. A projected row
 (its setup says "projected") may give a range."""
 import pathlib
@@ -11,9 +11,16 @@ FIGURE = re.compile(r"^(\*\*)?~?[0-9][0-9,]*(\.[0-9]+)?(\*\*)?( \([^()]*[a-z][^(
 
 
 def number_cells(text):
-    """(line number, cell) for every cell of a table row that holds a digit, past the row's first two columns."""
-    for n, line in enumerate(text.splitlines(), 1):
-        if not line.startswith("|") or set(line) <= set("|-: "):
+    """(line number, cell) for every cell of a Performance table's body row that holds a digit, past the row's first
+    two columns (a header row, the one above its |---| line, names the columns)."""
+    lines = text.splitlines()
+    section = ""
+    for n, line in enumerate(lines, 1):
+        if line.startswith("## "):
+            section = line
+        if section != "## Performance" or not line.startswith("|") or set(line) <= set("|-: "):
+            continue
+        if n < len(lines) and set(lines[n]) <= set("|-: "):
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cells) < 3 or "projected" in line:

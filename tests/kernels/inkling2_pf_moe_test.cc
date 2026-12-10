@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -396,6 +397,7 @@ int main(int argc, char** argv) {
   std::vector<uint16_t> y(rows * D::hidden);   // the GEMMs' bf16 rows (gate||up's 2 x inter = hidden wide)
   auto input = upload(x), hidden = upload(h), output = upload(y);
   const auto items = upload(std::array<uint32_t, 8>{0, 0, 32, 0, 0, 32, 32, 0});
+  const auto header = upload(std::array<uint32_t, 4>{rows / 32, 0, rows, rows});   // the sort's header: rows tiled
   const auto gemm = [&](const std::string& name, const void* a, const l0::Mem& w, void* out) {
     l0::Module module(ctx, kernels::path(name));
     auto k = module.kernel("pf_moe_q4gemm");
@@ -417,7 +419,8 @@ int main(int argc, char** argv) {
       auto k = module.kernel("ink_prefill_swiglu");
       k.group_size(96);
       k.arg_ptr(0, output.ptr());
-      k.arg_ptr(1, hidden.ptr());
+      k.arg_ptr(1, header.ptr());
+      k.arg_ptr(2, hidden.ptr());
       list.launch(k, D::inter / (4 * 96), rows);
     }
     gemm(ink::prefill_expert(format, false), hidden.ptr(), wdn, output.ptr());
@@ -432,11 +435,12 @@ int main(int argc, char** argv) {
         const float capped_g = std::tanh(g / D::gate_cap) * D::gate_cap;
         const float capped_u = std::tanh(u / D::up_cap) * D::up_cap;
         const auto expected = common::f32_to_bf16(capped_g * (1.f / (1.f + std::exp(-g))) * capped_u);
+        // The kernel's two exps and one divide land within one bf16 step of tanh / exp / divide each.
         const auto actual = h[r * D::inter + i];
-        if (actual != expected)
+        if (std::abs(int(actual) - int(expected)) > 1)
           std::fprintf(stderr, "format %u row %u column %u g %.9g u %.9g actual %04x expected %04x\n",
                        unsigned(format), r, i, g, u, unsigned(actual), unsigned(expected));
-        CHECK_EQ(actual, expected);
+        CHECK(std::abs(int(actual) - int(expected)) <= 1);
       }
       for (uint32_t i = 0; i < D::hidden; ++i)
         CHECK_EQ(y[r * D::hidden + i], common::f32_to_bf16(dot(dn, i, h.data() + r * D::inter)));

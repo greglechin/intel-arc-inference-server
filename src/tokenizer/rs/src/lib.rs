@@ -17,11 +17,85 @@ fn set_err(e: impl std::fmt::Display) -> i32 {
 }
 
 // The tokenizer, the added tokens matched on the raw text with no strip or word rule (the text splits at each before
-// any other rule runs: b70_tok_encode_ends), the longest added token's bytes, and the same model, normalizer and
+// any other rule runs: b70_tok_encode_ends), the longest added token's bytes, the same model, normalizer and
 // pre-tokenizer with no added tokens (b70_tok_encode_plain: text that never becomes an added token), built at its
-// first use - only the Qwen4 prompts read it.
+// first use - only the Qwen4 prompts read it - and whether a long text is encoded in pieces (encode_ids).
 #[allow(non_camel_case_types)]
-pub struct b70_tok(Tokenizer, HashSet<u32>, u32, OnceLock<Tokenizer>);
+pub struct b70_tok(Tokenizer, HashSet<u32>, u32, OnceLock<Tokenizer>, bool);
+
+// A long text is encoded in pieces of about PIECE bytes on the pool's threads (tokenizers' encode_batch), cut before
+// an ASCII letter that follows a '\n' that follows a non-space, or before a ' ' between a non-space and an ASCII
+// letter. With the engine's tokenizers' split rules (GPT-style: a letter run takes one optional prefix that is never
+// '\r' or '\n'; a run of letters, digits or other signs ends at a space; a newline run ends at a letter) no pre-token
+// reaches across such a cut and none looks past it; NFC composes nothing across it; BPE works inside one pre-token.
+// So the pieces' ids, end to end, are the whole text's - where no added token reaches across a cut either
+// (pieces_hold). A Qwen3.8 32k prompt took 44-46 ms on one thread in b70-serve.
+const PIECE: usize = 4 << 10;
+
+fn cut_at(text: &str, i: usize) -> bool {
+    let b = text.as_bytes();
+    let after_non_space = |j: usize| text[..j].chars().next_back().is_some_and(|c| !c.is_whitespace());
+    (i >= 2 && b[i].is_ascii_alphabetic() && b[i - 1] == b'\n' && after_non_space(i - 1))
+        || (i + 1 < b.len() && b[i] == b' ' && b[i + 1].is_ascii_alphabetic() && after_non_space(i))
+}
+
+// The cuts: the first one at or after every PIECE bytes from the last, none with less than PIECE / 2 bytes after it.
+fn cut_points(text: &str) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    let mut at = PIECE;
+    while at + PIECE / 2 < text.len() {
+        match (at..text.len() - PIECE / 2).find(|&i| cut_at(text, i)) {
+            Some(i) => {
+                cuts.push(i);
+                at = i + PIECE;
+            }
+            None => break,
+        }
+    }
+    cuts
+}
+
+// tokenizer.encode(text, false)'s ids and byte offsets; with `pieces`, a long text in pieces at cut_points.
+fn encode_ids(tokenizer: &Tokenizer, pieces: bool, text: &str) -> tokenizers::Result<(Vec<u32>, Vec<(usize, usize)>)> {
+    let cuts = if pieces { cut_points(text) } else { Vec::new() };
+    let starts: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).collect();
+    let ends = cuts.iter().copied().chain(std::iter::once(text.len()));
+    let parts: Vec<&str> = starts.iter().zip(ends).map(|(&a, b)| &text[a..b]).collect();
+    let encodings = if parts.len() == 1 {
+        vec![tokenizer.encode(text, false)?]
+    } else {
+        tokenizer.encode_batch(parts, false)?
+    };
+    let (mut ids, mut offsets) = (Vec::new(), Vec::new());
+    for (e, &s) in encodings.iter().zip(&starts) {
+        ids.extend_from_slice(e.get_ids());
+        offsets.extend(e.get_offsets().iter().map(|&(a, b)| (a + s, b + s)));
+    }
+    Ok((ids, offsets))
+}
+
+// Whether the cuts keep the whole text's ids: no added token reaches across one (none holds a '\n' or a ' ', starts
+// with an ASCII letter or strips the spaces beside it), and a probe text's pieces at each of its cuts encode as the
+// whole does (a pre-tokenizer that gives a text's first piece a prefix space fails it).
+fn pieces_hold(tokenizer: &Tokenizer) -> bool {
+    let added = tokenizer.get_added_tokens_decoder();
+    if added.values().any(|t| {
+        t.content.contains(['\n', ' '])
+            || t.content.starts_with(|c: char| c.is_ascii_alphabetic())
+            || t.lstrip
+            || t.rstrip
+            || t.single_word
+    }) {
+        return false;
+    }
+    let probe = "Ab, 'cd' don't.\nEf  gh\n\nIj\t\nKl 12345.\n\n Mn\nOp\u{3000}\nQr \u{e9}\nS\u{301}t:\nUv wX. y's Z 9 \
+                 a\u{301}b x\u{3000}y fooBar BAZ qux\n\tquux";
+    let ids = |s: &str| tokenizer.encode(s, false).map(|e| e.get_ids().to_vec()).ok();
+    (0..probe.len()).filter(|&i| cut_at(probe, i)).all(|i| match (ids(probe), ids(&probe[..i]), ids(&probe[i..])) {
+        (Some(w), Some(h), Some(t)) => w == [h, t].concat(),
+        _ => false,
+    })
+}
 
 #[no_mangle]
 pub extern "C" fn b70_tok_new(path: *const c_char, out: *mut *mut b70_tok) -> i32 {
@@ -61,8 +135,9 @@ pub extern "C" fn b70_tok_new(path: *const c_char, out: *mut *mut b70_tok) -> i3
                 }
             }
             let longest = added.values().map(|t| t.content.len() as u32).max().unwrap_or(0);
+            let pieces = pieces_hold(&tokenizer);
             unsafe {
-                *out = Box::into_raw(Box::new(b70_tok(tokenizer, splits, longest, OnceLock::new())));
+                *out = Box::into_raw(Box::new(b70_tok(tokenizer, splits, longest, OnceLock::new(), pieces)));
             }
             0
         }
@@ -103,9 +178,14 @@ pub extern "C" fn b70_tok_encode(
             Err(error) => return set_err(error),
         }
     };
-    match unsafe { &*tokenizer }.0.encode(text.as_ref(), add_special != 0) {
-        Ok(encoding) => {
-            let mut ids = encoding.get_ids().to_vec();
+    let t = unsafe { &*tokenizer };
+    let encoded = if add_special != 0 {
+        t.0.encode(text.as_ref(), true).map(|e| e.get_ids().to_vec())
+    } else {
+        encode_ids(&t.0, t.4, text.as_ref()).map(|(ids, _)| ids)
+    };
+    match encoded {
+        Ok(mut ids) => {
             ids.shrink_to_fit();
             unsafe {
                 *out_n = ids.len();
@@ -138,9 +218,8 @@ pub extern "C" fn b70_tok_encode_plain(
         plain.with_pre_tokenizer(t.0.get_pre_tokenizer().cloned());
         plain
     });
-    match plain.encode(text, false) {
-        Ok(encoding) => {
-            let mut ids = encoding.get_ids().to_vec();
+    match encode_ids(plain, t.4, text) {
+        Ok((mut ids, _)) => {
             ids.shrink_to_fit();
             unsafe {
                 *out_n = ids.len();
@@ -171,12 +250,11 @@ pub extern "C" fn b70_tok_encode_ends(
         return set_err("text over 4 GiB");
     }
     let t = unsafe { &*tokenizer };
-    match t.0.encode(text, false) {
-        Ok(encoding) => {
-            let mut ids = encoding.get_ids().to_vec();
+    match encode_ids(&t.0, t.4, text) {
+        Ok((mut ids, offsets)) => {
             let mut ends: Vec<u32> = ids
                 .iter()
-                .zip(encoding.get_offsets())
+                .zip(&offsets)
                 .map(|(id, &(_, end))| if t.1.contains(id) { end as u32 } else { 0 })
                 .collect();
             ids.shrink_to_fit();
@@ -192,6 +270,11 @@ pub extern "C" fn b70_tok_encode_ends(
         }
         Err(error) => set_err(error),
     }
+}
+
+#[no_mangle]
+pub extern "C" fn b70_tok_serial(tokenizer: *mut b70_tok) {
+    unsafe { &mut *tokenizer }.4 = false;
 }
 
 #[no_mangle]

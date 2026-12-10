@@ -17,8 +17,10 @@ namespace {
 using l0::Mem, l0::MemKind;
 using L = loader::Inkling2WeightLayout;
 
-const PersistentSizes& checked(l0::Context& ctx, const Sizes& s, const L& layout, const StageShare& share) {
-  if (s.weights.model != layout.bytes[L::kModel] || s.weights.layers != share.layer_bytes ||
+const PersistentSizes& checked(l0::Context& ctx, const Sizes& s, const L& layout) {
+  size_t layers = 0;
+  for (uint32_t l = 0; l < model::Inkling2Desc::layers; ++l) layers += layout.bytes[L::kFirstLayer + l];
+  if (s.weights.model != layout.bytes[L::kModel] || s.weights.layers != layers ||
       (s.weights.draft && s.weights.draft != layout.bytes[L::kDraft]))
     throw std::logic_error("Inkling weight layout does not match its allocation plan");
   constexpr size_t reserve = size_t(kDefaultReserveGb * 1e9);
@@ -47,9 +49,7 @@ void allocate(l0::Context& ctx, B& b, const S& s) {
 const Mem& WeightBuffers::arena(uint32_t index) const {
   if (index == L::kModel) return *model;
   if (index == L::kDraft) return *draft;
-  const auto& layer = layers.at(index - L::kFirstLayer);
-  contract_assert(layer != nullptr);   // a layer this card's visits read
-  return *layer;
+  return *layers.at(index - L::kFirstLayer);
 }
 
 PersistentBuffers::PersistentBuffers(l0::Context& ctx, const PersistentSizes& s)
@@ -71,15 +71,15 @@ PersistentBuffers::PersistentBuffers(l0::Context& ctx, const PersistentSizes& s)
 ScratchBuffers::ScratchBuffers(l0::Context& ctx, const ScratchSizes& s) { allocate(ctx, *this, s); }
 DraftBuffers::DraftBuffers(l0::Context& ctx, const DraftSizes& s) { allocate(ctx, *this, s); }
 PrefillBuffers::PrefillBuffers(l0::Context& ctx, const PrefillSizes& s) { allocate(ctx, *this, s); }
-HandoffBuffers::HandoffBuffers(l0::Context& ctx, const HandoffSizes& s) { allocate(ctx, *this, s); }
+ShadowBuffers::ShadowBuffers(l0::Context& ctx, const ShadowSizes& s) { allocate(ctx, *this, s); }
 TpBuffers::TpBuffers(l0::Context& ctx, const TpSizes& s) { allocate(ctx, *this, s); }
 
-Buffers::Buffers(l0::Context& ctx, const Sizes& s, const L& layout, const StageShare& share)
-    : persistent(ctx, checked(ctx, s, layout, share)), scratch(ctx, s.scratch), draft(ctx, s.draft),
-      prefill(ctx, s.prefill), prefill_b(ctx, s.prefill_b), handoff(ctx, s.handoff), tp(ctx, s.tp) {
+Buffers::Buffers(l0::Context& ctx, const Sizes& s, const L& layout)
+    : persistent(ctx, checked(ctx, s, layout)), scratch(ctx, s.scratch), draft(ctx, s.draft),
+      prefill(ctx, s.prefill), prefill_b(ctx, s.prefill_b), shadow(ctx, s.shadow), tp(ctx, s.tp) {
   weights.model = std::make_unique<Mem>(ctx, MemKind::Device, s.weights.model);
   for (uint32_t l = 0; l < weights.layers.size(); ++l)
-    if (share.layers[l]) weights.layers[l] = std::make_unique<Mem>(ctx, MemKind::Device, layout.bytes[L::kFirstLayer + l]);
+    weights.layers[l] = std::make_unique<Mem>(ctx, MemKind::Device, layout.bytes[L::kFirstLayer + l]);
   if (s.weights.draft) weights.draft = std::make_unique<Mem>(ctx, MemKind::Device, s.weights.draft);
   if (s.weights.prompt_int8) weights.prompt_int8 = std::make_unique<Mem>(ctx, MemKind::Device, s.weights.prompt_int8);
   if (s.weights.prompt_experts)
@@ -90,30 +90,17 @@ Buffers::Buffers(l0::Context& ctx, const Sizes& s, const L& layout, const StageS
 
 void Buffers::upload(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, unsigned threads) {
   const std::pair<l0::Context*, Buffers*> card{&ctx, this};
-  upload({&card, 1}, checkpoint, threads);
-}
-
-void Buffers::upload(std::span<const std::pair<l0::Context*, Buffers*>> cards,
-                     const loader::Inkling2Checkpoint& checkpoint, unsigned threads) {
   std::vector<l0::CmdList> lists;
-  bool draft = false;
-  for (const auto& [ctx, b] : cards) {
-    lists.push_back(l0::CmdList::immediate(*ctx));
-    draft = draft || b->weights.draft;
-  }
-  // each card's copies through pinned buffers on its own thread (loader::Uploader): the stream's pieces copied from
+  lists.push_back(l0::CmdList::immediate(ctx));
+  // the copies through pinned buffers on their own thread (loader::Uploader): the stream's pieces copied from
   // pageable memory on the immediate list ran at the rate of Flash-Next's (~4 GB/s a card)
-  std::vector<std::unique_ptr<loader::Uploader>> ups;
-  for (const auto& [ctx, b] : cards) ups.push_back(std::make_unique<loader::Uploader>(*ctx));
+  loader::Uploader up(ctx);
   checkpoint.stream([&](uint32_t a, size_t offset, std::span<const std::byte> bytes) {
-    for (size_t i = 0; i < cards.size(); ++i) {
-      const auto& w = cards[i].second->weights;
-      if (a == L::kDraft ? !w.draft : a != L::kModel && !w.layers[a - L::kFirstLayer]) continue;
-      ups[i]->copy(static_cast<std::byte*>(w.arena(a).ptr()) + offset, bytes.data(), bytes.size());
-    }
-  }, draft, threads);
-  for (auto& u : ups) u->finish();
-  upload_rope(cards, lists, checkpoint);
+    if (a == L::kDraft && !weights.draft) return;
+    up.copy(static_cast<std::byte*>(weights.arena(a).ptr()) + offset, bytes.data(), bytes.size());
+  }, weights.draft != nullptr, threads);
+  up.finish();
+  upload_rope({&card, 1}, lists, checkpoint);
 }
 
 void Buffers::upload(std::span<const std::pair<l0::Context*, Buffers*>> cards, std::span<const TpWeights* const> split,
@@ -124,7 +111,8 @@ void Buffers::upload(std::span<const std::pair<l0::Context*, Buffers*>> cards, s
     lists.push_back(l0::CmdList::immediate(*ctx));
     draft = draft || b->weights.draft;
   }
-  std::vector<std::unique_ptr<loader::Uploader>> ups;   // as above
+  // each card's copies through pinned buffers on its own thread (loader::Uploader), as one card's
+  std::vector<std::unique_ptr<loader::Uploader>> ups;
   for (const auto& [ctx, b] : cards) ups.push_back(std::make_unique<loader::Uploader>(*ctx));
   checkpoint.stream([&](uint32_t a, size_t offset, std::span<const std::byte> bytes) {
     for (size_t i = 0; i < cards.size(); ++i) {

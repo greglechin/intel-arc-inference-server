@@ -44,11 +44,7 @@ model::Kolibri1Desc desc_of(const common::json::Value& cfg, model::KolAttnForm a
 
 }  // namespace
 
-size_t KolLoadedModel::total_bytes() const {
-  size_t t = 0;
-  for (const KolDevicePart& p : parts) t += p.bytes + p.rope_bytes;
-  return t;
-}
+size_t KolLoadedModel::total_bytes() const { return part.bytes + part.rope_bytes; }
 
 bool is_kolibri1_checkpoint(const std::string& snapshot_dir) {
   return model::is_kolibri1_model_type(model_type_of(read_json(snapshot_dir + "config.json")));
@@ -70,9 +66,8 @@ model::Kolibri1Desc kolibri1_checkpoint_desc(const std::string& snapshot_or_repo
   return desc_of(cfg, a, layers_limit);
 }
 
-KolLoadedModel load_kolibri1(const std::vector<l0::Context*>& devices, const std::string& snapshot_or_repo,
-                             uint32_t max_len, const model::KolPlacement& placement, LmHeadForm lm_form,
-                             uint32_t layers_limit) {
+KolLoadedModel load_kolibri1(l0::Context& ctx, const std::string& snapshot_or_repo, uint32_t max_len,
+                             LmHeadForm lm_form, uint32_t layers_limit) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::string snap = resolve_snapshot(snapshot_or_repo);
   const common::json::Value cfg = read_json(snap + "config.json");
@@ -99,15 +94,10 @@ KolLoadedModel load_kolibri1(const std::vector<l0::Context*>& devices, const std
   ck.check_names();   // by name, both ways, before a byte is repacked
 
   const model::Kolibri1Desc d = desc_of(cfg, full.attn, layers_limit);
-  model::validate(placement, d);
-  if (devices.size() != placement.devices)
-    throw std::invalid_argument("load_kolibri1: " + std::to_string(devices.size()) + " device(s) for a " +
-                                std::to_string(placement.devices) + "-device placement");
   const bool int8 = lm_form == LmHeadForm::Int8;
 
   KolLoadedModel m;
   m.desc = d;
-  m.placement = placement;
   m.max_len = max_len;
   m.trained_max_len = trained ? trained : d.trained_max_len;
   m.int8_head = int8;
@@ -118,25 +108,18 @@ KolLoadedModel load_kolibri1(const std::vector<l0::Context*>& devices, const std
 
   const std::vector<float> rope = kol_rope_table(d, max_len);
   KolHostLayer host;
-  m.parts.resize(placement.devices);
-  for (uint32_t dev = 0; dev < placement.devices; ++dev) {
-    l0::Context& ctx = *devices[dev];
+  {
     l0::CmdList imm = l0::CmdList::immediate(ctx);
-    KolDevicePart& P = m.parts[dev];
-    P.device = dev;
-    P.first = placement.first(dev);
-    P.end = placement.end(dev);
-    if (dev == 0) {
-      P.embed = upload_u(ctx, imm, ck.embed(), kol_embed_bytes(d));
-      P.bytes += kol_embed_bytes(d);
-    }
-    if (kol_device_has_sliding(d, placement, dev)) {
+    KolDevicePart& P = m.part;
+    P.embed = upload_u(ctx, imm, ck.embed(), kol_embed_bytes(d));
+    P.bytes += kol_embed_bytes(d);
+    if (kol_has_sliding(d)) {
       P.rope = upload_u(ctx, imm, rope.data(), rope.size() * 4);
       P.rope_bytes = rope.size() * 4;
       if (P.rope_bytes != d.rope_table_bytes(max_len))
         throw std::logic_error("load_kolibri1: the RoPE table is not Kolibri1Desc::rope_table_bytes");
     }
-    for (uint32_t l = P.first; l < P.end; ++l) {
+    for (uint32_t l = 0; l < d.layers; ++l) {
       ck.repack_layer(l, host);
       KolLayer L;
       // An attention linear: int4 layout-0 words + f16 scales, or bf16 tiles.
@@ -169,17 +152,15 @@ KolLoadedModel load_kolibri1(const std::vector<l0::Context*>& devices, const std
                  (host.shared_gate_up.size() + host.shared_down.size()) * 4;
       P.layers.push_back(std::move(L));
     }
-    if (dev + 1 == placement.devices) {
-      const std::vector<float> fn = ck.final_norm();
-      P.final_norm = upload_u(ctx, imm, fn.data(), fn.size() * 4);
-      P.bytes += fn.size() * 4;
-      // lm_head: bf16 tiled for gemv_bf16, or int8 rows + fp32 scales for gemv_i8w.
-      P.lm_head = upload_lm_head(ctx, imm, ck.lm_head(), d.hidden, d.vocab, int8, m.lm_head_quant_seconds, P.bytes);
-    }
-    const size_t want = kol_device_weight_bytes(d, placement, dev, int8);
+    const std::vector<float> fn = ck.final_norm();
+    P.final_norm = upload_u(ctx, imm, fn.data(), fn.size() * 4);
+    P.bytes += fn.size() * 4;
+    // lm_head: bf16 tiled for gemv_bf16, or int8 rows + fp32 scales for gemv_i8w.
+    P.lm_head = upload_lm_head(ctx, imm, ck.lm_head(), d.hidden, d.vocab, int8, m.lm_head_quant_seconds, P.bytes);
+    const size_t want = kol_weight_bytes(d, int8);
     if (P.bytes != want)
-      throw std::logic_error("load_kolibri1: device " + std::to_string(dev) + " allocated " + std::to_string(P.bytes) +
-                             " B of weights, loader::kol_device_weight_bytes says " + std::to_string(want));
+      throw std::logic_error("load_kolibri1: allocated " + std::to_string(P.bytes) +
+                             " B of weights, loader::kol_weight_bytes says " + std::to_string(want));
   }
 
   std::string names;
@@ -200,10 +181,8 @@ KolLoadedModel load_kolibri1(const std::vector<l0::Context*>& devices, const std
     std::print("  note        development mode (--layers {:d}): layers {:d}..{:d} not loaded ({:d} tensors consumed by "
                "design); the head reads layer {:d}'s residual\n",
                d.layers, d.layers, full.layers - 1, skipped, d.layers - 1);
-  for (const KolDevicePart& P : m.parts)
-    std::print("  device {:d}    layers [{:d}, {:d}): weights {:13d} B {:7.3f} GB{}{}, RoPE {:d} B (max_len {:d})\n", P.device,
-               P.first, P.end, P.bytes, P.bytes / gb, P.embed ? " + embed" : "",
-               P.lm_head ? (int8 ? " + int8 head" : " + bf16 head") : "", P.rope_bytes, max_len);
+  std::print("  card        weights {:13d} B {:7.3f} GB + embed{}, RoPE {:d} B (max_len {:d})\n", m.part.bytes,
+             m.part.bytes / gb, int8 ? " + int8 head" : " + bf16 head", m.part.rope_bytes, max_len);
   std::print("  read/token  {:13d} B {:7.3f} GB   (top-{:d} + shared experts, attention, routers, head; derived)\n"
              "  load        {:.1f} s\n",
              m.read_per_token, m.read_per_token / gb, d.top_k, m.seconds);

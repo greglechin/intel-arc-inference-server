@@ -39,11 +39,11 @@
 
 namespace {
 
-constexpr uint32_t kM = 8, kNH = 32, kNKV = 8, kHD = 128, kRing = 2048, kPB = 128, kTGT = kRing / kPB, kL = 5;
+constexpr uint32_t kM = 8, kNH = 32, kNKV = 8, kHD = 128, kRing = 2048, kPB = 64, kTGT = kRing / kPB, kL = 5;
 constexpr uint32_t kSeqs = 4, kPart = kHD + 2;
 constexpr size_t kRingLayer = size_t(kRing) * kNKV * kHD * 2;   // bytes, K or V, one layer
 constexpr uint32_t kNone = 0xFFFFFFFFu;
-const std::string kBase = "df_attn_M8_Q32KV8_D128_R2048_W2048_P128";
+const std::string kBase = "df_attn_M8_Q32KV8_D128_R2048_W2048_P64";
 
 double median(std::vector<double> v) {
   std::sort(v.begin(), v.end());
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
   l0::Module m_k1g(ctx, kernels::path(kBase + "_dpas_g256")), m_red(ctx, kernels::path(kBase + "_H1_B4"));
   l0::Module m_spart(ctx, kernels::path(kBase + "_dpas_g256_SEQS")), m_sred(ctx, kernels::path(kBase + "_H1_B4_SEQS"));
   // the 2D block read forms (BLK2D) at KS 1 / 2 / 4
-  const std::string kBlk = "pdfa_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k";
+  const std::string kBlk = "pdfa_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k";
   l0::Module m_b1(ctx, kernels::path(kBlk + "1_g256_blk")), m_b2(ctx, kernels::path(kBlk + "2_g256_blk")),
       m_b4(ctx, kernels::path(kBlk + "4_g256_blk")), m_k2g(ctx, kernels::path(kBlk + "2_g256")),
       m_b2s(ctx, kernels::path(kBlk + "2_blk"));

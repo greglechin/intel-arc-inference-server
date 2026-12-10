@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
-# b70-serve for Intel Arc Pro B70 cards, in three stages: GCC 16.2 built from source, a builder with the Intel compute
-# toolchain, CMake and Rust, and a slim runtime with the Level Zero runtime libraries, GCC 16.2's libstdc++, the
+# b70-serve for Intel Arc Pro B70 cards, in stages: GCC 16.2 built from source, a toolchain with the Intel compute
+# stack, CMake and Rust, a builder that compiles the engine in it, and a slim runtime with the Level Zero runtime libraries, GCC 16.2's libstdc++, the
 # binaries and the compiled device kernels.
 #
 #   docker build -t urakozz/intel-arc-inference-server \
@@ -43,8 +43,9 @@ RUN mkdir build && cd build \
            --disable-bootstrap --program-suffix=-16.2 \
     && make -j"$(nproc)" && make install-strip DESTDIR=/gcc-root
 
-# ---- Builder -------------------------------------------------------------------------------------------------------
-FROM ${UBUNTU} AS builder
+# ---- Toolchain -----------------------------------------------------------------------------------------------------
+# Everything the build needs and none of the source: the host-test workflow builds the engine inside this stage.
+FROM ${UBUNTU} AS toolchain
 ARG RUST_VERSION
 # Intel's compute stack from the graphics PPA, pinned to what the development box runs: compute runtime
 # 26.40.40196.15 (ocloc and the Level Zero driver, which pull in the matching IGC) and Level Zero loader 1.34.0.
@@ -61,6 +62,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 COPY --from=gcc /gcc-root/usr/local /usr/local
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
 ENV PATH=/root/.cargo/bin:${PATH}
+
+# ---- Builder -------------------------------------------------------------------------------------------------------
+FROM toolchain AS builder
 WORKDIR /opt/b70
 COPY . .
 # The kernel directory's path is compiled into the binaries, so the runtime stage keeps /opt/b70/build/kernels.

@@ -1,4 +1,4 @@
-// DFlash 2 beside Qwen4-35B-A3B on one card, pp or tp (RadixArk/Qwen4-35B-A3B-Dflash2, the bf16 release loaded as int8): the
+// DFlash 2 beside Qwen4-35B-A3B on one card or tp (RadixArk/Qwen4-35B-A3B-Dflash2, the bf16 release loaded as int8): the
 // speculative run's greedy ids against the plain greedy run's - kGen ids after the same prompt, the plain run by the
 // decode list (Qwen4ExpEngine::generate), the speculative one by drafter rounds (draft, verify, the accepted prefix,
 // the commit: b70-serve's adapter's order) at K 3 (the 4-row verify lists) and at the deepest K (the 8-row ones). It
@@ -6,8 +6,8 @@
 // is qwen4exp_mtp_test's for this model (N6 with its measured spread): the ids identical, or first apart where the
 // speculative id is within 29 bf16 ulps of the plain row's top (bf16 rounding alone moves its fp32 top-8 that far) -
 // after which the two continuations differ legitimately.
-//   qwen4_moe_dflash_test <checkpoint> <drafter> <prompt.ids> [one|pp|tp] [weights-cache-dir]
-// one card by default; pp and tp on two cards (the drafter on card 1, under tp its layers on card 0).
+//   qwen4_moe_dflash_test <checkpoint> <drafter> <prompt.ids> [one|tp] [weights-cache-dir]
+// one card by default; tp on two cards (the drafter's layers on card 0).
 // The real checkpoint and drafter (the drafter taps target layers 19..35, so no synthetic checkpoint carries it), planned
 // and loaded as b70-serve does (cli::qwen4exp::settle with the drafter, max_len 16384). SKIP 77 without the files.
 #include <algorithm>
@@ -91,7 +91,7 @@ int check(E& e, const Ids& prompt) {
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> [one|pp|tp] [weights-cache-dir]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <checkpoint> <drafter> <prompt.ids> [one|tp] [weights-cache-dir]\n", argv[0]);
     return 2;
   }
   namespace cq = cli::qwen4exp;
@@ -116,10 +116,8 @@ int main(int argc, char** argv) {
   cq::DecodeArgs a;
   a.path = snap;
   const std::string mode = argc > 4 ? argv[4] : "one";
-  CHECK(mode == "one" || mode == "pp" || mode == "tp");
-  a.pipe.mode = mode == "tp" ? cli::Parallel::Tp : mode == "pp" ? cli::Parallel::Pp : cli::Parallel::One;
-  a.pipe.devices = mode == "pp" ? 2 : 1;
-  a.pp_given = mode == "pp";
+  CHECK(mode == "one" || mode == "tp");
+  a.pipe.mode = mode == "tp" ? cli::Parallel::Tp : cli::Parallel::One;
   a.lm_head = loader::LmHeadForm::Int8;
   a.prefill = true;
   a.max_len = cli::MaxLenArg{false, 16384};
@@ -142,7 +140,7 @@ int main(int argc, char** argv) {
   auto c1 = mode == "one" ? nullptr : std::make_unique<l0::Context>(*c0, 1u);
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1) ctx.push_back(c1.get());
-  const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), (c1 ? c1 : c0)->memory_bytes()};
+  const std::array<size_t, model::kQ4TpCards> dev{c0->memory_bytes(), (c1 ? c1 : c0)->memory_bytes()};
   const cq::Settled s = cq::settle(full, a, dev, a.path, &ple);
   loader::Q4LoadedModel model = loader::load_qwen4exp(
       ctx, a.path, s.max_len, s.placement, a.lm_head, 0, false, s.tier ? &*s.tier : nullptr,
@@ -161,7 +159,7 @@ int main(int argc, char** argv) {
     return check(e, prompt);
   }
   runtime::PipelineOptions opt;
-  rq::Qwen4ExpEngine e(ctx, std::move(model), s.max_len, false, opt, {}, a.host_experts, &drafter.d);
+  rq::Qwen4ExpEngine e(*c0, std::move(model), s.max_len, false, opt, {}, a.host_experts, &drafter.d);
   drafter.attach(e, ctx, s.max_len);
   e.prepare_prefill();
   return check(e, prompt);

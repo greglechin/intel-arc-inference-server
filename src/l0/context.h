@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 #include "l0/gpu_info.h"
 
@@ -17,7 +18,7 @@ struct CopyEngine {
 // devices of the first driver, in enumeration order (default 0).
 //
 // Device selection (the zero-config cleanup): the CLIs run on
-// the supported cards they find - device 0, or devices 0 and 1 under --parallel pp;
+// the supported cards they find - device 0, or devices 0 and 1 under --parallel tp;
 // probes and tests pass their index. `ZE_AFFINITY_MASK` sits underneath: it is a
 // driver-level filter deciding which devices are enumerated at all. We never set
 // it and nothing here reads it; under a mask the index refers to the masked
@@ -49,6 +50,10 @@ class Context {
   static std::vector<GpuInfo> gpu_infos();
   // zeDeviceCanAccessPeer(visible GPU a, visible GPU b), without a context.
   static bool peer_access(uint32_t a, uint32_t b);
+  // Measures bidirectional peer copy bandwidth (min of a->b and b->a in GB/s) for each requested pair `{a, b}`
+  // inside one short-lived Level Zero context, using incompressible device buffers and copy-only queues.
+  static std::vector<double> peer_bandwidth_gbps(uint32_t n_gpus,
+                                                 const std::vector<std::pair<uint32_t, uint32_t>>& pairs);
 
   Context(const Context&) = delete;
   Context& operator=(const Context&) = delete;

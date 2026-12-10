@@ -8,6 +8,7 @@
 #include <string>
 
 #include "check.h"
+#include "kernel_manifest.h"
 #include "kernels/kernels.h"
 #include "kernels/tp_kernels.h"
 #include "kernels/tp_variants.h"
@@ -38,8 +39,8 @@ int main() {
   int bad = 0;
   for (const std::set<std::string>* names : {&decode, &prefill})
     for (const std::string& n : *names)
-      if (!std::ifstream(kernels::path(n)).good()) {
-        std::fprintf(stderr, "the tp lists bind %s, which is missing from the kernel directory\n", n.c_str());
+      if (!kernel_declared(n)) {
+        std::fprintf(stderr, "the tp lists bind %s, which no CMake line declares\n", n.c_str());
         ++bad;
       }
   for (const std::string& b : built)

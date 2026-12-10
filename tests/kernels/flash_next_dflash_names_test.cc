@@ -11,6 +11,7 @@
 #include <string>
 
 #include "check.h"
+#include "kernel_manifest.h"
 #include "kernels/dflash_kernels.h"
 #include "kernels/kernels.h"
 
@@ -18,8 +19,8 @@ int main() {
   namespace kd = kernels::dflash;
   size_t n = 0;
   auto built = [&](const std::string& v) {
-    if (!std::ifstream(kernels::path(v)).good()) {
-      std::fprintf(stderr, "not compiled: %s (%s)\n", v.c_str(), kernels::path(v).c_str());
+    if (!kernel_declared(v)) {
+      std::fprintf(stderr, "not declared by CMake: %s\n", v.c_str());
       std::exit(1);
     }
     ++n;
@@ -30,7 +31,7 @@ int main() {
   CHECK(kd::prep_variant(kd::kFlashNext) == "df_prep_M8_H2560_I7680_Q32KV8_D128_G16T2_R2048_V248320");
   CHECK(kd::proj_wide_variant(kd::kFlashNext) == "df_proj_wide_H2560_KV8_D128_R2048");
   CHECK(kd::attn_variant(kd::kFlashNext, 1, 4) == kd::attn_variant(kd::kQwen38, 1, 4));
-  CHECK(kd::attn_dpas_variant(kd::kFlashNext, 4) == "df_attn_M8_Q32KV8_D128_R2048_W2048_P128_dpas_k4_g256");
+  CHECK(kd::attn_dpas_variant(kd::kFlashNext, 4) == "df_attn_M8_Q32KV8_D128_R2048_W2048_P64_dpas_k4_g256");
   CHECK(kd::select_variant(true, kd::kFlashNext) == "df_select_M8_K16_Q16_RK256_V248320");
   const std::vector<std::string> v = kd::flash_next_draft_variants(true);
   for (const char* want : {"gemv_bf16_M8_K12800_N2560", "gemv_bf16_M8_K2560_N640_C16_S16", "gemv_bf16_M8_K2560_N256_C16_S16",

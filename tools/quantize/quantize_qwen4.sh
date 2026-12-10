@@ -8,6 +8,9 @@
 #   tools/quantize/quantize_qwen4.sh status rtn|tuned    stages done, blocks, RAM, disk, the result
 #   tools/quantize/quantize_qwen4.sh stop rtn|tuned      stop the run (TERM to its process group); start resumes
 #   tools/quantize/quantize_qwen4.sh run rtn|tuned [--only S | --from S]   the stages in the foreground (what start runs)
+#   tools/quantize/quantize_qwen4.sh mtp rtn|tuned|DIR   a finished run's (or an export directory's, e.g. a copy of a
+#                                                        published snapshot) MTP head again from MODEL's refs/main,
+#                                                        when only the source's MTP weights changed (CPU, minutes)
 #
 # The two runs (each its own OUT, QUANT_ROOT/Qwen4-35B-A3B-W4A16-g64[-RTN]-<date>, and `current` link):
 #   rtn    round to nearest, int4 g64, no calibration data (autoround_run.py --plain-rtn): the first export the engine
@@ -15,8 +18,9 @@
 # BITS=8 (default 4): W8A16 - every linear quantised above int8 g64 symmetric (the MTP head's routed experts too), the
 #          same layers bf16, the config's bits 8; its own OUT (QUANT_ROOT/Qwen4-35B-A3B-W8A16-g64[-RTN]-<date>) and
 #          `current` link (qwen4-35b-a3b-w8-<run>-current). The engine has no 8-bit kernels yet: it cannot load this.
-#          Export 60.7 GB: 39.9 GB of weights (the int4 RTN export's tensors with qweight / qzeros doubled) + 20.8 GB
-#          of ple-int8/; 102 GB until `drop`. rtn at BITS=8 expected near the int4 RTN's 19 min of one card and 78 GiB
+#          It keeps the source's bf16 n-gram table beside ple-int8/ (no `drop` stage): the quality-first export ships
+#          the original table. Export 101.7 GB: 39.9 GB of weights (the int4 RTN export's tensors with qweight / qzeros
+#          doubled) + 20.8 GB of ple-int8/ + the 41.0 GB bf16 table. rtn at BITS=8 expected near the int4 RTN's 19 min of one card and 78 GiB
 #          peak RSS (the same blocks read and written, twice the packed bytes)
 #   tuned  AutoRound sign-SGD, ITERS (200) on NSAMPLES (128) x SEQLEN (2048) rows of nvidia/OpenCodeInstruct through the
 #          model's own chat encoder (the model is for agentic coding), batch BATCH (8): ~0.8 G routed weights a block,
@@ -100,6 +104,7 @@ RUNS="$B70_DATA/quant/.runs"
 B70_CARD_RUN="${B70_CARD_RUN:-$HERE/gpu_lock.sh card}"
 . "$HERE/quantize/ar_latest.sh"     # AR_COMMIT = the latest AutoRound (branch AR_REF of AR_REPO), see there
 STAGES=(quant scales bf16 files ple drop check)
+[ "$BITS" = 8 ] && STAGES=(quant scales bf16 files ple check)   # W8A16 keeps the bf16 n-gram table
 
 die() { echo "quantize_qwen4: $*" >&2; exit 2; }
 
@@ -236,10 +241,42 @@ stage_check() {
   layer, norms, the embedding, \`lm_head\`, vision, the MTP head's attention and shared expert; the MTP head's routed
   experts RTN int$BITS g64; qwen4exp_recipe.json has the call
 - source: \`$MODEL\` at \`$(basename "$SNAP")\`; made $(date -u +%Y-%m-%dT%H:%MZ)
-- \`ple-int8/\`: the n-gram (PLE) table as int8 rows with bf16 scales (\`tools/quantize/qwen4exp/ple_int8.py\`), the form the engine reads; the bf16 table is not shipped (the source's own, \`$MODEL\`)
+- \`ple-int8/\`: the n-gram (PLE) table as int8 rows with bf16 scales (\`tools/quantize/qwen4exp/ple_int8.py\`), the form the engine reads; $( [ "$BITS" = 8 ] && echo "the source's bf16 table is shipped beside it, unchanged" || echo "the bf16 table is not shipped (the source's own, \`$MODEL\`)")
 - checked by \`tools/quantize/check_gptq_export.py --bits $BITS --lm-head keep --source\`
 EOF
   echo "QWEN4 QUANT: OK $ex" | tee "$OUT/RESULT"
+}
+
+# mtp: the source's newer revision changed only the MTP head (Qwen/Qwen4-35B-A3B e45bb952, 2026-12-07: all 32 mtp.*
+# tensors, every other tensor byte-identical). AutoRound never tunes the head: its export copies mtp.* and rounds the
+# routed experts to nearest, into model_extra_tensors.safetensors alone, so that file is rebuilt by the same function
+# (qwen4exp/mtp_refresh.py: first reproduced byte for byte from the old revision, then from the new), then bf16 and the
+# export check against the new revision, and one provenance line.
+refresh_mtp() {   # [export dir]: else the finished run's
+  local ex old rev
+  if [ -n "${1:-}" ]; then
+    ex=$(cd "$1" && pwd)
+  else
+    [ -n "$OUT" ] && [ -f "$OUT/.done-check" ] || die "no finished $KIND run ($CURRENT) - mtp updates a finished export"
+    alive "$OUT" && die "the run in $OUT is running"
+    ex=$(export_dir)
+  fi
+  SNAP=$(snapshot)
+  # the revision it was made from: the provenance's source line
+  rev=$(grep -o -E -- "^- source: \`[^\`]+\` at \`[0-9a-f]{40}\`" "$ex/README.md" | grep -o -E "[0-9a-f]{40}" | head -1)
+  [ -n "$rev" ] || die "$ex/README.md names no source revision (its '- source: ... at <hash>' line)"
+  old="$HF_HUB/models--${MODEL//\//--}/snapshots/$rev"
+  [ -d "$old" ] || die "$old (the revision the export was made from) is not on the disk - mtp checks against it"
+  [ "$(readlink -f "$old")" != "$(readlink -f "$SNAP")" ] ||
+    die "refs/main of $MODEL is still $(basename "$SNAP"), the export's revision - download the new one first"
+  env_py
+  "$VENVPY" "$Q/mtp_refresh.py" "$ex" --old "$old" --new "$SNAP" \
+    --trash "$B70_DATA/trash/$(date +%F)/qwen4-mtp-$(basename "$ex")" || die "mtp_refresh.py refused (above)"
+  "$VENVPY" "$Q/bf16_same.py" "$ex" "$SNAP" || die "bf16 check against $(basename "$SNAP") failed"
+  "$VENVPY" "$HERE/quantize/check_gptq_export.py" "$ex" --bits "$BITS" --group 64 --lm-head keep --source "$SNAP" \
+    --skip-prefix model.visual. || die "check_gptq_export.py refused $ex against $(basename "$SNAP")"
+  echo "- MTP head from \`$MODEL\` at \`$(basename "$SNAP")\` (the source's MTP update; every other tensor of that revision is byte-identical to \`$(basename "$old")\`'s), rebuilt by AutoRound's export rule and checked; $(date -u +%Y-%m-%dT%H:%MZ)" >> "$ex/README.md"
+  echo "QWEN4 MTP: OK $ex (MTP head from $(basename "$SNAP"))" | tee -a "${OUT:-$ex}/RESULT"
 }
 
 run_stages() {
@@ -366,6 +403,14 @@ case "${1:-}" in
     [ -n "$OUT" ] && alive "$OUT" || die "no $KIND run is running"
     kill -TERM -- "-$(cat "$OUT/run.pid")"
     echo "stopped the run in $OUT (pid $(cat "$OUT/run.pid") and its children); resume with: $SELF start $KIND" ;;
+  mtp)
+    if [ -d "${2:-}" ]; then
+      refresh_mtp "$2"
+    else
+      kind "${2:-}"
+      resolve_out
+      refresh_mtp
+    fi ;;
   run)
     kind "${2:-}"; shift 2
     resolve_out

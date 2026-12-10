@@ -99,6 +99,8 @@ std::optional<uint32_t> Tokenizer::token_to_id(std::string_view t) const {
   return uint32_t(id);
 }
 
+void Tokenizer::serial() { b70_tok_serial(h_); }
+
 // The gate checkpoint's tokenizer, resolved the way the Hugging Face cache
 // itself resolves: $HF_HOME, else $HOME/.cache/huggingface. No home directory
 // is baked in, so the same binary works for any user on any machine. (The tests'

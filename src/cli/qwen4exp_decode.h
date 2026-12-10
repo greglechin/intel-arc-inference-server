@@ -1,7 +1,7 @@
 #pragma once
 // b70-decode's Qwen3.8-Flash-Next path (and the Qwen4 family's: Qwen4-27B, Qwen4-35B-A3B) - the CLI dispatches on
 // config.json's model_type (loader::is_qwen4exp_checkpoint: qwen4_exp, qwen4_moe, qwen4 and their _text forms) and
-// runs runtime::qwen4exp::Qwen4ExpEngine on one or two cards (cli/kolibri_decode.h's shape). `--ids` and `--bench`
+// runs runtime::qwen4exp::Qwen4ExpEngine on one card or runtime::qwen4exp::Qwen4ExpTpEngine on two. `--ids` and `--bench`
 // exactly as the other paths print them (ids on stdout, one per line; the bench row on stdout); the prompt goes through
 // the decode list one replay per id, or
 // (--prefill / --prefill-length) through Qwen4ExpEngine::prefill in chunks.
@@ -12,13 +12,10 @@
 //                      (settle) - 512 experts x 48 layers do not fit two B70s, so each card keeps
 //                      the most-routed experts its VRAM holds and the kernels read the rest from pinned host memory
 //   the PLE int8 file  <snapshot>-ple-int8/, beside the checkpoint (loader::q4_ple_dir; no flag)
-//   --parallel auto|1|pp|tp   auto (the default): pp on two visible cards for the whole model, else one card (the
-//                      --layers development mode: cli::qwen4exp_auto_devices); 1; pp (pieces: the
-//                      materialised H crosses); tp:
+//   --parallel auto|1|tp   auto (the default): tp on two visible cards for the whole model with the int8 head, else
+//                      one card (the --layers development mode, --dump-taps); 1; tp:
 //                      tensor parallel - each card holds half of every layer (runtime::qwen4exp::Qwen4ExpTpEngine), the
 //                      two all-reduces a layer over P2P;
-//   --pipeline-split auto|N   the pipeline-parallel switch and parser; auto is
-//                      runtime::qwen4exp::pp_split (pp_balance over the per-layer bytes at the session's max_len)
 //   --lm-head bf16|int8 (bf16 by default, as b70-decode's other paths), --max-len N|auto (<= the trained 262144)
 // the prompt through Qwen4ExpEngine::prefill in chunks:
 //   --prefill          (--ids) the prompt prefilled, then --n greedy ids
@@ -28,8 +25,7 @@
 //                      scratch, runtime::qwen4exp::pf_wide_rows)
 //   --prefill-backend l0|l0-int8  l0 (the default); l0-int8 (opt-in): the four int4 dense linears on the rotated
 //                      int8 walk (Qwen4ExpDesc::pf_int8), the experts and the rest as l0
-// A prefilling run plans the prefill scratch (and, on two cards, the prefill hand-off) into --layers auto, --max-len
-// auto and the fit.
+// A prefilling run plans the prefill scratch into --layers auto, --max-len auto and the fit.
 // Refused before the device, each by name: --spec mtp
 // (b70-decode runs plain; the head - is b70-serve's and qwen4exp_mtp_test's), --kv-cache int8 (
 // bf16 first; kv8.cl hard-codes 24 q / 4 kv heads) and --profile (times it with --bench).
@@ -66,6 +62,7 @@
 #include "model/dflash.h"
 #include "model/qwen4exp.h"
 #include "runtime/vram_bars.h"
+#include "runtime/prefill/gemm_l0.h"
 #include "runtime/prefill/profile.h"
 #include "runtime/prefill_backend.h"
 #include "runtime/qwen4exp/qwen4exp_engine.h"
@@ -111,16 +108,16 @@ struct DecodeArgs {
   bool bench = false;
   MaxLenArg max_len{false, 16384};
   size_t reserve = 0;
-  size_t vision_bytes = 0;      // the vision tower's weights + scratch on device 0 (runtime::qwen4exp::less_vision); 0: no images
+  size_t vision_bytes = 0;      // the vision tower on device 0, weights + scratch (runtime::qwen4exp::less_vision)
   size_t card_bytes = 0;        // the smallest visible card's memory (cli::hardware_gate): the fit checks before a device opens
-  uint32_t cards = 1;           // the visible cards (cli::hardware_gate): --parallel auto's choice (devices_of)
+  uint32_t cards = 1;           // the visible cards (cli::hardware_gate): --parallel auto's choice (run_decode)
   size_t prefix_bytes = 0;     // b70-serve's explicit --prefix-cache-gb: pinned host memory settle keeps for it (auto
                                 // sizes itself after the load from what is left)
   loader::LmHeadForm lm_head = loader::LmHeadForm::Checkpoint;
   uint32_t layers = 0;          // --layers N (0: not given)
   bool layers_auto = false;     // --layers auto
-  PipelineArgs pipe;            // devices as parsed (1 when --parallel was not given)
-  bool pp_given = false;
+  PipelineArgs pipe;            // the mode as parsed
+  bool parallel_given = false;
   // --prefill (--ids), --prefill-length N (--bench at depth N: the pp row), --prefill-chunk C (0 = the planner's),
   // --prefill-backend as parsed (l0 only). `pp_lengths`: --prefill-length a,b,... (depth = the largest), each length
   // timed on the one load from the loaded state.
@@ -155,10 +152,7 @@ struct DecodeArgs {
   bool pf_int8() const { return pp_backend == runtime::PrefillBackend::L0Int8; }
 };
 
-inline uint32_t devices_of(const DecodeArgs& a) {
-  if (a.pipe.tp()) return 2u;
-  return a.pp_given ? a.pipe.devices : qwen4exp_auto_devices(a.cards, a.layers == 0 && !a.layers_auto);
-}
+inline uint32_t devices_of(const DecodeArgs& a) { return a.pipe.tp() ? 2u : 1u; }
 
 // Every refusal that needs no device and no tensor - in this order, each by name (tests/CMakeLists.txt's
 // cli_reject_qwen4exp_*).
@@ -201,10 +195,8 @@ inline void check_args(const DecodeArgs& a) {
                              "--spec mtp and measured by qwen4exp_mtp_test - drop --spec mtp");
   if (a.profile)
     throw std::runtime_error("--profile is not built for " + model_name(a.path) + " (--bench times it)");
-  if (devices_of(a) == 1 && a.pipe.have_split)
-    throw std::runtime_error("--pipeline-split belongs to --parallel pp (the layer device 1 starts at)");
   if (!a.dump_taps.empty() && (a.bench || a.pipe.tp() || a.n == 0))
-    throw std::runtime_error("--dump-taps takes --ids and --n on one card or under --parallel pp");
+    throw std::runtime_error("--dump-taps takes --ids and --n on one card");
   if (a.pipe.tp() && !a.int8_head())
     throw std::runtime_error("--parallel tp splits the int8 lm_head by vocabulary between the cards: add --lm-head int8");
 }
@@ -225,13 +217,6 @@ inline void check_checkpoint_args(const DecodeArgs& a, const model::Qwen4ExpDesc
     throw std::runtime_error("--max-len " + std::to_string(a.max_len.value) +
                              " exceeds " + model::q4_model_name(d) + "'s trained context " +
                              std::to_string(d.trained_max_len));
-  if (!a.pipe.on() || a.layers_auto) return;
-  const uint32_t layers = a.layers ? a.layers : d.layers;
-  if (layers < 2)
-    throw std::runtime_error("--parallel pp needs at least two layers to split (--layers " + std::to_string(layers) + ")");
-  if (!a.pipe.split_auto && (a.pipe.split < 1 || a.pipe.split >= layers))
-    throw std::runtime_error("--pipeline-split " + std::to_string(a.pipe.split) + " leaves a device no layer: it is "
-                             "the first layer of device 1, in [1, " + std::to_string(layers - 1) + "]");
 }
 
 inline std::vector<uint32_t> read_ids(const std::string& path, uint32_t vocab, const std::string& model) {
@@ -260,6 +245,7 @@ struct Settled {
                                                        // none: every expert resident (or B70_Q4_RESIDENT's, the loader)
   std::optional<runtime::qwen4exp::ExpertTier> tier1;  // --parallel tp: card 1's (`tier` is card 0's)
   uint32_t pf_rows = runtime::qwen4exp::kPfC;          // the prefill scratch's chunk rows (runtime::qwen4exp::pf_chunk_choice)
+  std::array<size_t, model::kQ4TpCards> mixer_slab_bytes{}, hc_slab_bytes{};
   bool ple_ssd = false;                                // --n-gram-location resolved: the q rows read from the SSD
 };
 
@@ -293,11 +279,11 @@ inline void print_pf_rows(const runtime::qwen4exp::PfChunkChoice& c) {
 // beside the cards - they must fit MemAvailable less 16 GiB (loader::check_q4_host_fit) before anything is pinned;
 // the whole model's --max-len auto stops at the first length whose mirrors would not.
 inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a,
-                      const std::array<size_t, runtime::kPpDevices>& card_bytes, const std::string& snapshot,
+                      const std::array<size_t, model::kQ4TpCards>& card_bytes, const std::string& snapshot,
                       const loader::Q4PleHost* ple_host) {   // nullptr: a model without a PLE layer
   namespace rq = runtime::qwen4exp;
   // the vision tower sits on device 0 (the embedding's): everything below plans against what it leaves
-  const std::array<size_t, runtime::kPpDevices> dev = rq::less_vision(card_bytes, a.vision_bytes);
+  const std::array<size_t, model::kQ4TpCards> dev = rq::less_vision(card_bytes, a.vision_bytes);
   model::Qwen4ExpDesc full = checkpoint;
   full.seqs = a.seqs;
   const bool int8 = a.int8_head(), pf = a.prefills();   // the prefill scratch planned
@@ -357,6 +343,20 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     std::print(stderr, "{}", runtime::vram_host_line({{"experts", experts}, {"n-gram table", ple},
                                                       {"embedding", loader::q4_embed_bytes(s.desc)}}));
   };
+  const auto mixer_slabs = [&](std::vector<rq::DevicePlan>& pl, const model::Q4Placement& placement) {
+    s.mixer_slab_bytes = rq::reserve_mixer_slabs(s.desc, placement, pl, dev, a.reserve);
+    for (const rq::DevicePlan& dp : pl)
+      if (s.mixer_slab_bytes[dp.device])
+        std::print(stderr, "card {:d}: resident {} mixer slabs {:.3f} GB at context {:d}\n",
+                   dp.device, s.desc.pf_int8 ? "int8" : "bf16", s.mixer_slab_bytes[dp.device] / 1e9, s.max_len);
+    s.hc_slab_bytes = rq::reserve_hc_slabs(s.desc, placement, pl, dev, a.reserve);
+    for (const rq::DevicePlan& dp : pl)
+      if (const size_t bytes = s.hc_slab_bytes[dp.device]) {
+        const size_t bf16 = rq::hc_slab_plan(s.desc, dp.first, dp.end, false).bytes;
+        std::print(stderr, "card {:d}: resident {} hyper-connection slabs {:.3f} GB at context {:d}\n",
+                   dp.device, bytes > bf16 ? "bf16 and int8" : "bf16", bytes / 1e9, s.max_len);
+      }
+  };
   if (a.pipe.tp()) {   // every layer's half on each card, the embedding in host RAM (both cards read it)
     s.desc = a.layers ? rq::truncated(full, a.layers) : full;
     const model::Qwen4ExpDesc& d = s.desc;
@@ -374,7 +374,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     };
     if (!a.max_len.is_auto) {
       s.max_len = a.max_len.value;
-    } else if (whole) {   // the pp rule: the longest whose projected decode stays within 1 % of 65536's
+    } else if (whole) {   // the whole model's rule: the longest whose projected decode stays within 1 % of 65536's
       const rq::ExpertBudget b0 = budget(kWholeMinLen);
       const double t0 = tier_decode_ms(b0, tier(b0, 0), prof);
       s.max_len = kWholeMinLen;
@@ -432,7 +432,8 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.tier = tier(b, 0);
       s.tier1 = tier(b, 1);
     }
-    const std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
+    std::vector<rq::DevicePlan> pl = rq::tp_plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
+    mixer_slabs(pl, s.placement);
     if (!s.tier) rq::require_fits(pl, dev, a.reserve);   // every expert resident: the whole plan must fit
     const size_t mirror = s.tier ? s.tier->host_bytes(card) + s.tier1->host_bytes(card) : 0;
     std::print(stderr, "layers: {} {:d}, each card half of every layer (--parallel tp); max_len {:d}\n",
@@ -449,18 +450,12 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     return s;
   }
   if (a.layers == 0 && !a.layers_auto) {   // the whole model
-    if (!a.pp_given && devs == 2)
-      std::print(stderr, "parallel: auto -> pp (the whole model does not fit one card: its layers split over two)\n");
     const char* forced = std::getenv("B70_Q4_RESIDENT");
     s.desc = full;
     const model::Qwen4ExpDesc& d = s.desc;
     std::string prof_path;
     const std::vector<uint32_t> prof = loader::load_q4_profile(snapshot, full, &prof_path);
-    const auto place = [&](uint32_t len) {
-      return devs == 1 ? model::Q4Placement::one(d)
-                       : model::Q4Placement::two(d, a.pipe.split_auto ? rq::pp_split(d, len, int8, hd, pf, df, dff, a.vision_bytes).split
-                                                                      : a.pipe.split);
-    };
+    const auto place = [&](uint32_t) { return model::Q4Placement::one(d); };
     const auto tier_at = [&](uint32_t len, rq::ExpertBudget* out = nullptr, uint32_t rows = rq::kPfC) {
       const rq::ExpertBudget b = rq::expert_budget(d, place(len), len, int8, hd, pf, dev, a.reserve, rows, df, dff);
       if (out) *out = b;
@@ -502,10 +497,9 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.max_len = a.max_len.value;
     }
     s.placement = place(s.max_len);
-    std::print(stderr, "layers: all {:d} (the routed experts that do not fit the card{} in pinned host memory); max_len {:d}\n",
-               d.layers, devs == 2 ? "s" : "", s.max_len);
-    // the 4096-row chunk when decode keeps its residents (pf_chunk_choice), on the split chosen above (not tp's 8192
-    // on two cards: kPfCLong)
+    std::print(stderr, "layers: all {:d} (the routed experts that do not fit the card in pinned host memory); max_len {:d}\n",
+               d.layers, s.max_len);
+    // the 4096-row chunk when decode keeps its residents (pf_chunk_choice)
     if (pf && widest >= rq::kPfCWide) {
       const auto at = [&](uint32_t rows) {
         return rq::expert_budget(d, s.placement, s.max_len, int8, hd, pf, dev, a.reserve, rows, df, dff);
@@ -521,6 +515,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                prof.empty() ? "" : (" (" + prof_path + ")").c_str());
     std::vector<rq::DevicePlan> pl = rq::plan(d, s.placement, s.max_len, int8, hd, false, pf, s.pf_rows, df, dff);
     rq::apply_tier(pl, d, *s.tier);
+    mixer_slabs(pl, s.placement);
     rq::require_fits(pl, dev, a.reserve);
     host_line(s.tier->host_bytes(d), "", loader::q4_embed_bytes(d));
     std::print(stderr, "{}\n", rq::describe(pl, s.placement, s.max_len, dev, a.reserve).c_str());
@@ -530,7 +525,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   uint32_t layers = a.layers;
   if (a.layers_auto) {
     const uint32_t len = a.max_len.is_auto ? runtime::kMinAutoMaxLen : a.max_len.value;
-    layers = rq::layers_that_fit(full, devs, len, int8, hd, std::min(dev[0], devs == 2 ? dev[1] : dev[0]), a.reserve, pf);
+    layers = rq::layers_that_fit(full, len, int8, hd, dev[0], a.reserve, pf);
     if (layers == 0)
       throw std::runtime_error("--layers auto: not even " + std::to_string(rq::min_layers(full)) + " layers fit " +
                                std::to_string(devs) + " card(s) at max_len " + std::to_string(len));
@@ -539,16 +534,9 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
   }
   s.desc = rq::truncated(full, layers);
   const model::Qwen4ExpDesc& d = s.desc;
-  model::Q4Placement p = devs == 1 ? model::Q4Placement::one(d) : model::Q4Placement::two(d, a.pipe.split ? a.pipe.split : 1);
-  if (devs == 2 && d.layers < 2) throw std::runtime_error("--parallel pp needs at least two layers to split (--layers " +
-                                                          std::to_string(d.layers) + ")");
-  if (devs == 2 && !a.pipe.split_auto && (a.pipe.split < 1 || a.pipe.split >= d.layers))
-    throw std::runtime_error("--pipeline-split " + std::to_string(a.pipe.split) + " leaves a device no layer: it is the "
-                             "first layer of device 1, in [1, " + std::to_string(d.layers - 1) + "]");
+  const model::Q4Placement p = model::Q4Placement::one(d);
   uint32_t len = a.max_len.value;
   if (a.max_len.is_auto) {
-    if (devs == 2 && a.pipe.split_auto)
-      p = model::Q4Placement::two(d, rq::pp_split(d, runtime::kMinAutoMaxLen, int8, hd, pf, nullptr, loader::DraftFormat::Int8, a.vision_bytes).split);
     len = rq::max_len_that_fits(d, p, int8, hd, dev, a.reserve, cap, pf);
     if (len == 0)
       throw std::runtime_error("--max-len auto: not even " + std::to_string(runtime::kMinAutoMaxLen) + " positions fit - " +
@@ -557,24 +545,21 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     std::print(stderr, "max_len: auto -> {:d} (the largest multiple of {:d} that fits every card with a {:.3f} GB "
                "reserve; trained context {:d})\n", len, runtime::kMaxLenQuantum, a.reserve / 1e9, cap);
   } else {
-    if (devs == 2 && a.pipe.split_auto) p = model::Q4Placement::two(d, rq::pp_split(d, len, int8, hd, pf, nullptr, loader::DraftFormat::Int8, a.vision_bytes).split);
     std::print(stderr, "max_len: {:d} (--max-len)\n", len);
   }
   // every expert resident (B70_Q4_RESIDENT aside): the 4096-row chunk when its plan fits
   if (pf && widest >= rq::kPfCWide && rq::fits(rq::plan(d, p, len, int8, hd, false, pf, rq::kPfCWide), dev, a.reserve))
     s.pf_rows = rq::kPfCWide;
   if (a.pp_chunk > rq::kPfC) s.pf_rows = rq::pf_asked_rows(a.pp_chunk, widest);   // an asked chunk past 2048
-  const std::vector<rq::DevicePlan> pl = rq::plan(d, p, len, int8, hd, false, pf, s.pf_rows);
+  std::vector<rq::DevicePlan> pl = rq::plan(d, p, len, int8, hd, false, pf, s.pf_rows);
+  s.max_len = len;
+  mixer_slabs(pl, p);
   rq::require_fits(pl, dev, a.reserve);
   const char* forced_l = std::getenv("B70_Q4_RESIDENT");
   host_line(0, forced_l && *forced_l ? " (B70_Q4_RESIDENT's mirrors are checked at load)" : "", loader::q4_embed_bytes(d));
-  if (devs == 2)
-    std::print(stderr, "split: {}{:d} (layers [0, {:d}) on device 0, [{:d}, {:d}) and the head on device 1)\n",
-               a.pipe.split_auto ? "auto -> " : "", p.split, p.split, p.split, d.layers);
   std::print(stderr, "{}\n", rq::describe(pl, p, len, dev, a.reserve).c_str());
   bars(pl, 0);
   s.placement = p;
-  s.max_len = len;
   return s;
 }
 
@@ -601,6 +586,24 @@ void print_misses(uint32_t room, Step step, Misses misses, uint32_t cards) {
                "({:d} sampled steps after the timed ones)\n", double(sum[0]) / n, double(sum[1]) / n, n);
 }
 
+// The first steps' times after the prompt (--bench, one stderr line): the steps the copy into the idle prefill scratch
+// runs beside (Q4LendState), each the time from the previous id (the first from generate's start).
+struct FirstSteps {
+  std::array<double, 16> ms{};
+  uint32_t n = 0;
+  std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+  void tick() {
+    const auto now = std::chrono::steady_clock::now();
+    if (n < ms.size()) ms[n++] = std::chrono::duration<double, std::milli>(now - last).count();
+    last = now;
+  }
+  void print() const {
+    std::string s;
+    for (uint32_t i = 0; i < n; ++i) s += std::format(" {:.2f}", ms[i]);
+    std::print(stderr, "first steps (ms):{}\n", s);
+  }
+};
+
 // --n-gram-location ssd: the reader's counters and the check of every step's ids (the host's, which it read, against the
 // card's ids_out); a step whose ids differ fails the run.
 template <class Engine>
@@ -626,12 +629,13 @@ inline std::vector<std::string> split_list(const std::string& s) {
 
 // --dump-taps (cli/tap_dump.h's file, one a --ids file, the engine reset between them): the prompt up to its last
 // 2048 ids by the prompt pass, then one decode replay a position for the rest of the prompt and --n greedy ids. Per
-// replay the DFlash 2 drafter's taps - the mean of H's four hyper-connection streams after layers 5 / 15 / 25 / 35 / 45
-// (fp32 sum, one bf16 rounding: the drafter's authors' capture), read from the debug tap - and, on the prompt's last
-// row and every generated one, the head's top 64 and log-sum-exp.
+// replay the DFlash 2 drafter's debug taps: Qwen4-35B-A3B reads the next layer's attention input; Flash-Next
+// takes the mean of H's four streams after the tap layer (fp32 sum, one bf16 rounding). Also keep the head's
+// top 64 and log-sum-exp on the prompt's last row and every generated row.
 inline int dump_taps(runtime::qwen4exp::Qwen4ExpEngine& eng, const DecodeArgs& a, uint32_t chunk) {
   const model::Qwen4ExpDesc& d = eng.model().desc;
-  const std::vector<uint32_t>& layers = model::kFlashNextDflashTaps;
+  const bool at_read = d.model_type == "qwen4_moe";
+  const auto& layers = at_read ? model::kQwen4MoeDflashTaps : model::kFlashNextDflashTaps;
   const std::vector<std::string> ins = split_list(a.ids_path), outs = split_list(a.dump_taps);
   std::vector<float> logits(d.vocab);
   for (size_t s = 0; s < ins.size(); ++s) {
@@ -648,14 +652,20 @@ inline int dump_taps(runtime::qwen4exp::Qwen4ExpEngine& eng, const DecodeArgs& a
       const uint32_t id = p < np ? prompt[p] : next;
       if (p >= np) dump.ids.push_back(int32_t(id));
       eng.ingest({id});
-      const std::vector<uint16_t> H = eng.read_debug_H();
-      for (size_t t = 0; t < layers.size(); ++t) {
-        const uint16_t* h = H.data() + size_t(layers[t]) * d.hc_n();
-        uint16_t* out = dump.taps[t].data() + size_t(row) * d.hidden;
-        for (uint32_t c = 0; c < d.hidden; ++c) {
-          float sum = 0.f;
-          for (uint32_t k = 0; k < d.hc; ++k) sum += common::bf16_to_f32(h[size_t(k) * d.hidden + c]);
-          out[c] = common::f32_to_bf16(sum / float(d.hc));
+      if (at_read) {
+        const auto taps = eng.read_debug_dflash();
+        for (size_t t = 0; t < layers.size(); ++t)
+          std::copy_n(taps.data() + t * d.hidden, d.hidden, dump.taps[t].data() + size_t(row) * d.hidden);
+      } else {
+        const std::vector<uint16_t> H = eng.read_debug_H();
+        for (size_t t = 0; t < layers.size(); ++t) {
+          const uint16_t* h = H.data() + size_t(layers[t]) * d.hc_n();
+          uint16_t* out = dump.taps[t].data() + size_t(row) * d.hidden;
+          for (uint32_t c = 0; c < d.hidden; ++c) {
+            float sum = 0.f;
+            for (uint32_t k = 0; k < d.hc; ++k) sum += common::bf16_to_f32(h[size_t(k) * d.hidden + c]);
+            out[c] = common::f32_to_bf16(sum / float(d.hc));
+          }
         }
       }
       next = eng.pending();
@@ -678,16 +688,34 @@ inline int dump_taps(runtime::qwen4exp::Qwen4ExpEngine& eng, const DecodeArgs& a
 // The loader prints its report to stdout (its convention); `Redirect` is the caller's StdoutToStderr so the report
 // joins the diagnostics on stderr.
 template <class Redirect>
-int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full);
+int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gated);
 
 template <class Redirect>
 int run_decode(DecodeArgs a) {
   check_args(a);   // before any tensor is read
   const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8, a.pf_int8());
   check_checkpoint_args(a, full);
-  if (a.pipe.tp()) return run_decode_tp<Redirect>(a, full);
+  // --parallel auto: tp on two visible cards for the whole model (the int8 head split by vocabulary); the --layers
+  // development mode and --dump-taps stay on one card.
+  bool gated = false;
+  if (!a.parallel_given && a.layers == 0 && !a.layers_auto && a.dump_taps.empty() && a.int8_head()) {
+    a.cards = hardware_gate().cards;
+    gated = true;
+    if (a.cards == 2) {
+      a.pipe.mode = Parallel::Tp;
+      std::print(stderr, "parallel: auto -> tp (the whole model on two cards: every layer split over both)\n");
+    }
+  }
+  if (a.pipe.tp()) return run_decode_tp<Redirect>(a, full, gated);
   std::vector<uint32_t> ids, first;   // first: --ids beside --bench, run before the bench (cli/ids_before_bench.h)
   if (!a.dump_taps.empty()) {   // the longest prompt for the checks below
+    if (full.model_type != "qwen4_moe" && full.model_type != "qwen4_exp")
+      throw std::runtime_error("--dump-taps needs a Qwen4-35B-A3B or Qwen3.8-Flash-Next checkpoint");
+    const auto& layers = full.model_type == "qwen4_moe" ? model::kQwen4MoeDflashTaps : model::kFlashNextDflashTaps;
+    // Qwen4-35B-A3B reads a tap at the next layer's attention input, so it needs one layer more than the last tap
+    if (a.layers_auto || (a.layers && a.layers <= layers.back() + (full.model_type == "qwen4_moe")))
+      throw std::runtime_error("--dump-taps needs all the drafter's tap layers; drop --layers");
+    a.reserve += runtime::qwen4exp::tap_bytes(full);
     if (split_list(a.ids_path).size() != split_list(a.dump_taps).size())
       throw std::runtime_error("--dump-taps names one output file a --ids file");
     for (const std::string& in : split_list(a.ids_path))
@@ -707,18 +735,10 @@ int run_decode(DecodeArgs a) {
                              std::to_string(a.max_len.value));
   std::optional<loader::Q4PleHost> ple;   // the n-gram table's files (a model with a PLE layer)
   if (full.has_ple()) ple.emplace(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
-  const Hardware hw = hardware_gate();
-  a.cards = hw.cards;
-  const uint32_t devs = devices_of(a);
-  if (devs == 2) require_two_devices(hw.cards);
-  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
-  std::unique_ptr<l0::Context> c1 = devs == 2 ? std::make_unique<l0::Context>(*c0, 1u) : nullptr;
+  if (!gated) a.cards = hardware_gate().cards;
+  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);
   std::vector<l0::Context*> ctx = {c0.get()};
-  if (c1) ctx.push_back(c1.get());
-  std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
-  if (devs == 2 && !c0->can_access_peer(*c1))
-    throw std::runtime_error("--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer is false), and "
-                             "the hand-off writes it (docs/01-hardware.md)");
+  std::array<size_t, model::kQ4TpCards> dev{c0->memory_bytes(), c0->memory_bytes()};
   const Settled s = settle(full, a, dev, a.path, ple ? &*ple : nullptr);
   if (need > s.max_len)
     throw std::runtime_error("the prompt / --depth plus " + std::to_string(after) + " generated ids exceeds max_len " +
@@ -729,18 +749,19 @@ int run_decode(DecodeArgs a) {
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
                                  nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
   }();
+  model.mixer_slab_bytes = s.mixer_slab_bytes;
+  model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   if (model.desc.layers < model.checkpoint_layers)
     std::print(stderr, "layers: {:d} of the checkpoint's {:d} (--layers: development mode; the final mixer reads layer "
                "{:d}'s H)\n", model.desc.layers, model.checkpoint_layers, model.desc.layers - 1);
   runtime::PipelineOptions opt;
-  runtime::qwen4exp::Qwen4ExpEngine eng(ctx, std::move(model), s.max_len, /*debug_tap=*/!a.dump_taps.empty(), opt,
+  runtime::qwen4exp::Qwen4ExpEngine eng(*ctx.front(), std::move(model), s.max_len, /*debug_tap=*/!a.dump_taps.empty(), opt,
                                         {}, a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench
-  std::print(stderr, "engine: {}, {:d} device(s){}, {:d} launches a token (flash attention), "
+  std::print(stderr, "engine: {}, {:d} launches a token (flash attention), "
              "max_len {:d}; the n-gram table's {:d} host pages read back by the device; {:d} expert block words read "
-             "back through the tables ({:.1f} ms)\n", model_name(a.path), eng.devices(),
-             devs == 2 ? (std::string(", split ") + std::to_string(eng.split())).c_str() : "",
+             "back through the tables ({:.1f} ms)\n", model_name(a.path),
              eng.launches(), eng.max_len(), eng.ple_pages_checked(),
              eng.expert_words_checked(), eng.model().expert_check_ms);
   // the prefill setup (every device's scratch, Context, the prefill hand-off, the binaries' check) happens
@@ -749,12 +770,17 @@ int run_decode(DecodeArgs a) {
   const uint32_t chunk = a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(ids.size());
   if (a.prefills()) {
     eng.prepare_prefill();
+    size_t launches = runtime::qwen4exp::prefill_chunk_launches(eng.model().desc, eng.model().placement, 0, chunk,
+                                                               false, false, /*fold_moe=*/true);
+    for (const loader::Q4DevicePart& part : eng.model().parts)
+      if (part.mixer_slab)
+        launches -= runtime::qwen4exp::mixer_slab_plan(eng.model().desc, part.first, part.end).launches;
+    for (const loader::Q4DevicePart& part : eng.model().parts)
+      if (part.hc_slab && chunk > runtime::prefill::kPfSmallMaxRows)
+        launches -= runtime::qwen4exp::hc_slab_plan(eng.model().desc, part.first, part.end).launches;
     std::print(stderr, "prefill: {} backend, chunk {:d}, flash attention, {:d} launches for a chunk of {:d} at "
-               "pos 0 ({}; they depend on its dense / sparse rows) + {:d} for the head{}\n", a.pf_int8() ? "l0-int8" : "l0",
-               chunk,
-               runtime::qwen4exp::prefill_chunk_launches(eng.model().desc, eng.model().placement, 0, chunk), chunk,
-               devs == 2 ? "both cards" : "one card", runtime::qwen4exp::kPrefillHeadLaunches,
-               devs == 2 ? "; each chunk crosses by copy, card 0 running the next chunk while card 1 finishes this one" : "");
+               "pos 0 (one card; they depend on its dense / sparse rows) + {:d} for the head\n",
+               a.pf_int8() ? "l0-int8" : "l0", chunk, launches, chunk, runtime::qwen4exp::kPrefillHeadLaunches);
   }
   std::print(stderr, "{}\n", eng.memory_line().c_str());
   if (!a.dump_taps.empty()) return dump_taps(eng, a, chunk);
@@ -766,6 +792,9 @@ int run_decode(DecodeArgs a) {
   const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt
   // --prefill-length a,b,...: every length on this load, each from the loaded state (reset_to_load between them)
   const std::vector<uint32_t> lens = a.pp_lengths.size() > 1 ? a.pp_lengths : std::vector<uint32_t>{uint32_t(ids.size())};
+  if (a.bench && a.pp)
+    warm_prompt_pass(eng, std::vector<uint32_t>(ids.begin(), ids.begin() + lens[0]),
+                     a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(lens[0]), a.tg);
   for (size_t li = 0; li < lens.size(); ++li) {
     const uint32_t len = lens[li];
     if (li) eng.reset_to_load();
@@ -789,11 +818,14 @@ int run_decode(DecodeArgs a) {
       std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n", run.size(),
                  ingest_ms, ingest_ms / double(run.size()), eng.pos());
     const uint32_t n = a.bench ? a.tg : a.n;
+    FirstSteps steps;
     eng.generate(n, [&](uint32_t id) {
+      steps.tick();
       if (a.bench) return;
       std::print("{:d}\n", id);
       std::fflush(stdout);
     });
+    if (a.bench) steps.print();
     std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token ({:.1f}% of it inside the fence)\n", n,
                eng.last_tok_per_s(), n ? eng.last_gen_ms() / n : 0.0,
                eng.last_gen_ms() > 0.0 ? 100.0 * eng.last_fence_ms() / eng.last_gen_ms() : 0.0);
@@ -808,7 +840,7 @@ int run_decode(DecodeArgs a) {
       const std::vector<double> us = eng.profile_decode(uint32_t(std::stoul(pr)));
       double sum = 0.0;
       for (size_t i = 0; i < us.size(); ++i) {
-        std::print(stderr, "prof {:d} {} {:.3f}\n", i, eng.step(0).labels[i], us[i]);
+        std::print(stderr, "prof {:d} {} {:.3f}\n", i, eng.step().labels[i], us[i]);
         sum += us[i];
       }
       std::print(stderr, "prof sum {:.3f} us over {:d} launches\n", sum, us.size());
@@ -823,15 +855,12 @@ int run_decode(DecodeArgs a) {
     std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, eng.model().desc.layers,
                a.int8_head() ? " int8-head" : "",
                eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
-               "flash",
-               devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "",
-               len, a.tg, eng.last_tok_per_s(), ms_per_token);
+               "flash", "", len, a.tg, eng.last_tok_per_s(), ms_per_token);
     // the pp row, a second line as the Kolibri / Qwen paths print it (depth, chunk, ms, t/s).
     if (a.pp)
       std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, eng.model().desc.layers,
                  a.int8_head() ? " int8-head" : "", eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
-                 "flash",
-                 devs == 2 ? (std::string(" pipeline2-copy-s") + std::to_string(eng.split())).c_str() : "", len, run_chunk,
+                 "flash", "", len, run_chunk,
                  ingest_ms, ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0);
     print_misses(eng.max_len() - eng.pos(), [&] { eng.generate(1); },
                  [&] { return std::array{eng.read_step_misses(), 0u}; }, 1);
@@ -844,7 +873,7 @@ int run_decode(DecodeArgs a) {
 // context with peer access, the tp placement and each card's tier from settle, the load, the prompt fed or prefilled,
 // greedy decode, the bench rows).
 template <class Redirect>
-int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
+int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gated) {
   std::vector<uint32_t> ids, first;   // first: --ids beside --bench, run before the bench (cli/ids_before_bench.h)
   if (!a.bench) {
     ids = read_ids(a.ids_path, full.vocab, model::q4_model_name(full));
@@ -860,11 +889,13 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
                              std::to_string(a.max_len.value));
   std::optional<loader::Q4PleHost> ple;   // the n-gram table's files (a model with a PLE layer)
   if (full.has_ple()) ple.emplace(loader::q4_ple_dir(loader::resolve_snapshot(a.path)));
-  require_two_devices_for_tp(hardware_gate().cards);
-  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(0u);
-  std::unique_ptr<l0::Context> c1 = std::make_unique<l0::Context>(*c0, 1u);
+  const uint32_t tp_cards = gated ? a.cards : hardware_gate().cards;
+  require_two_devices_for_tp(tp_cards);
+  require_not_four_for_tp(tp_cards);
+  std::unique_ptr<l0::Context> c0 = std::make_unique<l0::Context>(cli::active_pair[0]);
+  std::unique_ptr<l0::Context> c1 = std::make_unique<l0::Context>(*c0, cli::active_pair[1]);
   std::vector<l0::Context*> ctx = {c0.get(), c1.get()};
-  const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1->memory_bytes()};
+  const std::array<size_t, model::kQ4TpCards> dev{c0->memory_bytes(), c1->memory_bytes()};
   const Settled s = settle(full, a, dev, a.path, ple ? &*ple : nullptr);
   if (need > s.max_len)
     throw std::runtime_error("the prompt / --depth plus " + std::to_string(after) + " generated ids exceeds max_len " +
@@ -875,6 +906,8 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, false, s.tier ? &*s.tier : nullptr,
                                  s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, a.kv8, s.ple_ssd, a.pf_int8(), a.weights_cache);
   }();
+  model.mixer_slab_bytes = s.mixer_slab_bytes;
+  model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
   runtime::qwen4exp::Qwen4ExpTpEngine eng(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench
@@ -895,6 +928,9 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
   const bool prefill = a.bench ? a.pp : a.prefill;   // the run's own prompt
   // --prefill-length a,b,...: every length on this load, each from the loaded state (reset_to_load between them)
   const std::vector<uint32_t> lens = a.pp_lengths.size() > 1 ? a.pp_lengths : std::vector<uint32_t>{uint32_t(ids.size())};
+  if (a.bench && a.pp)
+    warm_prompt_pass(eng, std::vector<uint32_t>(ids.begin(), ids.begin() + lens[0]),
+                     a.pp_chunk ? a.pp_chunk : eng.prefill_chunk(lens[0]), a.tg);
   for (size_t li = 0; li < lens.size(); ++li) {
     const uint32_t len = lens[li];
     if (li) eng.reset_to_load();
@@ -916,11 +952,14 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
       std::print(stderr, "ingest: {:d} ids in {:.1f} ms ({:.2f} ms/token, one decode replay per id), pos {:d}\n",
                  run.size(), ingest_ms, ingest_ms / double(run.size()), eng.pos());
     const uint32_t n = a.bench ? a.tg : a.n;
+    FirstSteps steps;
     eng.generate(n, [&](uint32_t id) {
+      steps.tick();
       if (a.bench) return;
       std::print("{:d}\n", id);
       std::fflush(stdout);
     });
+    if (a.bench) steps.print();
     std::print(stderr, "generate: {:d} ids, {:.2f} t/s, {:.2f} ms/token\n", n, eng.last_tok_per_s(),
                n ? eng.last_gen_ms() / n : 0.0);
     ple_report(eng);

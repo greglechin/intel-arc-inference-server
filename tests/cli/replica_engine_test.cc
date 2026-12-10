@@ -852,10 +852,72 @@ void test_pool_groups() {
               "sessions' pages, as alone\n");
 }
 
+// Four cards as two pairs (ReplicaEngine's `pairs`): the two cards of a pool are one pair, the scheduler counts and
+// queues per pair. A continuation returns to its session's pair, a pair's idle sessions are the only ones evicted for
+// its requests.
+void test_pairs() {
+  HostPool hp[2];
+  PoolCard c[4];
+  for (uint32_t g = 0; g < 2; ++g) {
+    hp[g].blk = 4;
+    hp[g].total = 16;
+  }
+  std::vector<cli::ReplicaEngine::Card> cards;
+  std::vector<cli::ReplicaEngine::SharedPool> pools;
+  for (uint32_t i = 0; i < 4; ++i) {
+    setup(c[i], 64);
+    c[i].pool = &hp[i / 2];
+    c[i].idx = i % 2;
+    cards.push_back({&c[i], 8, nullptr, 0, [i, p = &hp[i / 2]] {
+                       t_card = i % 2;
+                       t_pool = p;
+                     },
+                     i / 2});
+  }
+  for (uint32_t g = 0; g < 2; ++g)
+    pools.push_back({[p = &hp[g]] { return p->total; }, [p = &hp[g]] { return p->free(); },
+                     [p = &hp[g], g](uint32_t card) {
+                       std::lock_guard<std::mutex> lock(p->mu);
+                       return p->held[card - 2 * g];
+                     },
+                     [](uint32_t upto) { return t_pool->take(t_card, upto); }});
+  cli::ReplicaEngine eng(cards, /*hooked=*/true, /*wide_stride=*/true, pools, /*pairs=*/2);
+  CHECK_EQ(eng.pairs(), 2u);
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, 1 << 20, alloc);
+  Scheduler s(eng, SchedulerOptions{}, &cache);
+  Out a, b;
+  CHECK(s.submit(req(P(71, 30), 12, a)) != nullptr);
+  CHECK(s.submit(req(P(72, 30), 12, b)) != nullptr);
+  drain(s);
+  CHECK(a.ids == alone(P(71, 30), 12) && b.ids == alone(P(72, 30), 12));
+  CHECK(eng.pool_group(a.fin.slot) != eng.pool_group(b.fin.slot));   // sent together: one request each pair
+  // B's conversation continues: back to B's pair
+  std::vector<uint32_t> next = P(72, 30);
+  next.insert(next.end(), b.ids.begin(), b.ids.end());
+  for (uint32_t i = 0; i < 6; ++i) next.push_back(900 + i);
+  Out b2;
+  CHECK(s.submit(req(next, 6, b2)) != nullptr);
+  drain(s);
+  CHECK(b2.ids == alone(next, 6));
+  CHECK_EQ(eng.pool_group(b2.fin.slot), eng.pool_group(b.fin.slot));
+  CHECK(b2.fin.cached_tokens > 0);
+  // a long request on each pair, then two more: each takes only its own pair's idle session's pages
+  Out x, y;
+  CHECK(s.submit(req(P(73, 30), 12, x)) != nullptr);
+  CHECK(s.submit(req(P(74, 30), 12, y)) != nullptr);
+  drain(s);
+  CHECK(x.ids == alone(P(73, 30), 12) && y.ids == alone(P(74, 30), 12));
+  for (uint32_t g = 0; g < 2; ++g) CHECK(hp[g].held[0] + hp[g].held[1] <= hp[g].total);
+  std::printf("pairs: two pairs of two cards behind one engine: a request each pair, a continuation back to its pair, "
+              "eviction within a pair\n");
+}
+
 int main() {
   test_pool_per_card();
   test_shared_pool();
   test_pool_groups();
+  test_pairs();
   test_two_at_once();
   test_card_failure();
   test_restore_across_cards();

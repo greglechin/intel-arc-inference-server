@@ -56,6 +56,14 @@ class VisionSide : public server::VisionIface {
     }
     return c;
   }
+  // What the prefix cache's disk tier adds to its namespace when images are on: an image's tokens are keyed by the
+  // digest of the patches the tower saw, which does not name the tower that encoded them or the sizes the processor
+  // was set to, so a restart with another tower or other limits starts its own namespace.
+  static std::string cache_identity(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels) {
+    const vision::ProcessorConfig c = config(snapshot, max_pixels, min_pixels);
+    return " vision " + std::filesystem::weakly_canonical(snapshot).string() + " pixels " +
+           std::to_string(c.min_pixels) + "-" + std::to_string(c.max_pixels);
+  }
   static uint32_t max_patches(const vision::ProcessorConfig& c) { return c.max_pixels / (c.patch * c.patch); }
   // what the tower takes on its card (weights and scratch): the VRAM the planner keeps off device 0
   // (cli::qwen4exp::DecodeArgs::vision_bytes)

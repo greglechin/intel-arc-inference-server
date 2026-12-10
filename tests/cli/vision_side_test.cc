@@ -1,6 +1,8 @@
 // cli::VisionSide's host side for the Qwen towers' image processor: the smallest and largest image it is given
-// (--vision-min-pixels / --vision-max-pixels) and its refusals. The processor's own numbers are image_test's. Usage:
-// vision_side_test <fixtures dir with preprocessor_config.json>
+// (--vision-min-pixels / --vision-max-pixels) and its refusals, and the prefix cache's disk namespace part that names the
+// tower and the sizes. The processor's own numbers are image_test's. Usage: vision_side_test <fixtures dir with
+// preprocessor_config.json>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -54,6 +56,20 @@ int main(int argc, char** argv) {
                  "--vision-max-pixels");
   expect_refusal([&] { VisionSide::config(dir, 65535); }, "--vision-max-pixels 65535 is below the image processor's");
   expect_refusal([&] { VisionSide::config(dir, 65535, 70000); }, "--vision-min-pixels 70000 is above the largest image");
+
+  // the disk namespace's part: the tower and the sizes the processor runs at
+  const std::string base = VisionSide::cache_identity(dir, kMax, 0);
+  CHECK(base == VisionSide::cache_identity(dir, kMax, 0));
+  CHECK(base.find("pixels 65536-4194304") != std::string::npos);
+  CHECK(base != VisionSide::cache_identity(dir, kMax, 524288));
+  CHECK(VisionSide::cache_identity(dir, kMax, 524288).find("pixels 524288-4194304") != std::string::npos);
+  CHECK(base != VisionSide::cache_identity(dir, 2097152, 0));
+  const std::filesystem::path other = std::filesystem::temp_directory_path() / "vision_side_test_tower";
+  std::filesystem::create_directories(other);
+  std::filesystem::copy_file(dir + "/preprocessor_config.json", other / "preprocessor_config.json",
+                             std::filesystem::copy_options::overwrite_existing);
+  CHECK(base != VisionSide::cache_identity(other.string(), kMax, 0));
+  std::filesystem::remove_all(other);
   std::printf("vision_side_test: ok\n");
   return 0;
 }

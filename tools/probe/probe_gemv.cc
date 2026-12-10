@@ -497,22 +497,103 @@ int main(int argc, char** argv) {
     const int rc = run_tiles(ctx, q, f);
     return run_i8head(ctx, q, f) | rc;
   }
-  // --variants K N S <kernel>...: each named gemv.cl binary at one shape; the first is the control, every other one
-  // must be its output byte for byte (the load knobs keep the arithmetic). Run twice in order, the first pass a warm-up.
+  // --variants K N S[:L] <kernel>[:<wg>]...: each named gemv.cl binary at one shape (its work-group 64 unless named,
+  // layout 0 unless S carries :1); the first is the control, every other one must be its output byte for byte (the
+  // load knobs keep the arithmetic). Run twice in order, the first pass a warm-up.
   if (argc > 5 && std::string(argv[1]) == "--variants") {
     const uint32_t K = uint32_t(std::atoi(argv[2])), N = uint32_t(std::atoi(argv[3])), S = uint32_t(std::atoi(argv[4]));
+    const char* lc = std::strchr(argv[4], ':');
+    const uint32_t L = lc ? uint32_t(std::atoi(lc + 1)) : 0;
     common::Int4Gptq w = common::Int4Gptq::random(K, N, 42);
     std::vector<uint16_t> x = random_bf16(K, 5);
     std::vector<float> base;
     bool ok = true;
     for (int pass = 0; pass < 2; ++pass)
       for (int a = 5; a < argc; ++a) {
-        GemvResult r = run_gemv(ctx, q, f, w, x, {1, K, N, S, 0, argv[a]}, 40);
+        std::string name = argv[a];
+        uint32_t wg = 0;
+        if (const size_t c = name.find(':'); c != std::string::npos) {
+          wg = uint32_t(std::stoul(name.substr(c + 1)));
+          name.resize(c);
+        }
+        GemvResult r = run_gemv(ctx, q, f, w, x, {1, K, N, S, L, name.c_str(), wg}, 40);
         if (base.empty()) base = r.out;
         const bool same = std::memcmp(base.data(), r.out.data(), base.size() * 4) == 0;
         ok = ok && same;
         if (pass) std::printf("%-34s %7.1f us %5.0f GB/s %s\n", argv[a], r.us_per_launch,
                               double(r.weight_bytes) / (r.us_per_launch * 1e3), same ? "identical" : "**DIFFER**");
+      }
+    return ok ? 0 : 1;
+  }
+  // --sm M K N S <kernel>:<wg>:<cols>:<grid y>...: gemm_sm.cl int4 layout-0 binaries at M rows, grid (N / cols, grid y);
+  // the first is the control, every other one must write its output buffer byte for byte. Two passes, the first a warm-up.
+  if (argc > 6 && std::string(argv[1]) == "--sm") {
+    const uint32_t M = uint32_t(std::atoi(argv[2])), K = uint32_t(std::atoi(argv[3])), N = uint32_t(std::atoi(argv[4])),
+                   S = uint32_t(std::atoi(argv[5]));
+    common::Int4Gptq w = common::Int4Gptq::random(K, N, 42);
+    std::vector<uint16_t> x = random_bf16(size_t(M) * K, 5);
+    l0::CmdList imm = l0::CmdList::immediate(ctx);
+    const size_t wbytes = w.qweight.size() * 4;
+    const int NB = std::max(2, int((72u << 20) / wbytes) + 1);
+    std::vector<l0::Mem> wb, sb;
+    wb.reserve(NB);
+    sb.reserve(NB);
+    for (int i = 0; i < NB; ++i) {
+      wb.emplace_back(ctx, l0::MemKind::Device, wbytes);
+      imm.copy(wb.back().ptr(), w.qweight.data(), wbytes);
+      sb.emplace_back(ctx, l0::MemKind::Device, w.scales.size() * 2);
+      imm.copy(sb.back().ptr(), w.scales.data(), w.scales.size() * 2);
+    }
+    l0::Mem xb(ctx, l0::MemKind::Device, x.size() * 2);
+    imm.copy(xb.ptr(), x.data(), x.size() * 2);
+    const size_t out_n = size_t(S) * M * N;
+    l0::Mem ob(ctx, l0::MemKind::Device, out_n * 4);
+    std::vector<float> base;
+    bool ok = true;
+    for (int pass = 0; pass < 2; ++pass)
+      for (int a = 6; a < argc; ++a) {
+        std::string spec = argv[a];
+        std::vector<std::string> p(1);
+        for (char ch : spec) {
+          if (ch == ':')
+            p.emplace_back();
+          else
+            p.back() += ch;
+        }
+        const uint32_t wg = uint32_t(std::stoul(p.at(1))), cols = uint32_t(std::stoul(p.at(2))),
+                       gy = uint32_t(std::stoul(p.at(3)));
+        l0::Module mod(ctx, kernels::path(p[0]));
+        l0::Kernel k = mod.kernel("gemm_sm");
+        k.group_size(wg);
+        auto bind = [&](int i) {
+          k.arg_ptr(0, wb[i].ptr());
+          k.arg_ptr(1, sb[i].ptr());
+          k.arg_ptr(2, xb.ptr());
+          k.arg_ptr(3, ob.ptr());
+        };
+        std::vector<float> out(out_n);
+        {
+          imm.fill(ob.ptr(), 0, out_n * 4);
+          l0::CmdList list = l0::CmdList::regular(ctx);
+          bind(0);
+          list.launch(k, N / cols, gy);
+          list.close();
+          q.execute(list, &f);
+          f.wait();
+          imm.copy(out.data(), ob.ptr(), out_n * 4);
+        }
+        l0::CmdList list = l0::CmdList::regular(ctx);
+        for (int i = 0; i < 40; ++i) {
+          bind(i % NB);
+          list.launch(k, N / cols, gy);
+        }
+        list.close();
+        const double us = time_list(q, f, list, 40);
+        if (base.empty()) base = out;
+        const bool same = std::memcmp(base.data(), out.data(), out_n * 4) == 0;
+        ok = ok && same;
+        if (pass) std::printf("%-34s %7.1f us %5.0f GB/s %s\n", p[0].c_str(), us, double(w.bytes()) / (us * 1e3),
+                              same ? "identical" : "**DIFFER**");
       }
     return ok ? 0 : 1;
   }

@@ -3,7 +3,7 @@
 // synth-ckpt: 4 layers - 3 GDN incl. the PLE layer, 1 QSA) carry it before our export; the golden gate itself is
 // qwen4exp_golden_test's `prefill` mode.
 //
-//   qwen4exp_prefill_test <checkpoint> <ids> [all | split | pp | wide | gdn] [pp2[:split]] [int8] [kv8] [l0-int8] [layers:N]
+//   qwen4exp_prefill_test <checkpoint> <ids> [all | split | wide | gdn] [int8] [kv8] [l0-int8] [layers:N]
 //   [judge:<file>]
 //   (`kv8`: the int8 KV cache - every mode's checks the same)
 //   (`l0-int8`: the int8 prompt pass - the bitwise checks the same, its distance to l0 is
@@ -13,10 +13,10 @@
 // (rows 2048..2050 dense, the rest sparse: straddling chunk) and 4096..4499 (all sparse, a 404-row
 // tail) - any legal ids do for these gates (tests/golden/prompts/q4exp_4k.ids).
 //
-//   mode `all` (default; one card, or two with pp2):
+//   mode `all` (default):
 //     1. the walk: every chunk's launches are prefill_chunk_launches(desc, placement, pos, C) (they depend on its dense
-//        / sparse rows), the head's kPrefillHeadLaunches; the plan's prefill term (prefill_sizes + the prefill link)
-//        equals the allocation, per device;
+//        / sparse rows), the head's kPrefillHeadLaunches; the plan's prefill term (prefill_state) equals the
+//        allocation;
 //     2. F4, determinism, bitwise: two immediate prefills (reset between) leave the same state of every layer (KV, the compressed keys
 //        and tail rings, the GDN state and conv rings, the PLE rings), the last chunk's route rows and selections, the
 //        last logits and the first token - no sum is atomic, the sort is one work-group, the combine is decode's;
@@ -60,11 +60,6 @@
 //     layer's state, the last logits, the first token. Gated: the multiples of 64 bitwise, the others within the
 //     split test's bars (logits cosine >= 0.9995, state rows: first QSA layer >= 0.994, median >= 0.9998, p01 >= 0.99)
 //     - each printed as bitwise or not.
-//   mode `pp` (two GPUs): --pp 2 --pipeline-split <s> (pp2:<s>, default 2) against --pp 1 on the same checkpoint,
-//     BITWISE: one prefill (every layer's state, logits, the first token, both Control blocks equal after the mirror),
-//     recorded + replayed, a split continuation (2051 + rest), chunks of 64; each card's prefill launches are
-//     prefill_device_launches'; P4 - device 0's half of a chunk dropped (drop_next_handoff): the prefill throws within
-//     its bound naming device 1, the next prefill is refused until reset(), which recovers bitwise.
 //   mode `wide` (one card): the 4096-row scratch (Q4LoadedModel::pf_rows = kPfCWide) - the walk's launches for
 //     chunks 4096 + 404 and the plan's prefill term; the kN ids in chunks of 4096 (0..4095: the dense rows to 2050, the
 //     rest sparse, in one chunk) against chunks of 2048 on the same scratch and against the 2048-row scratch's default
@@ -79,7 +74,7 @@
 //     fp32 partials at one card's and a tp card's heads - the GEMM's words rne of its sums, gdn_chunk_q4's state,
 //     ring and y BITWISE (2048 in one call, 1100 + 948).
 //
-// Exit 77 (SKIP) when the checkpoint is absent, does not fit, or pp needs two GPUs.
+// Exit 77 (SKIP) when the checkpoint is absent or does not fit.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -187,7 +182,7 @@ struct Snap {
 Snap snap(rq::Qwen4ExpEngine& e, bool last) {
   const model::Qwen4ExpDesc& d = e.model().desc;
   Snap s;
-  const runtime::Control c = e.control(e.devices() - 1);
+  const runtime::Control c = e.control();
   s.first_token = c.cur_token[0];
   s.pos = c.pos;
   for (uint32_t l = 0; l < d.layers; ++l) {
@@ -623,7 +618,7 @@ struct F32Judge {
     const int32_t* tok = file.i32("tokens", kGen);
     uint32_t accepted = 0, exact = 0;
     for (uint32_t j = 0; j < kGen; ++j) {
-      const uint32_t id = e.control(e.devices() - 1).cur_token[0];
+      const uint32_t id = e.control().cur_token[0];
       const float* ref = file.f32(key(path, "logits"), size_t(kGen + 1) * d.vocab) + size_t(j) * d.vocab;
       const auto jr = golden::judge_row(ref, d.vocab, d.vocab_used);
       const bool pass = jr.d.determined() ? id == jr.top : jr.d.contains(id);
@@ -654,16 +649,19 @@ int run_all(rq::Qwen4ExpEngine& e, const Ids& prompt, bool control_rule, F32Judg
   e.reset();
   e.prefill(prompt);
   size_t want = rq::kPrefillHeadLaunches;
-  for (uint32_t p = 0; p < n; p += rq::kPfC) want += rq::prefill_chunk_launches(d, e.model().placement, p, std::min(rq::kPfC, n - p));
+  for (uint32_t p = 0; p < n; p += rq::kPfC)
+    want += rq::prefill_chunk_launches(d, e.model().placement, p, std::min(rq::kPfC, n - p));
   CHECK_EQ(e.prefill_launches() - l0, want);
   CHECK_EQ(e.pos(), n);
-  for (uint32_t i = 0; i < e.devices(); ++i)
-    CHECK_EQ(e.memory_use(i).prefill_scratch, rq::prefill_state(d, e.devices(), i, e.max_len()));
-  std::printf("1. walk: %zu launches for %u ids (chunks at 0 / 2048 / 4096: %zu / %zu / %zu) + %zu for the head on %u "
-              "device(s); prefill scratch %.3f GB a device = the plan's\n%s\n", e.prefill_launches() - l0, n,
+  if (d.pf_int8)   // l0-int8: its walk state within pf_int8_bytes (the plan's bound)
+    CHECK(e.memory_use().prefill_scratch <= rq::prefill_state(d, e.max_len()));
+  else
+    CHECK_EQ(e.memory_use().prefill_scratch, rq::prefill_state(d, e.max_len()));
+  std::printf("1. walk: %zu launches for %u ids (chunks at 0 / 2048 / 4096: %zu / %zu / %zu) + %zu for the head; "
+              "prefill scratch %.3f GB = the plan's\n%s\n", e.prefill_launches() - l0, n,
               rq::prefill_chunk_launches(d, e.model().placement, 0, rq::kPfC),
               rq::prefill_chunk_launches(d, e.model().placement, 2048, rq::kPfC),
-              rq::prefill_chunk_launches(d, e.model().placement, 4096, n - 4096), rq::kPrefillHeadLaunches, e.devices(),
+              rq::prefill_chunk_launches(d, e.model().placement, 4096, n - 4096), rq::kPrefillHeadLaunches,
               rq::prefill_sizes(d, e.max_len()).total() / 1e9, e.memory_line().c_str());
   const Snap a = snap(e, true);
   const std::vector<float> pf_scores = e.read_prefill_last_qsa_scores();   // the last chunk's rows, the last QSA layer
@@ -845,14 +843,14 @@ int run_all(rq::Qwen4ExpEngine& e, const Ids& prompt, bool control_rule, F32Judg
     std::partial_sort(s.begin(), s.begin() + 2, s.end(), std::greater<float>());
     const float ulp = std::fabs(common::bf16_to_f32(uint16_t(common::f32_to_bf16(s[0]) + 1)) - s[0]);
     determined[j] = s[0] - s[1] >= ulp;
-    dtok[j] = e.control(e.devices() - 1).cur_token[0];
+    dtok[j] = e.control().cur_token[0];
     e.ingest({dtok[j]});
   }
   uint32_t agree = 0, det = 0, det_agree = 0;
   e.reset();
   e.prefill(prompt);
   for (uint32_t j = 0; j < kGen; ++j) {
-    const uint32_t got = e.control(e.devices() - 1).cur_token[0];
+    const uint32_t got = e.control().cur_token[0];
     agree += got == dtok[j];
     if (determined[j]) {
       ++det;
@@ -926,6 +924,7 @@ int run_wide(const std::string& snap_dir, qwen4exp_rig::Options o, const Ids& pr
   const Snap narrow = snap(*rig.eng, false);
   const std::vector<uint32_t> nr = rig.eng->read_prefill_routes();
   o.pf_rows = rq::kPfCWide;
+  o.hc_slabs = true;   // the slabs made at load against the narrow run's unpacked a chunk: bitwise
   qwen4exp_rig::build(rig, snap_dir, o);
   rq::Qwen4ExpEngine& e = *rig.eng;
   const model::Qwen4ExpDesc& d = e.model().desc;
@@ -933,10 +932,15 @@ int run_wide(const std::string& snap_dir, qwen4exp_rig::Options o, const Ids& pr
   const size_t l0 = e.prefill_launches();
   e.reset();
   e.prefill(prompt);   // chunks of 4096 and 404
+  // the 4096-row chunk's two slab launches a hyper-connection read from the slabs made at load (the 404-row one's not)
   CHECK_EQ(e.prefill_launches() - l0, rq::prefill_chunk_launches(d, e.model().placement, 0, rq::kPfCWide) +
                                           rq::prefill_chunk_launches(d, e.model().placement, rq::kPfCWide, last) +
-                                          rq::kPrefillHeadLaunches);
-  CHECK_EQ(e.memory_use(0).prefill_scratch, rq::prefill_state(d, 1, 0, e.max_len(), rq::kPfCWide));
+                                          rq::kPrefillHeadLaunches - rq::hc_slab_plan(d, 0, d.layers).launches);
+  const size_t planned = rq::prefill_state(d, e.max_len(), rq::kPfCWide) + rq::hc_slab_plan(d, 0, d.layers).bytes;
+  if (d.pf_int8)
+    CHECK(e.memory_use().prefill_scratch <= planned);
+  else
+    CHECK_EQ(e.memory_use().prefill_scratch, planned);
   const Snap wide = snap(e, false);
   const std::vector<uint32_t> wr = e.read_prefill_routes();
   e.reset();
@@ -956,82 +960,6 @@ int run_wide(const std::string& snap_dir, qwen4exp_rig::Options o, const Ids& pr
   if (!same_scratch) print_diffs(d, wide2048, wide, e.max_len());
   if (!cross) print_diffs(d, narrow, wide, e.max_len());
   return same_scratch && cross && routes ? 0 : 1;
-}
-
-int run_pp(const std::string& snap_dir, qwen4exp_rig::Options o, const Ids& prompt) {
-  qwen4exp_rig::Rig rig;
-  qwen4exp_rig::Options one = o;
-  one.devices = 1;
-  qwen4exp_rig::build(rig, snap_dir, one);
-  rig.eng->reset();
-  rig.eng->prefill(prompt);
-  const Snap a = snap(*rig.eng, false);
-  rig.eng->reset();
-  rig.eng->prefill(Ids(prompt.begin(), prompt.begin() + 2051));
-  rig.eng->prefill(Ids(prompt.begin() + 2051, prompt.end()));
-  const Snap a_split = snap(*rig.eng, false);
-  rig.eng->reset();
-  rig.eng->prefill(prompt, 64);
-  const Snap a64 = snap(*rig.eng, false);
-  if (o.split == 0) o.split = 2;
-  o.devices = 2;
-  qwen4exp_rig::build(rig, snap_dir, o);
-  rq::Qwen4ExpEngine& e = *rig.eng;
-  const model::Qwen4ExpDesc& d = e.model().desc;
-  bool ok = true;
-  e.prepare_prefill();
-  const size_t l0 = e.prefill_launches(0), l1 = e.prefill_launches(1);
-  e.reset();
-  e.prefill(prompt);
-  size_t w0 = 0, w1 = rq::kPrefillHeadLaunches;
-  for (uint32_t p = 0; p < prompt.size(); p += rq::kPfC) {
-    const uint32_t C = std::min<uint32_t>(rq::kPfC, uint32_t(prompt.size()) - p);
-    w0 += rq::prefill_device_launches(d, e.model().placement, 0, p, C);
-    w1 += rq::prefill_device_launches(d, e.model().placement, 1, p, C);
-  }
-  CHECK_EQ(e.prefill_launches(0) - l0, w0);
-  CHECK_EQ(e.prefill_launches(1) - l1, w1);
-  const Snap b = snap(e, false);
-  const runtime::Control c0 = e.control(0), c1 = e.control(1);
-  const bool same = b.state_equal(a) && std::memcmp(&c0, &c1, sizeof c0) == 0;
-  e.reset();
-  e.prefill(prompt);
-  const bool rep = snap(e, false).state_equal(a);   // a second prefill (the recorded arm went with prefill replay)
-  e.reset();
-  e.prefill(Ids(prompt.begin(), prompt.begin() + 2051));
-  e.prefill(Ids(prompt.begin() + 2051, prompt.end()));
-  const bool split = snap(e, false).state_equal(a_split);
-  e.reset();
-  e.prefill(prompt, 64);
-  const bool c64 = snap(e, false).state_equal(a64);
-  std::printf("pp: split %u, launches %zu + %zu = prefill_device_launches'; --pp 2 == --pp 1: one prefill %s (Controls "
-              "mirrored %s), again %s, 2051 + rest %s, chunks of 64 %s\n", e.split(), w0, w1,
-              b.state_equal(a) ? "bitwise" : "DIFFERS", std::memcmp(&c0, &c1, sizeof c0) == 0 ? "equal" : "DIFFER",
-              rep ? "bitwise" : "DIFFERS", split ? "bitwise" : "DIFFERS", c64 ? "bitwise" : "DIFFERS");
-  ok = ok && same && rep && split && c64;
-  // P4: device 0's half of a chunk dropped
-  e.reset();
-  e.drop_next_handoff();
-  bool threw = false, named = false;
-  try {
-    e.prefill(prompt);
-  } catch (const std::exception& ex) {
-    threw = true;
-    named = std::string(ex.what()).find("device 1") != std::string::npos;
-  }
-  bool refused = false;
-  try {
-    e.prefill(prompt);
-  } catch (const std::exception&) {
-    refused = true;
-  }
-  e.reset();
-  e.prefill(prompt);
-  const bool recovered = snap(e, false).state_equal(a);
-  std::printf("P4: a dropped hand-off %s%s; the next prefill %s; after reset() %s\n", threw ? "throws" : "DOES NOT THROW",
-              named ? " naming device 1" : "", refused ? "refused" : "NOT REFUSED", recovered ? "bitwise again" : "DIFFERS");
-  ok = ok && threw && named && refused && recovered;
-  return ok ? 0 : 1;
 }
 
 // ---- mode gdn: gdn_chunk_q4 against decode's gdn_step + prep_gated_head _SIG ---------------------------------------------
@@ -1300,7 +1228,7 @@ int run_gdn_pb() {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <ids> [all|split|pp|wide|gdn|gdn-pb] [pp2[:split]] [int8] [kv8] [l0-int8] [layers:N] [judge:<file>] [dump-routes:<file> [dump-chunks:N]]\n",
+    std::fprintf(stderr, "usage: %s <checkpoint> <ids> [all|split|wide|gdn|gdn-pb] [int8] [kv8] [l0-int8] [layers:N] [judge:<file>] [dump-routes:<file> [dump-chunks:N]]\n",
                  argv[0]);
     return 2;
   }
@@ -1313,9 +1241,7 @@ int main(int argc, char** argv) {
   o.timeout_ms = 60000;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
-    if (a == "all" || a == "split" || a == "pp" || a == "wide" || a == "gdn" || a == "gdn-pb") mode = a;
-    else if (a == "pp2") o.devices = 2;
-    else if (a.rfind("pp2:", 0) == 0) { o.devices = 2; o.split = uint32_t(std::strtoul(a.c_str() + 4, nullptr, 10)); }
+    if (a == "all" || a == "split" || a == "wide" || a == "gdn" || a == "gdn-pb") mode = a;
     else if (a == "int8") o.int8_head = true;
     else if (a == "kv8") o.kv8 = true;
     else if (a == "l0-int8") o.pf_int8 = true;
@@ -1343,14 +1269,6 @@ int main(int argc, char** argv) {
   }
   Ids prompt(kN);
   for (uint32_t i = 0; i < kN; ++i) prompt[i] = src[i % src.size()];
-  if ((mode == "pp" || o.devices == 2) && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: two GPUs needed, Level Zero shows %u\n", l0::Context::gpu_count());
-    return 77;
-  }
-  if (mode == "pp") {
-    o.prefill_timeout_ms = 30000;   // P4's dropped hand-off throws within this bound
-    return run_pp(snap_dir, o, prompt);
-  }
   if (mode == "wide") {
     const int rc = run_wide(snap_dir, o, prompt);
     std::puts(rc == 0 ? "qwen4exp_prefill_test OK" : "qwen4exp_prefill_test FAILED");
@@ -1359,9 +1277,9 @@ int main(int argc, char** argv) {
   if (!dump_path.empty()) o.max_len = std::max(o.max_len, dump_chunks * rq::kPfC);
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::build(rig, snap_dir, o);
-  std::printf("%s: %u layers, %s dense, flash attention, %u device(s), max_len %u; prompt %u ids\n",
+  std::printf("%s: %u layers, %s dense, flash attention, max_len %u; prompt %u ids\n",
               snap_dir.c_str(), rig.eng->model().desc.layers, model::q4_form_name(rig.eng->model().desc.forms.dense),
-              rig.eng->devices(), rig.eng->max_len(), kN);
+              rig.eng->max_len(), kN);
   if (!dump_path.empty()) {
     // every layer's route rows after a prefill of the first dump_chunks chunks of the ids (kPfC each), for
     // probe_moe_prefill / probe_fn_tp_moe: "B70ROUTE", u32 version 1, layers, tokens, words (32), then

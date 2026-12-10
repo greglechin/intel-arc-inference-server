@@ -27,7 +27,7 @@
 // The entry point is still `gemv` and the four arguments and the grid are
 // still gemv.cl's, which is the whole reason the override is one string and
 // not a second harness. Left null (every other caller), nothing changes.
-struct GemvCase { uint32_t M, K, N, S, L; const char* variant = nullptr; };
+struct GemvCase { uint32_t M, K, N, S, L; const char* variant = nullptr; uint32_t wg = 0; };   // wg: 0 the default
 struct GemvResult { std::vector<float> out; double us_per_launch = 0; size_t weight_bytes = 0; };
 
 inline double max_abs_err(const std::vector<float>& got, const std::vector<float>& ref) {
@@ -87,7 +87,7 @@ inline GemvResult run_gemv(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
                                               : kernels::gemv_variant(c.M, c.K, c.N, c.S, c.L)));
   l0::Kernel k = mod.kernel("gemv");
   // A named override is a probe build at gemv's 64 work-items; the engine's binary takes its shape's.
-  k.group_size(c.variant ? 64 : kernels::gemv_wg_size(c.K, c.N, c.S, c.L));
+  k.group_size(c.wg ? c.wg : c.variant ? 64 : kernels::gemv_wg_size(c.K, c.N, c.S, c.L, c.M));
   auto bind = [&](int i) {
     k.arg_ptr(0, wbufs[i].ptr());
     k.arg_ptr(1, sbufs[i].ptr());
@@ -129,8 +129,10 @@ inline GemvResult run_gemv(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
 inline GemvResult run_gemv_bf16(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
                                 const common::Bf16Tiled& w, const std::vector<uint16_t>& x,
                                 uint32_t M, int timed_launches,
-                                kernels::GemvBf16Tiling t = {kernels::kGemvBf16Cols, 1}, uint32_t rowg = 0) {
-  // rowg > 0: the ROWG build at M rows a group, rowg groups - x and the output hold M x rowg rows.
+                                kernels::GemvBf16Tiling t = {kernels::kGemvBf16Cols, 1}, uint32_t rowg = 0,
+                                const std::string& variant = {}) {
+  // rowg > 0: the ROWG build at M rows a group, rowg groups - x and the output hold M x rowg rows; `variant` names
+  // its binary where it is not kernels::gemv_bf16_variant's.
   const uint32_t rows = rowg ? M * rowg : M;
   GemvResult r;
   r.weight_bytes = w.bytes();
@@ -144,7 +146,7 @@ inline GemvResult run_gemv_bf16(l0::Context& ctx, l0::Queue& q, l0::Fence& fence
   l0::Mem xbuf(ctx, l0::MemKind::Device, x.size() * 2);
   imm.copy(xbuf.ptr(), x.data(), x.size() * 2);
   l0::Mem obuf(ctx, l0::MemKind::Device, size_t(rows) * w.N * 4);
-  l0::Module mod(ctx, kernels::path(kernels::gemv_bf16_variant(M, w.K, w.N, t, rowg > 0)));
+  l0::Module mod(ctx, kernels::path(variant.empty() ? kernels::gemv_bf16_variant(M, w.K, w.N, t, rowg > 0) : variant));
   l0::Kernel k = mod.kernel("gemv_bf16");
   // The work-group is one lane per column per K slice, which is the kernel's
   // reqd_work_group_size; the grid stays N / cols work-groups.
@@ -164,7 +166,10 @@ inline GemvResult run_gemv_bf16(l0::Context& ctx, l0::Queue& q, l0::Fence& fence
   }
   if (timed_launches > 0) {
     l0::CmdList list = l0::CmdList::regular(ctx);
-    for (int i = 0; i < timed_launches; ++i) { bind(i % NB); list.launch(k, w.N / t.cols); }
+    for (int i = 0; i < timed_launches; ++i) {
+      bind(i % NB);
+      if (rowg) list.launch(k, rowg, w.N / t.cols); else list.launch(k, w.N / t.cols);
+    }
     list.close();
     r.us_per_launch = time_list(q, fence, list, timed_launches);
   }

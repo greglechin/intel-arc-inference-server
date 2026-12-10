@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(s.xa, size_t(8) * 17408 * 2);
   CHECK_EQ(s.gout, size_t(8) * 34816 * 4);
   CHECK_EQ(s.co, size_t(8) * 1280 * 4);
-  CHECK_EQ(s.part, size_t(32) * 16 * 8 * 130 * 4);
+  CHECK_EQ(s.part, size_t(32) * 32 * 8 * 130 * 4);
   CHECK_EQ(s.kv, size_t(5) * 8 * 2048 * 4);
   CHECK_EQ(s.logits, size_t(7) * V * 4);
   CHECK_EQ(s.tpart, size_t(7) * 61 * 16 * 8);

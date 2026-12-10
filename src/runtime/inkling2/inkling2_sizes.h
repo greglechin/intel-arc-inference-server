@@ -33,16 +33,6 @@ inline constexpr size_t kCandidateParts = size_t(kRows) * kCandidateChunks * kCa
 // of kPrefillAttentionRows, which the window ring holds with their 1,023-key window.
 inline constexpr uint32_t kPrefillRows = 4096, kPrefillAttentionRows = 2048, kPrefillExpertTile = 32,
                           kPrefillSlab = 1024, kDraftInt4Slab = 256;
-// `--parallel pp`: the visits one card runs, [first, end) of the walk's 48, and whether the drafter on the last card
-// reads taps this card's visits write (they cross with the hand-off). A card holds the layers its visits read, the
-// caches and convolution histories of its visits (slots counted from the stage's first), the embedding when it runs
-// visit 0 and the head, the final norm and the drafter when it runs the last. One card: every visit.
-struct Stage {
-  uint32_t first = 0, end = model::Inkling2Desc::visit_count;
-  bool taps = false;
-  bool whole() const { return first == 0 && end == model::Inkling2Desc::visit_count; }
-  bool head() const { return end == model::Inkling2Desc::visit_count; }
-};
 // `--parallel tp`: this card's part, `rank` of `size`: half of every visit's heads (12 q / 4 kv) - their
 // caches, rings and k / v convolution histories - and half of every expert's width (576); the drafter's layers split
 // the same way (12 q / 4 kv heads and their caches, 4,608 of the MLP's 9,216 columns), its head and Markov fold by
@@ -64,28 +54,6 @@ struct Tp {
   constexpr uint32_t inter() const { return model::Inkling2Desc::inter / size; }
 };
 inline constexpr uint32_t kTpFoldG = 9;   // the all-reduce's chunks a row (tp.cl FOLD_G, kernels::inkling2::kTpFoldG)
-// The walk splits at visit 24 - card 0 the prelude, pass 1 and pass 2's layers 6-11 (layers
-// 0-17), card 1 pass 2's layers 12-17, pass 3 and the coda (layers 6-23); four full-attention visits each.
-inline constexpr uint32_t kPpSplit = 24;
-// What one stage holds: the full and window slots of its visits (from `full_base` / `window_base` on the whole
-// walk's numbering), its layers, its weight bytes.
-struct StageShare {
-  uint32_t full_base = 0, full = 0, window_base = 0, window = 0;
-  std::array<bool, model::Inkling2Desc::layers> layers{};
-  size_t layer_bytes = 0;
-  uint32_t visits() const { return full + window; }
-};
-StageShare stage_share(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, const Stage& stage)
-    pre(stage.first < stage.end && stage.end <= model::Inkling2Desc::visit_count);
-// The two cards' stages at kPpSplit; `draft`: card 0's taps 0 and 1 cross to the drafter on card 1.
-std::array<Stage, 2> pp_stages(bool draft);
-// The rows live at the split (in the walk's order): the stage input, the two finished blocks (the embedding's and
-// the prelude's), the previous pass's layer-12 input and output - f32 each - then, with the drafter, the rows' four
-// bf16 tap slots (taps 0 and 1 written; the last card writes 2 and 3).
-inline constexpr size_t handoff_row_bytes(bool taps) {
-  return 5 * size_t(model::Inkling2Desc::hidden) * sizeof(float) +
-         (taps ? 4 * size_t(model::Inkling2Desc::hidden) * sizeof(uint16_t) : 0);
-}
 
 enum class SnapTensor { FullK, FullV, FullKScale, FullVScale, RingK, RingV, ConvK, ConvV, ConvAttn, ConvMlp,
                         DraftFullK, DraftFullV, DraftRingK, DraftRingV, DraftTap };
@@ -215,20 +183,12 @@ static_assert(gs::sizes_problem<DraftSizes, SnapTensor>().empty(), gs::sizes_pro
 static_assert(gs::sizes_problem<PrefillSizes, SnapTensor>().empty(), gs::sizes_problem<PrefillSizes, SnapTensor>());
 static_assert(gs::snapshot_problem<SnapTensor, PersistentSizes, DraftSizes>().empty());
 
-// `--parallel pp`: the hand-off's buffers. The verify width's landing (handoff_row_bytes x kRows) and the prompt
-// chunk's on the card that receives; the prompt chunk's outbox (its rows copied out of the scratch, so the next chunk
-// may start while the copy engine sends them) on the card that sends.
-struct HandoffSizes {
-  [[=gs::scratch]] size_t landing = 0;
-  [[=gs::scratch]] size_t prefill_landing = 0;
-  [[=gs::scratch]] size_t prefill_outbox = 0;
-  // The prefix cache under pp: the card's snapshot state (Engine::state_runs) at two mid-prompt block ends, copied on
-  // the card right after their chunks, so the host stores them while the next chunks run. Under tp two images of the
-  // state buffers (Engine::shadow_image), each visit's slots copied right after the visit (the next chunk in flight
-  // rewrites them a visit later).
+// `--parallel tp`: the prefix cache's two images of the state buffers (Engine::shadow_image), each visit's slots
+// copied right after the visit (the next chunk in flight rewrites them a visit later).
+struct ShadowSizes {
   [[=gs::scratch]] size_t snapshot_shadow = 0;
 };
-static_assert(gs::sizes_problem<HandoffSizes, SnapTensor>().empty(), gs::sizes_problem<HandoffSizes, SnapTensor>());
+static_assert(gs::sizes_problem<ShadowSizes, SnapTensor>().empty(), gs::sizes_problem<ShadowSizes, SnapTensor>());
 
 // `--parallel tp`: the all-reduce's buffers (tp.cl, runtime/tp_protocol.h's layout at hidden 2304, one slice): the
 // landing the other card's tp_send writes, this card's send and sum counters, the first failure's state words (shared,
@@ -238,16 +198,12 @@ struct TpSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]]
   size_t tp_landing = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]]
-  size_t tp_send_ctr = 0;
-  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]]
   size_t tp_sum_ctr = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a step's first failure, read after its fence")]]
   size_t tp_state = 0;
   [[=gs::scratch]] size_t tp_part = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]]
   size_t tp_landing_wide = 0;
-  [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]]
-  size_t tp_send_ctr_wide = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]]
   size_t tp_sum_ctr_wide = 0;
 };
@@ -260,25 +216,19 @@ struct Sizes {
   DraftSizes draft;
   PrefillSizes prefill;
   PrefillSizes prefill_b;   // `--parallel tp`: the second chunk in flight's scratch
-  HandoffSizes handoff;
+  ShadowSizes shadow;
   TpSizes tp;
   MemoryComponents memory() const;
 };
 
 // kv8: the full visits' cache in int8 (`--kv-cache int8`); the rings and the drafter's caches stay bf16.
 // int8_pass: the int8 prompt pass's rotated linears and its quantised rows.
-// stage: one card's share under `--parallel pp` (draft then means the drafter is on this card: the last stage).
-// tp: a `--parallel tp` card (its layout tp_weights'); pp's stage and tp are not combined.
+// tp: a `--parallel tp` card (its layout tp_weights').
 Sizes sizes(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, uint32_t max_len, bool draft,
-            uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false, const Stage& stage = {},
-            const Tp& tp = {})
-    pre(!tp.on() || stage.whole());
+            uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false, const Tp& tp = {});
 uint32_t max_len_that_fits(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout,
                            size_t capacity, size_t reserve, bool draft, uint32_t prefill_rows = 0, bool kv8 = false,
                            bool int8_pass = false);
-// `--parallel pp`: each card's sizes (pp_stages(draft); the drafter on card 1), and the longest context both cards hold.
-std::array<Sizes, 2> pp_sizes(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, uint32_t max_len,
-                              bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false);
 // `--parallel tp`: each card's sizes (card r's layout tp_weights(d, layout, r)), and the longest context both hold.
 std::array<Sizes, 2> tp_sizes(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, uint32_t max_len,
                               bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false);
@@ -288,17 +238,9 @@ std::array<Sizes, 2> tp_sizes(const model::Inkling2Desc& d, const loader::Inklin
 uint32_t tp_max_len_that_fits(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout,
                               size_t capacity, size_t reserve, bool draft, uint32_t prefill_rows = 0, bool kv8 = false,
                               bool int8_pass = false, size_t vision_bytes = 0);
-uint32_t pp_max_len_that_fits(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout,
-                              size_t capacity, size_t reserve, bool draft, uint32_t prefill_rows = 0, bool kv8 = false,
-                              bool int8_pass = false, size_t vision_bytes = 0);
-// `--parallel pp`'s prompt-pass rows for a context of max_len: kPrefillRows where both cards hold it at that width
-// else 2,048 (the context is kept, the chunk narrows); 0 when neither fits.
-uint32_t pp_prefill_rows(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& layout, size_t capacity,
-                         size_t reserve, uint32_t max_len, bool draft, bool kv8 = false, bool int8_pass = false,
-                         size_t vision_bytes = 0);
 
 // Several requests on one KV page pool (`--max-num-seqs N`): one card (and each card under `replica`) up to
-// kMaxSeqs, `tp` up to kMaxTpSeqs on one pool split by heads over both cards; `pp` serves one. The full visits' K / V
+// kMaxSeqs, `tp` up to kMaxTpSeqs on one pool split by heads over both cards. The full visits' K / V
 // are pages of kKvPage positions any request may grow into up to the cap; each request owns its window rings,
 // convolution histories, Control and DFlash 2 session (its rings and draft control). A step of several requests
 // carries up to kStepRows rows (a request's run at most kRows); the DFlash 2 drafter drafts up to kDraftSeqs blocks

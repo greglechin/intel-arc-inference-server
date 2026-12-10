@@ -97,8 +97,24 @@ bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const TapDraft
 // Run the layers' list, then the head's after it; the projection list stays on the layers' card. `session`: the
 // drafter session both lists bind (DFlashBuffers::session; 0 the buffers' own), `control` its request's Control on
 // that list's card; the head side's rows are scratch every session shares.
+// With `heads` (`--parallel tp`: each card's int8 vocabulary half of the target head, rows [124160 r, + 124160)) the
+// candidate head is split by those halves, the two cards' halves at once (one block, not the batched form):
+//   layers  after the final norm, x into the head side and `x_ready` signalled; the 2-bit pass over card 0's rows (the
+//           whole copy's first half), its 64 candidates a row and their rescore on its half - its top 16 a row into the
+//           head side's cand0 / unary0 - and `c_ready` signalled. draft_launches - head_launches + 1.
+//   head    waits for `x_ready`; the same over card 1's rows (`rows1`, the copy's second half; its own logits, tpart
+//           and candidates) into cand1 / unary1; waits for `c_ready`; df_rerank_merge of the two halves' 16 into
+//           cand / unary, then the selector as above. head_launches + 4.
+// So the head's list is submitted beside the layers' (it waits on the device), and the merged 16 are the whole head's
+// rescore over the union of both halves' 64: a superset of the one-card form's 64 candidates.
 struct DFlashHeadSide {
   l0::Mem *x = nullptr, *candidate = nullptr, *cand = nullptr, *unary = nullptr, *hid = nullptr;
+  const loader::DeviceWeight* heads[2] = {};
+  const l0::Mem* rows1 = nullptr;
+  l0::Mem *logits = nullptr, *tpart = nullptr, *cand0 = nullptr, *unary0 = nullptr, *cand1 = nullptr,
+          *unary1 = nullptr;
+  ze_event_handle_t x_ready = nullptr, c_ready = nullptr;
+  bool halves() const { return heads[0] != nullptr; }
 };
 CapturedStep build_dflash_draft_layers(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                        DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,

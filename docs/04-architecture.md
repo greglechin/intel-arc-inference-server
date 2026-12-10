@@ -67,7 +67,8 @@ Per-model status and commands are in [17-running-models.md](17-running-models.md
   in the request selects DFlash or the `l0-int8` prefill backend. It runs `replica`
   when `--max-num-seqs` is above 1.
 - Any other model, or Qwen3.8 outside those conditions, runs on one card when the model and the asked context fit
-  it, and otherwise as `pp`. Qwen3.8-Flash-Next runs `tp` on two cards, and `pp` when `--max-num-seqs` is above 1
+  it, and otherwise as `tp`. Qwen3.8-Flash-Next and Qwen4-35B-A3B run `tp` on two cards, and `replica-tp` on four
+  cards with several requests.
 
 The modes:
 
@@ -79,10 +80,6 @@ The modes:
   requests (4 beside a DFlash drafter) on one KV cache split over both cards.
 - `replica` (Qwen3.8, Qwen4-35B-A3B, Inkling 2 Mini): a complete copy of the model on each card, one engine per card,
   with requests spread over the cards. This is the choice for 2 to 8 requests at once.
-- `pp`, pipeline parallel: the first layers on one card and the rest on the other. It runs at about one card's
-  speed, but each card holds only half the weights, so it serves models that are too big for one card, holds a longer
-  context than one card (Qwen4-35B-A3B and Inkling 2 Mini reach their full 1,048,576 tokens) or has no
-  tensor-parallel path. The prefix cache and the MTP head work across the split.
 
 Speed numbers per mode are in the [README](../README.md#performance) and [17-running-models.md](17-running-models.md).
 
@@ -99,12 +96,11 @@ kernels as one request's (within 1 % of the contiguous layout to 32k, 1.06 % at 
 pages before a step writes them and takes them back, zeroing only the rows that were written, when it ends or is
 evicted. One card takes up to 4 sequences; two cards run `replica`, a pool per card, up to 8. `tp` takes up to 8 (Qwen3.8,
 one model copy and one pool split by heads over both cards, about twice `replica`'s KV room, while `replica` stays
-the default for N above 1) and `pp` refuses N above 1, except for the `qwen4_exp` family. For
-Qwen3.8-Flash-Next and Qwen4-35B-A3B up to 4 requests run on one card, `pp` or `tp`, each with its own state for
-the whole context and its own thread, so on `pp` one card can run one request's half of the layers while the other
-card runs another's (a prompt holds the other requests back while it is read); `replica` runs up to 8 of
-Qwen4-35B-A3B. Inkling 2 Mini runs up to 4 on one card, 8 under `replica`, and 8 under `tp` (4 beside its DFlash 2
-drafter); its `pp` serves one.
+the default for N above 1). For
+Qwen3.8-Flash-Next and Qwen4-35B-A3B up to 4 requests run on one card or `tp`, each with its own state for
+the whole context and its own thread (a prompt holds the other requests back while it is read); `replica` runs up to
+8 of Qwen4-35B-A3B. Inkling 2 Mini runs up to 4 on one card, 8 under `replica`, and 8 under `tp` (4 beside its DFlash 2
+drafter).
 `--parallel replica` on its own means N = 2, one request a card.
 
 The scheduler admits a request when a sequence is free and the pool covers its prompt plus a page; it does not
@@ -137,6 +133,22 @@ data is written as whole lines too. When sixteen 4-byte stamps shared one line, 
 stamp could reach the reader after its flag: the reader saw the flag of call n with the stamp of call n - 2, and one
 to three requests in a few dozen failed. With one stamp per line the failures went to zero.
 
+The MoE models and Inkling 2 Mini use a second, lighter form: the mailbox (`src/kernels/tp_mail.h`). Every word
+carries its own flag. The sender stores each fp32 value with its bits inverted, so a zero word means "empty", straight
+into the other card's box with plain stores. The reader polls its own box word by word, takes each value as it
+arrives and writes zero back. There is no trailer, flag page, call number or fence. With nothing to wait on but the
+words themselves, the crossing fits inside the kernel that needs it:
+
+- On Qwen4-35B-A3B and Qwen3.8-Flash-Next under `tp`, one launch (`q4_moe_finish_mail`) combines the card's experts,
+  stores the row into the other card's box, reads the other card's row out of its own, adds the two (card 0's first)
+  and rounds the result. Before, this took four launches at 5 to 16 rows. Qwen4-35B-A3B's plain decode on `tp` went
+  from 163 to 175 tokens a second, and its 8-row verify got 7 % cheaper, with the same output.
+- On Inkling 2 Mini under `tp`, each of a token's 96 all-reduces is one launch (`tp_mail`) instead of two, with the same
+  sums. Its 8-row step got 3.5 % cheaper.
+
+The store form was measured: plain stores cross a layer's 8 rows in 17 µs, plain stores with a fence after them in 27,
+and an atomic store a word in 62. Qwen3.8-27B keeps the stamped form, its sends already folded into its linears.
+
 ## Speculative decoding
 
 A plain decode step produces one token. Speculative decoding guesses several next tokens cheaply and checks all of
@@ -152,8 +164,8 @@ from a proposer, chosen with `--spec`:
 | `dflash` | DFlash 2, a separate small draft model that proposes a block of up to 7 tokens (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini) | `--draft-model` names it (or the engine takes the model's own from the Hugging Face cache); its weights take VRAM from the context |
 
 `auto` takes the DFlash 2 drafter instead of the head where it is downloaded and serves faster; the startup line
-says which. That is Qwen3.8 (up to 4 requests a card), Qwen3.8-Flash-Next on `pp` and `tp`, Qwen4-35B-A3B on one card and `replica` with any number of
-requests and on `pp` and `tp` with one, and Inkling 2 Mini (its DSpark drafter when DFlash 2 is not downloaded). Without
+says which. That is Qwen3.8 (up to 4 requests a card), Qwen3.8-Flash-Next on `tp`, Qwen4-35B-A3B on one card and `replica` with any number of
+requests and on `tp` with one, and Inkling 2 Mini (its DSpark drafter when DFlash 2 is not downloaded). Without
 the drafter the head serves.
 
 Prompt lookup is a third source of guesses, not a mode of its own. When the answer repeats text that is already in
@@ -181,20 +193,28 @@ lists change speed, never output. Sampled requests and `replica` keep the 16-row
 
 Where each proposer runs:
 
-| | one card | `replica` | `tp` | `pp` | several requests on a card |
-|---|---|---|---|---|---|
-| `mtp` | yes | yes | yes | yes | yes |
-| `dflash` | yes, with prompt lookup | yes, a drafter on each card | yes, see below | yes | yes (Qwen3.8 up to 4 a card; see below) |
+| | one card | `replica` | `tp` | several requests on a card |
+|---|---|---|---|---|
+| `mtp` | yes | yes | yes | yes |
+| `dflash` | yes, with prompt lookup | yes, a drafter on each card | yes, see below | yes (Qwen3.8 up to 4 a card; see below) |
 
 DFlash under `tp` splits the drafter over both cards; one session runs faster than on one card (both rows in
 [benchmarks.md](benchmarks.md)). On Qwen4-35B-A3B `tp` verifies up to 7 drafts a round in 8-row lists, as one card
 does.
 
-With several requests on a card, Qwen4-35B-A3B's step drafts every request's block in one batched draft and verifies
-them in one 16-row list: 8 rows each at 2 requests (up to 7 drafts), 4 each at 3 to 4. `--spec auto` takes this on
-one card and `replica`; under `pp` and `tp` it keeps the MTP head for several requests (`--spec dflash` runs the
-drafter). Against MTP on one card, 2 requests write code x1.85, prose x1.17 and tool calls x0.99, 4 requests code
-x1.36, prose x1.11 and tool calls x1.03 ([benchmarks.md](benchmarks.md)).
+With several requests, Qwen4-35B-A3B's step drafts every request's block in one batched draft and verifies them
+together. The step has one budget of rows, and the scheduler spends it where drafts are most likely to be kept:
+
+- Two requests verify 4 rows each in an 8-row list of their own. That list costs about two thirds of a 16-row step
+  (a bit over half on `tp`). They move to the 16-row list only when their drafts are good enough to pay for it.
+- Three requests share the 16-row list: 8 rows go to the request likeliest to keep its drafts, 4 to each of the
+  others.
+- Four requests take 4 rows each in the 16-row list.
+
+Each request's output is still exactly what it would be alone. `--spec auto` takes the drafter with several requests
+in every mode: one card, `replica` and `tp`. Before the shared budget, two requests got 8 rows each, and two
+requests together wrote fewer tokens a second than one alone on `tp`; the budget removed that dip
+([benchmarks.md](benchmarks.md#qwen4-35b-a3b)).
 
 Where speculative output differs from the plain run, it is checked against a float32 CPU reference, the f32 judge
 ([14-golden-gate.md](14-golden-gate.md)). Commands and measured speeds are in
@@ -216,11 +236,10 @@ src/
                SiLU, sampling - plus kernels/prefill/ for the pf_* family
   l0/          the Level Zero wrappers: context, memory, modules, lists, events
   runtime/     allocations, the captured decode command list, KV cache,
-               sequence state; runtime/prefill/ for the prefill walk; the tensor- and
-               pipeline-parallel engines
+               sequence state; runtime/prefill/ for the prefill walk; the tensor-parallel engine
   server/      HTTP, OpenAI schema, SSE streaming, the scheduler, the prefix cache
   cli/         b70-serve and b70-decode: arguments, the hardware check, the memory plan,
-               the engine adapters (one card, slots, replica, tp, pp)
+               the engine adapters (one card, slots, replica, tp)
   tokenizer/   leaf: HF `tokenizers` BPE encode/decode, chat template,
                streaming detokeniser (11-tokenizer-and-chat-template.md). Host code, request path only
 third_party/   pinned header-only minja and nlohmann/json
@@ -319,12 +338,13 @@ state is fixed-size.
 ### Device selection
 
 There is no device flag: the CLIs run on the cards the driver shows. One card is device 0; two are devices 0 and 1
-(`tp`, `replica`, `pp`). `ZE_AFFINITY_MASK`, a filter at the Level Zero driver level, decides which cards are
+(`tp`, `replica`). `ZE_AFFINITY_MASK`, a filter at the Level Zero driver level, decides which cards are
 enumerated at all. The engine respects it and never sets it, and under a mask every index refers to the masked view
 (`ZE_AFFINITY_MASK=1` runs on the second card as device 0).
 
 Before any weight is read, the hardware gate (`cli/hardware_check.h`) checks what the driver shows: one or two Intel
-Arc Pro B70s (vendor 0x8086, device id 0xE223; the B65 and B60 are refused as not tested), the Xe-core count the
+Arc Pro B70s (vendor 0x8086, device id 0xE223; a B65 runs with a note that it is untested, a B60 only under
+ALLOW_B60_EXPERIMENT=1 with the experimental disclaimer), the Xe-core count the
 kernels are built for (32), and peer access both ways when there are two cards. The fit checks that run before a
 device opens use the memory sizes the gate read from the cards.
 
@@ -392,10 +412,24 @@ The server is OpenAI-compatible. `src/server/` provides `/v1/models`, `/v1/chat/
 them with 503 while the model loads), including OpenAI-shaped errors and SSE streaming, against the interfaces `TokIface`,
 `TemplateIface` and `EngineIface`. `b70-serve` wires those interfaces to the checkpoint's real tokenizer and template
 and to the engine its run mode needs. The one intentional parsing deviation is that an absent `temperature` means
-greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`
-and `stream_options.include_usage`
+greedy sampling. The parser also accepts the extension fields `min_tokens`, `ignore_eos`, `return_token_ids`, `seed`,
+`stream_options.include_usage` and, for the thinking budget, `reasoning_budget_tokens` (alias `thinking_budget_tokens`; vLLM's
+`thinking_token_budget` too).
 
-With one request at a time (`--max-num-seqs 1`, the default; one card, `tp` or `pp`), requests share one engine
+The sampling fields are `temperature`, `top_k`, `top_p`, `seed` and the penalties and filters below, all applied on the
+host to the logits row in vLLM's order: `repetition_penalty` (Hugging Face's, over the prompt and the output, 1.0 is
+none; finite, above 0), then `presence_penalty` and `frequency_penalty` (OpenAI's, each in [-2, 2], 0 is none; over the
+ids generated so far in the request only, never the prompt: `logit[t] -= presence_penalty * (count[t] > 0) +
+frequency_penalty * count[t]`), then temperature, then `min_p` (in [0, 1], 0 is off: drop the candidates whose
+probability is below `min_p` times the top candidate's), then top-k and top-p on what is left. Out-of-range values
+get a 400; null is the same as absent. A greedy request with a penalty is decoded as top-k 1 on the host, since the
+device argmax knows nothing of the penalty; `min_p` never drops the top candidate, so it leaves a greedy request
+alone. The request keeps one count per generated id (`SeenIds::add_output`), updated as each id is consumed; in a
+speculative iteration row i is filtered with the counts of the ids consumed before it, exactly as a plain step at that
+position, so every acceptance path stays exact. The DFlash drafter's walk samples at the request's temperature
+without the penalties or `min_p`: the accept rule corrects it to the filtered target row.
+
+With one request at a time (`--max-num-seqs 1`, the default; one card or `tp`), requests share one engine
 through a bounded FIFO queue, and requests beyond its waiting depth of 4 receive 503. `Engine::prefill` runs every
 prompt. `golden_server_test` proves the server reproduces the exact ids of `b70-decode --ids --prefill` on the three
 golden prompts, both sides on the same engine path.
@@ -407,8 +441,9 @@ one prefill chunk runs at a time per card, alternating with the decode steps, so
 others for its whole length. On one card the batch engine is `cli::SlotsEngine`, the per-slot engine adapter; a step
 over several slots is one batched replay of small-batch kernels. Under `replica` it is `cli::ReplicaEngine` over one
 such engine per card, each on its own thread: a prompt goes to the slot that holds its prefix (else to the card with
-the most free slots), and both cards can prefill at once. Speculative decoding (MTP, prompt lookup) runs per slot
-inside the shared step, within a budget of 8 rows per step. A lone request is bitwise what the one-request server
+the most free slots), and both cards can prefill at once. Speculative decoding (MTP, the DFlash 2 drafter, prompt
+lookup) runs per slot inside the shared step, in one verify list across the slots (see "Speculative decoding" above
+for how the rows are dealt). A lone request is bitwise what the one-request server
 computes. Several at once are judged against their lone runs by the f32 judge
 ([14-golden-gate.md](14-golden-gate.md)), because the many-row kernels round differently.
 
@@ -417,11 +452,17 @@ control: the per-token host cost of detokenising and writing an SSE frame overla
 HTTP measured 2915.83 ms for 4096 tokens against the CLI's 2919.6, indistinguishable from zero against the
 run-to-run spread.
 
-Host sampling (temperature, top-k, top-p) lives in the CLI's engine adapter. The replay's fp32 logits row is read
-back once per sampled token through a reused immediate command list, masked to `vocab_used`, sampled on the host,
-and written into `cur_token[0]`, the same path `Control` already supports for prompt ingest. It measured
-0.537 ms per token against a 0.62 ms bar set before the measurement, so any request with `temperature > 0` is
-sampled this way. Greedy decoding is never slowed, because the readback runs only when a request asks for sampling.
+Host sampling (temperature, top-k, top-p) lives in the CLI's engine adapter. A sampled row does not come back
+whole. Two kernels on the card (`df_candidate_stage1` and `df_candidate_values` in `src/kernels/dflash/df_candidate.cl`,
+driven by `src/runtime/top_logits.h`) find the row's best C ids and their logits, and only those come back: 512 bytes
+a row instead of about 1 MB. C is 64, or 128 on a model whose default top-k is above 64. When the request's top-k is
+at most C and it sets no penalty, filtering those C candidates gives the same ids, probabilities and mass as
+filtering the whole row, bit for bit (`server::filter_top`), so the token drawn and the random numbers used do not
+change. This covers every sampled row: the plain step, the first id after the prompt, the verify rows and the MTP
+draft rows, on every model and mode. Under `tp` each card sends its own vocabulary half's best C and the host merges
+them. The whole row is still read for a top-k above C, a top-k of 0 (off), or a repetition, presence or frequency
+penalty, which can move ids into the top k. The sampled id is written into `cur_token[0]`, the same path `Control`
+already supports for prompt ingest. Greedy decoding without a penalty never reads a row back.
 
 ### Prefix caching
 
@@ -430,7 +471,7 @@ far. The prefix cache lets a request skip the part of its prompt the engine has 
 
 There are two levels. One resident session stays on the card. Behind it is a store in pinned host RAM to which every
 finished chunk is also written (`--prefix-cache-gb`, default `auto`: at most 32 GiB, sized from the machine's RAM;
-`0` turns it off).
+`0` turns it off). An optional disk tier sits behind it (`--prefix-cache-disk`, below).
 
 The attention layers' KV cache can be cut at any position, but the delta-net layers keep a running state that cannot
 be rewound, so reuse needs snapshots of that state. The store (`src/server/prefix_cache.{h,cc}`) keeps KV blocks of
@@ -453,6 +494,52 @@ answers as a cold run does.
 The store is made of 2 GiB pieces for a two-card reason. On two cards the second card maps the first card's host
 allocation. A mapping larger than 4 GiB can fail in the kernel, which answers "busy", and the GPU driver retries a
 busy answer forever: a hang, not an error. So any host allocation that both cards use stays at or below 4 GiB.
+
+With `--prefix-cache-disk DIR` the store has a second tier on disk (`src/server/prefix_disk.{h,cc}`). RAM stays the
+gateway: every entry reaches the disk from RAM, and an entry read from the disk goes back through RAM, so a restore
+never reads straight into the card. When a store commits an entry, a writer thread copies it to `DIR/<namespace>/`
+from the pinned memory (the entry is not evicted until the copy is done); the request that stored it does not wait. The
+queue is bounded: with the writer behind, or the disk full, the entry stays in RAM only, the log says so once, and a
+later store that passes over it offers it again. Each entry is one file, `b-<end>-<id>.kv` for a KV block and
+`s-<end>-<id>.kv` for a snapshot. The file is written under a temporary name, synced and renamed, so a crash leaves a
+whole file or none (and the start removes the temporaries). Its header carries a magic and version, the namespace, the
+entry's kind, begin and end, its id and its parent's (a second hash chain, with its own constants, over every id from
+the root), the exact ids as full 32-bit values, the sizes, and a checksum of the payload and of the header; the
+payload is the state (with the head image) and the KV in the layout `save_kv` writes.
+
+The namespace is a hash of everything that makes the bytes valid: the model as the server resolved it (a Hugging Face
+repo id becomes the snapshot path, which names the revision) and the name, size and modification time of each of its
+files (a local directory keeps its path when weights are exported into it again, but not its files' sizes and times),
+with `--prefill-backend` and `--layers` when given and `tp` when the server runs `--parallel tp` or `replica-tp` (as
+resolved: `auto` may pick either), the build (a checksum of the executable and every compiled kernel, byte for byte),
+the KV form and drafter that root the hash chain, the state, KV-block and head sizes, the block length and the file
+format's version. Another model, another `--kv-cache`, another drafter or another build reads and writes another
+directory; nothing of it is ever read as this server's, so an upgrade needs no cleanup. `tp` splits every layer's sums
+over a pair of cards and computes other numbers than one card, while `pp`, `replica` and `replica-pp` run each layer
+whole on one card, bit for bit one card's, and share its files; `--host-experts` changes no number (the CPU route is bit
+for bit the card's) and is not part of it.
+
+At start the tier reads the headers of its namespace (not the payloads) and rebuilds the tree: every file becomes an
+entry with no RAM behind it, hung under its parent by id; a file with no parent, a header that fails its checks or a
+size that is not the file's is deleted. An entry the RAM evicts, because its file is complete, stays in the tree the
+same way. `plan()` takes the deepest snapshot whose ids are a prefix of the prompt as before; if the entries its restore
+needs are not in RAM it reads them in, in order, through the same allocator a store uses (so into the locked pieces,
+evicting the entries used least), checks each file's ids, sizes and payload checksum, and holds each until the restore
+has read it. A file that is gone or fails a check is deleted, the entries that hung under it go with it, and the plan
+takes the next best snapshot; a restore needing more than the RAM tier can hold falls back the same way, to a shorter
+one or to a cold prompt. The reads are on the request path; the log line `prefix: read N entries (X MB) back from disk
+in Y ms` follows the `prefix:` line of such a request. With several requests they run on the scheduler's thread as the
+request is admitted (`PrefixSlots::begin`), so the requests already running pause for the read.
+
+A second thread keeps the whole `DIR` under the cap (`--prefix-cache-disk-gb`; `auto` is half of what the filesystem can
+give it, at most 64 GiB): when it is over, it deletes the files with the oldest modification time, from every namespace
+(so an older model's files age out), down to 90 % of the cap. A file's modification time is the last use of its entry: a
+writer touches it when the entry is stored again, matched by a plan or restored. A pruned entry is dropped from the tree
+when the cache next looks. At shutdown the writer finishes what is queued, then the memory goes back. Every queued entry
+is one the RAM tier holds, so that is at most the RAM tier: the stores' steady flow queues at most 64 entries and 2 GiB,
+but the entries a prefill held back until its copies landed are queued past those limits (several GB after a long
+prompt). `POST /v1/control/reset` deletes the namespace's files, so the next run is cold, and a reconfigure rescans
+them.
 
 The server also owns the tokenizer and chat template. Both are host code on the request path: encode once per
 request, detokenise once per token, off the card's critical path and overlapping the next replay. Details are in

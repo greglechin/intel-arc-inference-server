@@ -13,7 +13,7 @@
 #include "loader/loader.h"
 #include "runtime/buffers.h"
 #include "runtime/gemv_kind.h"
-#include "runtime/pipeline_plan.h"
+#include "runtime/memory_plan.h"
 #include "runtime/verify_attn.h"
 
 namespace runtime {
@@ -225,74 +225,6 @@ CapturedStep build_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, D
 // replays the committed rows into the slot's gdn_state and nothing else (the engine's flush before anything reads the
 // state). `slot` - the sequence slot's Control, state and ring (each null: the buffers' own).
 CapturedStep build_gdn_flush(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b, const SlotBind& slot);
-
-// (the stage verify builders below take CaptureOptions too - PipelineEngine's deep lists force DPAS.)
-// --- pipeline parallel decode ----------------------------------------------
-//
-// One stage's decode list: the walk above restricted to layers [st.first, st.last), on the
-// device `ctx` / `b` / `m` belong to (`m` holds only those layers' weights - see
-// runtime/pipeline_place.h - and `b` only their state, PersistentBuffers' stage
-// constructor). Same kernels, same arguments, same order as the single-card list, so the
-// two stages together compute exactly what it computes:
-//
-//   stage 0  embed_gather, layers [0, s), then layer s's prep_res_fold - the cut: the fold
-//            reads no weight, so this device runs it and hands off the FOLDED residual and
-//            its norm sums (`resid` M rows + `norm_sumsq`, 10.9 KB on Qwen3.8) rather than
-//            the residual plus down's split-K partials (90 KB) - then the hand-off out.
-//   stage 1  the hand-off in, then layer s from its prep_norm_finish on, layers (s, L), the
-//            head (final norm, lm_head, the two argmax stages: the token lands in THIS
-//            device's control block).
-//
-// The hand-off: out, two device-to-device copies into the landing
-// buffer (peer writes by the copy path), then a barrier signalling `link.event`; in, a wait on
-// `link.event`, then two local copies from the landing buffer into `resid` / `norm_sumsq`.
-// The per-kind state indices are the stage's own (GDN slice g of `b.gdn_state` is the
-// model's GDN layer st.gdn_first + g), and `m.layer_small` is indexed by
-// layer - st.first. The labels keep the model's layer numbers ("L32 ..."). No residual tap,
-// no profiling events.
-struct StageLink {
-  void* land_resid = nullptr;   // the landing buffer's rows (the next device's memory)
-  void* land_sumsq = nullptr;   // its norm sums
-  size_t resid_cap = 0, sumsq_cap = 0;   // what the landing regions hold
-  ze_event_handle_t event = nullptr;   // the cross-device event (l0::SyncEvent)
-};
-CapturedStep build_stage(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
-                         const PpStage& st, const StageLink& link);
-
-// --- MTP across the split ----------------------------------------------------
-//
-// build_stage_verify: build_verify restricted to one stage, exactly as build_stage restricts
-// build - the M rows' ids from THIS device's Control (cur_token[0..M), which the host writes
-// on both devices), gdn_step's SPEC_SLOTS build on the stage's GDN layers (row m's state into
-// slot (gdn_live + m) % kSlots: slot 0 is the stage's gdn_state, slots 1..3 live in
-// `gdn_spec`, sized pp_gdn_spec_bytes for the stage - the binary's slot stride is the whole
-// model's, the stage binds its own slice g), and the hand-off of M rows (the landing buffer
-// holds kM). The last stage then runs build_verify's tail on `mtp` (its device's MtpBuffers):
-// the rows' post-final-norm hidden into hh rows 1..M and the head's KV fill (its embed_gather
-// reads the device's replica of the embedding). `mtp` is null for the
-// other stage. Launches: pp_stage_verify_launches; the two stages add up to verify_launches.
-//
-// build_stage_draft: build_draft on the last stage's device - the head at M = 1 over its own
-// buffers, the stage model's head weights, lm_head and embedding replica (no layer of the
-// main model runs; the stage's buffers are only its scratch). draft_launches(d) launches.
-CapturedStep build_stage_verify(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
-                                const PpStage& st, const StageLink& link, uint32_t M,
-                                const MtpBuffers* mtp, const l0::Mem& gdn_spec, const CaptureOptions& opt = {});
-CapturedStep build_stage_draft(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
-                               const PpStage& st, const MtpBuffers& mtp, uint32_t i);
-
-// --- a tap drafter across the split (--spec dflash --parallel pp) -------------------------
-//
-// build_stage_verify_taps: build_verify_taps restricted to one stage, exactly as build_stage_verify restricts
-// build_verify - the stage's layers at M rows, gdn_step_slots_M<M>_N8 over `tv.gdn_spec` (the stage's slots,
-// pp_gdn_spec_bytes(d, stage gdn, 8): the binary's slot stride is the whole model's, the stage binds its slice g),
-// the hand-off of M rows, and the taps of THIS stage's sites (a tap whose site - the input fold of the tapped
-// layer's successor - lies in the stage) copied into `tv.taps`, the drafter's buffer on the last device: from device
-// 0 that is a device-to-device copy into the other card's memory, appended before the hand-off out and so ordered
-// before the cross-device event. Launches: pp_stage_launches (the taps are copies); the two stages' lists add up to build_verify_taps' decode_launches.
-CapturedStep build_stage_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
-                                     const PpStage& st, const StageLink& link, const TapVerify& tv, uint32_t M,
-                                     const CaptureOptions& opt = {});
 
 // --- rows of different sequences (probe build, promoted) -----------------------------------------
 //

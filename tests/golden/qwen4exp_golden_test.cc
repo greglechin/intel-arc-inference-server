@@ -87,7 +87,7 @@
 // (prefill writes none) and no PLE ids on the prompt rows (the decode rows after it check them). The 32 teacher-forced
 // steps after it are decode's, as before.
 //
-// argv: <checkpoint> <oracle dir> [int8] [inject] [pp2 | pp2:<split>] [layers:<N>] [prefill[:<chunk>]] [baseline:<dir>]
+// argv: <checkpoint> <oracle dir> [int8] [inject] [layers:<N>] [prefill[:<chunk>]] [baseline:<dir>]
 // Exit 77 (SKIP) when the checkpoint, its PLE file or the golden set is absent.
 #include <algorithm>
 #include <cmath>
@@ -429,12 +429,10 @@ int main(int argc, char** argv) {
     else if (a == "inject") inject = true;
     else if (a == "prefill") prefill = true;
     else if (a.rfind("prefill:", 0) == 0) { prefill = true; chunk = uint32_t(std::strtoul(a.c_str() + 8, nullptr, 10)); }
-    else if (a == "pp2") o.devices = 2;
-    else if (a.rfind("pp2:", 0) == 0) { o.devices = 2; o.split = uint32_t(std::strtoul(a.c_str() + 4, nullptr, 10)); }
     else if (a.rfind("layers:", 0) == 0) o.layers = uint32_t(std::strtoul(a.c_str() + 7, nullptr, 10));
     else if (a.rfind("baseline:", 0) == 0) bdir = a.substr(9);
     else {
-      std::fprintf(stderr, "qwen4exp_golden_test: unknown flag %s (int8, inject, pp2[:split], layers:N, "
+      std::fprintf(stderr, "qwen4exp_golden_test: unknown flag %s (int8, inject, layers:N, "
                    "prefill[:chunk], baseline:<dir>)\n", a.c_str());
       return 2;
     }
@@ -454,10 +452,6 @@ int main(int argc, char** argv) {
                 gdir.c_str());
     return 77;
   }
-  if (o.devices == 2 && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: pp2 needs two GPUs, Level Zero shows %u\n", l0::Context::gpu_count());
-    return 77;
-  }
   const float tie_tol = env_tol("B70_Q4_TIE_TOL", 1e-3f), sel_tol = env_tol("B70_Q4_SEL_TOL", 1e-3f);
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::build(rig, snap, o);
@@ -468,11 +462,9 @@ int main(int argc, char** argv) {
   for (uint32_t l = 0; l < d.layers; ++l)
     if (d.is_qsa(l)) last_qsa = l;
   eng.set_injected_selection(inject);
-  std::printf("%s: %u layers, %s dense, lm_head %s, flash attention, %u device(s)%s, %zu launches a token%s; "
+  std::printf("%s: %u layers, %s dense, lm_head %s, flash attention, %zu launches a token%s; "
               "tolerances: routing %.1e (B70_Q4_TIE_TOL), selection %.1e (B70_Q4_SEL_TOL)\n", snap.c_str(), d.layers,
               model::q4_form_name(d.forms.dense), o.int8_head ? "int8" : "bf16",
-              eng.devices(),
-              eng.devices() == 2 ? (std::string(", split ") + std::to_string(eng.split())).c_str() : "",
               eng.launches(), inject ? " (INJECTED selections)" : "", double(tie_tol), double(sel_tol));
   if (prefill) std::printf("the prompt through Qwen4ExpEngine::prefill (chunks of %u)\n", chunk ? chunk : rq::kPfC);
 
@@ -778,7 +770,7 @@ int main(int argc, char** argv) {
     double pr_eng = 0, pr_base = 0;   // baseline: this prompt's decision rows' logits distance from fp32's
     for (uint32_t j = 0; j < kGen; ++j) {
       const uint32_t row = T - 1 + j;
-      const uint32_t got = eng.control(eng.devices() - 1).cur_token[0];
+      const uint32_t got = eng.control().cur_token[0];
       const std::vector<float> lg = eng.read_logits();
       const float* want = glog + size_t(row - lrow0) * d.vocab;
       const double row_cos = golden::compare_f32(lg.data(), want, d.vocab, sa, sb).cos;

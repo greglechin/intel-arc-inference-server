@@ -12,6 +12,7 @@
 #include "server/chat_format.h"
 #include "server/deps.h"
 #include "server/images.h"
+#include "server/loop_guard.h"
 #include "server/openai.h"
 #include "server/prefix_cache.h"
 #include "server/session_lookup.h"
@@ -44,8 +45,8 @@ struct Options;
 // Applies `settings` (a JSON object, its keys b70-serve's flags without "--") to the engine and to `opts`' speculative
 // fields (spec_lookup .. spec_mtp_lookup, mtp_auto, mtp_adaptive, lookup_adaptive) - nothing else of `opts`. The server
 // calls it with no request running and re-derives its speculative state after it. The server switches the keys of its
-// own options itself and never passes them: prefix-cache-gb, and on a server of several requests prefill-chunk and
-// spec-fixed-k.
+// own options itself and never passes them: prefix-cache-gb, prefix-cache-disk-gb, and on a server of several requests
+// prefill-chunk and spec-fixed-k.
 using Reconfigure = std::function<Reconfigured(const nlohmann::json& settings, Options& opts)>;
 // The reconfigure route answers loopback clients only: 127.0.0.0/8, ::1 and their IPv4-mapped form.
 bool is_loopback(const std::string& address);
@@ -78,6 +79,9 @@ struct Options {
   // request, exactly the server before it) and the pinned host allocator it draws from.
   size_t prefix_cache_bytes = 0;
   HostAlloc* prefix_alloc = nullptr;
+  // The disk tier behind the prefix cache (prefix_disk.h): every entry also goes to a directory and survives eviction
+  // from RAM and a restart. Off (an empty dir) by default; needs prefix_cache_bytes != 0.
+  DiskConfig prefix_disk;
   // Opt-in: chat requests feed the last prompt id by a decode replay so that the
   // prompt-end snapshot sits at len - 1 (PrefixSession::begin). Completions never do.
   bool prefix_split_last = false;
@@ -129,6 +133,13 @@ struct Options {
   // --vision off): a chat request's image parts are encoded and the engine given their rows and positions
   // (EngineIface::set_media). Null: image parts are refused.
   std::shared_ptr<VisionIface> vision;
+  // B70_LOOP_GUARD (on unless it says off): a chat request whose ids cycle verbatim (server/loop_guard.h) has its reasoning ended, or in the answer
+  // is stopped with "length". Not for a request with ignore_eos (a fixed-length run, where the model may write new
+  // turns). false: nothing is checked.
+  bool loop_guard = true;
+  // --reasoning-budget: the most ids of reasoning a chat request writes before the server ends it; a request's own
+  // budget (Request::reasoning_budget) wins. < 0: none, 0: none at all.
+  int64_t reasoning_budget = -1;
 };
 
 struct BatchEngineIface;
@@ -183,6 +194,8 @@ class Server {
     int slot = -1;         // the slot (card) that served it under the scheduler; -1 on the serial path
     SessionLookupCounts session_lookup;
     bool cancelled = false;   // the client hung up: generation stopped early
+    // What the loop guard and the thinking budget did, in order: logged with the request's id once it has one.
+    std::vector<GuardVerdict> guard_notes;
   };
   struct Impl;
   struct TextRouter;
@@ -224,12 +237,13 @@ class Server {
   void you_make_me_wanna_hiss(const httplib::Request& request, httplib::Response& response);
   void reconfigure(const httplib::Request& request, httplib::Response& response);
   void reset_to_load(const httplib::Request& request, httplib::Response& response);
-  // The keys of the server's own options in a reconfigure's settings (prefix-cache-gb; with several requests
+  // The keys of the server's own options in a reconfigure's settings (prefix-cache-gb, prefix-cache-disk-gb; with several requests
   // prefill-chunk and spec-fixed-k), applied to opts_ or refused into `done`; the other keys stay in `settings`.
   void own_settings(nlohmann::json& settings, Reconfigured& done);
   // A server of several requests: the scheduler (and the prefix cache per slot) over opts_; the restart after a
-  // control route stops it, puts the engine back to its loaded state and starts it again, the cache empty.
-  void start_scheduler();
+  // control route stops it, puts the engine back to its loaded state and starts it again, the cache empty (`restart`:
+  // a disk tier that cannot start again leaves it in RAM alone).
+  void start_scheduler(bool restart);
   void restart_scheduler();
   // A server of several requests: the control route's turn - the requests submitted before it finish, those after it
   // wait for end_turn(). With `if_idle` it is not taken (false) while a request runs or another turn is held.
@@ -239,6 +253,12 @@ class Server {
   // the per-step draft choice) - at construction and after a reconfigure.
   void configure_spec();
   void log_request(bool chat, const std::string& body, double t_start, const Outcome& outcome);
+  // The loop guard's and the thinking budget's lines for the request `id`.
+  static void log_guard(const std::string& id, const Outcome& outcome);
+  // The ids of the model's close-of-reasoning text, tokenised once on first use (GuardTags::close_text).
+  const std::vector<uint32_t>& guard_close_ids(const std::string& close_text);
+  // The guard of one chat request (null when neither the loop guard nor a budget applies to it).
+  std::unique_ptr<LoopGuard> make_guard(const Request& r, const std::string& prompt) const;
   // --session-record: the request's record on its own thread, after the response (beside log_request).
   void record_session(const Outcome& outcome);
   void finish_request();   // the request-end snapshot, after the last frame

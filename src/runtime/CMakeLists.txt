@@ -17,13 +17,12 @@
 # archive with no Level Zero dependency - the allocations in buffers.cc and the plan
 # are the same functions, and the planner's test runs on any host.
 add_library(b70_plan STATIC buffer_sizes.cc memory_plan.cc pipeline_plan.cc
-            pipeline_prefill_plan.cc    # the two-card prefill pipeline's order
             tp_plan.cc                  # a tensor-parallel card's plan
             vram_bars.cc)               # the startup log's VRAM chart per card
 target_include_directories(b70_plan PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_plan PUBLIC b70_model)
 
-add_library(b70_runtime STATIC buffers.cc capture.cc engine.cc pipeline_place.cc pipeline_engine.cc
+add_library(b70_runtime STATIC buffers.cc capture.cc engine.cc
             tp_engine.cc tp_names.cc)   # tensor parallel decode
 target_include_directories(b70_runtime PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_runtime PUBLIC b70_l0 b70_model b70_loader b70_plan)
@@ -54,7 +53,7 @@ add_library(b70_inkling2_buffers STATIC inkling2/inkling2_buffers.cc)
 target_link_libraries(b70_inkling2_buffers PUBLIC b70_inkling2_plan b70_l0)
 
 add_library(b70_inkling2_runtime STATIC inkling2/inkling2_engine.cc inkling2/inkling2_prefill_engine.cc
-            inkling2/inkling2_snapshot.cc inkling2/inkling2_pp_engine.cc inkling2/inkling2_tp_engine.cc
+            inkling2/inkling2_snapshot.cc inkling2/inkling2_tp_engine.cc
             inkling2/inkling2_tp_prefill.cc)
 target_link_libraries(b70_inkling2_runtime PUBLIC b70_inkling2_buffers PRIVATE b70_dflash_loader)
 b70_target_kernel_dir(b70_inkling2_runtime)

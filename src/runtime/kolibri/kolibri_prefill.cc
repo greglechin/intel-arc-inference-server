@@ -14,7 +14,7 @@
 #include "runtime/prefill/gemm_l0.h"
 #include "runtime/prefill/profile.h"
 
-// kolibri_prefill.cc - Kolibri-1's prefill chunk on one device (kolibri_prefill.h has the walk in one
+// kolibri_prefill.cc - Kolibri-1's prefill chunk (kolibri_prefill.h has the walk in one
 // table). Every binding site names the kernel it honours; argument orders are each __kernel's, in
 // src/kernels/kolibri/{kol_pf_moe,kol_pf_attn,kol_prep,kol_moe}.cl and the reused sources
 // (prefill/pf_embed.cl, pf_prep.cl, pf_gemv_bf16.cl, pf_gemm.cl, pf_moe_gemm.cl, slab_dequant_int4.cl, slab_bf16.cl).
@@ -54,18 +54,15 @@ class Walk {
 
   void run() {
     check();
-    if (part_.device == 0) {
-      // pf_embed_gather(ids, embed, resid, m_count) - grid (1, C)
-      launch(kc_(kk::pf_embed_variant(), "pf_embed_gather"), 1, C_, 1,
-             {PtrArg(s_.ids.ptr()), PtrArg(part_.embed->ptr()), PtrArg(s_.resid.ptr()), arg_val(C_)});
-      fold(nullptr, s_.resid, s_.sumsq_r, kk::pf_fold_variant());
-      prefill::profile_wait(cx_, Phase::kNorm);
-    }
-    for (uint32_t l = part_.first; l < part_.end; ++l) layer(l);
-    const size_t want = prefill_device_launches(d_, b_.placement, part_.device);
-    require(n_ == want, "device " + std::to_string(part_.device) + "'s chunk appended " + std::to_string(n_) +
-                            " launches, not the " + std::to_string(want) +
-                            " runtime::kolibri::prefill_device_launches gives");
+    // pf_embed_gather(ids, embed, resid, m_count) - grid (1, C)
+    launch(kc_(kk::pf_embed_variant(), "pf_embed_gather"), 1, C_, 1,
+           {PtrArg(s_.ids.ptr()), PtrArg(part_.embed->ptr()), PtrArg(s_.resid.ptr()), arg_val(C_)});
+    fold(nullptr, s_.resid, s_.sumsq_r, kk::pf_fold_variant());
+    prefill::profile_wait(cx_, Phase::kNorm);
+    for (uint32_t l = 0; l < d_.layers; ++l) layer(l);
+    const size_t want = prefill_chunk_launches(d_);
+    require(n_ == want, "the chunk appended " + std::to_string(n_) + " launches, not the " + std::to_string(want) +
+                            " runtime::kolibri::prefill_chunk_launches gives");
   }
 
  private:
@@ -74,10 +71,7 @@ class Walk {
     require(size_t(pos_) + C_ <= b_.max_len, "pos + C exceeds max_len");
     require(walk::kernels_shape(d_), "the descriptor is not Kolibri-1's shape (" + d_.name + "); the kernels bake it");
     require(&s_.desc == &d_ || s_.desc.layers == d_.layers, "the prefill scratch was sized for another descriptor");
-    require(part_.device == b_.device && part_.first == b_.placement.first(b_.device) &&
-                part_.end == b_.placement.end(b_.device),
-            "the loaded part and the buffers are not the same device's");
-    if (part_.device == 0) require(bool(part_.embed), "device 0 holds no embedding");
+    require(part_.layers.size() == d_.layers && part_.embed, "the loaded part is not the descriptor's whole model");
     const PrefillSizes ps = prefill_sizes(d_);
     require(s_.partials.size() == ps.partials && s_.xg.size() == ps.xg && s_.w.size() == ps.w &&
                 s_.routes.size() == ps.routes && s_.attn_q.size() == ps.attn_q && s_.slab.size() == ps.slab,
@@ -148,7 +142,7 @@ class Walk {
     const bool sliding = d_.is_sliding(l);
     void* kvk = b_.k_layer(l);
     void* kvv = b_.v_layer(l);
-    require(!sliding || bool(part_.rope), "a sliding layer on a device without the RoPE table");
+    require(!sliding || bool(part_.rope), "a sliding layer without the RoPE table");
     // kol_attn_prep(ctrl, partials, qkn, rope, attn_q, kv_k, kv_v) - grid (q + 2 kv heads, C)
     launch(kc_(kk::pf_attn_prep_variant(sliding), "kol_attn_prep"), d_.q_heads + 2 * d_.kv_heads, C_, 1,
            {PtrArg(b_.control.ptr()), PtrArg(s_.partials.ptr()), PtrArg(fat(*L.norms, d_.norm_off_q())),
@@ -233,19 +227,19 @@ class Walk {
     fold(s_.partials.ptr(), s_.a, s_.sumsq_a, kk::pf_fold_zero_variant());   // o_proj's own row a, Σa²
     post_add(s_.a, fat(nw, d_.norm_off_post_attn()));
     if (tap_ && tap_at_ == TapAt::AfterAttn)
-      cx_.copy(at(*tap_, size_t(l - part_.first) * kPfC * d_.hidden * 2), s_.resid.ptr(), size_t(C_) * d_.hidden * 2);
+      cx_.copy(at(*tap_, size_t(l) * kPfC * d_.hidden * 2), s_.resid.ptr(), size_t(C_) * d_.hidden * 2);
     // --- the MoE block -------------------------------------------------------------------------------
     norm(fat(nw, d_.norm_off_post_attention()));
     moe(l, L);
     fold(nullptr, s_.mo, s_.sumsq_a, kk::pf_fold_variant());                 // Σmo²
     post_add(s_.mo, fat(nw, d_.norm_off_post_ffn()));
-    // tap (debug): layer l's output rows into tap row block (l - first) - a copy, not a launch
-    if (tap_ && tap_at_ == TapAt::LayerOut) cx_.copy(at(*tap_, size_t(l - part_.first) * kPfC * d_.hidden * 2), s_.resid.ptr(), size_t(C_) * d_.hidden * 2);
+    // tap (debug): layer l's output rows into tap row block l - a copy, not a launch
+    if (tap_ && tap_at_ == TapAt::LayerOut) cx_.copy(at(*tap_, size_t(l) * kPfC * d_.hidden * 2), s_.resid.ptr(), size_t(C_) * d_.hidden * 2);
     if (dtaps_) stage_taps(l);
   }
 
   // Kolibri DSpark: rows r0 .. C - 1 of layer l's output into the drafter's staging [row - r0][tap][hidden] - one 2D copy a
-  // tap layer (device 0's land in the last device's staging: the drafter's device).
+  // tap layer.
   void stage_taps(uint32_t l) {
     const std::vector<uint32_t>& tl = *dtaps_->layers;
     const auto it = std::find(tl.begin(), tl.end(), l);
@@ -299,7 +293,7 @@ size_t KolibriPrefillScratch::bytes() const { return gs::buffer_bytes<l0::Mem, P
 void prefill_chunk(prefill::Context& cx, prefill::KernelCache& kc, KolibriPrefillScratch& s,
                    const loader::KolDevicePart& part, const model::Kolibri1Desc& d, KolibriBuffers& b, uint32_t pos,
                    uint32_t C, l0::Mem* tap, TapAt tap_at, const PrefillTaps* taps) {
-  if (tap && tap->size() < size_t(part.end - part.first) * kPfC * d.hidden * 2)
+  if (tap && tap->size() < size_t(d.layers) * kPfC * d.hidden * 2)
     throw std::runtime_error("runtime::kolibri::prefill_chunk: the tap is smaller than [layers][kPfC][hidden] bf16");
   if (taps && (!taps->dst || !taps->layers || taps->layers->empty()))
     throw std::runtime_error("runtime::kolibri::prefill_chunk: the drafter's prefill taps without a staging / layers");
@@ -311,8 +305,7 @@ void prefill_head(prefill::Context& cx, prefill::KernelCache& kc, KolibriPrefill
                   uint32_t last_row) {
   if (last_row >= kPfC) throw std::runtime_error("runtime::kolibri::prefill_head: last_row past kPfC");
   if (!part.final_norm || !part.lm_head)
-    throw std::runtime_error("runtime::kolibri::prefill_head: device " + std::to_string(part.device) +
-                             " holds no head");
+    throw std::runtime_error("runtime::kolibri::prefill_head: the loaded part holds no head");
   uint8_t* row = at(s.resid, size_t(last_row) * d.hidden * 2);
   // decode's prep_res_fold (M 1, SP 0: nothing to fold, Σ row²) + kol_norm_finish (M 1) into b.x
   cx.launch(kc(kk::fold_variant(1), "prep_res_fold"), kk::kNormG, 1, 1,

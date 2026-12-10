@@ -49,16 +49,15 @@ void require(bool ok, const std::string& what) {
 class Walk {
  public:
   Walk(l0::Context& ctx, const loader::Q4LoadedModel& m, const loader::Q4DevicePart& part, Qwen4ExpBuffers& b,
-       const StageLink* link, l0::Mem* tap, const l0::Mem* injected, const ListSpec& spec, const MtpBinding* mtp,
-       const Q4TpBinding* tp)
-      : ctx_(ctx), m_(m), part_(part), d_(m.desc), c_(tp ? *tp->card : m.desc), b_(&b), link_(link), tap_(tap),
+       l0::Mem* tap, const l0::Mem* injected, const ListSpec& spec, const MtpBinding* mtp, const Q4TpBinding* tp)
+      : ctx_(ctx), m_(m), part_(part), d_(m.desc), c_(tp ? *tp->card : m.desc), b_(&b), tap_(tap),
         injected_(injected), spec_(spec), mtp_(mtp), tp_(tp), M_(spec.M), ctrl_(b.control.ptr()),
         step_{l0::CmdList::regular(ctx), 0, {}, {}, {}} {}
 
   CapturedStep run() {
+    if (spec_.kind == ListKind::WideCommit) return wide_commit();   // its launches read its host Controls only
     if (b_->control_host) step_.list.copy(b_->control.ptr(), b_->control_host, sizeof(Control));   // the host's in
     if (spec_.kind == ListKind::GdnFlush) return gdn_flush();
-    if (spec_.kind == ListKind::WideCommit) return wide_commit();
     if (rows()) {
       check_rows();
       if (tp_) check_tp();   // the shared rows: the card's 16-row list's binaries
@@ -88,19 +87,11 @@ class Walk {
         embed();
         src_ = HcSrc::Embed;
       }
-      if (link_ && dev == 1) {
-        handoff_in();
-        src_ = HcSrc::None;
-      }
       for (uint32_t l = part_.first; l < part_.end; ++l) {
         layer_ = int(l);
         layer(l);
       }
       layer_ = -1;
-      if (link_ && dev == 0) {
-        combine(src_, false, nullptr);   // _Y_NN (a dense model: down's slices, _S8_NN): the materialised H crosses
-        handoff_out();
-      }
       if (last) head();
       if (rows() && spec_.runs.front().mtp)
         each_run([&](Qwen4ExpBuffers& sh, uint32_t r0) { head_kv_pass(at(sh.H, size_t(r0) * d_.hc_n() * 2)); });
@@ -108,6 +99,7 @@ class Walk {
         head_kv_pass();
     }
     if (rows()) {   // the runs' launches are their own lists', the shared ones the list's rows'
+      flush_tail();
       require(step_.kernels.size() == step_.kernel_count && step_.labels.size() == step_.kernel_count,
               "a Kernel was created but never launched, or a launch went unlabelled");
       each_run([&](Qwen4ExpBuffers&, uint32_t) {
@@ -131,6 +123,7 @@ class Walk {
         want = tp_ ? tp_wide_launches(d_, M_, part_.mtp != nullptr)
                    : wide_device_launches(d_, b_->placement, dev, M_, mtp_ != nullptr);
         want += df_taps_here();
+        want -= folds_;   // the combines the HC tails took into their sources' launches
         break;
       case ListKind::Draft:
         want = tp_ && !part_.mtp ? kTpDraftHeadLaunches : draft_launches(spec_.select, d_.dense());
@@ -148,8 +141,9 @@ class Walk {
     return std::move(step_);
   }
 
-  // the list's last command: the Control back to the host's copy (one card and pp), then close
+  // the list's last command: the Control back to the host's copy (one card), then close
   void close_list() {
+    flush_tail();
     if (b_->control_host) step_.list.copy(b_->control_host, b_->control.ptr(), sizeof(Control));
     step_.list.close();
   }
@@ -205,7 +199,7 @@ class Walk {
   }
   void check_rows() {
     if (spec_.kind == ListKind::Draft) {
-      require(!tp_ && !link_ && !tap_ && !injected_ && b_->placement.devices == 1 && M_ >= 2 && M_ <= kVerifyRows &&
+      require(!tp_ && !tap_ && !injected_ && b_->placement.devices == 1 && M_ >= 2 && M_ <= kVerifyRows &&
                   spec_.runs.size() == M_ && M_ <= b_->rows && spec_.draft < kMaxDraft && part_.mtp && part_.mtp_mixer,
               "a draft over several requests is one card's, one row a request, 2..kVerifyRows, with the head");
       for (const RowRun& r : spec_.runs) require(r.b && r.mtp && r.b != b_, "a run's own buffers and head");
@@ -217,15 +211,15 @@ class Walk {
               "the head GEMV at the draft rows is not compiled");
       return;
     }
-    require(spec_.kind == ListKind::Verify && !tap_ && !injected_ && !spec_.cpu &&
-                (tp_ || b_->placement.devices == 1 ? !link_ : link_ && spec_.df_taps),
-            "a verify over several requests is one card's (with the MTP head or the drafter's taps), pp's (the "
-            "drafter's, a list a device over the rows' hand-off) or a tp card's (the drafter's, its 16-row crossings), "
-            "no CPU experts, debug tap or injection");
+    require(spec_.kind == ListKind::Verify && !tap_ && !injected_ && !spec_.cpu,
+            "a verify over several requests is one card's (with the MTP head or the drafter's taps) or a tp card's "
+            "(the drafter's, its 16-row crossings), no CPU experts, debug tap or injection");
     uint32_t rows = 0;
     for (const RowRun& r : spec_.runs) rows += r.rows;
-    require(M_ == kWideRows && rows <= M_ && M_ <= b_->rows,
-            "a verify over several requests is a 16-row list of its runs' rows (the rows past them idle)");
+    require((M_ == kWideRows || (M_ == kDfRows && spec_.runs.size() == 2 && (spec_.df_taps || tp_))) && rows <= M_ &&
+                M_ <= b_->rows,
+            "a verify over several requests is a 16-row list of its runs' rows (the rows past them idle), or beside the "
+            "drafter an 8-row one of two requests' 4");
     // beside the drafter (df_taps: every row's taps, row r at row r; under tp card 0's) no run has a head; its runs
     // kVerifyRows or kDfRows
     const bool df = spec_.df_taps || tp_;
@@ -254,14 +248,8 @@ class Walk {
     require(&b_->desc == &d_ || b_->desc.layers == d_.layers, "the buffers were sized for another descriptor");
     require(part_.device == b_->device, "the part is device " + std::to_string(part_.device) + ", the buffers device " +
                                            std::to_string(b_->device));
-    require(part_.first == b_->placement.first(b_->device) && part_.end == b_->placement.end(b_->device) &&
-                part_.layers.size() == part_.end - part_.first,
+    require(part_.first == 0 && part_.end == b_->placement.layers && part_.layers.size() == part_.end - part_.first,
             "the loaded part's layers are not the placement's");
-    // A draft list runs on the last device alone (no hand-off); the decode and verify lists cross on two cards.
-    if (spec_.kind != ListKind::Draft)
-      require(b_->placement.devices == 1 || link_ != nullptr, "two devices need the hand-off's binding");
-    require(b_->placement.devices == 2 || link_ == nullptr, "a hand-off on one device");
-    require(spec_.kind != ListKind::Draft || link_ == nullptr, "a draft list with a hand-off");
     const bool last = part_.device + 1 == b_->placement.devices;
     if (part_.device == 0) require(bool(part_.embed), "device 0 holds no embedding");
     if (last) require(part_.final_mixer && part_.lm_head, "the last device holds no final mixer / head");
@@ -273,7 +261,7 @@ class Walk {
               "the PLE layer's device holds no PLE pointer table (or, its q rows on the drive, no staging rows)");
     require(pooled(b_->desc) == (b_->pool != nullptr && b_->pages != nullptr),
             "several requests read their KV from the device's pool through a page table, one request its own");
-    const PersistentSizes ps = persistent_sizes(d_, b_->placement, b_->device, b_->max_len);
+    const PersistentSizes ps = persistent_sizes(d_, b_->placement, b_->max_len);
     require(b_->kv.size() == ps.kv && b_->idx_keys.size() == ps.idx_keys && b_->idx_tail.size() == ps.idx_tail &&
                 b_->gdn_state.size() == ps.gdn_state && b_->ple.size() == ps.ple,
             "the persistent groups are not persistent_sizes'");
@@ -303,7 +291,7 @@ class Walk {
         require((M_ == kWideRows || (M_ > kVerifyRows && M_ <= kDfRows)) && M_ <= b_->rows && !tp_ &&
                     (count_qsa_here() == 0 ||
                      (b_->wide_idx && b_->wide_idx->size() >= count_qsa_here() * size_t(b_->rows) * d_.idx_n() * 4)),
-                "the wide-form list is M = 16 or 5..8 on one card or pp, over the buffers' indexer rows");
+                "the wide-form list is M = 16 or 5..8 on one card, over the buffers' indexer rows");
       if (b_->holds_ple()) require(b_->ple_gated && b_->ple_gn, "the PLE layer's device holds no verify PLE rows");
       if (last && !df) {
         require(part_.mtp && part_.mtp_fc && part_.mtp_mixer, "the last device holds no MTP head (load with mtp)");
@@ -321,7 +309,7 @@ class Walk {
       }
     }
     if (spec_.kind == ListKind::Decode)
-      need = kq::decode_variants(d_, int8, b_->placement.devices == 2, bf16s);
+      need = kq::decode_variants(d_, int8, bf16s);
     else if (wide())
       need = kq::wide_variants(d_, int8, bf16s, M_, mtp_ != nullptr);
     else if (spec_.kind == ListKind::Verify)
@@ -350,8 +338,7 @@ class Walk {
                 c.q_heads * 2 == d_.q_heads && c.gdn_v_heads * 2 == d_.gdn_v_heads,
             "the card descriptor is not model::q4_tp_card's");
     require(!d_.dense() || !wide(), "a dense model's tensor-parallel lists are the narrow ones (no 16- or 8-row list)");
-    require(!link_ && !injected_ && !tap_,
-            "a tensor-parallel list runs with no hand-off, injection or tap");
+    require(!injected_ && !tap_, "a tensor-parallel list runs with no injection or tap");
     const bool eight = wide() && M_ > kVerifyRows && M_ <= kDfRows;   // an 8-row list (the drafter's)
     require(spec_.kind == ListKind::Verify ? M_ >= 1 && M_ <= b_->rows
             : wide()                       ? M_ == kWideRows || eight
@@ -412,21 +399,55 @@ class Walk {
   // only tp_sum(buf, land, buf, sum_ctr, state, spin_limit) - it waits for the peer's chunks and sums into one row (the
   // next combine folds it as one slice). The MoE's is wired into its down and finish (moe()).
   // `via`: the link it crosses on (a dense model's MLP: the MoE's link, as the MoE's crossing).
+  // The wide lists at the shape set's hc_tail_rows hold it back for the next combine (combine(): with its norm weights the _HCT form, tp_sum(buf, land,
+  // sum_ctr, state, spin_limit, ctrl, H, inj, norm_w, xn), grid (1, M), which folds the sum into H and writes xn as
+  // q4_hc_combine_norm _S1 does instead of writing the sum).
   void cross(void* buf, const TpLink* via = nullptr) {
-    const TpLink& t = via ? *via : *tp_->link;
-    l0::Kernel& k = kernel(wide() ? kq::tp_wide_sum_variant(t.rank, M_, sh()) : kq::tp_sum_variant(t.rank, M_, true, sh()), "tp_sum",
-                           kq::kTpWg);
-    k.arg_ptr(0, buf);
-    k.arg_ptr(1, t.land);
-    k.arg_ptr(2, buf);
-    k.arg_ptr(3, t.fold_ctr);
-    k.arg_ptr(4, t.state);
-    k.arg<uint32_t>(5, t.spin_limit);
-    launch(k, kq::tp_fold_g(sh()), M_);
+    const TpLink* t = via ? via : tp_->link;
     slices_ = 1;
+    const auto sum = [this, buf, t](const float* w) {
+      const bool hct = w != nullptr;
+      l0::Kernel& k = kernel(hct ? kq::tp_wide_sum_tail_variant(t->rank, M_, sh())
+                             : wide() ? kq::tp_wide_sum_variant(t->rank, M_, sh())
+                                      : kq::tp_sum_variant(t->rank, M_, true, sh()),
+                             "tp_sum", hct ? kq::kHcTailWg : kq::kTpWg);
+      k.arg_ptr(0, buf);
+      k.arg_ptr(1, t->land);
+      uint32_t a = 2;
+      if (!hct) k.arg_ptr(a++, buf);
+      k.arg_ptr(a, t->fold_ctr);
+      k.arg_ptr(a + 1, t->state);
+      k.arg<uint32_t>(a + 2, t->spin_limit);
+      if (hct) {
+        tail_args(k, a + 3, w);
+        launch(k, 1, M_);
+      } else {
+        launch(k, kq::tp_fold_g(sh()), M_);
+      }
+    };
+    if (wide() && M_ == sh().hc_tail_rows) {
+      tail_ = sum;
+      tail_layer_ = layer_;
+    } else {
+      sum(nullptr);
+    }
   }
 
+  // a held-back source launch goes into the list before anything else does
+  void flush_tail() {
+    if (tail_) run_tail(nullptr);
+  }
+  // the held-back launch, `w` its HC tail's norm weights or null; labelled with the layer that made it
+  void run_tail(const float* w) {
+    std::function<void(const float*)> t = std::move(tail_);
+    tail_ = nullptr;
+    const int now = layer_;
+    layer_ = tail_layer_;
+    t(w);
+    layer_ = now;
+  }
   l0::Kernel& kernel(const std::string& variant, const char* entry, uint32_t wg) {
+    flush_tail();
     auto it = step_.modules.find(variant);
     if (it == step_.modules.end())
       it = step_.modules.emplace(variant, std::make_unique<l0::Module>(ctx_, kernels::path(variant))).first;
@@ -463,7 +484,17 @@ class Walk {
 
   // q4_hc_combine_norm(ctrl, H, src, inj, norm_w, xn), grid (4, M): folds what is pending (src_), then (norm)
   // the grouped norm with `w`. The tap of the layer whose output this materialises follows it.
+  // Where what is pending comes from a wide list's MoE finish or tp_sum (tail_), a normed combine is that launch's tail
+  // (q4_hc_tail.h: one launch fewer, the same bits); otherwise the source's own launch goes first.
   void combine(HcSrc src, bool norm, const float* w) {
+    if (tail_) {
+      const bool fold = norm && w;
+      run_tail(fold ? w : nullptr);
+      if (fold) {
+        ++folds_;
+        return tapped(src);
+      }
+    }
     const void* sp = b_->H.ptr();   // _X reads nothing
     if (src == HcSrc::Embed) sp = b_->x.ptr();
     if (src == HcSrc::Slices) sp = b_->partials.ptr();
@@ -476,6 +507,10 @@ class Walk {
     k.arg_ptr(4, w ? static_cast<const void*>(w) : b_->partials.ptr());   // _NN reads no weight
     k.arg_ptr(5, b_->xn.ptr());
     launch(k, d_.hc, M_);
+    tapped(src);
+  }
+  // after a combine: the tap of the layer whose output it materialised
+  void tapped(HcSrc src) {
     if ((src == HcSrc::Y || (src == HcSrc::Slices && d_.dense())) && pending_layer_ >= 0) {   // layer pending_layer_'s output is H now
       if (tap_)
         step_.list.copy(at(*tap_, size_t(pending_layer_) * kM * d_.hc_n() * 2), b_->H.ptr(), size_t(kM) * d_.hc_n() * 2);
@@ -523,7 +558,7 @@ class Walk {
     k.arg_ptr(3, b_->xn.ptr());
     k.arg_ptr(4, b_->x.ptr());
     k.arg_ptr(5, b_->inj.ptr());
-    launch(k, d_.hidden / 16, M_);
+    launch(k, d_.hidden / 16, kq::up_mix_groups(M_));
   }
 
   // A hyper-connection block's down||inject GEMV over xn -> down_f32: q4_hc_down_i8 over the int8 form -
@@ -531,23 +566,28 @@ class Walk {
   void hc_down(const l0::Mem& block, const loader::Q4HcOffsets& o) {
     require(b_->down_f32.size() >= size_t(M_) * o.down_n * 4, "down_f32 is smaller than [M][N]");
     const uint32_t mr = kq::hc_down_i8_mr(M_);
-    l0::Kernel& k = kernel(kq::hc_down_i8_variant(M_, o.down_n == d_.hc_down_rows(), false, sh(), mr), "q4_hc_down_i8",
-                           kq::hc_down_i8_wg());
+    // at up_mix_kr's rows the down writes the up-mix's activations (_A)
+    l0::Kernel& k = kernel(kq::hc_down_i8_variant(M_, o.down_n == d_.hc_down_rows(), kq::up_mix_kr(M_) != 0, sh(), mr),
+                           "q4_hc_down_i8", kq::hc_down_i8_wg());
     k.arg_ptr(0, at(block, o.down));
     k.arg_ptr(1, b_->xn.ptr());
     k.arg_ptr(2, b_->down_f32.ptr());
     launch(k, o.down_n / 16, mr ? M_ / mr : 1);
   }
-  // gemv_bf16(w, x, out) over {K, N} tiles at `w`, M rows (`rows`: M_ unless given), grid N / cols.
+  // gemv_bf16(w, x, out) over {K, N} tiles at `w`, M rows (`rows`: M_ unless given), grid N / cols - at 16 rows the
+  // ROWG build, grid (16 / G row groups, N / cols) (kernels::qwen4exp::bf16_m_variant).
   void bf16_linear(const void* w, uint32_t K, uint32_t N, const void* x, void* out, size_t out_bytes, uint32_t rows = 0) {
     const uint32_t R = rows ? rows : M_;
     require(out_bytes >= size_t(R) * N * 4, "a bf16 GEMV's output is smaller than [M][N]");
     const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(N);
-    l0::Kernel& k = kernel(kernels::gemv_bf16_variant(R, K, N, t), "gemv_bf16", t.cols * t.ksplit);
+    l0::Kernel& k = kernel(kq::bf16_m_variant(R, K, N), "gemv_bf16", t.cols * t.ksplit);
     k.arg_ptr(0, w);
     k.arg_ptr(1, x);
     k.arg_ptr(2, out);
-    launch(k, N / t.cols);
+    if (R == kWideRows)
+      launch(k, R / kq::bf16_rowg_rows(N), N / t.cols);
+    else
+      launch(k, N / t.cols);
   }
   // which kernel the int4 / int8 linears bind (runtime/gemv_kind.h): gemm_sm at M >= 2 unless forced.
   // Tensor parallel binds gemv at every M (a verify row is the M = 1 step's) - but the 16-row list's card shapes with a
@@ -594,7 +634,7 @@ class Walk {
       l0::Kernel& k = t ? kernel(send ? kq::tp_wide_out_variant(s.K, M_, sh()) : kernels::gemm_sm_variant(M_, *t),
                                  kernels::gemm_sm_entry(*t), kernels::gemm_sm_wg_size(*t))
                         : kernel(send ? kq::tp_out_gemv_variant(M_, s.K, sh()) : kernels::gemv_variant(M_, s.K, s.N, s.S, s.layout),
-                                 "gemv", kernels::gemv_wg_size(s.K, s.N, s.S, s.layout));
+                                 "gemv", kernels::gemv_wg_size(s.K, s.N, s.S, s.layout, M_));
       k.arg_ptr(0, w.mem.ptr());
       k.arg_ptr(1, w.scales->ptr());
       k.arg_ptr(2, x);
@@ -626,7 +666,17 @@ class Walk {
         ple(L);
     }
     hc(*L.hc_attn, true);
-    if (spec_.df_taps && kq::taps_at_read(sh()) && l > 0) df_tap(l - 1);   // layer l - 1's tap: this read
+    if (kq::taps_at_read(sh()) && l > 0) {   // layer l - 1's tap: this read
+      if (spec_.df_taps) df_tap(l - 1);
+      if (tap_) {
+        const auto& layers = model::kQwen4MoeDflashTaps;
+        const auto it = std::find(layers.begin(), layers.end(), l - 1);
+        if (it != layers.end()) {
+          const size_t bytes = size_t(d_.hidden) * 2;
+          step_.list.copy(at(*tap_, tap_dflash_at(d_) + size_t(it - layers.begin()) * bytes), b_->x.ptr(), bytes);
+        }
+      }
+    }
     if (d_.is_qsa(l))
       qsa(l, L);
     else
@@ -660,9 +710,9 @@ class Walk {
     if (tpm) cross(b_->partials.ptr(), tp_->moe);
   }
 
-  // The PLE layer's prologue (`H = H + ple(H)` before the attn side): materialise H (unless it
-  // landed materialised), the gather from host USM, the key||value projections, the block (M = 1) or - a verify at
-  // M > 1 - q4_pf_ple's gate / conv / ring at C = 4 (q4_ple_block is M = 1 only: a row's p - 3 may be this launch's).
+  // The PLE layer's prologue (`H = H + ple(H)` before the attn side): materialise H (unless a verify over several
+  // requests already did, ple_rows), the gather from host USM, the key||value projections, the block (M = 1) or - a
+  // verify at M > 1 - q4_pf_ple's gate / conv / ring at C = 4 (q4_ple_block is M = 1 only: a row's p - 3 may be this launch's).
   void ple(const loader::Q4Layer& L) {
     require(bool(L.ple), "the PLE layer holds no PLE block");
     if (src_ != HcSrc::None) {
@@ -800,7 +850,7 @@ class Walk {
   // gdn_step(ctrl, qkvz_partials, ab_out, gdn_small, conv_ring, state, gdn_o [, pend]), grid (48 heads, 4 chunks).
   // `defer` (the verify and flush lists): the DEFERRED build - it first replays the rows the last commit left
   // in the layer's pending rows (Control::gdn_pend) into the state, then runs its own rows and writes their recurrence
-  // inputs to the other parity, no per-row state.
+  // inputs to the other parity, no per-row state; a work-item a state column, grid (heads, kGdnDeferChunks).
   // `qkvz`, `ab`, `o`: the rows it reads and writes (null: the buffers' own)
   void gdn_step(uint32_t l, const loader::Q4Layer& L, bool defer, void* qkvz = nullptr, void* ab = nullptr,
                 void* o = nullptr) {
@@ -815,7 +865,7 @@ class Walk {
     k.arg_ptr(5, b_->gdn_state_layer(l));
     k.arg_ptr(6, o ? o : b_->gdn_o.ptr());
     if (defer) k.arg_ptr(7, b_->gdn_pend_layer(l));
-    launch(k, c_.gdn_v_heads, kGdnChunks);
+    launch(k, c_.gdn_v_heads, defer ? kq::kGdnDeferChunks : kGdnChunks);
   }
 
   // The list over several requests: every request's DEFERRED step in one launch (gdn_step's RUNS build, grid z a
@@ -847,15 +897,15 @@ class Walk {
       k.arg_ptr(6 + 4 * z, o.state);
       k.arg_ptr(7 + 4 * z, o.pend);
     }
-    launch(k, c_.gdn_v_heads, kGdnChunks, uint32_t(own.size()));
+    launch(k, c_.gdn_v_heads, kq::kGdnDeferChunks, uint32_t(own.size()));
   }
 
   // the flush list - every GDN layer's DEFERRED step at M = 1, replayed at n_active 0: it applies the rows the
   // last commit left (Control::gdn_pend) to the state and stores it, nothing more (gdn_step.cl, DEFERRED). The engine
   // runs it before anything reads the state directly (a snapshot, a prefill).
   CapturedStep gdn_flush() {
-    require(M_ == 1 && b_->gdn_pend && !link_ && !tap_ && !injected_,
-            "the GDN flush list is M = 1 over the buffers' pending rows (the MTP head), with no hand-off");
+    require(M_ == 1 && b_->gdn_pend && !tap_ && !injected_,
+            "the GDN flush list is M = 1 over the buffers' pending rows (the MTP head)");
     require(gdn_pend_layer_bytes(c_) == kernels::gdn_pend_layer_bytes(c_.gdn_k_heads, c_.gdn_v_heads),
             "runtime::qwen4exp::gdn_pend_layer_bytes is not the kernels' (the DEFERRED build's PEND_PAR)");
     const std::string v = tp_ ? kq::tp_gdn_defer_variant(1, sh()) : kq::gdn_defer_variant(1, sh());
@@ -880,7 +930,7 @@ class Walk {
   // q4_pf_ple_ring on the PLE layer's device, the head's q4_qsa_ring from the head pass's indexer rows on the last
   // device), each under the host Control the engine sets to {the verify's pos, j + 1} (the head's: pos - 1).
   CapturedStep wide_commit() {
-    require(spec_.commit_ctl && !link_ && !tap_ && !injected_ && b_->rows > kVerifyRows,
+    require(spec_.commit_ctl && !tap_ && !injected_ && b_->rows > kVerifyRows,
             "the wide-form commit list needs its Control and the buffers' wide rows");
     // under tp both cards hold every QSA layer's indexer rows and the PLE rows; the head's ring is its card's (none
     // beside the drafter). The ring binaries at the buffers' rows (they read the accepted rows' count from the Control).
@@ -904,7 +954,7 @@ class Walk {
         l0::Kernel& k = kernel(pv, "q4_pf_ple_ring", kq::kPfPleWg);
         k.arg_ptr(0, spec_.commit_ctl);
         k.arg_ptr(1, b_->ple_gn->ptr());
-        k.arg_ptr(2, at(b_->control, offsetof(Control, wide_cur)));
+        k.arg_ptr(2, static_cast<uint8_t*>(spec_.commit_ctl) + offsetof(Control, wide_cur));
         k.arg_ptr(3, b_->ple_conv_ring());
         k.arg_ptr(4, b_->ple_ids_ring());
         launch(k, d_.hc_n() / kq::kPfPleWg, kPleRing);
@@ -921,7 +971,7 @@ class Walk {
     require(step_.kernel_count == want && step_.labels.size() == want,
             "the " + kind_name() + " list has " + std::to_string(step_.kernel_count) + " launches, not " +
                 std::to_string(want));
-    close_list();
+    step_.list.close();   // no Control copies: the device's Control is not read, so the list may run before any other
     return std::move(step_);
   }
 
@@ -1138,7 +1188,7 @@ class Walk {
     }
     if (wide() || (rows() && spec_.kind != ListKind::Draft)) return moe_wide(L, rt, tbl, cpu, ch);
     const std::string mv =
-        tpm ? kq::tp_moe_variant(tbl, tp_->moe->rank, M_, un, cpu, sh()) : kq::moe_variant(M_, shb, tbl, un, cpu, sh());
+        tpm ? kq::tp_moe_mail_variant(tbl, M_, un, cpu, sh()) : kq::moe_variant(M_, shb, tbl, un, cpu, sh());
     {
       // q4_moe_gate_up(route, x, w_gu, w_sh_gu, h), grid (11 x 20, M) - tp: the card's half, 11 x 10
       l0::Kernel& k = kernel(mv, "q4_moe_gate_up", tpm ? kq::tp_moe_gate_up_wg() : kq::moe_gate_up_wg(sh()));
@@ -1166,12 +1216,8 @@ class Walk {
       k.arg_ptr(2, tbl ? static_cast<uint8_t*>(L.expert_row) + size_t(d_.experts) * 8 : L.down->ptr());
       k.arg_ptr(3, at(*L.shared, L.shared_down_offset));
       k.arg_ptr(4, tpm ? tp_->slots : b_->y.ptr());   // tp: each slot's partial, fp32 [11][M][2560]
-      if (tpm) {   // and its chunk into the peer's landing
-        k.arg_ptr(5, tp_->moe->peer_land);
-        k.arg_ptr(6, tp_->moe->send_ctr);
-      }
-      if (cpu) {   // after tp's land / ctr
-        const uint32_t a = tpm ? 7 : 5;
+      if (cpu) {
+        const uint32_t a = 5;
         k.arg<uint64_t>(a, ch.mlo);
         k.arg<uint64_t>(a + 1, ch.msz);
         k.arg_ptr(a + 2, ch.dec);
@@ -1181,17 +1227,18 @@ class Walk {
       launch(k, d_.hidden / 16, M_);
     }
     if (tpm) {
-      // q4_moe_finish(route, slots, land, ctr, state, spin_limit, y), grid (2560 / 256, M): waits for the peer's
-      // slots, sums the two cards' and runs the down's epilogue
+      // q4_moe_finish_mail(route, slots, peer_box, box, state, spin_limit, rank, y), grid (2560 / 256, M): the card's
+      // combine of its slots into the peer's box (the MoE landing), the peer's from its own, the sum and the roundings
       const TpLink& t = *tp_->moe;
-      l0::Kernel& k = kernel(kq::tp_moe_variant(tbl, tp_->moe->rank, M_, false, false, sh()), "q4_moe_finish", kq::kTpFinishWg);
+      l0::Kernel& k = kernel(kq::tp_moe_mail_variant(tbl, M_, false, false, sh()), "q4_moe_finish_mail", kq::kTpFinishWg);
       k.arg_ptr(0, rt);
       k.arg_ptr(1, tp_->slots);
-      k.arg_ptr(2, t.land);
-      k.arg_ptr(3, t.fold_ctr);
+      k.arg_ptr(2, t.peer_land);
+      k.arg_ptr(3, t.land);
       k.arg_ptr(4, t.state);
       k.arg<uint32_t>(5, t.spin_limit);
-      k.arg_ptr(6, b_->y.ptr());
+      k.arg<uint32_t>(6, t.rank);
+      k.arg_ptr(7, b_->y.ptr());
       launch(k, d_.hidden / kq::kTpFinishWg, M_);
     }
     src_ = HcSrc::Y;
@@ -1200,15 +1247,14 @@ class Walk {
   // The 16-row list's MoE after the route (and the CPU's hand-off): q4_moe_plan writes the union's schedule once
   // (plan: argmax_part, free until the head's argmax), gate||up, the down over the sets into fp32 partials (part: the
   // logits rows, free until the head), q4_moe_finish the combine into y. Under tp the card's halves (the plan is the
-  // same: both cards route on the same bits): each card's combine of its own partials (q4_moe_finish_part: the routed
-  // sum and the shared partial, after the partials in `part`), the two cards' summed in place - tp_send into the peer's
-  // landing, tp_sum card 0's part first - and q4_moe_finish_sum's roundings into y.
+  // same: both cards route on the same bits): q4_moe_finish_mail - each card's combine of its own partials (the routed
+  // sum and the shared partial) stored into the peer's box, the two cards' summed card 0's first, the roundings into y.
   void moe_wide(const loader::Q4Layer& L, void* rt, bool tbl, bool cpu, const CpuExperts::Channel& ch) {
     void* plan = b_->argmax_part.ptr();
     void* part = b_->logits.ptr();
     const bool tpm = card();
     require(b_->argmax_part.size() >= size_t(kq::wide_moe_plan_words(M_, d_.top_k)) * 4 &&
-                b_->logits.size() >= size_t(M_) * (d_.top_k + 1 + (tpm ? 2 : 0)) * d_.hidden * 4,
+                b_->logits.size() >= size_t(M_) * (d_.top_k + 1) * d_.hidden * 4,
             "the 16-row MoE's schedule / partial rows do not fit argmax_part / logits");
     const std::string mv = tpm    ? kq::tp_wide_moe_variant(M_, tbl, cpu, sh())
                            : rows() ? kq::rows_moe_variant(M_, tbl, sh())
@@ -1252,55 +1298,59 @@ class Walk {
       if (cpu) k.arg_ptr(5, ch.cpu_y);
       launch(k, d_.hidden / 16, (M_ * d_.top_k + 1 + d_.top_k) / (d_.top_k + 1) * ch_y);
     }
+    // the finish, held back under tp at the shape set's hc_tail_rows for the next combine (combine(): with its norm weights `w` the _HCT form, which writes H
+    // and xn as q4_hc_combine_norm _Y does instead of y)
+    void* y = b_->y.ptr();
     if (tpm) {
-      const TpLink& t = *tp_->moe;
-      const std::string xv = kq::tp_wide_moe_cross_variant(t.rank, M_, sh());
-      void* sums = static_cast<uint8_t*>(part) + size_t(M_) * (d_.top_k + 1) * d_.hidden * 4;
-      {
-        // q4_moe_finish_part(route, part, sums), grid (2560 / 256, M): the card's [16][2][2560]
-        l0::Kernel& k = kernel(mv, "q4_moe_finish_part", kq::kWideMoeFinishWg);
+      // q4_moe_finish_mail(route, part, peer_box, box, state, spin_limit, rank, y), grid (2560 / 256, M): the card's
+      // combine into the peer's box, the peer's out of its own (the wide lists' MoE landing), the sum and the roundings;
+      // _HCT: (..., rank, ctrl, H, inj, norm_w, xn), grid (1, M)
+      const TpLink* t = tp_->moe;
+      tail_ = [this, mv, rt, part, t, y](const float* w) {
+        l0::Kernel& k = w ? kernel(kq::tp_wide_moe_tail_variant(M_, sh()), "q4_moe_finish_mail", kq::kHcTailWg)
+                          : kernel(mv, "q4_moe_finish_mail", kq::kWideMoeFinishWg);
         k.arg_ptr(0, rt);
         k.arg_ptr(1, part);
-        k.arg_ptr(2, sums);
-        launch(k, d_.hidden / kq::kWideMoeFinishWg, M_);
-      }
-      {
-        // tp_send(partials, land, ctr, own), grid (40, M): [16][2 x 2560] into the peer's landing (`own` unread)
-        l0::Kernel& k = kernel(xv, "tp_send", kq::kTpWg);
-        k.arg_ptr(0, sums);
-        k.arg_ptr(1, t.peer_land);
-        k.arg_ptr(2, t.send_ctr);
-        k.arg_ptr(3, sums);
-        launch(k, kq::tp_wide_moe_fold_g(sh()), M_);
-      }
-      {
-        // tp_sum(mine, land, out, ctr, state, spin_limit), grid (40, M): in place
-        l0::Kernel& k = kernel(xv, "tp_sum", kq::kTpWg);
-        k.arg_ptr(0, sums);
-        k.arg_ptr(1, t.land);
-        k.arg_ptr(2, sums);
-        k.arg_ptr(3, t.fold_ctr);
-        k.arg_ptr(4, t.state);
-        k.arg<uint32_t>(5, t.spin_limit);
-        launch(k, kq::tp_wide_moe_fold_g(sh()), M_);
-      }
-      {
-        // q4_moe_finish_sum(route, sums, y), grid (2560 / 256, M)
-        l0::Kernel& k = kernel(mv, "q4_moe_finish_sum", kq::kWideMoeFinishWg);
-        k.arg_ptr(0, rt);
-        k.arg_ptr(1, sums);
-        k.arg_ptr(2, b_->y.ptr());
-        launch(k, d_.hidden / kq::kWideMoeFinishWg, M_);
-      }
+        k.arg_ptr(2, t->peer_land);
+        k.arg_ptr(3, t->land);
+        k.arg_ptr(4, t->state);
+        k.arg<uint32_t>(5, t->spin_limit);
+        k.arg<uint32_t>(6, t->rank);
+        if (w) {
+          tail_args(k, 7, w);
+          launch(k, 1, M_);
+        } else {
+          k.arg_ptr(7, y);
+          launch(k, d_.hidden / kq::kWideMoeFinishWg, M_);
+        }
+      };
     } else {
-      // q4_moe_finish(route, part, y), grid (2560 / 256, M)
-      l0::Kernel& k = kernel(mv, "q4_moe_finish", kq::kWideMoeFinishWg);
-      k.arg_ptr(0, rt);
-      k.arg_ptr(1, part);
-      k.arg_ptr(2, b_->y.ptr());
-      launch(k, d_.hidden / kq::kWideMoeFinishWg, M_);
+      // q4_moe_finish(route, part, y), grid (2560 / 256, M); _HCT: (route, part, ctrl, H, inj, norm_w, xn), grid (1, M)
+      tail_ = [this, mv, rt, part, y](const float* w) {
+        l0::Kernel& k = w ? kernel(kq::wide_moe_tail_variant(M_, sh()), "q4_moe_finish", kq::kHcTailWg)
+                          : kernel(mv, "q4_moe_finish", kq::kWideMoeFinishWg);
+        k.arg_ptr(0, rt);
+        k.arg_ptr(1, part);
+        if (w) {
+          tail_args(k, 2, w);
+          launch(k, 1, M_);
+        } else {
+          k.arg_ptr(2, y);
+          launch(k, d_.hidden / kq::kWideMoeFinishWg, M_);
+        }
+      };
     }
+    tail_layer_ = layer_;
+    if (!tp_ || M_ != sh().hc_tail_rows) flush_tail();   // the HC tail only under tp at the rows it measured faster at (Q4Shapes)
     src_ = HcSrc::Y;
+  }
+  // an HC tail's arguments from `a` on: ctrl, H, inj, norm_w, xn (q4_hc_tail.h)
+  void tail_args(l0::Kernel& k, uint32_t a, const float* w) {
+    k.arg_ptr(a, ctrl_);
+    k.arg_ptr(a + 1, b_->H.ptr());
+    k.arg_ptr(a + 2, b_->inj.ptr());
+    k.arg_ptr(a + 3, w);
+    k.arg_ptr(a + 4, b_->xn.ptr());
   }
 
   // A final mixer (the main model's or the head's: no inject) over what is pending (_Y), then the head GEMV into
@@ -1318,7 +1368,7 @@ class Walk {
       k.arg_ptr(3, b_->xn.ptr());
       k.arg_ptr(4, b_->x.ptr());
       k.arg_ptr(5, b_->inj.ptr());
-      launch(k, d_.hidden / 16, M_);
+      launch(k, d_.hidden / 16, kq::up_mix_groups(M_));
     }
     // tp's draft step: x is the step's normed row - the other card's half of the head reads it from here
     if (tp_ && spec_.kind == ListKind::Draft) step_.list.barrier_signal(tp_->draft_ready);
@@ -1335,8 +1385,11 @@ class Walk {
     require(lm.shape.N == c_.vocab && lm.shape.K == d_.hidden, "lm_head is not [vocab][hidden]");
     if (lm.kind == model::WeightKind::Int8) {
       require(bool(lm.scales), "the int8 lm_head has no row scales");
-      // gemm_sm_i8w at M >= 2 (gemv_i8w's arguments and [M][N] output)
-      const kernels::SmallMTuning* t = small_m(lm.shape.K, lm.shape.N, 1, 2);
+      // gemm_sm_i8w at M >= 2 (gemv_i8w's arguments and [M][N] output); a tp card's vocabulary half at every verify
+      // list's M >= 2 (kq::tp_head_variant)
+      const kernels::SmallMTuning* t = tp_ && M_ >= 2 && spec_.kind != ListKind::Draft
+                                           ? kernels::small_m_tuning(lm.shape.K, lm.shape.N, 1, 2)
+                                           : small_m(lm.shape.K, lm.shape.N, 1, 2);
       require(lkind() == kernels::LinearKind::Gemv || t, "no gemm_sm_i8w row for the int8 lm_head");
       l0::Kernel& k = t ? kernel(kernels::gemm_sm_variant(M_, *t), kernels::gemm_sm_entry(*t), kernels::gemm_sm_wg_size(*t))
                         : kernel(kernels::gemv_i8w_variant(M_, lm.shape.K, lm.shape.N), "gemv_i8w", kernels::kGemvI8wCols);
@@ -1582,31 +1635,12 @@ class Walk {
     layer_ = -1;
   }
 
-  // --- the hand-off (Kolibri's capture with H and no norm sums) -------------------------------------
-  size_t h_bytes() const { return size_t(M_) * d_.hc_n() * 2; }
-  void check_link() const {
-    require(link_->land_resid && link_->resid_cap >= h_bytes() && link_->sumsq_cap == 0,
-            "the landing buffer does not hold " + std::to_string(h_bytes()) + " B of H and no norm sums");
-    require(link_->event != nullptr, "the hand-off needs its cross-device event");
-  }
-  void handoff_out() {
-    check_link();
-    step_.list.copy(link_->land_resid, b_->H.ptr(), h_bytes());
-    step_.list.barrier_signal(link_->event);
-  }
-  void handoff_in() {
-    check_link();
-    step_.list.wait_event(link_->event);
-    step_.list.copy(b_->H.ptr(), link_->land_resid, h_bytes());
-  }
-
   l0::Context& ctx_;
   const loader::Q4LoadedModel& m_;
   const loader::Q4DevicePart& part_;
   const model::Qwen4ExpDesc& d_;
   const model::Qwen4ExpDesc& c_;   // the card's descriptor under tp (q4_tp_card), else d_
   Qwen4ExpBuffers* b_;
-  const StageLink* link_;
   l0::Mem* tap_;
   const l0::Mem* injected_;
   const ListSpec spec_;
@@ -1616,6 +1650,11 @@ class Walk {
   void* ctrl_;                 // the Control the kernels read: the device's, or the head's for its launches
   CapturedStep step_;
   HcSrc src_ = HcSrc::None;    // what the next combine folds
+  // the launch that makes what is pending, held back for the next combine (a wide list's MoE finish or tp_sum): called
+  // with that combine's norm weights it binds its HC tail form, with null its plain form
+  std::function<void(const float*)> tail_;
+  int tail_layer_ = -1;
+  size_t folds_ = 0;           // the combines taken into a tail
   uint32_t slices_ = 1;        // the pending mixer GEMV's split-K (HcSrc::Slices)
   int layer_ = -1, pending_layer_ = -1;
   bool alone_ = false;         // inside a draft run: the request's own step (rows() false)
@@ -1627,9 +1666,9 @@ class Walk {
 }  // namespace
 
 CapturedStep build(l0::Context& ctx, const loader::Q4LoadedModel& m, const loader::Q4DevicePart& part,
-                   Qwen4ExpBuffers& b, const StageLink* link, l0::Mem* tap, const l0::Mem* injected, const ListSpec& spec,
+                   Qwen4ExpBuffers& b, l0::Mem* tap, const l0::Mem* injected, const ListSpec& spec,
                    const MtpBinding* mtp, const Q4TpBinding* tp) {
-  return Walk(ctx, m, part, b, link, tap, injected, spec, mtp, tp).run();
+  return Walk(ctx, m, part, b, tap, injected, spec, mtp, tp).run();
 }
 
 std::pair<uint32_t, uint32_t> verify_misses(l0::CmdList& imm, const loader::Q4DevicePart& part,

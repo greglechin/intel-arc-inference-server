@@ -1,11 +1,11 @@
 // Qwen4-35B-A3B's and Qwen3.8-Flash-Next's images in the engine: a request's M-RoPE positions and injected embedding
-// rows (runtime::PromptMedia) through the prompt pass and the decode list, on one card, pp and tp.
-//   qwen4exp_media_test <checkpoint> <prompt.ids> [one|pp|tp ...] [kv8] [l0-int8] [--cache <weights-cache-dir>]
+// rows (runtime::PromptMedia) through the prompt pass and the decode list, on one card and tp.
+//   qwen4exp_media_test <checkpoint> <prompt.ids> [one|tp ...] [kv8] [l0-int8] [--cache <weights-cache-dir>]
 //                       [--layers N]
 // The real checkpoint, planned and loaded as b70-serve does (cli::qwen4exp::settle, max_len 16384); each mode named
-// (default: one, then pp and tp when a second card is present) gets its own engine in turn; `kv8` runs the int8 KV
+// (default: one, then tp when a second card is present) gets its own engine in turn; `kv8` runs the int8 KV
 // cache (the _KV8 twins), `l0-int8` the int8 prompt pass (the _I8S writers). Flash-Next's whole model does not fit one
-// card: its default modes are pp and tp, and `one` needs --layers N. SKIP 77 without the checkpoint or a card. What it
+// card: its default mode is tp, and `one` needs --layers N. SKIP 77 without the checkpoint or a card. What it
 // checks, per mode (a text prompt, then the prompt with 64 image pad ids at 200):
 //   1. text: set_media(null), and media with every position equal to the index, give the same logits row and ids bit for
 //      bit (the _MR kernels at identity positions are the plain kernels' bits)
@@ -19,7 +19,7 @@
 //   4. the media is used: the same rows with identity positions, and the 3D positions without the rows, give a
 //      logits row further from the image run's than the cuts are (kUse x the largest cut distance)
 //   5. a request after set_media(null) and reset() gives step 1's text row bit for bit (nothing is held over)
-// Across modes the one-card image run's row is the bar for pp and tp (same distance rule). kTol is an upper bound for
+// Across modes the one-card image run's row is the bar for tp (same distance rule). kTol is an upper bound for
 // bf16 chunking noise on the 12-layer-and-up model; the printed distances say how far under it the run is.
 #include <algorithm>
 #include <array>
@@ -197,7 +197,7 @@ bool check_mode(const char* mode, E& e, const Ids& text, uint32_t hidden, uint32
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <prompt.ids> [one|pp|tp ...] [--cache DIR] [--layers N]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <checkpoint> <prompt.ids> [one|tp ...] [--cache DIR] [--layers N]\n", argv[0]);
     return 2;
   }
   namespace cq = cli::qwen4exp;
@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
   bool kv8 = false, pf_int8 = false;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
-    if (a == "one" || a == "pp" || a == "tp") modes.push_back(a);
+    if (a == "one" || a == "tp") modes.push_back(a);
     else if (a == "kv8") kv8 = true;
     else if (a == "l0-int8") pf_int8 = true;
     else if (a == "--cache" && i + 1 < argc) cache = argv[++i];
@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
   }
   const bool whole_flash_next = name == "Qwen3.8-Flash-Next" && layers == 0;   // routed experts partly in host memory
   if (modes.empty()) {
-    if (l0::Context::gpu_count() >= 2) modes = {"one", "pp", "tp"};
+    if (l0::Context::gpu_count() >= 2) modes = {"one", "tp"};
     else modes = {"one"};
     if (whole_flash_next) modes.erase(modes.begin());
   }
@@ -262,14 +262,13 @@ int main(int argc, char** argv) {
     a.pp_backend = pf_int8 ? runtime::PrefillBackend::L0Int8 : runtime::PrefillBackend::L0;
     a.max_len = cli::MaxLenArg{false, 16384};
     if (!cache.empty()) a.weights_cache = cache;
-    a.pipe.mode = mode == "one" ? cli::Parallel::One : mode == "pp" ? cli::Parallel::Pp : cli::Parallel::Tp;
-    a.pipe.devices = mode == "one" ? 1 : 2;
-    a.cards = a.pipe.devices;
+    a.pipe.mode = mode == "one" ? cli::Parallel::One : cli::Parallel::Tp;
+    a.cards = mode == "one" ? 1 : 2;
     auto c0 = std::make_unique<l0::Context>(0u);
-    std::unique_ptr<l0::Context> c1 = a.pipe.devices == 2 ? std::make_unique<l0::Context>(*c0, 1u) : nullptr;
+    std::unique_ptr<l0::Context> c1 = a.cards == 2 ? std::make_unique<l0::Context>(*c0, 1u) : nullptr;
     std::vector<l0::Context*> ctx = {c0.get()};
     if (c1) ctx.push_back(c1.get());
-    const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
+    const std::array<size_t, model::kQ4TpCards> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
     const cq::Settled s = cq::settle(full, a, dev, snap, &ple);
     loader::Q4LoadedModel model = loader::load_qwen4exp(
         ctx, snap, s.max_len, s.placement, a.lm_head, s.desc.layers == full.layers ? 0 : s.desc.layers, false,
@@ -283,7 +282,7 @@ int main(int argc, char** argv) {
       e.prepare_prefill();
       ok = check_mode(mode.c_str(), e, src, hidden, used, &one_card) && ok;
     } else {
-      rq::Qwen4ExpEngine e(ctx, std::move(model), s.max_len);
+      rq::Qwen4ExpEngine e(*c0, std::move(model), s.max_len);
       e.prepare_prefill();
       ok = check_mode(mode.c_str(), e, src, hidden, used, &one_card) && ok;
     }

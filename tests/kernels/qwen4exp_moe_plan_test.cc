@@ -6,8 +6,10 @@
 //              gate||up is its own row of the DPAS, each slot's partial its own row's)
 //   --ref DIR  every binary also bitwise the same-named binary in DIR (another build's kernel directory: a build
 //              change against main's); with --time each binary's MoE block timed against DIR's on the random routes
-//              (their union of experts well past the L2 at every row count): a list of 48 blocks (a verify's layers),
-//              3 warm-up replays, then 3 rounds of 20 replays A / B interleaved; the median round in us a block
+//              (their union of experts well past the L2 at every row count) and on every row's same experts: a list of
+//              48 blocks (a verify's layers), 3 warm-up replays, then 3 rounds of 20 replays A / B interleaved; the
+//              median round in us a block, then the same for a list of 48 downs alone (the block's down) and of 48
+//              plans alone
 // --set q4m (default) | flash-next. Needs a B70, no checkpoint; exit 77 (SKIP) without a GPU.
 #include <algorithm>
 #include <chrono>
@@ -158,18 +160,25 @@ struct Block {
     k[3].arg_ptr(2, f.tp ? static_cast<const uint8_t*>(part.ptr()) + size_t(f.M) * (sh.top_k + 1) * sh.hidden * 4
                          : y.ptr());
   }
-  void append(l0::CmdList& list, const Form& f, const qk::Q4Shapes& sh) {
+  void append(l0::CmdList& list, const Form& f, const qk::Q4Shapes& sh, bool down_only = false,
+              bool plan_only = false) {
     const uint32_t ch = f.rows ? qk::kRowsMoeChunks : 1;
-    list.launch(k[0], 1);
-    list.launch(k[1], f.tp ? qk::tp_moe_gate_up_groups(sh) : qk::moe_gate_up_groups(sh), f.M * ch);
+    if (plan_only) {
+      list.launch(k[0], 1);
+      return;
+    }
+    if (!down_only) {
+      list.launch(k[0], 1);
+      list.launch(k[1], f.tp ? qk::tp_moe_gate_up_groups(sh) : qk::moe_gate_up_groups(sh), f.M * ch);
+    }
     list.launch(k[2], sh.hidden / 16, (f.M * sh.top_k + 1 + sh.top_k) / (sh.top_k + 1) * ch);
-    list.launch(k[3], sh.hidden / qk::kWideMoeFinishWg, f.M);
+    if (!down_only) list.launch(k[3], sh.hidden / qk::kWideMoeFinishWg, f.M);
   }
 };
 
 struct Out {
   std::vector<uint16_t> h, y;
-  std::vector<uint32_t> sums;
+  std::vector<uint32_t> sums, plan;
 };
 Out run(Dev& d, const std::string& dir, const Form& f, const qk::Q4Shapes& sh, const Weights& W, const l0::Mem& rb,
         const l0::Mem& xb) {
@@ -181,6 +190,7 @@ Out run(Dev& d, const std::string& dir, const Form& f, const qk::Q4Shapes& sh, c
   d.f.wait();
   Out o;
   o.h = d.read<uint16_t>(b.h);
+  o.plan = d.read<uint32_t>(b.plan);
   if (f.tp) {
     const std::vector<uint32_t> p = d.read<uint32_t>(b.part);
     o.sums.assign(p.begin() + size_t(f.M) * (sh.top_k + 1) * sh.hidden, p.end());
@@ -272,23 +282,53 @@ int main(int argc, char** argv) {
     for (const Form& f : forms) {
       const Weights& W = f.tp ? half : one;
       const Out a = run(d, ref, f, sh, W, rb, xb), b = run(d, dir, f, sh, W, rb, xb);
-      if (!written(a) || a.h != b.h || a.y != b.y || a.sums != b.sums) bad += " " + f.name;
+      if (!written(a) || a.h != b.h || a.y != b.y || a.sums != b.sums || a.plan != b.plan) bad += " " + f.name;
+    }
+    // the CPU route's plan (_CPU): the first half of the experts' gate||up blocks taken as the host mirror, dec[n] =
+    // n / 2 of the n host experts to the CPU
+    if (sh.experts == qk::kFlashNext.experts) {
+      const l0::Mem dec = d.up([&] {
+        std::vector<uint32_t> v(16 * sh.top_k + 1);
+        for (uint32_t n = 0; n < v.size(); ++n) v[n] = n / 2;
+        return v;
+      }());
+      std::string bad_cpu;
+      for (unsigned M : {5u, 6u, 7u, 8u, 16u})
+        for (bool tp : {false, true}) {
+          const Weights& W = tp ? half : one;
+          const std::string name =
+              tp ? qk::tp_wide_moe_variant(M, true, true, sh) : qk::wide_moe_variant(M, true, true, sh);
+          std::vector<uint32_t> got[2];
+          for (int side = 0; side < 2; ++side) {
+            l0::Module mod(d.ctx, (side ? dir : ref) + "/" + name + ".bin");
+            l0::Kernel k(mod, "q4_moe_plan");
+            k.indirect_host();
+            k.group_size(qk::kWideMoePlanWg);
+            l0::Mem plan = d.zeros(size_t(qk::wide_moe_plan_words(M, sh.top_k)) * 4);
+            k.arg_ptr(0, rb.ptr());
+            k.arg_ptr(1, plan.ptr());
+            k.arg_ptr(2, W.table.ptr());
+            k.arg<uint64_t>(3, reinterpret_cast<uint64_t>(W.gu.ptr()));
+            k.arg<uint64_t>(4, uint64_t(W.gub) * 4 * (sh.experts / 2));
+            k.arg_ptr(5, dec.ptr());
+            l0::CmdList list = l0::CmdList::regular(d.ctx);
+            list.launch(k, 1);
+            list.close();
+            d.q.execute(list, &d.f);
+            d.f.wait();
+            got[side] = d.read<uint32_t>(plan);
+          }
+          if (got[0] != got[1] || got[1][0] == 0) bad_cpu += " " + name;
+        }
+      report(std::string(sh.name) + ", " + rname + ": every _CPU plan bitwise " + ref + "'s", bad_cpu.empty(),
+             bad_cpu.empty() ? "" : " - differ:" + bad_cpu);
     }
     report(std::string(sh.name) + ", " + rname + ": every planned MoE binary bitwise " + ref + "'s", bad.empty(),
            bad.empty() ? " (" + std::to_string(forms.size()) + " binaries)" : " - differ:" + bad);
   }
   if (timing && !ref.empty()) {
-    const l0::Mem rb = d.up(routes(sh, 16, false, 3));
-    for (const Form& f : forms) {
-      const Weights& W = f.tp ? half : one;
-      Block ba(d, ref, f, sh, W, rb, xb), bb(d, dir, f, sh, W, rb, xb);
-      l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
-      for (uint32_t i = 0; i < kBlocks; ++i) {
-        ba.append(la, f, sh);
-        bb.append(lb, f, sh);
-      }
-      la.close();
-      lb.close();
+    // the A / B median of 3 rounds of 20 replays, in us a list entry
+    const auto ab = [&](l0::CmdList& la, l0::CmdList& lb, double& a, double& b) {
       for (int w = 0; w < 3; ++w) {
         time_list(d, la);
         time_list(d, lb);
@@ -307,8 +347,35 @@ int main(int argc, char** argv) {
       }
       std::sort(ra.begin(), ra.end());
       std::sort(rbt.begin(), rbt.end());
-      std::printf("  time %s: ref %.2f us, this build %.2f us a MoE block (x%.3f)\n", f.name.c_str(), ra[1], rbt[1],
-                  rbt[1] / ra[1]);
+      a = ra[1];
+      b = rbt[1];
+    };
+    for (bool same : {false, true}) {
+      const l0::Mem rb = d.up(routes(sh, 16, same, same ? 7 : 3));
+      for (const Form& f : forms) {
+        const Weights& W = f.tp ? half : one;
+        Block ba(d, ref, f, sh, W, rb, xb), bb(d, dir, f, sh, W, rb, xb);
+        l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
+        l0::CmdList da = l0::CmdList::regular(d.ctx), db = l0::CmdList::regular(d.ctx);
+        l0::CmdList pa = l0::CmdList::regular(d.ctx), pb = l0::CmdList::regular(d.ctx);
+        for (uint32_t i = 0; i < kBlocks; ++i) {
+          ba.append(la, f, sh);
+          bb.append(lb, f, sh);
+          ba.append(da, f, sh, true);
+          bb.append(db, f, sh, true);
+          ba.append(pa, f, sh, false, true);
+          bb.append(pb, f, sh, false, true);
+        }
+        for (l0::CmdList* l : {&la, &lb, &da, &db, &pa, &pb}) l->close();
+        double a, b, a_dn, b_dn, a_pl, b_pl;
+        ab(la, lb, a, b);   // also leaves each block's plan and h for its downs
+        ab(da, db, a_dn, b_dn);
+        ab(pa, pb, a_pl, b_pl);
+        std::printf("  time %s, %s: ref %.2f us, this build %.2f us a MoE block (x%.3f); down %.2f -> %.2f us (x%.3f); "
+                    "plan %.2f -> %.2f us (x%.3f)\n",
+                    f.name.c_str(), same ? "same experts" : "random routes", a, b, b / a, a_dn, b_dn, b_dn / a_dn, a_pl,
+                    b_pl, b_pl / a_pl);
+      }
     }
   }
   if (failures) {

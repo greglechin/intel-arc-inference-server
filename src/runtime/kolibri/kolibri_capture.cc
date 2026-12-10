@@ -12,7 +12,7 @@
 #include "runtime/control.h"
 #include "runtime/kolibri/kolibri_walk.h"
 
-// kolibri_capture.cc - one device's Kolibri-1 decode list (kolibri_capture.h has the walk in one
+// kolibri_capture.cc - Kolibri-1's decode list (kolibri_capture.h has the walk in one
 // table). Every binding site names the kernel it honours; argument orders are each __kernel's, in
 // src/kernels/kolibri/*.cl and the reused sources.
 namespace runtime::kolibri {
@@ -50,32 +50,27 @@ Scratch scratch_of(const B& b) {
 class Walk {
  public:
   Walk(l0::Context& ctx, const loader::KolDevicePart& part, const model::Kolibri1Desc& d, KolibriBuffers& b,
-       const StageLink* link, l0::Mem* tap, TapAt tap_at, const VerifyBind* v = nullptr)
-      : ctx_(ctx), part_(part), d_(d), b_(b), link_(link), tap_(tap), tap_at_(tap_at), v_(v),
+       l0::Mem* tap, TapAt tap_at, const VerifyBind* v = nullptr)
+      : ctx_(ctx), part_(part), d_(d), b_(b), tap_(tap), tap_at_(tap_at), v_(v),
         s_(v ? scratch_of(*v->vb) : scratch_of(b)), M_(v ? v->M : kM), step_{l0::CmdList::regular(ctx), 0, {}, {}, {}} {}
 
   CapturedStep run() {
     check();
-    const uint32_t dev = part_.device;
-    if (dev == 0) {
-      embed();
-      fold(nullptr, *s_.resid, *s_.sumsq_r, kk::fold_variant(M_));
-    }
-    if (link_ && dev == 1) handoff_in();
-    for (uint32_t l = part_.first; l < part_.end; ++l) {
+    embed();
+    fold(nullptr, *s_.resid, *s_.sumsq_r, kk::fold_variant(M_));
+    for (uint32_t l = 0; l < d_.layers; ++l) {
       layer_ = int(l);
       layer(l);
       if (tap_ && tap_at_ == TapAt::LayerOut) tap_row(l);
       if (v_ && v_->taps) drafter_taps(l);
     }
     layer_ = -1;
-    if (link_ && dev == 0) handoff_out();
-    if (dev + 1 == b_.placement.devices) head();
-    const size_t want = v_ ? verify_device_launches(d_, b_.placement, dev, M_) : device_launches(d_, b_.placement, dev);
-    require(step_.kernel_count == want, "device " + std::to_string(dev) + "'s " + (v_ ? "verify" : "decode") + " list at M " +
+    head();
+    const size_t want = v_ ? verify_list_launches(d_, M_) : decode_launches(d_);
+    require(step_.kernel_count == want, std::string("the ") + (v_ ? "verify" : "decode") + " list at M " +
                                             std::to_string(M_) + " has " + std::to_string(step_.kernel_count) +
                                             " launches, not the " + std::to_string(want) +
-                                            " runtime::kolibri::device_launches / verify_device_launches give");
+                                            " runtime::kolibri::decode_launches / verify_list_launches give");
     require(step_.kernels.size() == step_.kernel_count, "a Kernel was created but never launched");
     require(step_.labels.size() == step_.kernel_count, "a launch went unlabelled");
     step_.list.close();
@@ -88,19 +83,11 @@ class Walk {
     require(walk::kernels_shape(d_) && d_.vocab == kk::kVocab,
             "the descriptor is not Kolibri-1's shape (" + d_.name + "); the kernels bake it");
     require(&b_.desc == &d_ || b_.desc.layers == d_.layers, "the buffers were sized for another descriptor");
-    require(part_.device == b_.device, "the part is device " + std::to_string(part_.device) + ", the buffers device " +
-                                           std::to_string(b_.device));
-    require(part_.first == b_.placement.first(b_.device) && part_.end == b_.placement.end(b_.device) &&
-                part_.layers.size() == part_.end - part_.first,
-            "the loaded part's layers are not the placement's");
-    require(b_.placement.devices == 1 || link_ != nullptr, "two devices need the hand-off's binding");
-    require(b_.placement.devices == 2 || link_ == nullptr, "a hand-off on one device");
-    if (part_.device == 0) require(bool(part_.embed), "device 0 holds no embedding");
-    if (part_.device + 1 == b_.placement.devices)
-      require(part_.final_norm && part_.lm_head, "the last device holds no head");
-    if (loader::kol_device_has_sliding(d_, b_.placement, part_.device))
+    require(part_.layers.size() == d_.layers, "the loaded part's layers are not the descriptor's");
+    require(part_.embed && part_.final_norm && part_.lm_head, "the loaded part holds no embedding or no head");
+    if (loader::kol_has_sliding(d_))
       require(part_.rope && part_.rope->size() >= d_.rope_table_bytes(b_.max_len), "the RoPE table is shorter than max_len");
-    const PersistentSizes ps = persistent_sizes(d_, b_.placement, b_.device, b_.max_len);
+    const PersistentSizes ps = persistent_sizes(d_, b_.max_len);
     require(b_.full_k.size() == ps.full_k && b_.ring_k.size() == ps.ring_k, "the KV groups are not persistent_sizes'");
     const uint32_t rows = v_ ? kVerifyRows : kM;
     const ScratchSizes ss = scratch_sizes(d_, rows);
@@ -348,8 +335,7 @@ class Walk {
   }
 
   // Kolibri DSpark: after layer l's last kol_post_add (its output in resid), every row into the drafter's taps
-  // [row][tap][hidden] when l is a tap layer - one copy a row; device 0's land in the last device's buffer (peer access,
-  // the hand-off's), in its list BEFORE the barrier that signals device 1.
+  // [row][tap][hidden] when l is a tap layer - one copy a row.
   void drafter_taps(uint32_t l) {
     const std::vector<uint32_t>& tl = *v_->tap_layers;
     const auto it = std::find(tl.begin(), tl.end(), l);
@@ -359,35 +345,10 @@ class Walk {
       step_.list.copy(at(*v_->taps, (size_t(r) * tl.size() + t) * row), at(*s_.resid, size_t(r) * row), row);
   }
 
-  // --- the hand-off (as capture.cc handoff_out / handoff_in) -----------------------------------
-  // Kolibri DSpark: a verify list moves its M rows and their [kNormG][M] sums through the verify link (a landing for 8).
-  size_t resid_bytes() const { return size_t(M_) * d_.hidden * 2; }
-  size_t sumsq_bytes() const { return size_t(kk::kNormG) * M_ * 4; }
-  void check_link() const {
-    require(link_->land_resid && link_->land_sumsq && link_->resid_cap >= resid_bytes() &&
-                (v_ ? link_->sumsq_cap >= sumsq_bytes() : link_->sumsq_cap == sumsq_bytes()),
-            "the landing buffer does not hold " + std::to_string(resid_bytes()) + " B of the rows and " +
-                std::to_string(sumsq_bytes()) + " B of norm sums");
-    require(link_->event != nullptr, "the hand-off needs its cross-device event");
-  }
-  void handoff_out() {
-    check_link();
-    step_.list.copy(link_->land_resid, s_.resid->ptr(), resid_bytes());
-    step_.list.copy(link_->land_sumsq, s_.sumsq_r->ptr(), sumsq_bytes());
-    step_.list.barrier_signal(link_->event);
-  }
-  void handoff_in() {
-    check_link();
-    step_.list.wait_event(link_->event);
-    step_.list.copy(s_.resid->ptr(), link_->land_resid, resid_bytes());
-    step_.list.copy(s_.sumsq_r->ptr(), link_->land_sumsq, sumsq_bytes());
-  }
-
   l0::Context& ctx_;
   const loader::KolDevicePart& part_;
   const model::Kolibri1Desc& d_;
   KolibriBuffers& b_;
-  const StageLink* link_;
   l0::Mem* tap_;
   const TapAt tap_at_;
   const VerifyBind* v_;   // Kolibri DSpark: null for the decode list
@@ -401,14 +362,14 @@ class Walk {
 }  // namespace
 
 CapturedStep build(l0::Context& ctx, const loader::KolDevicePart& part, const model::Kolibri1Desc& d,
-                   KolibriBuffers& b, const StageLink* link, l0::Mem* tap, TapAt tap_at) {
-  return Walk(ctx, part, d, b, link, tap, tap_at).run();
+                   KolibriBuffers& b, l0::Mem* tap, TapAt tap_at) {
+  return Walk(ctx, part, d, b, tap, tap_at).run();
 }
 
 CapturedStep build_verify(l0::Context& ctx, const loader::KolDevicePart& part, const model::Kolibri1Desc& d,
-                          KolibriBuffers& b, const StageLink* link, const VerifyBind& v) {
+                          KolibriBuffers& b, const VerifyBind& v) {
   if (!v.vb) throw std::invalid_argument("runtime::kolibri::build_verify: no verify buffers");
-  return Walk(ctx, part, d, b, link, nullptr, TapAt::LayerOut, &v).run();
+  return Walk(ctx, part, d, b, nullptr, TapAt::LayerOut, &v).run();
 }
 
 }  // namespace runtime::kolibri

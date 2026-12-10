@@ -49,8 +49,12 @@
 //         each request's 32 greedy ids against the same rows alone (one run, prefill()'s pair) - identical, or the f32
 //         judge where they part (a part without its reference awaits it: 77);
 //   P-R3  isolation: a slot outside the call keeps its state and KV bytes.
-// argv: [1] the checkpoint; [2] "int8" - the prompt pass on l0-int8 (tp_slots_int8_test), else l0; or "dflash"; or "runs".
+// `far` (tp_slots_far_test): S1 on a 160-page pool, bf16 KV (327,680 positions: the last layers' K and V lie past
+// 4 GiB of each card's allocation, where save_kv copies plainly instead of by 2D copies) - --max-num-seqs 4's pool is
+// 645,120 positions.
+// argv: [1] the checkpoint; [2] "int8" - the prompt pass on l0-int8 (tp_slots_int8_test), else l0; or "dflash"; or "runs"; or "far".
 // Exits 77 (SKIP) with fewer than two GPUs or without peer access both ways.
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -455,6 +459,32 @@ int runs_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, runtime
   return spec_judge::exit_code(ok, "tp_slots_test runs");
 }
 
+// S1: slot 2's state and KV saved at the prompt's last position but one, restored into slot 0, decode slot 2's ids.
+void snapshot(TpEngine& e, const std::vector<uint32_t>& long_ids) {
+  const std::vector<uint32_t> head(long_ids.begin(), long_ids.end() - 1), last{long_ids.back()};
+  const uint32_t at = uint32_t(head.size());
+  for (uint32_t q = 0; q < e.slots(); ++q) {   // the earlier cases' pages back to the pool
+    e.select(q);
+    e.reset();
+  }
+  e.select(2);
+  e.reset();
+  e.prefill(head);
+  std::vector<uint8_t> state(e.state_bytes()), kvb(e.kv_bytes(at));
+  e.save_state(state.data());
+  e.save_kv(0, at, kvb.data());
+  e.prefill(last);
+  const std::vector<uint32_t> want = e.generate(16);
+  e.select(0);
+  e.reset();
+  e.load_kv(0, at, kvb.data());
+  e.load_state(state.data(), at);
+  e.prefill(last);
+  CHECK(e.generate(16) == want);
+  tables_equal(e, "the restore");
+  std::printf("S1 ok: slot 2's snapshot at %u restored into slot 0 decodes slot 2's ids\n", at);
+}
+
 int main(int argc, char** argv) {
   const std::string ckpt = argc > 1 ? argv[1] : "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ";
   const runtime::KvCache kv = runtime::default_kv_cache();
@@ -485,6 +515,20 @@ int main(int argc, char** argv) {
       else if (std::string(argv[i]) == "dflash") df = i + 1 < argc ? argv[i + 1] : "z-lab/Qwen3.8-27B-DFlash2";
     }
     return runs_mode(d0, d1, ckpt, kv, int8 ? runtime::PrefillBackend::L0Int8 : runtime::PrefillBackend::L0, df);
+  }
+  if (argc > 2 && std::string(argv[2]) == "far") {   // S1 on a pool whose last layers' K and V lie past 4 GiB a card
+    constexpr uint32_t kFarPages = 160;   // 327,680 positions x 16 layers x 1 KiB (bf16 half the heads) = 5 GiB
+    const model::TpCrossing c = runtime::kTpDefaultCrossing;
+    std::array<loader::LoadedModel, 2> cards{loader::load_tp(d0, ckpt, {0, c}, kCap, kHead, true),
+                                             loader::load_tp(d1, ckpt, {1, c}, kCap, kHead, true)};
+    for (uint32_t r = 0; r < 2; ++r)   // as b70-serve's pool: loaded at a request's length, then the pool's
+      loader::set_max_len(r == 0 ? d0 : d1, cards[r], kFarPages * runtime::kKvPage, kCap);
+    TpEngine e(d0, d1, std::move(cards), kFarPages * runtime::kKvPage, runtime::TpOptions{}, runtime::KvCache::Bf16,
+               nullptr, std::vector<uint32_t>(3, kCap), kFarPages);
+    std::printf("pool engine: %u slots, %u pages\n", e.slots(), e.kv_pool_pages());
+    snapshot(e, long_ids);
+    std::printf("tp_slots_test far OK\n");
+    return 0;
   }
   if (argc > 2 && std::string(argv[2]) == "dflash")
     return dflash_mode(d0, d1, ckpt, argc > 3 ? argv[3] : "z-lab/Qwen3.8-27B-DFlash2", prose, code);
@@ -700,31 +744,7 @@ int main(int argc, char** argv) {
   tables_equal(e, "the prompt passes");
   std::printf("P1 ok: a %zu-id prompt prefilled into slots 1 and 0 decodes as the one-sequence engine (%s)\n",
               long_ids.size(), runtime::prefill_backend_name(backend));
-  // S1
-  {
-    const std::vector<uint32_t> head(long_ids.begin(), long_ids.end() - 1), last{long_ids.back()};
-    const uint32_t at = uint32_t(head.size());
-    for (uint32_t q = 0; q < e.slots(); ++q) {   // the earlier cases' pages back to the pool
-      e.select(q);
-      e.reset();
-    }
-    e.select(2);
-    e.reset();
-    e.prefill(head);
-    std::vector<uint8_t> state(e.state_bytes()), kvb(e.kv_bytes(at));
-    e.save_state(state.data());
-    e.save_kv(0, at, kvb.data());
-    e.prefill(last);
-    const std::vector<uint32_t> want = e.generate(16);
-    e.select(0);
-    e.reset();
-    e.load_kv(0, at, kvb.data());
-    e.load_state(state.data(), at);
-    e.prefill(last);
-    CHECK(e.generate(16) == want);
-    tables_equal(e, "the restore");
-    std::printf("S1 ok: slot 2's snapshot at %u restored into slot 0 decodes slot 2's ids\n", at);
-  }
+  snapshot(e, long_ids);
   std::printf("tp_slots_test OK\n");
   return 0;
 }

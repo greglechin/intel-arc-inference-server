@@ -7,7 +7,7 @@
 
 The same arithmetic as `dflash_ref.Drafter` (`context_kv`, `forward_block`, the selector's `hidden_projection`),
 for B samples of A blocks each - the batched form of `dflash_accept.forward_blocks`: block a of a sample is the
-anchor row and `block_size - 1` mask rows at positions p_a .. p_a + 7 (non-causal, block size 8), and sees the
+anchor row and `block_size - 1` mask rows at positions p_a .. p_a + 7 (block size 8), and sees the
 context positions < p_a within the layer's window. The context plane is `hidden_norm(fc(taps))` of the target's
 taps at the sample's context positions (`kpos`, -1 = a padding row nobody sees).
 

@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(s.co, size_t(0));
   CHECK_EQ(s.logits, size_t(7) * V * 4);
   CHECK_EQ(s.tpart, size_t(7) * ((V + 4095) / 4096) * 16 * 2 * 4);
-  CHECK_EQ(s.part, size_t(20) * (2048 / 128) * 8 * 130 * 4);
+  CHECK_EQ(s.part, size_t(20) * (2048 / 64) * 8 * 130 * 4);
   CHECK_EQ(s.rope, size_t(ML + 8) * 128 * 4);
   CHECK_EQ(s.dctl, sizeof(rd::DFlashCtl));
   CHECK_EQ(s.out, sizeof(rd::DFlashDraftOut));

@@ -16,7 +16,8 @@
 //               their _DB twins (the register double buffer they replaced) on the same inputs: every output word
 // The builds' spill sizes are printed (spill 0 required of the new route, gather and combines and of the four direct
 // expert GEMMs; the plain gate||up, the _TBL ones and the _DB twins spill). `--time` adds each kernel's
-// time old against new at C 2048 (interleaved pairs after a warm-up round).
+// time old against new at C 2048 (interleaved pairs after a warm-up round). `--q4m` alone: the one-card expert GEMMs
+// at 4096 rows, Qwen4-35B-A3B's and Flash-Next's, against their _CVT0 builds (q4m below).
 // Needs a B70; exit 77 (SKIP) without a GPU.
 #include <algorithm>
 #include <chrono>
@@ -26,6 +27,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -42,6 +44,7 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
+#include "pf_moe_ref.h"
 
 namespace {
 namespace qk = kernels::qwen4exp;
@@ -372,6 +375,28 @@ void gather_gate_up(Dev& d, const Sorted& s, const l0::Mem& x, bool timing) {
                     [&](l0::CmdList& l) { l.launch(db.k, NG / wgn, ib); },
                     [&](l0::CmdList& l) { l.launch(n.k, NG / wgn, ib); });
       }
+      // the _AIX binary (one card only): every row from x through row_tok, no gather; the whole h bitwise the gathered form
+      if (!tp) {
+        K ix(d, vo + "_AIX", "pf_moe_q4gemm", 128);
+        if (tbl) ix.k.indirect_host();
+        l0::Mem hi = d.filled(size_t(R) * inter * 2, 0u);
+        const void* ia[7] = {s.items.ptr(), x.ptr(), W.w(tbl), W.shared.ptr(), hi.ptr(), s.row_tok.ptr(), d.sig()};
+        for (uint32_t i = 0; i < 7; ++i) ix.k.arg_ptr(i, ia[i]);
+        d.run([&](l0::CmdList& l) { l.launch(ix.k, NG / 256, ib); });
+        const std::vector<uint16_t> c = d.read<uint16_t>(hi, size_t(Rs + C) * inter);
+        size_t bad_ix = 0;
+        for (size_t r = 0; r < size_t(Rs) + C; ++r) bad_ix += std::memcmp(&a[r * inter], &c[r * inter], inter * 2) != 0;
+        std::printf("   %s_AIX: %zu of %u rows differ from %s; spill %u B\n", vo.c_str(), bad_ix, Rs + C, vo.c_str(), ix.spill());
+        CHECK_EQ(bad_ix, size_t(0));
+        if (timing) {
+          time_pair(d, (card + " gather + _SHX vs _AIX").c_str(),
+                    [&](l0::CmdList& l) {
+                      if (!tbl) l.launch(g_new.k, R);
+                      l.launch(n.k, NG / wgn, ib);
+                    },
+                    [&](l0::CmdList& l) { l.launch(ix.k, NG / 256, ib); });
+        }
+      }
       if (timing && !tbl) {
         const std::string what = card + " gather + gate||up";
         time_pair(d, what.c_str(),
@@ -391,6 +416,50 @@ void gather_gate_up(Dev& d, const Sorted& s, const l0::Mem& x, bool timing) {
   if (timing)
     time_pair(d, "gather C 2048 (all rows -> routed rows)", [&](l0::CmdList& l) { l.launch(g_old.k, R); },
               [&](l0::CmdList& l) { l.launch(g_new.k, R); });
+}
+
+// The _AIX gate||up at the wide chunk (4096 rows: the routes and x of the 2048 repeated), direct experts: the gathered
+// form's h on every row bitwise, and the gather + _SHX against it.
+void gate_up_wide(Dev& d, const std::vector<uint32_t>& routes, const std::vector<uint16_t>& xh) {
+  constexpr uint32_t C = 2 * kC;
+  const uint32_t T = tmax_of(C), R = T * kTm, ib = items_of(C), NG = 2 * qk::kInter, wgn = kernels::pf_moe::kQ4WgN;
+  std::vector<uint32_t> r2(routes);
+  r2.insert(r2.end(), routes.begin(), routes.end());
+  std::vector<uint16_t> x2(xh);
+  x2.insert(x2.end(), xh.begin(), xh.end());
+  const l0::Mem rt = d.up(r2), x = d.up(x2);
+  const Sorted s = sort(d, rt, C);
+  const Weights W(d, kD, NG, 200);
+  const std::string pv = qk::pf_moe_variant();
+  K g(d, pv, "q4_pf_gather_routed", qk::kPfGatherWg), gu(d, qk::pf_moe_gu_variant(false), "pf_moe_q4gemm", wgn / 2),
+      ix(d, kernels::pf_moe_q4gemm_variant(kD, NG, true, false) + "_AIX", "pf_moe_q4gemm", 128);
+  l0::Mem xg = d.filled(size_t(R) * kD * 2, 0u), ha = d.filled(size_t(R) * qk::kInter * 2, 0u),
+          hb = d.filled(size_t(R) * qk::kInter * 2, 0u);
+  g.k.arg_ptr(0, x.ptr());
+  g.k.arg_ptr(1, s.hdr.ptr());
+  g.k.arg_ptr(2, s.row_tok.ptr());
+  g.k.arg_ptr(3, xg.ptr());
+  const void* na[8] = {s.items.ptr(), xg.ptr(), W.w(false), W.shared.ptr(), ha.ptr(), x.ptr(), s.hdr.ptr(), d.sig()};
+  for (uint32_t i = 0; i < 8; ++i) gu.k.arg_ptr(i, na[i]);
+  const void* ia[7] = {s.items.ptr(), x.ptr(), W.w(false), W.shared.ptr(), hb.ptr(), s.row_tok.ptr(), d.sig()};
+  for (uint32_t i = 0; i < 7; ++i) ix.k.arg_ptr(i, ia[i]);
+  d.run([&](l0::CmdList& l) {
+    l.launch(g.k, R);
+    l.launch(gu.k, NG / wgn, ib);
+  });
+  d.run([&](l0::CmdList& l) { l.launch(ix.k, NG / 256, ib); });
+  const uint32_t Rs = s.h[qk::pf_hdr::kSharedRow], inter = qk::kInter;
+  const std::vector<uint16_t> a = d.read<uint16_t>(ha, size_t(Rs + C) * inter), b = d.read<uint16_t>(hb, size_t(Rs + C) * inter);
+  size_t bad = 0;
+  for (size_t r = 0; r < size_t(Rs) + C; ++r) bad += std::memcmp(&a[r * inter], &b[r * inter], inter * 2) != 0;
+  std::printf("   _AIX at C %u: %zu of %u rows differ from the gathered form\n", C, bad, Rs + C);
+  CHECK_EQ(bad, size_t(0));
+  time_pair(d, "one card C 4096 gather + _SHX vs _AIX",
+            [&](l0::CmdList& l) {
+              l.launch(g.k, R);
+              l.launch(gu.k, NG / wgn, ib);
+            },
+            [&](l0::CmdList& l) { l.launch(ix.k, NG / 256, ib); });
 }
 
 // ---- 3. the combines ---------------------------------------------------------------------------------------------
@@ -492,6 +561,154 @@ void downs(Dev& d, const Sorted& s, bool timing) {
     }
   }
 }
+// ---- --q4m ------------------------------------------------------------------------------------------------------
+// The one-card expert GEMMs at a 4096-row chunk, Qwen4-35B-A3B's (hidden 2048, inter 512, 256 experts top 8) and
+// Flash-Next's (2560, 640, 512 top 10), each with its shared expert: the bound gate||up (_AIX) and down against their
+// _CVT0 builds (pf_moe_q4gemm.cl Q4_CVT 0, the int4 conversion they replaced) on the same random int4 blocks and bf16
+// rows - every output word, and the time (A then B, twice), TFLOP/s over the useful rows. Routes: random top-k, then
+// even (token t's slot j to expert (k t + j) mod E: Qwen4-35B-A3B's 128 rows an expert, no padded row); the host sort's
+// 64-row items.
+void q4m(Dev& d, const moe_ref::Shape& sh, uint32_t gu_wg, bool even) {
+  constexpr uint32_t C = 4096;
+  const uint32_t E = sh.experts, TK = sh.top_k, D = sh.hidden, I = sh.inter, NG = 2 * I;
+  std::mt19937 rng(C);
+  std::vector<uint32_t> ids(E), routes(size_t(C) * moe_ref::kWords, 0);
+  std::iota(ids.begin(), ids.end(), 0u);
+  for (uint32_t t = 0; t < C; ++t) {
+    if (!even) std::shuffle(ids.begin(), ids.end(), rng);
+    for (uint32_t j = 0; j < TK; ++j)
+      routes[size_t(t) * moe_ref::kWords + moe_ref::kIds + j] = even ? (TK * t + j) % E : ids[j];
+  }
+  const pf_moe_ref::Sorted st = pf_moe_ref::sort(routes.data(), C, sh);
+  const std::vector<uint32_t> it = pf_moe_ref::items(st, sh, C, kMi);
+  uint32_t computed = 0, half = 0;
+  for (size_t j = 0; j < it.size(); j += 4) {
+    computed += it[j + 2];
+    half += it[j + 2] == 32;
+  }
+  const double useful = double(C) * (TK + 1);
+  std::printf("hidden %u, inter %u, %u experts top %u, C %u, %s routes: %.0f useful rows, %u computed, %zu items (%u "
+              "of 32 rows)\n", D, I, E, TK, C, even ? "even" : "random", useful, computed, it.size() / 4, half);
+  const uint32_t rows = st.rows_used(), n_it = uint32_t(it.size() / 4);
+  const l0::Mem items = d.up(it), row_tok = d.up(st.row_tok);
+  const l0::Mem x = d.up(random_bf16(size_t(C) * D, -1.0f, 1.0f, 43)), h = d.up(random_bf16(size_t(rows) * I, -1.0f, 1.0f, 44));
+  const l0::Mem wgu = d.up(random_blocks(sh.gate_up_words() * (E + 1), 4097)),
+                wdn = d.up(random_blocks(sh.down_words() * (E + 1), 4098));
+  l0::Mem oa = d.filled(size_t(rows) * D * 2, 0u), ob = d.filled(size_t(rows) * D * 2, 0u);
+  for (const bool gu : {true, false}) {
+    const std::string v = gu ? kernels::pf_moe_q4gemm_variant(D, NG, true) + "_AIX" : kernels::pf_moe_q4gemm_variant(I, D, false);
+    const uint32_t wg = gu ? gu_wg : 128, gx = gu ? NG / (2 * gu_wg) : D / 256, K_ = gu ? D : I, N_ = gu ? NG : D;
+    K a(d, v + "_CVT0", "pf_moe_q4gemm", wg), b(d, v, "pf_moe_q4gemm", wg);
+    for (K* k : {&a, &b}) {
+      const l0::Mem& out = k == &a ? oa : ob;
+      if (gu) {
+        const void* arg[] = {items.ptr(), x.ptr(), wgu.ptr(), wgu.as<uint32_t>() + E * sh.gate_up_words(), out.ptr(),
+                             row_tok.ptr(), d.sig()};
+        for (uint32_t i = 0; i < std::size(arg); ++i) k->k.arg_ptr(i, arg[i]);
+      } else {
+        const void* arg[] = {items.ptr(), h.ptr(), wdn.ptr(), wdn.as<uint32_t>() + E * sh.down_words(), out.ptr()};
+        for (uint32_t i = 0; i < std::size(arg); ++i) k->k.arg_ptr(i, arg[i]);
+      }
+    }
+    d.run([&](l0::CmdList& l) { l.launch(a.k, gx, n_it); });
+    d.run([&](l0::CmdList& l) { l.launch(b.k, gx, n_it); });
+    const size_t n = size_t(rows) * (gu ? I : D);
+    const std::vector<uint16_t> va = d.read<uint16_t>(oa, n), vb = d.read<uint16_t>(ob, n);
+    size_t bad = 0;
+    for (size_t i = 0; i < n; ++i) bad += va[i] != vb[i];
+    double ta = 0, tb = 0;
+    for (int r = 0; r < 2; ++r) {
+      ta += d.time([&](l0::CmdList& l) { l.launch(a.k, gx, n_it); }) / 2;
+      tb += d.time([&](l0::CmdList& l) { l.launch(b.k, gx, n_it); }) / 2;
+    }
+    const auto tf = [&](double us) { return useful * K_ * N_ * 2 / (us * 1e-6) / 1e12; };
+    std::printf("  %-40s %7.1f us (%5.1f TFLOP/s) against _CVT0 %7.1f us (%5.1f): x%.3f; %zu of %zu words differ; "
+                "spill %u B\n", v.c_str(), tb, tf(tb), ta, tf(ta), tb / ta, bad, n, b.spill());
+    CHECK_EQ(bad, size_t(0));
+  }
+}
+
+// ---- --q4m-w4a8 -------------------------------------------------------------------------------------------------
+// The two passes' gate||up through the expert tier's table row (the walk's binaries), random top-k routes, at C rows:
+// l0-int8's (pf_quant_g64, pf_moe_gather_i8g, the _SHX binary over the shared expert's items, pf_moe_w4a8 over the
+// routed ones) against l0's (from kQ4AixMinRows rows the _AIX binary, below q4_pf_gather_routed + the _SHX binary) -
+// the time of each launch sequence (interleaved pairs after a warm-up round).
+void w4a8_vs_bf16(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool tp) {
+  if (tp) sh.inter = qk::tp_inter(qs);
+  const uint32_t E = sh.experts, TK = sh.top_k, D = sh.hidden, NG = 2 * sh.inter, G = D / 64;
+  const uint32_t wgn = tp ? qk::kTpPfGuWgN : kernels::pf_moe::kQ4WgN;
+  const std::string gu = tp ? qk::tp_pf_moe_gu_variant(true, qs) : qk::pf_moe_gu_variant(true, qs);
+  std::mt19937 rng(C);
+  std::vector<uint32_t> ids(E), routes(size_t(C) * moe_ref::kWords, 0);
+  std::iota(ids.begin(), ids.end(), 0u);
+  for (uint32_t t = 0; t < C; ++t) {
+    std::shuffle(ids.begin(), ids.end(), rng);
+    for (uint32_t j = 0; j < TK; ++j) routes[size_t(t) * moe_ref::kWords + moe_ref::kIds + j] = ids[j];
+  }
+  const pf_moe_ref::Sorted st = pf_moe_ref::sort(routes.data(), C, sh);
+  const std::vector<uint32_t> it = pf_moe_ref::items(st, sh, C, kMi);
+  const uint32_t n_it = uint32_t(it.size() / 4), T = pf_moe_ref::tmax(sh, C);
+  const l0::Mem items = d.up(it), row_tok = d.up(st.row_tok), hdr = d.up(st.hdr);
+  const l0::Mem x = d.up(random_bf16(size_t(C) * D, -1.0f, 1.0f, 43));
+  const l0::Mem wgu = d.up(random_blocks(sh.gate_up_words() * (E + 1), 4097));
+  std::vector<uint64_t> row(E);
+  for (uint32_t e = 0; e < E; ++e)
+    row[e] = reinterpret_cast<uint64_t>(wgu.as<uint32_t>() + size_t(e) * sh.gate_up_words());
+  const l0::Mem table = d.up(row);
+  const void* w_sh = wgu.as<uint32_t>() + size_t(E) * sh.gate_up_words();
+  l0::Mem xq = d.filled(size_t(C) * (D + G * 4), 0u), xg = d.filled(size_t(T) * kTm * D * 2, 0u),
+          xg8 = d.filled(size_t(T) * kTm * (D + G * 4), 0u), h = d.filled(size_t(T) * kTm * sh.inter * 2, 0u);
+  void* xs = xq.as<uint8_t>() + size_t(C) * D;
+  void* xsg = xg8.as<uint8_t>() + size_t(T) * kTm * D;
+  const std::string wv = kernels::pf_moe_w4a8_variant(D, NG) + "_TBL";
+  K quant(d, wv, "pf_quant_g64", 16 * (G > 32 ? G / 2 : G)), gat8(d, wv, "pf_moe_gather_i8g", 64),
+      w4a8(d, wv, "pf_moe_w4a8", wgn), shx(d, gu, "pf_moe_q4gemm", wgn / 2), shx_all(d, gu, "pf_moe_q4gemm", wgn / 2),
+      gat(d, qk::pf_moe_variant(qs), "q4_pf_gather_routed", 64),
+      aix(d, qk::pf_moe_gu_aix_variant(true, qs), "pf_moe_q4gemm", qk::pf_moe_gu_aix_cols(qs) / 2);
+  const auto args = [](K& k, std::initializer_list<const void*> a) {
+    uint32_t i = 0;
+    for (const void* p : a) k.k.arg_ptr(i++, p);
+  };
+  args(quant, {x.ptr(), xq.ptr(), xs});
+  quant.k.arg(3, C);
+  args(gat8, {xq.ptr(), xs, hdr.ptr(), row_tok.ptr(), xg8.ptr(), xsg});
+  args(w4a8, {items.ptr(), xg8.ptr(), xsg, table.ptr(), nullptr, h.ptr()});
+  args(shx, {items.ptr(), xg.ptr(), nullptr, w_sh, h.ptr(), x.ptr(), hdr.ptr(), d.sig()});
+  args(shx_all, {items.ptr(), xg.ptr(), table.ptr(), w_sh, h.ptr(), x.ptr(), hdr.ptr(), d.sig()});
+  args(gat, {x.ptr(), hdr.ptr(), row_tok.ptr(), xg.ptr()});
+  args(aix, {items.ptr(), x.ptr(), table.ptr(), w_sh, h.ptr(), row_tok.ptr(), d.sig()});
+  shx.k.indirect_host();
+  shx_all.k.indirect_host();
+  w4a8.k.indirect_host();
+  aix.k.indirect_host();
+  const bool use_aix = !tp && qk::pf_moe_gu_aix(qs) && C >= kernels::pf_moe::kQ4AixMinRows;
+  const auto int8 = [&](l0::CmdList& l) {
+    l.launch(quant.k, C);
+    l.launch(gat8.k, T * kTm);
+    l.launch(shx.k, NG / wgn, n_it);
+    l.launch(w4a8.k, NG / wgn, n_it);
+  };
+  const auto bf16 = [&](l0::CmdList& l) {
+    if (use_aix) {
+      l.launch(aix.k, NG / qk::pf_moe_gu_aix_cols(qs), n_it);
+    } else {
+      l.launch(gat.k, T * kTm);
+      l.launch(shx_all.k, NG / wgn, n_it);
+    }
+  };
+  const auto each = [&](const char* what, const std::function<void(l0::CmdList&)>& f) {
+    std::printf("    %-26s %8.1f us\n", what, d.time(f));
+  };
+  std::printf("%s%s C %u (%u items): the int8 pass's gate||up against the bf16 pass's (%s)\n", qs.name,
+              tp ? " tp card" : "", C, n_it,
+              use_aix ? "_AIX" : "gather + _SHX");
+  time_pair(d, "gate||up: l0-int8 (old) against l0 (new)", int8, bf16);
+  each("pf_quant_g64", [&](l0::CmdList& l) { l.launch(quant.k, C); });
+  each("pf_moe_gather_i8g", [&](l0::CmdList& l) { l.launch(gat8.k, T * kTm); });
+  each("_SHX shared only", [&](l0::CmdList& l) { l.launch(shx.k, NG / wgn, n_it); });
+  each("pf_moe_w4a8 routed", [&](l0::CmdList& l) { l.launch(w4a8.k, NG / wgn, n_it); });
+  std::printf("    pf_moe_w4a8 spill %u B\n", w4a8.spill());
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -501,10 +718,27 @@ int main(int argc, char** argv) {
     return 77;
   }
   Dev d;
+  if (argc > 1 && std::string(argv[1]) == "--q4m") {
+    for (const bool even : {false, true}) {
+      q4m(d, moe_ref::e256_shape(), kernels::pf_moe::kQ4AixWgN / 2, even);
+      q4m(d, {kE, kK, kD, qk::kInter, kRn}, kernels::pf_moe::kQ4WgN / 2, even);
+    }
+    std::printf("qwen4exp_pf_glue_test --q4m OK\n");
+    return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--q4m-w4a8") {
+    for (const bool tp : {false, true})
+      for (const uint32_t C : {4096u, 2048u, 1024u, 512u}) {
+        w4a8_vs_bf16(d, moe_ref::e256_shape(), qk::kQwen4Moe, C, tp);
+        w4a8_vs_bf16(d, {kE, kK, kD, qk::kInter, kRn}, qk::kFlashNext, C, tp);
+      }
+    return 0;
+  }
   const std::vector<uint32_t> routes = route(d, timing);
   const l0::Mem rt = d.up(routes), x = d.up(random_bf16(size_t(kC) * kD, -0.5f, 0.5f, 600));
   const Sorted s = sort(d, rt, kC);
   gather_gate_up(d, s, x, timing);
+  if (timing) gate_up_wide(d, routes, d.read<uint16_t>(x, size_t(kC) * kD));
   combines(d, rt, s, timing);
   downs(d, s, timing);
   std::printf("qwen4exp_pf_glue_test OK\n");

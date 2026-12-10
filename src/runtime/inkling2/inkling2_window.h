@@ -32,9 +32,8 @@ struct DepthCost {
   uint32_t depth;
   WindowCost cost;
 };
-// One card from 32k on (bf16 cache, card 1) and pp (both cards, int8 cache): b70-decode --profile, 2026-11-26, the
-// drafter's full layer on DPAS at 128 spans. The plain step: one card 16.9 / 22.2 ms at 32k / 128k; pp 19.3 / 21.3 /
-// 39.2 / 61.2 ms at 32k / 128k / 512k / 1,000,000.
+// One card from 32k on (bf16 cache, card 1): b70-decode --profile, 2026-11-26, the drafter's full layer on DPAS at 128
+// spans. The plain step: 16.9 / 22.2 ms at 32k / 128k.
 inline constexpr std::array<DepthCost, 3> kOneCardCosts{{
     {4096, kOneCardCost},
     {32768, {{1.000, 1.106, 1.337, 1.457, 1.598, 1.712, 1.815, 1.945}, 0.300}},
@@ -49,15 +48,7 @@ inline constexpr std::array<DepthCost, 3> kOneCardDflashCosts{{
     {32768, {{1.000, 1.151, 1.429, 1.524, 1.639, 1.776, 1.851, 1.954}, 0.127}},
     {131072, {{1.000, 1.138, 1.488, 1.553, 1.645, 1.745, 1.821, 1.881}, 0.092}},
 }};
-// ... under pp (the drafter on card 1; plain 11.68 / 13.54 / 18.77 / 43.46 ms at 4k / 32k / 128k / 512k, the
-// pass 1.72-1.82 ms) and tp (whole on both cards but its head's rows; plain 9.99 / 10.82 / 13.90 ms, the pass 2.10-2.13 ms),
-// both cards, the same run.
-inline constexpr std::array<DepthCost, 4> kPpDflashCosts{{
-    {4096, {{1.000, 1.176, 1.370, 1.485, 1.628, 1.770, 1.874, 1.959}, 0.147}},
-    {32768, {{1.000, 1.149, 1.426, 1.518, 1.640, 1.772, 1.840, 1.939}, 0.129}},
-    {131072, {{1.000, 1.119, 1.489, 1.570, 1.647, 1.734, 1.800, 1.859}, 0.093}},
-    {524288, {{1.000, 1.043, 1.507, 1.527, 1.544, 1.589, 1.595, 1.629}, 0.042}},
-}};
+// ... under tp (whole on both cards but its head's rows; plain 9.99 / 10.82 / 13.90 ms, the pass 2.10-2.13 ms).
 inline constexpr WindowCost kTpDflashCost{{1.000, 1.097, 1.246, 1.363, 1.477, 1.586, 1.663, 1.778}, 0.213};
 inline constexpr std::array<DepthCost, 3> kTpDflashCosts{{
     {4096, kTpDflashCost},
@@ -67,12 +58,6 @@ inline constexpr std::array<DepthCost, 3> kTpDflashCosts{{
 inline constexpr std::array<DepthCost, 2> kTpCosts{{
     {4096, kTpCost},
     {32768, {{1.000, 1.095, 1.244, 1.368, 1.521, 1.608, 1.750, 1.953}, 0.357}},
-}};
-inline constexpr std::array<DepthCost, 4> kPpCosts{{
-    {32768, {{1.000, 1.107, 1.277, 1.418, 1.492, 1.578, 1.766, 1.805}, 0.345}},
-    {131072, {{1.000, 1.120, 1.410, 1.495, 1.599, 1.698, 1.774, 1.894}, 0.425}},
-    {524288, {{1.000, 1.121, 1.509, 1.569, 1.629, 1.697, 1.750, 1.817}, 0.592}},
-    {1000000, {{1.000, 1.118, 1.555, 1.596, 1.650, 1.680, 1.720, 1.759}, 0.658}},
 }};
 
 // The table's costs at `pos`: linear between the two depths around it, the nearest end's outside them.

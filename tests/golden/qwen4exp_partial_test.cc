@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
     return 77;
   }
   const model::Qwen4ExpDesc pre = loader::qwen4exp_checkpoint_desc(snap, o.layers);
-  const std::array<size_t, runtime::kPpDevices> caps = {size_t(32530000000ull), size_t(32530000000ull)};
+  const std::array<size_t, model::kQ4TpCards> caps = {size_t(32530000000ull), size_t(32530000000ull)};
   if (!rq::fits(rq::plan(pre, model::Q4Placement::one(pre), o.max_len, o.int8_head, false, true), caps, size_t(1.5e9))) {
     std::printf("SKIP: %u layers do not fit one card at max_len %u\n", o.layers, o.max_len);
     return 77;
@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
     const int32_t* gtok = cut.i32("tokens", kGen);
     uint32_t det = 0, det_ok = 0, ties = 0, tie_ok = 0;
     for (uint32_t j = 0; j < kGen; ++j) {
-      const uint32_t row = T - 1 + j, got = eng.control(0).cur_token[0];
+      const uint32_t row = T - 1 + j, got = eng.control().cur_token[0];
       const golden::GoldenDecision dec = golden::golden_decision(glog + size_t(row - lrow0) * d.vocab, d.vocab, d.vocab_used);
       if (dec.determined()) {
         ++det;

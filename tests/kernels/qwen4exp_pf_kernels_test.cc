@@ -25,14 +25,17 @@
 //      2048) and (2000, 2048) (its 51 dense rows); q4_pf_sparse_attn against sparse_attn_fp64 (cosine >= 0.99999)
 //      at chunk starts 2048 (rows 3..), 4096, 30000, 131072 and a 300-row tail; replay
 //      bitwise; pf_attn_gate over the sparse O within 1 bf16 ulp of rne(rne(o) x sigmoid(gate)).
+// --bench-hc (alone, timing only): the gated residual's GEMMs at a 4096-row chunk (bench_hc).
 // (gdn_chunk_q4 against decode's gdn_step + prep_gated_head_M1_SIG lives in tests/runtime/qwen4exp_prefill_test.cc's
 // `gdn` mode: it needs the runtime's gdn_chunk_q4.)
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -722,10 +725,419 @@ void attention(Dev& dv) {
               worst_dense, worst_sparse, gate_ulps);
 }
 
+// ---- --bench-hc --------------------------------------------------------------------------------------------------
+// The prompt pass's gated-residual GEMMs at a 4096-row chunk (q4m and Flash-Next widths): the HC down||inject
+// (pf_gemm_T0_R, K 4 x hidden, the 512-column slab) whole against K split over S work-group layers (and the 256 down
+// columns alone), and the up-mix (pf_gemm_T0_HCFIN_R, K 2 x low hi||lo, against the hi slab alone); the up linear's
+// k loop with fp32 out in bf16 against int8 (pf_gemm_i8: whole-K scales, and the per-group form pf_gemm_i8_G[N]) -
+// R launches a round, 3 warm-up rounds, the median of 5 in us a launch. 2026-12-07, card 0: the split down lost at
+// every S (q4m 244 -> 259 / 289 / 352 us, Flash-Next 298 -> 321 / 361 / 416: the GEMM computes the slab's zero
+// columns, N 256 alone takes the 512 slab's time on half the work-groups); the per-group int8 up linear 451 -> 396 us
+// (q4m, 549 -> 493 Flash-Next) against the bf16 hi slab alone 338 (384). The down at 128 rows a work-group: q4m's
+// 256 columns 185 us, with the inject columns as the tail atom (pf_gemm_T0_R_M128_T2) 192, bitwise the slab's;
+// Flash-Next's whole slab 320 against 298.
+double bench_us(Dev& dv, uint32_t R, const std::function<void()>& one) {
+  for (int w = 0; w < 3; ++w) {
+    for (uint32_t r = 0; r < R; ++r) one();
+    dv.cx.wait();
+  }
+  std::vector<double> t;
+  for (int round = 0; round < 5; ++round) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t r = 0; r < R; ++r) one();
+    dv.cx.wait();
+    t.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / R * 1e6);
+  }
+  std::sort(t.begin(), t.end());
+  return t[t.size() / 2];
+}
+
+// int8 HC weights in the loader's form: int8 tiles {K, N} then fp16 scales [K / 32][N] (values for timing only)
+std::vector<uint8_t> hc_i8_blob(uint32_t K, uint32_t N, uint64_t seed) {
+  std::vector<uint8_t> b(size_t(K) * N + size_t(K / 32) * N * 2);
+  Rng r(seed);
+  for (size_t i = 0; i < size_t(K) * N; ++i) b[i] = uint8_t(r.u32());
+  uint16_t* sc = reinterpret_cast<uint16_t*>(b.data() + size_t(K) * N);
+  for (size_t i = 0; i < size_t(K / 32) * N; ++i) sc[i] = common::f32_to_f16(r.uni(0.001f, 0.003f));
+  return b;
+}
+
+// One gated residual of the prompt pass at a 4096-row chunk, launch by launch as qwen4exp_prefill.cc's hc() binds them
+// (the combine in its three folds: the MoE block's sorted rows _Y_MOE, a mixer's bf16 output _Y, fp32 slices _S1):
+// microseconds a launch and what it moves (GB/s against the card's 638) or computes (TFLOP/s, the DPAS GEMMs).
+void bench_hc_launches(Dev& dv) {
+  constexpr uint32_t M = 4096, R = 20, LD = kq::kPfHcDownLd;
+  dv.set_ctl(0, M);
+  for (const kq::Q4Shapes* sh : {&kq::kQwen4Moe, &kq::kFlashNext}) {
+    const uint32_t D = sh->hidden, HN = sh->hc_n(), LOW = sh->hc_low, DN = kq::hc_down_rows(*sh), K2 = 2 * LOW,
+                   TK = sh->top_k;
+    l0::Mem Hm = dv.up(rbf16(size_t(M) * HN, -2.f, 2.f, 910)), xn = dv.zeros(size_t(M) * HN * 2);
+    l0::Mem y = dv.up(rbf16(size_t(M) * (TK + 1) * D, -1.f, 1.f, 911)), yf = dv.up(rf32(size_t(M) * D, -1.f, 1.f, 912));
+    l0::Mem inj = dv.up(std::vector<float>(size_t(M) * 4, 0.75f)), nw = dv.up(rbv(HN, 0.5f, 1.5f, 913));
+    std::vector<uint32_t> route(size_t(M) * 32, 0), pair(size_t(M) * TK), hdr(kq::pf_hdr::words(), 0);
+    Rng rr(914);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t k = 0; k < TK; ++k) {
+        float wv = 0.1f;
+        std::memcpy(&route[size_t(m) * 32 + 16 + k], &wv, 4);
+        pair[size_t(m) * TK + k] = rr.u32() % (M * TK);   // the sorted rows: a token's TK rows scattered
+      }
+      float ws = 0.5f;
+      std::memcpy(&route[size_t(m) * 32 + 26], &ws, 4);
+    }
+    hdr[kq::pf_hdr::kSharedRow] = M * TK;
+    l0::Mem droute = dv.up(route), dpair = dv.up(pair), dhdr = dv.up(hdr);
+    l0::Mem wdn = dv.up(hc_i8_blob(HN, DN, 915)), wup = dv.up(hc_i8_blob(LOW, HN, 916));
+    l0::Mem slab = dv.zeros(size_t(HN) * LD * 2), dnf = dv.zeros(size_t(M) * LD * 4), h = dv.zeros(size_t(M) * K2 * 2);
+    l0::Mem uslab = dv.zeros(size_t(K2) * HN * 2), xo = dv.zeros(size_t(M) * D * 2), injo = dv.zeros(size_t(M) * 16);
+    l0::Mem sig = dv.up(std::vector<uint16_t>(65536, 0x3F00));
+    const double hb = double(M) * HN * 2;   // one pass over H (or xn)
+    struct Row { std::string what; double us, bytes, flop; };
+    std::vector<Row> rows;
+    const auto comb = [&](kq::HcSrc src, const void* s, const char* tag, double src_bytes) {
+      const std::string v = kq::pf_hc_combine_norm_variant(src, true, M, *sh);
+      rows.push_back({std::string("combine_norm ") + tag, bench_us(dv, R, [&] {
+        dv.cx.launch(dv.kc(v, "q4_hc_combine_norm"), 4, M, 1,
+                     {PtrArg(dv.ctrl.ptr()), PtrArg(Hm.ptr()), PtrArg(s), PtrArg(inj.ptr()), PtrArg(nw.ptr()),
+                      PtrArg(xn.ptr())});
+      }), 3 * hb + src_bytes, 0});
+    };
+    rows.push_back({"combine_norm _Y_MOE", bench_us(dv, R, [&] {
+      dv.cx.launch(dv.kc(kq::pf_hc_combine_norm_variant(kq::HcSrc::Y, true, M, *sh) + "_MOE", "q4_hc_combine_norm"), 1, M, 1,
+                   {PtrArg(dv.ctrl.ptr()), PtrArg(Hm.ptr()), PtrArg(y.ptr()), PtrArg(inj.ptr()), PtrArg(nw.ptr()),
+                    PtrArg(xn.ptr()), PtrArg(droute.ptr()), PtrArg(dhdr.ptr()), PtrArg(dpair.ptr())});
+    }), 3 * hb + double(M) * (TK + 1) * D * 2 + double(M) * (128 + 4 * TK), 0});
+    comb(kq::HcSrc::Y, y.ptr(), "_Y", double(M) * D * 2);
+    comb(kq::HcSrc::Slices, yf.ptr(), "_S1", double(M) * D * 4);
+    const std::string dslab = kq::pf_hc_slab_variant(*sh);
+    rows.push_back({"down slab q4_hc_slab_i8", bench_us(dv, R, [&] {
+      dv.cx.launch(dv.kc(dslab, "q4_hc_slab_i8"), LD / 16, HN / 8, 1,
+                   {PtrArg(wdn.ptr()), PtrArg(slab.ptr()), arg_val(0u), arg_val(LD)});
+    }), double(HN) * DN * 1.0625 + double(HN) * LD * 2, 0});
+    const uint64_t z = 0;
+    if (kq::pf_hc_down_tail(*sh)) {   // the 256 down columns + the inject columns as the tail atom (hc()'s form)
+      rows.push_back({"down GEMM " + kernels::pf_gemm_tail_variant() + " (N 256 + 16)", bench_us(dv, R, [&] {
+        dv.cx.launch(dv.kc(kernels::pf_gemm_tail_variant(), "pf_gemm"), M / kernels::kPfGemmTailM, LOW / 256, 1,
+                     {PtrArg(xn.ptr()), PtrArg(slab.ptr()), PtrArg(dnf.ptr()), arg_val(M), arg_val(HN), arg_val(LOW),
+                      arg_val(HN), arg_val(LD), arg_val(LD), arg_val(z), arg_val(z), arg_val(z)});
+      }), hb + double(HN) * (LOW + 16) * 2 + double(M) * (LOW + 16) * 4, 2.0 * M * HN * (LOW + 16)});
+    } else {
+      const runtime::prefill::GemmBatch gb{M, HN, LD, 1, HN, LD, LD, 0, 0, 0};
+      rows.push_back({"down GEMM pf_gemm_T0_R (N 512)", bench_us(dv, R, [&] {
+        runtime::prefill::gemm_l0(dv.cx, dv.kc, gb, xn.as<uint16_t>(), slab.as<uint16_t>(), dnf.as<float>(), false, true);
+      }), hb + double(HN) * LD * 2 + double(M) * LD * 4, 2.0 * M * HN * LD});
+    }
+    const std::string ug = kq::pf_hc_up_gemm_variant(M, *sh);
+    rows.push_back({"up act q4_hc_up_act", bench_us(dv, R, [&] {
+      dv.cx.launch(dv.kc(ug, "q4_hc_up_act"), M, 1, 1,
+                   {PtrArg(dv.ctrl.ptr()), PtrArg(dnf.ptr()), PtrArg(h.ptr()), PtrArg(injo.ptr())});
+    }), double(M) * (LOW + 4) * 4 + double(M) * K2 * 2 + double(M) * 16, 0});
+    rows.push_back({"up slab q4_hc_up_slab_i8", bench_us(dv, R, [&] {
+      dv.cx.launch(dv.kc(ug, "q4_hc_up_slab_i8"), HN / 16, K2 / 8, 1,
+                   {PtrArg(wup.ptr()), PtrArg(uslab.ptr()), arg_val(0u), arg_val(HN)});
+    }), double(LOW) * HN * 1.0625 * 2 + double(K2) * HN * 2, 0});
+    const std::string fin = kq::pf_hcfin_variant(true, *sh);
+    rows.push_back({"up GEMM + fin " + fin, bench_us(dv, R, [&] {
+      dv.cx.launch(dv.kc(fin, "pf_gemm"), M / kernels::kPfGemmHcFinM, HN / runtime::prefill::kPfGemmTile, 1,
+                   {PtrArg(h.ptr()), PtrArg(uslab.ptr()), PtrArg(xo.ptr()), arg_val(M), arg_val(K2), arg_val(HN),
+                    arg_val(K2), arg_val(HN), arg_val(D), arg_val(z), arg_val(z), arg_val(z), PtrArg(xn.ptr()),
+                    PtrArg(sig.ptr())});
+    }), double(M) * K2 * 2 + double(K2) * HN * 2 + hb + double(M) * D * 2, 2.0 * M * K2 * HN});
+    std::printf("bench-hc launches (%s, %u rows, hidden %u, K %u, down N %u in %u, up K %u):\n", sh->name, M, D, HN, DN, LD, K2);
+    for (const Row& r : rows)
+      std::printf("  %-44s %8.1f us  %7.1f MB  %6.1f GB/s (%4.1f %%)%s\n", r.what.c_str(), r.us, r.bytes / 1e6,
+                  r.bytes / r.us / 1e3, 100.0 * r.bytes / r.us / 1e3 / 638.0,
+                  r.flop ? (" " + std::to_string(r.flop / r.us / 1e6).substr(0, 5) + " TFLOP/s").c_str() : "");
+  }
+}
+
+// The fused forms against hc()'s launches at a 4096-row chunk:
+//   resident: the down and up GEMMs over bf16 slabs made at load (16 per buffer set, rotated: each read cold, as the
+//     walk's 80 blocks are) against the slab kernels' launches each step and the GEMMs over the fresh slabs;
+//   norm on load: the combine writing the rows' rstd (_RS) in place of xn, the down GEMM and the up-mix fin over H
+//     normalising as they load (pf_gemm NORM_A) - against _Y / _Y_MOE, the down over xn and the fin over xn; and its
+//     down_f32, x and H bitwise the xn path's.
+void bench_hc_fused(Dev& dv) {
+  constexpr uint32_t M = 4096, R = 20, LD = kq::kPfHcDownLd, NR = 16;
+  dv.set_ctl(0, M);
+  for (const kq::Q4Shapes* sh : {&kq::kQwen4Moe, &kq::kFlashNext}) {
+    const uint32_t D = sh->hidden, HN = sh->hc_n(), LOW = sh->hc_low, K2 = 2 * LOW, TK = sh->top_k;
+    const bool tail = kq::pf_hc_down_tail(*sh);
+    const std::vector<uint16_t> H0 = rbf16(size_t(M) * HN, -2.f, 2.f, 920);
+    l0::Mem Hm = dv.up(H0), xn = dv.zeros(size_t(M) * HN * 2), rs = dv.zeros(size_t(M) * 16);
+    l0::Mem y = dv.up(rbf16(size_t(M) * (TK + 1) * D, -1.f, 1.f, 921));
+    l0::Mem inj = dv.up(std::vector<float>(size_t(M) * 4, 0.75f)), nw = dv.up(rbv(HN, 0.5f, 1.5f, 922));
+    std::vector<uint32_t> route(size_t(M) * 32, 0), pair(size_t(M) * TK), hdr(kq::pf_hdr::words(), 0);
+    Rng rr(923);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t k = 0; k < TK; ++k) {
+        const float wv = 0.1f;
+        std::memcpy(&route[size_t(m) * 32 + 16 + k], &wv, 4);
+        pair[size_t(m) * TK + k] = rr.u32() % (M * TK);
+      }
+      const float ws = 0.5f;
+      std::memcpy(&route[size_t(m) * 32 + 26], &ws, 4);
+    }
+    hdr[kq::pf_hdr::kSharedRow] = M * TK;
+    l0::Mem droute = dv.up(route), dpair = dv.up(pair), dhdr = dv.up(hdr);
+    l0::Mem wdn = dv.up(hc_i8_blob(HN, kq::hc_down_rows(*sh), 924)), wup = dv.up(hc_i8_blob(LOW, HN, 925));
+    l0::Mem slab = dv.zeros(size_t(HN) * LD * 2), dnf = dv.zeros(size_t(M) * LD * 4), h = dv.zeros(size_t(M) * K2 * 2);
+    l0::Mem uslab = dv.zeros(size_t(K2) * HN * 2), xo = dv.zeros(size_t(M) * D * 2), injo = dv.zeros(size_t(M) * 16);
+    std::vector<uint16_t> sigt(65536);
+    for (uint32_t i = 0; i < 65536; ++i) sigt[i] = rne(1.0f / (1.0f + std::exp(-f32(uint16_t(i)))));
+    l0::Mem sig = dv.up(sigt);
+    const std::string dslab = kq::pf_hc_slab_variant(*sh), ug = kq::pf_hc_up_gemm_variant(M, *sh);
+    const std::string fin = kq::pf_hcfin_variant(true, *sh), D_ = std::to_string(D);
+    const uint64_t z = 0;
+    const auto dslab_go = [&](void* out) {
+      dv.cx.launch(dv.kc(dslab, "q4_hc_slab_i8"), LD / 16, HN / 8, 1, {PtrArg(wdn.ptr()), PtrArg(out), arg_val(0u), arg_val(LD)});
+    };
+    const auto uslab_go = [&](void* out) {
+      dv.cx.launch(dv.kc(ug, "q4_hc_up_slab_i8"), HN / 16, K2 / 8, 1, {PtrArg(wup.ptr()), PtrArg(out), arg_val(0u), arg_val(HN)});
+    };
+    // the down GEMM: A = xn (norm false) or H with the loaded norm
+    const auto down_go = [&](const void* b, bool norm) {
+      if (tail) {
+        const std::string v = kernels::pf_gemm_tail_variant() + (norm ? "_NA" + D_ : "");
+        if (norm)
+          dv.cx.launch(dv.kc(v, "pf_gemm"), M / kernels::kPfGemmTailM, LOW / 256, 1,
+                       {PtrArg(Hm.ptr()), PtrArg(b), PtrArg(dnf.ptr()), arg_val(M), arg_val(HN), arg_val(LOW), arg_val(HN),
+                        arg_val(LD), arg_val(LD), arg_val(z), arg_val(z), arg_val(z), PtrArg(rs.ptr()), PtrArg(nw.ptr())});
+        else
+          dv.cx.launch(dv.kc(v, "pf_gemm"), M / kernels::kPfGemmTailM, LOW / 256, 1,
+                       {PtrArg(xn.ptr()), PtrArg(b), PtrArg(dnf.ptr()), arg_val(M), arg_val(HN), arg_val(LOW), arg_val(HN),
+                        arg_val(LD), arg_val(LD), arg_val(z), arg_val(z), arg_val(z)});
+      } else if (norm) {
+        dv.cx.launch(dv.kc("pf_gemm_T0_R_NA" + D_, "pf_gemm"), M / 256, LD / 256, 1,
+                     {PtrArg(Hm.ptr()), PtrArg(b), PtrArg(dnf.ptr()), arg_val(M), arg_val(HN), arg_val(LD), arg_val(HN),
+                      arg_val(LD), arg_val(LD), arg_val(z), arg_val(z), arg_val(z), PtrArg(rs.ptr()), PtrArg(nw.ptr())});
+      } else {
+        const runtime::prefill::GemmBatch gb{M, HN, LD, 1, HN, LD, LD, 0, 0, 0};
+        runtime::prefill::gemm_l0(dv.cx, dv.kc, gb, xn.as<uint16_t>(), static_cast<const uint16_t*>(b), dnf.as<float>(),
+                                  false, true);
+      }
+    };
+    const auto act_go = [&] {
+      dv.cx.launch(dv.kc(ug, "q4_hc_up_act"), M, 1, 1, {PtrArg(dv.ctrl.ptr()), PtrArg(dnf.ptr()), PtrArg(h.ptr()), PtrArg(injo.ptr())});
+    };
+    const auto fin_go = [&](const void* b, bool norm) {
+      if (norm)
+        dv.cx.launch(dv.kc("pf_gemm_T0_HCFIN_R_NA" + D_, "pf_gemm"), M / kernels::kPfGemmHcFinM, HN / 256, 1,
+                     {PtrArg(h.ptr()), PtrArg(b), PtrArg(xo.ptr()), arg_val(M), arg_val(K2), arg_val(HN), arg_val(K2),
+                      arg_val(HN), arg_val(D), arg_val(z), arg_val(z), arg_val(z), PtrArg(Hm.ptr()), PtrArg(sig.ptr()),
+                      PtrArg(rs.ptr()), PtrArg(nw.ptr())});
+      else
+        dv.cx.launch(dv.kc(fin, "pf_gemm"), M / kernels::kPfGemmHcFinM, HN / 256, 1,
+                     {PtrArg(h.ptr()), PtrArg(b), PtrArg(xo.ptr()), arg_val(M), arg_val(K2), arg_val(HN), arg_val(K2),
+                      arg_val(HN), arg_val(D), arg_val(z), arg_val(z), arg_val(z), PtrArg(xn.ptr()), PtrArg(sig.ptr())});
+    };
+    const auto comb_go = [&](bool moe, bool rsf) {
+      const std::string v = kq::pf_hc_combine_norm_variant(kq::HcSrc::Y, true, M, *sh) + (moe ? "_MOE" : "") + (rsf ? "_RS" : "");
+      void* o = rsf ? rs.ptr() : xn.ptr();
+      if (moe)
+        dv.cx.launch(dv.kc(v, "q4_hc_combine_norm"), 1, M, 1,
+                     {PtrArg(dv.ctrl.ptr()), PtrArg(Hm.ptr()), PtrArg(y.ptr()), PtrArg(inj.ptr()), PtrArg(nw.ptr()), PtrArg(o),
+                      PtrArg(droute.ptr()), PtrArg(dhdr.ptr()), PtrArg(dpair.ptr())});
+      else
+        dv.cx.launch(dv.kc(v, "q4_hc_combine_norm"), 4, M, 1,
+                     {PtrArg(dv.ctrl.ptr()), PtrArg(Hm.ptr()), PtrArg(y.ptr()), PtrArg(inj.ptr()), PtrArg(nw.ptr()), PtrArg(o)});
+    };
+
+    // bitwise: one step each way from the same H (the _MOE fold and the _Y fold)
+    dslab_go(slab.ptr());
+    uslab_go(uslab.ptr());
+    dv.cx.wait();
+    for (const bool moe : {true, false}) {
+      std::vector<float> dref, dnew;
+      std::vector<uint16_t> xref, xnew, href, hnew;
+      for (const bool norm : {false, true}) {
+        dv.imm.copy(Hm.ptr(), H0.data(), H0.size() * 2);
+        dv.imm.fill(dnf.ptr(), 0u, size_t(M) * LD * 4);
+        comb_go(moe, norm);
+        down_go(slab.ptr(), norm);
+        act_go();
+        fin_go(uslab.ptr(), norm);
+        dv.cx.wait();
+        (norm ? dnew : dref) = dv.rd<float>(dnf, size_t(M) * LD);
+        (norm ? xnew : xref) = dv.rd<uint16_t>(xo, size_t(M) * D);
+        (norm ? hnew : href) = dv.rd<uint16_t>(Hm, size_t(M) * HN);
+      }
+      size_t dd = 0;
+      for (uint32_t m = 0; m < M; ++m)
+        dd += std::memcmp(dref.data() + size_t(m) * LD, dnew.data() + size_t(m) * LD, size_t(LOW + 4) * 4) != 0;
+      CHECK_EQ(dd, size_t(0));
+      CHECK(xref == xnew);
+      CHECK(href == hnew);
+      std::printf("bench-hc fused (%s): norm on load %s: down rows differing %zu, x %s, H %s\n", sh->name,
+                  moe ? "_Y_MOE" : "_Y", dd, xref == xnew ? "equal" : "DIFFERS", href == hnew ? "equal" : "DIFFERS");
+    }
+
+    // timing: the norm on load
+    for (const bool moe : {true, false}) {
+      const double c0 = bench_us(dv, R, [&] { comb_go(moe, false); }), c1 = bench_us(dv, R, [&] { comb_go(moe, true); });
+      const double d0 = bench_us(dv, R, [&] { down_go(slab.ptr(), false); }), d1 = bench_us(dv, R, [&] { down_go(slab.ptr(), true); });
+      const double f0 = bench_us(dv, R, [&] { fin_go(uslab.ptr(), false); }), f1 = bench_us(dv, R, [&] { fin_go(uslab.ptr(), true); });
+      const double s0 = bench_us(dv, R, [&] { comb_go(moe, false); down_go(slab.ptr(), false); act_go(); fin_go(uslab.ptr(), false); });
+      const double s1 = bench_us(dv, R, [&] { comb_go(moe, true); down_go(slab.ptr(), true); act_go(); fin_go(uslab.ptr(), true); });
+      std::printf("bench-hc fused (%s): norm on load (%s): combine %.1f -> %.1f us, down %.1f -> %.1f, fin %.1f -> %.1f; "
+                  "the four launches %.1f -> %.1f us (%.3fx)\n", sh->name, moe ? "_Y_MOE" : "_Y", c0, c1, d0, d1, f0, f1,
+                  s0, s1, s1 / s0);
+    }
+
+    // timing: resident slabs (NR of each, rotated) against the per-step slab kernels
+    l0::Mem rdn = dv.zeros(size_t(NR) * HN * LD * 2), rup = dv.zeros(size_t(NR) * K2 * HN * 2);
+    for (uint32_t i = 0; i < NR; ++i) {
+      dslab_go(static_cast<uint8_t*>(rdn.ptr()) + size_t(i) * HN * LD * 2);
+      uslab_go(static_cast<uint8_t*>(rup.ptr()) + size_t(i) * K2 * HN * 2);
+    }
+    dv.cx.wait();
+    uint32_t ri = 0;
+    const double p0 = bench_us(dv, R, [&] {
+      dslab_go(slab.ptr());
+      down_go(slab.ptr(), false);
+      act_go();
+      uslab_go(uslab.ptr());
+      fin_go(uslab.ptr(), false);
+    });
+    const double p1 = bench_us(dv, R, [&] {
+      down_go(static_cast<uint8_t*>(rdn.ptr()) + size_t(ri) * HN * LD * 2, false);
+      act_go();
+      fin_go(static_cast<uint8_t*>(rup.ptr()) + size_t(ri) * K2 * HN * 2, false);
+      ri = (ri + 1) % NR;
+    });
+    std::printf("bench-hc fused (%s): resident slabs: down slab + down + act + up slab + up %.1f us -> resident down + "
+                "act + up %.1f us (%.3fx), %.1f MB a block\n", sh->name, p0, p1, p1 / p0,
+                (double(HN) * LD + double(K2) * HN) * 2 / 1e6);
+  }
+}
+
+int bench_hc(Dev& dv) {
+  bench_hc_launches(dv);
+  bench_hc_fused(dv);
+  constexpr uint32_t M = 4096, R = 20, LD = kq::kPfHcDownLd;
+  for (const kq::Q4Shapes* sh : {&kq::kQwen4Moe, &kq::kFlashNext}) {
+    const uint32_t K = sh->hc_n();
+    l0::Mem x = dv.up(rbf16(size_t(M) * K, -1.f, 1.f, 900)), slab = dv.up(rbf16(size_t(K) * LD, -0.02f, 0.02f, 901));
+    l0::Mem part = dv.zeros(size_t(8) * M * LD * 4);
+    const auto down = [&](uint32_t S, uint32_t N) {
+      const runtime::prefill::GemmBatch gb{M, K / S, N, S, K, LD, LD, K / S, size_t(K / S) * LD, size_t(M) * LD};
+      return bench_us(dv, R, [&] {
+        runtime::prefill::gemm_l0(dv.cx, dv.kc, gb, x.as<uint16_t>(), slab.as<uint16_t>(), part.as<float>(), false, true);
+      });
+    };
+    const double d1 = down(1, LD);
+    std::printf("bench-hc (%s): down K %u N %u (%u used): whole %.1f us", sh->name, K, LD, kq::hc_down_rows(*sh), d1);
+    for (uint32_t S : {2u, 4u, 8u}) std::printf(", split %u %.1f us", S, down(S, LD));
+    std::printf(", N 256 alone %.1f us\n", down(1, 256));
+    const std::string fin = kq::pf_hcfin_variant(true, *sh);
+    const uint32_t N = K;
+    l0::Mem a = dv.up(rbf16(size_t(M) * 2 * sh->hc_low, -0.5f, 0.5f, 902));
+    l0::Mem us = dv.up(rbf16(size_t(2) * sh->hc_low * N, -0.05f, 0.05f, 903)), xn = dv.up(rbf16(size_t(M) * N, -1.f, 1.f, 904));
+    l0::Mem xo = dv.zeros(size_t(M) * sh->hidden * 2), sig = dv.zeros(size_t(65536) * 2);
+    const auto up = [&](uint32_t Ku) {
+      const uint64_t z = 0;
+      return bench_us(dv, R, [&] {
+        dv.cx.launch(dv.kc(fin, "pf_gemm"), M / kernels::kPfGemmHcFinM, N / runtime::prefill::kPfGemmTile, 1,
+                     {PtrArg(a.ptr()), PtrArg(us.ptr()), PtrArg(xo.ptr()), arg_val(M), arg_val(Ku), arg_val(N),
+                      arg_val(2 * sh->hc_low), arg_val(N), arg_val(sh->hidden), arg_val(z), arg_val(z), arg_val(z),
+                      PtrArg(xn.ptr()), PtrArg(sig.ptr())});
+      });
+    };
+    std::printf("bench-hc (%s): up %s K %u %.1f us, K %u (hi alone) %.1f us\n", sh->name, fin.c_str(), 2 * sh->hc_low,
+                up(2 * sh->hc_low), sh->hc_low, up(sh->hc_low));
+    for (uint32_t S : {2u, 4u}) std::printf("bench-hc (%s): down N 256 split %u %.1f us\n", sh->name, S, down(S, 256));
+    // the up linear's k loop alone, fp32 out: bf16 pf_gemm_T0_R at K 2 x low / low against int8 pf_gemm_i8 at K low
+    l0::Mem cf = dv.zeros(size_t(M) * N * 4), xs = dv.up(std::vector<float>(M, 0.01f)), ws = dv.up(std::vector<float>(N, 0.01f));
+    const auto bf = [&](uint32_t Ku) {
+      const runtime::prefill::GemmBatch gb{M, Ku, N, 1, 2 * sh->hc_low, N, N, 0, 0, 0};
+      return bench_us(dv, R, [&] {
+        runtime::prefill::gemm_l0(dv.cx, dv.kc, gb, a.as<uint16_t>(), us.as<uint16_t>(), cf.as<float>(), false, true);
+      });
+    };
+    const uint32_t Ki = sh->hc_low;
+    const double i8 = bench_us(dv, R, [&] {
+      dv.cx.launch(dv.kc(kernels::pf_gemm_i8_variant(false), "pf_gemm_i8"), M / 256, N / kernels::kPfGemmI8WgN, 1,
+                   {PtrArg(a.ptr()), PtrArg(xs.ptr()), PtrArg(us.ptr()), PtrArg(ws.ptr()), PtrArg(cf.ptr()), arg_val(M),
+                    arg_val(Ki), arg_val(N), arg_val(Ki / 2), arg_val(N), arg_val(N)});
+    });
+    l0::Mem xg = dv.up(std::vector<float>(size_t(M) * Ki / 64, 0.01f)), wg = dv.up(std::vector<float>(size_t(Ki / 32) * N, 0.01f));
+    const double i8g = bench_us(dv, R, [&] {
+      dv.cx.launch(dv.kc("pf_gemm_i8_G", "pf_gemm_i8"), M / 256, N / kernels::kPfGemmI8WgN, 1,
+                   {PtrArg(a.ptr()), PtrArg(xg.ptr()), PtrArg(us.ptr()), PtrArg(wg.ptr()), PtrArg(cf.ptr()), arg_val(M),
+                    arg_val(Ki), arg_val(N), arg_val(Ki / 2), arg_val(N), arg_val(N)});
+    });
+    const double i8n = bench_us(dv, R, [&] {   // the 256 x 128 tile (no spills)
+      dv.cx.launch(dv.kc("pf_gemm_i8_GN", "pf_gemm_i8"), M / 256, N / 128, 1,
+                   {PtrArg(a.ptr()), PtrArg(xg.ptr()), PtrArg(us.ptr()), PtrArg(wg.ptr()), PtrArg(cf.ptr()), arg_val(M),
+                    arg_val(Ki), arg_val(N), arg_val(Ki / 2), arg_val(N), arg_val(N)});
+    });
+    std::printf("bench-hc (%s): up linear fp32 out: bf16 K %u %.1f us, bf16 K %u %.1f us, int8 K %u %.1f us (whole-K "
+                "scales), %.1f us (groups of 64 / 32), %.1f us (groups, 256 x 128 tile)\n",
+                sh->name, 2 * sh->hc_low, bf(2 * sh->hc_low), sh->hc_low, bf(sh->hc_low), Ki, i8, i8g, i8n);
+    // the down at 128 rows a work-group (pf_gemm_T0_R_M128: the slab's k order, so its sums bitwise): the whole slab,
+    // and where the down columns fill whole 256-column tiles, those alone with the inject columns past them as the
+    // last column block's tail atom (_T); each checked word for word against the slab's columns [0, down rows). Then
+    // the slab kernel (q4_hc_slab_i8) at the slab's width against the down rows'.
+    const uint32_t DR = kq::hc_down_rows(*sh), NT = sh->hc_low / 256 * 256;
+    l0::Mem ref = dv.zeros(size_t(M) * LD * 4), c = dv.zeros(size_t(M) * LD * 4);
+    runtime::prefill::gemm_l0(dv.cx, dv.kc, runtime::prefill::GemmBatch{M, K, LD, 1, K, LD, LD, 0, 0, 0},
+                              x.as<uint16_t>(), slab.as<uint16_t>(), ref.as<float>(), false, true);
+    dv.cx.wait();
+    const std::vector<float> want = dv.rd<float>(ref, size_t(M) * LD);
+    const auto m128 = [&](const char* v, uint32_t N, uint32_t ldb) {
+      const uint64_t z = 0;
+      const auto one = [&] {
+        dv.cx.launch(dv.kc(v, "pf_gemm"), M / 128, N / 256, 1,
+                     {PtrArg(x.ptr()), PtrArg(slab.ptr()), PtrArg(c.ptr()), arg_val(M), arg_val(K), arg_val(N),
+                      arg_val(K), arg_val(ldb), arg_val(LD), arg_val(z), arg_val(z), arg_val(z)});
+      };
+      dv.imm.fill(c.ptr(), 0u, c.size());
+      one();
+      dv.cx.wait();
+      const std::vector<float> got = dv.rd<float>(c, size_t(M) * LD);
+      size_t bad = 0;
+      for (uint32_t m = 0; m < M; ++m)
+        bad += std::memcmp(&got[size_t(m) * LD], &want[size_t(m) * LD], size_t(DR) * 4) != 0;
+      const double us = bench_us(dv, R, one);
+      std::printf("bench-hc (%s): down %s N %u ldb %u: %.1f us, rows differing in [0, %u): %zu\n", sh->name, v, N, ldb,
+                  us, DR, ldb == LD ? bad : size_t(0));
+      return us;
+    };
+    m128("pf_gemm_T0_R_M128", LD, LD);
+    if (NT == sh->hc_low && DR <= NT + 16) {
+      m128("pf_gemm_T0_R_M128", NT, LD);
+      m128("pf_gemm_T0_R_M128_T2", NT, LD);
+      // tp's 2048-row chunk splits by rows: 1024 a card, where the slab takes pf_gemm_small (gemm_l0)
+      constexpr uint32_t Mh = 1024;
+      const uint64_t z = 0;
+      const double sm = bench_us(dv, R, [&] {
+        runtime::prefill::gemm_l0(dv.cx, dv.kc, runtime::prefill::GemmBatch{Mh, K, LD, 1, K, LD, LD, 0, 0, 0},
+                                  x.as<uint16_t>(), slab.as<uint16_t>(), c.as<float>(), false, false);
+      });
+      const double t2 = bench_us(dv, R, [&] {
+        dv.cx.launch(dv.kc("pf_gemm_T0_R_M128_T2", "pf_gemm"), Mh / 128, NT / 256, 1,
+                     {PtrArg(x.ptr()), PtrArg(slab.ptr()), PtrArg(c.ptr()), arg_val(Mh), arg_val(K), arg_val(NT),
+                      arg_val(K), arg_val(LD), arg_val(LD), arg_val(z), arg_val(z), arg_val(z)});
+      });
+      std::printf("bench-hc (%s): down at %u rows: the slab (pf_gemm_small) %.1f us, pf_gemm_T0_R_M128_T2 %.1f us\n",
+                  sh->name, Mh, sm, t2);
+    }
+    l0::Mem w8 = dv.zeros(size_t(K) * DR + size_t(K / 32) * DR * 2), sl = dv.zeros(size_t(K) * LD * 2);
+    for (uint32_t ns : {LD, DR})
+      std::printf("bench-hc (%s): slab %s ns %u: %.1f us\n", sh->name, kq::pf_hc_slab_variant(*sh).c_str(), ns,
+                  bench_us(dv, R, [&] {
+                    dv.cx.launch(dv.kc(kq::pf_hc_slab_variant(*sh), "q4_hc_slab_i8"), ns / 16, K / 8, 1,
+                                 {PtrArg(w8.ptr()), PtrArg(sl.ptr()), arg_val(0u), arg_val(ns)});
+                  }));
+  }
+  return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   Dev dv;
+  if (argc > 1 && std::string(argv[1]) == "--bench-hc") return bench_hc(dv);
   std::printf("qwen4exp_pf_kernels_test on %s\n", dv.ctx.name().c_str());
   slabs(dv);
   hc(dv);

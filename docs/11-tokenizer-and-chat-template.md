@@ -205,8 +205,9 @@ an older driver stack, each against a bar set before the run. Decode over HTTP m
 tokens against the CLI's 2919.6 ms, a difference of -3.77 ms, indistinguishable from zero. Encoding and HTTP
 framing add nothing on top of the device-side prefill, and detokenisation overlaps the next replay.
 
-Host sampling (temperature, top-k, top-p) measured 0.537 ms/token against a 0.62 ms bar, and every request that
-asks for sampling uses it.
+Host sampling (temperature, top-k, top-p) measured 0.537 ms/token against a 0.62 ms bar when it read the whole logits
+row, and every request that asks for sampling uses it. It now reads only each row's top 64 candidates from the card
+whenever the request's top-k allows it ([04-architecture.md](04-architecture.md)), which is cheaper still.
 
 ## What it costs the design
 

@@ -254,7 +254,8 @@ Qwen4Controls qwen4_controls(const json& kwargs, const json& reasoning_effort) {
     throw std::invalid_argument("chat_template_kwargs.preserve_thinking must be true, false or null");
   // an explicit chat_template_kwargs.reasoning_effort wins over the top-level field
   const bool from_kwargs = !kw("reasoning_effort").is_null();
-  const json effort = from_kwargs ? kw("reasoning_effort") : reasoning_effort;
+  json effort = from_kwargs ? kw("reasoning_effort") : reasoning_effort;
+  if (effort == "none") effort = "off";   // vLLM's thinking off
   const std::string field = from_kwargs ? "chat_template_kwargs.reasoning_effort" : "reasoning_effort";
   if (!effort.is_null() && (!effort.is_string() || std::none_of(std::begin(kEfforts), std::end(kEfforts),
                                                                  [&](const char* e) { return effort == e; })))

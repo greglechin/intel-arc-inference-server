@@ -39,8 +39,7 @@ them.
 | `quantize_qwen38_tuned.sh` | **0.17.0, intel/auto-round main `6afaecdbe4092dc803f3e91026fe81a65b64b372`** (`AR_COMMIT`) + `auto-round-local.patch` | the calibrated path packs `lm_head` on 0.17.0 (checked below) |
 | `quantize_qwen38_rtn.sh` | **0.17.0 @ `6afaecdb` + `auto-round-local.patch`, with `--disable_low_cpu_mem_usage`** (since 2026-10-06; 0.14.2 before) | that flag takes the path that packs `lm_head`; the default low-CPU-memory RTN path still drops it on 0.17.0 (below). Holds the whole bf16 model in RAM: refuses below `RTN_MIN_RAM_GB` (64) available |
 | `quantize_kolibri1.sh` | 0.17.0 @ `6afaecdb` | the 2026-10-05 decision; Kolibri keeps lm_head bf16, so the bug is not exercised |
-| `quantize_qwen38_mxfp4.sh` | none - llm-compressor `model_free_ptq` | only borrows the auto-round venv's python |
-| `quantize/quantize_qwen4exp.sh` (Flash-Next) | **the LATEST of our fork: the hash branch `local-patches-v2` of `~/auto-round` (`AR_REPO`, `AR_REF`) has when the run starts** (2026-11-13: `8186d8b66af4bd56c9c352951786216bff7281f5` = intel/auto-round main `42db5d3a` + the cached-OpenCodeInstruct commit; version string 0.17.0), **no patch file** (`AR_PATCH=0`); the resolved hash and its upstream base go into the export's README and `qwen4exp_recipe.json`; `tools/quantize/ar_latest.sh` | per-block resume, the vectorised QSA indexer, its own MTP export, OpenCodeInstruct from the cache; the old pin `a6cf7487` (= `b58069ea` + the same commit) is the branch `pin-a6cf7487-2026-11-13`; see "Qwen3.8-Flash-Next: our AutoRound export" below |
+| `quantize/quantize_qwen4exp.sh` (Flash-Next) | **the LATEST of our fork: the hash branch `local-patches-v2` of `~/auto-round` (`AR_REPO`, `AR_REF`) has when the run starts** (2026-11-13: `8186d8b66af4bd56c9c352951786216bff7281f5` = intel/auto-round main `42db5d3a` + the cached-OpenCodeInstruct commit; version string 0.17.0), **no patch file** (`AR_PATCH=0`); the resolved hash and its upstream base go into the export's README and `qwen4exp_recipe.json`; `tools/quantize/ar_latest.sh` | per-block resume, the vectorised QSA indexer, its own MTP export, OpenCodeInstruct from the cache; see "Qwen3.8-Flash-Next: our AutoRound export" below |
 | `quantize/quantize_dflash.sh` (the DFlash 2 drafter) | the same: the latest `local-patches-v2` head, hash and upstream base recorded in `dflash_recipe.json` and the README, `AR_PATCH=0` | the calibration rows are our own tensors, so neither fix of the patch is on its path; see "The DFlash 2 drafter" below |
 | `quantize/quantize_qwen4.sh` (Qwen4-35B-A3B) | the same: the latest `local-patches-v2` head, recorded in `<OUT>/ar_commit`, `qwen4exp_recipe.json` and the README, `AR_PATCH=0`; the venv's own transformers (the Qwen4 classes) | see "Qwen4-35B-A3B" below |
 
@@ -235,6 +234,82 @@ greedy top-up, restore + check accepting the right export and rejecting a bad qz
 permuting g_idx, a changed expert_bias, a quantised shared expert, a column-permuted qweight and an
 asymmetric config, the KL arithmetic, the card's choice, the prompt lists).
 
+## Bienenelfe 1.1: `tools/quantize_bienenelfe11.sh`
+
+`Aleph-Alpha/Bienenelfe-1.1` (`model_type` `kolibri1_1`) is Kolibri-1's mixture of experts (50 layers, 384
+experts top 6, the same tokenizer) with three changes: the layers 4, 9, ..., 49 are sparse
+(`indexed_attention`: NoPE, NVFP4 K/V, each query row attends the top 2048 of a 16384-token pool plus 128 local
+and 8 sink tokens - the pool picked by block summaries on the index layers 4, 14, 19, 29), six of them read
+another layer's K/V (`kv_source_layers`: 9, 14, 49 -> 4; 34, 39, 44 -> 29; no `k_proj` / `v_proj` / `k_norm` of
+their own), and layers 0 and 1 have a dense MLP (width 3584) instead of experts. It is released as block-scaled
+FP8 only. The script is `quantize_kolibri1.sh` with `KOLIBRI_VARIANT=bienenelfe11` (the same stages, flags and
+overridables) and one stage in front:
+
+| stage | what | helper |
+|---|---|---|
+| `bf16` | the FP8 release dequantised: `w = bf16(fp32(fp8) x weight_scale_inv)` per 128 x 128 block; `modules_to_not_convert` (lm_head, all attention projections, the routers) and the norms / `expert_bias` / embedding copied byte for byte; the rounding measured against the exact product (`dequant_fp8.json`) | `kolibri/dequant_fp8.py` |
+| `calib` ... `card` | as Kolibri-1's, on the bf16 snapshot; generation by vLLM + `aleph-alpha-inference` on the **FP8 release** (`--gen-model`) at **tensor parallel 1** (the plugin runs the sparse layers at no other size; `TP` other than 1 is refused), sampling top-p **0.99** (its generation_config.json); the dense MLPs stay bf16 (named one linear at a time in `ignore_layers` - AutoRound matches substrings, so `model.layers.1.mlp` would take layer 10's experts too); coverage over the 48 MoE layers; the export's config.json gets back every source key AutoRound's save drops or changes, and the port's files with an `auto_map`; Kolibri-1's KL bars (no KL of the FP8 release is published) | as Kolibri-1's |
+
+The model class is `tools/oracle/third_party/kolibri1_1/` (it imports the `kolibri1` files; the shim
+`$OUT/Bienenelfe-1.1` carries all five). The sparse layers hold no weights of their own beyond attention: there
+are no indexer projections - routing uses the attention's own q (the 12 query heads of K/V head 0) and K/V head
+0's key, NVFP4-rounded. AutoRound tunes one decoder layer at a time over all rows, so a layer that reads layer
+4's K/V or pool finds it in the port's store keyed by the row's token ids (AutoRound hands each row's `kv_rows`
+to every block with the row); a run resumed past an owner layer stops with that message instead of computing
+wrong attention. At `SEQLEN` 2048 every row is under the 2184-token threshold, so calibration attends every
+earlier key of the NVFP4 K/V (the pool and the top-k bind only from 2185 tokens on).
+
+**fp8 -> bf16 is not exact**: the block scales are fp32 `amax / 448` with full 23-24-bit significands (a sample
+of 10080 scales from three shards of the release: 86 % have 23-24 significant bits), so `fp8 x scale` needs up
+to 28 bits and bf16 keeps 8. About 90 % of the weights round (the tiny FP8 model below: 88-93 % per kind), each
+within half a bf16 unit, 2^-8 = 3.9e-3 of the weight (measured 3.83e-3); `dequant_fp8.json` records the real
+release's figure. Power-of-two scales come out exact (the test checks it). The int4 rounding that follows moves a
+weight by up to half a step of about 1/8 of its 64-weight group's largest: at least sixteen times more.
+
+```sh
+# the real run: one SM90 / SM100 GPU with >= 100 GB (H200, B200) for generation, ~200 GB RAM for AutoRound
+FP8=Aleph-Alpha/Bienenelfe-1.1 OUT=/data/bienenelfe11-w4g64 DEVICE=cuda \
+  VENVPY=/opt/ar/bin/python GEN_PY=/opt/vllm/bin/python \
+  setsid nohup tools/quantize_bienenelfe11.sh > ~/bienenelfe11-quant.log 2>&1 < /dev/null &
+tools/quantize_bienenelfe11.sh --dry-run      # the exact commands, nothing run
+```
+
+`VENVPY` needs transformers 5.27 or later (the ports' `cache` argument; tested on 5.27.0 with torch 2.14).
+`GEN_PY`: vLLM with `aleph-alpha-inference` 3.0.0.
+
+**Machine (estimated, not measured on the real model).** Disk: 77.5 GB FP8 + 155 GB bf16 + ~45 GB per arm
+(4 arms ~180 GB) + AutoRound's offload: ~420 GB. RAM: `bf16` ~10 GB (one shard at a time); the reference
+stages read layer by layer; AutoRound reads one decoder layer at a time from the bf16 snapshot
+(`AR_DISK_STREAM_MODEL=1`; the tiny run peaked at 0.55 GB) beside the 512 calibration rows' activations. Time: `bf16` under an
+hour (disk-bound: 77.5 GB read, 155 GB written, the exactness pass on the CPU); `calib` tens of minutes to an
+hour on one GPU (the FP8 release fits one H200 / B200 with room for the KV cache; one H100 80 GB does not);
+`coverage` and `eval` hours on a CPU, far less with `DEVICE=cuda`; `rtn` under an hour per arm; `tune` 10-30 h per
+arm on one H100-class GPU (Kolibri-1's estimate: the same expert widths, 48 MoE layers instead of 50). With both
+attention arms: one to three days, two `tune` runs being most of it.
+
+**Resume.** `rtn` and `tune` keep AutoRound's per-layer checkpoint per arm (`$OUT/resume/<stage>-attn_<arm>`, with
+the cross-layer K/V store the later sparse layers read, `kolibri1_1_store/`), and a finished arm leaves
+`$OUT/.done-<stage>-attn_<arm>`: a rerun after a stop continues the unfinished arm after its last finished layer.
+A resumed arm is not bit for bit the uninterrupted one (AutoRound seeds its batch draws once per process, so the
+layers after the restart draw other batches) but measures the same: on the tiny model, stopped after layer 6 of 10
+and resumed, KL DE 0.153 against 0.150, EN 0.080 against 0.083. The shim's config.json names the class
+`<architecture>Port`: AutoRound's streamed loader builds the class `architectures` names when transformers has
+one, and transformers' own `Kolibri1_1ForCausalLM` has another forward; the export gets the release's name back.
+AutoRound 0.18 loads remote code only when asked: `autoround_run.py` passes `trust_remote_code=True`.
+
+**Tested on the Mac** (2026-12-09 again with auto-round 0.18.0 @ 50d5939a: every stage, the streamed load, the
+stop-and-resume above; first with torch 2.14.1 CPU, transformers 5.27.0, auto-round 0.17.0 @ 6afaecdb on
+`PYTHONPATH`): every stage's helper end to end on a tiny random Bienenelfe 1.1 from `kolibri/make_tiny.py
+--model-type kolibri1_1 --fp8` (10 layers: dense layer 0, index layer 4, layer 9 reading its K/V and pool, 16
+experts, the real tokenizer; the sparse sizes scaled so the pool and the top-k bind within 64 tokens) - `bf16`,
+`calib` (transformers generation, 10 rows x 64), `coverage`, `rtn` and `tune` (4 iterations) for both attention
+arms, `check` (all four ACCEPTED, `rope_theta` put back into config.json after AutoRound's save dropped it),
+`eval`, `card`. AutoRound's disk-stream loader first tries transformers' own `kolibri1_1` class on our config,
+fails on its `kv_sharing_modes`, and falls back to the ordinary `trust_remote_code` load - our port, 55
+`nn.Linear` per MoE block. Plus `test_kolibri_quant.py` (the FP8 -> bf16 rule and its refusals, the shim, the
+AutoRound call, check's 1.1 rules, the synthetic config, the dry run) and `tools/oracle/test_kolibri_ref.py`
+(the 1.1 tests: the reference against the plugin's own math and against transformers' `kolibri1_1`).
+
 ## Qwen4-35B-A3B (`tools/quantize/quantize_qwen4.sh`)
 
 Qwen4-MoE (`qwen4_moe`) is Qwen3.8-Flash-Next's architecture at smaller widths (hidden 2048, 40 layers, 10 of them QSA,
@@ -325,7 +400,7 @@ tools/quantize/quantize_qwen4exp.sh selftest         # the whole pipeline on the
 ### What the AutoRound of `~/auto-round` needed (each found on the tiny model or the real-width probe)
 
 Our clone `~/auto-round` (branch `local-patches-v2`; rebased 2026-11-13 to upstream main `42db5d3a` + one
-local commit, head `8186d8b6`; before that `b58069ea` + `a6cf7487`, now the branch `pin-a6cf7487-2026-11-13`): the local commit's
+local commit, head `8186d8b6`; before that `b58069ea` + `a6cf7487`): the local commit's
 `calib_dataset.py` reads OpenCodeInstruct's cached parquet shards (`_load_cached_parquet_dataset`, before
 its hub fallback) and the model loaders try the local snapshot first. The script builds the branch head through
 `ar_latest.sh` + `ar_pin.sh` (`AR_COMMIT`, `AR_PATCH=0`, `AR_REPO=~/auto-round`: the commit is only in that clone). The table below was measured on `a6cf7487`. Against the Qwen3.8
@@ -477,11 +552,13 @@ python3 tools/quantize/qwen4exp/check.py $B70_DATA/oracle-out/flash-next/synth/o
 ## The DFlash 2 drafter (`tools/quantize/quantize_dflash.sh`)
 
 `z-lab/Qwen3.8-27B-DFlash2` -> W4A16 g64 symmetric `auto_round:auto_gptq`, tuned (200 iterations, 128 samples, seed
-42, batch 8). The commands and stages are in the script's header. What is particular:
+42, batch 8). `MODEL=inkling`, `MODEL=flash-next` and `MODEL=qwen4` do the same for Inkling 2 Mini's,
+Qwen3.8-Flash-Next's and Qwen4-35B-A3B's drafters. The commands and stages are in the script's header. What is
+particular:
 
-- **The model AutoRound tunes** is `dflash/model.py`: `tools/oracle/dflash_ref.py`'s non-causal forward as torch
-  modules, batched (`test_dflash_quant.py` checks it equal to `dflash_ref` / `dflash_accept.forward_blocks` in
-  float32). Three block lists, tuned in order on their own cached inputs: `encoder` (`fc` + `hidden_norm`: the
+- **The model AutoRound tunes** is `dflash/model.py`: `tools/oracle/dflash_ref.py`'s forward (each layer's window and
+  causality from the drafter's config) as torch modules, batched (`test_dflash_quant.py` checks it equal to
+  `dflash_ref` / `dflash_accept.forward_blocks` in float32). Three block lists, tuned in order on their own cached inputs: `encoder` (`fc` + `hidden_norm`: the
   taps -> the context plane), `layers.0-4` (the context plane is an input of every layer: `k_proj` / `v_proj` project
   it too), `candidate_selector` (`hidden_projection` of the final-norm mask rows). So `fc` and the selector projection
   are tuned like the layers; norms, conv base kernels and the codebooks are plain parameters and stay as loaded.
@@ -503,8 +580,8 @@ python3 tools/quantize/qwen4exp/check.py $B70_DATA/oracle-out/flash-next/synth/o
   for 65 + 2358 positions), 4 samples x 32 blocks, 2 iterations: `DFLASH QUANT: OK`, 47/47 linears packed, 34 tensors
   bitwise the source's (22 norms, 10 conv base kernels, 2 codebooks); AutoRound 88 s, peak 9.8 GiB RAM, 7.3 GiB
   VRAM. The layer blocks' losses (5e1 .. 7e3) are MSEs of the residual stream, which grows layer by layer.
-  The `taps` stage needs the whole build (the probe loads the engine's kernel binaries); it builds it when the probe
-  is missing.
+  The `taps` stage needs the engine's kernel binaries beside the probe; when the probe is missing it builds the probe
+  and `b70-decode` (which depends on every kernel binary).
 
 ## Nemotron 3.5 Super: our AutoRound export (`tools/quantize/quantize_nemotron.sh`)
 

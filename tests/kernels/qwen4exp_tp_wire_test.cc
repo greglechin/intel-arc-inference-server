@@ -13,6 +13,8 @@
 // `--bench` (M 1): the fused step (both sides' send-folded gemv and wired tp_sum) at S2 against S4, and one card's
 // out_proj gemv at S4 (Kolibri's build, when present) against S8, interleaved pairs after a warm-up pair.
 // Arguments: the M values to run (1 always built; 2..4 with B70_MTP). Needs a B70, no checkpoint; exit 77 without one.
+// `--wide <ref dir> [q4m|flash-next]` (two cards): the wide lists' send-folded out_proj + tp_sum _W32 against another
+// build's kernels - wide() below.
 // `--stress <seconds>` (two cards): the fused crossing between the cards as the tp verify lists run it - a list a card
 // of 64 send-folded gemv + wired tp_sum pairs, M cycling through the built 1..4 (a send work-group stamps M rows),
 // replayed on both cards beside 32 MiB copies on each, until `seconds` pass. Each failed list is printed with its
@@ -464,10 +466,155 @@ int stress(double seconds) {
               c[0]->state.as<uint32_t>()[tp::kLateRead], c[1]->state.as<uint32_t>()[tp::kLateRead]);
   return fails ? 1 : 0;
 }
+// --wide <ref dir> [q4m|flash-next] (two cards): the wide lists' out_proj crossing - gemm_sm's send-folded build
+// (tp_wide_out_variant, its chunk a work-group's 32 columns) + tp_sum _W32 at 8 and 16 rows, each card a list of 40
+// pairs (a weight copy a pair: past the L2), this build's kernels against the same-named ones in `ref dir`. Each arm on
+// its own landings and counters: the sums bitwise between the arms on both cards and no wait failed; then the list
+// timed both cards at once, 3 warm-up replays and 3 rounds of 20 replays A / B interleaved, the median round in us a
+// pair.
+int wide(const std::string& ref, const std::string& set) {
+  if (l0::Context::gpu_count() < 2) {
+    std::printf("SKIP: two GPUs needed\n");
+    return 77;
+  }
+  l0::Context d0(0u);
+  l0::Context d1(d0, 1u);
+  const qk::Q4Shapes& sh = set == "flash-next" ? qk::kFlashNext : qk::kQwen4Moe;
+  const uint32_t K = sh.z_n() / 2, N = sh.hidden, kPairs = 40;
+  const tp::Layout lw{N, 1, N / 32, 16};
+  struct Card {
+    explicit Card(l0::Context& c) : ctx(c) {}
+    l0::Context& ctx;
+    l0::Queue q{ctx};
+    l0::Fence f{q};
+    l0::CmdList imm = l0::CmdList::immediate(ctx);
+    std::vector<std::unique_ptr<l0::Mem>> w, sc;
+    std::unique_ptr<l0::Mem> x, out[2], land[2], sctr[2], fctr[2], state[2];
+    std::vector<std::unique_ptr<l0::Module>> mods;
+    std::vector<std::unique_ptr<l0::Kernel>> ks;
+    std::unique_ptr<l0::CmdList> list[2];
+    l0::Mem& dev(std::unique_ptr<l0::Mem>& m, size_t bytes, l0::MemKind kind = l0::MemKind::Device) {
+      m = std::make_unique<l0::Mem>(ctx, kind, bytes, 4096);
+      if (kind == l0::MemKind::Shared) std::memset(m->ptr(), 0, bytes);
+      else imm.fill(m->ptr(), 0u, bytes);
+      return *m;
+    }
+  };
+  std::unique_ptr<Card> c[2] = {std::make_unique<Card>(d0), std::make_unique<Card>(d1)};
+  for (uint32_t r = 0; r < 2; ++r) {
+    Card& me = *c[r];
+    for (uint32_t i = 0; i < kPairs; ++i) {
+      const common::Int4Gptq g = common::Int4Gptq::random(K, N, 500 + 2 * i + r);
+      me.w.push_back(std::make_unique<l0::Mem>(me.ctx, l0::MemKind::Device, g.qweight.size() * 4));
+      me.sc.push_back(std::make_unique<l0::Mem>(me.ctx, l0::MemKind::Device, g.scales.size() * 2));
+      me.imm.copy(me.w.back()->ptr(), g.qweight.data(), me.w.back()->size());
+      me.imm.copy(me.sc.back()->ptr(), g.scales.data(), me.sc.back()->size());
+    }
+    const std::vector<uint16_t> x = random_bf16(16 * K, 600 + r);
+    me.x = std::make_unique<l0::Mem>(me.ctx, l0::MemKind::Device, x.size() * 2);
+    me.imm.copy(me.x->ptr(), x.data(), me.x->size());
+  }
+  const kernels::SmallMTuning& t = *kernels::small_m_tuning(K, N, qk::kTpOutS, 0);
+  int rc = 0;
+  for (uint32_t M : {8u, 16u}) {
+    for (uint32_t r = 0; r < 2; ++r)
+      for (uint32_t a = 0; a < 2; ++a) {   // a 0: ref, 1: this build
+        Card& me = *c[r];
+        me.dev(me.out[a], size_t(16) * N * 4);
+        me.dev(me.land[a], lw.total_bytes());
+        me.dev(me.sctr[a], lw.counter_bytes());
+        me.dev(me.fctr[a], lw.counter_bytes());
+        me.dev(me.state[a], tp::kStateWords * 4, l0::MemKind::Shared);
+      }
+    for (uint32_t r = 0; r < 2; ++r)
+      for (uint32_t a = 0; a < 2; ++a) {
+        Card& me = *c[r];
+        const std::string dir = a ? kernels::kernel_dir() : ref;
+        me.mods.push_back(std::make_unique<l0::Module>(me.ctx, dir + "/" + qk::tp_wide_out_variant(K, M, sh) + ".bin"));
+        me.ks.push_back(std::make_unique<l0::Kernel>(*me.mods.back(), kernels::gemm_sm_entry(t)));
+        l0::Kernel& g = *me.ks.back();
+        me.mods.push_back(std::make_unique<l0::Module>(me.ctx, dir + "/" + qk::tp_wide_sum_variant(r, M, sh) + ".bin"));
+        me.ks.push_back(std::make_unique<l0::Kernel>(*me.mods.back(), "tp_sum"));
+        l0::Kernel& s = *me.ks.back();
+        g.group_size(kernels::gemm_sm_wg_size(t));
+        s.group_size(qk::kTpWg);
+        s.arg_ptr(0, me.out[a]->ptr());
+        s.arg_ptr(1, me.land[a]->ptr());
+        s.arg_ptr(2, me.out[a]->ptr());
+        s.arg_ptr(3, me.fctr[a]->ptr());
+        s.arg_ptr(4, me.state[a]->ptr());
+        s.arg<uint32_t>(5, kSpin);
+        me.list[a] = std::make_unique<l0::CmdList>(l0::CmdList::regular(me.ctx));
+        for (uint32_t i = 0; i < kPairs; ++i) {
+          g.arg_ptr(0, me.w[i]->ptr());
+          g.arg_ptr(1, me.sc[i]->ptr());
+          g.arg_ptr(2, me.x->ptr());
+          g.arg_ptr(3, me.out[a]->ptr());
+          g.arg_ptr(4, c[1 - r]->land[a]->ptr());
+          g.arg_ptr(5, me.sctr[a]->ptr());
+          me.list[a]->launch(g, N / kernels::gemm_sm_cols(t), kernels::gemm_sm_grid_y(t));
+          me.list[a]->launch(s, qk::tp_fold_g(sh), M);
+        }
+        me.list[a]->close();
+      }
+    const auto run = [&](uint32_t a) {
+      const auto t0 = std::chrono::steady_clock::now();
+      for (auto& me : c) me->q.execute(*me->list[a], &me->f);
+      for (auto& me : c)
+        if (!me->f.wait_for(uint64_t(60) * 1000000000ull)) {
+          std::printf("FAIL: a card's list did not finish within 60 s\n");
+          std::exit(1);
+        }
+      return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kPairs;
+    };
+    run(0);
+    run(1);
+    bool same = true, clear = true;
+    for (auto& me : c) {
+      std::vector<uint32_t> o[2];
+      for (uint32_t a = 0; a < 2; ++a) {
+        o[a].resize(size_t(M) * N);
+        me->imm.copy(o[a].data(), me->out[a]->ptr(), o[a].size() * 4);
+        const uint32_t* st = me->state[a]->as<uint32_t>();
+        clear = clear && std::all_of(st, st + tp::kStateWords, [](uint32_t v) { return v == 0; });
+      }
+      same = same && o[0] == o[1];
+    }
+    report(sh.name + std::string(" M ") + std::to_string(M) + ": the sums bitwise " + ref + "'s on both cards", same);
+    report(sh.name + std::string(" M ") + std::to_string(M) + ": no wait failed", clear);
+    if (!same || !clear) rc = 1;
+    for (int w = 0; w < 3; ++w) {
+      run(0);
+      run(1);
+    }
+    std::vector<double> ra, rb;
+    for (int round = 0; round < 3; ++round) {
+      std::vector<double> ta, tb;
+      for (int i = 0; i < 20; ++i) {
+        ta.push_back(run(0));
+        tb.push_back(run(1));
+      }
+      std::sort(ta.begin(), ta.end());
+      std::sort(tb.begin(), tb.end());
+      ra.push_back(ta[10]);
+      rb.push_back(tb[10]);
+    }
+    std::sort(ra.begin(), ra.end());
+    std::sort(rb.begin(), rb.end());
+    std::printf("  time %s M %u: ref %.2f us, this build %.2f us a send-folded out_proj + tp_sum (x%.3f)\n", sh.name, M,
+                ra[1], rb[1], rb[1] / ra[1]);
+    for (auto& me : c) {
+      me->ks.clear();
+      me->mods.clear();
+    }
+  }
+  return rc || failures ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc > 2 && std::string(argv[1]) == "--stress") return stress(std::atof(argv[2]));
+  if (argc > 2 && std::string(argv[1]) == "--wide") return wide(argv[2], argc > 3 ? argv[3] : "q4m");
   if (l0::Context::gpu_count() < 1) {
     std::printf("SKIP: no GPU\n");
     return 77;

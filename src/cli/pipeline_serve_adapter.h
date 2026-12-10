@@ -1,32 +1,26 @@
 #pragma once
-// b70-serve --parallel pp - runtime::PipelineEngine (the model's layers over two B70s) as a
-// server::EngineIface, the two-card counterpart of EngineAdapter (src/cli/serve_adapters.h).
-// b70-serve instantiates it as PipelineEngineAdapterT<runtime::PipelineEngine>; the template
-// exists so the host test (tests/server/pp_serve_test.cc) runs the SAME adapter over a
-// device-free two-device engine. This header names no Level Zero type.
+// An engine with host-side calls (runtime::TpEngine, Qwen4ExpEngine, Qwen4ExpTpEngine) as a server::EngineIface, the
+// counterpart of EngineAdapter (src/cli/serve_adapters.h); a template, so host tests run the SAME adapter over a
+// device-free fake. This header names no Level Zero type.
 //
-// It is EngineAdapter's logic, line for line, over the pipeline engine's host-side calls
-// instead of a Control pointer and an immediate list:
-//   - prefill / step / reset / pos / max_len: PipelineEngine's (two-card prefill;
-//     greedy = device 1's argmax; sampled = device 1's logits row read back and filtered by
-//     server::filter_probs, the drawn id written on both devices with set_token);
-//   - prefix cache: PipelineEngine's snapshots, which are the ONE-CARD host layouts
-//     (the pipeline-parallel design; with MTP the head's hidden row and KV layer too), so the store
-//     keys them exactly as EngineAdapter does - kv_form() 0 (bf16) / 1 (int8): an entry is
-//     the same bytes whichever of --parallel 1 / 2 wrote it. The block hook on the pipeline's
-//     prefill (from the shadows mid-prompt), ingest for --prefix-split-last;
-//   - MTP (`--spec mtp`, `--spec mtp`): draft on device 1, verify on both, the
-//     host's acceptance (greedy argmax match; sampled: server::accept_sampled over the q rows
-//     of the drafts and the p rows of the verify), the commit deferred exactly as
-//     EngineAdapter defers it (truncate_to commits fewer);
-//   - external prompt lookup: the proposer's drafts written on both
-//     devices (set_draft_input), the same verify lists, server::accept_point_mass;
-//   - DFlash drafter on device 1 (`--spec dflash --parallel pp`): draft_tap (the drafter's block, its sparse q
-//     in the readback), the tap verify lists on both devices, the host's acceptance (greedy argmax match; sampled:
-//     server::accept_sparse) - EngineAdapter::step_dflash line for line; the commit replays the drafter's projection;
-//     the snapshots carry its ring and the store keys it (drafter_key).
+// It is EngineAdapter's logic, line for line, over the engine's host-side calls instead of a Control pointer and an
+// immediate list:
+//   - prefill / step / reset / pos / max_len: the engine's (greedy = its argmax; sampled = its logits row read back
+//     and filtered by server::filter_probs, the drawn id written with set_token);
+//   - prefix cache: the engine's snapshots, in the ONE-CARD host layouts (with MTP the head's hidden row and KV layer
+//     too), so the store keys them exactly as EngineAdapter does - kv_form() 0 (bf16) / 1 (int8). The block hook on
+//     the prefill (from the shadows mid-prompt), ingest for --prefix-split-last;
+//   - MTP (`--spec mtp`): draft, verify, the host's acceptance (greedy argmax match; sampled: server::accept_sampled
+//     over the q rows of the drafts and the p rows of the verify), the commit deferred exactly as EngineAdapter
+//     defers it (truncate_to commits fewer);
+//   - external prompt lookup: the proposer's drafts written (set_draft_input), the same verify lists,
+//     server::accept_point_mass;
+//   - a DFlash drafter (`--spec dflash`, engines with the tap drafter's calls): draft_tap (the drafter's block, its
+//     sparse q in the readback), the tap verify lists, the host's acceptance (greedy argmax match; sampled:
+//     server::accept_sparse) - EngineAdapter::step_dflash line for line; the commit replays the drafter's
+//     projection; the snapshots carry its ring and the store keys it (drafter_key).
 //
-// The engine's interface (what this calls; runtime::PipelineEngine and the test's fake):
+// The engine's interface (what this calls; the engines above and the test's fake):
 //   reset, prefill(ids), ingest(ids), generate(1), pos, max_len, kBlock, kMaxDraft,
 //   state_bytes, kv_bytes(n), kv_cache, save_state, load_state, save_kv, load_kv,
 //   set_block_hook, pending, set_token(id), read_logits_into(host, rows),
@@ -48,12 +42,10 @@
 #include <utility>
 #include <vector>
 
-#include "cli/bench_prompt.h"
 #include "runtime/buffer_sizes.h"   // runtime::KvCache (device-free)
 #include "runtime/dflash/dflash_control.h"   // DFlashDraftOut (a plain struct)
 #include "server/adaptive_k.h"
 #include "server/deps.h"
-#include "server/flash_next_dflash2_calib_seed.h"
 #include "server/spec_accept.h"
 #include "server/step_k.h"
 
@@ -64,7 +56,7 @@ template <class E> struct SlotsTraits;
 
 namespace cli::pp {
 
-// whether an engine has the tap drafter's calls (runtime::PipelineEngine does; Qwen4ExpEngine and the
+// whether an engine has the tap drafter's calls (runtime::TpEngine does; Qwen4ExpEngine and the
 // test fake do not) - the DFlash path is compiled only for those that do.
 template <class E, class = void>
 struct HasTapDrafter : std::false_type {};
@@ -101,6 +93,20 @@ template <class E, class = void>
 struct HasWideList : std::false_type {};
 template <class E>
 struct HasWideList<E, std::void_t<decltype(std::declval<const E&>().max_wide_k())>> : std::true_type {};
+
+// engines that read a sampled verify's candidate rows instead of the whole rows (both Qwen3.8-Flash-Next engines:
+// read_top_logits_into) - the acceptance then runs on them (server::TopRows) where the request's filter allows.
+template <class E, class = void>
+struct HasTopLogits : std::false_type {};
+template <class E>
+struct HasTopLogits<E, std::void_t<decltype(std::declval<E&>().read_top_logits_into(nullptr, nullptr, 1u))>>
+    : std::true_type {};
+// ... and the MTP head's draft rows as candidates too (read_draft_top_logits_into).
+template <class E, class = void>
+struct HasDraftTop : std::false_type {};
+template <class E>
+struct HasDraftTop<E, std::void_t<decltype(std::declval<E&>().read_draft_top_logits_into(nullptr, nullptr, 0u))>>
+    : std::true_type {};
 
 template <class Engine>
 struct PipelineEngineAdapterT : server::EngineIface {
@@ -150,6 +156,54 @@ struct PipelineEngineAdapterT : server::EngineIface {
   // The deepest K any proposer runs (DFlash's 7) - the per-K counters' size.
   static constexpr uint32_t kMaxIterK = 7;
 
+  // A sampled acceptance's p rows [0, rows) of the last verify as candidates (server::TopRows: each row's best
+  // Engine::kTopLogits ids and their logits, ~0.5 KB a row read back instead of ~1 MB) where the engine reads them and
+  // the request's filter is exact on them (server::top_rows_exact: top-k at most kTopLogits, no penalty); nullopt: the
+  // caller reads the whole rows.
+  std::optional<server::TopRows> read_top(const server::Sampling& sampling, uint32_t rows) {
+    if constexpr (HasTopLogits<Engine>::value) {
+      const uint32_t w = eng.top_logits_width(vocab_used);
+      if (w == 0 || !server::top_rows_exact(sampling, Engine::kTopLogits)) return std::nullopt;
+      top_ids_.resize(size_t(rows) * w);
+      top_logits_.resize(size_t(rows) * w);
+      eng.read_top_logits_into(top_ids_.data(), top_logits_.data(), rows);
+      return server::TopRows{top_ids_.data(), top_logits_.data(), w, Engine::kTopLogits};
+    }
+    (void)sampling, (void)rows;
+    return std::nullopt;
+  }
+  // The width of the MTP head's draft rows as candidates (read_draft_top) where the request reads the verify's rows as
+  // candidates (read_top's rule), else 0: the drafts are drawn from the whole rows.
+  uint32_t draft_top_width(const server::Sampling& sampling) {
+    if constexpr (HasDraftTop<Engine>::value) {
+      const uint32_t w = eng.top_logits_width(vocab_used);
+      return w != 0 && server::top_rows_exact(sampling, Engine::kTopLogits) ? w : 0;
+    }
+    (void)sampling;
+    return 0;
+  }
+  // draft i's head row as candidates at q_ids_ / q_logits_ row i (width w), the draw from it
+  uint32_t draft_from_top(const server::Sampling& sampling, uint32_t i, uint32_t w) {
+    if constexpr (HasDraftTop<Engine>::value) {
+      eng.read_draft_top_logits_into(q_ids_.data() + size_t(i) * w, q_logits_.data() + size_t(i) * w, i);
+      return server::sample_draft(server::TopRows{q_ids_.data(), q_logits_.data(), w, Engine::kTopLogits}, i,
+                                  vocab_used, sampling, rng);
+    }
+    (void)sampling, (void)i, (void)w;
+    throw std::logic_error("PipelineEngineAdapter: no candidate draft rows");
+  }
+  // The point-mass rule over the last verify's rows [0, k] for drafts d_1..d_k after x: on the candidates (read_top),
+  // else the whole rows read into `p`.
+  server::AcceptResult point_mass(const server::Sampling& sampling, uint32_t x, const std::vector<uint32_t>& d,
+                                  uint32_t k, float* p) {
+    if (const auto top = read_top(sampling, k + 1)) return server::accept_point_mass(*top, d.data(), k, vocab_used,
+                                                                                     sampling, rng);
+    eng.read_logits_into(p, k + 1);
+    std::vector<uint32_t> hist{x};
+    hist.insert(hist.end(), d.begin(), d.begin() + k);
+    return server::accept_point_mass(p, d.data(), k, vocab_used, V_, sampling, rng, hist);
+  }
+
   // b70-serve's reconfigure in place (cli/serve_reconfigure.h), between requests: the proposer this adapter was built
   // with at a K up to the one it was built with, or none (every argument 0 / false).
   void set_spec(uint32_t mtp_k, bool lookup, bool dflash, bool dflash_lookup) {
@@ -164,8 +218,8 @@ struct PipelineEngineAdapterT : server::EngineIface {
     first_ = false;
     eng.reset();
   }
-  // A request's images (runtime::PipelineEngine, runtime::TpEngine, runtime::qwen4exp::Qwen4ExpEngine /
-  // Qwen4ExpTpEngine); another engine takes none.
+  // A request's images (runtime::TpEngine, runtime::qwen4exp::Qwen4ExpEngine / Qwen4ExpTpEngine); another engine
+  // takes none.
   void set_media(std::shared_ptr<const runtime::PromptMedia> m) override {
     if constexpr (requires { eng.set_media(m); })
       eng.set_media(std::move(m));
@@ -245,10 +299,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
   uint32_t step(const server::Sampling& sampling) override {
     sample_first(sampling);
     flush_commit();
-    const uint32_t n = eng.pos();
-    const auto t = std::chrono::steady_clock::now();
     const uint32_t id = eng.generate(1)[0];
-    time_verify(n, 1, t);   // the plain step
     if (!sampling.greedy) sample_into_pending(sampling, false, {&id, 1});   // id: not yet in `seen`
     ++gen_tokens_;
     return id;
@@ -283,13 +334,8 @@ struct PipelineEngineAdapterT : server::EngineIface {
     const uint32_t x = eng.pending();
     server::AcceptResult a{};
     if (sampling.greedy) {
-      const auto td = std::chrono::steady_clock::now();
       eng.draft(k);
-      time_draft(n, k, td);
-      const auto tv = std::chrono::steady_clock::now();
       eng.verify(k);
-      pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
-      pending_rows_ = k + 1;
       pending_pos_ = n;
       a = server::accept_greedy(eng.verify_ids(), eng.draft_ids().data(), k);
     } else {
@@ -299,20 +345,31 @@ struct PipelineEngineAdapterT : server::EngineIface {
       // RNG order: the k draft samples, then accept_sampled's
       // uniforms, then its one correction / bonus draw.
       std::vector<uint32_t> hist{x};   // the pending id and the drafts so far: the repetition penalty's tail
-      const auto td = std::chrono::steady_clock::now();
+      // the head's rows as candidates (512 B a draft instead of ~1 MB) where the verify's are read so too
+      const uint32_t wq = draft_top_width(sampling);
+      q_ids_.resize(size_t(k) * wq);
+      q_logits_.resize(size_t(k) * wq);
       eng.draft(k, [&](uint32_t i) {
+        if (wq != 0) {
+          hist.push_back(draft_from_top(sampling, i, wq));
+          return hist.back();
+        }
         eng.read_draft_logits_into(q + size_t(i) * V_, i);
         hist.push_back(server::sample_draft(q + size_t(i) * V_, vocab_used, sampling, rng, hist));
         return hist.back();
       });
-      time_draft(n, k, td);
-      const auto tv = std::chrono::steady_clock::now();
       eng.verify(k);
-      pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
-      pending_rows_ = k + 1;
       pending_pos_ = n;
-      eng.read_logits_into(p, k + 1);
-      a = server::accept_sampled(p, q, eng.draft_ids().data(), k, vocab_used, V_, sampling, rng, hist);
+      const auto top = read_top(sampling, k + 1);
+      if (top && wq != 0) {
+        a = server::accept_sampled(*top, server::TopRows{q_ids_.data(), q_logits_.data(), wq, Engine::kTopLogits},
+                                   eng.draft_ids().data(), k, vocab_used, sampling, rng);
+      } else if (top) {
+        a = server::accept_sampled(*top, q, eng.draft_ids().data(), k, vocab_used, V_, sampling, rng);
+      } else {
+        eng.read_logits_into(p, k + 1);
+        a = server::accept_sampled(p, q, eng.draft_ids().data(), k, vocab_used, V_, sampling, rng, hist);
+      }
     }
     return spec_run(n, x, k, a, eng.draft_ids());
   }
@@ -340,7 +397,6 @@ struct PipelineEngineAdapterT : server::EngineIface {
       const uint32_t n = eng.pos();
       const uint32_t x = eng.pending();
       int v = -1;
-      const auto td = std::chrono::steady_clock::now();
       if (candidate.empty()) {
         eng.draft(k, {}, [&](uint32_t i, float p) {
           v = choose(i + 1, p);
@@ -367,13 +423,9 @@ struct PipelineEngineAdapterT : server::EngineIface {
           return lookup_run(sampling, x, candidate);
         }
       }
-      time_draft(n, k, td);
       const uint32_t kv = v < 0 ? std::min(k, static_cast<uint32_t>(eng.draft_ids().size())) : static_cast<uint32_t>(v);
       ++mtp_iters_at_k[kv];
-      const auto tv = std::chrono::steady_clock::now();
       eng.verify(kv);
-      pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
-      pending_rows_ = kv + 1;
       pending_pos_ = n;
       const server::AcceptResult a = server::accept_greedy(eng.verify_ids(), eng.draft_ids().data(), kv);
       return spec_run(n, x, kv, a, eng.draft_ids());
@@ -420,9 +472,10 @@ struct PipelineEngineAdapterT : server::EngineIface {
   template <class E = Engine>
   std::vector<uint32_t> step_dflash(const server::Sampling& sampling, uint32_t k_req) {
     static_assert(HasTapDrafter<E>::value, "step_dflash needs an engine with a tap drafter");
-    // with the stop (set_draft_stop) the drafter drafts its deepest block whenever the policy drafts at all, and the
-    // round verifies the count with the most expected ids per cost (stop_count)
-    uint32_t k = std::min({stop_ && k_req > 0 ? k_ : k_req, k_, eng.max_verify_k()});
+    // with the stop (set_draft_stop) the round verifies the count of the k_req drafts with the most expected ids per
+    // cost (stop_count); a one-request server asks the deepest block whenever the policy drafts at all
+    // (drafts_deepest), a lone row beside several requests' rows its policy's K (the scheduler's checks)
+    uint32_t k = std::min({k_req, k_, eng.max_verify_k()});
     if (!sampling.greedy && !eng.tap_samples()) k = 0;   // a v1 drafter drafts greedily only
     verified_ = k;
     if (k == 0) {
@@ -434,17 +487,12 @@ struct PipelineEngineAdapterT : server::EngineIface {
     server::AcceptResult a{};
     std::vector<uint32_t> drafts;
     // the readback is read after verify(k) - under TP the drafter's tails (the selector) ride with it.
-    // The draft pass and the verify are two calls here; the draft pass is timed on its own.
-    const auto td = std::chrono::steady_clock::now();
+    // The draft pass and the verify are two calls here.
     float p[kMaxIterK];
     if (sampling.greedy) {
       const runtime::dflash::DFlashDraftOut& o = eng.draft_tap(k, 0.0f, 0);
-      time_draft(n, k, td);
       k = stop_count(n, o, k, 1.0f, p);
-      const auto tv = std::chrono::steady_clock::now();
       eng.verify(k);
-      pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
-      pending_rows_ = k + 1;
       pending_pos_ = n;
       drafts.assign(o.ids, o.ids + k);
       a = server::accept_greedy(eng.verify_ids(), drafts.data(), k);
@@ -454,22 +502,22 @@ struct PipelineEngineAdapterT : server::EngineIface {
       const uint64_t seed = rng();
       const float T = server::dflash_temperature(sampling);
       const runtime::dflash::DFlashDraftOut& o = eng.draft_tap(k, T, seed);
-      time_draft(n, k, td);
       k = stop_count(n, o, k, T, p);
-      const auto tv = std::chrono::steady_clock::now();
       eng.verify(k);
-      pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
-      pending_rows_ = k + 1;
       pending_pos_ = n;
       drafts.assign(o.ids, o.ids + k);
       server::SparseQ q[kMaxIterK];
       for (uint32_t j = 0; j < k; ++j)
         q[j] = server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T);
-      float* pr = rows_;
-      eng.read_logits_into(pr, k + 1);
-      std::vector<uint32_t> hist{x};
-      hist.insert(hist.end(), drafts.begin(), drafts.end());
-      a = server::accept_sparse(pr, q, drafts.data(), k, vocab_used, V_, sampling, rng, hist);
+      if (const auto top = read_top(sampling, k + 1)) {
+        a = server::accept_sparse(*top, q, drafts.data(), k, vocab_used, sampling, rng);
+      } else {
+        float* pr = rows_;
+        eng.read_logits_into(pr, k + 1);
+        std::vector<uint32_t> hist{x};
+        hist.insert(hist.end(), drafts.begin(), drafts.end());
+        a = server::accept_sparse(pr, q, drafts.data(), k, vocab_used, V_, sampling, rng, hist);
+      }
     }
     if (stop_ && live_)   // the verified drafts up to the first rejection
       for (uint32_t j = 0; j < k && j <= a.accepted; ++j) calib_.observe(j, p[j], j < a.accepted);
@@ -479,32 +527,22 @@ struct PipelineEngineAdapterT : server::EngineIface {
   // Of the k drafts of `o`, the count to verify: without the stop all k; with it the count with the most expected ids
   // per cost (Inkling's DFlash 2 round) - draft j kept with its selector probability (softmax of its 16 scores at T)
   // calibrated at its position by the drafts verified so far (server::DraftCalib), their running product the odds the
-  // first j are all kept, priced on the round costs the server measures (LiveCost: verify[j] + the draft pass).
+  // first j are all kept, priced on the round costs (LiveCost: verify[j] + the draft pass).
   // p[j]: the selector probability of draft j (the calibration's input).
   uint32_t stop_count(uint32_t pos, const runtime::dflash::DFlashDraftOut& o, uint32_t k, float T, float* p) {
     if (!stop_ || live_ == nullptr) return k;
     for (uint32_t j = 0; j < k; ++j)
       p[j] = float(server::dflash_q(o.cand[j], o.scores[j], runtime::dflash::DFlashDraftOut::kTopK, T).prob(o.ids[j]));
-    const server::MtpCost c = live_->at(pos);
-    double kept = 1.0, ids = 1.0, best = 0.0, verify = 0.0;
-    uint32_t at = k;
-    for (uint32_t j = 0; j < k; ++j) {
-      kept *= calib_.rate(j, p[j]);
-      ids += kept;
-      verify = std::max(verify, c.verify[j + 1]);   // a wider verify never costs less (the timings' noise aside)
-      const double rate = ids / (verify + c.draft[j]);
-      if (rate > best) {
-        best = rate;
-        at = j + 1;
-      }
-    }
-    verified_ = at;
-    return at;
+    verified_ = server::dflash_stop(calib_, live_->at(pos), p, k);
+    return verified_;
   }
   // the drafts the last round verified (the policy observes those)
   uint32_t drafted(uint32_t k) override { return df_ ? std::min(k, verified_) : k; }
-  // the DFlash round's stop (stop_count) on or off
-  void set_draft_stop(bool on) { stop_ = on; }
+  // the DFlash round's stop (stop_count) on or off, calibrated from `seed` (the model's drafter's measured rates)
+  void set_draft_stop(bool on, const server::DraftCalib::SeedTable& seed) {
+    stop_ = on;
+    calib_ = server::DraftCalib{seed, 100.0};
+  }
   bool drafts_deepest() override { return df_ && stop_; }
 
   // --- prompt lookup inside DFlash (EngineAdapter::step_drafts_or_many) ----------------
@@ -532,21 +570,14 @@ struct PipelineEngineAdapterT : server::EngineIface {
       }
       const uint32_t n = eng.pos();
       for (uint32_t i = 0; i < k; ++i) eng.set_draft_input(i, d[i]);
-      const auto tv = std::chrono::steady_clock::now();
       eng.verify(k);
-      pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
-      pending_rows_ = k + 1;
       pending_pos_ = n;
       server::AcceptResult a{};
       if (sampling.greedy) {
         a = server::accept_greedy(eng.verify_ids(), d.data(), k);
       } else {
         seed_rng(sampling);
-        float* p = rows_;
-        eng.read_logits_into(p, k + 1);
-        std::vector<uint32_t> hist{x};
-        hist.insert(hist.end(), d.begin(), d.begin() + k);
-        a = server::accept_point_mass(p, d.data(), k, vocab_used, V_, sampling, rng, hist);
+        a = point_mass(sampling, x, d, k, rows_);
       }
       return spec_run(n, x, k, a, d, true);
     } else {
@@ -582,8 +613,8 @@ struct PipelineEngineAdapterT : server::EngineIface {
       o.wide_after = 2;
     }
   }
-  // The measured costs (LiveCost) the server prices a lookup verify with against the head's round: up to the head's
-  // rows from the round table, the 16-row list from the wide widths' (the RowCost prior until one is timed).
+  // The costs (LiveCost, the model's table) the server prices a lookup verify with against the head's round: up to the
+  // head's rows from the round table, the 16-row list from the wide widths' (RowCost).
   double round_cost(uint32_t pos, uint32_t k) override {
     if (live_ == nullptr) return 0;
     const server::MtpCost c = live_->at(pos);
@@ -649,21 +680,14 @@ struct PipelineEngineAdapterT : server::EngineIface {
     const uint32_t kl = wide ? E::kWideK : k;
     for (uint32_t i = 0; i < kl; ++i) eng.set_draft_input(i, d[std::min(i, k - 1)]);
     if (wide) ++lk_wide_;
-    const auto tv = std::chrono::steady_clock::now();
     eng.verify(kl);
-    pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
-    pending_rows_ = kl + 1;
     pending_pos_ = n;
     server::AcceptResult a{};
     if (sampling.greedy) {
       a = server::accept_greedy(eng.verify_ids(), d.data(), k);
     } else {
       seed_rng(sampling);
-      float* p = rows_;
-      eng.read_logits_into(p, k + 1);
-      std::vector<uint32_t> hist{x};
-      hist.insert(hist.end(), d.begin(), d.begin() + k);
-      a = server::accept_point_mass(p, d.data(), k, vocab_used, V_, sampling, rng, hist);
+      a = point_mass(sampling, x, d, k, rows_);
     }
     return spec_run(n, x, k, a, d, true);
   }
@@ -682,21 +706,14 @@ struct PipelineEngineAdapterT : server::EngineIface {
     if (k == 0) return {step(sampling)};   // no match, or the last positions of max_len
     const uint32_t n = eng.pos();
     for (uint32_t i = 0; i < k; ++i) eng.set_draft_input(i, d[i]);
-    const auto tv = std::chrono::steady_clock::now();
     eng.verify(k);
-    pending_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv).count();
-    pending_rows_ = k + 1;
     pending_pos_ = n;
     server::AcceptResult a{};
     if (sampling.greedy) {
       a = server::accept_greedy(eng.verify_ids(), d.data(), k);
     } else {
       seed_rng(sampling);
-      float* p = rows_ + size_t(Engine::kMaxDraft) * V_;
-      eng.read_logits_into(p, k + 1);
-      std::vector<uint32_t> hist{x};
-      hist.insert(hist.end(), d.begin(), d.begin() + k);
-      a = server::accept_point_mass(p, d.data(), k, vocab_used, V_, sampling, rng, hist);
+      a = point_mass(sampling, x, d, k, rows_ + size_t(Engine::kMaxDraft) * V_);
     }
     return spec_run(n, x, k, a, d);
   }
@@ -716,9 +733,7 @@ struct PipelineEngineAdapterT : server::EngineIface {
     if (pending_lookup_) lk_ids_ -= pending_j_ - m;   // the lookup share counts kept ids only
     pending_ = false;
     pending_lookup_ = false;
-    const auto t = std::chrono::steady_clock::now();
     eng.commit(m, m < pending_j_ ? pending_drafts_[m] : pending_next_);
-    time_verify(pending_pos_, pending_rows_, t, pending_ms_);   // the verify with its (shortened) commit
   }
 
   // `defer` (an engine with HasDeferredCommit): the drafter's projection stays pending for the next submit.
@@ -726,79 +741,14 @@ struct PipelineEngineAdapterT : server::EngineIface {
     if (!pending_) return;
     pending_ = false;
     pending_lookup_ = false;
-    const auto t = std::chrono::steady_clock::now();
     if constexpr (HasDeferredCommit<Engine>::value)
       eng.commit(pending_j_, pending_next_, defer);
     else
       eng.commit(pending_j_, pending_next_);
-    time_verify(pending_pos_, pending_rows_, t, pending_ms_);
   }
 
-  // --- the round costs measured as the server serves (server::LiveCost), as EngineAdapter's -------------
+  // the round costs the DFlash stop prices at (server::LiveCost: the model's table), as EngineAdapter's
   void set_live_costs(server::LiveCost* live) { live_ = live; }
-
-  std::pair<std::array<double, server::LiveCost::kRows>, double> measure_costs(server::LiveCost& live) {
-    constexpr uint32_t kDepth = server::LiveCost::kFirstDepth, kTimed = 8;
-    std::vector<uint32_t> ids(kDepth);
-    for (uint32_t i = 0; i < kDepth; ++i) ids[i] = cli::kBenchPrompt[i % cli::kBenchPromptLen];
-    reset();
-    eng.prefill(ids);
-    std::array<double, server::LiveCost::kRows> ms{};
-    double draft_ms = 0;
-    std::array<server::TimingMedian, server::LiveCost::kRows> med;   // each width's timings
-    server::TimingMedian draft_med;
-    const auto since = [](auto t) {
-      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
-    };
-    const uint32_t kMeas = std::min<uint32_t>(server::LiveCost::kRows, eng.max_verify_k() + 1);
-    for (uint32_t rows = 1; rows <= kMeas; ++rows) {
-      const uint32_t k = rows - 1;
-      for (uint32_t i = 0; i < k; ++i) eng.set_draft_input(i, cli::kBenchPrompt[i % cli::kBenchPromptLen]);
-      for (uint32_t i = 0; i <= kTimed; ++i) {
-        const auto t = std::chrono::steady_clock::now();
-        eng.verify(k);
-        eng.commit(0, cli::kBenchPrompt[i % cli::kBenchPromptLen]);   // one id: the round's commit
-        if (i) med[rows - 1].add(since(t));
-      }
-    }
-    for (uint32_t r = 0; r < kMeas; ++r) ms[r] = med[r].get();
-    for (uint32_t rows = kMeas + 1; rows <= server::LiveCost::kRows; ++rows)   // no list that wide: extrapolate
-      ms[rows - 1] = ms[kMeas - 1] + (ms[kMeas - 1] - ms[kMeas - 2]) * (rows - kMeas);
-    for (uint32_t i = 0; k_ > 0 && i <= kTimed; ++i) {
-      const auto t = std::chrono::steady_clock::now();
-      const uint32_t kd = std::min(k_, eng.max_verify_k());
-      bool tap = false;
-      if constexpr (kTap) {
-        tap = df_;
-        if (tap) (void)eng.draft_tap(kd, 0.0f, 0);
-        else eng.draft(kd);
-      } else {
-        eng.draft(kd);
-      }
-      if (i) draft_med.add(since(t));
-      if (tap) {   // the block's tail rides in the next verify, which the next draft_tap requires first (untimed)
-        eng.verify(kd);
-        eng.commit(0, cli::kBenchPrompt[i % cli::kBenchPromptLen]);
-      }
-    }
-    draft_ms = draft_med.get();
-    reset();
-    // lists narrower than 8 rows: the 8-row cost above is a line through the widest two, too noisy to rescale the
-    // 16-row prior by (Qwen3.8-Flash-Next's 4-row lists: 1.50 -> 1.80 plain steps between two loads moved the 16-row
-    // price past the narrow verify's on every copied run)
-    if (k_ > 0) live.seed(kDepth, ms, draft_ms, kMeas == server::LiveCost::kRows);
-    return {ms, draft_ms};
-  }
-
-  void time_verify(uint32_t pos, uint32_t rows, std::chrono::steady_clock::time_point t, double more_ms = 0) {
-    if (live_)
-      live_->verify(pos, rows,
-                    more_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
-  }
-  void time_draft(uint32_t pos, uint32_t k, std::chrono::steady_clock::time_point t) {
-    if (live_)
-      live_->draft(pos, k, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
-  }
 
   void seed_rng(const server::Sampling& sampling) {
     if (!rng_seeded) {
@@ -872,9 +822,14 @@ struct PipelineEngineAdapterT : server::EngineIface {
 
   // The step's logits row (device 1's), filtered and drawn as EngineAdapter's sample(); the
   // id replaces the argmax as the pending id on both devices. The RNG seeds itself once per request.
-  // `host`: the row is in place already (load_head's).
+  // `host`: the row is in place already (load_head's). Read as candidates where read_top reads them: the same id.
   void sample_into_pending(const server::Sampling& sampling, bool host = false, std::span<const uint32_t> tail = {}) {
     seed_rng(sampling);
+    if (!host)
+      if (const auto top = read_top(sampling, 1)) {
+        eng.set_token(server::draw(*top, 0, vocab_used, sampling, rng));
+        return;
+      }
     float* row = rows_ + size_t(Engine::kMaxDraft) * V_;
     if (!host) eng.read_logits_into(row, 1);
     eng.set_token(server::draw(server::filter_probs(row, vocab_used, sampling, tail), rng));
@@ -903,16 +858,17 @@ struct PipelineEngineAdapterT : server::EngineIface {
   bool pending_ = false;
   uint32_t pending_pos_ = 0, pending_j_ = 0, pending_next_ = 0;
   std::vector<uint32_t> pending_drafts_;
+  std::vector<uint32_t> top_ids_;   // read_top's candidate rows
+  std::vector<float> top_logits_;
+  std::vector<uint32_t> q_ids_;     // the MTP head's draft rows as candidates (draft_from_top)
+  std::vector<float> q_logits_;
   uint64_t mtp_iters = 0, mtp_drafted = 0, mtp_accepted = 0;
   uint64_t pos_tested_[kMaxIterK] = {}, pos_kept_[kMaxIterK] = {};   // since the last prefill, by draft position
   uint64_t mtp_iters_at_k[kMaxIterK + 1] = {};
-  // The round costs this adapter times into `live_` (server::LiveCost) as the server serves (EngineAdapter's).
-  server::LiveCost* live_ = nullptr;
+  server::LiveCost* live_ = nullptr;                              // set_live_costs
   bool stop_ = false;                                             // set_draft_stop
-  server::DraftCalib calib_{server::kFlashNextDflash2CalibSeed, 100.0};   // the stop's calibration (Flash-Next's seed)
+  server::DraftCalib calib_;                                      // the stop's calibration (set_draft_stop's seed)
   uint32_t verified_ = 0;                                         // the last DFlash round's verified drafts
-  uint32_t pending_rows_ = 0;
-  double pending_ms_ = 0;
 };
 
 }  // namespace cli::pp

@@ -68,7 +68,7 @@ std::vector<Engine::SnapRun> Engine::state_runs(uint32_t pos) const {
       runs.push_back({m, own, part, false});
     } else if (k == Kind::WindowRing) {
       const size_t row = tp_.kv_n() * sizeof(uint16_t), ring = size_t(kRing) * row;
-      for (uint32_t s = 0; s < share_.window; ++s) {
+      for (uint32_t s = 0; s < desc_.window_visits; ++s) {
         // Positions pos - kStateRows .. pos - 1, ascending, at ring slot q & (kRing - 1) (a position before 0 too:
         // its row is zero on the host, written back as zeros).
         for (int64_t q = int64_t(pos) - kStateRows; q < int64_t(pos);) {
@@ -90,7 +90,7 @@ std::vector<Engine::SnapRun> Engine::kv_runs(uint32_t begin, uint32_t end) const
   for (const SnapTensor t : kTensors) {
     l0::Mem* m = snapshot_buffer(t);
     if (m == nullptr || kind_of(t) != Kind::Positioned) continue;
-    const uint32_t slots = drafter_tensor(t) ? 1 : share_.full;
+    const uint32_t slots = drafter_tensor(t) ? 1 : desc_.full_visits;
     const size_t slot = m->size() / slots, row = slot / kv_rows_;
     for (uint32_t s = 0; s < slots; ++s) {
       if (!pool_) {
@@ -119,7 +119,7 @@ size_t Engine::shadow_image(SnapTensor t) const {
 }
 
 void Engine::record_visit_shadow(l0::CmdList& list, uint32_t visit, uint32_t shadow) {
-  const auto& mem = *buffers_.handoff.snapshot_shadow;
+  const auto& mem = *buffers_.shadow.snapshot_shadow;
   auto* base = static_cast<std::byte*>(mem.ptr()) + shadow * (mem.size() / 2);
   // the selected request's part of each tensor (state_runs'), at the same offset in its image
   const auto copy = [&](SnapTensor t, size_t offset, size_t bytes) {
@@ -134,17 +134,17 @@ void Engine::record_visit_shadow(l0::CmdList& list, uint32_t visit, uint32_t sha
     return;
   }
   const auto& v = desc_.visits[visit];
-  const size_t here = visit - stage_.first, kv = 3 * size_t(tp_.kv_n()) * sizeof(float);
+  const size_t kv = 3 * size_t(tp_.kv_n()) * sizeof(float);
   const size_t hidden = 3 * size_t(D::hidden) * sizeof(float);
   if (v.window) {
     const size_t ring = size_t(kRing) * tp_.kv_n() * sizeof(uint16_t);
-    copy(SnapTensor::RingK, slot(v) * ring, ring);
-    copy(SnapTensor::RingV, slot(v) * ring, ring);
+    copy(SnapTensor::RingK, v.kv_slot * ring, ring);
+    copy(SnapTensor::RingV, v.kv_slot * ring, ring);
   }
-  copy(SnapTensor::ConvK, here * kv, kv);
-  copy(SnapTensor::ConvV, here * kv, kv);
-  copy(SnapTensor::ConvAttn, here * hidden, hidden);
-  copy(SnapTensor::ConvMlp, here * hidden, hidden);
+  copy(SnapTensor::ConvK, visit * kv, kv);
+  copy(SnapTensor::ConvV, visit * kv, kv);
+  copy(SnapTensor::ConvAttn, visit * hidden, hidden);
+  copy(SnapTensor::ConvMlp, visit * hidden, hidden);
 }
 
 size_t Engine::state_bytes() const {

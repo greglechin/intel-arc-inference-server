@@ -33,6 +33,27 @@ void DraftCalib::observe(uint32_t i, float p, bool accepted) {
   n_.at(i)[b] = decay_ * n_[i][b] + 1.0;
 }
 
+uint32_t dflash_stop(const DraftCalib& calib, const MtpCost& c, const float* p, uint32_t k) {
+  // a count is priced at the cheapest list of at least its rows: where a wider list costs less (tp's 5-row list, the
+  // 8-row lists' form, against its 4-row one, every row the plain step's), the wider count has more ids at that
+  // price, so a tie goes to it and the narrower count is never chosen
+  double cheapest[DraftCalib::kPositions + 1];
+  cheapest[k] = c.verify[k];
+  for (uint32_t j = k; j-- > 1;) cheapest[j] = std::min(c.verify[j], cheapest[j + 1]);
+  double kept = 1.0, ids = 1.0, best = 0.0;
+  uint32_t at = k;
+  for (uint32_t j = 0; j < k; ++j) {
+    kept *= calib.rate(j, p[j]);
+    ids += kept;
+    const double rate = ids / (cheapest[j + 1] + c.draft[j]);
+    if (rate >= best) {
+      best = rate;
+      at = j + 1;
+    }
+  }
+  return at;
+}
+
 StepK::StepK(const StepKOptions& opts, DraftCalib& calib)
     : o_(opts), calib_(calib), max_k_(std::min({opts.max_k, opts.cost.max_k(), DraftCalib::kPositions})) {
   if (!(opts.prior_weight > 0) || !(opts.prior > 0 && opts.prior <= 1))

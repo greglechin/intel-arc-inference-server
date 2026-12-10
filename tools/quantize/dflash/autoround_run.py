@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Stage `quant` of tools/quantize/quantize_dflash.sh: AutoRound on the real non-causal DFlash 2 drafter.
+"""Stage `quant` of tools/quantize/quantize_dflash.sh: AutoRound on the DFlash 2 drafter.
 
     autoround_run.py --drafter <snapshot> --target <quantised target snapshot> --taps <dir> --out <dir>
                      [--iters 200] [--nsamples 128] [--anchors 32] [--batch-size 8]
@@ -88,7 +88,7 @@ def main() -> None:
     recipe = {
         "autoround": autoround_info(), "call": call, "settings": {**kw, "format": "auto_round:auto_gptq",
                                                                   "quant_lm_head": False},
-        "model": "tools/quantize/dflash/model.py DFlash2Calib (dflash_ref.py's forward, non-causal, batched)",
+        "model": "tools/quantize/dflash/model.py DFlash2Calib (dflash_ref.py's batched forward)",
         "calibration": {**summary, "taps": os.path.abspath(a.taps), "seed": a.seed,
                         "target": os.path.abspath(a.target), "target_layer_ids": data.cfg.target_layer_ids,
                         "requests": sorted({e["name"] for e in data.entries}), "held_out": HELD_OUT},

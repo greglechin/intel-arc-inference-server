@@ -105,6 +105,19 @@
 #ifndef BF16_DPAS
 #define BF16_DPAS 0
 #endif
+// BF16_XREG (the scalar chain, on by default where a sub-group's K slice is 128 words - K 2048 at the {16, 16} tiling -
+// and M <= 8): the rows' K slices read once into registers (8 words a lane) and broadcast a step instead of 8 x M vector
+// loads a step, the rows' chains stepped side by side element by element - every row's sum the same terms in the same
+// order, bitwise (qwen4exp_kernels_test --bench-bf16-xreg, q4m: a||b 8 rows 5.17 -> 3.78 us, the router 6.77 -> 4.97;
+// 1 row 2.03 -> 1.84 / 3.47 -> 3.34). Flash-Next's K 2560 slice (10 words a lane) lost: a||b 8 rows 6.74 -> 7.56 us,
+// the router 9.23 -> 10.22. BF16_XREG 0 is the step loop below it (the bench's _X0 twin).
+#ifndef BF16_XREG
+#if KSPLIT > 1 && !BF16_DPAS && !GEMV_KMAJOR && GEMV_AHEAD == 1 && K8_PER_SG * 8 == 128 && M <= 8
+#define BF16_XREG 1
+#else
+#define BF16_XREG 0
+#endif
+#endif
 #if BF16_DPAS && (M > 16 || (K8_PER_SG % 4) != 0 || GEMV_KMAJOR)
 #error "gemv_bf16: BF16_DPAS takes up to 16 rows, K slices of whole k32 pairs, the [n_tile][k8] order"
 #endif
@@ -231,6 +244,26 @@ __kernel void gemv_bf16(__global const ushort* restrict w,
       BF16_STEP(wv, (k0 + j))
     }
     tile += GEMV_AHEAD * step;
+  }
+#elif BF16_XREG
+  // the sub-group's K slice of every row in registers (lane l: elements l + 16 i), each step's 8 k of a row broadcast
+  // from them; the rows' chains interleaved element by element - each row's sum in BF16_STEP's order (header, BF16_XREG)
+  float xf[M][8];
+  for (int m = 0; m < M; ++m) {
+    const ushort8 v = intel_sub_group_block_read_us8(x + (size_t)m * K + k8_0 * 8);
+    xf[m][0] = bf16f(v.s0); xf[m][1] = bf16f(v.s1); xf[m][2] = bf16f(v.s2); xf[m][3] = bf16f(v.s3);
+    xf[m][4] = bf16f(v.s4); xf[m][5] = bf16f(v.s5); xf[m][6] = bf16f(v.s6); xf[m][7] = bf16f(v.s7);
+  }
+  __attribute__((opencl_unroll_hint))
+  for (uint st = 0; st < K8_PER_SG; ++st, tile += 128) {
+    const ushort8 wv = intel_sub_group_block_read_us8(tile);
+    const float wf[8] = {bf16f(wv.s0), bf16f(wv.s1), bf16f(wv.s2), bf16f(wv.s3),
+                         bf16f(wv.s4), bf16f(wv.s5), bf16f(wv.s6), bf16f(wv.s7)};
+    __attribute__((opencl_unroll_hint))
+    for (uint e = 0; e < 8; ++e)
+      __attribute__((opencl_unroll_hint))
+      for (int m = 0; m < M; ++m)
+        acc[m] += wf[e] * sub_group_broadcast(xf[m][(st * 8 + e) / SG], (st * 8 + e) % SG);
   }
 #else
   for (uint k8 = k8_0; k8 < k8_0 + K8_PER_SG; ++k8, tile += 128) {

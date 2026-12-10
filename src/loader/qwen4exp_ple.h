@@ -107,7 +107,7 @@ bool q4_ple_checked(const Q4PleHost& h, size_t* rows = nullptr);
 void q4_ple_mark_checked(const Q4PleHost& h, size_t rows);
 
 struct Q4PleTable {                        // 16 host-USM ranges (q) + 16 (scales); device-visible
-  std::vector<std::unique_ptr<l0::Mem>> q, s;   // q empty under --n-gram-location ssd (the rows stay on the drive)
+  std::vector<std::shared_ptr<l0::Mem>> q, s;   // q empty under --n-gram-location ssd (the rows stay on the drive)
   std::unique_ptr<l0::Mem> ptrs;           // device u64 [32]: q[0..15] (0 without them), s[0..15] - the kernel's table
   size_t bytes = 0;
   Q4PleScale scale = Q4PleScale::F32;

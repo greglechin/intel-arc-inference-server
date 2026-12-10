@@ -2,8 +2,8 @@
 // checkpoint (the synthetic real-width one: tools/oracle/qwen4exp_ref.py synth-ckpt; our export at
 // --layers N), no golden set needed.
 //
-//   1. plan == allocation: every device's memory_use() components equal runtime::qwen4exp::plan's (model, KV +
-//      indexer keys + tails, decode state = control + GDN / PLE state + scratch + link), and the list's launches
+//   1. plan == allocation: memory_use()'s components equal runtime::qwen4exp::plan's (model, KV +
+//      indexer keys + tails, decode state = control + GDN / PLE state + scratch), and the list's launches
 //      equal decode_launches (one card: 75 at --layers 4, 779 at 48)
 //   2. replay determinism: two reset + ingest(prompt) + generate(32) runs bitwise - the logits, every layer's route
 //      row, every QSA layer's selection and its 512th / 513th diagnostic, every layer's persistent bytes (KV, the
@@ -13,7 +13,7 @@
 //      free run's own selections step by step, it reproduces the free run bitwise (logits and every state) - the
 //      injection path changes where the lists come from, nothing else
 //
-// argv: <checkpoint> <ids file> [prompt length] [pp2 | pp2:<split>] [layers:<N>] [int8]
+// argv: <checkpoint> <ids file> [prompt length] [layers:<N>] [int8]
 // The prompt is the file's first <prompt length> ids (default all of them; > 2051 exercises the selection). Exit
 // 77 (SKIP) when the checkpoint, its PLE file or the ids are absent.
 #include <cstdint>
@@ -33,7 +33,7 @@ constexpr uint32_t kGen = 32;
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: %s <checkpoint> <ids> [prompt length] [pp2[:split]] [layers:N] [int8]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <checkpoint> <ids> [prompt length] [layers:N] [int8]\n", argv[0]);
     return 2;
   }
   qwen4exp_rig::Options o;
@@ -41,9 +41,7 @@ int main(int argc, char** argv) {
   uint32_t plen = 0;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
-    if (a == "pp2") o.devices = 2;
-    else if (a.rfind("pp2:", 0) == 0) { o.devices = 2; o.split = uint32_t(std::strtoul(a.c_str() + 4, nullptr, 10)); }
-    else if (a.rfind("layers:", 0) == 0) o.layers = uint32_t(std::strtoul(a.c_str() + 7, nullptr, 10));
+    if (a.rfind("layers:", 0) == 0) o.layers = uint32_t(std::strtoul(a.c_str() + 7, nullptr, 10));
     else if (a == "int8") o.int8_head = true;
     else if (!a.empty() && a.find_first_not_of("0123456789") == std::string::npos) plen = uint32_t(std::stoul(a));
     else {
@@ -63,10 +61,6 @@ int main(int argc, char** argv) {
     return 77;
   }
   if (plen && plen < ids.size()) ids.resize(plen);
-  if (o.devices == 2 && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: pp2 needs two GPUs, Level Zero shows %u\n", l0::Context::gpu_count());
-    return 77;
-  }
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::build(rig, snap, o);
   rq::Qwen4ExpEngine& eng = *rig.eng;
@@ -75,18 +69,18 @@ int main(int argc, char** argv) {
 
   // --- 1. plan == allocation; the launches -----------------------------------------------------------------------
   const std::vector<rq::DevicePlan> plan = rq::plan(d, p, eng.max_len(), o.int8_head, false);
-  for (uint32_t dev = 0; dev < eng.devices(); ++dev) {
-    const runtime::MemoryComponents m = eng.memory_use(dev);
-    std::printf("device %u: model %zu / plan %zu, kv %zu / %zu, decode state %zu / %zu\n", dev, m.model, plan[dev].model,
-                m.kv, plan[dev].kv, m.decode_state, plan[dev].decode_state);
-    CHECK_EQ(m.model, plan[dev].model);
-    CHECK_EQ(m.kv, plan[dev].kv);
-    CHECK_EQ(m.decode_state, plan[dev].decode_state);
+  {
+    const runtime::MemoryComponents m = eng.memory_use();
+    std::printf("model %zu / plan %zu, kv %zu / %zu, decode state %zu / %zu\n", m.model, plan[0].model, m.kv, plan[0].kv,
+                m.decode_state, plan[0].decode_state);
+    CHECK_EQ(m.model, plan[0].model);
+    CHECK_EQ(m.kv, plan[0].kv);
+    CHECK_EQ(m.decode_state, plan[0].decode_state);
   }
   CHECK_EQ(eng.launches(), rq::decode_launches(d, p));
-  std::printf("%s: %u layers on %u device(s), %zu launches a token (flash attention), %zu with injected selections; the "
+  std::printf("%s: %u layers on one card, %zu launches a token (flash attention), %zu with injected selections; the "
               "PLE table's %zu host pages read back by the device; prompt %zu ids\n", snap.c_str(), d.layers,
-              eng.devices(), eng.launches(), eng.injected_launches(),
+              eng.launches(), eng.injected_launches(),
               eng.ple_pages_checked(), ids.size());
 
   // --- 2. two runs bitwise -----------------------------------------------------------------------------------------

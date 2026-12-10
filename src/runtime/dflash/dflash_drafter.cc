@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "kernels/dflash_dims.h"
+#include "kernels/dflash_kernels.h"   // kTpVocabHalf
 #include "runtime/dflash/dflash_sizes.h"
 
 namespace runtime::dflash {
@@ -259,7 +260,8 @@ void DFlashDrafter::attach_sessions(l0::Context& ctx, const DFlashTarget& target
 
 void DFlashDrafter::attach_split(l0::Context& layers, l0::Context& head, const DFlashTarget& target,
                                  const std::vector<const l0::Mem*>& layers_control,
-                                 const std::vector<const l0::Mem*>& head_control, uint32_t max_len) {
+                                 const std::vector<const l0::Mem*>& head_control, uint32_t max_len,
+                                 std::array<const loader::DeviceWeight*, 2> halves) {
   require(draft_ == nullptr, "attach() twice");
   require(w_.candidate_head && w_.desc.v2() && w_.sel_proj && w_.pred && w_.succ,
           "the split draft is a DFlash 2 drafter with the candidate head");
@@ -279,9 +281,36 @@ void DFlashDrafter::attach_split(l0::Context& layers, l0::Context& head, const D
   w_.sel_proj = std::move(sel);
   w_.pred = moved(*w_.pred);
   w_.succ = moved(*w_.succ);
-  for (const l0::Mem* m : {&b_.x, b_.candidate.get(), &b_.cand, &b_.unary, b_.hid.get()})
-    head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Device, m->size()));
+  // the head card's rows: x, the candidates, cand / unary / hid; the halves' logits and tpart (card 1's half), card 0's
+  // and card 1's top 16
+  constexpr size_t N = kernels::dflash::kTpVocabHalf;
+  const size_t logits = b_.logits.size() / b_.head_rows * N;
+  for (const size_t z : {b_.x.size(), b_.candidate->size(), b_.cand.size(), b_.unary.size(), b_.hid->size(), logits,
+                         b_.tpart.size(), b_.cand.size(), b_.unary.size(), b_.cand.size(), b_.unary.size()})
+    head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Device, z));
   hs_ = {head_mem_[0].get(), head_mem_[1].get(), head_mem_[2].get(), head_mem_[3].get(), head_mem_[4].get()};
+  require(halves[0] && halves[1] && w_.candidate_bits == 2 && w_.candidate_head->shape.N == 2 * N &&
+              halves[0]->shape.N == N && halves[1]->shape.N == N,
+          "the split draft takes the target head's two int8 vocabulary halves of 124160 rows and the 2-bit copy of "
+          "the whole");
+  // the 2-bit copy's 16-row tiles are row-block-major: card 1's rows are its second half's bytes
+  const size_t rows = N / 16 * (w_.candidate_head->shape.K / 64) * 72 * 4;
+  require(w_.candidate_head->mem.size() == 2 * rows, "the 2-bit candidate copy is not [248320 / 16][K / 64][72] u32");
+  head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Device, rows));
+  imm.copy(head_mem_.back()->ptr(), static_cast<const uint8_t*>(w_.candidate_head->mem.ptr()) + rows, rows);
+  x_ready_ = std::make_unique<l0::SyncEvent>(layers, std::vector<const l0::Context*>{&layers, &head});
+  c_ready_ = std::make_unique<l0::SyncEvent>(layers, std::vector<const l0::Context*>{&layers, &head});
+  hs_.heads[0] = halves[0];
+  hs_.heads[1] = halves[1];
+  hs_.rows1 = head_mem_[11].get();
+  hs_.logits = head_mem_[5].get();
+  hs_.tpart = head_mem_[6].get();
+  hs_.cand0 = head_mem_[7].get();
+  hs_.unary0 = head_mem_[8].get();
+  hs_.cand1 = head_mem_[9].get();
+  hs_.unary1 = head_mem_[10].get();
+  hs_.x_ready = x_ready_->handle();
+  hs_.c_ready = c_ready_->handle();
   draft_ = std::make_unique<CapturedStep>(build_dflash_draft_layers(layers, w_, target, b_, *layers_control[0], hs_));
   head_ = std::make_unique<CapturedStep>(build_dflash_draft_head(head, w_, target, b_, *head_control[0], hs_));
   for (uint32_t q = 1; q < sessions(); ++q) {
@@ -323,6 +352,8 @@ const DFlashDraftOut& DFlashDrafter::draft_with(const std::function<void(l0::Cmd
   require(head_ != nullptr, "the split draft before attach_split");
   require(k >= 1 && k <= max_k_, "k " + std::to_string(k) + " is outside 1.." + std::to_string(max_k_));
   set_draft_params(*ses().ctl(), w_.desc, k, temperature, seed);
+  x_ready_->host_reset();
+  c_ready_->host_reset();
   layers(cur_ == 0 ? draft_->list : drafts_.at(cur_ - 1).list);
   head(cur_ == 0 ? head_->list : heads_.at(cur_ - 1).list);
   const DFlashDraftOut& out = *ses().readback();

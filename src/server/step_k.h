@@ -56,6 +56,11 @@ class DraftCalib {
   double weight_ = 0, decay_ = kDecay;
 };
 
+// The DFlash 2 round's stop: of k drafts with selector probabilities p[0..k), the count to verify with the most
+// expected ids per cost - draft j kept with p[j] calibrated at its position (`calib`), their running product the odds
+// the first j are all kept, priced on `c` (the cheapest verify of at least j drafts + the draft pass). k when no count does better.
+uint32_t dflash_stop(const DraftCalib& calib, const MtpCost& c, const float* p, uint32_t k);
+
 struct StepKOptions {
   uint32_t max_k = 3;
   // The per-request acceptance at each draft position (conditional on the drafts before it accepted) - what the
@@ -65,8 +70,8 @@ struct StepKOptions {
   double decay = 0.9;
   uint32_t probe_every = 4;   // after this many plain iterations in a row, one iteration drafts
   MtpCost cost;
-  // The costs the server measures as it serves (LiveCost::at), in place of `cost` when set - refreshed at each round's
-  // position, as AdaptiveKOptions::live does for AdaptiveK.
+  // The server's round costs (LiveCost::at: the model's table by depth), in place of `cost` when set - read at each
+  // round's position, as AdaptiveKOptions::live does for AdaptiveK.
   std::function<MtpCost(uint32_t pos)> live;
 };
 

@@ -71,7 +71,8 @@
 #            while another container of that image runs (the Mac holds one 28 GB oracle at a
 #            time) unless FORCE=1. The checkpoint must be complete in the HF cache:
 #              uvx --from huggingface_hub hf download <repo>
-#   Linux    tools/oracle/run_in_container.sh (ORACLE_IMAGE), in the foreground (run it detached
+#   Linux    tools/oracle/run_in_container.sh (ORACLE_IMAGE); qwen4exp on the host's PYTHON (transformers 5.26, the
+#            image has 5.24) under the same cap; in the foreground (run it detached
 #            yourself): r16.a4_ref.
 # Batched (BATCH, default auto; BATCH=1 is the old one-scenario-at-a-time run): oracle_generate.py
 # --batch runs up to BATCH scenarios through each layer together (layer-major), each layer's
@@ -130,7 +131,11 @@ HF=${HF_CACHE:-$HOME/.cache/huggingface}
 THREADS=${ORACLE_THREADS:-12}
 mac=0
 [ "$(uname -s)" = Darwin ] && mac=1
-py=${PYTHON:-python3}
+# host=1: Flash-Next's reference restates transformers 5.26 and the oracle image carries 5.24 - on Linux it runs on the
+# host's PYTHON (the quantize scripts' venv by default), as tools/box_validate/qwen4exp_oracle.sh does
+host=0
+[ $mac = 0 ] && [ "$m" = qwen4exp ] && grep -q '^PINNED_TRANSFORMERS = "5\.26\.' tools/oracle/qwen4exp_ref.py && host=1
+if [ $host = 1 ]; then py=${PYTHON:-$HOME/auto-round/.venv/bin/python}; else py=${PYTHON:-python3}; fi
 [ "$m" = inkling ] && KWARGS=${KWARGS:-'{"reasoning_effort": "none"}'}   # the template's thinking switch
 kw=()
 [ -n "${KWARGS:-}" ] && kw=(--kwargs "$KWARGS")
@@ -251,11 +256,19 @@ if [ $mac = 0 ]; then   # Linux: the reference image, foreground
     cmd_ref="ORACLE_MEM_GB=${MEM%g} $cmd_ref"
     export ORACLE_MEMORY="$MEM"
   fi
+  run() {   # one command in the reference image, or on the host's PYTHON (host=1) under the same memory cap
+    if [ $host = 0 ]; then tools/oracle/run_in_container.sh "$1"; return; fi
+    local snap="${ORACLE_SNAP:-$HF/hub/$cache_name/snapshots/$(cat "$HF/hub/$cache_name/refs/main" 2> /dev/null)}"
+    local mem="${ORACLE_MEMORY:-64g}"
+    env SNAP="$snap" HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1 \
+      ${ORACLE_THREADS:+OMP_NUM_THREADS=$ORACLE_THREADS MKL_NUM_THREADS=$ORACLE_THREADS} \
+      systemd-run --user --scope -q -p "MemoryMax=${mem%g}G" -p MemorySwapMax=0 bash -c "set -euo pipefail; $1"
+  }
   if [ "$step" = set ]; then
-    tools/oracle/run_in_container.sh "$pre$cmd_set \"\$SNAP\" $OUT/set ${kw[*]+$(printf "'%s' " "${kw[@]}")}" || rc=$?
+    run "$pre$cmd_set \"\$SNAP\" $OUT/set ${kw[*]+$(printf "'%s' " "${kw[@]}")}" || rc=$?
     [ "$rc" = 0 ] && [ "$m" = qwen4exp ] && same_ids "$OUT/set"
   else
-    tools/oracle/run_in_container.sh "$pre$cmd_ref \"\$SNAP\" $OUT/set $OUT --new-tokens $new" 2>&1 | tee -a "$OUT/ref.log"
+    run "$pre$cmd_ref \"\$SNAP\" $OUT/set $OUT --new-tokens $new" 2>&1 | tee -a "$OUT/ref.log"
     rc=${PIPESTATUS[0]}
     [ "$rc" = 0 ] && echo done > "$OUT/$done_file"
   fi

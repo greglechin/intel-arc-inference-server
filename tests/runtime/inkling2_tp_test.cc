@@ -6,8 +6,9 @@
 // plain steps and after drafted steps; then the prompt with the prefix cache's hook (each mid-prompt block end from
 // the cards' shadows while the next chunks run), and from each stored block end a restore that prefills the rest:
 // every cache and history but the rings (a restore brings back their window's rows only) and the logits equal the
-// uncached run. Ids against one card are the f32 judge's (inkling2_decode_test
-// ... tp). kv8: the int8 cache; int8: the int8 prompt pass on it. Two cards; skipped (77) with one.
+// uncached run; from the prompt-end snapshot (a repeated prompt, nothing prefilled) the plain ids equal the cold
+// run's. Ids against one card are the f32 judge's (inkling2_decode_test ... tp). kv8: the int8 cache; int8: the int8
+// prompt pass on it. Two cards; skipped (77) with one.
 #include <algorithm>
 #include <bit>
 #include <cstdio>
@@ -155,7 +156,7 @@ int main(int argc, char** argv) {
   std::vector<Stored> stored;
   tp.reset();
   tp.set_block_hook([&](uint32_t end, bool block_end) {
-    if (!block_end || end == prompt.size()) return;
+    if (!block_end && end != prompt.size()) return;
     auto& s = stored.emplace_back(Stored{end, std::vector<std::byte>(tp.state_bytes()), {}});
     tp.save_state(s.state.data());
     s.kv.resize(tp.kv_bytes(end));
@@ -164,11 +165,21 @@ int main(int argc, char** argv) {
   CHECK_EQ(tp.prefill(prompt, kChunk), first);
   tp.set_block_hook({});
   same(overlapped, state(tp), top, logits(tp), "the hooked prompt");
-  CHECK(stored.size() >= 2);
+  CHECK(stored.size() >= 3 && stored.back().end == prompt.size());
   for (const auto& s : stored) {
     tp.reset();
     tp.load_state(s.state.data(), s.end);
     tp.load_kv(0, s.end, s.kv.data());
+    if (s.end == prompt.size()) {   // the whole prompt (a repeated request): its plain steps are the cold run's
+      std::vector<uint32_t> again;
+      for (next = first; again.size() < kPlain;) {
+        again.push_back(next);
+        next = tp.append(next);
+      }
+      CHECK(again == plain);
+      std::printf("restored at the prompt's end: %u plain ids equal the cold run's\n", kPlain);
+      continue;
+    }
     CHECK_EQ(tp.prefill({prompt.data() + s.end, prompt.size() - s.end}, kChunk), first);
     const auto label = "restored at " + std::to_string(s.end) + ", the rest prefilled";
     same(overlapped, state(tp), top, logits(tp), label.c_str(), false);

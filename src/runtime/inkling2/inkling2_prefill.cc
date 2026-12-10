@@ -8,19 +8,19 @@ using D = model::Inkling2Desc;
 static_assert(kPrefillAttentionRows + D::window - 1 <= kRing && kPrefillAttentionRows == kDraftRing);
 }  // namespace
 
-std::vector<PrefillChunk> prefill_chunks(const D& desc, uint32_t position, uint32_t rows, uint32_t cap) {
+std::vector<PrefillChunk> prefill_chunks(const D& desc, uint32_t position, uint32_t rows, uint32_t cap, uint32_t room) {
   std::vector<PrefillChunk> chunks;
   chunks.reserve((rows + cap - 1) / cap);
-  const uint32_t end = position + rows;
+  const uint32_t end = position + rows, last = std::max(cap, std::min(room, cap + kPrefillTailRows));
   while (position < end) {
-    const uint32_t n = std::min(cap, end - position);
+    const uint32_t n = end - position <= last ? end - position : cap;
     chunks.push_back({position, n, desc.visits});
     position += n;
   }
   return chunks;
 }
 
-PrefillSizes prefill_sizes(uint32_t max_len, uint32_t rows, bool draft, bool taps, const Tp& tp, bool dflash) {
+PrefillSizes prefill_sizes(uint32_t max_len, uint32_t rows, bool draft, const Tp& tp, bool dflash) {
   const size_t m = rows;
   constexpr size_t bf16 = sizeof(uint16_t), f32 = sizeof(float), word = sizeof(uint32_t);
   const size_t pairs = m * D::top_k;
@@ -57,7 +57,7 @@ PrefillSizes prefill_sizes(uint32_t max_len, uint32_t rows, bool draft, bool tap
   s.expert_hidden = sorted * tp.inter() * bf16;
   s.expert_output = sorted * D::hidden * f32;
   s.prelude_trace = D::core_start * D::hidden * f32;
-  if (taps) s.draft_taps = 4 * m * D::hidden * bf16;
+  if (draft) s.draft_taps = 4 * m * D::hidden * bf16;
   // DFlash 2: the chunk's in-window rows through fc (fp32), hidden_norm (bf16) and a layer's k / v (fp32)
   if (draft) s.draft_projection = m * (D::hidden * (dflash ? f32 + bf16 : bf16) + 2 * D::kv_n * f32);
   if (tp.on()) {

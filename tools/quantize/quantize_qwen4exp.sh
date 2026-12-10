@@ -57,7 +57,7 @@
 # upstream (#2591) and nothing on this path reads WrapperLinear.in_features. The hash and its upstream base are
 # recorded in the export's README and qwen4exp_recipe.json. A run keeps the hash it started with ($OUT/ar_commit):
 # `start` (the per-block resume) on a run whose branch has moved REFUSES - AR_COMMIT=<recorded hash> resumes it on
-# the old build; the old pin is the branch pin-a6cf7487-2026-11-13. Why not the Qwen3.8 scripts' 6afaecdb: b58069ea (since then in upstream main) adds the per-block resume
+# the old build (the clone keeps no old pins). Why not the Qwen3.8 scripts' 6afaecdb: b58069ea (since then in upstream main) adds the per-block resume
 # (AR_RESUME_DIR), the vectorised QSA indexer (#2579, the 12 QSA blocks) and routed MoE forward (#2615);
 # both commits pin Qwen4's ngram table on the CPU and export the MTP head (tools/quantize/README.md,
 # "Qwen3.8-Flash-Next: our AutoRound export"). Installed by tools/quantize/ar_pin.sh beside VENVPY

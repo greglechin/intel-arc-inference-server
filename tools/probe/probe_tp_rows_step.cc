@@ -10,7 +10,8 @@
 // Printed per arm: the round's wall and each part, the ids a request keeps a round, t/s a request and in all.
 // --profile N: after the first arm at 8, 16 and 32 rows its row list built again on both cards with per-launch events
 // (TpEngine::profile_rows), N replays: ms a step per kernel family on each card (a crossing's wait is in its launch;
-// events add a flush each: shares, not times).
+// events add a flush each: shares, not times). --launches also prints every profiled launch with its mean device time in
+// tools/probe/step_budget.py's line form ("launch <rows>-row <us> us d<card> <layer> <entry> <variant>").
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -96,12 +97,14 @@ std::map<std::string, std::map<uint32_t, double>> g_fam[2];
 std::map<uint32_t, double> g_tot[2];
 std::vector<uint32_t> g_widths;
 uint32_t g_prof = 0;
+bool g_launches = false;   // --launches
 
 void profile(TpEngine& e, uint32_t rows) {
   const std::regex m_part("_M[0-9]+|_W[0-9]+");
   const auto out = e.profile_rows(rows, g_prof);
   for (uint32_t r = 0; r < 2; ++r)
     for (const auto& [lb, us] : out[r]) {
+      if (g_launches) std::printf("launch %u-row %.3f us d%u %s\n", rows, us, r, lb.c_str());
       const std::string key = std::regex_replace(lb.substr(lb.find(' ') + 1), m_part, "");
       g_fam[r][key][rows] += us / 1e3;
       g_tot[r][rows] += us / 1e3;
@@ -165,13 +168,19 @@ void rows(TpEngine& e, bool dflash, uint32_t n, uint32_t k, uint32_t rounds) {
 
 int run(int argc, char** argv) {
   if (argc < 3 || (std::string(argv[2]) == "dflash" && argc < 4)) {
-    std::fprintf(stderr, "usage: probe_tp_rows_step SNAPSHOT dflash DRAFTER | mtp [--depth N] [--rounds N] [--profile N]\n");
+    std::fprintf(stderr, "usage: probe_tp_rows_step SNAPSHOT dflash DRAFTER | mtp [--depth N] [--rounds N] [--profile N] [--launches]\n");
     return 2;
   }
   const bool dflash = std::string(argv[2]) == "dflash";
   uint32_t depth = 4096, rounds = 32;
-  for (int i = dflash ? 4 : 3; i + 1 < argc; i += 2) {
+  for (int i = dflash ? 4 : 3; i < argc; i += 2) {
     const std::string a = argv[i];
+    if (a == "--launches") {
+      g_launches = true;
+      --i;
+      continue;
+    }
+    if (i + 1 >= argc) break;
     const uint32_t v = uint32_t(std::atoi(argv[i + 1]));
     if (a == "--depth") depth = v;
     else if (a == "--rounds") rounds = v;

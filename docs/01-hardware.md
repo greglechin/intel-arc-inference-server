@@ -202,12 +202,8 @@ The numbers in this document were measured on a machine with two B70s on PCIe 3.
 Peer-to-peer access (P2P: one card writing straight into the other's memory over PCIe, without bouncing through
 host RAM) needs a kernel that supports it natively - mainline Linux 7.4.0-rc2 does; earlier kernels needed a patch -
 and both cards under one PCIe root complex. The hardware check refuses two visible cards that cannot both reach each
-other's memory, with the advice to run on one card with `ZE_AFFINITY_MASK=0`. Both two-card modes use it:
-
-- tensor parallel (every layer split across both cards): each card writes its partial results straight into the
-  other card's memory every layer;
-- pipeline parallel (the layers split between the cards): the first card copies the hidden state into the second
-  card's memory once per step, ordered by a cross-device event.
+other's memory, with the advice to run on one card with `ZE_AFFINITY_MASK=0`. Tensor parallel (every layer split across both cards) uses it: each card writes its partial results straight into
+the other card's memory every layer.
 
 The BAR is the window through which the host or the other card reaches a card's memory. A firmware resizable-BAR
 setting may cap it at 16 GB per card; the `xe` kernel driver resizes both cards' BARs to the full 32 GB when it loads.
@@ -237,6 +233,7 @@ The likeliest cause is a hardware monitoring tool left open during that measurem
 | IGC (Intel Graphics Compiler, which turns OpenCL C into GPU code) | 2.42.6 |
 | compute runtime (`libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`) | 26.40.40196.15 |
 | Level Zero loader | 1.34 |
+| GuC firmware (`xe/bmg_guc_70.bin`) | 70.83.0 for two cards ([guc-firmware.md](guc-firmware.md)) |
 
 Kernel binaries cannot go stale silently. `cmake/ocloc_stamp.cmake` records `ocloc --version` and the real paths of
 the `libigc` / `libigdfcl` libraries the loader resolves, and rewrites a stamp file only when they change. Every

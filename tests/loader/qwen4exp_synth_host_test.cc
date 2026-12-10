@@ -185,7 +185,7 @@ int main(int argc, char** argv) {
     const loader::Q4PleHost table(ple);
     loader::check_q4_ple(d, table);
     CHECK_EQ(table.bytes(), loader::q4_ple_table_bytes(c.sizes, d.ple_dim, table.scale()));
-    const std::array<size_t, runtime::kPpDevices> caps = {32530000000ull, 32530000000ull};
+    const std::array<size_t, model::kQ4TpCards> caps = {32530000000ull, 32530000000ull};
     runtime::qwen4exp::require_fits(runtime::qwen4exp::plan(d, model::Q4Placement::one(d), 32768, true, true), caps,
                                     1500000000ull);
     std::printf("  %s: %zu tensors, forms dense %s / shared %s / experts g64, 4 layers + the MTP head repacked "

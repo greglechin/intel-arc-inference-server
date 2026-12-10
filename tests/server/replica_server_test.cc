@@ -97,7 +97,8 @@ struct Reply {
 
 // One server: `replica` = two mock cards behind the scheduler; otherwise the serial server on one card.
 struct Fixture {
-  Fixture(bool replica, size_t cache_bytes, bool split, const std::string& log_dir = "", size_t queue = 4) {
+  Fixture(bool replica, size_t cache_bytes, bool split, const std::string& log_dir = "", size_t queue = 4,
+          uint32_t pairs = 1) {
     for (Card* c : {&c0, &c1})
       for (int i = 0; i < 24; ++i) c->words.push_back(tok.id_of("w" + std::to_string(i)));
     options.host = "127.0.0.1";
@@ -111,7 +112,7 @@ struct Fixture {
     options.queue_depth = queue;
     if (replica) {
       engine = std::make_unique<cli::ReplicaEngine>(
-          std::vector<cli::ReplicaEngine::Card>{{&c0, 8}, {&c1, 8}}, cache_bytes != 0, true);
+          std::vector<cli::ReplicaEngine::Card>{{&c0, 8}, {&c1, 8}}, cache_bytes != 0, true, std::nullopt, pairs);
       server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, engine.get());
     } else {
       server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options);
@@ -364,6 +365,42 @@ void test_hang_up(bool replica) {
               "next replies are a fresh server's\n", replica ? "replica" : "serial");
 }
 
+// Two cards as two pairs (the four-card layout's router): requests sent together use both, every reply is the serial
+// server's, and the queue is a pair's depth each - with one waiting a pair, the fifth request at once is a 503.
+void test_pairs() {
+  {
+    Fixture rep(true, size_t(1) << 20, false, "", 4, /*pairs=*/2);
+    Fixture serial(false, 0, false);
+    const json ja = json::array({msg("user", words("alpha", 30))}), jb = json::array({msg("user", words("beta", 30))});
+    // MockTok numbers a word at its first sight: both fixtures see the prompts in one order before the two threads race.
+    for (Fixture* x : {&rep, &serial})
+      for (const json* m : {&ja, &jb}) x->tok.encode(x->tmpl.render(*m, json::array(), false));
+    Reply a, b;
+    std::thread ta([&] { a = rep.chat(ja, 12); });
+    std::thread tb([&] { b = rep.chat(jb, 12); });
+    ta.join();
+    tb.join();
+    same("pairs: first", a, serial.chat(ja, 12));
+    same("pairs: second", b, serial.chat(jb, 12));
+    CHECK(rep.c0.steps > 0 && rep.c1.steps > 0);
+  }
+  Fixture rep(true, 0, false, "", /*queue=*/1, /*pairs=*/2);
+  rep.c0.step_us = rep.c1.step_us = 2000;
+  Reply a, b, c, d;
+  std::thread ta([&] { a = rep.chat(json::array({msg("user", "a")}), 300); });
+  std::thread tb([&] { b = rep.chat(json::array({msg("user", "b")}), 300); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  std::thread tc([&] { c = rep.chat(json::array({msg("user", "c")}), 3); });
+  std::thread td([&] { d = rep.chat(json::array({msg("user", "d")}), 3); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const Reply e = rep.chat(json::array({msg("user", "e")}), 3);
+  CHECK_EQ(e.status, 503);
+  for (std::thread* t : {&ta, &tb, &tc, &td}) t->join();
+  for (const Reply* r : {&a, &b, &c, &d}) CHECK_EQ(r->status, 200);
+  std::printf("pairs: two requests at once use both pairs and answer as the serial server; one waiting a pair, the "
+              "fifth is a 503\n");
+}
+
 // --log-requests from the scheduler path: one record per request, server.cc's fields, t_start <= t_first_token <=
 // t_end, the ids the reply carried.
 void test_request_log() {
@@ -443,6 +480,7 @@ int main() {
   test_disconnect_and_busy();
   test_hang_up(false);
   test_hang_up(true);
+  test_pairs();
   test_request_log();
   test_text_rules_throw();
   std::printf("replica_server_test: all cases passed\n");

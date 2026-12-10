@@ -1,10 +1,21 @@
 #include "l0/context.h"
+#include <drm/xe_drm.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "l0/cmdlist.h"
 #include "l0/error.h"
+#include "l0/memory.h"
 
 namespace l0 {
 namespace {
@@ -128,6 +139,35 @@ uint32_t device_ip_version(ze_device_handle_t dev) {
   return zeDeviceGetProperties(dev, &props) == ZE_RESULT_SUCCESS ? ip.ipVersion : 0;
 }
 
+// The GuC submission interface version the xe driver reports for `dev`'s card, major << 16 | minor << 8 | patch: the
+// card's render node is found from its PCI address under /sys and asked with DRM_XE_DEVICE_QUERY_UC_FW_VERSION (no
+// root needed). 0 when the node is not there or not readable (a container without /sys or /dev/dri) or the driver
+// does not answer.
+uint32_t guc_interface_version(ze_device_handle_t dev) {
+  ze_pci_ext_properties_t pci{};
+  pci.stype = ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES;
+  if (zeDevicePciGetPropertiesExt(dev, &pci) != ZE_RESULT_SUCCESS) return 0;
+  const std::string drm = std::format("/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{:x}/drm", pci.address.domain,
+                                      pci.address.bus, pci.address.device, pci.address.function);
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(drm, ec)) {
+    const std::string node = entry.path().filename().string();
+    if (!node.starts_with("renderD")) continue;
+    const int fd = open(("/dev/dri/" + node).c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return 0;
+    drm_xe_query_uc_fw_version v{};
+    v.uc_type = XE_QUERY_UC_TYPE_GUC_SUBMISSION;
+    drm_xe_device_query q{};
+    q.query = DRM_XE_DEVICE_QUERY_UC_FW_VERSION;
+    q.size = sizeof v;
+    q.data = reinterpret_cast<uintptr_t>(&v);
+    const bool ok = ioctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &q) == 0;
+    close(fd);
+    return ok ? (v.major_ver << 16) | (v.minor_ver << 8) | v.patch_ver : 0;
+  }
+  return 0;
+}
+
 std::vector<ze_device_handle_t> visible_gpus() {
   // A host without the Level Zero loader or Intel's GPU driver gets one plain sentence here, not a raw
   // ze_result: the release tarball ships neither, they come from the host's packages.
@@ -184,6 +224,7 @@ std::vector<GpuInfo> Context::gpu_infos() {
     g.ip_version = device_ip_version(d);
     g.copy_engines = static_cast<uint32_t>(copy_engines_of(d).size());
     g.memory_bytes = device_memory(d);
+    g.guc_version = guc_interface_version(d);
     out.push_back(std::move(g));
   }
   return out;
@@ -196,5 +237,59 @@ bool Context::peer_access(uint32_t a, uint32_t b) {
   ze_bool_t ok = 0;
   ZE_CHECK(zeDeviceCanAccessPeer(gpus[a], gpus[b], &ok));
   return ok != 0;
+}
+
+std::vector<double> Context::peer_bandwidth_gbps(uint32_t n_gpus,
+                                                 const std::vector<std::pair<uint32_t, uint32_t>>& pairs) {
+  std::vector<double> out(pairs.size(), 0.0);
+  if (pairs.empty()) return out;
+  constexpr size_t kProbeBytes = size_t(64) << 20;
+  constexpr int kReps = 4;
+  std::vector<bool> used(n_gpus, false);
+  uint32_t first = n_gpus;
+  for (const auto& [a, b] : pairs) {
+    if (a >= n_gpus || b >= n_gpus)
+      throw std::runtime_error("GPU index out of range in peer bandwidth probe");
+    used[a] = true;
+    used[b] = true;
+    if (first == n_gpus) first = a;
+  }
+  Context root(first);
+  std::vector<std::unique_ptr<Context>> views(n_gpus);
+  std::vector<std::unique_ptr<Mem>> bufs(n_gpus);
+  std::vector<std::unique_ptr<CmdList>> lists(n_gpus);
+  // Pseudo-random non-zero seed defeats lossless compression on uncompressed-zero device copies.
+  std::vector<uint32_t> seed(kProbeBytes / sizeof(uint32_t));
+  uint32_t rng = 0x9E3779B9u;
+  for (uint32_t& w : seed) {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    w = rng;
+  }
+  for (uint32_t i = 0; i < n_gpus; ++i) {
+    if (!used[i]) continue;
+    if (i != first) views[i] = std::make_unique<Context>(root, i);
+    Context& ctx = (i == first) ? root : *views[i];
+    bufs[i] = std::make_unique<Mem>(ctx, MemKind::Device, kProbeBytes);
+    lists[i] = std::make_unique<CmdList>(CmdList::immediate_copy(ctx));
+    lists[i]->copy(bufs[i]->ptr(), seed.data(), kProbeBytes);
+    lists[i]->host_synchronize();
+  }
+  using Clock = std::chrono::steady_clock;
+  const auto measure_dir = [&](uint32_t src, uint32_t dst) {
+    lists[src]->copy(bufs[dst]->ptr(), bufs[src]->ptr(), kProbeBytes);
+    lists[src]->host_synchronize();
+    const auto t0 = Clock::now();
+    for (int r = 0; r < kReps; ++r) lists[src]->copy(bufs[dst]->ptr(), bufs[src]->ptr(), kProbeBytes);
+    lists[src]->host_synchronize();
+    const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+    return sec > 0.0 ? (kReps * double(kProbeBytes)) / (sec * 1e9) : 0.0;
+  };
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    const auto [a, b] = pairs[i];
+    out[i] = std::min(measure_dir(a, b), measure_dir(b, a));
+  }
+  return out;
 }
 }  // namespace l0

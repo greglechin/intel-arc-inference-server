@@ -22,56 +22,34 @@ MemoryComponents Sizes::memory() const {
   MemoryComponents m;
   m.model = weights.model + weights.layers + weights.prompt_int8 + weights.prompt_experts + weights.candidate_head;
   m.kv = gs::bytes(persistent, gs::Group::Kv);
-  m.decode_state = gs::bytes(persistent, gs::Group::State) + gs::bytes(scratch) + handoff.landing + gs::bytes(tp);
-  m.prefill_scratch = gs::bytes(prefill) + gs::bytes(prefill_b) + handoff.prefill_landing + handoff.prefill_outbox +
-                      handoff.snapshot_shadow;
+  m.decode_state = gs::bytes(persistent, gs::Group::State) + gs::bytes(scratch) + gs::bytes(tp);
+  m.prefill_scratch = gs::bytes(prefill) + gs::bytes(prefill_b) + shadow.snapshot_shadow;
   m.drafter = weights.draft + gs::bytes(draft);
   return m;
 }
 
-StageShare stage_share(const D& d, const L& layout, const Stage& stage) {
-  StageShare share;
-  for (uint32_t i = 0; i < stage.end; ++i) {
-    const auto& v = d.visits[i];
-    if (i < stage.first) {
-      ++(v.window ? share.window_base : share.full_base);
-    } else {
-      ++(v.window ? share.window : share.full);
-      share.layers[v.layer] = true;
-    }
-  }
-  for (uint32_t l = 0; l < D::layers; ++l)
-    if (share.layers[l]) share.layer_bytes += layout.bytes[L::kFirstLayer + l];
-  return share;
-}
-
-std::array<Stage, 2> pp_stages(bool draft) { return {Stage{0, kPpSplit, draft}, Stage{kPpSplit, D::visit_count}}; }
-
 Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass,
-            const Stage& stage, const Tp& tp) {
+            const Tp& tp) {
   if (!max_len || max_len > D::trained_max_len)
     throw std::invalid_argument("Inkling --max-len must be within its trained context");
   if (draft && !layout.bytes[L::kDraft])
     throw std::invalid_argument("Inkling drafter weights are missing. Use --spec off or restore mtp.safetensors.");
-  contract_assert(!draft || stage.head());
-  const auto share = stage_share(d, layout, stage);
-  const bool taps = draft || stage.taps;   // this card writes the drafter's taps
 
   Sizes out;
   const bool dflash = d.draft.form == model::DFlashForm::Vllm;   // the DFlash 2 drafter, not DSpark
-  if (prefill_rows) out.prefill = prefill_sizes(max_len, prefill_rows, draft, taps, tp, dflash);
-  out.weights = {layout.bytes[L::kModel], share.layer_bytes, draft ? layout.bytes[L::kDraft] : 0};
-  if (stage.head()) out.weights.candidate_head = kCandidateHeadBytes;
+  if (prefill_rows) out.prefill = prefill_sizes(max_len, prefill_rows, draft, tp, dflash);
+  size_t layer_bytes = 0;
+  for (uint32_t l = 0; l < D::layers; ++l) layer_bytes += layout.bytes[L::kFirstLayer + l];
+  out.weights = {layout.bytes[L::kModel], layer_bytes, draft ? layout.bytes[L::kDraft] : 0};
+  out.weights.candidate_head = kCandidateHeadBytes;
   if (int8_pass && prefill_rows) {
     const size_t rows = (size_t(prefill_rows) + 255) / 256 * 256;   // the int8 GEMM's 256-row tiles
-    uint32_t layers = 0;
-    for (const bool held : share.layers) layers += held;
-    out.weights.prompt_int8 = layers * int8_layer_bytes(tp);
+    out.weights.prompt_int8 = D::layers * int8_layer_bytes(tp);
     out.prefill.int8_rows = rows * D::q_n;
     out.prefill.int8_scales = rows * sizeof(float);
-    if (tp.on() || !stage.whole()) {
+    if (tp.on()) {
       uint32_t fp4 = 0;
-      for (uint32_t l = 0; l < D::layers; ++l) fp4 += share.layers[l] && d.expert_format[l] == common::ExpertFpFormat::Nvfp4;
+      for (uint32_t l = 0; l < D::layers; ++l) fp4 += d.expert_format[l] == common::ExpertFpFormat::Nvfp4;
       out.weights.prompt_experts = size_t(fp4) * D::experts * s4_expert_bytes(tp);
       out.prefill.int8_sorted_scales = out.prefill.expert_rows / sizeof(uint32_t) * sizeof(float);
     }
@@ -80,19 +58,11 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
   const size_t kv_row = tp.kv_n() * 2;
   constexpr size_t conv_rows = (D::conv_taps - 1) * sizeof(float);
   p.control = sizeof(Control);
-  p.full_k = p.full_v = size_t(share.full) * max_len * (kv8 ? tp.kv_n() : kv_row);
-  if (kv8) p.full_k_scale = p.full_v_scale = size_t(share.full) * max_len * tp.kv_heads() * 2;
-  p.ring_k = p.ring_v = size_t(share.window) * kRing * kv_row;
-  p.conv_k = p.conv_v = share.visits() * tp.kv_n() * conv_rows;
-  p.conv_attn = p.conv_mlp = share.visits() * D::hidden * conv_rows;
-  if (!stage.whole()) {
-    auto& h = out.handoff;
-    if (stage.first) {   // this card receives the previous card's rows
-      h.landing = kRows * handoff_row_bytes(stage.taps || draft);
-      if (prefill_rows) h.prefill_landing = size_t(prefill_rows) * handoff_row_bytes(stage.taps || draft);
-    }
-    if (!stage.head() && prefill_rows) h.prefill_outbox = size_t(prefill_rows) * handoff_row_bytes(taps);
-  }
+  p.full_k = p.full_v = size_t(d.full_visits) * max_len * (kv8 ? tp.kv_n() : kv_row);
+  if (kv8) p.full_k_scale = p.full_v_scale = size_t(d.full_visits) * max_len * tp.kv_heads() * 2;
+  p.ring_k = p.ring_v = size_t(d.window_visits) * kRing * kv_row;
+  p.conv_k = p.conv_v = D::visit_count * tp.kv_n() * conv_rows;
+  p.conv_attn = p.conv_mlp = D::visit_count * D::hidden * conv_rows;
 
   // The developer prompt path uses verify-width rows. Pending convolution
   // inputs are separate from the committed three-row histories.
@@ -107,21 +77,20 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
   s.full_taps = m * 2 * 64 * 4;
   s.attention_parts = m * tp.q_heads() * kPartitions * (D::head_dim + 2) * 4;
   s.attn_output = m * tp.q_n() * 2;
-  s.routes = share.visits() * m * 32 * sizeof(uint32_t);
+  s.routes = D::visit_count * m * 32 * sizeof(uint32_t);
   s.expert_union = m * D::top_k * 2 * sizeof(uint32_t);
   s.expert_hidden = m * D::top_k * tp.inter() * 2;
   s.expert_output = m * D::top_k * D::hidden * 4;
-  s.pending_conv = share.visits() * m * 2 * (tp.kv_n() + D::hidden) * 4;
+  s.pending_conv = D::visit_count * m * 2 * (tp.kv_n() + D::hidden) * 4;
   s.logits = m * D::head_rows * 4;
   s.argmax_parts = m * ((D::head_rows + 1023) / 1024) * 2 * sizeof(uint32_t);
   s.step_io = sizeof(StepIo);
   s.glue_parts = m * 3 * (2 * kGlueBank + 2) * kGlueLanes * sizeof(float);   // up to 3 streams a row
-  if (taps) s.draft_taps = m * d.draft.taps.size() * D::hidden * 2;
-  if (stage.head())
-    s.head_candidates = kCandidateParts + kCandidateIds + kCandidateWeights + kCandidateScales + kCandidateScores;
+  if (draft) s.draft_taps = m * d.draft.taps.size() * D::hidden * 2;
+  s.head_candidates = kCandidateParts + kCandidateIds + kCandidateWeights + kCandidateScales + kCandidateScores;
   if (tp.on()) {
     const runtime::tp::Layout cross{D::hidden, 1, kTpFoldG};
-    out.tp = {cross.total_bytes(), cross.counter_bytes(), cross.counter_bytes(), runtime::tp::kStateWords * sizeof(uint32_t),
+    out.tp = {cross.total_bytes(), cross.counter_bytes(), runtime::tp::kStateWords * sizeof(uint32_t),
               m * D::hidden * sizeof(float)};
   }
   if (draft && dflash) {
@@ -164,14 +133,8 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
   }
   if (tp.on() && prefill_rows) {   // two images of the state buffers (Engine::shadow_image)
     const auto& x = out.draft;
-    out.handoff.snapshot_shadow = 2 * (p.ring_k + p.ring_v + p.conv_k + p.conv_v + p.conv_attn + p.conv_mlp +
-                                       x.draft_ring_k + x.draft_ring_v + x.draft_tap);
-  }
-  if (!stage.whole() && prefill_rows) {   // Engine::state_runs' bytes on this card, two block ends of them
-    const auto& x = out.draft;
-    const size_t state = 2 * size_t(share.window) * (D::window - 1) * kv_row + p.conv_k + p.conv_v + p.conv_attn +
-                         p.conv_mlp + x.draft_ring_k + x.draft_ring_v + x.draft_tap;
-    out.handoff.snapshot_shadow = 2 * state;
+    out.shadow.snapshot_shadow = 2 * (p.ring_k + p.ring_v + p.conv_k + p.conv_v + p.conv_attn + p.conv_mlp +
+                                      x.draft_ring_k + x.draft_ring_v + x.draft_tap);
   }
   if (prefill_rows && tp.on()) out.prefill_b = out.prefill;
   return out;
@@ -181,16 +144,16 @@ std::array<Sizes, 2> tp_sizes(const D& d, const L& layout, uint32_t max_len, boo
                               bool int8_pass) {
   std::array<Sizes, 2> out;
   for (uint32_t r = 0; r < 2; ++r)
-    out[r] = sizes(d, tp_weights(d, layout, r).layout, max_len, draft, prefill_rows, kv8, int8_pass, {}, Tp{r, 2});
+    out[r] = sizes(d, tp_weights(d, layout, r).layout, max_len, draft, prefill_rows, kv8, int8_pass, Tp{r, 2});
   return out;
 }
 
 Sizes pool_sizes(const D& d, const L& layout, const PoolShape& pool, bool draft, uint32_t prefill_rows, bool kv8,
                  bool int8_pass, const Tp& tp) {
-  Sizes out = sizes(d, layout, pool.cap, draft, prefill_rows, kv8, int8_pass, {}, tp);
+  Sizes out = sizes(d, layout, pool.cap, draft, prefill_rows, kv8, int8_pass, tp);
   const uint32_t n = pool.seqs;
   auto& p = out.persistent;
-  const size_t full = stage_share(d, layout, {}).full, positions = pool.positions();
+  const size_t full = d.full_visits, positions = pool.positions();
   p.full_k = p.full_v = full * positions * (kv8 ? tp.kv_n() : tp.kv_n() * 2);
   if (kv8) p.full_k_scale = p.full_v_scale = full * positions * tp.kv_heads() * 2;
   p.control = (n + 1) * sizeof(Control);   // a request's each, and the row step's
@@ -215,7 +178,7 @@ Sizes pool_sizes(const D& d, const L& layout, const PoolShape& pool, bool draft,
     const runtime::tp::Layout wide{D::hidden, 1, kTpFoldG, kStepRows};
     out.tp.tp_part = out.tp.tp_part / kRows * kStepRows;
     out.tp.tp_landing_wide = wide.total_bytes();
-    out.tp.tp_send_ctr_wide = out.tp.tp_sum_ctr_wide = wide.counter_bytes();
+    out.tp.tp_sum_ctr_wide = wide.counter_bytes();
   }
   // the row table's host image, the 16-row step's ids (Control::wide_cur / wide_out's images); the drafter's two
   // tables' (the batched draft's, the rows commit's)
@@ -281,13 +244,6 @@ PoolShape tp_pool_that_fits(const D& d, const L& layout, uint32_t seqs, size_t c
   });
 }
 
-std::array<Sizes, 2> pp_sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t prefill_rows, bool kv8,
-                              bool int8_pass) {
-  const auto stages = pp_stages(draft);
-  return {sizes(d, layout, max_len, false, prefill_rows, kv8, int8_pass, stages[0]),
-          sizes(d, layout, max_len, draft, prefill_rows, kv8, int8_pass, stages[1])};
-}
-
 namespace {
 template <class Fits>
 uint32_t longest(Fits fits) {
@@ -302,32 +258,13 @@ uint32_t longest(Fits fits) {
 }
 }  // namespace
 
-uint32_t pp_max_len_that_fits(const D& d, const L& layout, size_t capacity, size_t reserve, bool draft,
-                              uint32_t prefill_rows, bool kv8, bool int8_pass, size_t vision_bytes) {
-  if (capacity < reserve + vision_bytes) return 0;
-  return longest([&](uint32_t pages) {
-    const auto cards = pp_sizes(d, layout, pages * kMaxLenQuantum, draft, prefill_rows, kv8, int8_pass);
-    for (uint32_t r = 0; r < 2; ++r)
-      if (cards[r].memory().total() > capacity - reserve - (r == 0 ? vision_bytes : 0)) return false;
-    return true;
-  });
-}
-
-uint32_t pp_prefill_rows(const D& d, const L& layout, size_t capacity, size_t reserve, uint32_t max_len, bool draft,
-                         bool kv8, bool int8_pass, size_t vision_bytes) {
-  for (const uint32_t rows : {kPrefillRows, 2048u})
-    if (pp_max_len_that_fits(d, layout, capacity, reserve, draft, rows, kv8, int8_pass, vision_bytes) >= max_len)
-      return rows;
-  return 0;
-}
-
 uint32_t tp_max_len_that_fits(const D& d, const L& layout, size_t capacity, size_t reserve, bool draft,
                               uint32_t prefill_rows, bool kv8, bool int8_pass, size_t vision_bytes) {
   if (capacity < reserve + vision_bytes) return 0;
   const std::array<L, 2> cards{tp_weights(d, layout, 0).layout, tp_weights(d, layout, 1).layout};
   return longest([&](uint32_t pages) {
     for (uint32_t r = 0; r < 2; ++r)
-      if (sizes(d, cards[r], pages * kMaxLenQuantum, draft, prefill_rows, kv8, int8_pass, {}, Tp{r, 2}).memory().total() >
+      if (sizes(d, cards[r], pages * kMaxLenQuantum, draft, prefill_rows, kv8, int8_pass, Tp{r, 2}).memory().total() >
           capacity - reserve - (r == 0 ? vision_bytes : 0))
         return false;
     return true;

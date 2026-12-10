@@ -4,15 +4,14 @@
 #include <cstdint>
 
 // Where a prefill cuts a prompt into chunks - Engine::prefill's rule, header-only and
-// dependency-free so the two-card pipeline's planner (runtime/pipeline_prefill_plan.h)
-// cuts a prompt with the SAME function one card does. The chunk boundaries are part of
-// what a prefill computes - the gated delta rule cuts its 64-position chunks relative to a
-// chunk's first id - so a pipeline that cut elsewhere could not be bitwise one card (P1).
+// dependency-free so every engine's planner cuts a prompt with the SAME function one card does. The chunk boundaries
+// are part of what a prefill computes - the gated delta rule cuts its 64-position chunks relative to a chunk's first
+// id - so an engine that cut elsewhere could not be bitwise one card.
 namespace runtime {
 
 // The hook's stride for a prefill unit of `rows` (one chunk, or a TP pair of two): the block - the rule of every
 // engine - unless `wide_stride`: then `rows` rounded up to whole blocks when it is wider than one. Only Qwen3.8's
-// prefills (Engine::prefill, the two-card pp_prefill_chunks and tp_prefill_chunks) pass it: a 4096-row unit over 2048-position blocks hooks every 4096, the blocks between stored as KV by the hook's store
+// prefills (Engine::prefill and tp_prefill_chunks) pass it: a 4096-row unit over 2048-position blocks hooks every 4096, the blocks between stored as KV by the hook's store
 // call without a state snapshot of their own; up to 2048 rows the stride is the block, exactly the old rule. The other
 // engines (Kolibri, Flash-Next) and their mocks, whose chunks may span several small blocks, keep a hook at every
 // block end.
@@ -22,8 +21,8 @@ inline uint32_t prefill_hook_stride(uint32_t rows, uint32_t block, bool wide_str
 
 // the one rule for where a hooked prefill stores a snapshot - the next snapshot point after `pos` of a
 // prompt that ends at `end`: the next multiple of `stride` (prefill_hook_stride), or `end`. Every cutter (one card,
-// replica and slots through prefill_chunk_rows, the pipeline's pp_prefill_chunks, TP's tp_prefill_chunks) fills the
-// space between two points with its own unit (a chunk, a pipeline pass, a pair) and never crosses one.
+// replica and slots through prefill_chunk_rows, TP's tp_prefill_chunks) fills the
+// space between two points with its own unit (a chunk, a pair) and never crosses one.
 // `tail`: under a wide stride, the positions from (end - tail) rounded down to a block go back to the
 // block stride - the hook then fires at every block end there, so a follow-up turn that leaves the prompt within its
 // last `tail` positions restarts at most a block back (30,720 after a 32k turn, not 28,672); that point itself is a

@@ -1,7 +1,6 @@
 #pragma once
 // `--spec dflash` - speculative decoding with a DFlash drafter - for b70-serve and b70-decode
-// (--ids), the Qwen3.5 family's engine (runtime::Engine); and b70-serve --parallel pp (runtime::PipelineEngine,
-// the drafter on device 1 beside lm_head). The flags (cli/spec_args.h has --spec itself):
+// (--ids), the Qwen3.5 family's engine (runtime::Engine). The flags (cli/spec_args.h has --spec itself):
 //
 //   --spec dflash          the proposer is the drafter (one per server; the MTP head is not
 //                          loaded)
@@ -15,9 +14,7 @@
 // resolve_format), else int8 (per-row RTN at load; --draft-format went in the zero-config cleanup -
 // Args::format stays the tests' seam). Its AdaptiveK cost table is MtpCost::dflash's (--spec-cost went with it).
 //
-// What is refused here, by name, before the device (each is a later stage's, or has no binaries):
-//   pipeline parallel      b70-decode: one card (b70-serve --parallel pp serves it)
-// and by the loader / the capture (with the reason): a target the drafter is not trained for
+// What is refused by the loader / the capture (with the reason): a target the drafter is not trained for
 // (model::check_dflash_target), an int4 lm_head (the draft head reads int8 or bf16 rows).
 #include <chrono>
 #include <cstdint>
@@ -69,15 +66,6 @@ inline void check_flags(const Args& a) {
                              kPackedDrafter + " (our packed int4 drafter, 1.21 GB)");
   if (a.on && (a.max_k == 0 || a.max_k > 7))
     throw std::runtime_error("--spec-max with --spec dflash expects 1..7 (the drafter's block of 8)");
-}
-
-// The engine's refusals (see the header). `pipeline_served` - the caller serves two cards with the drafter
-// (b70-serve).
-inline void check_engine(const Args& a, bool pipeline, runtime::KvCache, bool pipeline_served = false) {
-  if (!a.on) return;
-  if (pipeline && !pipeline_served)
-    throw std::runtime_error("b70-decode --spec dflash runs on one card (b70-serve --parallel pp --spec dflash serves "
-                             "the drafter beside a split target): --parallel 1");
 }
 
 // The drafter's form from its checkpoint: an AutoRound int4 export (loader::DFlashCheckpoint::packed) loads its own

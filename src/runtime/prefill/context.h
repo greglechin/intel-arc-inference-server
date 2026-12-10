@@ -91,7 +91,7 @@ class Context {
   ze_device_handle_t ze_device() const;
   ze_command_list_handle_t l0_list() const;
 
-  // the two-card prefill pipeline, runtime/prefill/pipeline_prefill.cc: appended
+  // the two-card prefill walks: appended
   // on the immediate list in order with the launches.
   //   copy       zeCommandListAppendMemoryCopy (the hand-off's rows, a block-end shadow)
   //   signal     a barrier that signals `e` once everything appended before it has completed

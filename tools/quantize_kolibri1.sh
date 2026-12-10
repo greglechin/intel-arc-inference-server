@@ -31,21 +31,45 @@
 #   COVERAGE_ROUNDS (4), GEN_BACKEND (auto | vllm | hf), TP (vLLM tensor parallel, 1), ARM (card: auto),
 #   BATCH (AutoRound batch size, 8), COMPILE (AutoRound torch.compile: auto | on | off),
 #   GEN_MAX (1536) / DOC_GEN_MAX (768): new tokens per generated turn; DOC_TOKENS (1200) per document
-#   VENVPY    python with torch (+ the device backend) and transformers >= 5.13; auto-round is
+#   VENVPY    python with torch (+ the device backend) and transformers >= 5.27 (the ports pass its `cache` argument); auto-round is
 #             installed into it at AR_COMMIT on first use      ($HOME/auto-round/.venv/bin/python)
 #   GEN_PY    python for the calib stage (a vLLM + aleph-alpha-inference env)   ($VENVPY)
 #   AR_SRC    where auto-round comes from: a clean checkout at AR_COMMIT, or a pip URL
 #             (git+https://github.com/intel/auto-round@$AR_COMMIT)
 #
+# Bienenelfe 1.1 runs through this script too: tools/quantize_bienenelfe11.sh sets KOLIBRI_VARIANT=bienenelfe11
+# (its own defaults, and the extra first stage bf16 that dequantises the FP8 release).
+#
 # The AutoRound version is NOT the Qwen3.8 scripts' pinned v0.14.2: Kolibri uses auto-round main at
-# AR_COMMIT (0.17.0), checked on a tiny Kolibri: per-expert qweight/qzeros/scales complete, GPTQ v1
-# layout, accepted by the check stage.
+# AR_COMMIT (0.18.0), checked on a tiny Kolibri and a tiny Bienenelfe 1.1: per-expert qweight/qzeros/scales
+# complete, GPTQ v1 layout, accepted by the check stage, a tuning run stopped after a layer and resumed.
+#
+# Resume: rtn and tune keep a per-layer checkpoint per arm ($OUT/resume/<stage>-attn_<arm>, AutoRound's
+# AR_RESUME_DIR, plus its offload space $OUT/work/<stage>-attn_<arm>) and a finished arm leaves
+# $OUT/.done-<stage>-attn_<arm>: a rerun after a stop, a crash or a preempted machine skips the finished arms and
+# continues the unfinished one after its last finished layer. Keep OUT on a disk that survives the machine.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 K="$ROOT/tools/quantize/kolibri"
-MODEL="${MODEL:-Aleph-Alpha/Kolibri-1-BF16}"
-OUT="${OUT:-$HOME/models/kolibri1-w4g64}"
+VARIANT="${KOLIBRI_VARIANT:-kolibri1}"
+case "$VARIANT" in
+  kolibri1)
+    NAME=quantize_kolibri1
+    MODEL="${MODEL:-Aleph-Alpha/Kolibri-1-BF16}"
+    OUT="${OUT:-$HOME/models/kolibri1-w4g64}"
+    SHIM="$OUT/Kolibri-1"
+    STAGES=(calib coverage rtn tune eval check card) ;;
+  bienenelfe11)
+    NAME=quantize_bienenelfe11
+    FP8="${FP8:-Aleph-Alpha/Bienenelfe-1.1}"
+    OUT="${OUT:-$HOME/models/bienenelfe11-w4g64}"
+    MODEL="${MODEL:-$OUT/Bienenelfe-1.1-BF16}"
+    SHIM="$OUT/Bienenelfe-1.1"
+    NSAMPLES="${NSAMPLES:-512}"     # 1.0M tokens: the rented machine's time, the 1.1 calibration's activations in 200 GiB
+    STAGES=(bf16 calib coverage rtn tune eval check card) ;;
+  *) echo "KOLIBRI_VARIANT=$VARIANT: kolibri1 | bienenelfe11" >&2; exit 2 ;;
+esac
 DEVICE="${DEVICE:-cpu}"
 NSAMPLES="${NSAMPLES:-1024}"
 ATTN="${ATTN:-both}"
@@ -64,10 +88,8 @@ DOC_GEN_MAX="${DOC_GEN_MAX:-768}"
 DOC_TOKENS="${DOC_TOKENS:-1200}"
 VENVPY="${VENVPY:-$HOME/auto-round/.venv/bin/python}"
 GEN_PY="${GEN_PY:-$VENVPY}"
-AR_COMMIT=6afaecdbe4092dc803f3e91026fe81a65b64b372      # intel/auto-round main, 2026-09-30, version 0.17.0
+AR_COMMIT=50d5939a2e31577b6bf3c422814c1b1108f092e1      # intel/auto-round main, 2026-12-09, version 0.18.0
 AR_SRC="${AR_SRC:-git+https://github.com/intel/auto-round@$AR_COMMIT}"
-SHIM="$OUT/Kolibri-1"
-STAGES=(calib coverage rtn tune eval check card)
 
 only="" from="" dry=0
 while [ $# -gt 0 ]; do
@@ -76,13 +98,13 @@ while [ $# -gt 0 ]; do
     --from) from=${2:?--from needs a stage}; shift 2 ;;
     --dry-run) dry=1; shift ;;
     --list) printf '%s\n' "${STAGES[@]}"; exit 0 ;;
-    -h|--help) sed -n '2,48p' "$0"; exit 0 ;;
-    *) echo "quantize_kolibri1: unknown argument $1 (see --help)" >&2; exit 2 ;;
+    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
+    *) echo "$NAME: unknown argument $1 (see --help)" >&2; exit 2 ;;
   esac
 done
 for s in "$only" "$from"; do
   if [ -n "$s" ] && [[ ! " ${STAGES[*]} " == *" $s "* ]]; then
-    echo "quantize_kolibri1: unknown stage '$s' (${STAGES[*]})" >&2; exit 2
+    echo "$NAME: unknown stage '$s' (${STAGES[*]})" >&2; exit 2
   fi
 done
 [ -n "$only" ] && [ -n "$from" ] && { echo "--only and --from are exclusive" >&2; exit 2; }
@@ -142,7 +164,7 @@ ensure_autoround() {
   fi
   "$VENVPY" - <<'PY'
 import auto_round
-assert auto_round.__version__.startswith("0.17"), auto_round.__version__
+assert auto_round.__version__.startswith("0.18"), auto_round.__version__
 print(f"auto-round {auto_round.__version__} from {auto_round.__file__}")
 PY
 }
@@ -163,17 +185,24 @@ stage() {
 
 done_stage() { [ $dry = 1 ] || { mkdir -p "$OUT"; date -u +%FT%TZ > "$OUT/.done-$1"; }; }
 
-echo "quantize_kolibri1: MODEL=$MODEL OUT=$OUT DEVICE=$DEVICE NSAMPLES=$NSAMPLES ATTN=$ATTN ITERS=$ITERS" \
+echo "$NAME: $([ "$VARIANT" = bienenelfe11 ] && echo "FP8=$FP8 ")MODEL=$MODEL OUT=$OUT DEVICE=$DEVICE NSAMPLES=$NSAMPLES ATTN=$ATTN ITERS=$ITERS" \
      "SEQLEN=$SEQLEN auto-round $AR_COMMIT$([ $dry = 1 ] && echo ' (dry run)')"
 [ $dry = 1 ] || mkdir -p "$OUT"
 export KOLIBRI_AR_COMMIT="$AR_COMMIT"
 [ -d "$AR_SRC" ] && export KOLIBRI_AR_SRC_DIR="$AR_SRC"
 cd "$ROOT"
 
+if [ "$VARIANT" = bienenelfe11 ] && stage bf16; then
+  run bf16 "$VENVPY" "$K/dequant_fp8.py" --model "$FP8" --out "$MODEL"
+  done_stage bf16
+fi
+
+gen_args=()
+[ "$VARIANT" = bienenelfe11 ] && gen_args=(--gen-model "$FP8")
 if stage calib; then
   run calib "$GEN_PY" "$K/calib.py" --model "$MODEL" --shim "$SHIM" --out "$OUT" --nsamples "$NSAMPLES" \
     --seqlen "$SEQLEN" --eval-rows "$EVAL_ROWS" --backend "$GEN_BACKEND" --device "$DEVICE" --tp "$TP" \
-    --gen-max "$GEN_MAX" --doc-gen-max "$DOC_GEN_MAX" --doc-tokens "$DOC_TOKENS"
+    --gen-max "$GEN_MAX" --doc-gen-max "$DOC_GEN_MAX" --doc-tokens "$DOC_TOKENS" ${gen_args[@]+"${gen_args[@]}"}
   done_stage calib
 fi
 
@@ -188,9 +217,16 @@ for s in rtn tune; do
     ensure_autoround
     it=0; [ $s = tune ] && it=$ITERS
     for a in "${arms[@]}"; do
-      run $s "$VENVPY" "$K/autoround_run.py" --model "$MODEL" --shim "$SHIM" --calib "$OUT/calib_final.safetensors" \
-        --out "$OUT/$s-attn_$a" --iters "$it" --attn "$a" --device "$DEVICE" --seqlen "$SEQLEN" \
+      arm=$s-attn_$a
+      if [ $dry = 0 ] && [ -f "$OUT/.done-$arm" ] && [ -z "$only$from" ]; then
+        echo "  $arm: done $(cat "$OUT/.done-$arm"), skipped"; continue
+      fi
+      [ $dry = 1 ] || mkdir -p "$OUT/resume/$arm" "$OUT/work/$arm"
+      run $s env AR_RESUME_DIR="$OUT/resume/$arm" AR_WORK_SPACE="$OUT/work/$arm" \
+        "$VENVPY" "$K/autoround_run.py" --model "$MODEL" --shim "$SHIM" --calib "$OUT/calib_final.safetensors" \
+        --out "$OUT/$arm" --iters "$it" --attn "$a" --device "$DEVICE" --seqlen "$SEQLEN" \
         --batch-size "$BATCH" --torch-compile "$COMPILE"
+      done_stage "$arm"
     done
     done_stage $s
   fi
@@ -224,4 +260,4 @@ if stage card; then
   run card "$VENVPY" "$K/card.py" --work "$OUT" --arm "$ARM"
   done_stage card
 fi
-echo "quantize_kolibri1: finished$([ $dry = 1 ] && echo ' (dry run: nothing was run)')"
+echo "$NAME: finished$([ $dry = 1 ] && echo ' (dry run: nothing was run)')"

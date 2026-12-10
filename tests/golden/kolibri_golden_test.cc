@@ -45,12 +45,11 @@
 //            kCosSlack (2) of the golden's cosine distance - the per-layer median, not one worst row (the minima
 //            printed beside).
 //
-// argv: <checkpoint> <oracle dir> [int8] [pp2 | pp2:<split>] [prefill | prefill:<chunk>] [--judge=<dir>]
+// argv: <checkpoint> <oracle dir> [int8] [prefill | prefill:<chunk>] [--judge=<dir>]
 //       [--tap-at=layer | attn] [--tap-dump=<dir>]
 // (debug: --tap-at=attn taps the residual after each layer's attention half instead of its output - the tap gate then
 // compares other points than the golden's resid.L{l} and is not meaningful; --tap-dump writes every tapped row)
-// (`pp2`: the engine on two cards). Exit 77 (SKIP) when the checkpoint or the golden
-// set is absent, or the model does not fit the asked placement.
+// Exit 77 (SKIP) when the checkpoint or the golden set is absent, or the model does not fit one card.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -172,14 +171,8 @@ int main(int argc, char** argv) {
       chunk = uint32_t(std::strtoul(a.c_str() + 8, nullptr, 10));
     } else if (a == "int8") {
       o.int8_head = true;
-    } else if (a == "pp2") {
-      o.devices = 2;
-    } else if (a.rfind("pp2:", 0) == 0) {
-      o.devices = 2;
-      o.split = uint32_t(std::strtoul(a.c_str() + 4, nullptr, 10));
     } else {
-      std::fprintf(stderr, "kolibri_golden_test: unknown flag %s (int8, pp2[:split], prefill[:chunk])\n",
-                   a.c_str());
+      std::fprintf(stderr, "kolibri_golden_test: unknown flag %s (int8, prefill[:chunk])\n", a.c_str());
       return 2;
     }
   }
@@ -198,25 +191,17 @@ int main(int argc, char** argv) {
     return 77;
   }
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(snap);
-  if (o.devices == 1 &&
-      !runtime::kolibri::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), prefill)) {
-    std::printf("SKIP: %s does not fit one card - run with pp2\n", snap.c_str());
-    return 77;
-  }
-  if (o.devices == 2 && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: pp2 needs two GPUs, Level Zero shows %u\n", l0::Context::gpu_count());
+  if (!runtime::kolibri::fits_one_card(pre, o.int8_head, size_t(32530000000ull), size_t(1.5e9), prefill)) {
+    std::printf("SKIP: %s does not fit one card\n", snap.c_str());
     return 77;
   }
   kolibri_rig::Rig rig;
   kolibri_rig::build(rig, snap, o);
   runtime::kolibri::KolibriEngine& eng = *rig.eng;
   const model::Kolibri1Desc& d = eng.model().desc;
-  std::printf("%s: %u layers, %s attention arm, lm_head %s, flash attention, %u device(s)%s, %zu "
+  std::printf("%s: %u layers, %s attention arm, lm_head %s, flash attention, %zu "
               "launches a token, near-tie tolerance %.1e, the prompt by %s\n", snap.c_str(), d.layers,
-              model::kol_attn_form_name(d.attn),
-              o.int8_head ? "int8" : "bf16", eng.devices(),
-              eng.devices() == 2 ? (std::string(", split ") + std::to_string(eng.split())).c_str() : "",
-              eng.launches(), double(tie_tol()), prefill ? "KolibriEngine::prefill" : "decode replays");
+              model::kol_attn_form_name(d.attn), o.int8_head ? "int8" : "bf16", eng.launches(), double(tie_tol()), prefill ? "KolibriEngine::prefill" : "decode replays");
 
   bool gate_ok = true;
   RouteCount rc;
@@ -327,7 +312,7 @@ int main(int argc, char** argv) {
     double logit_min = 1.0;
     for (uint32_t j = 0; j < kGen; ++j) {
       const uint32_t row = T - 1 + j;
-      const uint32_t got = eng.control(eng.devices() - 1).cur_token[0];
+      const uint32_t got = eng.control().cur_token[0];
       const std::vector<float> lg = eng.read_logits();
       logit_min = std::min(logit_min, golden::compare_f32(lg.data(), glog + size_t(row) * d.vocab, d.vocab, sa, sb).cos);
       const golden::GoldenDecision dec = golden::golden_decision(glog + size_t(row) * d.vocab, d.vocab, d.vocab_used);

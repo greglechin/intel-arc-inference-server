@@ -7,8 +7,7 @@ to understand why the kernel work went where it did, and how to measure a step w
 
 The document has three parts:
 
-1. **Part 1** is the step as the code runs it: one card, several requests at once, replica, tensor parallel and
-   pipeline parallel.
+1. **Part 1** is the step as the code runs it: one card, several requests at once, replica and tensor parallel.
 2. **Part 2** is the first one-card decode profile, kept as the record of the method and its lessons. Its absolute
    numbers come from the first build (a 42.141 ms step, taken to 36.32 ms by the three changes it describes), not
    the current step's. Current speeds are in the [README](../README.md#performance).
@@ -118,14 +117,6 @@ Prefill cuts the prompt into chunks and takes them in pairs. Each card walks bot
 so that while chunk A's half crosses to the other card on the copy engine, the compute engine runs chunk B's unit. Each
 unit then folds both halves.
 
-### Pipeline parallel: the layers split between the cards
-
-With `--parallel pp`, card 0 holds the embedding and the first layers, and card 1 the rest, the output head and the
-sampler. One token is one replay of each card's list, submitted back to back; the hand-off between them is a copy or a
-peer write, and after the fence the host mirrors card 1's control block into card 0's. Decode speed is about one
-card's, since the cards take turns; the gain is memory, for models too big for one card. Prefill is a chunk pipeline:
-card 0 runs a chunk's first layers and hands its rows to card 1 while starting on the next chunk.
-
 ### The other models' steps
 
 Qwen3.8-27B is the model the rest of this document measures. The others run the same way, one captured list per step
@@ -143,19 +134,21 @@ gate-up and down GEMVs, which read those ids: no host work between the router an
 with the final mixer, `lm_head` and two argmax stages.
 
 The speculative lists are this step at more rows. The MTP head verifies at M = 1 to 4 rows; the DFlash 2 drafter's
-blocks verify in 8-row lists (4 to 7 drafts, on one card, `pp` and `tp`), and a long prompt-lookup run in a 16-row list.
+blocks verify in 8-row lists (4 to 7 drafts, on one card and `tp`), and a long prompt-lookup run in a 16-row list.
 The delta-net step of a verify list defers its state update, so a rejected row leaves nothing behind. With several
-requests on a card each request has its own state, lists and drafter session, and a step of several requests is one
-batched draft of their blocks and one verify list over their rows: 16 rows, 8 each at two requests and 4 each at three
-or four. Under `tp` each card runs its half of every layer (half the heads, half of every expert), and the cards add
-their halves over the peer-to-peer protocol of [04-architecture.md](04-architecture.md); under `pp` card 0 hands the
-residual's four streams to card 1.
+requests each request has its own state, lists and drafter session, and a step of several requests is one batched
+draft of their blocks and one verify list over their rows. On Qwen4-35B-A3B the rows are dealt by how likely each
+request's drafts are to be kept: two requests run 4 rows each in an 8-row list, three run 8 + 4 + 4 in the 16-row
+list, four run 4 each.
+Under `tp` each card runs its half of every layer (half the heads, half of every expert), and the cards add their
+halves over the peer-to-peer protocol of [04-architecture.md](04-architecture.md); the experts' sum crosses inside
+the launch that combines them, through the mailbox described there.
 
 **Inkling 2 Mini.** A step walks 48 visits: layers 6 to 17 run three times, with a controller between passes, and the
 sliding-window visits (1,024 keys) read a ring instead of the whole cache, so only the 8 full-attention visits grow with
 the context. Its verify lists hold up to 8 rows for one request, and 16 rows in one step of several requests. Under
-`tp` each visit's heads and each expert's width are split between the cards (two all-reduces a visit); under `pp` visits
-0 to 23 run on card 0 and 24 to 47 on card 1.
+`tp` each visit's heads and each expert's width are split between the cards (two all-reduces a visit, each one launch
+over the mailbox).
 
 ## Part 2: the first one-card decode profile
 
