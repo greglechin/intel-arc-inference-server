@@ -2,7 +2,7 @@
 #include <string>
 
 // The vision tower's binaries by name (src/kernels/vision/CMakeLists.txt) and the shapes they are built for. Every
-// kernel's `__kernel` entry is the file's name (vis_epi's four forms share the entry `vis_epi`).
+// kernel's `__kernel` entry is the file's name (vis_epi's five forms share the entry `vis_epi`).
 namespace kernels::vision {
 
 inline constexpr unsigned kHidden = 1152, kHeads = 16, kHeadDim = 72, kMerge = 2;

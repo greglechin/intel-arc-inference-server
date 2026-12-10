@@ -1,8 +1,9 @@
 // vis_attn_hd - the vision tower's attention for a head size other than vis_attn's 72, as a define: softmax(q k^T /
 // sqrt(HD)) v over ONE segment of rows (the patches of a frame, with Inkling's class token in front of them), no mask,
-// fp32 accumulation, a flash-style online softmax. Inkling's tower builds it with HD=64 (vis_attn_hd64). It is
-// vis_attn's algorithm line for line with HD and HEADS defines in place of the constants 72 and 16; vis_attn.cl keeps
-// its own copy because the tile-matrix version of that kernel replaces it. Plain OpenCL C: no sub-group, DPAS or other
+// fp32 accumulation, a flash-style online softmax. Built with HD=64 (vis_attn_hd64), the reference
+// tests/runtime/vis_flash_attn_test.cc and tools/probe/inkling_vision_pocl.py compare vis_flash_attn_hd64, the kernel
+// Inkling's tower launches, with. It is vis_attn's algorithm line for line with HD and HEADS defines in place of the
+// constants 72 and 16; vis_attn.cl keeps its constants and its own binary. Plain OpenCL C: no sub-group, DPAS or other
 // Intel extension, so tools/probe/inkling_vision_pocl.py runs this very source on the CPU against transformers'
 // attention.
 //
@@ -64,7 +65,7 @@ __kernel void vis_attn_hd(__global const ushort* restrict qkv, __global ushort* 
 
   for (uint k0 = 0; k0 < seg_len; k0 += KB) {
     barrier(CLK_LOCAL_MEM_FENCE);
-    // the tile: KB rows of 72 bf16 = 36 words, each K and V word widened to two floats
+    // the tile: KB rows of HD bf16 = HD / 2 words, each K and V word widened to two floats
     for (uint w = lid; w < KB * HD / 2; w += QB) {
       const uint kr = w / (HD / 2), kc = w % (HD / 2);
       float2 kv = (float2)(0.0f), vv = (float2)(0.0f);

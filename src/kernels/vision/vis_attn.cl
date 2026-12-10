@@ -1,6 +1,8 @@
 // vis_attn - the vision tower's attention: softmax(q k^T / sqrt(72)) v over the patches of ONE frame, no mask,
-// head size 72, fp32 accumulation, a flash-style online softmax. Plain OpenCL C: no sub-group, DPAS or other Intel
-// extension, so tools/probe/vision_pocl.py runs this very source on the CPU against transformers' attention.
+// head size 72, fp32 accumulation, a flash-style online softmax. The tower launches vis_flash_attn; this kernel is the
+// reference tests/runtime/vis_flash_attn_test.cc and tools/probe/vision_pocl.py compare it with. Plain OpenCL C: no
+// sub-group, DPAS or other Intel extension, so tools/probe/vision_pocl.py runs this very source on the CPU against
+// transformers' attention.
 //
 // Work split. A work-group owns one head and QB = 64 consecutive query patches of one frame, one query a work-item:
 // its q (72 floats) and its output accumulator (72 floats) live in registers (the binary asks for 256 registers a

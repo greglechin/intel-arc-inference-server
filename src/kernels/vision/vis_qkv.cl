@@ -20,7 +20,8 @@
 // CLS.
 //
 // Grid: (rows in the chunk, 1, 1) work-groups of 2 HD: item = HD / 2 rotation pairs j x 4 head phases, each phase
-// taking heads phase, phase + 4, phase + 8, ..., so cos / sin of a pair are computed once a row.
+// taking heads phase, phase + 4, phase + 8, ...: a work-item computes cos / sin of its pair once and rotates its heads'
+// q and k with them, so a pair's cos / sin are computed 4 times a row, once by each phase.
 #pragma OPENCL FP_CONTRACT OFF
 #include "bf16.h"
 

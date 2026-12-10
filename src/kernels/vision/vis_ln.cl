@@ -9,7 +9,8 @@
 // chunks, which moves a result by one fp32 ulp at most, below bf16's resolution except at a rounding tie
 // (docs/12-kernels.md, "Vision tower kernels").
 //
-// Grid: (rows, 1, 1) work-groups; `x` and `y` are [rows][HIDDEN] bf16 and may be the same buffer.
+// Grid: (rows, 1, 1) work-groups; `x` and `y` are [rows][HIDDEN] bf16 and different buffers (both are restrict: it
+// never runs in place).
 #pragma OPENCL FP_CONTRACT OFF
 #include "bf16.h"
 
