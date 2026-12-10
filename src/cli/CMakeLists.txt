@@ -63,7 +63,8 @@ if(TARGET b70-serve)
   target_link_libraries(b70-serve PRIVATE b70_inkling2_runtime)
 endif()
 
-# and Qwen4-35B-A3B's image input (src/cli/vision_side.h): the host preprocess (b70_vision) and the tower on card 0.
+# and image input (src/cli/vision_side.h, inkling_vision_side.h): the host preprocess (b70_vision) and the tower on
+# card 0.
 if(TARGET b70-serve)
   target_link_libraries(b70-serve PRIVATE b70_vision b70_vision_tower)
   add_dependencies(b70-serve ${B70_VISION_KERNELS})

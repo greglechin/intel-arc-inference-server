@@ -47,8 +47,11 @@ class InklingTower {
   // One image: `patches` bf16 [rows * cols][4 * patch_dim] as preprocess_inkling makes them (host memory); `out` bf16
   // [rows * cols][text_hidden] (host memory), one row per image token in raster order. The grid is in IMAGE TOKENS
   // (preprocess_inkling's grid_t = 1, grid_h = rows, grid_w = cols; the tower's own patch grid is merge times that).
-  // Blocks until the device is done. The caller guarantees no other work runs on the device's queues meanwhile.
-  // Throws when grid_t is not 1, a grid side is 0, or the image has more than max_patches / merge^2 tokens.
+  // Blocks until the device is done. The tower's work goes on its own immediate lists (the compute list, which the
+  // host waits for before each copy on its synchronous copy list) over its own allocations, so other lists may run on
+  // the card meanwhile: b70-serve encodes on the request's thread beside other requests' decode, one encode at a time
+  // (cli::InklingVisionSide's mutex). Throws when grid_t is not 1, a grid side is 0, or the image has more than
+  // max_patches / merge^2 tokens.
   void encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, uint16_t* out);
   uint32_t max_patches() const { return max_patches_; }
   // the last encode's wall time (the host-to-device and device-to-host copies included)

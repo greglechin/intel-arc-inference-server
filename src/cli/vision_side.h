@@ -1,9 +1,10 @@
 #pragma once
 
-// b70-serve's vision side (server::VisionIface) for the qwen4exp models: an image part's data URL decoded and
-// preprocessed on the host (src/vision: transformers' Qwen2VLImageProcessorFast), its patches encoded by the vision
-// tower on card 0 (runtime::vision::VisionTower), and the features of the last images kept by the sha256 of their URL
-// - a chat client sends the whole history every turn, and an image already seen is neither decoded nor encoded again.
+// b70-serve's vision side (server::VisionIface) for the Qwen family (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B):
+// an image part's data URL decoded and preprocessed on the host (src/vision: transformers'
+// Qwen2VLImageProcessorFast), its patches encoded by the vision tower on card 0 (runtime::vision::VisionTower), and the
+// features of the last images kept by the sha256 of their URL - a chat client sends the whole history every turn, and
+// an image already seen is neither decoded nor encoded again.
 
 #include <algorithm>
 #include <array>

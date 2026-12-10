@@ -18,10 +18,12 @@ namespace runtime::prefill {
 class Int8State;   // runtime/prefill/int8.h, h8 path
 
 // **A request's images (`media`, ChunkMedia - every walk below takes one per chunk or run).** The prompt pass reads the
-// chunk's rotary positions (t, h, w) through the attention writers' _MR builds (a null `media` is the plain build:
-// positions are the index, bitwise what the _MR build does with the identity table) and replaces the embedding gather's
-// rows that are image tokens with the media's rows, on the in-order list before the first layer. A pass's runs each
-// their own; a two-card walk gives each card its own staging of the same chunk.
+// chunk's rotary positions (t, h, w) through the attention writers' _MR builds and replaces the embedding gather's
+// rows that are image tokens with the media's rows, on the in-order list before the first layer. The engines always
+// pass a `media`: a text request's staging (MediaStage::stage with no PromptMedia) holds the index positions, so the
+// writers are the _MR builds for every request. A null `media` runs the plain builds at index positions, bitwise what
+// the _MR builds do with that identity table. A pass's runs each their own; a two-card walk gives each card its own
+// staging of the same chunk.
 //
 // ONE chunk of at most `s.chunk_cap()` positions, at absolute position
 // `pos`. The caller has already uploaded the chunk's ids into `s.ids` and set
