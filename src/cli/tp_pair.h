@@ -19,7 +19,7 @@
 #include "loader/loader.h"
 #include "model/qwen35.h"
 #include "runtime/dflash/tp_dflash_drafter.h"
-#include "runtime/pipeline_plan.h"   // runtime::less_vision
+#include "runtime/memory_plan.h"   // runtime::less_vision
 #include "runtime/tp_engine.h"
 #include "runtime/tp_plan.h"
 #include "runtime/vram_bars.h"
