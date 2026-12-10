@@ -21,7 +21,7 @@ prompt pass. The other models' own kernels are listed at the end.
 | prefill linears | `pf_dequant_slab` + `pf_gemm`, `pf_gemm_small`, `pf_gemm_q4`, the int8 path | DPAS throughput; no host waits |
 | prefill attention and GDN | `pf_flash_attn`, `gdn_chunk` (`pf_gdn_*`) | register pressure; the chunked delta rule's precision |
 | MoE prompt pass | `pf_moe_*`, the routing, `pf_gdn_front`, `pf_gdn_intra` | many small expert GEMMs; the glue between them |
-| vision towers | `vis_ln`, `vis_embed_pos`, `vis_qkv`, `vis_flash_attn` (`vis_attn` its reference; `vis_attn_hd` Inkling's), `vis_epi` | torch's bf16 rounding points; an attention on the matrix engine that runs on the CPU too, through an emulation |
+| vision towers | `vis_ln`, `vis_embed_pos`, `vis_qkv`, `vis_flash_attn` (`vis_attn` its reference; `vis_attn_hd64` the reference at Inkling's head size), `vis_epi` | torch's bf16 rounding points; an attention on the matrix engine that runs on the CPU too, through an emulation |
 
 **Contents**
 
@@ -1540,14 +1540,18 @@ The question was how to make `pf_flash_attn` faster. It took 116.3 ms for the at
 
 ## Vision tower kernels
 
-`src/kernels/vision/`, run by `runtime::vision::VisionTower` (`src/runtime/vision/`): Qwen4-35B-A3B's image encoder, 27
-transformer blocks of width 1152 (16 heads of 72) and a patch merger that turns every four patches into one
-2048-wide feature for the text model. It runs once per image, before the prompt's prefill, with nothing else on the card.
-Its linears are `pf_gemm` (the prefill GEMM above) on weights laid out for it ([13-loader.md](13-loader.md), "The vision
-tower's weights"); the kernels below are everything between the GEMMs. They are OpenCL C, written for torch's bf16
-rounding points, and every one of them also builds and runs on the CPU (PoCL; `vis_flash_attn` through an emulation of
-the
-Intel extensions it uses), which is how they were checked without a card.
+`src/kernels/vision/`, run by `runtime::vision::VisionTower` (`src/runtime/vision/`): the Qwen family's image encoder
+(Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B ship one design), 27 transformer blocks of width 1152 (16 heads of
+72) and a patch merger that turns every four patches into one feature for the text model, as wide as the config's
+`vision_config.out_hidden_size`: 2,048 on Qwen4-35B-A3B, 2,560 on Qwen3.8-Flash-Next, 5,120 on Qwen3.8-27B. It runs
+once per image, before the prompt's prefill, on card 0 beside the text engine: the server encodes an image on its
+request's HTTP thread while other requests keep decoding on the same card. The tower has its own allocations (weights
+and scratch) and its own immediate command lists, one for its launches and one for the copies to and from host memory,
+with a host wait between them; images are encoded one at a time (the mutex of `cli::VisionSide`,
+`src/cli/vision_side.h`). Its linears are `pf_gemm` (the prefill GEMM above) on weights laid out for it
+([13-loader.md](13-loader.md), "The vision tower's weights"); the kernels below are everything between the GEMMs. They
+are OpenCL C, written for torch's bf16 rounding points, and every one of them also builds and runs on the CPU (PoCL;
+`vis_flash_attn` through an emulation of the Intel extensions it uses), which is how they were checked without a card.
 
 ### One block
 
@@ -1563,8 +1567,8 @@ Intel extensions it uses), which is how they were checked without a card.
 
 Before block 0 the patches go through the embedding (`pf_gemm`, then `vis_embed_pos`); after block 26 the merger runs
 `vis_ln` on every patch, a GEMM on rows of four patches (4,608 wide), `vis_epi` with the exact GELU, a second GEMM
-(4,608 to 2,048) and `vis_epi` with the bias only. The GEMMs run in chunks of 2,048 rows, so one 1,440 x 900 screenshot
-(a 56 x 90 patch grid, 5,040 patches, 3 chunks) is 27 launches a block, 740 in all.
+(4,608 to the output width) and `vis_epi` with the bias only. The GEMMs run in chunks of 2,048 rows, so one 1,440 x
+900 screenshot (a 56 x 90 patch grid, 5,040 patches, 3 chunks) is 27 launches a block, 740 in all.
 
 The reference is transformers' `Qwen4MoeVisionModel` run in bf16 (what the served model does). In it a Linear's
 accumulate is fp32, its bias is added in fp32 and the result is rounded to bf16 once (checked against torch's CPU bf16
@@ -1598,16 +1602,19 @@ reads: bf16 `[q, k, v][head][patch][72]`. The RoPE covers the whole head: `inv_f
 for j < 18; patch (row, column) gives the 36 angles `row * inv_freq[j]` for the first 18 and `column * inv_freq[j]` for the
 next 18, repeated for the second half of the head; `q' = q cos + rotate_half(q) sin` in fp32 (each product rounded to
 fp32, then the sum), rounded to bf16. v is only biased and re-laid. Grid: one work-group of 144 a patch (36 rotation
-pairs x 4 head phases, so the cosine and sine of a pair are computed once a patch and used by 32 vectors).
+pairs x 4 head phases: each work-item computes the cosine and sine of its pair once and rotates its 4 heads' q and k
+with them, so a pair's angle is computed 4 times a patch, once a phase, for the 32 vectors it rotates).
 
 ### `vis_epi`
 
-One source, four builds (`EPI`): the epilogues in the table above, from C `[rows][ldc]` fp32 and a bf16 bias to a bf16
-output. `EPI=1` adds into the output in place (`y = bf16(y + h)`); `EPI=2` is `gelu_pytorch_tanh`,
-`0.5 h (1 + tanh(0.7978845608 (h + 0.044715 h^3)))`; `EPI=3` is the exact GELU, `0.5 h (1 + erf(h / sqrt(2)))`, both in fp32
-from the bf16 `h`. GELU(0) = 0 is used: the MLP's 4,304 columns are padded to 4,320 (a multiple of 32, which
-`pf_gemm` needs as fc2's K) with zero weights and a zero bias, so the pad columns come out exact zeros and fc2's zero
-weight rows see zeros. Grid: one work-group of 256 a row.
+One source, five builds (`EPI`): the epilogues in the table above and Inkling's, from C `[rows][ldc]` fp32 and a bf16
+bias to a bf16 output. `EPI=0` is the bias only (`vis_epi_bias`); `EPI=1` adds into the output in place
+(`y = bf16(y + h)`); `EPI=2` is `gelu_pytorch_tanh`, `0.5 h (1 + tanh(0.7978845608 (h + 0.044715 h^3)))`; `EPI=3` is
+the exact GELU, `0.5 h (1 + erf(h / sqrt(2)))`, both in fp32 from the bf16 `h`; `EPI=4` is Inkling's layer-scaled
+residual, `y = bf16(y + bf16(gamma * h))` (`vis_epi_resid_scaled`, [below](#inklings-vision-tower)). GELU(0) = 0 is
+used: the MLP's 4,304 columns are padded to 4,320 (a multiple of 32, which `pf_gemm` needs as fc2's K) with zero
+weights and a zero bias, so the pad columns come out exact zeros and fc2's zero weight rows see zeros. Grid: one
+work-group of 256 a row.
 
 ### `vis_attn`
 
@@ -1628,13 +1635,12 @@ the CPU runs the same source.
   within 1 bf16 ulp of an fp32 attention on 99.98% bit-equal words; torch's bf16 attention is itself 80-85% bit-equal to
   that fp32 result and up to 4 ulp away from it, which is the noise this kernel does not have.
 - **Cost, derived.** Per (query, key, head): 144 FMAs and one `exp2`. A 5,040-patch image is 16 heads x 5,040^2 x 27
-  layers = 11 x 10^9 pairs, 3.2 TFLOP counting an FMA as 2. At the fp32 vector peak of the card (256 EUs x 16 lanes x 2 x 2.8 GHz = 22.9 TFLOP/s, computed) and 30-50% of it,
-  as a broadcast-operand FMA loop with this much register use runs, that is 0.28-0.46 s a screenshot; the cost grows as
-  the square of the patches (8,160 patches: x 2.6; 65,536: x 169). It is not measured: no card has run it. It was the
-  part
-  of the tower that costs most (about 75-85% of the encode time by the same arithmetic). The tower now launches
-  `vis_flash_attn` below; this kernel is still built and is the reference that one is checked against, on the CPU and on
-  the card (`tests/runtime/vis_flash_attn_test.cc`).
+  layers = 11 x 10^9 pairs, 3.2 TFLOP counting an FMA as 2. At the fp32 vector peak of the card (256 EUs x 16 lanes x 2
+  x 2.8 GHz = 22.9 TFLOP/s, computed) and 30-50% of it, as a broadcast-operand FMA loop with this much register use
+  runs, that is 0.28-0.46 s a screenshot; the cost grows as the square of the patches (8,160 patches: x 2.6; 65,536: x
+  169). It is not measured: no card has run it. It was the part of the tower that costs most (about 75-85% of the encode
+  time by the same arithmetic). The tower now launches `vis_flash_attn` below; this kernel is still built and is the
+  reference that one is checked against, on the CPU and on the card (`tests/runtime/vis_flash_attn_test.cc`).
 
 ### `vis_flash_attn`
 
@@ -1645,24 +1651,20 @@ The same attention on the matrix engine, in the form of `pf_flash_attn`: the sam
 - **Work split.** A sub-group (SIMD16) owns 16 query rows of one head (`RB` = 2 blocks of 8); a work-group is 4
   sub-groups on consecutive row blocks of the same head, so they read the same K and V tiles at about the same time and
   those reads hit the L1. Q (2 x 5 DPAS operands) and O (2 x 5 `float8`) stay in registers through the walk of the
-  head's
-  keys, 64 a tile. `ocloc` reports 256 GRF, SIMD16 and **no spill** (no `spill_size` entry in the binary). Measured
-  with the same source: `KT` = 32 is spill-free too, `RB` = 3 spills 121 registers and `RB` = 4 spills 212, and
-  `-DHD=64`
-  is spill-free. A sub-group past the frame's end walks the same keys on zero rows and stores nothing (at most 3 of
-  them,
-  in a head's last work-group), so none leaves early. One thing the compiler needs telling: `__builtin_assume(seg_len
-  > 0)`
-  before the tile loop; without it `ocloc` spills 53 registers for a loop that might run zero times.
+  head's keys, 64 a tile. `ocloc` reports 256 GRF, SIMD16 and **no spill** (no `spill_size` entry in the binary).
+  Measured with the same source: `KT` = 32 is spill-free too, `RB` = 3 spills 121 registers and `RB` = 4 spills 212, and
+  `-DHD=64` is spill-free. A sub-group past the frame's end walks the same keys on zero rows and stores nothing (at most
+  3 of them, in a head's last work-group), so none leaves early. One thing the compiler needs telling:
+  `__builtin_assume(seg_len > 0)` before the tile loop; without it `ocloc` spills 53 registers for a loop that might run
+  zero times.
 - **Head size 72 is 4.5 DPAS atoms of 16.** Q, K and V are 2D block surfaces of one head's plane, 144 bytes wide and
   `seg0 + seg_len` rows high, and the hardware reads zero outside a surface: dims 72..79 read zero in all three, and so
-  do the keys and queries past the frame's end. That is what keeps garbage out: `vis_qkv` writes only the frame's
-  rows, the
-  rows up to `rows_total` are uninitialised memory that can hold NaN, and a NaN must not reach a DPAS even against a
-  weight of 0. The fifth atom is a one-block read (`16b_8r16x1c` for Q, `transform_16b_32r16x1c` for V). `S = Q K^T`
-  is five DPAS per 16 keys (K read transposed, lane = key); its accumulator (row in the component, key in the lane) is
-  the A-operand layout, so P goes into `P V` (one DPAS per key atom and dim atom, V read VNNI-transformed) with no
-  data movement. The matrix engine does 80 dims of work for 72 (10% padding).
+  do the keys and queries past the frame's end. That is what keeps garbage out: `vis_qkv` writes only the frame's rows,
+  the rows up to `rows_total` are uninitialised memory that can hold NaN, and a NaN must not reach a DPAS even against a
+  weight of 0. The fifth atom is a one-block read (`16b_8r16x1c` for Q, `transform_16b_32r16x1c` for V). `S = Q K^T` is
+  five DPAS per 16 keys (K read transposed, lane = key); its accumulator (row in the component, key in the lane) is the
+  A-operand layout, so P goes into `P V` (one DPAS per key atom and dim atom, V read VNNI-transformed) with no data
+  movement. The matrix engine does 80 dims of work for 72 (10% padding).
 - **Rounding.** Scores are fp32 sums times `log2(e) / sqrt(72)` (every exponential is `exp2`), keys past the frame are
   -inf; the running maximum and the rescale are fp32; P is rounded to bf16 as the operand of `P V` (as torch's bf16
   attention does; `vis_attn` keeps it fp32), the row sum adds the fp32 P, is kept per lane and reduced once at the end;
@@ -1671,17 +1673,14 @@ The same attention on the matrix engine, in the form of `pf_flash_attn`: the sam
   `ocloc` variant of this source (`-DHD=64`), not a copy. Inkling's tower builds it as `vis_flash_attn_hd64`
   ([below](#vis_flash_attn_hd64)).
 - **Cost, derived.** Per (query, key, head): 160 multiply-adds on the matrix engine (80 dims, twice), one `exp2` and
-about
-  ten fp32 vector operations (scale, mask, maximum, subtract, round, sum). A 5,040-patch image is 1.1 x 10^10 of them
-  over
-  16 heads and 27 layers: 3.5 TFLOP on the matrix engine, 19 ms at the 183 TFLOP/s peak; the vector operations at the
-  fp32
-  peak (256 EUs x 16 lanes x 2.8 GHz = 11.5 x 10^12 a second) 10 ms, the `exp2` at a quarter rate 4 ms. Not overlapped
-  that is 33 ms, at half the peak 70 ms: 0.03-0.07 s a screenshot against `vis_attn`'s 0.28-0.46 s (4-10 times less),
-  0.08-0.18 s at 8,160 patches. Measured on the card (`tests/runtime/vis_flash_attn_test.cc`, one layer's attention
-  over 16 heads, host-timed launch to wait, best of 5): 5,040 patches 2.66 ms against `vis_attn`'s 11.90 ms (4.5x), so
-  0.072 s an image over 27 layers against 0.32 s; 8,160 patches 7.56 ms against 30.74 ms (4.1x), 0.20 s against
-  0.83 s.
+  about ten fp32 vector operations (scale, mask, maximum, subtract, round, sum). A 5,040-patch image is 1.1 x 10^10 of
+  them over 16 heads and 27 layers: 3.5 TFLOP on the matrix engine, 19 ms at the 183 TFLOP/s peak; the vector operations
+  at the fp32 peak (256 EUs x 16 lanes x 2.8 GHz = 11.5 x 10^12 a second) 10 ms, the `exp2` at a quarter rate 4 ms. Not
+  overlapped that is 33 ms, at half the peak 70 ms: 0.03-0.07 s a screenshot against `vis_attn`'s 0.28-0.46 s (4-10
+  times less), 0.08-0.18 s at 8,160 patches. Measured on the card (`tests/runtime/vis_flash_attn_test.cc`, one layer's
+  attention over 16 heads, host-timed launch to wait, best of 5): 5,040 patches 2.66 ms against `vis_attn`'s 11.90 ms
+  (4.5x), so 0.072 s an image over 27 layers against 0.32 s; 8,160 patches 7.56 ms against 30.74 ms (4.1x), 0.20 s
+  against 0.83 s.
 - On the card it is the algorithm's own rounding: on the test's seeded inputs (q, k of sigma 1.5, scores of sigma
   2.25, a peaked softmax) it is 5-9 bf16 ulps from fp32 attention at the worst element and 0.16-0.28 on average
   (67-84% bit-equal), where the same walk computed in double with the weights rounded to bf16 is 5-11 and 0.22-0.27
@@ -1782,11 +1781,10 @@ once. A 1,920 x 1,080 image is 5,185 rows, 3 GEMM chunks, 27 launches a block.
 
 The attention of `vis_attn` for a head of 64: the same algorithm line for line (one work-group a head and 64 queries, K
 and V tiles of 32 rows through SLM, online softmax with `exp2`, fp32 everywhere but the output), with the head size and
-head count as defines (`vis_attn_hd.cl`, `HD=64`; 16 heads). It is a separate source because `vis_attn.cl` is the
-reference the matrix-engine attention is checked against and is being replaced; the two share nothing at run time. With
-64 the work-item holds 64 + 64 floats and the 256-register build leaves headroom. The segment is the whole image and its
-class token: `seg0 = 0`, `seg_len = 1 + patches`. The tower no longer launches it: it is built as the reference
-`vis_flash_attn_hd64` is checked against, on the CPU and on the card.
+head count as defines (`vis_attn_hd.cl`, `HD=64`; 16 heads). `vis_attn.cl` keeps its own constants (72, 16) and its own
+binary; neither is launched by a tower: `vis_attn` and `vis_attn_hd64` are the references the tests and the CPU probes
+compare `vis_flash_attn` and `vis_flash_attn_hd64` with. With 64 the work-item holds 64 + 64 floats and the 256-register
+build leaves headroom. The segment is the whole image and its class token: `seg0 = 0`, `seg_len = 1 + patches`.
 
 Derived cost (not measured: no card has run it): per (query, key, head) 128 FMAs and one `exp2`; a 5,185-row image is
 16 heads x 5,185^2 x 23 layers = 9.9 x 10^9 pairs, 2.5 TFLOP counting an FMA as 2, which at 30-50% of the fp32 vector
