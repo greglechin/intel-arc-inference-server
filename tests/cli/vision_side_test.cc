@@ -1,7 +1,10 @@
 // cli::VisionSide's host side for the Qwen towers' image processor: the smallest and largest image it is given
-// (--vision-min-pixels / --vision-max-pixels) and its refusals, and the prefix cache's disk namespace part that names the
-// tower and the sizes. The processor's own numbers are image_test's. Usage: vision_side_test <fixtures dir with
+// (--vision-min-pixels / --vision-max-pixels) and its refusals, the prefix cache's disk namespace part that names the
+// tower and the sizes, and the refusal of a tower whose rows are not the served model's width (cli::InklingVisionSide's
+// too). The processor's own numbers are image_test's. Usage: vision_side_test <fixtures dir with
 // preprocessor_config.json>
+#include <unistd.h>
+
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -9,6 +12,7 @@
 #include <string>
 
 #include "check.h"
+#include "cli/inkling_vision_side.h"
 #include "cli/vision_side.h"
 
 namespace {
@@ -70,6 +74,32 @@ int main(int argc, char** argv) {
                              std::filesystem::copy_options::overwrite_existing);
   CHECK(base != VisionSide::cache_identity(other.string(), kMax, 0));
   std::filesystem::remove_all(other);
+
+  // the tower's width against the served model's hidden size (Qwen: text_config or the top level; Inkling 2 Mini: its
+  // 2,304), refused before the device
+  const std::filesystem::path widths =
+      std::filesystem::temp_directory_path() / ("vision_side_test_widths_" + std::to_string(::getpid()));
+  const auto write = [&](const char* name, const std::string& config) {
+    std::filesystem::create_directories(widths / name);
+    std::ofstream(widths / name / "config.json") << config;
+    return (widths / name).string() + "/";
+  };
+  const std::string tower = write("tower", "{\"vision_config\": {\"out_hidden_size\": 2048}}");
+  VisionSide::check_width("--vision on", tower, write("q4", "{\"text_config\": {\"hidden_size\": 2048}}"));
+  VisionSide::check_width("--vision P", tower, write("text_only", "{\"hidden_size\": 2048}"));
+  const std::string q38 = write("q38", "{\"text_config\": {\"hidden_size\": 5120}}");
+  expect_refusal([&] { VisionSide::check_width("--vision P", tower, q38); },
+                 "--vision P: its vision tower writes image rows 2048 wide, and the served model's hidden size is "
+                 "5120; give --vision the served model's own release");
+  expect_refusal([&] { VisionSide::check_width("--vision P", tower, write("none", "{\"text_config\": {}}")); },
+                 "config.json gives no hidden_size");
+  const std::string inkling = "{\"model_type\": \"inkling2_loop\", \"vision_config\": "
+                              "{\"model_type\": \"inkling2_vision\", \"text_hidden_size\": ";
+  cli::InklingVisionSide::check_width("--vision on", write("inkling", inkling + "2304}}"));
+  expect_refusal([&] { cli::InklingVisionSide::check_width("--vision P", write("inkling_wide", inkling + "4608}}")); },
+                 "--vision P: its vision tower writes image rows 4608 wide, and the served model's hidden size is "
+                 "2304");
+  std::filesystem::remove_all(widths);
   std::printf("vision_side_test: ok\n");
   return 0;
 }
