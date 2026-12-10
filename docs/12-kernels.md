@@ -1002,11 +1002,8 @@ second time under `-DMROPE`, named with an `_MR` after the shape suffix and befo
 line plus the M-RoPE defines, at every M, KV form (bf16, int8, int8 with int8 q, a tensor-parallel card's own rows),
 row build and page of the 24 / 4 (Qwen3.8) and 12 / 2 (a tensor-parallel Qwen3.8 card) shapes; the
 kernel tables (`tp`) bind the twin in the plain binary's row. The MTP head's writers (`_S1`, `_KVO`)
-have none: the head keeps index positions. Flash-Next's change adds 92 names, replaces the 51 plain paged-pool forms of
-its own pool block with the twins' paged forms, and moves no other binary's command line (compared across 4,490
-names); its other plain binaries stay built beside the twins, for the kernel tests that run a prep without positions.
-Its indexer is the 4 x 128 one Qwen4-35B-A3B's is, so the `q4_qsa` twins are one set of binaries for both. Every other
-binary's preprocessed source is what it was (checked for 628 variants against the tree before Qwen4-35B-A3B's change).
+have none: the head keeps index positions. Flash-Next's indexer is the 4 x 128 one Qwen4-35B-A3B's is, so the `q4_qsa`
+twins are one set of binaries for both.
 `src/kernels/mrope.h` holds the one rule: frequency `i` reads stream h when `i % 3 == 1 and i < MROPE_H_END`,
 stream w when `i % 3 == 2 and i < MROPE_W_END`, else stream t. Three forms:
 
@@ -1024,7 +1021,22 @@ it always read. `tools/probe/mrope_pocl.py` runs the twins on the CPU through Po
 to the plain kernels, and shifted and 3D positions are bit-equal to a numpy model of transformers'
 `apply_rotary_pos_emb` with the recomposed cos/sin (the int8-KV writers: to the plain binary at the shifted position).
 It covers the decode, paged, row-table and prompt-pass builds at the three shapes and the int8-KV forms; the binaries
-it names are the ones the engines bind (`variant_names_test`, `qwen38_tp_names_test`).
+it names are the ones the engines bind (`variant_names_test`, `qwen38_tp_names_test`). On a card, step 1 of
+`qwen_media_test` and `qwen4exp_media_test` runs a prompt with identity media (every position equal to the index)
+and with no media, both through the `_MR` builds, and requires the same logits row and ids bit for bit.
+
+**What a start without `--vision` runs.** The engines of Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B bind the
+`_MR` builds for the target's attention and indexer preps whether `--vision` is on or not, and a text request stages
+index positions: its three positions are the token's index and its shift is 0, so the `_MR` build reads the rotary
+table row the plain build reads. `runtime::Control` grew from 768 to 832 bytes for the shift word (`rope_shift`, word
+192). A start without `--vision` therefore plans the same memory and context as before, loads no tower, and its
+attention preps read the same table rows; it does not run release 1.7.0's binaries unchanged. Compared with 1.7.0 (both
+trees configured, their `build.ninja` read): 6,618 kernel binaries before, 6,844 after. 341 are added: 326 `_MR` builds
+of `attn.cl`, `kv8.cl`, `prefill/pf_attn_prep.cl` and `qwen4exp/q4_qsa.cl`, and 15 `vis_*`. 115 plain builds are no
+longer built, because their `_MR` build takes their place in the kernel tables (the paged `attn_prep` forms, forms of
+`pf_attn_prep_kv8` and `pf_attn_prep_q16`, forms of `q4_qsa`). Every binary built under an unchanged name has the same
+command line, and the same preprocessed source token for token except one redundant pair of parentheses,
+`(size_t)(pm)`, in 86 `_ROWS` builds.
 
 ### What the tests assert
 
