@@ -584,9 +584,11 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                                "(thinkingmachines/Inkling-2-Mini), which does");
     cli::InklingVisionSide::check_width("--vision " + f.vision, dir);   // its rows are the model's embedding rows
     vision_dir = dir;
-    // an image's cached tokens are keyed by its patches' digest, not by the tower that encoded them
+    // an image's cached tokens are keyed by its patches' digest, not by the tower that encoded them: the tower is named
+    // by its path and its files (as the model's own part of the namespace)
     if (!options.prefix_disk.dir.empty())
-      options.prefix_disk.model += " vision " + std::filesystem::weakly_canonical(vision_dir).string();
+      options.prefix_disk.model += " vision " + std::filesystem::weakly_canonical(vision_dir).string() +
+                                   std::format(" files {:016x}", server::disk_snapshot_hash(vision_dir));
   }
   // kept off card 0 by every plan below
   const size_t vision_bytes =

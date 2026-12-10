@@ -73,6 +73,10 @@ int main(int argc, char** argv) {
   std::filesystem::copy_file(dir + "/preprocessor_config.json", other / "preprocessor_config.json",
                              std::filesystem::copy_options::overwrite_existing);
   CHECK(base != VisionSide::cache_identity(other.string(), kMax, 0));
+  // and the tower's files: the same directory with a file rewritten (here one byte longer) is another tower
+  const std::string before_edit = VisionSide::cache_identity(other.string(), kMax, 0);
+  std::ofstream(other / "preprocessor_config.json", std::ios::app) << "\n";
+  CHECK(before_edit != VisionSide::cache_identity(other.string(), kMax, 0));
   std::filesystem::remove_all(other);
 
   // the tower's width against the served model's hidden size (Qwen: text_config or the top level; Inkling 2 Mini: its
