@@ -174,7 +174,8 @@ int main() {
     } catch (const std::exception& e) {
       what = e.what();
     }
-    CHECK(what.find("--vision-max-pixels 1599") != std::string::npos);
+    CHECK(what.find("--vision-max-pixels 1599 is below one image token's 40 x 40 pixels; give at least that") !=
+          std::string::npos);
     std::printf("planned_bytes: 4,194,304 pixels %zu B, 1,920 x 1,080 %zu B\n", Side::planned_bytes(dir, 4194304),
                 Side::planned_bytes(dir, 1296 * 1600));
   }

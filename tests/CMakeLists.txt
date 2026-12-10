@@ -3988,7 +3988,7 @@ if(TARGET b70-serve)
     EXPECT "holds no vision tower (model.visual.*)")
   # off by default: --vision on asks for the served checkpoint's own tower, and --vision-max-pixels needs a tower on
   b70_serve_reject(cli_reject_serve_qwen4exp_vision_on_no_tower ${_q4_cfg} --layers 4 --parallel 1 --vision on
-    EXPECT "--vision on: ")
+    EXPECT "holds no vision tower (model.visual.*)")
   b70_serve_reject(cli_reject_serve_vision_max_pixels_off ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe --spec off
     --parallel 1 --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off")
   # --vision-min-pixels: the tower off, a value that is no size, above the largest image, and Inkling 2 Mini's processor
@@ -4006,9 +4006,15 @@ if(TARGET b70-serve)
     EXPECT "--vision-min-pixels 2000000 is above --vision-max-pixels 1000000")
   b70_serve_reject(cli_reject_serve_vision_min_pixels_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
     --vision-min-pixels 524288 EXPECT "--vision-min-pixels: Inkling 2 Mini's image processor cuts 40 x 40 pixel tiles")
+  # Inkling 2 Mini's own: --vision on with no tower in the checkpoint (the stub), --vision-max-pixels with the tower off
+  b70_serve_reject(cli_reject_serve_vision_no_tower_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2 --vision on
+    EXPECT "holds no vision tower (model.visual.backbone.*)")
+  b70_serve_reject(cli_reject_serve_vision_max_pixels_off_inkling ${CMAKE_CURRENT_SOURCE_DIR}/model/inkling2
+    --vision-max-pixels 1000000 EXPECT "--vision-max-pixels sizes the vision tower, which is off: add --vision on")
   set_tests_properties(
     cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero cli_reject_serve_vision_min_pixels_above_max
     cli_reject_serve_vision_min_pixels_above_given_max cli_reject_serve_vision_min_pixels_inkling
+    cli_reject_serve_vision_no_tower_inkling cli_reject_serve_vision_max_pixels_off_inkling
     PROPERTIES LABELS qwen4exp)
   set_tests_properties(
     cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
@@ -5364,9 +5370,11 @@ set(B70_HOST_TESTS
   qwen_vision_plan_test vision_side_test cli_reject_serve_qwen4_moe_vision_missing
   cli_reject_serve_qwen4exp_vision_missing cli_reject_serve_qwen4exp_vision_no_tower
   cli_reject_serve_qwen4exp_vision_on_no_tower
-  cli_reject_serve_vision_max_pixels_off cli_reject_serve_vision_min_pixels_above_given_max
+  cli_reject_serve_vision_max_pixels_off cli_reject_serve_vision_max_pixels_off_inkling
+  cli_reject_serve_vision_min_pixels_above_given_max
   cli_reject_serve_vision_min_pixels_above_max cli_reject_serve_vision_min_pixels_inkling
-  cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero)
+  cli_reject_serve_vision_min_pixels_off cli_reject_serve_vision_min_pixels_zero
+  cli_reject_serve_vision_no_tower_inkling)
 set(host_targets)
 foreach(t IN LISTS B70_HOST_TESTS)
   get_test_property(${t} LABELS labels)
