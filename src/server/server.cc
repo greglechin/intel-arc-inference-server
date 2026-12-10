@@ -563,14 +563,13 @@ ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std
                        std::to_string(max_len));
   }
   ImagePrompt p;
-  if (opts_.chat_format.kind == ChatFormat::Kind::Inkling) {   // image tokens in the ordinary 1D positions
-    try {
+  try {
+    if (opts_.chat_format.kind == ChatFormat::Kind::Inkling)   // image tokens in the ordinary 1D positions
       p = expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
-    } catch (const std::invalid_argument& error) {   // the text holds the image token itself
-      throw BadRequest(std::string(error.what()) + ": the image token is written by image parts only");
-    }
-  } else {
-    p = expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
+    else
+      p = expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
+  } catch (const std::invalid_argument& error) {   // the text holds the image token itself
+    throw BadRequest(std::string(error.what()) + ": the image token is written by image parts only");
   }
   std::print(stderr, "images: {:d} ({:d} tokens) in {:.1f} ms\n", images.size(), p.ids.size() - ids.size() + images.size(),
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
