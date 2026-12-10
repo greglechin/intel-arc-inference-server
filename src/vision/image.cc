@@ -367,6 +367,13 @@ Picture decode_picture(std::span<const uint8_t> bytes) {
            std::to_string(bytes.size()) + " bytes: it is truncated or corrupt");
   // stb's JPEG decoder fills what is missing from a cut-off file with gray and succeeds; PIL refuses such a file.
   if (format == Format::Jpeg) {
+    // Every ff da pair: a scan's start-of-scan marker, or bytes inside another segment's payload (the entropy-coded
+    // data stuffs each ff with 00), so the count is never under the file's scans.
+    size_t scans = 0;
+    for (size_t i = 0; i + 1 < bytes.size(); ++i) scans += bytes[i] == 0xff && bytes[i + 1] == 0xda;
+    if (scans > max_jpeg_scans)
+      refuse("JPEG image has " + std::to_string(scans) + " scans, over the limit of " + std::to_string(max_jpeg_scans) +
+             ": send a baseline JPEG or a progressive one of an encoder's usual 10 or so scans");
     size_t sos = 0;
     while (sos + 1 < bytes.size() && !(bytes[sos] == 0xff && bytes[sos + 1] == 0xda)) ++sos;
     bool eoi = false;
