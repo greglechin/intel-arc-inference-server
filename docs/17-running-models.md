@@ -227,9 +227,9 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   colour grid, a 1,920 x 1,080 page, two images in one request), sends them and checks the answers and each request's
   image token count.
 
-The tower, its kernels and the engines' image paths have been checked on the CPU against transformers (docs/12-kernels.md,
-"Vision tower kernels", "M-RoPE: the `_MR` twins"); the timings on a card are not measured yet, and the card tests
-(`qwen_media_test`, `qwen4exp_media_test`) have not been run on the Qwen3.8 engine.
+The tower, its kernels and the engines' image paths have been checked on the CPU against transformers
+(docs/12-kernels.md, "Vision tower kernels", "M-RoPE: the `_MR` twins"); the timings on a card are not measured yet, and
+the card tests (`qwen_media_test`, `qwen4exp_media_test`) have not been run on the Qwen3.8 engine.
 
 ### The disk tier
 
@@ -1053,9 +1053,10 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
   context as they are encoded, a JPEG of more than 100 scans is refused, and images are decoded and encoded on their
   requests' threads one at a time across the server.
 - **The tower's attention** is `vis_flash_attn_hd64`, the matrix-engine kernel the Qwen tower runs at head size 72 built
-  for Inkling's 16 heads of 64 (`vis_attn_hd64`, the plain kernel, is built as its reference). It has no spill, and on the
-  CPU through an emulation of the Intel extensions it is within 3 bf16 ulps of the fp32 attention (mean 0.03) on 33 to 321
-  rows ([12-kernels.md](12-kernels.md#vis_flash_attn_hd64)). It has not run on a card yet: no encode time is measured.
+  for Inkling's 16 heads of 64 (`vis_attn_hd64`, the plain kernel, is built as its reference). It has no spill, and on
+  the CPU through an emulation of the Intel extensions it is within 3 bf16 ulps of the fp32 attention (mean 0.03) on 33
+  to 321 rows ([12-kernels.md](12-kernels.md#vis_flash_attn_hd64)). It has not run on a card yet: no encode time is
+  measured.
 - **Memory.** The plan keeps the tower's bytes off card 0 in every mode (0.81 GB at the default `--vision-max-pixels`:
   636.5 MB of weights and the scratch for 2,621 tiles; `b70-serve` prints a refusal that names it). Under `replica` card
   1 plans the text alone; under `replica-tp` the two pairs take one pool shape, made with the tower's bytes kept off
