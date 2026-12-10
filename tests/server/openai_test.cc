@@ -250,6 +250,10 @@ int main() {
   CHECK_EQ(error.at("error").at("type"), std::string("invalid_request_error"));
   CHECK(error.at("error").at("param").is_null());
   CHECK(error.at("error").at("code").is_null());
+  // a message that is not valid UTF-8 (a quote that ends inside a character) still makes a body, the bad byte replaced
+  const nlohmann::json bad_utf8 =
+      nlohmann::json::parse(server::error_body("got \"data:\xc3\"", "invalid_request_error"));
+  CHECK_EQ(bad_utf8.at("error").at("message"), std::string("got \"data:\xef\xbf\xbd\""));
 
   // Every refusal's text, odd values that are accepted, and every body's bytes - pinned before the request, the response
   // and the stream chunks moved to structs mapped by reflection (server/json_struct.h).

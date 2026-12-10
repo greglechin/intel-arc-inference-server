@@ -296,8 +296,11 @@ std::vector<uint8_t> decode_data_url(std::string_view url) {
   if (url.starts_with("http://") || url.starts_with("https://"))
     refuse("image URLs are not fetched: send the image as a base64 data URL (\"data:image/png;base64,...\")");
   if (url.starts_with("data:")) {
-    if (!url.starts_with("data:image/"))
-      refuse("image data URL must start with \"data:image/\" (got \"" + std::string(url.substr(0, 24)) + "\")");
+    if (!url.starts_with("data:image/")) {
+      size_t n = std::min<size_t>(url.size(), 24);   // the quote ends before a character, not inside one
+      while (n < url.size() && (uint8_t(url[n]) & 0xc0) == 0x80) --n;
+      refuse("image data URL must start with \"data:image/\" (got \"" + std::string(url.substr(0, n)) + "\")");
+    }
     const size_t comma = url.find(',');
     if (comma == std::string_view::npos) refuse("image data URL has no comma before its base64 payload");
     if (url.substr(0, comma).find(";base64") == std::string_view::npos)

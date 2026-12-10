@@ -218,6 +218,10 @@ void data_url_cases() {
   expect_refusal([] { vision::decode_data_url("data:image/png;base64,QUJDR"); }, "truncated");
   expect_refusal([] { vision::decode_data_url("data:image/png;base64,!!!!"); }, "empty");
   expect_refusal([] { vision::decode_data_url("https://example.com/cat.png"); }, "not fetched");
+  // the refusal's quote of the URL (24 bytes) ends before a character, not inside one: "data:" and nine of ten "é"
+  std::string accents = "data:";
+  for (int i = 0; i < 10; ++i) accents += "\xc3\xa9";
+  expect_refusal([&] { vision::decode_data_url(accents); }, ("(got \"" + accents.substr(0, 23) + "\")").c_str());
   std::printf("data URLs: accept and refuse cases pass\n");
 }
 
