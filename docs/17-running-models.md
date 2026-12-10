@@ -165,7 +165,8 @@ sessions and leave it off for benchmarks. Every agentic recipe below includes it
 Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B read images in chat requests, as the releases do: they
 ship one vision tower design (only its merger's width follows the model). It is off by default, so a plain start keeps
 its whole context: `--vision on` loads the checkpoint's own tower on card 0, `--vision P` the one in checkpoint P (a
-checkpoint without `model.visual.*` takes the release's: `--vision Qwen/Qwen3.8-27B`). It works on one card, with
+checkpoint without `model.visual.*` takes the release's: `--vision Qwen/Qwen3.8-27B`; a tower whose output width is
+not the model's hidden size is refused at the start). It works on one card, with
 `--max-num-seqs`, and under `--parallel tp` and `replica` (card 1's requests take the features through host memory);
 every request's images take effect through the prompt pass (`--prefill-backend l0` and `l0-int8`), the decode and
 verify lists, both KV forms and the MTP and DFlash proposers. A request sends each image as a content part, in any of
@@ -189,6 +190,12 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   `--mm-processor-kwargs '{"min_pixels": N}'` does (524288 for a 512 x 208 picture of digits: 540 image tokens, 96 at
   the checkpoint's own 65,536, which is the default). Rounding up to the 32-pixel grid can put a picture a little over
   `--vision-max-pixels` when the two are close; that picture is refused (400).
+- **Limits.** A request's images count against the context as they are encoded: the request is refused (400) at the
+  image that takes the prompt past the context, before the rest are encoded. A JPEG of more than 100 scans is refused:
+  stb_image and libjpeg-turbo put no limit on a progressive file's scans and each one walks every block (a 485 KB file
+  of 2,000 scans at 10,000 x 10,000 decoded for 112 s), where an encoder's progressive file has about 10.
+- **Other requests.** An image is decoded and encoded on its request's own thread, one image at a time across the
+  server: a large image delays other requests' images, not their text.
 - **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch at the default 4,194,304
   pixels: 1.244 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next (2560) and 1.2 GB on Qwen4-35B-A3B
   (2048); 1.77 GB at the processor's 16,777,216. With `--vision on` the plan keeps it off card 0 before the context and
@@ -214,6 +221,8 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
   sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
   tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one.
+  Each token's key is a 31-bit word of that digest: an image of 8 tokens or more carries 248 bits of it, a smaller one
+  31 bits a token.
 - **Checking a server.** `tools/bench/vision_check.py --url http://localhost:8000` draws its own images (digits, a
   colour grid, a 1,920 x 1,080 page, two images in one request), sends them and checks the answers and each request's
   image token count.
@@ -248,8 +257,10 @@ line. Without the flag nothing changes: no thread, no file, no check.
 - **What survives a restart.** Every entry whose file was complete, as long as the model (the snapshot path, so the
   revision, and its files' names, sizes and modification times, so weights exported again into the same directory are
   another model), `--kv-cache`, the drafter, `--prefill-backend`, whether the server runs tensor parallel (`tp`, or
-  `replica-tp`'s pairs; `replica` shares one card's files) and the build (the executable and every
-  compiled kernel, byte for byte) are the ones that wrote it. A server started with another of them reads and writes
+  `replica-tp`'s pairs; `replica` shares one card's files), with `--vision` the tower's checkpoint (its path and its
+  files' names, sizes and modification times, as the model's) and the image processor's pixel limits (a start without
+  `--vision` adds nothing to the namespace), and the build (the executable and every compiled kernel, byte for byte)
+  are the ones that wrote it. A server started with another of them reads and writes
   another subdirectory of `DIR` and never uses these files, so neither an upgrade nor a settings change needs a cleanup:
   the files no server reads any more age out under the cap. A file that is damaged, truncated or not complete is deleted
   at the start or when it is first read, and costs one earlier restore point. The write is to a temporary name, synced
@@ -1038,6 +1049,9 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
   image rows, and a chat prompt ends in text.
 - **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's), so a turn restores past an
   unchanged image and no further than the start of another.
+- **Limits and other requests** are as for the Qwen models ([above](#images)): a request's images count against the
+  context as they are encoded, a JPEG of more than 100 scans is refused, and images are decoded and encoded on their
+  requests' threads one at a time across the server.
 - **The tower's attention** is `vis_flash_attn_hd64`, the matrix-engine kernel the Qwen tower runs at head size 72 built
   for Inkling's 16 heads of 64 (`vis_attn_hd64`, the plain kernel, is built as its reference). It has no spill, and on the
   CPU through an emulation of the Intel extensions it is within 3 bf16 ulps of the fp32 attention (mean 0.03) on 33 to 321
