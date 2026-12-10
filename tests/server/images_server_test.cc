@@ -16,7 +16,9 @@
 //   6. a request of more images than the context holds is refused (400) at the image past it, the images after it
 //      not encoded: the serial server, the scheduler and /tokenize;
 //   7. the Qwen family's format (a chat template that writes the pad): an image part whose text holds the image token
-//      itself refused (400), as on Inkling's.
+//      itself refused (400), as on Inkling's;
+//   8. a refusal whose text is not valid UTF-8 is a 400 with a JSON body, and the serial server serves the next
+//      request (its turn was given back).
 //
 // usage: images_server_test
 #include <array>
@@ -68,14 +70,15 @@ struct PiecesTok : MockTok {
 
 // "data:image/png;base64,<name>": a 4 x 4 patch grid (4 tokens), 4 x 6 for names starting "wide" (6 tokens), 32 x 32
 // for names starting "huge" (256 tokens); the digest and every feature value from the name. Names starting "bad" are
-// refused. `encodes` counts the images encoded.
+// refused, and a URL that is no data URL with its first 24 bytes quoted (which may end inside a character). `encodes`
+// counts the images encoded.
 struct FakeVision : server::VisionIface {
   explicit FakeVision(uint32_t pad = kPad) : pad(pad) {}
   const uint32_t pad;
   std::atomic<int> encodes{0};
   Image encode(const std::string& url) override {
     const std::string prefix = "data:image/png;base64,";
-    if (!url.starts_with(prefix)) throw std::invalid_argument("not a data URL");
+    if (!url.starts_with(prefix)) throw std::invalid_argument("not a data URL: " + url.substr(0, 24));
     const std::string name = url.substr(prefix.size());
     if (name.starts_with("bad")) throw std::invalid_argument("cannot decode '" + name + "'");
     ++encodes;
@@ -164,6 +167,7 @@ struct Fixture {
 
   Reply post(const std::string& route, const json& body) {
     httplib::Client client("127.0.0.1", server->bound_port());
+    client.set_read_timeout(30);   // a server that stops answering fails the test instead of hanging it
     const auto response = client.Post(route, body.dump(), "application/json");
     CHECK(response);
     Reply r;
@@ -354,6 +358,18 @@ int main() {
     CHECK(typed.error.find("image pads for 1 images: the image token is written by image parts only") !=
           std::string::npos);
     std::printf("qwen: a typed image token is refused: %s\n", typed.error.c_str());
+  }
+  {   // 8: a refusal whose text is not valid UTF-8 answers 400 with a JSON body, and the serial server serves on
+    Fixture f(0);
+    std::string url = "data:";
+    for (int i = 0; i < 10; ++i) url += "\xc3\xa9";   // the 24-byte quote ends inside the tenth character
+    const json part = {{"type", "image_url"}, {"image_url", {{"url", url}}}};
+    const Reply r = f.chat(json::array({turn("user", json::array({part}))}));
+    CHECK_EQ(r.status, 400);
+    CHECK(r.error.find("not a data URL: data:") != std::string::npos);
+    const Reply next = f.chat(json::array({turn("user", "look at this and what is it")}));
+    CHECK_EQ(next.status, 200);
+    std::printf("a refusal that is not valid UTF-8: 400 (%s), the next request served\n", r.error.c_str());
   }
   return 0;
 }

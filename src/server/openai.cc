@@ -416,7 +416,10 @@ std::string error_body(const std::string& message, const std::string& type) {
   struct ErrorBody {
     Error error;
   };
-  return json_struct::write(ErrorBody{{message, type, nullptr, nullptr}}).dump();
+  // a message that is not valid UTF-8 (a refusal quoting the request) has the bad bytes replaced: the error path
+  // must not throw
+  return json_struct::write(ErrorBody{{message, type, nullptr, nullptr}}).dump(-1, ' ', false,
+                                                                               json::error_handler_t::replace);
 }
 
 std::string completion_body(const Request& r, const std::string& id, uint64_t created,
