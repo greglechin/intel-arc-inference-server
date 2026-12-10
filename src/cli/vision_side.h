@@ -18,12 +18,23 @@
 #include <utility>
 #include <vector>
 
+#include "common/json.h"
+#include "loader/snapshot.h"
 #include "runtime/vision/vision_tower.h"
 #include "server/images.h"
 #include "server/sha256.h"
 #include "vision/image.h"
 
 namespace cli {
+
+// A tower's rows replace the image tokens' embedding rows, so they are as wide as the served model's hidden size: a
+// tower of another model (--vision P) would put rows of another width in the prompt. `flag`: "--vision P".
+inline void check_tower_width(const std::string& flag, uint32_t tower_width, uint32_t model_hidden) {
+  if (tower_width != model_hidden)
+    throw std::runtime_error(flag + ": its vision tower writes image rows " + std::to_string(tower_width) +
+                             " wide, and the served model's hidden size is " + std::to_string(model_hidden) +
+                             "; give --vision the served model's own release, whose tower writes its width");
+}
 
 class VisionSide : public server::VisionIface {
  public:
@@ -63,6 +74,17 @@ class VisionSide : public server::VisionIface {
     const vision::ProcessorConfig c = config(snapshot, max_pixels, min_pixels);
     return " vision " + std::filesystem::weakly_canonical(snapshot).string() + " pixels " +
            std::to_string(c.min_pixels) + "-" + std::to_string(c.max_pixels);
+  }
+  // check_tower_width for `snapshot`'s tower (vision_config.out_hidden_size) and the model served from
+  // `model_snapshot` (config.json's text_config.hidden_size, or the top level's in a text-only export)
+  static void check_width(const std::string& flag, const std::string& snapshot, const std::string& model_snapshot) {
+    const common::json::Value cfg = loader::read_json(model_snapshot + "config.json");
+    const common::json::Value* text = cfg.find("text_config");
+    const common::json::Value* hidden = (text != nullptr && text->is_object() ? *text : cfg).find("hidden_size");
+    if (hidden == nullptr || !hidden->is_number())
+      throw std::runtime_error(flag + ": " + model_snapshot + "config.json gives no hidden_size, the width the " +
+                               "vision tower's rows must have");
+    check_tower_width(flag, runtime::vision::vision_desc(snapshot).out_hidden, uint32_t(hidden->num()));
   }
   static uint32_t max_patches(const vision::ProcessorConfig& c) { return c.max_pixels / (c.patch * c.patch); }
   // what the tower takes on its card (weights and scratch): the VRAM the planner keeps off device 0

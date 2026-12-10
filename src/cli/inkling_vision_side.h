@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include "cli/vision_side.h"
+#include "model/inkling2.h"
 #include "runtime/vision/inkling_tower.h"
 #include "server/images.h"
 #include "server/sha256.h"
@@ -47,6 +49,10 @@ class InklingVisionSide : public server::VisionIface {
   }
   static uint32_t max_patches(const runtime::vision::InklingDesc& d, uint32_t tokens) {
     return tokens * d.merge * d.merge;
+  }
+  // check_tower_width for `snapshot`'s projector (vision_config.text_hidden_size) and Inkling 2 Mini's hidden size
+  static void check_width(const std::string& flag, const std::string& snapshot) {
+    check_tower_width(flag, runtime::vision::inkling_vision_desc(snapshot).text_hidden, model::Inkling2Desc::hidden);
   }
   // what the tower takes on its card (weights and scratch): the VRAM the planner keeps off device 0
   static size_t planned_bytes(const std::string& snapshot, uint32_t max_pixels) {

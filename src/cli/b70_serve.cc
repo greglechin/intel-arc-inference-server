@@ -582,6 +582,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
       throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower " +
                                "(model.visual.backbone.*); give --vision Inkling 2 Mini's release " +
                                "(thinkingmachines/Inkling-2-Mini), which does");
+    cli::InklingVisionSide::check_width("--vision " + f.vision, dir);   // its rows are the model's embedding rows
     vision_dir = dir;
     // an image's cached tokens are keyed by its patches' digest, not by the tower that encoded them
     if (!options.prefix_disk.dir.empty())
@@ -2348,7 +2349,9 @@ int run(int argc, char** argv) {
     }
     if (!has)
       throw std::runtime_error("--vision " + f.vision + ": " + dir + " holds no vision tower (model.visual.*); give " +
-                               "--vision the model's release (e.g. Qwen/Qwen4-35B-A3B), which does");
+                               "--vision the served model's own release (its Hugging Face repo id), which does");
+    // the tower's rows are the served model's embedding rows: its width, before the device
+    cli::VisionSide::check_width("--vision " + f.vision, dir, f.vision == "on" ? dir : loader::resolve_snapshot(path));
     vision_dir = dir;
     if (!options.prefix_disk.dir.empty())
       options.prefix_disk.model += cli::VisionSide::cache_identity(vision_dir, f.vision_max_pixels.value,
