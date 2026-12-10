@@ -1,8 +1,9 @@
 #pragma once
 
-// A request's images on the server side (the qwen4exp models' vision input): the vision side's answer for an image
-// part, and the encoded prompt with each image's one pad expanded - the ids the engine prefills, the ids the prefix
-// cache matches, the M-RoPE positions and the embedding rows the image's features replace (runtime::PromptMedia).
+// A request's images on the server side (the vision input of the qwen4exp models, Qwen3.8-27B and Inkling 2 Mini): the
+// vision side's answer for an image part, and the encoded prompt with each image's one pad expanded - the ids the
+// engine prefills, the ids the prefix cache matches, the M-RoPE positions and the embedding rows the image's features
+// replace (runtime::PromptMedia).
 
 #include <array>
 #include <cstdint>
@@ -33,8 +34,9 @@ struct VisionIface {
 struct ImagePrompt {
   std::vector<uint32_t> ids;    // each image's pad expanded to its tokens: what the engine prefills
   // `ids` with each image's tokens replaced by ids from its digest (bit 31 set: outside every vocabulary; token j takes
-  // the digest's word j % 8, so an image of 8 tokens or more carries 248 of its bits) - what the prefix cache matches,
-  // in RAM and on disk, so two prompts that differ only in an image never share a restore
+  // the digest's word j % 8) - what the prefix cache matches, in RAM and on disk. An image of 8 tokens or more carries
+  // 248 bits of its digest, a smaller one 31 bits a token (a one-token image 31 bits): a restore past an image that is
+  // not the one cached needs a digest collision in those bits behind an identical prefix
   std::vector<uint32_t> keys;
   std::shared_ptr<runtime::PromptMedia> media;
 };

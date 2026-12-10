@@ -548,7 +548,8 @@ int main() {
     CHECK_EQ(server::request_template_kwargs(ink, {{"enable_thinking", false}}, "high").dump(),
              std::string(R"({"enable_thinking":false,"reasoning_effort":"high"})"));
     // Its audio parts are refused before the template (no encoder is loaded), by the shared media rule; its image
-    // parts by the server, which loads no vision tower for it (images_server_test).
+    // parts reach the server, which encodes them with its vision tower or refuses them without one
+    // (images_server_test).
     {
       bool refused = false;
       try {
