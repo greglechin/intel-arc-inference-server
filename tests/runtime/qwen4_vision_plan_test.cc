@@ -5,7 +5,8 @@
 //   2. weight_bytes is the sum of the layout in docs/13-loader.md ("The vision tower's weights"), computed here from
 //      the shapes: the linears transposed with N padded to 256 columns (fc2's K to 4,320), everything 256-byte aligned
 //   3. scratch_bytes is the residual stream, the norm output and q, k, v (11,520 bytes a patch, rows padded to 256) plus
-//      a fixed part for the GEMM chunk (2,048 rows), at 5,040, 8,160 and 65,536 patches
+//      a fixed part for the GEMM chunk (2,048 rows), at 5,040, 8,160 and 65,536 patches, at out widths 2,048 and 5,120
+//      (the GEMM's fp32 sums hold a chunk of the merger's last Linear, 5,120 columns wider than the merger's 4,608)
 #include <unistd.h>
 
 #include <cstdint>
@@ -94,19 +95,23 @@ int main() {
   CHECK_EQ(rv::weight_bytes(d), w);
   std::printf("weight_bytes %zu (%.1f MiB)\n", rv::weight_bytes(d), double(w) / (1 << 20));
 
-  for (uint32_t n : {5040u, 8160u, 65536u}) {
-    const size_t rows = pad256(n), chunk = rows < 2048 ? rows : 2048;
-    size_t s = 0;
-    auto add = [&](size_t bytes) { s += up256(bytes); };
-    add(rows * H * 2);                                        // x
-    add(std::max(rows * H, pad256(n / 4) * mw) * 2);          // xn (merger rows read it as [n / 4][4608])
-    add(size_t(3) * 16 * rows * 72 * 2);                      // q, k, v head-major
-    add(chunk * 4608 * 4);                                    // the GEMM's fp32 sums
-    add(chunk * 4608 * 2);                                    // the MLP / merger activation
-    add(chunk * out * 2);                                     // the features' staging
-    add(chunk * pd * 2);                                      // the patches' staging
-    CHECK_EQ(rv::scratch_bytes(d, n), s);
-    std::printf("scratch_bytes(%u) %zu (%.1f MiB)\n", n, rv::scratch_bytes(d, n), double(s) / (1 << 20));
+  for (const size_t o : {out, size_t(5120)}) {   // the merger's last Linear writes the sums at 5,120 > 4,608 columns
+    rv::VisionDesc dn;
+    dn.out_hidden = uint32_t(o);
+    for (uint32_t n : {5040u, 8160u, 65536u}) {
+      const size_t rows = pad256(n), chunk = rows < 2048 ? rows : 2048;
+      size_t s = 0;
+      auto add = [&](size_t bytes) { s += up256(bytes); };
+      add(rows * H * 2);                                        // x
+      add(std::max(rows * H, pad256(n / 4) * mw) * 2);          // xn (merger rows read it as [n / 4][4608])
+      add(size_t(3) * 16 * rows * 72 * 2);                      // q, k, v head-major
+      add(chunk * std::max(mw, pad256(o)) * 4);                 // the GEMM's fp32 sums (the widest N: merger or out)
+      add(chunk * 4608 * 2);                                    // the MLP / merger activation
+      add(chunk * o * 2);                                       // the features' staging
+      add(chunk * pd * 2);                                      // the patches' staging
+      CHECK_EQ(rv::scratch_bytes(dn, n), s);
+      std::printf("scratch_bytes(%u) out %zu %zu (%.1f MiB)\n", n, o, rv::scratch_bytes(dn, n), double(s) / (1 << 20));
+    }
   }
   // past the first GEMM chunk each 256 patches add exactly their residual, norm output and q, k, v
   CHECK_EQ(rv::scratch_bytes(d, 8192) - rv::scratch_bytes(d, 4096), size_t(4096) * 11520);

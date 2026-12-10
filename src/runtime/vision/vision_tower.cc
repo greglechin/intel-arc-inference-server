@@ -118,7 +118,7 @@ ScratchLayout scratch_layout(const VisionDesc& d, uint32_t max_patches) {
   l.x = c.take(size_t(l.rows_cap) * s.H * 2);
   l.xn = c.take(std::max(size_t(l.rows_cap) * s.H, merged_rows * s.mw) * 2);
   l.qkv = c.take(size_t(3) * d.heads * l.rows_cap * d.head_dim * 2);
-  l.c = c.take(size_t(l.chunk) * std::max({s.n_qkv, s.n_fc1, s.n_mw}) * 4);
+  l.c = c.take(size_t(l.chunk) * std::max({s.n_qkv, s.n_fc1, s.n_mw, s.n_out}) * 4);
   l.act = c.take(size_t(l.chunk) * std::max(s.mlpk, s.mw) * 2);
   l.out = c.take(size_t(l.chunk) * s.out * 2);
   l.pin = c.take(size_t(l.chunk) * s.pd * 2);
