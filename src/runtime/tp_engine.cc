@@ -619,8 +619,9 @@ void TpEngine::reset() {
   }
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     cd(r).persist.zero(cd(r).imm);
-    sc(r).ctl->rope_shift = media() ? media()->shift : 0;   // the request's images outlive a reset
     cd(r).zero();   // the crossing and the drafter's slots
+    // after zero(): slot 0's Control is the card's host copy, which zero() clears
+    sc(r).ctl->rope_shift = media() ? media()->shift : 0;   // the request's images outlive a reset
     if (cd(r).mtp) cd(r).mtp->zero(cd(r).imm);   // the head's KV, slots, hidden rows and Control
     if (drafter_) drafter_->card(r).reset(cd(r).imm);   // a cold drafter half
   }
@@ -901,7 +902,10 @@ void TpEngine::load_state(const void* host, uint32_t pos) {
       if (!settle(r))
         throw std::runtime_error("runtime::TpEngine::load_state: card " + std::to_string(r) +
                                  "'s failed step is still running after " + std::to_string(opt_.timeout_ms) + " ms");
-    for (uint32_t r = 0; r < model::kTpSize; ++r) cd(r).zero(slots() == 1);
+    for (uint32_t r = 0; r < model::kTpSize; ++r) {
+      cd(r).zero(slots() == 1);   // one slot: its Control is the card's host copy, cleared here
+      sc(r).ctl->rope_shift = media() ? media()->shift : 0;   // the request's images outlive a restore
+    }
     broken_ = false;
     drop_ = -1;
   }
