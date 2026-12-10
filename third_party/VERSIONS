@@ -45,9 +45,9 @@ stb_image     https://github.com/nothings/stb        1da9ade1e66195252114f5da497
 #                      (tests/tokenizer/minja_ext_test.cc, case_tool_call_probe_pythonic).
 # The Qwen3.8 / Agnes template tests are unchanged by them (byte-identical renders).
 #
-# stb_image (third_party/stb/stb_image.h, v2.34; public domain or MIT) decodes the images the Qwen4 vision input accepts
-# (src/vision). It carries two b70 patches, each marked "b70 patch" in the source and tested against PIL's decode by
-# tests/vision/image_test.cc. The sha256 above is the patched header; upstream at the pin it was
+# stb_image (third_party/stb/stb_image.h, v2.34; public domain or MIT) decodes the images every model's vision input
+# accepts (src/vision). It carries two b70 patches, each marked "b70 patch" in the source and tested against PIL's
+# decode by tests/vision/image_test.cc. The sha256 above is the patched header; upstream at the pin it was
 #   dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020
 #   stb_image.h  the last pair of a row in the 2x1 chroma upsampler (4:2:2 JPEG) used input[w-2] for the near sample
 #                where it is input[w-1], so the second-to-last column of such a picture came out up to 130 levels off;

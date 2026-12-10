@@ -55,7 +55,8 @@ transcendental or a different summation order lands on the other side of a bf16 
 roundings, of the position sum and of the add: 2). The attention is held to an fp32 sdpa on the same bf16 q, k, v (the
 exact reference) at 1 ulp; torch's bf16 sdpa rounds its softmax weights to bf16 and is itself several ulps from that
 (the "(sdpa bf16 vs fp32)" line), so against it the bar is 4. vis_flash_attn rounds its softmax weights to bf16
-too: it is held to 4 ulps of the fp32 attention, of torch's bf16 attention and of vis_attn (FLASH_* below).
+too: it is held to 6 ulps of the fp32 attention and of vis_attn, to 4 of torch's bf16 attention, and to a mean of 0.25
+ulp (FLASH_* below).
 """
 import argparse
 import importlib.util

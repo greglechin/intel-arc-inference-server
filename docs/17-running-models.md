@@ -262,20 +262,21 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   the checkpoint's own 65,536, which is the default). Rounding up to the 32-pixel grid can put a picture a little over
   `--vision-max-pixels` when the two are close; that picture is refused (400).
 - **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch at the default 4,194,304
-  pixels: 1.244 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next
-  (2560) and 1.2 GB on Qwen4-35B-A3B (2048); 1.77 GB at the processor's 16,777,216. With `--vision on` the plan keeps it
-  off card 0 before the context and the experts are sized (the startup chart counts it in card 0's reserve;
-  `--vision-max-pixels` shrinks its scratch); without it none of it is held. Only card 0 runs the tower: one card,
-  `tp`'s card 0 and `replica`'s card 0 plan with it, `replica`'s card 1 plans as before. On four cards the tower is
-  pair 0's first card's: under `replica-tp`
-  Qwen3.8-27B's other pair plans as before, while Inkling 2 Mini and the Qwen4 family plan both pairs alike, so each
-  pair keeps the tower's bytes off its first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test,
-  the planner's 32.53 GB card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 155,904 positions become
-  137,984; the full 262,144 fits today only with `--kv-cache int8`, and still does with it and no proposer (with MTP:
-  253,440 positions with the tower, 250,368 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool
-  (190,464 to 172,032 positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps
-  its context on one card (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to
-  the host tier instead; see [Memory: the expert tier](#memory-the-expert-tier).
+  pixels: 1.244 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next (2560) and 1.2 GB on Qwen4-35B-A3B
+  (2048); 1.77 GB at the processor's 16,777,216. With `--vision on` the plan keeps it off card 0 before the context and
+  the experts are sized (the startup chart counts it in card 0's reserve; `--vision-max-pixels` shrinks its scratch);
+  without it none of it is held. Only card 0 runs the tower. On one card and under `tp` card 0's plan gives up its bytes
+  (`tp`'s two cards hold one context, the one card 0 leaves room for). Under `replica` Qwen3.8-27B's card 1 plans the
+  text alone, a context of its own, while Qwen4-35B-A3B's and Qwen3.8-Flash-Next's card 1 loads card 0's plan, made with
+  the tower's bytes kept off card 0, and leaves those bytes free. Under `replica-tp` Qwen3.8-27B's second pair plans the
+  text alone; Qwen4-35B-A3B's and Qwen3.8-Flash-Next's two pairs load one plan, made with the tower's bytes kept off
+  each pair's first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test, the planner's 32.53 GB
+  card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 155,904 positions become 137,984; the full 262,144
+  fits today only with `--kv-cache int8`, and still does with it and no proposer (with MTP: 253,440 positions with the
+  tower, 250,368 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool (190,464 to 172,032
+  positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps its context on one card
+  (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to the host tier instead;
+  see [Memory: the expert tier](#memory-the-expert-tier).
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
   sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
   tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one,
@@ -1060,11 +1061,12 @@ measured costs at the request's depth. Weights are 17.8 GB on the card, the draf
 The release's checkpoint holds its vision tower (`model.visual.backbone.*`, 23 layers of width 1024, 636.5 MB), and
 b70-serve runs it on card 0 under `--vision on` (`--vision P` runs another checkpoint's tower and image processor; the
 default, `off`, refuses image parts and holds no VRAM for them). A request sends images as for Qwen4-35B-A3B
-([above](#images)): `image_url`, `input_image` or transformers' `image` parts, a `data:` URL or bare
-base64.
-The image processor cuts the image into 40 x 40 pixel tiles at its own size (never rescaled) and each tile is one
-token, so `--vision-max-pixels` is the largest image taken (a larger one is refused with a 400, not scaled down) and
-sizes the tower's scratch: the default 4,194,304 pixels is 2,621 tiles.
+([above](#images)): `image_url`, `input_image` or transformers' `image` parts, a `data:` URL or bare base64. The image
+processor cuts the image into 40 x 40 pixel tiles at its own size (never rescaled) and each tile is one token: an image
+of w x h pixels takes ceil(w / 40) x ceil(h / 40) tiles. `--vision-max-pixels` is a limit in tiles, max_pixels / 1,600
+(2,621 at the default 4,194,304), which also sizes the tower's scratch; an image of more tiles is refused with a 400,
+not scaled down. The edge tiles are padded, so a picture within the pixel count can still be over: 2,048 x 2,048
+(4,194,304 pixels) is 52 x 52 = 2,704 tiles and is refused at the default.
 
 - **What the prompt holds.** The release's chat template writes each image part as its own message,
   `<|message_user|><|content_image|><|unused_200054|><|end_message|>` (user and tool messages only; the template refuses
