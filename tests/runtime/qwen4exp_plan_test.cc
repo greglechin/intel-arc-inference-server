@@ -1315,10 +1315,10 @@ int main(int argc, char** argv) {
                 df_cases);
   }
   // --- 17. The vision tower's bytes on device 0 (Qwen4-35B-A3B's images) - every mode, pass and KV form ---------------
-  // 1.2 GB (the tower's weights + scratch) come off device 0 (rq::less_vision) before the KV, the expert cache and the
-  // prompt scratch are sized: at 65536 and at the longest context that still keeps every card an expert cache the plan
-  // builds and fits. The longest context without the tower can lose positions to it; the planner's own search gives
-  // how many, per mode (the largest loss over the combinations)
+  // 1.2 GB (the tower's weights + scratch) come off device 0 (runtime::less_vision) before the KV, the expert cache and
+  // the prompt scratch are sized: at 65536 and at the longest context that still keeps every card an expert cache the
+  // plan builds and fits. The longest context without the tower can lose positions to it; the planner's own search
+  // gives how many, per mode (the largest loss over the combinations)
   {
     std::string types;
     for (uint32_t l = 0; l < 40; ++l) types += std::string(l ? ",": "") + (l % 4 == 3 ? "\"full_attention\"" : "\"linear_attention\"");
@@ -1336,10 +1336,10 @@ int main(int argc, char** argv) {
         R"("rope_theta":10000000,"rope_type":"default"},"layer_types":[)" + types + "]}}";
     const Qwen4ExpDesc m = model::qwen4exp_desc(common::json::parse(cfg), ours.forms);
     constexpr size_t kVision = 1200000000ull;
-    const std::array<size_t, model::kQ4TpCards> vcaps = rq::less_vision(caps, kVision);
+    const std::array<size_t, model::kQ4TpCards> vcaps = runtime::less_vision(caps, kVision);
     CHECK_EQ(vcaps[0], caps[0] - kVision);
     CHECK_EQ(vcaps[1], caps[1]);
-    CHECK_EQ(rq::less_vision(caps, caps[0] + 1)[0], size_t(0));
+    CHECK_EQ(runtime::less_vision(caps, caps[0] + 1)[0], size_t(0));
     size_t cases = 0;
     uint32_t lost_seen[2] = {0, 0};   // the most positions the tower costs, one card and tp
     uint32_t lost_least[2] = {~0u, ~0u};   // the fewest
@@ -1355,7 +1355,7 @@ int main(int argc, char** argv) {
             d.seqs = n;
             const Q4Placement place = tp ? Q4Placement::tp2(d, model::Q4TpEnds::Split) : Q4Placement::one(d);
             const auto budget = [&](const Q4Placement& pl, uint32_t L, size_t vision) {
-              const auto c = rq::less_vision(caps, vision);
+              const auto c = runtime::less_vision(caps, vision);
               return tp ? rq::tp_expert_budget(d, pl, L, true, true, true, c, kReserve)
                         : rq::expert_budget(d, pl, L, true, true, true, c, kReserve);
             };
@@ -1398,7 +1398,7 @@ int main(int argc, char** argv) {
             // plan fits and whose projected decode stays within 1% of 65536's, with and without the tower
             if (!tp) {
               const auto auto_len = [&](size_t vision) {
-                const auto c = rq::less_vision(caps, vision);
+                const auto c = runtime::less_vision(caps, vision);
                 const std::vector<uint32_t> none;
                 const auto tier_at = [&](uint32_t L, rq::ExpertBudget& b) {
                   b = rq::expert_budget(d, place, L, true, true, true, c, kReserve);
@@ -1461,18 +1461,18 @@ int main(int argc, char** argv) {
   }
   // --- 18. The vision tower's bytes on device 0 (Flash-Next's images) - every mode, pass, KV form, proposer ----------
   // The tower is the same one as Qwen4-35B-A3B's at Flash-Next's text width (out_hidden 2560) and --vision-max-pixels'
-  // default 4,194,304 pixels: its weights + scratch come off device 0 (rq::less_vision) before the KV, the expert tier
-  // and the prompt scratch are sized. The whole model (tp) with its routed experts partly in host memory: the tower's
-  // VRAM moves experts to the host tier, and the longest context that keeps every card an expert cache can shrink. One
-  // card (--layers auto) has every expert resident: the tower takes layers. The default (65536) and the longest
-  // context, with the MTP head and the DFlash drafter, 1 / 2 / 4 requests (tp), l0 / l0-int8, kv bf16 / int8: every
-  // plan builds and fits what the tower leaves.
+  // default 4,194,304 pixels: its weights + scratch come off device 0 (runtime::less_vision) before the KV, the expert
+  // tier and the prompt scratch are sized. The whole model (tp) with its routed experts partly in host memory: the
+  // tower's VRAM moves experts to the host tier, and the longest context that keeps every card an expert cache can
+  // shrink. One card (--layers auto) has every expert resident: the tower takes layers. The default (65536) and the
+  // longest context, with the MTP head and the DFlash drafter, 1 / 2 / 4 requests (tp), l0 / l0-int8, kv bf16 / int8:
+  // every plan builds and fits what the tower leaves.
   {
     runtime::vision::VisionDesc vd;
     vd.out_hidden = ours.hidden;
     const uint32_t patches = 4194304 / (vd.patch * vd.patch);
     const size_t kTower = runtime::vision::weight_bytes(vd) + runtime::vision::scratch_bytes(vd, patches);
-    const std::array<size_t, model::kQ4TpCards> vcaps = rq::less_vision(caps, kTower);
+    const std::array<size_t, model::kQ4TpCards> vcaps = runtime::less_vision(caps, kTower);
     CHECK(vcaps[0] == caps[0] - kTower && vcaps[1] == caps[1] && kTower > 1000000000ull && kTower < 2000000000ull);
     const model::DFlashDesc dd = flash_next_drafter(ours);
     const loader::DraftFormat i4 = loader::DraftFormat::Int4G64;
@@ -1508,7 +1508,7 @@ int main(int argc, char** argv) {
               try {
                 if (mode == 0) {   // --layers auto's N at the smallest auto context, then --max-len auto for it
                   const auto layers_at = [&](size_t vision) {
-                    const size_t card = rq::less_vision(caps, vision)[0];
+                    const size_t card = runtime::less_vision(caps, vision)[0];
                     return rq::layers_that_fit(d, runtime::kMinAutoMaxLen, true, mtp, card, kReserve, true, df, i4);
                   };
                   const uint32_t n0 = layers_at(0), n1 = layers_at(kTower);
@@ -1551,7 +1551,7 @@ int main(int argc, char** argv) {
                 }
                 const Q4Placement pl = Q4Placement::tp2(d, model::Q4TpEnds::Split);
                 const auto budget = [&](uint32_t L, size_t vision) {
-                  return rq::tp_expert_budget(d, pl, L, true, mtp, true, rq::less_vision(caps, vision), kReserve,
+                  return rq::tp_expert_budget(d, pl, L, true, mtp, true, runtime::less_vision(caps, vision), kReserve,
                                               rq::kPfC, df, i4);
                 };
                 const auto tier = [&](const rq::ExpertBudget& b, uint32_t card) {

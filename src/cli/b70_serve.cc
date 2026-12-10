@@ -1416,28 +1416,15 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     }();
     drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k);
   }
-  // --vision: the tower on card 0 (the embedding's), in the VRAM the plan kept for it; every serve path below takes
-  // its images through options.vision (replica: card 1's requests too - the features cross in host memory)
-  const auto load_vision = [&](l0::Context& card) {
-    if (a.vision_dir.empty()) return;
-    const auto t0 = std::chrono::steady_clock::now();
-    const uint32_t pad = uint32_t(loader::read_json(a.snapshot_dir + "config.json").at("image_token_id").num());
-    auto side = std::make_shared<cli::VisionSide>(card, a.vision_dir, pad, a.vision_max_pixels, a.vision_min_pixels);
-    std::print(stderr, "vision: the tower on card 0 ({:.2f} GB) in {:.0f} ms; images from {:d} to {:d} pixels "
-               "({:d} tokens at most), from {}\n", double(side->device_bytes()) / 1e9,
-               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-               side->processor().min_pixels, side->processor().max_pixels,
-               cli::VisionSide::max_patches(side->processor()) / (side->merge() * side->merge()),
-               a.vision_dir.c_str());
-    options.vision = std::move(side);
-  };
+  // --vision: the tower on card 0 (attach_vision)
+  const QwenVision vision{a.vision_dir, a.vision_max_pixels, a.vision_min_pixels, 0};
   if (da.pipe.tp()) {   // tensor parallel - every layer's half on each card (Qwen4ExpTpEngine)
     disk_namespace_tp(options);
     runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len, {}, da.host_experts,
                                                drafter ? &drafter->d : nullptr);
     if (drafter) drafter->attach(engine, ctx, s.max_len);
     engine.prepare_prefill();   // both cards' prefill scratch and the binaries' check at load, not in a request
-    load_vision(engine.context(0));
+    attach_vision(options, engine.context(0), a.snapshot_dir, vision);
     using Q4TpAdapter = cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpTpEngine>;
     if (engine.seqs() > 1 && drafter && cq::Q4Drafter::rows_drafter(engine)) engine.build_rows();
     if (engine.seqs() > 1 && engine.rows_built()) {
@@ -1575,7 +1562,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   if (drafter) drafter->attach(engine, ctx, s.max_len);
   engine.prepare_prefill();   // every card's prefill scratch and the binaries' check at load, not in a request
   std::print(stderr, "{}\n", engine.memory_line().c_str());
-  load_vision(engine.context());
+  attach_vision(options, engine.context(), a.snapshot_dir, vision);
   if (tokenizer.vocab_used() != engine.model().desc.vocab_used)
     std::print(stderr, "note: {} defines {:d} ids, the greedy argmax masks from {:d}; sampling masks from {:d}\n",
                tok_path.c_str(), tokenizer.vocab_used(), engine.model().desc.vocab_used, tokenizer.vocab_used());

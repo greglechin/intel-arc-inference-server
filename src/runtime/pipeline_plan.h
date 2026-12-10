@@ -1,6 +1,4 @@
 #pragma once
-#include <algorithm>
-#include <array>
 #include <cstddef>
 #include <vector>
 #include "model/model_desc.h"
@@ -21,13 +19,5 @@ struct PpWeights {
 // 128 columns; the small blocks of loader/small_layout.h; lm_head in `lm_head`'s form). Qwen3.8 with its bf16 head sums to
 // the measured load, 18,082,777,088 B.
 PpWeights pp_weights(const model::ModelDesc& d, model::WeightKind lm_head);
-
-// The capacities to plan against when card 0 also runs the vision tower (`--vision`: Qwen3.8-27B's images): its
-// weights and scratch, `vision_bytes`, come off card 0 - the embedding's card, so one card, tp's card 0 and each
-// replica copy's card 0 - and the KV and the prompt scratch share what is left.
-inline std::array<size_t, 2> less_vision(std::array<size_t, 2> device_bytes, size_t vision_bytes) {
-  device_bytes[0] -= std::min(device_bytes[0], vision_bytes);
-  return device_bytes;
-}
 
 }  // namespace runtime

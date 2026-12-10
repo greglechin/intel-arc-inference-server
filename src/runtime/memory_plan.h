@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -190,5 +192,15 @@ MemoryPlan plan_pool(const model::ModelDesc& desc, const PoolShape& s, bool mtp,
 PoolShape pool_that_fits(const model::ModelDesc& desc, uint32_t seqs, bool mtp, size_t model_bytes, size_t device_bytes,
                          size_t reserve_bytes, uint32_t limit, const PrefillPath& path = {},
                          KvCache kv = default_kv_cache(), const DrafterPlan& drafter = {});
+
+// The capacities of two cards to plan against when card 0 also runs the vision tower (--vision): its weights and
+// scratch, `vision_bytes`, come off card 0 (the embedding's) before anything else is placed, and the KV, the prompt
+// scratch and (Qwen3.8-Flash-Next, Qwen4-35B-A3B) the expert cache share what is left. Qwen3.8-27B's tp plan and the
+// qwen4exp planner (wherever it takes device_bytes: every pass, KV form and mode) take it. Only card 0 runs the tower;
+// the qwen4exp models' replica copy and further tp pairs load the plan made with it, so they leave the same bytes free.
+inline std::array<size_t, 2> less_vision(std::array<size_t, 2> device_bytes, size_t vision_bytes) {
+  device_bytes[0] -= std::min(device_bytes[0], vision_bytes);
+  return device_bytes;
+}
 
 }  // namespace runtime
