@@ -1134,6 +1134,139 @@
    "digest": "76808530c7e0ea88bc5ead6ee227fce1b7360a0dd8d5b5d71ff9bbc58c64dcb1"
   },
   {
+   "name": "webp_lossy",
+   "dir": "qwen",
+   "file": "webp_lossy.webp",
+   "format": "webp",
+   "width": 96,
+   "height": 64,
+   "rgb_sha256": "df6fefbb9bdd9bf5422993ae87ca3f6c57b9edb288980061ca32fbec104c783d",
+   "key": null,
+   "grid_thw": [
+    1,
+    2,
+    3
+   ],
+   "tokens": 6,
+   "f32_sha256": "dcac02f97070ee7f57727980032286e6d1dcb9a0200e65726e89b5c43da1b00c",
+   "bf16_sha256": "81dbaacb3019eae971513697b69cfb4b1b466ee4ba087458c4aa0b58bfc2d999",
+   "digest": "04a0fc7da11a8b7a685c0cc4427b02c2024202783c1d574c2f2db572e28740ec"
+  },
+  {
+   "name": "webp_lossy_77x45",
+   "dir": "qwen",
+   "file": "webp_lossy_77x45.webp",
+   "format": "webp",
+   "width": 77,
+   "height": 45,
+   "rgb_sha256": "35deec938ca3cfcac52423edac23ac0cc79f0539a7728d3f005ebfe4363a90e8",
+   "key": null,
+   "grid_thw": [
+    1,
+    2,
+    2
+   ],
+   "tokens": 4,
+   "f32_sha256": "d55f57b607c4e9d65234d063709a59e62109a45b009cd9964efe7baaf4d19d50",
+   "bf16_sha256": "84989cfaac9a5f51cc1f7f1c7ee91538accef4734a8f97c6a6ec8fb8de6a0907",
+   "digest": "771b4d5abdfb875d1d8c9873bc60a7543b82cab7c1b433588fa1febc02edb38a"
+  },
+  {
+   "name": "webp_lossy_alpha",
+   "dir": "qwen",
+   "file": "webp_lossy_alpha.webp",
+   "format": "webp",
+   "width": 80,
+   "height": 48,
+   "rgb_sha256": "ac646e336ede46e8c34bfe263213372af2bbb189d62873f6a78d67a0e080cfde",
+   "key": null,
+   "grid_thw": [
+    1,
+    2,
+    2
+   ],
+   "tokens": 4,
+   "f32_sha256": "cf07916f4e79ce7c0011bcb6182d24624664f6d3b5ca7bc6e57bb108782826b1",
+   "bf16_sha256": "52a8ebac4b1c0d32a0828e7a5ffcf75b62a8c62492347eb30cdc173af40af653",
+   "digest": "bb288586bbf6e06a5bd73f41f638d6961e211f0d2701aa503514d198192a348a"
+  },
+  {
+   "name": "webp_lossless",
+   "dir": "qwen",
+   "file": "webp_lossless.webp",
+   "format": "webp",
+   "width": 96,
+   "height": 64,
+   "rgb_sha256": "d68b15f8b7ea093c334f6ed6fad541221bcaafe5d8814af48b55482115cbd45f",
+   "key": null,
+   "grid_thw": [
+    1,
+    2,
+    3
+   ],
+   "tokens": 6,
+   "f32_sha256": "30936b0adbd66451d0261b0332e258e4ecf1701f25e654d9f6e760aa4cd0fa48",
+   "bf16_sha256": "389b5519a2a4e5b3dd0fda63c0f8ac965e9acdae90f9c731b73d7251f3315b79",
+   "digest": "475d21b2f30d29047283a4ad8b2d601e30b4a95729904e57b495a906e5aba67d"
+  },
+  {
+   "name": "webp_lossless_alpha",
+   "dir": "qwen",
+   "file": "webp_lossless_alpha.webp",
+   "format": "webp",
+   "width": 80,
+   "height": 48,
+   "rgb_sha256": "990cd5afbb7c7201c526783bd450826ab466dd72235bcefe0fbab686f033c429",
+   "key": null,
+   "grid_thw": [
+    1,
+    2,
+    2
+   ],
+   "tokens": 4,
+   "f32_sha256": "46089cab2b4b1875998041848fb1acfc26e09c8a8e19706eff55f92e85ccceb5",
+   "bf16_sha256": "b782d09dd308048673732f0e591e9560cb083a4b7cc0903ac61c0576510d7949",
+   "digest": "d9911dff3ac2add3a4ac8b807f29e0fd32552ed46fe37efd863769d204d56e9f"
+  },
+  {
+   "name": "webp_exif_orientation_6",
+   "dir": "qwen",
+   "file": "webp_exif_orientation_6.webp",
+   "format": "webp",
+   "width": 32,
+   "height": 64,
+   "rgb_sha256": "6f617bc21bc1f37284444e3a065aabfffe62dc48e90ab3c83dd0b92a64ecb7be",
+   "key": null,
+   "grid_thw": [
+    1,
+    2,
+    1
+   ],
+   "tokens": 2,
+   "f32_sha256": "867f429a2e7f19559dce8d02a350a2067e59fe20e5ff6f7d21c28b466bc59ad3",
+   "bf16_sha256": "a6954399344bf990f135e856df288df1621c3ff448ab23d1617a32ec82511bc3",
+   "digest": "fb597030eba46304632478f247a8e2ce672fa8effa6c83c7eed8b873b267d89e"
+  },
+  {
+   "name": "webp_exif_prefixed_orientation_8",
+   "dir": "qwen",
+   "file": "webp_exif_prefixed_orientation_8.webp",
+   "format": "webp",
+   "width": 32,
+   "height": 64,
+   "rgb_sha256": "e1b00c231c5b7b84b55afe7e4c350e58fd4d2949c5069241d941db5689a1a1ab",
+   "key": null,
+   "grid_thw": [
+    1,
+    2,
+    1
+   ],
+   "tokens": 2,
+   "f32_sha256": "9441862a57eb26590372585497745153c9bb35ee6b0ce3a1beb72021fade9ad2",
+   "bf16_sha256": "816ef632370dc456f623e8052e54e94aee8dedbd649104ddabd4a4e8fc7a5c55",
+   "digest": "6a6615195d76e539d8576e52e76bd9fcf1b30d1d1458f3c8bfdc557d6ff71339"
+  },
+  {
    "name": "gif",
    "dir": "qwen",
    "file": "gif.gif",

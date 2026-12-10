@@ -8,7 +8,7 @@ committed. <snapshot dir> holds the checkpoint's processor_config.json (Inkling2
 std 0.5, rescale 1/255), which is copied beside the fixtures.
 
 The encoded inputs are tests/vision/fixtures' (tools/oracle/qwen4_image_fixtures.py wrote them: every PNG colour type
-and bit depth, tRNS keys, EXIF orientations, JPEG, GIF, BMP) plus the small pictures written here, which are
+and bit depth, tRNS keys, EXIF orientations, JPEG, WebP, GIF, BMP) plus the small pictures written here, which are
 Inkling's own cases: exact and inexact multiples of 40, one pixel, a transparency key that crosses the
 checkerboard's squares, a picture of a few dozen tokens. Every expected number is the processor's own, on the picture
 transformers' `load_image` returns for the encoded bytes (PIL open, exif_transpose, convert("RGB")) - what it reads

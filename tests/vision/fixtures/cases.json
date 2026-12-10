@@ -1463,6 +1463,160 @@
    "rgb_file": "jpeg_exif_orientation_8.rgb"
   },
   {
+   "name": "webp_lossy",
+   "file": "webp_lossy.webp",
+   "format": "webp",
+   "config": {
+    "min_pixels": 1024,
+    "max_pixels": 4096
+   },
+   "width": 96,
+   "height": 64,
+   "rgb_sha256": "df6fefbb9bdd9bf5422993ae87ca3f6c57b9edb288980061ca32fbec104c783d",
+   "grid_thw": [
+    1,
+    2,
+    4
+   ],
+   "tokens": 2,
+   "f32_sha256": "ee02e209c35a0556a81a7cd96d6586b374d524e223286db2657236b3081575ed",
+   "bf16_sha256": "284ccd9202008b2f72b215363775c4f5f62a063eb99cccd786d8e9ba2fc630b7",
+   "digest": "8ebebc89a9a33a52b52153ac266324a297ec1cec3dc8d4b4f8b7b6460996e6d4",
+   "bf16_file": "webp_lossy.bf16"
+  },
+  {
+   "name": "webp_lossy_77x45",
+   "file": "webp_lossy_77x45.webp",
+   "format": "webp",
+   "config": {
+    "min_pixels": 1024,
+    "max_pixels": 1024
+   },
+   "width": 77,
+   "height": 45,
+   "rgb_sha256": "35deec938ca3cfcac52423edac23ac0cc79f0539a7728d3f005ebfe4363a90e8",
+   "grid_thw": [
+    1,
+    2,
+    2
+   ],
+   "tokens": 1,
+   "f32_sha256": "79fee6106a71da1b9ebb18d7bf98f742e19807b315d196eb74a15b664088de95",
+   "bf16_sha256": "084a55476ca9a11cea6324f15a1a223ed28fd9e10adaa8da19cbd0344162194f",
+   "digest": "c049fb6d36064278a4e0f3ea11761ab70554b45072b3f8a42da4fc49abe7239e",
+   "bf16_file": "webp_lossy_77x45.bf16"
+  },
+  {
+   "name": "webp_lossy_alpha",
+   "file": "webp_lossy_alpha.webp",
+   "format": "webp",
+   "config": {
+    "min_pixels": 1024,
+    "max_pixels": 1024
+   },
+   "width": 80,
+   "height": 48,
+   "rgb_sha256": "ac646e336ede46e8c34bfe263213372af2bbb189d62873f6a78d67a0e080cfde",
+   "grid_thw": [
+    1,
+    2,
+    2
+   ],
+   "tokens": 1,
+   "f32_sha256": "7688356d1bb78e5c101af5466a450f95553aa81ab77c970e46047d7e50d89994",
+   "bf16_sha256": "2a5c68e9cb813391714ee11252b14f6dfb4681e151abc557453f24fdb0671a06",
+   "digest": "007430c0201465ec5cf1e5a5e2083cac804b6552d1ca9e15efe1c82cc8573a8e",
+   "bf16_file": "webp_lossy_alpha.bf16"
+  },
+  {
+   "name": "webp_lossless",
+   "file": "webp_lossless.webp",
+   "format": "webp",
+   "config": {
+    "min_pixels": 1024,
+    "max_pixels": 4096
+   },
+   "width": 96,
+   "height": 64,
+   "rgb_sha256": "d68b15f8b7ea093c334f6ed6fad541221bcaafe5d8814af48b55482115cbd45f",
+   "grid_thw": [
+    1,
+    2,
+    4
+   ],
+   "tokens": 2,
+   "f32_sha256": "935e1b42244ff827ee3e1e7e9b3039de61c4cf7dbb656acdcd4efdba0db6c2ae",
+   "bf16_sha256": "02bfb5e1b648955a9a96e0d455b09472792c07ddc3b1572179133cf7f68ebbeb",
+   "digest": "34bd9a6edc3929757fcd0b91ecb645e3a676ef73333db369f59a3670a2f2014e",
+   "bf16_file": "webp_lossless.bf16"
+  },
+  {
+   "name": "webp_lossless_alpha",
+   "file": "webp_lossless_alpha.webp",
+   "format": "webp",
+   "config": {
+    "min_pixels": 1024,
+    "max_pixels": 1024
+   },
+   "width": 80,
+   "height": 48,
+   "rgb_sha256": "990cd5afbb7c7201c526783bd450826ab466dd72235bcefe0fbab686f033c429",
+   "grid_thw": [
+    1,
+    2,
+    2
+   ],
+   "tokens": 1,
+   "f32_sha256": "209935e86dd0888e6a3671cf9fdb9c9cb041f1c936571478e3c2abe61e26e7c2",
+   "bf16_sha256": "b0ca053f95cce38064d41d999790525123fbce8ffc15d62d8bb68241a0be2ab3",
+   "digest": "51565798133281a24bb55ab5f2548bb29a9e13011e14d0b221d0b5d3de6140d0",
+   "bf16_file": "webp_lossless_alpha.bf16"
+  },
+  {
+   "name": "webp_exif_orientation_6",
+   "file": "webp_exif_orientation_6.webp",
+   "format": "webp",
+   "config": {
+    "min_pixels": 1024,
+    "max_pixels": 2048
+   },
+   "width": 32,
+   "height": 64,
+   "rgb_sha256": "6f617bc21bc1f37284444e3a065aabfffe62dc48e90ab3c83dd0b92a64ecb7be",
+   "grid_thw": [
+    1,
+    4,
+    2
+   ],
+   "tokens": 2,
+   "f32_sha256": "0a238012c98ab46202663b32de79168a82fa6a16b83bb4bc585064eb10f6a241",
+   "bf16_sha256": "6b57233c65cea8f1387ec67861f228077a3cb07a92658bc2ce87b936ba0fa137",
+   "digest": "ff7bcdc01eb9f21777a6486949ba3a8805f5f3889b4a9afd3376810132376cf3",
+   "bf16_file": "webp_exif_orientation_6.bf16"
+  },
+  {
+   "name": "webp_exif_prefixed_orientation_8",
+   "file": "webp_exif_prefixed_orientation_8.webp",
+   "format": "webp",
+   "config": {
+    "min_pixels": 1024,
+    "max_pixels": 2048
+   },
+   "width": 32,
+   "height": 64,
+   "rgb_sha256": "e1b00c231c5b7b84b55afe7e4c350e58fd4d2949c5069241d941db5689a1a1ab",
+   "grid_thw": [
+    1,
+    4,
+    2
+   ],
+   "tokens": 2,
+   "f32_sha256": "d7ffd027e245ec78566a6a6fec868d7e441249d2ec4525e17ff1e5fccf3dd8ec",
+   "bf16_sha256": "36f84076dbb5b4eae56b4f5cdfaaf5dfdee162a38835aa8310b078fa7af679d5",
+   "digest": "886dcde09a154c92f9dd0c0752dab6091881556fec41e7852db0b92ed49c3252",
+   "bf16_file": "webp_exif_prefixed_orientation_8.bf16"
+  },
+  {
    "name": "gif",
    "file": "gif.gif",
    "format": "gif",
