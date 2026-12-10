@@ -399,6 +399,23 @@ void refusal_cases() {
     }
   }
 
+  // a JPEG of more than 100 start-of-scan markers is refused before stb decodes it: jpeg_420.jpg's one scan and a
+  // comment segment after SOI that holds 99 more ff da pairs decodes to the fixture's pixels, one pair more is refused
+  {
+    const auto full = read_file("jpeg_420.jpg");
+    const auto with_pairs = [&](size_t pairs) {
+      std::vector<uint8_t> out(full.begin(), full.begin() + 2);
+      const size_t len = 2 + 2 * pairs;
+      out.insert(out.end(), {0xff, 0xfe, uint8_t(len >> 8), uint8_t(len)});
+      for (size_t i = 0; i < pairs; ++i) out.insert(out.end(), {0xff, 0xda});
+      out.insert(out.end(), full.begin() + 2, full.end());
+      return out;
+    };
+    const vision::Image want = vision::decode_image(full), got = vision::decode_image(with_pairs(99));
+    CHECK(got.width == want.width && got.height == want.height && got.rgb == want.rgb);
+    expect_refusal([&] { vision::decode_image(with_pairs(100)); }, "JPEG image has 101 scans, over the limit of 100");
+  }
+
   // truncated and garbled versions of every fixture format never crash: the decoder throws invalid_argument or decodes
   std::mt19937 rng(12345);
   size_t tried = 0, refused = 0;
