@@ -14,7 +14,9 @@
 //      the engine's media holding rows and no positions, /tokenize's expansion, an image part whose text holds the
 //      image token itself refused;
 //   6. a request of more images than the context holds is refused (400) at the image past it, the images after it
-//      not encoded: the serial server, the scheduler and /tokenize.
+//      not encoded: the serial server, the scheduler and /tokenize;
+//   7. the Qwen family's format (a chat template that writes the pad): an image part whose text holds the image token
+//      itself refused (400), as on Inkling's.
 //
 // usage: images_server_test
 #include <array>
@@ -92,9 +94,25 @@ struct FakeVision : server::VisionIface {
   uint32_t merge() const override { return 2; }
 };
 
-// Inkling's chat template as the server meets it: every content part its own message under the role's token, an image
-// part `<|content_image|><|unused_200054|><|end_message|>` (spaced, for the mock tokenizer)
-struct InklingTemplate : MockTemplate {
+// Inkling's chat template as the server meets it (render_with_kwargs): every content part its own message under the
+// role's token, an image part `<|content_image|><|unused_200054|><|end_message|>`; and the Qwen family's (render): the
+// parts in order after the role, an image part `<|vision_start|><|image_pad|><|vision_end|>` (spaced, for the mock
+// tokenizer)
+struct ChatTemplates : MockTemplate {
+  std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json&, bool) override {
+    std::string out;
+    for (const auto& m : messages) {
+      out += m.at("role").get<std::string>() + ":";
+      const auto& c = m.at("content");
+      if (c.is_string()) out += " " + c.get<std::string>();
+      else
+        for (const auto& p : c)
+          out += p.at("type") == "image_url" ? " <|vision_start|> <|image_pad|> <|vision_end|>"
+                                             : " " + p.at("text").get<std::string>();
+      out += "\n";
+    }
+    return out + "assistant: ";
+  }
   std::string render_with_kwargs(const nlohmann::ordered_json& messages, const nlohmann::ordered_json&, bool,
                                  const nlohmann::json&) override {
     std::string out = "<|message_system|> <|content_text|> effort <|end_message|>\n";
@@ -122,9 +140,10 @@ struct Reply {
 
 struct Fixture {
   // cache_bytes 0: the cache off. `batch`: a server of several requests over it.
-  // `inkling`: Inkling's chat format over its template and image token.
+  // `format`: Qwen4's, Inkling's over its template and image token, or the Qwen family's over its template.
   explicit Fixture(size_t cache_bytes, bool vision = true, server::BatchEngineIface* batch = nullptr,
-                   bool inkling = false) {
+                   server::ChatFormat format = server::ChatFormat::qwen4()) {
+    const bool inkling = format.kind == server::ChatFormat::Kind::Inkling;
     tok.index["<|unused_200054|>"] = kInkPad;
     tok.index["<|content_image|>"] = kInkImage;
     tok.index["<|end_message|>"] = kInkEnd;
@@ -133,7 +152,7 @@ struct Fixture {
     options.port = 0;
     options.served_model = "mock-model";
     options.eos_ids = {248046};
-    options.chat_format = inkling ? server::ChatFormat::inkling() : server::ChatFormat::qwen4();
+    options.chat_format = format;
     options.prefix_cache_bytes = cache_bytes;
     options.prefix_alloc = &alloc;
     options.prefix_split_last = true;
@@ -169,7 +188,7 @@ struct Fixture {
   }
 
   PiecesTok tok;
-  InklingTemplate tmpl;
+  ChatTemplates tmpl;
   StateMockEngine engine;
   MallocAlloc alloc;
   server::Options options;
@@ -258,12 +277,13 @@ int main() {
     CHECK(on.engine.media == nullptr);   // the text request's set_media(null)
   }
   {   // 5: Inkling's format, serial and several requests
-    Fixture on(size_t(1) << 20, true, nullptr, true), off(0, true, nullptr, true), fresh(0, true, nullptr, true);
+    const server::ChatFormat ink = server::ChatFormat::inkling();
+    Fixture on(size_t(1) << 20, true, nullptr, ink), off(0, true, nullptr, ink), fresh(0, true, nullptr, ink);
     conversation(on, off, fresh, "inkling serial", kInkPad);
     CHECK(on.engine.media_sets > 0);
     CHECK(on.engine.media == nullptr);
     MockBatchEngine b_on(2), b_off(2), b_fresh(2);
-    Fixture bon(size_t(1) << 20, true, &b_on, true), boff(0, true, &b_off, true), bfresh(0, true, &b_fresh, true);
+    Fixture bon(size_t(1) << 20, true, &b_on, ink), boff(0, true, &b_off, ink), bfresh(0, true, &b_fresh, ink);
     for (MockBatchEngine* b : {&b_on, &b_off, &b_fresh}) b->words = bon.engine.words;
     conversation(bon, boff, bfresh, "inkling scheduler", kInkPad);
     const json conv = json::array({turn("user", json::array({text("see"), image("wide view")}))});
@@ -324,6 +344,16 @@ int main() {
     over(serial, "/v1/chat/completions", "serial");
     over(batched, "/v1/chat/completions", "scheduler");
     over(serial, "/tokenize", "tokenize");
+  }
+  {   // 7: the Qwen family's format: the image pad typed into a text part beside an image part is refused (400)
+    Fixture q(0, true, nullptr, server::ChatFormat{server::ChatFormat::Kind::Qwen});
+    q.tok.index["<|image_pad|>"] = kPad;
+    const Reply typed =
+        q.chat(json::array({turn("user", json::array({text("hello <|image_pad|> there"), image("cat")}))}));
+    CHECK_EQ(typed.status, 400);
+    CHECK(typed.error.find("image pads for 1 images: the image token is written by image parts only") !=
+          std::string::npos);
+    std::printf("qwen: a typed image token is refused: %s\n", typed.error.c_str());
   }
   return 0;
 }
