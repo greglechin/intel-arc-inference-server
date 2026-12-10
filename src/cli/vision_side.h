@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -22,6 +23,7 @@
 #include "loader/snapshot.h"
 #include "runtime/vision/vision_tower.h"
 #include "server/images.h"
+#include "server/prefix_disk.h"
 #include "server/sha256.h"
 #include "vision/image.h"
 
@@ -69,10 +71,13 @@ class VisionSide : public server::VisionIface {
   }
   // What the prefix cache's disk tier adds to its namespace when images are on: an image's tokens are keyed by the
   // digest of the patches the tower saw, which does not name the tower that encoded them or the sizes the processor
-  // was set to, so a restart with another tower or other limits starts its own namespace.
+  // was set to, so a restart with another tower or other limits starts its own namespace. The tower's directory is
+  // named by its path and its files (server::disk_snapshot_hash, as the model's own part): a tower exported into the
+  // same directory again, or an edited preprocessor_config.json, is another tower.
   static std::string cache_identity(const std::string& snapshot, uint32_t max_pixels, uint32_t min_pixels) {
     const vision::ProcessorConfig c = config(snapshot, max_pixels, min_pixels);
-    return " vision " + std::filesystem::weakly_canonical(snapshot).string() + " pixels " +
+    return " vision " + std::filesystem::weakly_canonical(snapshot).string() +
+           std::format(" files {:016x}", server::disk_snapshot_hash(snapshot)) + " pixels " +
            std::to_string(c.min_pixels) + "-" + std::to_string(c.max_pixels);
   }
   // check_tower_width for `snapshot`'s tower (vision_config.out_hidden_size) and the model served from
