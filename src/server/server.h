@@ -210,8 +210,9 @@ class Server {
   // (BadRequest) without a vision side.
   std::string render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images);
   // The encoded prompt with its images encoded and expanded (server/images.h): without images, `ids` as they are, no
-  // keys and no media. An image the vision side refuses is the request's 400, naming it.
-  ImagePrompt with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images);
+  // keys and no media. An image the vision side refuses is the request's 400, naming it; so is the image that leaves
+  // the prompt no room in `max_len` for a generated token (the images after it are not encoded).
+  ImagePrompt with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images, uint32_t max_len);
   // the scheduler path - submit (throws BadRequest, or Busy when the queue is full), then wait for the
   // request's deltas; `emit` returns false, or `gone` (polled while nothing arrives) true, when the client is gone (the
   // request is then cancelled).
