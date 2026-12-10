@@ -14,7 +14,8 @@ checkerboard's squares, a picture of a few dozen tokens. Every expected number i
 transformers' `load_image` returns for the encoded bytes (PIL open, exif_transpose, convert("RGB")) - what it reads
 when it is given a base64 string or a data URL. That RGB picture keeps the file's transparency key in `info`, and the
 processor's process_image turns a picture with one into RGBA, so its pixels of that colour become the 204 / 153
-checkerboard.
+checkerboard. As in the Qwen fixtures, a 16-bit gray PNG is the engine's picture instead: each sample's high byte, where
+PIL's I;16 -> RGB conversion clips at 255.
 
   cases.json       one entry per image: the input (a file of this directory, or of the Qwen fixtures: "dir" says which),
                    the picture's size, the sha256 of the picture's RGB bytes and its transparency key (the colour's low
@@ -41,6 +42,7 @@ import numpy as np  # noqa: E402
 import PIL  # noqa: E402
 import PIL.Image as Image  # noqa: E402
 import PIL.ImageDraw as ImageDraw  # noqa: E402
+import PIL.ImageOps as ImageOps  # noqa: E402
 import torch  # noqa: E402
 import transformers  # noqa: E402
 from transformers.image_utils import load_image  # noqa: E402
@@ -121,6 +123,16 @@ def sha(b):
     return hashlib.sha256(b).hexdigest()
 
 
+def load(data):
+    """load_image's picture of the encoded bytes, but a 16-bit gray PNG keeps each sample's high byte."""
+    picture = load_image(base64.b64encode(data).decode())
+    with Image.open(io.BytesIO(data)) as raw:
+        if raw.mode.startswith("I;16"):
+            high = np.asarray(ImageOps.exif_transpose(raw)).astype(np.uint16) >> 8
+            picture = Image.fromarray(high.astype(np.uint8), "L").convert("RGB")
+    return picture
+
+
 def digest(grid, bf16_bytes):
     """The grid, then the sha256 of each 1 MiB chunk of the bf16 patches."""
     chunks = [hashlib.sha256(bf16_bytes[i:i + (1 << 20)]).digest() for i in range(0, len(bf16_bytes), 1 << 20)]
@@ -132,7 +144,7 @@ out_cases = []
 for name, fmt, where, fname, qentry in inputs:
     path = os.path.join(QWEN if where == "qwen" else OUT, fname)
     data = open(path, "rb").read()
-    picture = load_image(base64.b64encode(data).decode())
+    picture = load(data)
     rgb = np.asarray(picture)
     key = picture.info.get("transparency")
     key = [int(v) & 255 for v in key] if isinstance(key, tuple) else None

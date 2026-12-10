@@ -180,7 +180,9 @@ URL or bare base64; an `http(s)` URL is refused, since the server fetches nothin
 BMP decode; WebP, TIFF and AVIF are refused by name. Video and audio parts are refused.
 
 - **What the model sees.** The image is decoded and preprocessed on the host as transformers' image processor does
-  (`src/vision`): PNG, GIF and BMP bit for bit, JPEG within 3 levels of libjpeg-turbo's pixels. Its size is rounded to
+  (`src/vision`): PNG, GIF and BMP bit for bit, JPEG within 3 levels of libjpeg-turbo's pixels. One picture differs on
+  purpose: a 16-bit gray PNG keeps each sample's high byte, as every other 16-bit PNG does, where PIL clips it at 255
+  and the model would see a white page. Its size is rounded to
   multiples of 32 between 65,536 pixels and `--vision-max-pixels`; each 32 x 32 square is one token of the prompt, at
   the three-axis positions transformers gives it (tests/server/qwen4_mrope_cases.json is transformers' own layout).
   `--vision-min-pixels N` raises the smallest image: a smaller picture is scaled up to N pixels, as vLLM's
