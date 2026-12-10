@@ -434,7 +434,8 @@ class Qwen4ExpEngine {
   uint32_t slot_len(uint32_t) const { return max_len_; }
   uint32_t max_rows() const { return kWideRows; }
   bool share_page(uint32_t, uint32_t, uint32_t) { return false; }   // no prefix pages shared between requests
-  // the Level Zero context: the embedding's, where a request's images are encoded (each replica copy's own card)
+  // the Level Zero context: the embedding's. b70-serve encodes every request's images on card 0's (under replica the
+  // first engine's); card 1's requests take the features through host memory
   l0::Context& context() const { return stage_ctx(); }
   const uint32_t* verify_ids() const;   // out_token[0..k]
   // `defer_projection` (the drafter): its projection of the committed rows stays pending and runs at the front of the

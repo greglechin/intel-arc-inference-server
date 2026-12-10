@@ -14,9 +14,10 @@
 //   33, 73, 321                 8, 18 and 80 tokens (the oracle's small, tall and mid cases): 4k + 1 rows
 //   5,185                       1,920 x 1,080, 1,296 tokens
 //
-// Every row of qkv outside the frame being run holds NaN or infinity (the rows past a frame's end are uninitialised
-// memory in the tower), so a kernel that reads one fails; the output rows and columns no frame owns hold a sentinel and
-// must be untouched. Checks:
+// Every row of qkv past the last frame holds NaN or infinity (in the tower the rows past the image are uninitialised
+// memory), so a kernel that reads one fails; in the three-frame case the rows around a frame are the other frames' real
+// data, which a frame reading outside its own rows would mix into its result (check 1 catches it). The output rows and
+// columns no frame owns hold a sentinel and must be untouched. Checks:
 //
 //   1. vis_flash_attn against its own algorithm computed here in double (the walk): keys 64 at a time (the kernel's
 //      KT), the running maximum per tile, the softmax weights rounded to bf16 (rne) for P V while the row sums add

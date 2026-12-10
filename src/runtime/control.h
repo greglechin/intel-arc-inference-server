@@ -42,10 +42,11 @@ struct Control {
   // 16-row list under tp (no deep list there) writes each row's winning value (fp32 bits) to deep_out[0..15].
   uint32_t deep_cur[64];
   uint32_t deep_out[64];
-  // Qwen4-35B-A3B's M-RoPE (kernels/mrope.h; the _MR binaries' CTRL_SHIFT = word 192): the rotary position of the token
-  // at p is p + rope_shift on every axis - a generated token, a prompt token after the last image (<= 0: an image's
-  // rows take fewer positions than they have tokens). 0 for every other model and for every text request. The
-  // tokens an image's rows take, and the prompt pass's, have their own positions (runtime::PromptMedia).
+  // The Qwen family's M-RoPE (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B; kernels/mrope.h; the _MR binaries'
+  // CTRL_SHIFT = word 192): the rotary position of the token at p is p + rope_shift on every axis - a generated token,
+  // a prompt token after the last image (<= 0: an image's rows take fewer positions than they have tokens). 0 for
+  // every text request and on the other models. The tokens an image's rows take, and the prompt pass's, have their
+  // own positions (runtime::PromptMedia).
   int32_t rope_shift;
   uint32_t pad[15];
 };
