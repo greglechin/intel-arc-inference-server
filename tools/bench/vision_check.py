@@ -11,14 +11,19 @@ and checks it:
   text        a text-only request works (also the baseline for the image-token count)
   digits      reads a random 4-digit code from an image, --repeat times (pass: at least 2 of 3 exact)
   grid        names the colours of the four quadrants of a 2x2 grid (pass: all four right)
-  big         a 1920x1080 image with a code (2,040 image tokens; skip: --no-big)
+  big         a 1920x1080 image with a code (2,040 image tokens, 1,296 on Inkling 2 Mini; skip: --no-big)
   repeat      the same digits image again: the server's kept features and the prefix cache answer it sooner
   two         two images in one request, the codes in order (skip: --no-multi)
 
 Per request it prints wall time, time to the first id, decode ids/s, prompt and completion tokens, cached tokens, and
-the image tokens the server counted (prompt tokens minus the same request without the image, minus the 2 vision
-markers) against the count transformers' smart_resize gives at --min-pixels / --max-pixels (the checkpoint's
-preprocessor_config.json: 65,536 and 16,777,216; pass b70-serve's --vision-min-pixels / --vision-max-pixels).
+the image tokens the server counted (prompt tokens minus the same request without the image, minus each image's
+wrapper: Qwen's 2 vision markers, Inkling 2 Mini's message header, <|content_image|> and <|end_message|>) against the
+count its image processor gives: for the Qwen models transformers' smart_resize at --min-pixels / --max-pixels
+(b70-serve's defaults: the checkpoint's 65,536 and 4,194,304; pass the server's --vision-min-pixels /
+--vision-max-pixels), for Inkling 2 Mini one token a 40 x 40 pixel tile, ceil(w / 40) x ceil(h / 40). --processor
+picks the rule (auto: Inkling's when the served model's name holds "inkling").
+A check reads the answer's text only, never the reasoning; every request's completion is capped at --max-tokens (64,
+or 4,096 with --thinking, where the reasoning is spent from the same cap).
 Exit status: 0 every check passed, 1 a check failed, 2 the server is not reachable.
 """
 import argparse
@@ -129,6 +134,16 @@ def expected_image_tokens(width, height, min_pixels, max_pixels, patch=16, merge
     return (h // patch) * (w // patch) // (merge * merge)
 
 
+def inkling_image_tokens(width, height, tile=40):
+    """Inkling 2 Mini's processor: the image at its own size, one token a tile, the edge tiles padded."""
+    return math.ceil(width / tile) * math.ceil(height / tile)
+
+
+def has_code(text, code):
+    """The code is one of the answer's digit groups ("The 4-digit number is 1234" reads 1234)."""
+    return code in re.findall(r"\d+", text)
+
+
 # ------------------------------------------------------------------------------------------------- HTTP client
 
 class Server:
@@ -224,8 +239,9 @@ class Run:
     def __init__(self, server, model, args):
         self.server, self.model, self.args = server, model, args
         self.results = []   # (name, status, detail)
+        self.inkling = args.processor == "inkling" or (args.processor == "auto" and "inkling" in model.lower())
 
-    def payload(self, parts, question, max_tokens):
+    def payload(self, parts, question, max_tokens=None):
         content = list(parts) + [{"type": "text", "text": question}]
         p = {"model": self.model, "messages": [{"role": "user", "content": content}],
              "max_tokens": max_tokens or self.args.max_tokens, "temperature": 0}
@@ -233,9 +249,9 @@ class Run:
             p["chat_template_kwargs"] = {"enable_thinking": False}
         return p
 
-    def ask(self, parts, question, max_tokens=None):
-        """One streaming request; returns the result dict."""
-        return self.server.chat_stream(self.payload(parts, question, max_tokens))
+    def ask(self, parts, question):
+        """One streaming request, capped at --max-tokens; returns the result dict."""
+        return self.server.chat_stream(self.payload(parts, question))
 
     def text_prompt_tokens(self, parts, question):
         """Prompt tokens of the same request without its images (the baseline of the image-token count)."""
@@ -261,10 +277,15 @@ class Run:
             if base is None:
                 out.append("image tokens: baseline request without the image failed")
             else:
-                seen = u["prompt_tokens"] - base - 2 * len(sizes)
-                exp = sum(expected_image_tokens(w, h, self.args.min_pixels, self.args.max_pixels) for w, h in sizes)
-                out.append("image tokens %d (predicted %d%s)" % (seen, exp, "" if seen == exp else
-                           ", differs: pass the server's image size limits as --min-pixels / --max-pixels"))
+                if self.inkling:
+                    seen = u["prompt_tokens"] - base - 3 * len(sizes)
+                    exp = sum(inkling_image_tokens(w, h) for w, h in sizes)
+                    hint = ", differs: the served model may not be Inkling 2 Mini (--processor qwen)"
+                else:
+                    seen = u["prompt_tokens"] - base - 2 * len(sizes)
+                    exp = sum(expected_image_tokens(w, h, self.args.min_pixels, self.args.max_pixels) for w, h in sizes)
+                    hint = ", differs: pass the server's image size limits as --min-pixels / --max-pixels"
+                out.append("image tokens %d (predicted %d%s)" % (seen, exp, "" if seen == exp else hint))
         return "    " + ", ".join(out)
 
     def record(self, name, status, detail):
@@ -279,7 +300,7 @@ class Run:
     # ---- individual checks
     def check_text(self):
         print("text-only request")
-        r = self.ask([], self.args.question, 16)
+        r = self.ask([], self.args.question)
         if r["status"] != 200 or r["error"]:
             return self.fail_http("text", r)
         print(self.request_line(r))
@@ -294,12 +315,11 @@ class Run:
             png, w, h = digits_image(code)
             self.maybe_save("digits-%s.png" % code, png)
             parts, q = [image_part(png)], "Read the number written in the image. Answer with the digits only."
-            r = self.ask(parts, q, 24)
+            r = self.ask(parts, q)
             if r["status"] != 200 or r["error"]:
                 return self.fail_http("digits", r)
             print(self.request_line(r, parts, q, [(w, h)]))
-            got = re.sub(r"\D", "", r["text"] or r["reasoning"])
-            good = got == code
+            good = has_code(r["text"], code)
             ok += good
             print("    image %dx%d showed %s -> answer %r %s" % (w, h, code, r["text"].strip()[:60], "ok" if good else "WRONG"))
         need = math.ceil(self.args.repeat * 2 / 3)
@@ -314,11 +334,11 @@ class Run:
         parts = [image_part(png)]
         q = ("The image is a 2x2 grid of flat colours. Name the colour of each quadrant in the order top-left, top-right, "
              "bottom-left, bottom-right. Answer with four words from red, green, blue, yellow, separated by commas.")
-        r = self.ask(parts, q, 40)
+        r = self.ask(parts, q)
         if r["status"] != 200 or r["error"]:
             return self.fail_http("grid", r)
         print(self.request_line(r, parts, q, [(w, h)]))
-        words = re.findall(r"red|green|blue|yellow", (r["text"] or r["reasoning"]).lower())
+        words = re.findall(r"red|green|blue|yellow", r["text"].lower())
         print("    grid %s -> answer %r" % (names, r["text"].strip()[:80]))
         self.record("grid", "PASS" if words[:4] == names else "FAIL", "expected %s, got %s" % (names, words[:4]))
 
@@ -328,12 +348,12 @@ class Run:
         png, w, h = digits_image(code, scale=20, size=(1920, 1080))
         self.maybe_save("big-%s.png" % code, png)
         parts, q = [image_part(png)], "Read the number written in the image. Answer with the digits only."
-        r = self.ask(parts, q, 24)
+        r = self.ask(parts, q)
         if r["status"] != 200 or r["error"]:
             return self.fail_http("big", r)
         print(self.request_line(r, parts, q, [(w, h)]))
-        got = re.sub(r"\D", "", r["text"] or r["reasoning"])
-        self.record("big", "PASS" if got == code else "FAIL", "showed %s, answered %r (%d bytes PNG)" % (code, r["text"].strip()[:40], len(png)))
+        self.record("big", "PASS" if has_code(r["text"], code) else "FAIL",
+                    "showed %s, answered %r (%d bytes PNG)" % (code, r["text"].strip()[:40], len(png)))
 
     def check_repeat(self):
         print("same image twice (kept features / prefix cache)")
@@ -342,12 +362,12 @@ class Run:
         times = []
         for i in range(2):
             parts, q = [image_part(png)], "Read the number written in the image. Answer with the digits only."
-            r = self.ask(parts, q, 24)
+            r = self.ask(parts, q)
             if r["status"] != 200 or r["error"]:
                 return self.fail_http("repeat", r)
             print(self.request_line(r, parts, q, [(w, h)]))
             times.append(r["t_first"] - r["t0"] if r["t_first"] else r["wall"])
-            if re.sub(r"\D", "", r["text"] or r["reasoning"]) != code:
+            if not has_code(r["text"], code):
                 return self.record("repeat", "FAIL", "answer %r for code %s on request %d" % (r["text"].strip()[:30], code, i + 1))
         self.record("repeat", "PASS", "ttft %.2fs then %.2fs" % (times[0], times[1]))
 
@@ -358,11 +378,11 @@ class Run:
         pb, wb, hb = digits_image(str(b))
         parts = [{"type": "text", "text": "Image 1:"}, image_part(pa), {"type": "text", "text": "Image 2:"}, image_part(pb)]
         q = "Each image shows a 4-digit number. Answer with the two numbers, first image first, separated by a comma."
-        r = self.ask(parts, q, 32)
+        r = self.ask(parts, q)
         if r["status"] != 200 or r["error"]:
             return self.fail_http("two", r)
         print(self.request_line(r, parts, q, [(wa, ha), (wb, hb)]))
-        nums = re.findall(r"\d{4}", r["text"] or r["reasoning"])
+        nums = re.findall(r"\d{4}", r["text"])
         self.record("two", "PASS" if nums[:2] == [str(a), str(b)] else "FAIL", "showed %s,%s answered %r" % (a, b, r["text"].strip()[:40]))
 
     def maybe_save(self, name, png):
@@ -381,9 +401,15 @@ def main(argv=None):
     ap.add_argument("--min-pixels", type=int, default=65536,
                     help="the server's smallest image: its --vision-min-pixels, else the checkpoint's "
                          "(predicts image tokens)")
-    ap.add_argument("--max-pixels", type=int, default=16777216, help="the server's largest image (predicts image tokens)")
+    ap.add_argument("--max-pixels", type=int, default=4194304,
+                    help="the server's largest image: its --vision-max-pixels (predicts image tokens)")
+    ap.add_argument("--processor", choices=("auto", "qwen", "inkling"), default="auto",
+                    help="the image processor whose token count is predicted (auto: inkling when the served model's "
+                         "name holds it)")
     ap.add_argument("--repeat", type=int, default=3, help="digit codes to read")
-    ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="every request's completion cap (default 64; 4096 with --thinking, which spends it on "
+                         "reasoning)")
     ap.add_argument("--thinking", action="store_true", help="leave thinking on (default: enable_thinking=false)")
     ap.add_argument("--no-big", action="store_true")
     ap.add_argument("--no-multi", action="store_true")
@@ -391,6 +417,8 @@ def main(argv=None):
     ap.add_argument("--keep-png", metavar="DIR", help="also write the generated PNGs here")
     ap.add_argument("--question", default="What is the capital of France? Answer in one word.")
     args = ap.parse_args(argv)
+    if args.max_tokens is None:
+        args.max_tokens = 4096 if args.thinking else 64
     random.seed(args.seed if args.seed is not None else time.time_ns())
 
     server = Server(args.url, args.api_key, args.timeout)
