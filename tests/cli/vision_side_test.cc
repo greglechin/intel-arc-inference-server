@@ -68,7 +68,8 @@ int main(int argc, char** argv) {
   CHECK(base != VisionSide::cache_identity(dir, kMax, 524288));
   CHECK(VisionSide::cache_identity(dir, kMax, 524288).find("pixels 524288-4194304") != std::string::npos);
   CHECK(base != VisionSide::cache_identity(dir, 2097152, 0));
-  const std::filesystem::path other = std::filesystem::temp_directory_path() / "vision_side_test_tower";
+  const std::filesystem::path other =
+      std::filesystem::temp_directory_path() / ("vision_side_test_tower_" + std::to_string(::getpid()));
   std::filesystem::create_directories(other);
   std::filesystem::copy_file(dir + "/preprocessor_config.json", other / "preprocessor_config.json",
                              std::filesystem::copy_options::overwrite_existing);
