@@ -540,10 +540,11 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
   return prompt;
 }
 
-ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images) {
+ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images, uint32_t max_len) {
   if (images.empty()) return {std::move(ids), {}, nullptr};
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<VisionIface::Image> encoded;
+  size_t len = ids.size();   // the prompt with the images encoded so far expanded (one pad an image before)
   for (const std::string& url : images) {
     try {
       encoded.push_back(opts_.vision->encode(url));
@@ -551,6 +552,15 @@ ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std
       throw BadRequest("image " + std::to_string(encoded.size() + 1) + " of " + std::to_string(images.size()) + ": " +
                        error.what());
     }
+    const VisionIface::Image& im = encoded.back();
+    const uint32_t merge = opts_.vision->merge();
+    len += size_t(im.grid_t) * (im.grid_h / merge) * (im.grid_w / merge) - 1;
+    // each image's features are copied into the prompt's media: a request of more images than the context holds is
+    // refused at the first one past it, not after encoding them all
+    if (len + 1 > max_len)
+      throw BadRequest("prompt is " + std::to_string(len) + " tokens with " + std::to_string(encoded.size()) +
+                       " of its " + std::to_string(images.size()) + " images; max_model_len is " +
+                       std::to_string(max_len));
   }
   ImagePrompt p;
   if (opts_.chat_format.kind == ChatFormat::Kind::Inkling) {   // image tokens in the ordinary 1D positions
@@ -576,11 +586,12 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   std::vector<std::string> images;
   const std::string prompt = render_prompt(r, pieces, images);
   outcome.t_rendered = steady_seconds();
+  const uint32_t max_len = deps_.engine.max_len();
   ImagePrompt ip = with_images(
-      pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true), images);
+      pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true), images,
+      max_len);
   outcome.prompt_ids = std::move(ip.ids);
   outcome.t_encoded = steady_seconds();
-  const uint32_t max_len = deps_.engine.max_len();
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
   if (outcome.prompt_ids.size() + 1 > max_len) {
     throw BadRequest("prompt is " + std::to_string(outcome.prompt_ids.size()) +
@@ -1213,6 +1224,7 @@ void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Re
       throw BadRequest("continue_final_message is not supported: the prompt always ends with the assistant turn's "
                        "start, as a chat request's does");
     const Request parsed = parse_request(request.body, body.contains("messages"));
+    const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
     std::vector<uint32_t> ids;
     {
       std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
@@ -1220,9 +1232,8 @@ void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Re
       std::vector<std::string> images;
       const std::string prompt = render_prompt(parsed, pieces, images);
       ids = with_images(pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false),
-                        images).ids;
+                        images, max_len).ids;
     }
-    const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
     response.set_content(nlohmann::json{{"count", ids.size()}, {"max_model_len", max_len}, {"tokens", ids}}.dump(),
                          "application/json");
   } catch (const BadRequest& error) {
@@ -1628,9 +1639,9 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
     ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
   }
   // the images encode outside the prompt lock: another request's prompt is not held behind them
-  ImagePrompt ip = with_images(std::move(ids), images);
-  outcome.prompt_ids = std::move(ip.ids);
   const uint32_t max_len = impl_->batch->max_len();
+  ImagePrompt ip = with_images(std::move(ids), images, max_len);
+  outcome.prompt_ids = std::move(ip.ids);
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
   if (outcome.prompt_ids.size() + 1 > max_len) {
     throw BadRequest("prompt is " + std::to_string(outcome.prompt_ids.size()) +

@@ -12,10 +12,13 @@
 //   5. Inkling 2 Mini's format (its chat template writes `<|content_image|><|unused_200054|><|end_message|>` an image
 //      part, one pad the server expands, positions the token index): 1 and 2 again over a template that writes it,
 //      the engine's media holding rows and no positions, /tokenize's expansion, an image part whose text holds the
-//      image token itself refused.
+//      image token itself refused;
+//   6. a request of more images than the context holds is refused (400) at the image past it, the images after it
+//      not encoded: the serial server, the scheduler and /tokenize.
 //
 // usage: images_server_test
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -61,20 +64,23 @@ struct PiecesTok : MockTok {
   }
 };
 
-// "data:image/png;base64,<name>": a 4 x 4 patch grid (4 tokens), 4 x 6 for names starting "wide" (6 tokens); the
-// digest and every feature value from the name. Names starting "bad" are refused.
+// "data:image/png;base64,<name>": a 4 x 4 patch grid (4 tokens), 4 x 6 for names starting "wide" (6 tokens), 32 x 32
+// for names starting "huge" (256 tokens); the digest and every feature value from the name. Names starting "bad" are
+// refused. `encodes` counts the images encoded.
 struct FakeVision : server::VisionIface {
   explicit FakeVision(uint32_t pad = kPad) : pad(pad) {}
   const uint32_t pad;
+  std::atomic<int> encodes{0};
   Image encode(const std::string& url) override {
     const std::string prefix = "data:image/png;base64,";
     if (!url.starts_with(prefix)) throw std::invalid_argument("not a data URL");
     const std::string name = url.substr(prefix.size());
     if (name.starts_with("bad")) throw std::invalid_argument("cannot decode '" + name + "'");
+    ++encodes;
     Image im;
     im.grid_t = 1;
-    im.grid_h = 4;
-    im.grid_w = name.starts_with("wide") ? 6 : 4;
+    im.grid_h = name.starts_with("huge") ? 32 : 4;
+    im.grid_w = name.starts_with("huge") ? 32 : name.starts_with("wide") ? 6 : 4;
     im.digest = server::sha256(name.data(), name.size());
     const size_t tokens = im.grid_h * im.grid_w / 4;
     std::vector<uint16_t> f(tokens * kMockHidden);
@@ -131,7 +137,7 @@ struct Fixture {
     options.prefix_cache_bytes = cache_bytes;
     options.prefix_alloc = &alloc;
     options.prefix_split_last = true;
-    if (vision) options.vision = std::make_shared<FakeVision>(inkling ? kInkPad : kPad);
+    if (vision) options.vision = fake = std::make_shared<FakeVision>(inkling ? kInkPad : kPad);
     server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, batch);
     CHECK(server->start());
   }
@@ -167,6 +173,7 @@ struct Fixture {
   StateMockEngine engine;
   MallocAlloc alloc;
   server::Options options;
+  std::shared_ptr<FakeVision> fake;
   std::unique_ptr<server::Server> server;
 };
 
@@ -298,6 +305,25 @@ int main() {
     CHECK(bad.error.find("image 2 of 2: cannot decode 'bad one'") != std::string::npos);
     std::printf("tokenize expands an image's pad; refused without a vision side and for an image it refuses: %s\n",
                 bad.error.c_str());
+  }
+  {   // 6: more images than the context (1024) holds: refused at the 4th of 6 256-token images, the rest not encoded
+    MockBatchEngine b(2);
+    Fixture serial(0), batched(0, true, &b);
+    b.words = serial.engine.words;
+    json parts = json::array({text("see")});
+    for (int i = 0; i < 6; ++i) parts.push_back(image("huge " + std::to_string(i)));
+    const json conv = json::array({turn("user", parts)});
+    const auto over = [&](Fixture& f, const std::string& route, const char* what) {
+      const int before = f.fake->encodes;
+      const Reply r = route == "/tokenize" ? f.post(route, {{"messages", conv}}) : f.chat(conv);
+      CHECK_EQ(r.status, 400);
+      CHECK(r.error.find(" tokens with 4 of its 6 images; max_model_len is 1024") != std::string::npos);
+      CHECK_EQ(f.fake->encodes - before, 4);
+      std::printf("%s: %s (%d images encoded)\n", what, r.error.c_str(), f.fake->encodes - before);
+    };
+    over(serial, "/v1/chat/completions", "serial");
+    over(batched, "/v1/chat/completions", "scheduler");
+    over(serial, "/tokenize", "tokenize");
   }
   return 0;
 }
