@@ -346,23 +346,16 @@ Picture decode_picture(std::span<const uint8_t> bytes) {
     if (!eoi) refuse("JPEG image is truncated: its data ends before the end-of-image marker");
   }
 
-  // PIL opens 16-bit gray PNG as I;16, whose conversion to RGB clips at 255; every other 16-bit PNG keeps its high byte,
-  // which is what stb's 8-bit load does.
-  const bool gray16 = format == Format::Png && bytes[24] == 16 && bytes[25] == 0;
   Image im;
   im.width = uint32_t(w);
   im.height = uint32_t(h);
   im.rgb.resize(pixels * 3);
-  if (gray16) {
-    std::unique_ptr<stbi_us, StbiFree> g(stbi_load_16_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, 1));
-    if (!g) refuse("PNG image cannot be decoded: " + std::string(stbi_failure_reason()));
-    for (uint64_t i = 0; i < pixels; ++i) std::memset(&im.rgb[3 * i], std::min<stbi_us>(g.get()[i], 255), 3);
-  } else {
-    std::unique_ptr<stbi_uc, StbiFree> px(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, 3));
-    if (!px) refuse(name + " image cannot be decoded: " + stbi_failure_reason());
-    if (uint32_t(w) != im.width || uint32_t(h) != im.height) refuse(name + " image changed size while decoding");
-    std::memcpy(im.rgb.data(), px.get(), im.rgb.size());
-  }
+  // Every 16-bit PNG keeps its high byte, as stb's 8-bit load does. PIL does the same for colour, but opens 16-bit gray
+  // as I;16, whose conversion to RGB clips at 255: a picture of any brightness would reach the model white.
+  std::unique_ptr<stbi_uc, StbiFree> px(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, 3));
+  if (!px) refuse(name + " image cannot be decoded: " + stbi_failure_reason());
+  if (uint32_t(w) != im.width || uint32_t(h) != im.height) refuse(name + " image changed size while decoding");
+  std::memcpy(im.rgb.data(), px.get(), im.rgb.size());
   const auto key = transparency_key(format, bytes);
   // stb leaves a GIF's transparent pixels black; PIL gives them the palette colour of the transparent index, i.e. the key.
   if (key && format == Format::Gif) {

@@ -1,7 +1,8 @@
 // Host-side image input (src/vision/image.h) against transformers 5.26's Qwen2VLImageProcessor, from the fixtures
 // tools/oracle/qwen4_image_fixtures.py wrote: smart_resize on a sweep of sizes, every fixture decoded and preprocessed
-// (bit-exact for everything but JPEG pixels, which stb_image decodes within a few levels of libjpeg-turbo), the digest, the
-// data URL parser and the decoder's refusals. Host only.
+// (bit-exact for everything but JPEG pixels, which stb_image decodes within a few levels of libjpeg-turbo; a 16-bit
+// gray PNG's picture is the engine's high-byte one, not PIL's clipped one), the digest, the data URL parser and the
+// decoder's refusals. Host only.
 //   image_test <tests/vision/fixtures>
 #include <algorithm>
 #include <cmath>
@@ -391,7 +392,7 @@ void refusal_cases() {
   // truncated and garbled versions of every fixture format never crash: the decoder throws invalid_argument or decodes
   std::mt19937 rng(12345);
   size_t tried = 0, refused = 0;
-  for (const char* name : {"rgb_interlaced.png", "palette4.png", "rgba16.png", "gray16_clipped_at_255.png", "png_exif_orientation_6.png",
+  for (const char* name : {"rgb_interlaced.png", "palette4.png", "rgba16.png", "gray16.png", "png_exif_orientation_6.png",
                            "jpeg_420.jpg", "jpeg_progressive_420.jpg", "jpeg_gray.jpg", "jpeg_cmyk.jpg", "jpeg_exif_orientation_6.jpg",
                            "gif.gif", "bmp24.bmp", "bmp_palette8.bmp"}) {
     const auto full = read_file(name);

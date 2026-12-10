@@ -665,16 +665,16 @@
    },
    "width": 70,
    "height": 50,
-   "rgb_sha256": "9cf6bb0896fec94a33eadc02c1d4d369fab4ae443bf9e1136f3c87cd4c02cc4e",
+   "rgb_sha256": "aec0f567e6e208e5700182ea3ea5931ed2499a25cfc40a654aadd28fe5027d3f",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "01c93e94c6d4b63f1d4afcb930ce86e5c9f8f334df8733216d0fde58a5f27896",
-   "bf16_sha256": "272cee04a33fd4b588a5cbf62b1c3c9292fd29b67e2cb9cc290cb185ebec9510",
-   "digest": "6f455bbe6d8a8dff15d1c645b8339d75dd28d7bc91663eb83a8b52cd3fb14332",
+   "f32_sha256": "b0cd5f5ce0830969f9b42e812310703a793d6372c9274cd8b6aa71c293046a53",
+   "bf16_sha256": "98c40d3bc2b7a0bbc5c1563adb75dcc3b2869f091348deb59a09b8975a49f461",
+   "digest": "d9ebbca4ed9d078650fbb20598539b54493e97c1dff1ad01c8633ecd51e7c9f6",
    "bf16_file": "gray16_trns.bf16"
   },
   {
@@ -766,8 +766,8 @@
    "bf16_file": "palette_one_transparent_index_twin_colour.bf16"
   },
   {
-   "name": "gray16_clipped_at_255",
-   "file": "gray16_clipped_at_255.png",
+   "name": "gray16",
+   "file": "gray16.png",
    "format": "png",
    "config": {
     "min_pixels": 1024,
@@ -775,17 +775,17 @@
    },
    "width": 70,
    "height": 50,
-   "rgb_sha256": "f80e95459fa00dbc27f13a01bd1ea88235a575f628551e398facc3758ee38e5a",
+   "rgb_sha256": "3fa8e6b148e92a8a48fd9f76ebb2a74a7e32fa776e86d0b2c23546fa8ed3cf4e",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "01c93e94c6d4b63f1d4afcb930ce86e5c9f8f334df8733216d0fde58a5f27896",
-   "bf16_sha256": "272cee04a33fd4b588a5cbf62b1c3c9292fd29b67e2cb9cc290cb185ebec9510",
-   "digest": "6f455bbe6d8a8dff15d1c645b8339d75dd28d7bc91663eb83a8b52cd3fb14332",
-   "bf16_file": "gray16_clipped_at_255.bf16"
+   "f32_sha256": "577e4e6d7fc1a953b9c24438c8ee7790619d138444d534e3d0481e23170ff186",
+   "bf16_sha256": "a6e4b85c9bcf60c7e3b42771eb1b0b4565b4d17e0edb094abad643f767701466",
+   "digest": "31b2cd17cb1d8500dde0ae7c8a51e523341432abc86fe3a7f68b05c52196781a",
+   "bf16_file": "gray16.bf16"
   },
   {
    "name": "gray16_small_values",
@@ -797,16 +797,16 @@
    },
    "width": 70,
    "height": 50,
-   "rgb_sha256": "c0177596f7212c50aca7df72c8ab16c0a6824875abd5673b900979b73ad9d894",
+   "rgb_sha256": "120774b7a9824087a749b589728f3491eea22818906d1a8d69e5100d3e9339f2",
    "grid_thw": [
     1,
     2,
     2
    ],
    "tokens": 1,
-   "f32_sha256": "80d0df0d5e99f9e37945bf3398cf2eb7a9a0dc63d066da8688654d764c7880f4",
-   "bf16_sha256": "6a2e2b03b9a47bb9078f8da4eee82689de2fef7d5aa312608de9927bc6e8d9c8",
-   "digest": "c8fd9dccc8afc94610f28f0958c1829c0bdab394630301c74e94a8d676b1c6e6",
+   "f32_sha256": "86225807238ec4bfed83336534cb95e6a772dee8aa48e2ade62b41672003c8aa",
+   "bf16_sha256": "e56114ef535a7494ddfb9e308569421e2296956589be6a6d68a0210946204487",
+   "digest": "bcafe56e2a28875abb07b9457e9fa26468a2172214e498397358995f2c9892a8",
    "bf16_file": "gray16_small_values.bf16"
   },
   {

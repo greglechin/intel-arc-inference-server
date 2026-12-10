@@ -45,9 +45,11 @@ struct Picture {
 // returns: PIL's Image.open, ImageOps.exif_transpose (JPEG APP1 and PNG eXIf orientation) and convert("RGB") - which drops
 // an alpha channel without compositing it - and then the processor's convert_to_rgb, which paints white every pixel of the
 // picture's transparency key (a PNG gray or RGB tRNS colour, a palette whose tRNS is one 0 among 255s, a GIF's transparent
-// index). 16-bit colour keeps its high byte and 16-bit gray is clipped at 255, as PIL's I;16 -> RGB conversion does.
-// PNG, GIF and BMP are bit-exact against PIL. JPEG differs from libjpeg-turbo's decode by at most 3 levels on the test
-// fixtures (IDCT and chroma upsampling rounding; tests/vision/image_test.cc).
+// index). 16-bit samples keep their high byte.
+// PNG, GIF and BMP are bit-exact against PIL, with one exception: PIL opens a 16-bit gray PNG as I;16 and clips it at
+// 255 on the way to RGB, a white page for any picture brighter than 255 of 65,535; here it keeps its high byte like
+// every other 16-bit PNG. JPEG differs from libjpeg-turbo's decode by at most 3 levels on the test fixtures (IDCT and
+// chroma upsampling rounding; tests/vision/image_test.cc).
 // Throws std::invalid_argument naming the format when it is not supported (WebP, TIFF, AVIF/HEIC, ...: send PNG or
 // JPEG), when the data is corrupt or truncated, or when the decoded picture would exceed max_decoded_pixels.
 inline constexpr uint64_t max_decoded_pixels = 100'000'000;

@@ -9,7 +9,9 @@ preprocessor_config.json (Qwen2VLImageProcessorFast: patch 16, temporal patch 2,
 shortest_edge 65536 / longest_edge 16777216), which is copied beside the fixtures.
 
 Every expected number is the image processor's own, on the picture transformers' `load_image` returns for the encoded
-bytes (PIL open, exif_transpose, convert("RGB"): what the processor reads when it is given a base64 string or a data URL):
+bytes (PIL open, exif_transpose, convert("RGB"): what the processor reads when it is given a base64 string or a data
+URL). One picture is the engine's instead of load_image's: a 16-bit gray PNG, which PIL opens as I;16 and clips at 255
+on the way to RGB (a white page), keeps each sample's high byte, as PIL does for every other 16-bit PNG (see `load`).
 
   smart_resize.csv   transformers' smart_resize on a sweep of sizes and pixel limits, near the factor's rounding halves
                      and the limits, plus random sizes: `height width factor min max -> height width`, or `-> error`
@@ -44,6 +46,7 @@ import numpy as np  # noqa: E402
 import PIL  # noqa: E402
 import PIL.Image as Image  # noqa: E402
 import PIL.ImageDraw as ImageDraw  # noqa: E402
+import PIL.ImageOps as ImageOps  # noqa: E402
 import torch  # noqa: E402
 import transformers  # noqa: E402
 from transformers import AutoImageProcessor  # noqa: E402
@@ -238,7 +241,9 @@ simple_pal = [200, 10, 10, 10, 200, 10, 10, 10, 200, 200, 10, 10, 90, 90, 90, 25
 sp_idx = ((np.arange(70)[None, :] // 6 + np.arange(50)[:, None] // 5) % 8)[..., None].astype(np.uint8)
 add("palette_one_transparent_index", "png", write_png(sp_idx, 3, 8, plte=simple_pal, trns=[255, 255, 0, 255]), MICRO)
 add("palette_one_transparent_index_twin_colour", "png", write_png(sp_idx, 3, 8, plte=simple_pal, trns=[0]), MICRO)
-add("gray16_clipped_at_255", "png", write_png(smooth_samples(70, 50, 1, 16, 19), 0, 16), MICRO)
+# 16-bit gray keeps its high byte (load_image's picture would be white past 255): a gradient, and samples under 256,
+# which come out black
+add("gray16", "png", write_png(smooth_samples(70, 50, 1, 16, 19), 0, 16), MICRO)
 add("gray16_small_values", "png", write_png(samples(70, 50, 1, 8, 20).astype(np.uint16), 0, 16), MICRO)
 add("gray_alpha16", "png", write_png(smooth_samples(70, 50, 2, 16, 21), 4, 16), MICRO)
 add("rgb16", "png", write_png(smooth_samples(70, 50, 3, 16, 22), 2, 16), MICRO)
@@ -279,6 +284,16 @@ def sha(b):
     return hashlib.sha256(b).hexdigest()
 
 
+def load(data):
+    """load_image's picture of the encoded bytes, but a 16-bit gray PNG keeps each sample's high byte."""
+    picture = load_image(base64.b64encode(data).decode())
+    with Image.open(io.BytesIO(data)) as raw:
+        if raw.mode.startswith("I;16"):
+            high = np.asarray(ImageOps.exif_transpose(raw)).astype(np.uint16) >> 8
+            picture = Image.fromarray(high.astype(np.uint8), "L").convert("RGB")
+    return picture
+
+
 def digest(grid, bf16_bytes):
     """The grid, then the sha256 of each 1 MiB chunk of the bf16 patches."""
     chunks = [hashlib.sha256(bf16_bytes[i:i + (1 << 20)]).digest() for i in range(0, len(bf16_bytes), 1 << 20)]
@@ -291,7 +306,7 @@ for name, fmt, data, config in cases:
     with open(os.path.join(OUT, f"{name}.{EXT[fmt]}"), "wb") as f:
         f.write(data)
     entry = {"name": name, "file": f"{name}.{EXT[fmt]}", "format": fmt, "config": config}
-    picture = load_image(base64.b64encode(data).decode())
+    picture = load(data)
     # what the processor reads: load_image's picture through its own convert_to_rgb (which paints a transparency key white)
     rgb_bytes = convert_to_rgb(picture, return_numpy=True).tobytes()
     entry.update(width=picture.width, height=picture.height, rgb_sha256=sha(rgb_bytes))
