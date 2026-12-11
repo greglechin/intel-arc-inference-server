@@ -5,11 +5,12 @@
 // Layout: DIR/<namespace>/<kind>-<end>-<id>.kv (disk_file_name: kind b or s, end in 8 hex digits, the entry's
 // disk_chain id in 16), one file per entry (a KV block, or a snapshot with the tail KV after its last block boundary).
 // The namespace is a hash of everything that makes an entry's bytes valid:
-// the model as the server resolved it, the hash chain's root (the KV form and the drafter), the state, block and head
-// sizes, the block length and the file format's version; an entry written under another namespace is never read. A
-// file is the header (magic, version, namespace, kind, begin/end, the entry's id and its parent's, the exact ids,
-// the two payload sizes, a checksum over the payload and one over the header), then the payload: the state (with the
-// head image when the snapshot has one), then the KV, in save_kv's host layout.
+// the model as the server resolved it (its path and its files' names, sizes and times), the hash chain's root (the KV
+// form and the drafter), the state, block and head sizes, the block length and the file format's version; an entry
+// written under another namespace is never read. A file is the header (magic, version, namespace, kind, begin/end,
+// the entry's id and its parent's, the exact ids, the two payload sizes, a checksum over the payload and one over the
+// header), then the payload: the state (with the head image when the snapshot has one), then the KV, in save_kv's
+// host layout.
 //
 // A writer thread takes the entries to write from a bounded queue and writes each to a temporary name, syncs it and
 // renames it into place, so a crash leaves a whole file or none. A second thread keeps the whole DIR (every
@@ -71,11 +72,18 @@ std::string disk_dir_lock(const std::string& dir);
 // The build's part of the namespace: a checksum over this executable and every compiled kernel in `kernel_dir`, byte
 // for byte - another build may compute other numbers for the same ids.
 uint64_t disk_build_hash(const std::string& kernel_dir);
+// The checkpoint's files' part of it: a checksum over the name, size and modification time of every file in
+// `snapshot` (config.json, the safetensors index, the weights; the hub's links followed). A local directory's path
+// stays the same when weights are exported into it again; these do not.
+uint64_t disk_snapshot_hash(const std::string& snapshot);
 // Free bytes on the filesystem holding `dir`, and the bytes `dir` already holds (every namespace).
 uint64_t disk_free_bytes(const std::string& dir);
 uint64_t disk_held_bytes(const std::string& dir);
+// The most `auto` takes, so a model disk that is also the cache disk keeps its space: about 24 sessions of a
+// 70,925-id prompt on Qwen4-35B-A3B (2.8 GB of entries each), twice the RAM tier's largest `auto`.
+constexpr uint64_t kAutoDiskCapMax = uint64_t(64) << 30;
 // The cap `--prefix-cache-disk-gb auto` takes: half of what the filesystem can give the directory (its free space
-// and what the directory already holds), 0 when that is under 1 GiB.
+// and what the directory already holds), at most kAutoDiskCapMax, 0 when that is under 1 GiB.
 uint64_t auto_disk_cap(uint64_t free_bytes, uint64_t held_bytes);
 
 class PrefixDisk {

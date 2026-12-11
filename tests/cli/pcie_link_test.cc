@@ -55,7 +55,7 @@ int main() {
   CHECK(!cli::slowest_card_link_gts(sys / "nothing").has_value());   // no sysfs
   const std::string gen3 = cli::tp_four_cards_message(8.0), other = cli::tp_four_cards_message(16.0);
   CHECK(gen3.find("PCIe 3.0") != std::string::npos);
-  CHECK_EQ(other, std::string("tp across four cards is not supported; use --parallel replica-tp or replica-pp"));
+  CHECK_EQ(other, std::string("tp across four cards is not supported; use --parallel replica-tp"));
   CHECK_EQ(cli::tp_four_cards_message(std::nullopt), other);
   fs::remove_all(sys);
   std::printf("pcie_link_test: passed\n");

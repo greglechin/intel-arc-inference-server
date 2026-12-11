@@ -4,7 +4,7 @@
 // at --layers 18 when present. The host side (the layouts, round trips across placements) is
 // qwen4exp_snapshot_test's.
 //
-//   qwen4exp_snapshot_gpu_test <checkpoint> <ids> [pp2[:split]] [cross] [layers:N] [int8] [mtp] [kv8]
+//   qwen4exp_snapshot_gpu_test <checkpoint> <ids> [layers:N] [int8] [mtp] [kv8]
 //
 // `kv8`: the int8 KV cache (its scales ride the snapshots as their own runs) - every check the same.
 //
@@ -14,10 +14,9 @@
 //
 // The prompt: <ids> cycled to kN = 5004 positions (3 chunks: the QSA selection is active past 2050); then 32 greedy
 // ids. The block hook is set in every run, so every run's chunks end at the same block ends.
-//   default (one card, or two with pp2):
+//   on one card:
 //     0. state_bytes() / kv_bytes(n) are runtime::qwen4exp::state_snapshot_bytes / kv_snapshot_bytes;
-//     a. restores at the BLOCK ENDS 2048 and 4096 (the hook's own saves during the cold prefill; under pp 2048 is
-//        inside the first pair of chunks and is saved by a prefill of [0, 2048) alone): reset, load_kv(0,
+//     a. restores at the BLOCK ENDS 2048 and 4096 (the hook's own saves during the cold prefill): reset, load_kv(0,
 //        at) + load_state(at), prefill the tail, 32 greedy ids - the ids, the last logits, routes, selections, every
 //        layer's persistent bytes (KV, compressed keys, tail rings, GDN states and conv rings, the PLE rings) and the
 //        PLE ids BITWISE the cold run's (qwen4exp_rig::read_state);
@@ -27,9 +26,7 @@
 //        21);
 //     c. the history before 0: a restore at 1 (one id prefilled) continues bitwise (the PLE ids before 0 are EOS on
 //        the host, the conv rows zeros).
-//   cross (two GPUs; rule): a snapshot taken under --pp 2 (pp2:<s>, default 2) restores under --pp 1 and
-//     continues bitwise as the two-card session does, and the reverse - one host layout.
-// Exit 77 (SKIP) when the checkpoint is absent or two GPUs are needed.
+// Exit 77 (SKIP) when the checkpoint is absent.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -181,15 +178,8 @@ int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt) {
   e.set_block_hook([&](uint32_t end, bool) { at_hook[end] = save(e); });
   e.reset();
   e.prefill(prompt);
-  // under pp chunks 0 and 1 run as one pair, so the block end 2048 inside it is not hooked; a prefill of
-  // [0, 2048) alone (the same first chunk) saves there at its prompt end
-  CHECK(at_hook.count(4096) && at_hook.count(kN) && at_hook.count(2048) == (e.devices() == 1));
+  CHECK(at_hook.count(4096) && at_hook.count(kN) && at_hook.count(2048));
   const Out cold = finish(e);
-  if (!at_hook.count(2048)) {
-    e.reset();
-    e.prefill(slice(prompt, 0, 2048));
-    CHECK(at_hook.count(2048));
-  }
   const std::map<uint32_t, Saved> cold_saves = at_hook;   // b / c below re-save at 2048 / 4096 from other chunkings
   for (uint32_t at : {2048u, 4096u}) {
     e.reset();
@@ -247,40 +237,6 @@ int run_default(rq::Qwen4ExpEngine& e, const Ids& prompt) {
   return ok ? 0 : 1;
 }
 
-int run_cross(qwen4exp_rig::Rig& rig, const std::string& snapdir, qwen4exp_rig::Options o, const Ids& prompt) {
-  bool ok = true;
-  for (uint32_t at : {2051u, 4096u}) {
-    for (int dir = 0; dir < 2; ++dir) {
-      qwen4exp_rig::Options from = o, to = o;
-      from.devices = dir == 0 ? 2 : 1;
-      to.devices = dir == 0 ? 1 : 2;
-      if (from.devices == 2 && !from.split) from.split = 2;
-      if (to.devices == 2 && !to.split) to.split = 2;
-      qwen4exp_rig::build(rig, snapdir, from);
-      rq::Qwen4ExpEngine& a = *rig.eng;
-      a.set_block_hook([](uint32_t, bool) {});   // the same chunk ends in every run
-      a.reset();
-      a.prefill(slice(prompt, 0, at));
-      const Saved s = save(a);
-      const size_t state_bytes = a.state_bytes(), kv_bytes = a.kv_bytes(at);
-      a.prefill(slice(prompt, at, kN));
-      const Out ref = finish(a);
-      qwen4exp_rig::build(rig, snapdir, to);
-      rq::Qwen4ExpEngine& b = *rig.eng;
-      b.set_block_hook([](uint32_t, bool) {});
-      CHECK_EQ(b.state_bytes(), state_bytes);
-      CHECK_EQ(b.kv_bytes(at), kv_bytes);
-      b.reset();
-      restore(b, s, at);
-      b.prefill(slice(prompt, at, kN));
-      ok = report(std::string(dir == 0 ? "--pp 2 snapshot at " : "--pp 1 snapshot at ") + std::to_string(at) +
-                      (dir == 0 ? " restored under --pp 1" : " restored under --pp 2"),
-                  finish(b), ref) && ok;
-    }
-  }
-  return ok ? 0 : 1;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -292,17 +248,9 @@ int main(int argc, char** argv) {
   }
   qwen4exp_rig::Options o;
   o.max_len = kMaxLen;
-  bool cross = false;
   for (int i = 3; i < argc; ++i) {
     const std::string x = argv[i];
-    if (x == "pp2") {
-      o.devices = 2;
-    } else if (x.rfind("pp2:", 0) == 0) {
-      o.devices = 2;
-      o.split = uint32_t(std::strtoul(x.c_str() + 4, nullptr, 10));
-    } else if (x == "cross") {
-      cross = true;
-    } else if (x.rfind("layers:", 0) == 0) {
+    if (x.rfind("layers:", 0) == 0) {
       o.layers = uint32_t(std::strtoul(x.c_str() + 7, nullptr, 10));
     } else if (x == "int8") {
       o.int8_head = true;
@@ -311,14 +259,10 @@ int main(int argc, char** argv) {
     } else if (x == "kv8") {
       o.kv8 = true;
     } else {
-      std::fprintf(stderr, "qwen4exp_snapshot_gpu_test: unknown flag %s (pp2[:split], cross, layers:N, int8, mtp, kv8)\n",
+      std::fprintf(stderr, "qwen4exp_snapshot_gpu_test: unknown flag %s (layers:N, int8, mtp, kv8)\n",
                    x.c_str());
       return 2;
     }
-  }
-  if ((cross || o.devices == 2) && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: two cards needed, Level Zero shows %u\n", l0::Context::gpu_count());
-    return 77;
   }
   const model::Qwen4ExpDesc pre = loader::qwen4exp_checkpoint_desc(snapdir, o.layers);
   const Ids base = qwen4exp_rig::read_ids(argc > 2 ? argv[2] : "", pre.vocab);
@@ -326,15 +270,9 @@ int main(int argc, char** argv) {
   Ids ids(kN);
   for (uint32_t i = 0; i < kN; ++i) ids[i] = base[i % base.size()];
   qwen4exp_rig::Rig rig;
-  if (cross) {
-    const int rc = run_cross(rig, snapdir, o, ids);
-    std::printf("qwen4exp_snapshot_gpu_test cross %s\n", rc == 0 ? "OK" : "FAILED");
-    return rc;
-  }
   qwen4exp_rig::build(rig, snapdir, o);
   rq::Qwen4ExpEngine& e = *rig.eng;
-  std::printf("qwen4exp_snapshot_gpu_test: %u ids, %u layers, %u device(s)%s\n", kN, e.model().desc.layers, e.devices(),
-              e.devices() == 2 ? (std::string(", split ") + std::to_string(e.split())).c_str() : "");
+  std::printf("qwen4exp_snapshot_gpu_test: %u ids, %u layers\n", kN, e.model().desc.layers);
   // The restore's bound is a contract: a pos past max_len ends the process before any device work.
   CHECK(dies([&] { e.load_state(nullptr, e.max_len() + 1); }));
   std::printf("  load_state past max_len ends the process (a contract)\n");

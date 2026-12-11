@@ -17,7 +17,7 @@
 #include "model/qwen4exp.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // ExpertTier
 
-// Qwen3.8-Flash-Next on one or two B70s - the checkpoint's tensors in the layouts
+// Qwen3.8-Flash-Next on one B70 or two under tensor parallel - the checkpoint's tensors in the layouts
 // loader/qwen4exp_layout.h sizes (loader/qwen4exp_repack.h is the host half), the PLE table pinned in host USM
 // (loader/qwen4exp_ple.h). A loader BESIDE loader::load and load_kolibri1: their files
 // are untouched; the public pieces are reused - resolve_snapshot, QuantConfig::parse, SafetensorsSet,
@@ -27,11 +27,10 @@
 // g64 sym - the routed experts, the dense projections and the shared experts; the MTP head's layer bf16 dense and
 // shared). The forms are read from the names (loader::q4_forms).
 //
-// **Placement at load.** Each layer is repacked from the shards and uploaded straight onto the device the
-// placement gives it (no load-then-place). Device 0 holds the embedding, the last device the final mixer,
-// lm_head and (mtp) the MTP head, every device with a QSA layer its RoPE table; the PLE table is host USM,
-// allocated once through the context of the device that holds the PLE layer and visible to every device of
-// the context (one context).
+// **Placement at load.** Each layer is repacked from the shards and uploaded straight onto its device (no
+// load-then-place). The last device holds the final mixer, lm_head and (mtp) the MTP head, every device with a QSA
+// layer its RoPE table; the PLE table is host USM, allocated once through device 0's context and visible to every
+// device of the context (one context).
 namespace loader {
 
 struct Q4Layer {                                   // one decoder layer on its device
@@ -57,7 +56,7 @@ struct Q4Layer {                                   // one decoder layer on its d
 };
 
 struct Q4DevicePart {
-  uint32_t device = 0, first = 0, end = 0;         // layers [first, end) live here
+  uint32_t device = 0, first = 0, end = 0;         // layers [first, end) live here: every layer (0, layers)
   std::unique_ptr<l0::Mem> mixer_slab;
   std::unordered_map<const DeviceWeight*, const void*> mixer_weights;   // bf16, or the int8 pass's rotated int8
   // the prompt pass's hyper-connection slabs made at load (runtime::qwen4exp::prepare_hc_slabs): a layer block's down
@@ -93,7 +92,7 @@ struct Q4LoadedModel {
   Q4PleTable ple;                                  // host USM, device-visible from every device of the context
   std::shared_ptr<Q4PleReader> ple_reader;         // --n-gram-location ssd: the q rows' reader (null: they are in `ple`)
   uint32_t ple_device = 0;                         // whose context allocated it and holds its pointer table
-  std::array<size_t, runtime::kPpDevices> mixer_slab_bytes{}, hc_slab_bytes{};
+  std::array<size_t, model::kQ4TpCards> mixer_slab_bytes{}, hc_slab_bytes{};
   uint32_t max_len = 0, checkpoint_layers = 0;
   uint32_t pf_rows = runtime::qwen4exp::kPfC;      // the engines' prefill chunk rows (the planner's, settle / pf_rows)
   bool int8_head = false, mtp = false;
@@ -117,8 +116,8 @@ bool is_qwen4exp_checkpoint(const std::string& snapshot_dir);
 model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo, uint32_t layers_limit = 0,
                                              bool kv8 = false, bool pf_int8 = false);
 
-// Loads the checkpoint (resolve_snapshot rules) onto `devices` (devices.size() == placement.devices; device 1 a
-// view of device 0's context). Before a byte is allocated: config.json held to model::qwen4exp() at its layer
+// Loads the checkpoint (resolve_snapshot rules) onto `devices` (devices.size() == placement.devices; under tp device
+// 1 a view of device 0's context). Before a byte is allocated: config.json held to model::qwen4exp() at its layer
 // count, max_len within the trained 262144, the quantisation invariants (assert_quant_invariants +
 // check_quant_scan; quantization_config.group_size 64, the experts' scales g64), the forms from
 // the names, every name accounted for both ways, the plan (runtime::qwen4exp::plan + require_fits at the

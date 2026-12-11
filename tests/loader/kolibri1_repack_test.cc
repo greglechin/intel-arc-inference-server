@@ -329,10 +329,8 @@ int main() {
     CHECK_EQ(loader::kol_embed_bytes(d), size_t(655360000));
     CHECK_EQ(loader::kol_lm_head_bytes(d, false), size_t(655360000));
     CHECK_EQ(loader::kol_lm_head_bytes(d, true), size_t(328192000));
-    const model::KolPlacement p = model::KolPlacement::two(d, 25);
-    CHECK_EQ(loader::kol_device_weight_bytes(d, p, 0, true), size_t(21280844800ull));
-    CHECK_EQ(loader::kol_device_weight_bytes(d, p, 1, true), size_t(20953687040ull));
-    CHECK(loader::kol_device_has_sliding(d, p, 0) && loader::kol_device_has_sliding(d, p, 1));
+    CHECK_EQ(loader::kol_weight_bytes(d, true), size_t(42234531840ull));
+    CHECK(loader::kol_has_sliding(d));
   }
   check_arm(KolAttnForm::Int4);
   check_arm(KolAttnForm::Bf16);

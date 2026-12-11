@@ -325,7 +325,7 @@ class Walk {
       }
       if (tp_) {
         auto& k = kernel(kd::rerank_half_variant(used, tp_->rank * kd::kTpVocabHalf, w_.candidates), "df_rerank",
-                         w_.candidates * 4);
+                         kd::rerank_wg(w_.candidates));
         rerank_args(k, t, b_.x.ptr(), b_.candidate->ptr(), b_.cand.ptr(), b_.unary.ptr());
       } else {
         rerank(t, b_.x.ptr(), b_.candidate->ptr(), b_.cand.ptr(), b_.unary.ptr());
@@ -371,7 +371,7 @@ class Walk {
   // df_rerank(head, scales, x rows 1.., candidate, out_mult, softcap, cand, unary), grid (R): the candidates rescored
   // exactly against the int8 head (the whole head's form; `x` the final norm's rows)
   void rerank(const DFlashTarget& t, const void* x, const void* candidate, const void* cand, const void* unary) {
-    auto& k = kernel(kd::rerank_variant(w_.candidates, d_.hidden), "df_rerank", w_.candidates * 4);
+    auto& k = kernel(kd::rerank_variant(w_.candidates, d_.hidden), "df_rerank", kd::rerank_wg(w_.candidates));
     rerank_args(k, t, x, candidate, cand, unary);
   }
   // card r's vocabulary half of the split head (DFlashHeadSide::halves): the 2-bit pass over its rows `rows` (x's
@@ -403,7 +403,7 @@ class Walk {
     }
     DFlashTarget th = t;
     th.head = hs_->heads[r];
-    auto& k = kernel(rv, "df_rerank", w_.candidates * 4);
+    auto& k = kernel(rv, "df_rerank", kd::rerank_wg(w_.candidates));
     rerank_args(k, th, x, candidate, cand, unary);
   }
   void rerank_args(l0::Kernel& k, const DFlashTarget& t, const void* x, const void* candidate, const void* cand,

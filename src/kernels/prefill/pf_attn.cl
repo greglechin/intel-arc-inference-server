@@ -153,3 +153,43 @@ __kernel void pf_attn_gate(__global const float* restrict o,
       bf16f(rne_bf16(qkv_partials[(size_t)m * QKV_N + (size_t)h * 2 * HD + HD + d]));
   out[(size_t)m * OUT_N + (size_t)h * HD + d] = rne_bf16(bf16f(rne_bf16(ov)) * sigmoid_f32(g));
 }
+
+// ---------------------------------------------------------------------------
+// pf_attn_gate_had -- grid (1, C), work-group OUT_N / 64 (a sub-group a 1024-block of the row)
+// ---------------------------------------------------------------------------
+// The int8 prompt pass's gate: pf_attn_gate's words of row m go straight into pf_had.h's rotation and quantisation
+// (pf_int8.cl's pf_quant_had over the row pf_attn_gate writes: the same int8 words and scale) - xq [C][OUT_N] int8,
+// xs [C], sgn the rotation's signs over OUT_N - not to `out`. Sub-group b's lane l holds element 16 j + l of block b:
+// four heads, j's 128-element pieces block reads of o and of the gate's partials.
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
+#define NBLK (OUT_N / 1024)
+#include "prefill/pf_had.h"
+__attribute__((reqd_work_group_size(16 * NBLK, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void pf_attn_gate_had(__global const float* restrict o,
+                               __global const float* restrict qkv_partials, __global const float* restrict sgn,
+                               __global char* restrict xq, __global float* restrict xs, uint stride_h) {
+  const uint m = get_group_id(1);
+  const uint b = get_sub_group_id();
+  __local float red[NBLK];
+  float v[64];
+#pragma unroll
+  for (uint r = 0; r < 8u; ++r) {
+    const uint h = 4u * b + r / 2u, d0 = (r % 2u) * 128u;
+    const float8 ov = as_float8(intel_sub_group_block_read8(
+        (__global const uint*)(o + (size_t)h * stride_h + (size_t)m * HD + d0)));
+    const float8 gv = as_float8(intel_sub_group_block_read8(
+        (__global const uint*)(qkv_partials + (size_t)m * QKV_N + (size_t)h * 2 * HD + HD + d0)));
+    const float8 sg = as_float8(intel_sub_group_block_read8((__global const uint*)(sgn + b * 1024u + r * 128u)));
+    const float oa[8] = {ov.s0, ov.s1, ov.s2, ov.s3, ov.s4, ov.s5, ov.s6, ov.s7};
+    const float ga[8] = {gv.s0, gv.s1, gv.s2, gv.s3, gv.s4, gv.s5, gv.s6, gv.s7};
+    const float sa[8] = {sg.s0, sg.s1, sg.s2, sg.s3, sg.s4, sg.s5, sg.s6, sg.s7};
+#pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+      const float g = bf16f(rne_bf16(ga[i]));
+      v[8u * r + i] = bf16f(rne_bf16(bf16f(rne_bf16(oa[i])) * sigmoid_f32(g))) * sa[i];
+    }
+  }
+  pf_had_quant(v, red, xq + (size_t)m * OUT_N, xs + m);
+}

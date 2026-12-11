@@ -28,6 +28,7 @@
 #include "runtime/prefill_chunks.h"
 #include "runtime/prompt_media.h"
 #include "runtime/tap_drafter.h"
+#include "runtime/top_logits.h"
 
 namespace runtime {
 
@@ -162,6 +163,12 @@ class Engine {
   // are sized once; set it before prepare_prefill()). Defined in engine_prefill.cc.
   void set_prefill_chunk_cap(uint32_t cap);
   uint32_t prefill_chunk_cap() const;
+  // The device memory the plan leaves free (set before prepare_prefill): prepare_prefill holds linears' prompt slabs
+  // there for the session, layer by layer while they fit - l0-int8 every linear's int8 slabs (no requant a chunk), l0
+  // the mixer linears' bf16 slabs (no dequant a chunk); TpEngine's rule. Bitwise either way. prefill_resident_bytes:
+  // what prepare_prefill held.
+  void set_prefill_resident_budget(size_t bytes) { pf_resident_budget_ = bytes; }
+  size_t prefill_resident_bytes() const { return pf_resident_bytes_; }
 
   // one line summing the device memory this engine holds --
   //   memory: model <GB>, kv <GB>, decode state <GB>, prefill scratch <GB>, int8 <GB>,
@@ -348,6 +355,19 @@ class Engine {
     return kWideK;
   }
   const float* verify_logits_device() const;   // [k + 1][kVocab] fp32, device memory
+  // A sampled acceptance's candidate rows (runtime::TopLogits): the selected slot's rows [0, rows) of its last verify
+  // (verify_logits_device(), or its run's rows of the last verify_rows in rows_logits_device()), each row's kTopLogits
+  // best ids below the model's vocab_used with their logits, at ids / logits [rows][kTopLogits].
+  // top_logits_width(vocab_used): kTopLogits where the binary is built and the sampler masks at the model's
+  // vocab_used, else 0 (the caller reads the whole rows).
+  static constexpr uint32_t kTopLogits = runtime::kTopLogits;
+  uint32_t top_logits_width(uint32_t vocab_used) const;
+  void read_top_logits_into(uint32_t* ids, float* logits, uint32_t rows);
+  // the selected slot's draft i's head row (mtp_logits_device() row i) as candidates, the same layout at one row.
+  void read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i);
+  // `rows` fp32 [kVocab] logits rows of this card at `device` as candidates, the same layout: a plain step's row (the
+  // decode replay's or the prompt pass's head row), a row draft's (rows_logits_device() row m). No proposer needed.
+  void read_top_logits_at(const float* device, uint32_t rows, uint32_t* ids, float* logits);
   void commit(uint32_t j, uint32_t next_token, bool defer_projection = false)
     pre(next_token < model::Qwen35::kVocab);
   void flush_projection() const;
@@ -592,6 +612,8 @@ class Engine {
   std::unique_ptr<PrefillEngine, void (*)(PrefillEngine*)> pfx_{nullptr, nullptr};
   std::optional<PrefillBackend> pf_backend_;   // unset = default_prefill_backend()
   std::optional<uint32_t> pf_chunk_cap_;       // unset = default_prefill_chunk_cap()
+  size_t pf_resident_budget_ = 0, pf_resident_bytes_ = 0;
+  bool pf_resident_made_ = false;
   BlockHook block_hook_;
   // the prompt walk's staging of a chunk's images: its rotary positions and the rows that replace image tokens' (made
   // by prepare_prefill)
@@ -603,6 +625,8 @@ class Engine {
   // null unless the model carries the MTP head. Declared before step_ so it
   // exists when the lists are captured (constructor body).
   std::unique_ptr<MtpBuffers> mtp_;
+  std::string top_variant_;          // read_top_logits_into's binary ("": none built at the model's vocabulary)
+  std::unique_ptr<TopLogits> top_;   // its kernels (made at the first call)
   // the further sequence slots' state (null with one slot).
   std::unique_ptr<SlotBuffers> slot_bufs_;
   CapturedStep step_;   // slot 0's plain list (the other slots' are Seq::plain)

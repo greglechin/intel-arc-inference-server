@@ -57,7 +57,9 @@ int main(int argc, char** argv) {
   CHECK_EQ(p.draft_taps, size_t(2048) * 4 * 2304 * sizeof(uint16_t));
   CHECK_EQ(plain.prefill.draft_taps, 0u);
   CHECK_EQ(plain.prefill.draft_projection, 0u);
-  CHECK_EQ(prompt.memory().prefill_scratch, runtime::gs::bytes(p));
-  CHECK_EQ(prompt.memory().total() - decode.memory().total(), runtime::gs::bytes(p));
+  // the prompt pass's scratch and the prefix cache's shadow image (one snapshot's state)
+  CHECK(prompt.shadow.snapshot_shadow > 0);
+  CHECK_EQ(prompt.memory().prefill_scratch, runtime::gs::bytes(p) + prompt.shadow.snapshot_shadow);
+  CHECK_EQ(prompt.memory().total() - decode.memory().total(), runtime::gs::bytes(p) + prompt.shadow.snapshot_shadow);
   CHECK_EQ(prompt.persistent.ring_k, decode.persistent.ring_k);
 }

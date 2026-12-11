@@ -334,18 +334,15 @@ int main() {
     CHECK(!desc(replaced(q4m, "\"ple_layer_ids\": [\n      2\n    ]", "\"ple_layer_ids\": []")).has_ple());
   }
 
-  // --- placements (Kolibri's rules) -----------------------------------------------------------------
+  // --- placements: one card, or tp on two (each holding every layer) ----------------------------------------
   {
-    const Q4Placement one = Q4Placement::one(d), two = Q4Placement::two(d, 24);
+    const Q4Placement one = Q4Placement::one(d), tp = Q4Placement::tp2(d, model::Q4TpEnds::Split);
     model::validate(one, d);
-    model::validate(two, d);
-    CHECK(one.devices == 1 && one.first(0) == 0 && one.end(0) == 48 && one.count(0) == 48 && one.device_of(47) == 0);
-    CHECK(two.device_of(23) == 0 && two.device_of(24) == 1 && two.first(1) == 24 && two.end(1) == 48);
-    CHECK(two.count(0) == 24 && two.count(1) == 24);
-    CHECK(throws_invalid([&] { model::validate(Q4Placement::two(d, 0), d); }));
-    CHECK(throws_invalid([&] { model::validate(Q4Placement::two(d, 48), d); }));
-    CHECK(throws_invalid([&] { model::validate(Q4Placement{1, 24, 48}, d); }));
-    CHECK(throws_invalid([&] { model::validate(Q4Placement{3, 24, 48}, d); }));
+    model::validate(tp, d);
+    CHECK(one.devices == 1 && one.layers == 48 && !one.tp && tp.devices == 2 && tp.layers == 48 && tp.tp);
+    CHECK(throws_invalid([&] { model::validate(Q4Placement{2, 48}, d); }));         // two devices without tp
+    CHECK(throws_invalid([&] { model::validate(Q4Placement{1, 48, true}, d); }));   // tp on one device
+    CHECK(throws_invalid([&] { model::validate(Q4Placement{3, 48}, d); }));
     Qwen4ExpDesc s4 = d;
     s4.layers = 4;
     CHECK(throws_invalid([&] { model::validate(one, s4); }));   // placed 48, the descriptor has 4

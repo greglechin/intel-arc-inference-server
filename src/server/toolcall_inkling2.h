@@ -2,7 +2,8 @@
 
 // Inkling 2 Mini's reasoning, text and tool calls in the generated text.
 //
-// The prompt ends with the last message's <|end_message|>: the model opens its own blocks. A reply is a list of
+// The prompt ends with the last message's <|end_message|>: the model opens its own blocks; with thinking off it ends in
+// an open text block (<|message_model|><|content_text|>, server/chat_format.h) and the output starts inside it. A reply is a list of
 // blocks, each opened by <|message_model|> and closed by <|end_message|> (all special tokens, present in the text
 // as the server detokenises), and the turn ends with <|content_model_end_sampling|> (id 200006, the EOS):
 //   <|message_model|><|content_thinking|>REASONING<|end_message|>
@@ -41,7 +42,8 @@ namespace server {
 
 class Inkling2OutputStream : public OutputParser {
  public:
-  explicit Inkling2OutputStream(nlohmann::json tools);
+  // `in_text`: the prompt opened a text block, so the output starts as its content.
+  explicit Inkling2OutputStream(nlohmann::json tools, bool in_text = false);
   std::vector<Delta> push(const std::string& piece) override;
   std::vector<Delta> finish() override;
 

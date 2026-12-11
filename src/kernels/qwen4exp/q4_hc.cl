@@ -20,6 +20,8 @@
 // the stream's 2560 values: lane i accumulates fma(h, h, acc) over k = i + 256 j, j ascending, then the pairwise
 // tree 128 .. 1; 1 / sqrt(sum / 2560 + 1e-6) (correctly rounded; never rsqrt). One work-group owns one (stream,
 // row): no cross-work-group dependency, so the combine and the norm are one launch.
+// The wide verify lists run the normed _Y (and under tp _S1) in the launch that makes y (q4_hc_tail.h: the MoE finish,
+// tp_sum), the same bits.
 //
 // **q4_hc_up_mix** (M:1013-1023, rounding at every point the reference rounds): down's 320 bf16 rows ->
 //   a_j = rne(silu(f32(rne(f32(rne(d_j)) / 4))))                (each work-group recomputes the 320: SLM)
@@ -902,6 +904,18 @@ __kernel void q4_hc_up_mix(__global const uint* restrict ctrl, __global const fl
 #ifndef DN_MR
 #define DN_MR M
 #endif
+// DN_DPAS (on by default, at most 16 rows a work-group: two 8-row operands sharing the weights past 8 rows): a
+// group's two 16-k dots of every row on the bf16 DPAS (the int8 weights and the bf16 activations exact as bf16
+// operands, the products exact), then acc = fma(t, scale, acc) a group as the scalar chain does; only the fp32 order
+// inside a group's 32 terms differs from that chain (the matrix engine's). A row's DPAS dot does not depend on the
+// rows beside it, so every list - the plain step, 2..4, 5..8 and 16 rows - computes a row's bits alike. DN_DPAS=0
+// (_SC): the scalar chain, qwen4exp_kernels_test --bench-hc-dpas's reference.
+#ifndef DN_DPAS
+#define DN_DPAS 1
+#endif
+#if DN_DPAS && DN_MR > 16
+#error "q4_hc_down_i8 DN_DPAS: at most 16 rows a work-group (two DPAS operands)"
+#endif
 #if M % DN_MR != 0
 #error "q4_hc_down_i8: DN_MR must divide M"
 #endif
@@ -921,6 +935,51 @@ __kernel void q4_hc_down_i8(__global const uchar* restrict w, __global const ush
   __global const uchar* tile = w + (size_t)get_group_id(0) * HCN * 16 + (size_t)g0 * 512;
   __global const half* restrict sc = (__global const half*)(w + (size_t)HCN * DN_N);
   float acc[DN_MR];
+#if DN_DPAS
+#define DN_R0 (DN_MR < 8 ? DN_MR : 8)   /* the rows of the first operand; the second holds rows 8.. */
+  float8 av = (float8)(0.0f);   // row r in element r (rows past DN_MR stay 0)
+#if DN_MR > 8
+  float8 av1 = (float8)(0.0f);   // row 8 + r in element r
+#endif
+  for (uint g = g0; g < g0 + DN_G; ++g, tile += 512) {
+    // B: the group's 32 k of column `lane` (two block reads of 16 k), int8 -> bf16 exactly (|q| <= 128 has 8 bits)
+    const ushort16 b0 =
+        convert_ushort16(as_uint16(convert_float16(as_char16(intel_sub_group_block_read_uc16(tile)))) >> 16);
+    const ushort16 b1 =
+        convert_ushort16(as_uint16(convert_float16(as_char16(intel_sub_group_block_read_uc16(tile + 256)))) >> 16);
+    const float sv = vload_half((size_t)g * DN_N + n, sc);
+    // A: the rows' 16 k a lane each (lane = k)
+    short8 a0 = (short8)(0), a1 = (short8)(0);
+    __attribute__((opencl_unroll_hint))
+    for (uint m = 0; m < DN_R0; ++m) {
+      ((short*)&a0)[m] = as_short(intel_sub_group_block_read_us(x + (size_t)m * HCN + g * 32));
+      ((short*)&a1)[m] = as_short(intel_sub_group_block_read_us(x + (size_t)m * HCN + g * 32 + 16));
+    }
+    float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, as_int8(b0), (float8)(0.0f));
+    t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, as_int8(b1), t);
+    av = fma(t, (float8)(sv), av);
+#if DN_MR > 8
+    short8 c0 = (short8)(0), c1 = (short8)(0);
+    __attribute__((opencl_unroll_hint))
+    for (uint m = 8; m < DN_MR; ++m) {
+      ((short*)&c0)[m - 8] = as_short(intel_sub_group_block_read_us(x + (size_t)m * HCN + g * 32));
+      ((short*)&c1)[m - 8] = as_short(intel_sub_group_block_read_us(x + (size_t)m * HCN + g * 32 + 16));
+    }
+    float8 t1 = intel_sub_group_bf16_bf16_matrix_mad_k16(c0, as_int8(b0), (float8)(0.0f));
+    t1 = intel_sub_group_bf16_bf16_matrix_mad_k16(c1, as_int8(b1), t1);
+    av1 = fma(t1, (float8)(sv), av1);
+#endif
+  }
+  {
+    float avs[16];
+    vstore8(av, 0, avs);
+#if DN_MR > 8
+    vstore8(av1, 1, avs);
+#endif
+    for (uint m = 0; m < DN_MR; ++m) acc[m] = avs[m];
+  }
+#undef DN_R0
+#else
   for (uint m = 0; m < DN_MR; ++m) acc[m] = 0.0f;
   for (uint g = g0; g < g0 + DN_G; ++g, tile += 512) {
     const float16 w0 = convert_float16(as_char16(intel_sub_group_block_read_uc16(tile)));
@@ -949,6 +1008,7 @@ __kernel void q4_hc_down_i8(__global const uchar* restrict w, __global const ush
       acc[m] = fma(t, sv, acc[m]);
     }
   }
+#endif
   for (uint m = 0; m < DN_MR; ++m) red[q][m][lane] = acc[m];
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint stride = DN_KS / 2; stride > 0; stride >>= 1) {

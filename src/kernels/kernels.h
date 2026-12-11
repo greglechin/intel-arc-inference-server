@@ -177,6 +177,10 @@ struct SmallMTuning {
   // wg's K-slice sub-groups a work-group (gemm_sm.cl WG_KSL; 8 the default, any other in the name: _wg<n>).
   unsigned char wg_ksl = 8;
   bool ordered = false;   // _ko[<n>]: SPLITK 2 at wg_ksl K sub-groups
+  // ordered and the 2D read up to this M alone (0: at every M); past it the grid form with the plain read. Both walk
+  // each column's k-groups in one chain, so the rows are bitwise either way (property R), but the work-group and grid
+  // then depend on M (gemm_sm_cols(M, t))
+  unsigned char ordered_to = 0;
 };
 inline constexpr SmallMTuning kSmallMTuning[] = {
     // Inkling's row-scale int8 projections. Its K=2304 does not divide the
@@ -267,8 +271,9 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     // of the same form, the head 256 GRF from 32 rows
     {2048, 9216, 2, 0, false, true, false, false, kSmAll, 0, kWideRc32, kWideRc32H},    // q||gate||k||v
     {2048, 248320, 1, 2, false, false, false, false, kSmAll, 32},                       // the int8 lm_head
-    {2048, 248320, 1, 3, false, false, false, false, kSmVerify8},   // the head's 2-bit candidate pass
-    {2048, 124160, 1, 3, false, false, false, false, kSmDraft7},    // its half on a `--parallel tp` card (the draft)
+    // the head's 2-bit candidate pass, magic dequant (a draft's 7 rows 331 -> 290 us, a tp half 163 -> 147)
+    {2048, 248320, 1, 3, false, true, false, false, kSmVerify8},
+    {2048, 124160, 1, 3, false, true, false, false, kSmDraft7},    // its half on a `--parallel tp` card (the draft)
     {2048, 512, 1, 2, false, false, false, false, kSmVerify8},      // and the exact rescore (the full head's knobs)
     // z-lab/Qwen3.8-27B-DFlash2's int8 linears at its block's M = 8 (the draft and projection lists,
     // runtime/dflash/dflash_capture.cc) (the full head is Qwen3.8's row above, built at 7). All in-work-group split-K: the int8 form has no grid split-K, and without it a column's
@@ -327,10 +332,17 @@ inline constexpr SmallMTuning kSmallMTuning[] = {
     {2048, 12288, 1, 0, false, true, false, true, kSmVerify16, 16},  // q4m GDN qkv||z (2D read: 35.4 -> 29.0 us at 8 rows)
     {4096, 2048, 8, 0, false, true, true, false, kSmVerify16},       // q4m GDN out_proj, QSA o_proj (S8)
     {2560, 248320, 1, 2, true, false, false, false, kSmVerify16},    // the int8 lm_head
+    // the int8 head's vocabulary half on a tp card (Flash-Next's, q4m's) at the verify lists' 2..8 and 16 rows: the
+    // one-card head's knobs (gemv_i8w_M16 on q4m's half took 1,569 us at 16 rows, 584 at 8)
+    {2560, 124160, 1, 2, true, false, false, false, kSmVerify16},
+    {2048, 124160, 1, 2, false, false, false, false, kSmVerify16},
     // its tp card's halves in the 16-row list alone (the card's narrow verify rows stay gemv): the one-card rows' knobs,
     // 256 GRF on both (bitwise: qkv||z 38.5 -> 35.5 us at 8 rows, 57.2 -> 37.9 at 16; q||gate||k||v 18.4 -> 17.9,
-    // 28.4 -> 18.9)
-    {2560, 8192, 1, 0, false, true, true, false, kSmWide16},         // GDN qkv||z, the card's heads
+    // 28.4 -> 18.9); qkv||z at 5..8 rows the ordered split over 8 K sub-groups and the 2D read at 128 GRF, 16 rows
+    // as before (probe_gemv --sm, card 1, byte-identical main's: 35.5 / 35.3 / 35.7 / 35.7 -> 21.3 / 21.4 / 21.5 /
+    // 21.6 us at 5 / 6 / 7 / 8 rows, 256 GRF 23.1-23.4, without the 2D read 21.1-27.1; at 16 the 2D read 37.5 -> 41.9,
+    // the ordered split 42.8)
+    {2560, 8192, 1, 0, false, true, false, true, kSmWide16, 16, kWideNone, kWideNone, 8, true, 8},   // GDN qkv||z
     {2560, 6656, 2, 0, false, true, true, false, kSmWide16},         // QSA q||gate||k||v, the card's heads
     {3072, 2560, 4, 0, true, true, false, false, kSmWide16},         // GDN out_proj, QSA o_proj (bound as its _tp build)
     // q4m's card (Qwen4-35B-A3B under tp), its 16-row list and its drafter's 8-row lists: the 2D read and the
@@ -389,6 +401,14 @@ inline constexpr unsigned gemm_sm_out_s(const SmallMTuning& t) { return t.wg ? 1
 inline constexpr unsigned gemm_sm_wg_size(const SmallMTuning& t) { return t.wg || t.ordered ? 32u * t.wg_ksl : 64; }
 inline constexpr unsigned gemm_sm_cols(const SmallMTuning& t) { return t.wg || t.ordered ? 32 : 64; }
 inline constexpr unsigned gemm_sm_grid_y(const SmallMTuning& t) { return t.wg ? 1 : t.S; }
+// whether the row runs the ordered split / the 2D read at M (ordered_to)
+inline constexpr bool gemm_sm_ordered(unsigned M, const SmallMTuning& t) {
+  return t.ordered && (!t.ordered_to || M <= t.ordered_to);
+}
+inline constexpr bool gemm_sm_blk2d(unsigned M, const SmallMTuning& t) {
+  return t.blk2d && (!t.ordered_to || M <= t.ordered_to);
+}
+inline constexpr unsigned gemm_sm_cols(unsigned M, const SmallMTuning& t) { return t.wg || gemm_sm_ordered(M, t) ? 32 : 64; }
 inline constexpr bool small_m_table_ok() {
   for (const SmallMTuning& t : kSmallMTuning) {
     // wg writes one slice: only where gemv's S is 1, Qwen3.8's gate||up (the SiLU has an _S1 build) or a
@@ -401,6 +421,7 @@ inline constexpr bool small_m_table_ok() {
     if (t.K % 64 != 0 || (t.K / 64) % t.S != 0 || (t.wg && (t.K / 64) % t.wg_ksl != 0)) return false;
     if (t.wg_ksl != 8 && (!(t.wg || t.ordered) || t.wg_ksl == 0 || 32u * t.wg_ksl > 1024)) return false;
     if (t.ordered && (t.wg || t.layout > 1 || (t.K / 64 / t.S) % t.wg_ksl != 0)) return false;
+    if (t.ordered_to && (!t.ordered || t.S != 1)) return false;   // the grid form past it: S 1, the same grid y
     if (t.N % gemm_sm_cols(t) != 0) return false;
     if ((t.wide_32 || t.wide_64) && t.layout > 1) return false;   // gemm_sm_wide is int4 layouts 0 / 1
   }
@@ -424,10 +445,11 @@ inline std::string gemm_sm_variant(unsigned M, const SmallMTuning& t) {
             : a == kWideRc32U ? "_rc32_u2_sb_pf1_g256"
             : a == kWideRc32H ? "_rc32_ah_u2_sb_pf1"
                               : "_sw_pf2");
-  const std::string knobs = std::string(t.wg ? "_wg" : "") + (t.ordered ? "_ko" : "") +
-                            ((t.wg || t.ordered) && t.wg_ksl != 8 ? std::to_string(t.wg_ksl) : "") +
+  const bool ko = gemm_sm_ordered(M, t);
+  const std::string knobs = std::string(t.wg ? "_wg" : "") + (ko ? "_ko" : "") +
+                            ((t.wg || ko) && t.wg_ksl != 8 ? std::to_string(t.wg_ksl) : "") +
                             (t.magic ? "_mg" : "") + (t.grf256 || (t.g256_from && M >= t.g256_from) ? "_g256" : "") +
-                            (t.blk2d ? "_b2d" : "");
+                            (gemm_sm_blk2d(M, t) ? "_b2d" : "");
   if (t.layout == 2) return "gemm_sm_i8w" + mk + knobs;
   return "gemm_sm" + mk + "_S" + std::to_string(gemm_sm_out_s(t)) + "_L" + std::to_string(t.layout) + knobs;
 }
@@ -463,7 +485,8 @@ inline constexpr const char* gemm_sm_entry(unsigned M, const SmallMTuning& t) {
 }
 inline constexpr unsigned gemm_sm_wg_size(unsigned M, const SmallMTuning& t) {
   const unsigned char a = gemm_sm_wide_arm(M, t);
-  return gemm_sm_wg_size(t) * (a == kWideRc32 || a == kWideRc32U || a == kWideRc32H ? M / 32 : 1);
+  return (t.wg || gemm_sm_ordered(M, t) ? 32u * t.wg_ksl : 64) *
+         (a == kWideRc32 || a == kWideRc32U || a == kWideRc32H ? M / 32 : 1);
 }
 // The int4 / int8 linear a capture binds at M rows of kind `k` - the one naming rule the captures and
 // the names tests share.

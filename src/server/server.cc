@@ -503,8 +503,7 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
     });
   });
   if (has_images && !opts_.vision)
-    throw BadRequest("image parts are refused: this server loads no vision tower (start b70-serve with --vision on; "
-                     "Kolibri-1 has none)");
+    throw BadRequest("image parts are refused: this server loads no vision tower (start b70-serve with --vision on)");
   try {
     if (!r.chat) {
       prompt = r.prompt;
@@ -523,6 +522,7 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
                                 ? kwargs.at("enable_thinking").get<bool>()
                                 : r.enable_thinking;
       prompt = deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, r.messages), r.tools, thinking, kwargs);
+      prompt += inkling_prompt_end(opts_.chat_format, kwargs, thinking);
     } else {
       // vLLM turns a top-level reasoning_effort "none" into enable_thinking false, unless the request's kwargs name it
       const bool none = r.reasoning_effort == "none" && !r.template_kwargs.contains("enable_thinking");
@@ -823,7 +823,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   }
   std::vector<uint32_t> burst;
   size_t burst_at = 0;
-  double t_decode = 0;   // when the first engine call returned: AdaptiveK's settle window starts there
+  double t_decode = 0;   // when the first engine call returned
   PromptLookup& matcher = impl_->lookup;
   const auto next_lookup = [&]() -> uint32_t {
     if (burst_at == burst.size()) {
@@ -865,7 +865,7 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       const uint32_t k = step_k ? step_k->begin(pos) : policy ? policy->next(pos) : deps_.engine.mtp_k();
       uint32_t proposed = 0;
       burst_head_indexed = false;
-      // inside MTP, the head's round this iteration at the measured costs: a lookup verify must beat it
+      // inside MTP, the head's round this iteration at the round costs: a lookup verify must beat it
       HeadRound head;
       if (mtp_lookup) {
         head.k = k;
@@ -941,17 +941,11 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       guard_step(step_k->verified(), uint32_t(burst.size() - 1));
     } else if (burst_at == burst.size()) {
       const uint32_t k = policy ? policy->next(deps_.engine.pos()) : deps_.engine.mtp_k();
-      const double t0 = steady_seconds();
       burst = deps_.engine.step_many(sampling, k);
       burst_at = 0;
       if (burst.empty()) throw std::runtime_error("EngineIface::step_many returned no ids");
-      // The iteration's seconds, so the policy learns this request's own cost of K - not in the decode's first
-      // kSettleSeconds, while the engine may still be refilling its expert cache over the host link after the prefill.
-      constexpr double kSettleSeconds = 0.3;
-      const double t1 = steady_seconds();
-      const bool settled = opts_.mtp_adaptive.measure && t_decode > 0 && t0 - t_decode > kSettleSeconds;
       const uint32_t made = deps_.engine.drafted(k);
-      if (policy) policy->observe(made, std::min<uint32_t>(made, uint32_t(burst.size() - 1)), settled ? t1 - t0 : 0);
+      if (policy) policy->observe(made, std::min<uint32_t>(made, uint32_t(burst.size() - 1)));
       guard_step(made, uint32_t(burst.size() - 1));
     }
     return burst[burst_at++];

@@ -18,7 +18,7 @@
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // kVerifyRows
 
 // Qwen3.8-Flash-Next's host-RAM experts (the tier's pinned mirrors) computed on the CPU instead of read
-// by the card over PCIe, for the decode step and the verify (M = 1..kVerifyRows rows), one card, `pp` or `tp`, and the
+// by the card over PCIe, for the decode step and the verify (M = 1..kVerifyRows rows), one card or `tp`, and the
 // 16-row verify list (M = kWideRows).
 //
 // **Under tp** (the model at the tp placement: each card holds its half of every expert, inter 320) each card hands off
@@ -42,8 +42,8 @@
 // the rest), and the CPU-route lists run at M where an expert on the CPU plus a hand-off costs less than one over the link
 // (2026-11-25: a rule on misses a layer turned 1 row off, and forcing it on measured +7.9 % decode). While decoding,
 // the observed CPU time an expert (an EWMA; the CPU is shared) re-splits the misses between steps, the row counts that
-// hand off staying the startup measurement's (2026-12-03: a drift that turned one row off cost pp's plain step 15.2 ->
-// 22.2 ms); a change prints one line. b70-decode / b70-serve --host-experts: auto (the default) = Mode::Adaptive, cpu = Mode::All (every
+// hand off staying the startup measurement's (2026-12-03: a drift that turned one row off cost a two-card plain step
+// 15.2 -> 22.2 ms); a change prints one line. b70-decode / b70-serve --host-experts: auto (the default) = Mode::Adaptive, cpu = Mode::All (every
 // host expert on the CPU at every M; also qwen4exp_tier_test's `cpu`), gpu = none of this (the PCIe reads).
 namespace runtime::qwen4exp {
 

@@ -8,16 +8,24 @@
 // form (_Z) against pf_res_fold _Z + pf_norm_finish, and pf_mtp_front against the five launches it replaces -
 // pf_embed_gather, then pf_res_fold SP0 + pf_norm_finish at X_STRIDE 2K over the embedding rows and over the hidden
 // rows (into x's two halves) - every byte of x, and of the residual for _Z.
+//
+// At 5120 also pf_res_norm_quant (NORM_QUANT, the int8 prompt pass's post-attention norm) against pf_res_norm then
+// pf_quant_had over its rows: every byte of the residual, the int8 words and the row scales, S_PREV 0 and 1, M = 4096
+// and 37; and pf_norm_finish_quant (the tp unit's form, over pf_res_fold's sums) against pf_norm_finish then
+// pf_quant_had. `--time` after the hidden size times the pairs against the fused launches at 4096 rows.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 #include "check.h"
 #include "kernels/kernels.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "pf_harness.h"
+#include "runtime/prefill/int8_signs.h"
 
 namespace {
 using pf_harness::Dev;
@@ -176,10 +184,177 @@ void check_front(Dev& d, uint32_t M) {
 }
 }  // namespace
 
+// pf_res_norm + pf_quant_had (the walk before) against pf_res_norm_quant: the residual, xq and xs.
+struct QOut {
+  std::vector<uint16_t> resid;
+  std::vector<int8_t> xq;
+  std::vector<float> xs;
+};
+// us a repetition of `rec` over 50 repetitions in one list, the mean of two timed runs after a warm one.
+double time_us(Dev& d, const std::function<void(l0::CmdList&)>& rec) {
+  l0::CmdList list = l0::CmdList::regular(d.ctx);
+  for (int i = 0; i < 50; ++i) rec(list);
+  list.close();
+  double t = 0;
+  for (int r = 0; r < 3; ++r) {
+    const auto t0 = std::chrono::steady_clock::now();
+    d.q.execute(list, &d.fence);
+    d.fence.wait();
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 50;
+    if (r > 0) t += us / 2;
+  }
+  return t;
+}
+void check_quant(Dev& d, uint32_t M, uint32_t SP, bool timing) {
+  const std::vector<float> partials = random_f32(size_t(M) * kK, 31 + M + SP, 0.0f, 0.5f);
+  const std::vector<uint16_t> resid = random_bf16(size_t(M) * kK, 43 + M + SP, -4.0f, 4.0f);
+  const std::vector<float> w = random_f32(kK, 7, 1.0f, 0.2f);
+  const std::vector<float> sg = runtime::prefill::int8_signs(kK);
+  l0::Mem pb = upload(d.ctx, d.imm, partials), wb = upload(d.ctx, d.imm, w), sgb = upload(d.ctx, d.imm, sg);
+  l0::Mem rb0 = upload(d.ctx, d.imm, resid), rb1 = upload(d.ctx, d.imm, resid);
+  l0::Mem xb(d.ctx, l0::MemKind::Device, size_t(M) * kK * 2);
+  l0::Mem q0(d.ctx, l0::MemKind::Device, size_t(M) * kK), q1(d.ctx, l0::MemKind::Device, size_t(M) * kK);
+  l0::Mem s0(d.ctx, l0::MemKind::Device, size_t(M) * 4), s1(d.ctx, l0::MemKind::Device, size_t(M) * 4);
+  l0::Module nm(d.ctx, kernels::path(kernels::pf_res_norm_variant(kK, SP, kG)));
+  l0::Module qm(d.ctx, kernels::path(kernels::pf_quant_had_variant(kK)));
+  l0::Module fm(d.ctx, kernels::path(kernels::pf_res_norm_quant_variant(kK, SP, kG)));
+  l0::Kernel norm = nm.kernel("pf_res_norm"), quant = qm.kernel("pf_quant_had"), fused = fm.kernel("pf_res_norm_quant");
+  const uint32_t lanes = 16 * (kK / 1024);
+  norm.group_size(256);
+  quant.group_size(lanes);
+  fused.group_size(lanes);
+  norm.arg_ptr(0, pb.ptr());
+  norm.arg_ptr(1, rb0.ptr());
+  norm.arg_ptr(2, wb.ptr());
+  norm.arg_ptr(3, xb.ptr());
+  norm.arg<uint32_t>(4, M);
+  quant.arg_ptr(0, xb.ptr());
+  quant.arg_ptr(1, sgb.ptr());
+  quant.arg_ptr(2, q0.ptr());
+  quant.arg_ptr(3, s0.ptr());
+  quant.arg<uint32_t>(4, kK);
+  fused.arg_ptr(0, pb.ptr());
+  fused.arg_ptr(1, rb1.ptr());
+  fused.arg_ptr(2, wb.ptr());
+  fused.arg_ptr(3, sgb.ptr());
+  fused.arg_ptr(4, q1.ptr());
+  fused.arg_ptr(5, s1.ptr());
+  fused.arg<uint32_t>(6, M);
+  d.run2(norm, 1, M, quant, M, 1);
+  d.run(fused, 1, M);
+  QOut a, b;
+  for (QOut* o : {&a, &b}) {
+    o->resid.resize(size_t(M) * kK);
+    o->xq.resize(size_t(M) * kK);
+    o->xs.resize(M);
+  }
+  download(d.imm, a.resid, rb0);
+  download(d.imm, b.resid, rb1);
+  download(d.imm, a.xq, q0);
+  download(d.imm, b.xq, q1);
+  download(d.imm, a.xs, s0);
+  download(d.imm, b.xs, s1);
+  size_t dr = 0, dq = 0, ds = 0;
+  for (size_t i = 0; i < a.resid.size(); ++i) dr += a.resid[i] != b.resid[i];
+  for (size_t i = 0; i < a.xq.size(); ++i) dq += a.xq[i] != b.xq[i];
+  for (uint32_t i = 0; i < M; ++i) ds += std::memcmp(&a.xs[i], &b.xs[i], 4) != 0;
+  std::printf("pf_res_norm_quant K%u SP%u M=%u: resid %zu, int8 %zu of %zu, scales %zu of %u differ "
+              "(fused vs pf_res_norm + pf_quant_had)\n", kK, SP, M, dr, dq, a.xq.size(), ds, M);
+  CHECK_EQ(dr, size_t{0});
+  CHECK_EQ(dq, size_t{0});
+  CHECK_EQ(ds, size_t{0});
+  if (timing) {
+    const double ta = time_us(d, [&](l0::CmdList& l) { l.launch(norm, 1, M); l.launch(quant, M, 1); });
+    const double tb = time_us(d, [&](l0::CmdList& l) { l.launch(fused, 1, M); });
+    const double ta2 = time_us(d, [&](l0::CmdList& l) { l.launch(norm, 1, M); l.launch(quant, M, 1); });
+    const double tb2 = time_us(d, [&](l0::CmdList& l) { l.launch(fused, 1, M); });
+    std::printf("  time SP%u M=%u: norm + quant %.1f / %.1f us, fused %.1f / %.1f us\n", SP, M, ta, ta2, tb, tb2);
+  }
+}
+
+// pf_res_fold (the norm sums) then pf_norm_finish + pf_quant_had (the tp unit's walk before) against
+// pf_res_fold then pf_norm_finish_quant: the int8 words and the row scales.
+void check_finish_quant(Dev& d, uint32_t M, bool timing) {
+  const std::vector<float> partials = random_f32(size_t(M) * kK, 51 + M, 0.0f, 0.5f);
+  const std::vector<uint16_t> resid = random_bf16(size_t(M) * kK, 53 + M, -4.0f, 4.0f);
+  const std::vector<float> w = random_f32(kK, 9, 1.0f, 0.2f);
+  const std::vector<float> sg = runtime::prefill::int8_signs(kK);
+  l0::Mem pb = upload(d.ctx, d.imm, partials), wb = upload(d.ctx, d.imm, w), sgb = upload(d.ctx, d.imm, sg);
+  l0::Mem rb = upload(d.ctx, d.imm, resid);
+  l0::Mem sb(d.ctx, l0::MemKind::Device, size_t(kG) * M * 4), xb(d.ctx, l0::MemKind::Device, size_t(M) * kK * 2);
+  l0::Mem q0(d.ctx, l0::MemKind::Device, size_t(M) * kK), q1(d.ctx, l0::MemKind::Device, size_t(M) * kK);
+  l0::Mem s0(d.ctx, l0::MemKind::Device, size_t(M) * 4), s1(d.ctx, l0::MemKind::Device, size_t(M) * 4);
+  l0::Module fm(d.ctx, kernels::path(kernels::pf_res_fold_variant(kK, 1, kG)));
+  l0::Module nm(d.ctx, kernels::path(kernels::pf_norm_finish_variant(kK, kG, kG)));
+  l0::Module qm(d.ctx, kernels::path(kernels::pf_quant_had_variant(kK)));
+  l0::Module um(d.ctx, kernels::path(kernels::pf_norm_finish_quant_variant(kK, kG)));
+  l0::Kernel fold = fm.kernel("pf_res_fold"), fin = nm.kernel("pf_norm_finish"), quant = qm.kernel("pf_quant_had"),
+             fused = um.kernel("pf_norm_finish_quant");
+  const uint32_t lanes = 16 * (kK / 1024);
+  fold.group_size(256);
+  fin.group_size(256);
+  quant.group_size(lanes);
+  fused.group_size(lanes);
+  fold.arg_ptr(0, pb.ptr());
+  fold.arg_ptr(1, rb.ptr());
+  fold.arg_ptr(2, sb.ptr());
+  fold.arg<uint32_t>(3, M);
+  d.run(fold, kG, M);   // the residual and the sums both forms read
+  fin.arg_ptr(0, sb.ptr());
+  fin.arg_ptr(1, rb.ptr());
+  fin.arg_ptr(2, wb.ptr());
+  fin.arg_ptr(3, xb.ptr());
+  fin.arg<uint32_t>(4, M);
+  quant.arg_ptr(0, xb.ptr());
+  quant.arg_ptr(1, sgb.ptr());
+  quant.arg_ptr(2, q0.ptr());
+  quant.arg_ptr(3, s0.ptr());
+  quant.arg<uint32_t>(4, kK);
+  fused.arg_ptr(0, sb.ptr());
+  fused.arg_ptr(1, rb.ptr());
+  fused.arg_ptr(2, wb.ptr());
+  fused.arg_ptr(3, sgb.ptr());
+  fused.arg_ptr(4, q1.ptr());
+  fused.arg_ptr(5, s1.ptr());
+  fused.arg<uint32_t>(6, M);
+  d.run2(fin, kG, M, quant, M, 1);
+  d.run(fused, 1, M);
+  QOut a, b;
+  for (QOut* o : {&a, &b}) {
+    o->xq.resize(size_t(M) * kK);
+    o->xs.resize(M);
+  }
+  download(d.imm, a.xq, q0);
+  download(d.imm, b.xq, q1);
+  download(d.imm, a.xs, s0);
+  download(d.imm, b.xs, s1);
+  size_t dq = 0, ds = 0;
+  for (size_t i = 0; i < a.xq.size(); ++i) dq += a.xq[i] != b.xq[i];
+  for (uint32_t i = 0; i < M; ++i) ds += std::memcmp(&a.xs[i], &b.xs[i], 4) != 0;
+  std::printf("pf_norm_finish_quant K%u M=%u: int8 %zu of %zu, scales %zu of %u differ "
+              "(fused vs pf_norm_finish + pf_quant_had)\n", kK, M, dq, a.xq.size(), ds, M);
+  CHECK_EQ(dq, size_t{0});
+  CHECK_EQ(ds, size_t{0});
+  if (timing) {
+    const double ta = time_us(d, [&](l0::CmdList& l) { l.launch(fin, kG, M); l.launch(quant, M, 1); });
+    const double tb = time_us(d, [&](l0::CmdList& l) { l.launch(fused, 1, M); });
+    const double ta2 = time_us(d, [&](l0::CmdList& l) { l.launch(fin, kG, M); l.launch(quant, M, 1); });
+    const double tb2 = time_us(d, [&](l0::CmdList& l) { l.launch(fused, 1, M); });
+    std::printf("  time finish M=%u: finish + quant %.1f / %.1f us, fused %.1f / %.1f us\n", M, ta, ta2, tb, tb2);
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc > 1) kK = uint32_t(std::atoi(argv[1]));
   const bool mtp = argc > 2 && std::strcmp(argv[2], "mtp") == 0;
+  const bool timing = argc > 2 && std::strcmp(argv[2], "--time") == 0;
   Dev d;
+  if (kK == 5120)
+    for (uint32_t SP : {0u, 1u})
+      for (uint32_t M : {4096u, 37u}) check_quant(d, M, SP, timing && M == 4096);
+  if (kK == 5120)
+    for (uint32_t M : {4096u, 37u}) check_finish_quant(d, M, timing && M == 4096);
+  if (timing) return 0;
   for (uint32_t SP : {0u, 1u})
     for (uint32_t M : {2048u, 37u}) check_case(d, M, SP);
   if (mtp)

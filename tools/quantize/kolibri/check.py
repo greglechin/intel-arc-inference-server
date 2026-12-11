@@ -19,7 +19,11 @@ assert_quant_invariants), plus what is fixed for Kolibri:
                        k // 64 - no activation-order permutation
   bf16 tensors         router `mlp.gate.weight`, `moe.router.expert_bias`, every
                        norm, `embed_tokens`, `lm_head` (no lm_head.qweight), attention with --attn
-                       bf16: BF16 `.weight`, and BITWISE the bf16 source's tensor
+                       bf16, Bienenelfe 1.1's dense MLPs (`mlp.{gate,up,down}_proj` of its
+                       mlp_only_layers): BF16 `.weight`, and BITWISE the bf16 source's tensor
+  config.json          model_type kolibri1 or kolibri1_1; with --source, every key of the source's
+                       config (but quantisation, dtype and code location) unchanged - for 1.1 the
+                       sparse attention's index_*, kv_source_layers and mlp_only_*
   names                exactly kolibri_ref.expected_names (a .weight may be replaced by
                        .qweight/.scales/.qzeros[/.g_idx]); nothing else
   dequant sanity       --sample int4 linears dequantised by dequant.py's rule ((q - 8) * scale)
@@ -100,8 +104,13 @@ def check(export: str, source: str, attn: str | None, sample: int) -> tuple[list
     errs, info = [], {}
     cfg = C.read_json(os.path.join(export, "config.json"))
     qc = parse_quant_config(cfg, errs)
-    if cfg.get("model_type") != "kolibri1":
+    if cfg.get("model_type") not in C.VARIANTS:
         errs.append(f"model_type {cfg.get('model_type')!r}")
+    if source:
+        scfg = C.read_json(os.path.join(source, "config.json"))
+        for k, v in sorted(scfg.items()):
+            if k not in C.CONFIG_KEEP_OUT and cfg.get(k) != v:
+                errs.append(f"config.json {k}: {cfg.get(k)!r}, the source has {v!r}")
     c = ref.KConfig.from_dict({k: v for k, v in cfg.items() if k != "quantization_config"})
     hdr = headers(export)
     recipe_path = os.path.join(export, "kolibri_recipe.json")

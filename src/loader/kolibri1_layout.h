@@ -25,12 +25,11 @@
 //                  quantises the shared expert): 1,392,640 + 696,320 = 2,088,960 B
 //   total        825,019,392 B (int4 attention), 875,072,512 B (bf16 attention)
 //
-// Top level: embed bf16 [vocab][hidden] 655,360,000 B (device 0, gathered); lm_head bf16 tiled
-// 655,360,000 B or int8 + fp32 row scales 328,192,000 B, and the final norm fp32 [hidden]
-// (the last device); the RoPE table fp32 [max_len][2][64] on every device holding a sliding
-// layer (Kolibri1Desc::rope_table_bytes - the one term that scales with max_len).
-// The real model, int4 attention, int8 head, split 25: device 0 21,280,844,800 B, device 1
-// 20,953,687,040 B (derived; kolibri1_repack_test pins it).
+// Top level: embed bf16 [vocab][hidden] 655,360,000 B (gathered); lm_head bf16 tiled
+// 655,360,000 B or int8 + fp32 row scales 328,192,000 B, and the final norm fp32 [hidden]; the RoPE
+// table fp32 [max_len][2][64] when the model holds a sliding layer (Kolibri1Desc::rope_table_bytes -
+// the one term that scales with max_len).
+// The real model, int4 attention, int8 head: 42,234,531,840 B (derived; kolibri1_repack_test pins it).
 namespace loader {
 
 inline constexpr uint32_t kKolTileU32 = kInt4TileU32;   // layout 1: 128 nibble + 8 scale u32 per tile
@@ -83,18 +82,14 @@ inline size_t kol_lm_head_bytes(const model::Kolibri1Desc& d, bool int8) {
 }
 inline size_t kol_final_norm_bytes(const model::Kolibri1Desc& d) { return size_t(d.hidden) * 4; }
 
-// A device's weights under a placement (the RoPE table excluded): its layers, the embedding on
-// device 0, the final norm and lm_head on the last device.
-inline size_t kol_device_weight_bytes(const model::Kolibri1Desc& d, const model::KolPlacement& p,
-                                      uint32_t dev, bool int8_head) {
-  size_t b = size_t(p.count(dev)) * kol_layer_bytes(d).total();
-  if (dev == 0) b += kol_embed_bytes(d);
-  if (dev + 1 == p.devices) b += kol_final_norm_bytes(d) + kol_lm_head_bytes(d, int8_head);
-  return b;
+// The weights on the card (the RoPE table excluded): every layer, the embedding, the final norm and lm_head.
+inline size_t kol_weight_bytes(const model::Kolibri1Desc& d, bool int8_head) {
+  return size_t(d.layers) * kol_layer_bytes(d).total() + kol_embed_bytes(d) + kol_final_norm_bytes(d) +
+         kol_lm_head_bytes(d, int8_head);
 }
-// Whether device `dev` holds a sliding layer (and so a RoPE table).
-inline bool kol_device_has_sliding(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev) {
-  for (uint32_t l = p.first(dev); l < p.end(dev); ++l)
+// Whether the model has a sliding layer (and so the card a RoPE table).
+inline bool kol_has_sliding(const model::Kolibri1Desc& d) {
+  for (uint32_t l = 0; l < d.layers; ++l)
     if (d.is_sliding(l)) return true;
   return false;
 }

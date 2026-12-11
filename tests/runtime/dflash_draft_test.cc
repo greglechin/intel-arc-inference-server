@@ -267,9 +267,10 @@ int compare_draft(Env& e, const runtime::dflash::DFlashBuffers& b, const dfref::
               "recorded)\n", what, p, K, double(T), m.hc, m.sc, m.sets_bad ? "DIFF" : "=", m.walk_bad ? "DIFF" : "=",
               m.near ? " (a near tie)" : "");
   // The twin follows the DPAS attention part's order but cannot be bitwise (its in-step rounding is the hardware's):
-  // the cosines gate, the top-16 sets and the walk are recorded.
+  // the cosines gate, the top-16 sets and the walk are recorded. The rows' bar is the order's spread: at 64 keys a
+  // context block the bf16 drafter's rows sit at 0.9999874 (128 keys: 0.9999978), the f32 judge unchanged.
   int bad = 0;
-  bad += m.hc < 0.99999;
+  bad += m.hc < 0.99998;
   bad += m.sc < 0.99999;
   bad += o.k != K || o.anchor != anchor || o.pos != p;
   return bad;

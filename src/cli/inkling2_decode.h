@@ -58,16 +58,12 @@ inline uint32_t served_max_len(const model::Inkling2Desc& d, const loader::Inkli
 
 // --max-num-seqs N (Inkling's limits, before the device): one card up to kMaxSeqs requests (each beyond the first
 // costs ~0.7 GB of window rings, and a step carries 8 rows), `replica` 2..2 kMaxSeqs (a pool a card; 2 is one
-// request a card), `tp` up to kMaxTpSeqs on one pool over both cards (kDraftSeqs with the drafter), `pp` one. Several
+// request a card), `tp` up to kMaxTpSeqs on one pool over both cards (kDraftSeqs with the drafter). Several
 // requests draft with the DFlash 2 drafter (or none): DSpark (`--spec mtp`) keeps one request.
 inline void check_seqs(const std::string& parallel, uint32_t seqs, const std::string& spec) {
   namespace ri = runtime::inkling2;
   const std::string n = "--max-num-seqs " + std::to_string(seqs) + ": ";
   if (seqs <= 1) return;
-  if (parallel == "pp")
-    throw std::runtime_error(n + "--parallel pp serves one request at a time (the walk split over the cards, for the "
-                             "longest context); several requests run on --parallel replica (a KV pool a card) or tp "
-                             "(one KV pool over both cards)");
   if (parallel == "tp" && seqs > ri::kMaxTpSeqs)
     throw std::runtime_error(n + "--parallel tp serves at most " + std::to_string(ri::kMaxTpSeqs) + " requests at once");
   if (parallel == "tp" && spec == "dflash" && seqs > ri::kDraftSeqs)
@@ -142,8 +138,8 @@ inline runtime::PoolShape served_tp_pool(const model::Inkling2Desc& d, const loa
                            tower_note(vision_bytes));
 }
 
-// pp / tp: both cards' plans under `--parallel pp` / `--parallel tp`.
-inline int plan(const std::string& path, MaxLenArg length, const std::string& spec, bool kv8, bool pp, bool tp = false) {
+// tp: both cards' plans under `--parallel tp`.
+inline int plan(const std::string& path, MaxLenArg length, const std::string& spec, bool kv8, bool tp) {
   if (spec != "auto" && spec != "off" && spec != "mtp")
     throw std::runtime_error("Inkling --plan accepts --spec auto, mtp or off");
   const loader::Inkling2Checkpoint checkpoint(path);
@@ -163,19 +159,6 @@ inline int plan(const std::string& path, MaxLenArg length, const std::string& sp
     std::println("Inkling 2 Mini on two cards (tp: half of every visit's heads and experts a card), max_len {}, "
                  "drafter {} (split over both cards), KV cache {}, 96 all-reduces a token",
                  length.value, draft ? "on" : "off", kv8 ? "int8 (the full-attention visits)" : "bf16");
-    for (uint32_t i = 0; i < 2; ++i)
-      std::println("{}", runtime::format_memory(("card " + std::to_string(i) + ", 32 GB estimate").c_str(),
-                                                cards[i].memory(), capacity));
-    return 0;
-  }
-  if (pp) {
-    if (length.is_auto) length.value = runtime::inkling2::pp_max_len_that_fits(d, w, capacity, reserve, draft, 0, kv8);
-    const auto cards = runtime::inkling2::pp_sizes(d, w, std::max(length.value, 1u), draft, 0, kv8);
-    if (length.value == 0 || cards[0].memory().total() > capacity - reserve ||
-        cards[1].memory().total() > capacity - reserve)
-      throw std::runtime_error("Inkling does not fit two 32 GB cards at this --max-len. Use --max-len auto.");
-    std::println("Inkling 2 Mini on two cards, max_len {}, drafter {} (card 1), KV cache {}", length.value,
-                 draft ? "on" : "off", kv8 ? "int8 (the full-attention visits)" : "bf16");
     for (uint32_t i = 0; i < 2; ++i)
       std::println("{}", runtime::format_memory(("card " + std::to_string(i) + ", 32 GB estimate").c_str(),
                                                 cards[i].memory(), capacity));

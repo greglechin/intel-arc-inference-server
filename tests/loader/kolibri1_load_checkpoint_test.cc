@@ -1,8 +1,8 @@
-// load_kolibri1 on the card (GPU only; label `checkpoint;kolibri`), one device.
+// load_kolibri1 on the card (GPU only; label `checkpoint;kolibri`).
 //   kolibri1_load_checkpoint_test <snapshot> [int8|bf16] [layers]
 // Loads the checkpoint (a synthetic one from tools/oracle/kolibri_ref.py synth, or the real
 // one truncated to its first `layers` - development mode), prints the report, and asserts: zero
-// unconsumed tensors, the part's bytes equal to kol_device_weight_bytes (the planner's figure), the
+// unconsumed tensors, the part's bytes equal to kol_weight_bytes (the planner's figure), the
 // RoPE table's size, and device bytes read back against the mmapped source at the edges a wrong
 // stride breaks (the last expert's gate||up block, the router's padded rows, the bias tail).
 // Exit 77 (SKIP) when the snapshot is not on this machine.
@@ -42,18 +42,16 @@ int main(int argc, char** argv) {
   }
   const model::Kolibri1Desc pre = loader::kolibri1_checkpoint_desc(snap, layers);
   l0::Context ctx(0);
-  std::vector<l0::Context*> devs = {&ctx};
   const uint32_t max_len = 8192;
-  loader::KolLoadedModel m = loader::load_kolibri1(devs, snap, max_len, model::KolPlacement::one(pre),
+  loader::KolLoadedModel m = loader::load_kolibri1(ctx, snap, max_len,
                                                    int8 ? loader::LmHeadForm::Int8 : loader::LmHeadForm::Checkpoint,
                                                    layers);
   const model::Kolibri1Desc& d = m.desc;
   CHECK(d.layers == pre.layers && d.attn == pre.attn);
   CHECK_EQ(m.unconsumed, size_t(0));
-  CHECK_EQ(m.parts.size(), size_t(1));
-  const loader::KolDevicePart& P = m.parts[0];
+  const loader::KolDevicePart& P = m.part;
   CHECK_EQ(P.layers.size(), size_t(d.layers));
-  CHECK_EQ(P.bytes, loader::kol_device_weight_bytes(d, m.placement, 0, int8));
+  CHECK_EQ(P.bytes, loader::kol_weight_bytes(d, int8));
   CHECK_EQ(P.rope_bytes, d.rope_table_bytes(max_len));
   CHECK(P.embed && P.lm_head && P.final_norm && P.rope);
 

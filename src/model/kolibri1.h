@@ -49,23 +49,6 @@ struct KolLinear {
   std::vector<std::string> parts;   // layer-relative checkpoint prefixes, in column order
 };
 
-struct Kolibri1Desc;
-
-// Layers [0, split) on device 0, [split, layers) on device 1 (cut). One device:
-// devices == 1 and split == layers. `layers` is the descriptor's (the plan's two-field form
-// {devices, split} cannot say where device 1 ends, so the count travels with the split).
-struct KolPlacement {
-  uint32_t devices = 1, split = 0, layers = 0;
-  uint32_t first(uint32_t dev) const { return dev == 0 ? 0 : split; }
-  uint32_t end(uint32_t dev) const { return dev == 0 ? split : layers; }
-  uint32_t device_of(uint32_t layer) const { return devices > 1 && layer >= split ? 1 : 0; }
-  uint32_t count(uint32_t dev) const { return end(dev) - first(dev); }
-  static KolPlacement one(const Kolibri1Desc& d);
-  static KolPlacement two(const Kolibri1Desc& d, uint32_t split);
-};
-// Throws std::invalid_argument unless devices is 1 (split == layers) or 2 (1 <= split <=
-// layers - 1). Every user of a placement calls it.
-void validate(const KolPlacement& p, const Kolibri1Desc& d);
 
 struct Kolibri1Desc {
   std::string name, architecture, model_type;     // "kolibri-1", "Kolibri1ForCausalLM", "kolibri1"

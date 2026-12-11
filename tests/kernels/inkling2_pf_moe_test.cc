@@ -269,6 +269,27 @@ double median3(std::vector<double> v) {
   std::sort(v.begin(), v.end());
   return v[v.size() / 2];
 }
+// Warm-up replays, then the lists' rounds interleaved: each list's median round, ms a launch set.
+std::vector<double> time_lists(l0::Queue& queue, l0::Fence& fence, const std::vector<l0::CmdList*>& lists, uint32_t L) {
+  const auto replay = [&](l0::CmdList& l) {
+    const auto t0 = std::chrono::steady_clock::now();
+    queue.execute(l, &fence);
+    fence.wait();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3 / L;
+  };
+  for (int i = 0; i < 3; ++i)
+    for (auto* l : lists) replay(*l);
+  std::vector<std::vector<double>> rounds(lists.size());
+  for (int r = 0; r < 3; ++r) {
+    std::vector<double> sum(lists.size(), 0.0);
+    for (int i = 0; i < 5; ++i)
+      for (size_t j = 0; j < lists.size(); ++j) sum[j] += replay(*lists[j]);
+    for (size_t j = 0; j < lists.size(); ++j) rounds[j].push_back(sum[j] / 5);
+  }
+  std::vector<double> m;
+  for (auto& r : rounds) m.push_back(median3(r));
+  return m;
+}
 int bench(l0::Context& ctx) {
   constexpr uint32_t K = D::hidden, E = D::experts, L = 10;
   auto list = l0::CmdList::immediate(ctx);
@@ -314,26 +335,6 @@ int bench(l0::Context& ctx) {
       fp4.arg_ptr(2, wd.ptr());
       fp4.arg_ptr(3, nullptr);
       fp4.arg_ptr(4, out.ptr());
-      const auto replay = [&](l0::CmdList& l) {
-        const auto t0 = std::chrono::steady_clock::now();
-        queue.execute(l, &fence);
-        fence.wait();
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3 / L;
-      };
-      const auto time = [&](std::vector<l0::CmdList*> lists) {
-        for (int i = 0; i < 3; ++i)
-          for (auto* l : lists) replay(*l);
-        std::vector<std::vector<double>> rounds(lists.size());
-        for (int r = 0; r < 3; ++r) {
-          std::vector<double> sum(lists.size(), 0.0);
-          for (int i = 0; i < 5; ++i)
-            for (size_t j = 0; j < lists.size(); ++j) sum[j] += replay(*lists[j]);
-          for (size_t j = 0; j < lists.size(); ++j) rounds[j].push_back(sum[j] / 5);
-        }
-        std::vector<double> m;
-        for (auto& r : rounds) m.push_back(median3(r));
-        return m;
-      };
       auto a_full = l0::CmdList::regular(ctx), a_gemm = l0::CmdList::regular(ctx);
       for (uint32_t i = 0; i < L; ++i) {
         a_full.launch(gather, S);
@@ -369,11 +370,171 @@ int bench(l0::Context& ctx) {
         }
         b_full.close();
         b_gemm.close();
-        const auto m = time({&a_full, &b_full, &a_gemm, &b_gemm});
+        const auto m = time_lists(queue, fence, {&a_full, &b_full, &a_gemm, &b_gemm}, L);
         std::printf("bench N %u, %u rows an expert (%u-row chunk): NVFP4 gather + GEMM %.3f ms, %s quantiser + gather + "
                     "GEMM %.3f ms (%.3fx); GEMM alone %.3f / %.3f ms (%.3fx)\n",
                     N, per, C, m[0], g.name.c_str(), m[1], m[1] / m[0], m[2], m[3], m[3] / m[2]);
       }
+    }
+  }
+  return 0;
+}
+// --bench-i8: `tp`'s int8 gate||up of one NVFP4 layer, the gathered form (ink_quant_rot + pf_moe_gather_i8g +
+// pf_moe_w4a8 INK_S4 + ink_prefill_swiglu) against pf_moe_i8.cl's fused INK_S4 form (ink_quant_rot_g64 + pf_moe_i8_gu),
+// chunks of 512-8,192 rows on random top-8 routes (the sort's layout: an expert's rows in whole 32-row tiles, 256-row
+// items), interleaved pairs (time_lists). At 1,024 rows both forms' h against the double NVFP4 product and SwiGLU, on
+// every 8th live row: relative RMS.
+int bench_i8(l0::Context& ctx) {
+  constexpr uint32_t K = D::hidden, E = D::experts, L = 10, N = 1152, HN = N / 2;
+  auto list = l0::CmdList::immediate(ctx);
+  l0::Queue queue(ctx);
+  l0::Fence fence(queue);
+  std::mt19937 rng(7);
+  const auto w = random_nvfp4(N, E, rng);
+  auto wd = upload_to(ctx, list, w.data(), w.size() * 4);
+  l0::Mem sd(ctx, l0::MemKind::Device, s4_block(N) * E * 4);
+  make_s4(ctx, list, wd, sd, N, E, ink::kPrefillExpertS4Step);
+  const S4Gemm g = s4_gemms(N)[0];
+  S4Kernels k(ctx, g);
+  auto g64 = k.rot.kernel("ink_quant_rot_g64");
+  g64.group_size(16 * K / 256);
+  l0::Module mm(ctx, kernels::path(std::string(ink::kTpPrefillMoe)));
+  auto swiglu = mm.kernel("ink_prefill_swiglu");
+  swiglu.group_size(ink::kTpSwigluGroup);
+  std::vector<uint32_t> s4(s4_block(N) * E);
+  list.copy(s4.data(), sd.ptr(), s4.size() * 4);
+  {
+    l0::Module fm(ctx, kernels::path(std::string(ink::kTpPrefillExpertI8)));
+    auto fused = fm.kernel("pf_moe_i8_gu");
+    fused.group_size(16 * ink::kTpPrefillExpertI8WgN / 32);
+    const uint32_t wg_n = ink::kTpPrefillExpertI8WgN, parts = 4;
+    for (const uint32_t C : {512u, 1024u, 2048u, 4096u, 8192u}) {
+      std::vector<uint16_t> x(size_t(C) * K);
+      std::normal_distribution<float> nd(0.f, 1.f);
+      for (auto& v : x) v = common::f32_to_bf16(nd(rng) * (rng() % 50 == 0 ? 8.f : 1.f));
+      std::vector<std::vector<uint32_t>> mine(E);
+      std::vector<uint32_t> ids(E);
+      for (uint32_t t = 0; t < C; ++t) {
+        for (uint32_t e = 0; e < E; ++e) ids[e] = e;
+        for (uint32_t j = 0; j < D::top_k; ++j) {
+          std::swap(ids[j], ids[j + rng() % (E - j)]);
+          mine[ids[j]].push_back(t);
+        }
+      }
+      std::vector<uint32_t> row_tok, row_e, hdr(8, 0), items;
+      for (uint32_t e = 0; e < E; ++e) {
+        const uint32_t first = uint32_t(row_tok.size()), padded = (uint32_t(mine[e].size()) + 31) / 32 * 32;
+        row_tok.insert(row_tok.end(), mine[e].begin(), mine[e].end());
+        row_tok.resize(first + padded, 0xFFFFFFFFu);
+        row_e.resize(first + padded, e);
+        for (uint32_t r = 0; r < padded; r += 256) items.insert(items.end(), {e, first + r, std::min(256u, padded - r), 0u});
+      }
+      const uint32_t S = uint32_t(row_tok.size()), I = uint32_t(items.size() / 4);
+      hdr[2] = S;
+      auto xd = upload_to(ctx, list, x.data(), x.size() * 2), td = upload_to(ctx, list, row_tok.data(), S * 4),
+           hd = upload_to(ctx, list, hdr.data(), hdr.size() * 4), id = upload_to(ctx, list, items.data(), items.size() * 4);
+      l0::Mem xq(ctx, l0::MemKind::Device, size_t(C) * K), xs(ctx, l0::MemKind::Device, size_t(C) * (K / 64) * 4),
+          xg(ctx, l0::MemKind::Device, size_t(S) * K), xsg(ctx, l0::MemKind::Device, size_t(S) * 4),
+          gu(ctx, l0::MemKind::Device, size_t(S) * N * 2), ha(ctx, l0::MemKind::Device, size_t(S) * HN * 2),
+          hb(ctx, l0::MemKind::Device, size_t(S) * HN * 2);
+      k.quant.arg_ptr(0, xd.ptr());
+      k.quant.arg_ptr(1, xq.ptr());
+      k.quant.arg_ptr(2, xs.ptr());
+      k.gather.arg_ptr(0, xq.ptr());
+      k.gather.arg_ptr(1, xs.ptr());
+      k.gather.arg_ptr(2, hd.ptr());
+      k.gather.arg_ptr(3, td.ptr());
+      k.gather.arg_ptr(4, xg.ptr());
+      k.gather.arg_ptr(5, xsg.ptr());
+      k.gemm.arg_ptr(0, id.ptr());
+      k.gemm.arg_ptr(1, xg.ptr());
+      k.gemm.arg_ptr(2, xsg.ptr());
+      k.gemm.arg_ptr(3, sd.ptr());
+      k.gemm.arg_ptr(4, nullptr);
+      k.gemm.arg_ptr(5, gu.ptr());
+      swiglu.arg_ptr(0, gu.ptr());
+      swiglu.arg_ptr(1, hd.ptr());
+      swiglu.arg_ptr(2, ha.ptr());
+      g64.arg_ptr(0, xd.ptr());
+      g64.arg_ptr(1, xq.ptr());
+      g64.arg_ptr(2, xs.ptr());
+      fused.arg_ptr(0, id.ptr());
+      fused.arg_ptr(1, xq.ptr());
+      fused.arg_ptr(2, xs.ptr());
+      fused.arg_ptr(3, sd.ptr());
+      fused.arg_ptr(4, nullptr);
+      fused.arg_ptr(5, hb.ptr());
+      fused.arg_ptr(6, nullptr);
+      fused.arg_ptr(7, nullptr);
+      fused.arg_ptr(8, td.ptr());
+      fused.arg(9, 2u);
+      const auto record_a = [&](l0::CmdList& l) {
+        l.launch(k.quant, C);
+        l.launch(k.gather, S);
+        l.launch(k.gemm, N / g.wg_n, I);
+        l.launch(swiglu, HN / (4 * ink::kTpSwigluGroup), S);
+      };
+      const auto record_b = [&](l0::CmdList& l) {
+        l.launch(g64, C);
+        l.launch(fused, N / wg_n, parts * I);
+      };
+      auto a = l0::CmdList::regular(ctx), b = l0::CmdList::regular(ctx);
+      for (uint32_t i = 0; i < L; ++i) {
+        record_a(a);
+        record_b(b);
+      }
+      a.close();
+      b.close();
+      const auto m = time_lists(queue, fence, {&a, &b}, L);
+      std::printf("i8 %u-row chunk (%u items): quant + gather + w4a8 + swiglu %.3f ms, quant g64 + fused %.3f ms "
+                  "(%.3fx)\n", C, I, m[0], m[1], m[1] / m[0]);
+      if (C != 1024) continue;
+      list.launch(k.quant, C);
+      list.launch(k.gather, S);
+      list.launch(k.gemm, N / g.wg_n, I);
+      list.launch(swiglu, HN / (4 * ink::kTpSwigluGroup), S);
+      list.launch(g64, C);
+      list.launch(fused, N / wg_n, parts * I);
+      std::vector<uint16_t> ya(size_t(S) * HN), yb(ya.size());
+      list.copy(ya.data(), ha.ptr(), ya.size() * 2);
+      list.copy(yb.data(), hb.ptr(), yb.size() * 2);
+      // [0] against the NVFP4 product, [1] against the s4 copy's (the rows' rotation and int8 alone)
+      double ea[2] = {}, eb[2] = {}, ref[2] = {};
+      std::vector<double> xrot(K);
+      const auto swiglu_ref = [](double g, double u) {
+        return 4 * std::tanh(g / 4) / (1 + std::exp(-g)) * 25 * std::tanh(u / 25);
+      };
+      for (uint32_t r = 0; r < S; r += 8) {
+        if (row_tok[r] == 0xFFFFFFFFu) continue;
+        const uint32_t* fb = w.data() + row_e[r] * fp4_block(N);
+        const uint32_t* sb = s4.data() + row_e[r] * s4_block(N);
+        const double outer = std::bit_cast<float>(fb[fp4_block(N) - 1]);
+        const uint16_t* xr = x.data() + size_t(row_tok[r]) * K;
+        for (uint32_t kk = 0; kk < K; ++kk) xrot[kk] = common::bf16_to_f32(xr[kk]);
+        rotate(xrot);
+        for (uint32_t i = 0; i < HN; ++i) {
+          const uint32_t n = i / 16 * 32 + i % 16;
+          double gs = 0, us = 0, gq = 0, uq = 0;
+          float step = 0.f;
+          for (uint32_t kk = 0; kk < K; ++kk) {
+            const double xv = common::bf16_to_f32(xr[kk]);
+            gs += xv * fp4_value(fb, n, kk);
+            us += xv * fp4_value(fb, n + 16, kk);
+            gq += xrot[kk] * s4_code(sb, n, kk, &step) * step;
+            uq += xrot[kk] * s4_code(sb, n + 16, kk, &step) * step;
+          }
+          const double h[2] = {swiglu_ref(gs * outer, us * outer), swiglu_ref(gq * outer, uq * outer)};
+          const double va = common::bf16_to_f32(ya[size_t(r) * HN + i]), vb = common::bf16_to_f32(yb[size_t(r) * HN + i]);
+          for (int j = 0; j < 2; ++j) {
+            ea[j] += (va - h[j]) * (va - h[j]);
+            eb[j] += (vb - h[j]) * (vb - h[j]);
+            ref[j] += h[j] * h[j];
+          }
+        }
+      }
+      std::printf("i8 1024-row chunk: h relative RMS against the NVFP4 product today's %.4f, fused %.4f; against "
+                  "the s4 copy's product today's %.4f, fused %.4f\n", std::sqrt(ea[0] / ref[0]),
+                  std::sqrt(eb[0] / ref[0]), std::sqrt(ea[1] / ref[1]), std::sqrt(eb[1] / ref[1]));
     }
   }
   return 0;
@@ -383,6 +544,7 @@ int bench(l0::Context& ctx) {
 int main(int argc, char** argv) {
   l0::Context ctx(0);
   if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench(ctx);
+  if (argc > 1 && std::strcmp(argv[1], "--bench-i8") == 0) return bench_i8(ctx);
   auto list = l0::CmdList::immediate(ctx);
   const auto upload = [&](const auto& v) {
     l0::Mem mem(ctx, l0::MemKind::Device, v.size() * sizeof(v[0]));

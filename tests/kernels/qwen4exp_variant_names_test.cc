@@ -7,9 +7,9 @@
 // The shape sets (after `--set <name>`: src/kernels/CMakeLists.txt's B70_Q4_SET_<name>, `kernel_<name>` or
 // `missing_<name>` where no target builds it; after `--gemm-sm` the small-M block's binaries): every name the set's
 // one-card lists bind - decode, verify at M 1..4, the 8-row lists (a MoE set's) and the 16-row list, the draft step, the prompt pass and its head pass at
-// 2048 and 4096 rows, the int8 walk - is built, and every binary the set lists is bound. The descriptor is the set's
+// 2048, 4096 and 8192 rows, the int8 walk - is built, and every binary the set lists is bound. The descriptor is the set's
 // config (tools/quantize/qwen4exp/shapes/<name>.config.json). After `--tp-set <name>` (B70_Q4_SET_TP_<name>): every
-// name a tensor-parallel card's lists bind - decode, verify at M 1..4 each rank, the prompt pass at 2048 and 4096 rows,
+// name a tensor-parallel card's lists bind - decode, verify at M 1..4 each rank, the prompt pass at 2048, 4096 and 8192 rows,
 // the int8 walk - is the set's, the tp block's or the small-M block's, and every binary the tp block lists is bound.
 // After `--mr` (before the first `--set`): every `_MR` twin src/kernels/CMakeLists.txt builds at Flash-Next's heads
 // (one card and a tp card; decode, verify, the 8- and 16-row lists, the prompt pass at 2048..16384 rows, bf16 and int8
@@ -54,24 +54,22 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
   const auto add = [&](const std::vector<std::string>& v) { b.insert(v.begin(), v.end()); };
   for (bool int8 : {false, true})
     for (bool ple_bf16 : {false, true}) {
-      for (bool two : {false, true}) add(kq::decode_variants(d, int8, two, ple_bf16));
+      add(kq::decode_variants(d, int8, ple_bf16));
       for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) add(kq::verify_variants(d, M, int8, ple_bf16));
       add(kq::wide_variants(d, int8, ple_bf16));
       if (!d.dense())   // a MoE set's 8-row lists (a DFlash drafter's verify, with the head's KV pass for its check)
         for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) add(kq::wide_variants(d, int8, ple_bf16, M));
       add(kq::kv8_variants(kq::idx_bf16_variants(kq::draft_variants(int8, sh), d.idx_bf16), d.kv8));
-      for (unsigned C : {kq::kPfC, kq::kPfCWide}) {
+      for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u}) {
         add(kq::kv8_variants(kq::prefill_variants(d, ple_bf16, C), d.kv8));
         add(kq::kv8_variants(kq::idx_bf16_variants(kq::mtp_prefill_variants(C, sh), d.idx_bf16), d.kv8));
         if (d.has_ple()) b.insert(kq::pf_ple_gather_variant(true, C, true, sh));   // --n-gram-location ssd
       }
     }
   add(kq::pf_int8_variants(d, sh));
-  if (d.experts)
-    for (bool table : {false, true})   // the W4A8 gate||up qwen4exp_pf_glue_test --q4m-w4a8 times against the walk's
-      b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * d.moe_inter) + (table ? "_TBL" : ""));
-  if (!d.dense())   // the list over several requests' verifies (Qwen4ExpEngine::verify_rows)
-    for (bool table : {false, true}) b.insert(kq::rows_moe_variant(kq::kWideRows, table, sh));
+  if (!d.dense())   // the lists over several requests' verifies (Qwen4ExpEngine::verify_rows): 16 rows, and 8 for two
+    for (unsigned M : {kq::kDfRows, kq::kWideRows})   // requests at 4 rows beside the drafter
+      for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
   if (!d.dense()) b.insert(kq::gdn_defer_runs_variant(sh));
   if (!d.dense())   // one draft step over several requests (Qwen4ExpEngine::draft_rows): the head layer at a row each
     for (bool int8 : {false, true})
@@ -88,7 +86,7 @@ model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh) {
 }
 
 // Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, the CPU's
-// host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones, the prompt pass at both chunk widths and PLE scale forms, the int8
+// host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones, the prompt pass at every chunk width and PLE scale form, the int8
 // walk.
 std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d);
 std::set<std::string> tp_bound(const model::Qwen4ExpDesc& d) {
@@ -108,8 +106,7 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
         add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, M, true), d.kv8));
     }
-  for (unsigned rank : {0u, 1u})
-    for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_variant(true, rank, M, M > 1, true, sh));
+  for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_mail_variant(true, M, M > 1, true, sh));
   if (!d.dense()) {   // the 16-row list a card (B70_VERIFY_M8), q4m's 8-row ones, the CPU route's MoE beside
     std::vector<unsigned> rows{kq::kWideRows};
     if (&sh == &kq::kQwen4Moe)
@@ -124,10 +121,8 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
     b.insert(kq::tp_gdn_defer_runs_variant(sh));   // the drafter's list over several requests' 4-row runs
   }
   for (bool ple_bf16 : {false, true})
-    for (unsigned C : {kq::kPfC, kq::kPfCWide}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
+    for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
   add(kq::pf_int8_variants(model::q4_tp_card(d, 0), sh));
-  for (bool table : {false, true})   // the same at the card's half
-    b.insert(kernels::pf_moe_w4a8_variant(d.hidden, 2 * kq::tp_inter(sh)) + (table ? "_TBL" : ""));
   return b;
 }
 
@@ -277,9 +272,8 @@ int main(int argc, char** argv) {
   CHECK(d.linear(model::Q4LinearId::GdnQkvz).shape.S == 1 && d.qkvg_s == 2 && d.gdn_out_s == 8 && d.o_s == 8);
   std::set<std::string> bound;
   for (bool int8 : {false, true})
-    for (bool two : {false, true})
-      for (bool ple_bf16 : {false, true})
-        for (const std::string& v : kq::decode_variants(d, int8, two, ple_bf16)) bound.insert(v);
+    for (bool ple_bf16 : {false, true})
+      for (const std::string& v : kq::decode_variants(d, int8, ple_bf16)) bound.insert(v);
   for (const std::string& v : bound)
     if (!built.count(v)) {
       std::fprintf(stderr, "the Qwen3.8-Flash-Next decode list binds %s, which no CMake line builds\n", v.c_str());
@@ -347,7 +341,8 @@ int main(int argc, char** argv) {
   CHECK(kq::hc_combine_norm_variant(1, kq::HcSrc::Y, 0, false) == "q4_hc_combine_norm_M1_Y_NN");
   CHECK(kq::qsa_attn_variant(1) == "q4_qsa_attn_M1_T32");
   CHECK(kq::route_variant(1) == "q4_route_M1_E512_T10_N528_L256");
-  CHECK(kq::hc_down_variant(true) == "q4_hc_down_i8_M1_N336_KS32");
+  CHECK(kq::hc_down_variant(true) == "q4_hc_down_i8_M1_N336_KS32_A");   // the gated residual's: it writes the activations
+  CHECK(kq::hc_up_mix_variant(1, true, true, kq::kFlashNext, true) == "q4_hc_up_mix_M1_I_Q8_B_A");
   CHECK(kq::hc_down_variant(false) == "q4_hc_down_i8_M1_N320_KS32");
   CHECK(kq::hc_up_mix_variant(1, true) == "q4_hc_up_mix_M1_I_Q8_B");
   CHECK(kq::hc_up_mix_variant(1, true, false) == "q4_hc_up_mix_M1_I_B");   // the kernels test's bf16 comparison

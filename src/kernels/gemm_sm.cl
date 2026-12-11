@@ -137,6 +137,16 @@
 #if (N % (SG * NSGN)) != 0
 #error "gemm_sm: N must be a multiple of 16 x NSGN"
 #endif
+// ORD_ROUNDS (SPLITK 2, on where a sub-group has at least 4 groups of the slice): the ordered sum a round at a time -
+// round i's KSL groups (sub-group ks's i-th, groups i KSL + ks) to SLM, a barrier, and the column's first sub-group adding
+// them in group order while the others run round i + 1 (two buffers by round parity: a buffer is written again only after
+// the barrier the adder reaches when done with it). The same terms added in the same order, bitwise; the SLM two rounds'
+// terms instead of every group's, which held q4m's tp qkv||z at 16 rows to fewer work-groups an Xe core (64 KB):
+// probe_gemv --sm, 16.0 -> 15.4 us at 8 rows, 31.8 -> 18.8 at 16. At 2 groups a sub-group (q||gate||k||v, S 2) it lost at
+// 16 rows, 15.0 -> 16.0 (8 rows 11.5 -> 11.2).
+#ifndef ORD_ROUNDS
+#define ORD_ROUNDS (G_PER_SG >= 4)
+#endif
 #if SPLITK == 2 && (LAYOUT > 1 || defined(QKV_NKV) || INK_ATTN_POST)
 #error "gemm_sm: the ordered in-work-group split-K (SPLITK 2) is int4 only"
 #endif
@@ -163,8 +173,9 @@
 #endif
 // GEMV_TP_SEND (Qwen3.8-Flash-Next tp's out_proj / o_proj in the 16-row list): gemv.cl's GEMV_TP_SEND tail - each
 // work-group's columns of slice s (64, or 32 under the in-work-group split-K) are one chunk of the crossing a row,
-// written to `out` and to the peer's landing ([S][M][N], TP_MROWS rows), then the stamp lines and the flags; tp.cl's
-// tp_sum under TP_WIRE_COLS 64 / 32 waits for them. The int4 forms only; every other binary leaves it unset.
+// written to `out` and to the peer's landing ([S][M][N], TP_MROWS rows), then one stamp line and one flag for all its
+// rows (tp_send_stamps); tp.cl's tp_sum under TP_WIRE_COLS 32 waits for them. The int4 forms only; every other binary
+// leaves it unset.
 #ifndef GEMV_TP_SEND
 #define GEMV_TP_SEND 0
 #endif
@@ -181,21 +192,19 @@
 #define DATA_WORDS (S * TP_MROWS * N)
 #define J_CHUNKS ((N / (SG * NSGN)) * S * TP_MROWS)
 #include "tp_wire.h"
-// After the work-group's stores to the landing: chunk c's stamp lines, then (lane 0) its flags.
+// After the work-group's stores to the landing: chunk c's stamp line, then (lane 0) its flag - one of each for all
+// the chunk's rows, at row 0's j (every row's call number is the same: tp_next keeps a chunk's rows level), which
+// tp.cl's TP_WIRE_COLS 32 tp_sum waits on for every row. Against a stamp line and a flag a row, two cards'
+// out_proj + tp_sum (qwen4exp_tp_wire_test --wide, bitwise): q4m 16 rows 51.4 -> 37.8 us, 8 rows 29.3 -> 23.2;
+// Flash-Next 66.5 -> 49.5, 38.1 -> 30.4.
 inline void tp_send_stamps(__global uint* land, __local const uint* s_n, uint c) {
   const uint lid = get_local_id(0);
-  for (uint i = lid; i < M * TP_TRAILER_STRIDE; i += get_local_size(0)) {
-    const uint m = i / TP_TRAILER_STRIDE;
-    const uint t = s_n[m];
-    land[TRAILER(t & 1u, c * TP_MROWS + m) + i % TP_TRAILER_STRIDE] = t;
-  }
+  const uint t = s_n[0];
+  if (lid < TP_TRAILER_STRIDE) land[TRAILER(t & 1u, c * TP_MROWS) + lid] = t;
   atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
   barrier(CLK_GLOBAL_MEM_FENCE);
   if (lid == 0) {
-    for (uint m = 0; m < M; ++m) {
-      const uint t = s_n[m];
-      *(volatile __global uint*)(land + FLAG(t & 1u, c * TP_MROWS + m)) = t;
-    }
+    *(volatile __global uint*)(land + FLAG(t & 1u, c * TP_MROWS)) = t;
     atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
   }
 }
@@ -356,7 +365,11 @@ __kernel void gemm_sm(__global const uint* restrict w,
 
   float8 acc[RB];
   for (int rb = 0; rb < RB; ++rb) acc[rb] = (float8)0.0f;
-#if SPLITK == 2
+#if SPLITK == 2 && ORD_ROUNDS
+  // [round parity][K-slice sub-group][column sub-group][row block][lane]: a round's KSL groups (header, ORD_ROUNDS)
+  __local float8 term[2][KSL][NSGN][RB][SG];
+  __local float term_scale[2][KSL][NSGN][SG];
+#elif SPLITK == 2
   // [group of the slice][column sub-group][row block][lane]: each group's DPAS sum, and its scale, for the ordered chain
   __local float8 term[G_PER_S][NSGN][RB][SG];
   __local float term_scale[G_PER_S][NSGN][SG];
@@ -469,7 +482,16 @@ __kernel void gemm_sm(__global const uint* restrict w,
         gacc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, gacc[rb]);
       }
     }
-#if SPLITK == 2
+#if SPLITK == 2 && ORD_ROUNDS
+    for (int rb = 0; rb < RB; ++rb) term[i & 1][ks][col_sg][rb][lane] = gacc[rb];
+    term_scale[i & 1][ks][col_sg][lane] = scale;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (ks == 0)   // round i's groups i KSL .. i KSL + KSL - 1, in group order
+      for (uint j = 0; j < KSL; ++j) {
+        const float sc = term_scale[i & 1][j][col_sg][lane];
+        for (int rb = 0; rb < RB; ++rb) acc[rb] += term[i & 1][j][col_sg][rb][lane] * sc;
+      }
+#elif SPLITK == 2
     for (int rb = 0; rb < RB; ++rb) term[g - s * G_PER_S][col_sg][rb][lane] = gacc[rb];
     term_scale[g - s * G_PER_S][col_sg][lane] = scale;
 #else
@@ -477,7 +499,9 @@ __kernel void gemm_sm(__global const uint* restrict w,
 #endif
 #endif
   }
-#if SPLITK == 2
+#if SPLITK == 2 && ORD_ROUNDS
+  if (ks != 0) return;
+#elif SPLITK == 2
   barrier(CLK_LOCAL_MEM_FENCE);
   if (ks != 0) return;
   for (uint gi = 0; gi < G_PER_S; ++gi) {

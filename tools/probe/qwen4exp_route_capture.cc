@@ -1,6 +1,6 @@
 // Engine routes for f32-judged replay. Tool arguments only; no injected engine routing.
-// checkpoint ids original-f32-dump output layers [pp2|tp] [prompt-length=4500] [gen=32]
-// tp: Qwen4ExpTpEngine with each card's tier as the CLI plans it; its decode is pp's bit for bit,
+// checkpoint ids original-f32-dump output layers [one|tp] [prompt-length=4500] [gen=32]
+// tp: Qwen4ExpTpEngine with each card's tier as the CLI plans it; its decode is one card's bit for bit,
 // its prefill its own - the prefill path's routes are what the f32 companion replays. No layer states for tp.
 #include <algorithm>
 #include <array>
@@ -28,7 +28,6 @@ int main(int argc, char** argv) {
   if (argc < 6) return 2;
   qwen4exp_rig::Options o;
   o.layers = uint32_t(std::stoul(argv[5]));
-  o.devices = argc > 6 && std::string(argv[6]) == "pp2" ? 2 : 1;
   const bool tp_mode = argc > 6 && std::string(argv[6]) == "tp";
   o.max_len = 8192;
   o.int8_head = true;
@@ -51,7 +50,7 @@ int main(int argc, char** argv) {
     qwen4exp_rig::open(rig, 2);
     const model::Qwen4ExpDesc dd = loader::qwen4exp_checkpoint_desc(snap, o.layers);
     const model::Q4Placement pl = model::Q4Placement::tp2(dd, model::Q4TpEnds::Split);
-    const std::array<size_t, runtime::kPpDevices> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
+    const std::array<size_t, model::kQ4TpCards> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
     const rq::ExpertBudget b = rq::tp_expert_budget(dd, pl, o.max_len, true, false, true, caps,
                                                     size_t(runtime::kDefaultReserveGb * 1e9));
     const std::vector<uint32_t> prof = loader::load_q4_profile(snap, dd);

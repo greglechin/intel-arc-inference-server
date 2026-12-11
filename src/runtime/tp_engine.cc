@@ -9,7 +9,6 @@
 
 #include "l0/error.h"
 #include "model/qwen35.h"
-#include "runtime/pipeline_place.h"
 #include "runtime/qwen4exp/qwen4exp_media.h"
 #include "runtime/tp_engine_card.h"
 #include "runtime/tp_gather.h"
@@ -19,6 +18,24 @@ namespace runtime {
 namespace {
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
+
+size_t weight_bytes(const loader::DeviceWeight& w) { return w.mem.size() + (w.scales ? w.scales->size() : 0); }
+
+// Every device byte a card's model holds: weights, small tensors, the embedding, the final norm, the RoPE table,
+// the MTP head (LoadReport::mtp_bytes' allocations) - memory_line()'s `model` term.
+size_t model_device_bytes(const loader::LoadedModel& m) {
+  size_t t = m.embed.size() + m.final_norm.size() + m.rope.size();
+  for (const auto& kv : m.linears) t += weight_bytes(kv.second);
+  for (const loader::SmallTensors& s : m.layer_small) t += s.norms.size() + s.gdn.size();
+  for (const auto& kv : m.ab_prefill) t += weight_bytes(kv.second);
+  if (m.mtp) {
+    const loader::MtpHead& h = *m.mtp;
+    t += weight_bytes(h.fc) + weight_bytes(h.qkv) + weight_bytes(h.o) + h.norms.size() + h.fa.size();
+    if (h.gate_up) t += weight_bytes(*h.gate_up);
+    if (h.down) t += weight_bytes(*h.down);
+  }
+  return t;
+}
 
 const char* status_name(uint32_t s) {
   return s == tp::kTimeout ? "timed out (the flag never reached the call)"
@@ -116,8 +133,12 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
   // the 16- and 32-row lists beside several sequences with a proposer (the class comment's **Sequence slots**)
   wide_ = (mtp_ || drafter_) && lens.size() > 1;
   const uint32_t wide_seqs = wide_ ? uint32_t(lens.size()) : 0;
-  cards_[0] = std::make_unique<Card>(d0, std::move(cards[0]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs);
-  cards_[1] = std::make_unique<Card>(d1, std::move(cards[1]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs);
+  // with a proposer every sequence's verify lists keep its committed delta-net rows pending (one card's verify lists)
+  const uint32_t pend_seqs = mtp_ || drafter_ ? uint32_t(lens.size()) : 0;
+  cards_[0] = std::make_unique<Card>(d0, std::move(cards[0]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs,
+                                     pend_seqs);
+  cards_[1] = std::make_unique<Card>(d1, std::move(cards[1]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs,
+                                     pend_seqs);
   const uint32_t rows = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     Card& c = cd(r);
@@ -135,6 +156,7 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     // The card's real rows: card 0's half is all real, card 1's ends at the tokenizer's count (argmax.cl's mask).
     const uint32_t first = r * rows;
     link.vocab_used = desc->vocab_used > first ? std::min(rows, desc->vocab_used - first) : 0;
+    top_variant_[r] = TopLogits::variant(rows, link.vocab_used);
     // the head's descriptor - the one-card model's (the head is whole on each card; tp_card_desc is cut
     // from model::qwen38(), the one model TP is built for).
     link.head = mtp_ ? &model::qwen38() : nullptr;
@@ -201,6 +223,15 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
       z.tv.taps = &drafter_->card(r).taps();
       z.tv.layers = drafter_->card(r).tap_layers();
     }
+    // every sequence's slice of the card's pending delta-net rows (sequence q at q x two parities, the kernels'
+    // PEND_SEQ): its verify lists' DEFERRED build and its flush
+    if (c.gdn_pend) {
+      const size_t each = c.gdn_pend->size() / S;
+      for (uint32_t q = 0; q < S; ++q) {
+        seqs_[q].card[r].pend = c.gdn_pend->as<uint8_t>() + q * each;
+        seqs_[q].card[r].bind.gdn_pend = seqs_[q].card[r].pend;
+      }
+    }
   }
   if (S == 1) return;
   // the pool's table: every sequence's region of kv_pages(cap) entries, all page 0 until it takes pages - one host
@@ -265,13 +296,8 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
       b.taps = &drafter_->rows_taps(r);
       b.tap_layers = drafter_->card(r).tap_layers();
     }
-    // every row list keeps the runs' delta-net rows pending beside the wide lists: each slot's slice of the card's
-    // pending rows (sequence q at q x two parities, the kernels' PEND_SEQ) and its flush.
-    if (c.gdn_pend) {
-      b.pend = c.gdn_pend->ptr();
-      const size_t each = c.gdn_pend->size() / S;
-      for (uint32_t q = 0; q < S; ++q) seqs_[q].card[r].pend = c.gdn_pend->as<uint8_t>() + q * each;
-    }
+    // every row list keeps the runs' delta-net rows pending in the slots' slices (above)
+    if (c.gdn_pend) b.pend = c.gdn_pend->ptr();
     if (mtp_) {
       b.mtp = c.mtp.get();
       b.head_rows = c.slot_bufs->control_block(SlotDims::head_table_at(S));
@@ -304,11 +330,8 @@ void TpEngine::capture_slot(uint32_t q) {
     Card& c = cd(r);
     SlotCard& x = s.card[r];
     x.plain.emplace(build_tp(c.ctx, c.model, c.buffers, c.link, slots() == 1 ? c.tap.get() : nullptr, x.bind));
-    if (x.pend) {   // the flush of its pending rows into its state 0 (the slot's Control and state, its slice)
-      SlotBind fb = x.bind;
-      fb.gdn_pend = x.pend;
-      x.flush.emplace(build_gdn_flush(c.ctx, c.model, c.buffers, fb));
-    }
+    if (x.pend)   // the flush of its pending rows into its state 0 (the slot's Control and state, its slice)
+      x.flush.emplace(build_gdn_flush(c.ctx, c.model, c.buffers, x.bind));
     if (mtp_) capture_mtp_lists(r, s);
     if (drafter_) capture_tap_lists(r, s, {});
   }
@@ -1179,7 +1202,6 @@ void TpEngine::verify(uint32_t k) {
                                std::to_string(sc(0).ctl->cur_token[r]) +
                                " is outside the vocabulary or differs between the cards");
   need_pages(cur_, kv_write_from(cur_), pos + k + 1, "verify");   // the rows' KV, before anything is written
-  flush_gdn(cur_);   // the slot build reads a flushed state
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     SlotCard& x = sc(r);
     x.ctl->n_active = k + 1;
@@ -1199,6 +1221,8 @@ void TpEngine::verify(uint32_t k) {
     lists[r] = x.verify_deep[k] && pos + 1 >= x.verify_deep_from[k] ? &x.verify_deep[k]->list : &x.verifies[k].list;
   }
   run_lists(lists, true, "verify step", {sc(0).ctl, sc(1).ctl}, take_front(true));
+  // the list replayed the committed rows: a second replay must not (gdn_step.cl, DEFERRED)
+  for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->gdn_pend &= ~0xFFu;
   if (tails)
     for (uint32_t r = 1; r <= k; ++r)
       if (sc(1).ctl->cur_token[r] != sc(0).ctl->cur_token[r])
@@ -1223,10 +1247,9 @@ void TpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projection) {
     Card& c = cd(r);
     SlotCard& x = sc(r);
     const size_t row = hid_bytes(*c.model.desc);
-    // Row j's state live (Engine::commit): MTP's 4 slots, the drafter's 8 - a row step's run of the slot build wrote
-    // the same indices; a deferred run left its rows pending: rows 0..j are what the next launch replays, in the
-    // parity the run wrote (gdn_step.cl, DEFERRED).
-    if (s.from_rows && rows_bind_[r].pend)
+    // Engine::commit's rule: a verify and a row step leave their rows pending - rows 0..j are what the next launch
+    // replays, in the parity the list wrote (gdn_step.cl, DEFERRED); without pending rows row j's state live.
+    if (x.pend)
       x.ctl->gdn_pend = (j + 1) | ((((x.ctl->gdn_pend >> 8) & 1u) ^ 1u) << 8);
     else
       x.ctl->gdn_live = (x.ctl->gdn_live + j) % s.states;
@@ -1564,6 +1587,53 @@ void TpEngine::read_draft_logits_into(float* host, uint32_t i) const {
   for (uint32_t r = 0; r < model::kTpSize; ++r)
     cd(r).imm.copy(host + size_t(r) * N, cd(r).mtp->logits.as<float>() + size_t(i) * model::Qwen35::kVocab,
                    size_t(N) * sizeof(float));
+}
+
+uint32_t TpEngine::top_logits_width(uint32_t vocab_used) const {
+  if (vocab_used != cd(0).model.desc->vocab_used) return 0;
+  for (const std::string& v : top_variant_)
+    if (v.empty()) return 0;
+  return model::kTpSize * kTopLogits;
+}
+
+void TpEngine::read_top_logits_into(uint32_t* ids, float* logits, uint32_t rows) {
+  // a run's rows of the last verify_rows until its commit; a plain step or a prompt after it writes row 0
+  const Seq& s = seq();
+  top_rows_at(s.from_rows && s.verify_k != kNoVerify ? s.rows_row0 : 0, rows, ids, logits);
+}
+
+void TpEngine::read_draft_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t m) {
+  // the row draft lists' logits are the decode scratch's rows (read_draft_rows_logits_into)
+  top_rows_at(m, 1, ids, logits);
+}
+
+void TpEngine::top_rows_at(uint32_t row0, uint32_t rows, uint32_t* ids, float* logits) {
+  if (top_variant_[0].empty() || top_variant_[1].empty())
+    throw std::logic_error("read_top_logits_into: no candidate binary at this vocabulary");
+  const uint32_t N = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {
+    Card& c = cd(r);
+    if (rows == 0 || size_t(row0 + rows) * N * 4 > c.buffers.logits.size() ||
+        TopLogits::scratch_bytes(N, rows) > c.buffers.attn_part.size())
+      throw std::out_of_range("read_top_logits_into: " + std::to_string(rows) + " rows");
+    if (!c.top) c.top = std::make_unique<TopLogits>(c.ctx, top_variant_[r], N);
+    c.top->read(c.imm, c.buffers.logits.as<float>() + size_t(row0) * N, rows, c.buffers.attn_part.ptr(), r * N,
+                ids + r * kTopLogits, logits + r * kTopLogits, model::kTpSize * kTopLogits);
+  }
+}
+
+void TpEngine::read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i) {
+  require_mtp("read_draft_top_logits_into");
+  if (top_variant_[0].empty() || top_variant_[1].empty())
+    throw std::logic_error("read_draft_top_logits_into: no candidate binary at this vocabulary");
+  if (i >= kMaxDraft) throw std::out_of_range("runtime::TpEngine::read_draft_top_logits_into: row " + std::to_string(i));
+  const uint32_t N = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
+  for (uint32_t r = 0; r < model::kTpSize; ++r) {
+    Card& c = cd(r);
+    if (!c.top) c.top = std::make_unique<TopLogits>(c.ctx, top_variant_[r], N);
+    c.top->read(c.imm, c.mtp->logits.as<float>() + size_t(i) * model::Qwen35::kVocab, 1, c.buffers.attn_part.ptr(),
+                r * N, ids + r * kTopLogits, logits + r * kTopLogits, model::kTpSize * kTopLogits);
+  }
 }
 
 float* TpEngine::host_rows(size_t floats) {

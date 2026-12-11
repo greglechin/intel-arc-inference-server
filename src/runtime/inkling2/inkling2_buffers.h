@@ -20,7 +20,7 @@ struct PersistentBuffers {
 struct ScratchBuffers {
   std::unique_ptr<l0::Mem> residual, block_bank, messages, controller, inputs, projections, full_taps, attention_parts,
       attn_output, routes, expert_union, expert_hidden, expert_output, pending_conv, logits, argmax_parts, draft_taps,
-      head_candidates, glue_parts, step_io;
+      head_candidates, step_io;
   ScratchBuffers(l0::Context& ctx, const ScratchSizes& sizes);
 };
 struct DraftBuffers {
@@ -33,21 +33,20 @@ struct PrefillBuffers {
       attention, split_parts, linear_slab, linear_tail_input, linear_tail_output, route_logits, routes, expert_counts,
       expert_header, expert_rows, expert_pairs,
       expert_items, expert_inputs, expert_hidden, expert_output, draft_taps, draft_projection, prelude_trace,
-      int8_rows, int8_scales, int8_sorted_scales, tp_part, tp_landing;
+      int8_rows, int8_scales, tp_part, tp_landing;
   PrefillBuffers(l0::Context& ctx, const PrefillSizes& sizes);
 };
-struct HandoffBuffers {
-  std::unique_ptr<l0::Mem> landing, prefill_landing, prefill_outbox, snapshot_shadow;
-  HandoffBuffers(l0::Context& ctx, const HandoffSizes& sizes);
+struct ShadowBuffers {
+  std::unique_ptr<l0::Mem> snapshot_shadow;
+  ShadowBuffers(l0::Context& ctx, const ShadowSizes& sizes);
 };
 struct TpBuffers {
-  std::unique_ptr<l0::Mem> tp_landing, tp_send_ctr, tp_sum_ctr, tp_state, tp_part, tp_landing_wide, tp_send_ctr_wide,
-      tp_sum_ctr_wide;
+  std::unique_ptr<l0::Mem> tp_landing, tp_sum_ctr, tp_state, tp_part, tp_landing_wide, tp_sum_ctr_wide;
   TpBuffers(l0::Context& ctx, const TpSizes& sizes);
 };
 static_assert(gs::buffers_problem<l0::Mem, WeightBuffers, WeightSizes>().empty());
 static_assert(gs::buffers_problem<l0::Mem, TpBuffers, TpSizes>().empty());
-static_assert(gs::buffers_problem<l0::Mem, HandoffBuffers, HandoffSizes>().empty());
+static_assert(gs::buffers_problem<l0::Mem, ShadowBuffers, ShadowSizes>().empty());
 static_assert(gs::buffers_problem<l0::Mem, PersistentBuffers, PersistentSizes>().empty());
 static_assert(gs::buffers_problem<l0::Mem, ScratchBuffers, ScratchSizes>().empty());
 static_assert(gs::buffers_problem<l0::Mem, DraftBuffers, DraftSizes>().empty());
@@ -61,15 +60,11 @@ struct Buffers {
   DraftBuffers draft;
   PrefillBuffers prefill;
   PrefillBuffers prefill_b;   // `--parallel tp`: the second chunk in flight's
-  HandoffBuffers handoff;
+  ShadowBuffers shadow;
   TpBuffers tp;
   WeightBuffers weights;
-  // share: the card's visits (stage_share); only its layers' arenas are allocated.
-  Buffers(l0::Context& ctx, const Sizes& sizes, const loader::Inkling2WeightLayout& layout, const StageShare& share);
+  Buffers(l0::Context& ctx, const Sizes& sizes, const loader::Inkling2WeightLayout& layout);
   void upload(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, unsigned threads = 0);
-  // `--parallel pp`: one pass over the checkpoint into every card's arenas (a card skips the layers it does not hold).
-  static void upload(std::span<const std::pair<l0::Context*, Buffers*>> cards,
-                     const loader::Inkling2Checkpoint& checkpoint, unsigned threads = 0);
   // `--parallel tp`: one pass over the checkpoint into both cards, each its part (`split`: card i's tp_weights).
   static void upload(std::span<const std::pair<l0::Context*, Buffers*>> cards, std::span<const TpWeights* const> split,
                      const loader::Inkling2Checkpoint& checkpoint, unsigned threads = 0)

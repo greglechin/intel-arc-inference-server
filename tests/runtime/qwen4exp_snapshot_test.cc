@@ -1,16 +1,14 @@
 // host: Qwen3.8-Flash-Next's prefix-cache snapshot layouts (runtime/qwen4exp/qwen4exp_sizes.h
 // state_runs / kv_runs) over SIMULATED devices - one host buffer per device allocation, sized as the engine's
 // (snap_tensor_bytes = persistent_sizes' groups and the head's), every byte a function of (the absolute layer, the
-// offset inside that layer's slice) only, so the same model state looks the same whichever device holds a layer:
+// offset inside that layer's slice) only:
 //
 //   1. the bytes: the runs' total is state_snapshot_bytes / kv_snapshot_bytes at pos 0, 1, 3, 4, 2049..2052, 5000
 //      (and every run inside its allocation), with and without the MTP head; the real model's 115,651,592 B of
 //      state and 24,792 B a position (derived), + 21,248 / + 2,066 with the head;
-//   2. one host layout for --pp 1 and --pp 2: the host image saved under
-//      Q4Placement::one is byte for byte the one saved under two(d, 1), two(d, 2) and two(d, 3) at --layers 4, and
-//      under one / two(d, 24) at 48 layers - the state and the kv of [0, 2051), [2048, 4096), [4096, 5000);
-//   3. round trips: load (into zeroed devices) then save gives the same host bytes, under each placement and across
-//      them (saved under two, loaded under one, and the reverse);
+//   2. the host image under Q4Placement::one at --layers 4 and 8, and the sizes at 48 layers - the state and the kv of
+//      [0, 2051), [2048, 4096), [4096, 5000);
+//   3. round trips: load (into zeroed devices) then save gives the same host bytes;
 //   4. positions before 0 (pos 0, 1, 3): the PLE ids are EOS 248044 on the host (a cold run's history - what
 //      q4_ple_gather reads for a missing predecessor), the conv rows zeros (`zero` runs), and a load writes those
 //      bytes back into their slots;
@@ -59,7 +57,7 @@ struct SimDevices {
         const bool head = t == SnapTensor::MtpKv || t == SnapTensor::MtpIdxKeys || t == SnapTensor::MtpIdxTail ||
                           t == SnapTensor::MtpHidden;
         if (head && (!mtp || dev + 1 != p.devices)) continue;
-        mem[dev][alloc_of(t)].assign(rq::snap_tensor_bytes(d, p, dev, max_len, t), 0);
+        mem[dev][alloc_of(t)].assign(rq::snap_tensor_bytes(d, p, max_len, t), 0);
       }
   }
 
@@ -68,7 +66,7 @@ struct SimDevices {
     layers.clear();
     const SnapTensor t = SnapTensor(a);
     const size_t key = size_t(d.idx_dim) * 2, slot = rq::idx_key_slot_bytes(d);
-    for (uint32_t l = p.first(dev); l < p.end(dev); ++l) {
+    for (uint32_t l = 0; l < p.layers; ++l) {
       const bool qsa = d.is_qsa(l);
       if ((t == SnapTensor::Kv || t == SnapTensor::IdxKeys || t == SnapTensor::IdxTail) && qsa) layers.push_back(l);
       if ((t == SnapTensor::GdnState || t == SnapTensor::ConvRing) && !qsa) layers.push_back(l);
@@ -106,7 +104,7 @@ struct SimDevices {
   }
 
   std::vector<uint8_t>& at(const SnapRun& r) {
-    std::vector<uint8_t>& b = mem.at(r.device).at(alloc_of(r.tensor));
+    std::vector<uint8_t>& b = mem.at(0).at(alloc_of(r.tensor));
     CHECK(r.pad || r.offset + r.bytes <= b.size());
     return b;
   }
@@ -153,45 +151,31 @@ std::vector<SnapRun> of(const std::vector<SnapRun>& runs, SnapTensor t) {
 const uint32_t kPositions[] = {0, 1, 3, 4, 2049, 2050, 2051, 2052, 4096, 5000};
 const uint32_t kRanges[][2] = {{0, 2051}, {0, 2048}, {2048, 4096}, {4096, 5000}, {2048, 2052}, {4096, 4096}};
 
-// 1-3: the bytes, one layout for every placement, round trips.
-void layouts(const Qwen4ExpDesc& d, const std::vector<Q4Placement>& pls, uint32_t max_len, bool mtp) {
+// 1-3: the bytes, the host layout, round trips.
+void layouts(const Qwen4ExpDesc& d, uint32_t max_len, bool mtp) {
+  const Q4Placement p = Q4Placement::one(d);
   for (uint32_t pos : kPositions) {
-    std::vector<uint8_t> first;
-    for (const Q4Placement& p : pls) {
-      const std::vector<SnapRun> runs = rq::state_runs(d, p, pos, mtp);
-      CHECK_EQ(total(runs), rq::state_snapshot_bytes(d, mtp));
-      SimDevices sim(d, p, max_len, mtp);
-      sim.fill();
-      const std::vector<uint8_t> host = sim.save(runs);
-      if (first.empty()) first = host;
-      CHECK(host == first);   // --pp 2's host layout is --pp 1's byte for byte
-      SimDevices back(d, p, max_len, mtp);
-      back.load(runs, host);
-      CHECK(back.save(runs) == host);   // a round trip
-      // ... and across placements: saved under the first, loaded under this one
-      SimDevices cross(d, p, max_len, mtp);
-      cross.load(runs, first);
-      CHECK(cross.save(runs) == first);
-    }
+    const std::vector<SnapRun> runs = rq::state_runs(d, p, pos, mtp);
+    CHECK_EQ(total(runs), rq::state_snapshot_bytes(d, mtp));
+    SimDevices sim(d, p, max_len, mtp);
+    sim.fill();
+    const std::vector<uint8_t> host = sim.save(runs);
+    SimDevices back(d, p, max_len, mtp);
+    back.load(runs, host);
+    CHECK(back.save(runs) == host);   // a round trip
   }
   for (const auto& rg : kRanges) {
-    std::vector<uint8_t> first;
-    for (const Q4Placement& p : pls) {
-      const std::vector<SnapRun> runs = rq::kv_runs(d, p, max_len, rg[0], rg[1], mtp);
-      CHECK_EQ(total(runs), rq::kv_snapshot_bytes(d, rg[0], rg[1], mtp));
-      SimDevices sim(d, p, max_len, mtp);
-      sim.fill();
-      const std::vector<uint8_t> host = sim.save(runs);
-      if (first.empty()) first = host;
-      CHECK(host == first);
-      SimDevices back(d, p, max_len, mtp);
-      back.load(runs, host);
-      CHECK(back.save(runs) == host);
-    }
+    const std::vector<SnapRun> runs = rq::kv_runs(d, p, max_len, rg[0], rg[1], mtp);
+    CHECK_EQ(total(runs), rq::kv_snapshot_bytes(d, rg[0], rg[1], mtp));
+    SimDevices sim(d, p, max_len, mtp);
+    sim.fill();
+    const std::vector<uint8_t> host = sim.save(runs);
+    SimDevices back(d, p, max_len, mtp);
+    back.load(runs, host);
+    CHECK(back.save(runs) == host);
   }
-  std::printf("layouts: %u layers, %zu placements, mtp %d: state %zu B, kv %zu B a position - one host layout, round "
-              "trips bitwise\n", d.layers, pls.size(), mtp, rq::state_snapshot_bytes(d, mtp),
-              rq::kv_snapshot_bytes(d, 0, 4, mtp) / 4);
+  std::printf("layouts: %u layers, mtp %d: state %zu B, kv %zu B a position - round trips bitwise\n", d.layers, mtp,
+              rq::state_snapshot_bytes(d, mtp), rq::kv_snapshot_bytes(d, 0, 4, mtp) / 4);
 }
 
 // 4-6 at --layers 4 on one card: the history before 0, the tails, the conv rows.
@@ -306,18 +290,17 @@ int main() {
   const uint32_t len = 5120;
   const Qwen4ExpDesc d4 = rq::truncated(full, 4);
   for (bool mtp : {false, true}) {
-    layouts(d4, {Q4Placement::one(d4), Q4Placement::two(d4, 1), Q4Placement::two(d4, 2), Q4Placement::two(d4, 3)}, len,
-            mtp);
+    layouts(d4, len, mtp);
     const Qwen4ExpDesc d8 = rq::truncated(full, 8);
-    layouts(d8, {Q4Placement::one(d8), Q4Placement::two(d8, 4), Q4Placement::two(d8, 7)}, len, mtp);
+    layouts(d8, len, mtp);
   }
   history(d4, len);
-  // 48 layers: sizes only for the placements (the simulated devices would be ~1.4 GB at max_len 8192).
-  for (const Q4Placement& p : {Q4Placement::one(full), Q4Placement::two(full, 24), Q4Placement::two(full, 1)})
-    for (bool mtp : {false, true}) {
-      CHECK_EQ(total(rq::state_runs(full, p, 5000, mtp)), rq::state_snapshot_bytes(full, mtp));
-      CHECK_EQ(total(rq::kv_runs(full, p, 262144, 4096, 5000, mtp)), rq::kv_snapshot_bytes(full, 4096, 5000, mtp));
-    }
+  // 48 layers: sizes only (the simulated devices would be ~1.4 GB at max_len 8192).
+  const Q4Placement one = Q4Placement::one(full);
+  for (bool mtp : {false, true}) {
+    CHECK_EQ(total(rq::state_runs(full, one, 5000, mtp)), rq::state_snapshot_bytes(full, mtp));
+    CHECK_EQ(total(rq::kv_runs(full, one, 262144, 4096, 5000, mtp)), rq::kv_snapshot_bytes(full, 4096, 5000, mtp));
+  }
   std::puts("qwen4exp_snapshot_test OK");
   return 0;
 }

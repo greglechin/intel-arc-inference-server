@@ -48,10 +48,16 @@ namespace runtime::prefill {
 //
 // `one_card`: Qwen3.8's one-card walk and a pipeline stage (its rings are one card's, bitwise) bind the one-launch
 // intra-chunk kernel on both backends; the tp card keeps the four launches.
+// `xq` (the int8 pass, gdn_head_had): the head writes its rows rotated and quantised - out_proj's int8 activations,
+// the words and scales pf_quant_had makes of y - at xq / xs (the call's first row; `had_sgn` the rotation's signs over
+// the v heads x 128), not y.
 void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                const void* qkvz_partials, const float* ab_out, float* gdn_state,
                uint16_t* conv_ring, const void* small, uint16_t* y, bool partials_bf16 = false,
-               bool one_card = false);
+               bool one_card = false, const float* had_sgn = nullptr, void* xq = nullptr, float* xs = nullptr);
+// the GDN head's sub-group form (Qwen3.8's 16 / 48 heads, its tp card's 8 / 24), which can end in out_proj's int8
+// rotation and quantisation (pf_gated_head_had)
+bool gdn_head_had(const model::ModelDesc& d);
 
 // What one `gdn_chunk` call appends to the L0 list. Asserted through
 // `Context::launches()` rather than restated in prose; launch
@@ -62,6 +68,13 @@ inline constexpr size_t kGdnChunkLaunches = 10;
 // A / T / w, u / A2 as one launch as well (pf_gdn_intra, judged; six); its TP card keeps the ten.
 // The launches one gdn_chunk call appends for `d`.
 size_t gdn_chunk_launches(const model::ModelDesc& d, bool one_card);
+// The prompt pass's GDN rows (step.cc mixer_body) go to gdn_chunk in calls of at most this many rows, each call its
+// rows' qkv||z, a||b and y at its position, the scratch reused (bitwise in any call size). The six or nine launches
+// against one call at C 2048 / 4096 (gdn_chunk_test --slices): Qwen3.8's one card 256 rows, x0.933 / 0.958; its tp
+// card 1024, x0.990 / 0.975. Any other walk: one call (s.chunk_cap() rows).
+uint32_t gdn_call_rows(const model::ModelDesc& d, bool one_card);
+// the launches of a run's C rows in gdn_call_rows calls
+size_t gdn_rows_launches(const model::ModelDesc& d, bool one_card, uint32_t C);
 
 // Qwen3.8 at its one-card heads (runtime::prefill_ab_on_gemm): the a||b runs as the dense GEMM (tiled_gemm on its
 // B slab, made once by make_route_slabs - still one launch) into ab_out at pitch pf_route_slab_pitch(N), which

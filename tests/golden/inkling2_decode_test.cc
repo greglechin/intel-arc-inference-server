@@ -4,6 +4,7 @@
 #include <cmath>
 #include <filesystem>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <optional>
 #include <string>
@@ -423,6 +424,7 @@ int judged(E& engine, const loader::Inkling2Checkpoint& checkpoint, int argc, ch
   golden::NearMiss near;
   const float* twin_logits = twin ? twin->f32("logits", rows * D::vocab_used) : nullptr;
   std::vector<float> actual(D::vocab_used);
+  uint32_t top_rows = 0;   // rows whose candidate read was checked against the whole row
   for (size_t p = 0; p + 1 < prompt.size();) {
     const auto count = uint32_t(std::min<size_t>(8, prompt.size() - 1 - p));
     engine.verify({prompt.data() + p, count});
@@ -435,6 +437,25 @@ int judged(E& engine, const loader::Inkling2Checkpoint& checkpoint, int argc, ch
     const auto* row = logits + size_t(index - row0) * D::vocab_used;
     const auto next = engine.verify({&input, 1})[0];
     engine.read_logits(0, actual);
+    // the sampled acceptance's candidate row (Engine::read_top_logits): the row's best 64 live ids, each value bitwise
+    // the capped logit read_logits gives, none of the others above the least of them
+    if constexpr (requires { engine.read_top_logits(0u, 1u, (uint32_t*)nullptr, (float*)nullptr); }) {
+      constexpr uint32_t C = E::kTopLogits;
+      CHECK_EQ(engine.top_logits_width(D::vocab_used), C);
+      std::array<uint32_t, C> top_ids{};
+      std::array<float, C> top_vals{};
+      engine.read_top_logits(0, 1, top_ids.data(), top_vals.data());
+      std::vector<bool> in(D::vocab_used, false);
+      float least = INFINITY;
+      for (uint32_t c = 0; c < C; ++c) {
+        CHECK(top_ids[c] < D::vocab_used && !in[top_ids[c]]);
+        in[top_ids[c]] = true;
+        CHECK(std::memcmp(&top_vals[c], &actual[top_ids[c]], 4) == 0);
+        least = std::min(least, top_vals[c]);
+      }
+      for (uint32_t id = 0; id < D::vocab_used; ++id) CHECK(in[id] || actual[id] <= least);
+      ++top_rows;
+    }
     drift.c.push_back(golden::row_cos(row, actual.data(), D::vocab_used));
     if (!judge(i, next)) ++misses;
     if (twin) near.add(index - row0, row, next, actual.data(), twin_logits + size_t(index - row0) * D::vocab_used,
@@ -447,6 +468,7 @@ int judged(E& engine, const loader::Inkling2Checkpoint& checkpoint, int argc, ch
   const auto worst = uint32_t(std::min_element(drift.c.begin(), drift.c.end()) - drift.c.begin());
   std::printf("Inkling CPU golden judged %u/%u decisions, %u f32 near-ties, logit cosine min/median %s (min at row %u)\n",
               graded - misses, graded, ties, drift.str().c_str(), worst);
+  std::printf("Inkling candidate rows: %u rows' top 64 the whole capped rows' best, values bitwise\n", top_rows);
   if (twin) CHECK(near.verdict("Inkling", "engine"));
   else CHECK_EQ(misses, 0u);
   return 0;

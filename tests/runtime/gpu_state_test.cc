@@ -145,19 +145,19 @@ int main() {
   gs::zero<FakeMem, ChunkSizes>(c, [&](FakeMem&) { ++zeroed_chunks; });
   CHECK_EQ(zeroed_chunks, size_t(1));
 
-  // Flash-Next: the reflected sums equal the hand-written ones they replaced, at the real 48 layers on one and two
-  // cards, with and without the head's verify rows.
+  // Flash-Next: the reflected sums equal the hand-written ones they replaced, at the real 48 layers on one card and a
+  // tp card (q4_tp_card at one card's placement), with and without the head's verify rows.
   const model::Qwen4ExpDesc& d = model::qwen4exp();
-  for (const model::Q4Placement& p : {model::Q4Placement::one(d), model::Q4Placement::two(d, 24)})
-    for (uint32_t dev = 0; dev < p.devices; ++dev) {
-      const rq::PersistentSizes ps = rq::persistent_sizes(d, p, dev, 32768);
-      CHECK_EQ(ps.kv_total(), ps.kv + ps.kv_scale + ps.idx_keys + ps.idx_tail);   // kv_scale: a line under bf16 KV
-      CHECK_EQ(ps.state(), ps.control + ps.gdn_state + ps.conv_ring + ps.ple);
-      CHECK_EQ(ps.total(), ps.kv_total() + ps.state());
-      const rq::VerifySizes vs = rq::verify_sizes(d, p, dev);
-      CHECK_EQ(gs::bytes(vs), rq::gdn_pend_bytes(d, p, dev) + rq::ple_verify_bytes(d, p, dev));
-      CHECK_EQ(gs::bytes(vs, gs::Group::State), gs::bytes(vs));
-    }
+  for (const model::Qwen4ExpDesc& c : {d, model::q4_tp_card(d, 0)}) {
+    const model::Q4Placement p = model::Q4Placement::one(c);
+    const rq::PersistentSizes ps = rq::persistent_sizes(c, p, 32768);
+    CHECK_EQ(ps.kv_total(), ps.kv + ps.kv_scale + ps.idx_keys + ps.idx_tail);   // kv_scale: a line under bf16 KV
+    CHECK_EQ(ps.state(), ps.control + ps.gdn_state + ps.conv_ring + ps.ple);
+    CHECK_EQ(ps.total(), ps.kv_total() + ps.state());
+    const rq::VerifySizes vs = rq::verify_sizes(c, p);
+    CHECK_EQ(gs::bytes(vs), rq::gdn_pend_bytes(c, p) + rq::ple_verify_bytes(c));
+    CHECK_EQ(gs::bytes(vs, gs::Group::State), gs::bytes(vs));
+  }
   const rq::ScratchSizes ss = rq::scratch_sizes(d, 32768, rq::kVerifyRows);
   CHECK_EQ(ss.total(), ss.H + ss.xn + ss.x + ss.partials + ss.down_f32 + ss.inj + ss.ab + ss.gdn_o + ss.idx_f32 +
                            ss.idx_q + ss.scores + ss.list + ss.diag + ss.attn_q + ss.attn_gate + ss.attn_part +

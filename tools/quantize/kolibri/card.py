@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 """Stage `card` of tools/quantize_kolibri1.sh: the model card for
-urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ.
+urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ (Bienenelfe 1.1, tools/quantize_bienenelfe11.sh:
+urakozz/Bienenelfe-1.1-W4A16-g64-AutoRound-GPTQ - the export's model_type picks the text).
 
-    card.py --work <OUT> [--arm auto|<arm name>] [--repo urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ]
+    card.py --work <OUT> [--arm auto|<arm name>] [--repo <HF repo>]
 
 Picks the arm to publish - `auto`: the tuned arm with int4 attention if it clears every bar (KL DE <
 0.069, KL EN <= 0.013), else the tuned arm with bf16 attention if that does, else none (exit 2: no
@@ -36,6 +37,22 @@ def pct(x):
     return f"{x * 100:.2f} %"
 
 
+INTRO = {
+    "kolibri1": "Aleph Alpha's [Kolibri-1](https://huggingface.co/Aleph-Alpha/Kolibri-1-BF16) (78B total / 3.46B active, "
+                "German and English)",
+    "kolibri1_1": "Aleph Alpha's [Bienenelfe 1.1](https://huggingface.co/Aleph-Alpha/Bienenelfe-1.1) (Kolibri-1's mixture "
+                  "of experts with sparse indexed attention on every fifth layer and a dense MLP on the first two, "
+                  "German and English; released as block-scaled FP8 and dequantised to bf16 here before quantising)",
+}
+FILES = {"kolibri1": "`modeling_kolibri1.py` / `configuration_kolibri1.py`",
+         "kolibri1_1": "`modeling_kolibri1_1.py` / `configuration_kolibri1_1.py` / `indexed_attention.py` (with "
+                       "Kolibri-1's `modeling_kolibri1.py` / `configuration_kolibri1.py`, which they import)"}
+SCRIPT = {"kolibri1": "`tools/quantize_kolibri1.sh` in b70-inference-server (stages calib, coverage, rtn, tune, "
+                      "eval, check, card)",
+          "kolibri1_1": "`tools/quantize_bienenelfe11.sh` in b70-inference-server (stages bf16, calib, coverage, rtn, "
+                        "tune, eval, check, card)"}
+
+
 def render(arm: str, work: str, repo: str) -> str:
     ev = C.read_json(os.path.join(work, "eval", "eval.json"))
     cov_p = os.path.join(work, "coverage.json")
@@ -48,23 +65,30 @@ def render(arm: str, work: str, repo: str) -> str:
     chk = C.read_json(chk_p) if os.path.exists(chk_p) else {}
     attn = recipe.get("attn", "?")
     ar = recipe.get("autoround", {})
+    v = C.variant(export)
+    cfg = C.read_json(os.path.join(export, "config.json"))
+    mt = cfg["model_type"]
+    n_moe = cfg["num_hidden_layers"] - len(cfg.get("mlp_only_layers") or [])
     L = []
-    L += ["---", "license: apache-2.0", "language:", "- de", "- en", "base_model: Aleph-Alpha/Kolibri-1-BF16",
-          "pipeline_tag: text-generation", "tags:", "- kolibri1", "- moe", "- auto-round", "- gptq", "- int4", "---", ""]
+    L += ["---", "license: apache-2.0", "language:", "- de", "- en", f"base_model: {v['model']}",
+          "pipeline_tag: text-generation", "tags:", f"- {mt}", "- moe", "- auto-round", "- gptq", "- int4", "---", ""]
     L += [f"# {repo.split('/')[-1]}", "",
-          "Aleph Alpha's [Kolibri-1](https://huggingface.co/Aleph-Alpha/Kolibri-1-BF16) (78B total / 3.46B active, "
-          "German and English) quantised to **int4, group size 64, symmetric** with "
+          f"{INTRO[mt]} quantised to **int4, group size 64, symmetric** with "
           "[AutoRound](https://github.com/intel/auto-round), exported in the GPTQ layout "
           "(`auto_round:auto_gptq`), with a **German-first calibration**. Made for the "
           "[b70-inference-server](https://github.com/urakozz) engine (Intel Arc Pro B70), loadable by anything "
           "that reads symmetric GPTQ v1 int4 (`w = (q - 8) * scale`, `qzeros` 0x77777777, no `g_idx` permutation).", ""]
     L += ["## What is quantised", "",
           "| tensors | precision |", "|---|---|",
-          "| routed experts `mlp.experts.*.{gate,up,down}_proj` (50 x 384 x 3) | int4 g64 symmetric |",
+          f"| routed experts `mlp.experts.*.{{gate,up,down}}_proj` ({n_moe} x {cfg['num_experts']} x 3) "
+          "| int4 g64 symmetric |",
           f"| attention `self_attn.{{q,k,v,o}}_proj` | {'int4 g64 symmetric' if attn == 'int4' else 'bf16'} |",
           "| router `mlp.gate`, `moe.router.expert_bias` | bf16 (routing must not move) |",
           "| shared experts `mlp.shared_experts.*` | int4 g64 (as the routed experts) |",
-          "| norms, `embed_tokens`, `lm_head` | bf16 |", ""]
+          "| norms, `embed_tokens`, `lm_head` | bf16 |"]
+    if mt == "kolibri1_1":
+        L += [f"| dense MLP `mlp.{{gate,up,down}}_proj` of layers {', '.join(map(str, cfg['mlp_only_layers']))} | bf16 |"]
+    L += [""]
     if chk:
         L += [f"Size: {chk.get('bytes_total', 0) / 1e9:.1f} GB ({chk.get('int4_linears', '?')} int4 linears). "
               f"Every bf16 tensor is bitwise the original's.", ""]
@@ -79,12 +103,15 @@ def render(arm: str, work: str, repo: str) -> str:
             mark = " **(this checkpoint)**" if name == arm and s in ("DE", "EN") else ""
             L.append(f"| {name}{mark} | {s} | {m['tokens']} | "
                      f"{m['kl']:.4f} | {pct(m['top1'])} | {m['ppl_bf16']:.3f} | {m['ppl_quant']:.3f} |")
-    L += ["", f"Bars: KL DE < {C.BAR_DE_TARGET} (Aleph Alpha's FP8) target, < {C.BAR_DE_MIN} "
+    L += ["", ("Kolibri-1's bars (none are published for this model): " if mt != "kolibri1" else "Bars: ")
+          + f"KL DE < {C.BAR_DE_TARGET} (Aleph Alpha's FP8) target, < {C.BAR_DE_MIN} "
               f"(the community asymmetric g128 GPTQ) minimum, KL EN <= {C.BAR_EN}. This checkpoint: "
               f"DE {r['lang'].get('de', {}).get('kl', float('nan')):.4f}, EN {r['lang'].get('en', {}).get('kl', float('nan')):.4f} - "
               f"target {'met' if r['bars']['de_target'] else 'not met'}, minimum {'met' if r['bars']['de_minimum'] else 'NOT met'}.",
-          "", "Published references (their own text sets, so comparable in kind, not to the digit):", ""]
-    for n, d, t, e, te in C.PUBLISHED:
+          ""]
+    if v["published"]:
+        L += ["Published references (their own text sets, so comparable in kind, not to the digit):", ""]
+    for n, d, t, e, te in v["published"]:
         L.append(f"- {n}: KL DE {d}, top-1 DE {pct(t)}" + (f"; KL EN {e}, top-1 EN {pct(te)}" if e else ""))
     L += ["", "## Calibration", "",
           f"{man['nsamples_base']} base rows of {man['seqlen']} tokens"
@@ -123,15 +150,14 @@ def render(arm: str, work: str, repo: str) -> str:
           f"- call: `{recipe.get('call', '?')}`",
           f"- {'RTN (iters 0)' if recipe.get('iters') == 0 else 'sign-SGD tuning, ' + str(recipe.get('iters')) + ' iterations'}, "
           f"{recipe.get('calib_rows')} calibration rows (sha256 `{recipe.get('calib_sha256', '')[:16]}...`)",
-          "- the model class: `modeling_kolibri1.py` / `configuration_kolibri1.py` (in this repository; "
+          f"- the model class: {FILES[mt]} (in this repository; "
           "a transformers port of Aleph Alpha's vLLM plugin, Apache-2.0)",
-          "- reproduce: `tools/quantize_kolibri1.sh` in b70-inference-server (stages calib, coverage, rtn, tune, "
-          "eval, check, card)", ""]
+          f"- reproduce: {SCRIPT[mt]}", ""]
     L += ["## Loading", "",
           "- transformers: `AutoModelForCausalLM.from_pretrained(repo, trust_remote_code=True)` with an int4 GPTQ "
           "backend (the checkpoint is AutoRound's `auto_round:auto_gptq` export).",
-          "- vLLM: with Aleph Alpha's `aleph-alpha-inference` plugin (the `kolibri1` architecture), as a GPTQ "
-          "checkpoint.",
+          f"- vLLM: with Aleph Alpha's `aleph-alpha-inference` plugin (the `{mt}` architecture), as a GPTQ "
+          "checkpoint" + (" (its sparse layers run at tensor parallel 1 only)." if mt == "kolibri1_1" else "."),
           "- Chat template, reasoning switch and tool-call format are the original's (ChatML, `<think>`, "
           "hermes-style JSON in `<tool_call>`).", "",
           "## License", "", "Apache-2.0, as the original weights.", ""]
@@ -142,7 +168,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work", required=True)
     ap.add_argument("--arm", default="auto")
-    ap.add_argument("--repo", default="urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ")
+    ap.add_argument("--repo", help="default: the model's (VARIANTS)")
     a = ap.parse_args()
     ev = C.read_json(os.path.join(a.work, "eval", "eval.json"))
     arm = pick(ev["arms"], a.arm)
@@ -152,12 +178,13 @@ def main() -> None:
                                                round(v["lang"].get("en", {}).get("kl", -1), 4))
                                            for k, v in ev["arms"].items()}), file=sys.stderr)
         sys.exit(2)
-    text = render(arm, a.work, a.repo)
     export = ev["arms"][arm]["export"]
+    repo = a.repo or C.variant(export)["repo"]
+    text = render(arm, a.work, repo)
     with open(os.path.join(export, "README.md"), "w", encoding="utf-8") as f:
         f.write(text)
     C.log(f"card for {arm}: {os.path.join(export, 'README.md')}")
-    print(f"publish: huggingface-cli upload {a.repo} {export} .")
+    print(f"publish: huggingface-cli upload {repo} {export} .")
 
 
 if __name__ == "__main__":

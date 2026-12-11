@@ -21,8 +21,9 @@
 //       at K 3 (16 rows), and slots 0..5 at K 3 (24 rows, padded to 32) against all eight (32 rows) - every row of the
 //       shared slots' ids and full logits equal (the padding and a neighbour change no row's bits).
 //   W2  the 32-row step against each slot's own 4-row step from the same state: the ids printed (the DPAS attention
-//       rounds apart from the narrow lists' v2), and after its commit every slot's lone steps run on its flushed
-//       pending rows.
+//       rounds apart from the narrow lists' v2); after its commit every slot's state saved (the flush replays its
+//       pending rows) is bitwise the same step's state whose pending rows the slot's own verify list replays, and its
+//       lone steps run.
 //   L5  the batched drafts (draft_rows: one head pass per draft index for slots 0..2) against each slot's own draft
 //       lists from the same state: the drafts printed (equal unless a near-tie: the small-batch lm_head rounds
 //       differently from the M = 1 GEMV).
@@ -36,11 +37,15 @@
 //   D1  a slot alone is today's tp DFlash engine: the prose prompt and 6 greedy rounds at K 7 in a one-sequence
 //       engine and in slot 1 give the same ids;
 //   D2  two slots' rounds at K 3 together (draft_tap_rows, then one 8-row verify_rows) give each slot the ids of its
-//       rounds alone (its own 4-row steps), bitwise - the int4 drafter's batched draft (every slot its block of the
-//       32-row list) alone or beside another.
+//       rounds alone (its own 4-row steps) and of its rounds on its own lists (draft_tap, verify), bitwise - the int4
+//       drafter's batched draft (every slot its block of the 32-row list) alone or beside another; each slot's state
+//       saved after the rounds together (the flush replays its pending rows) is bitwise its state after its rounds
+//       alone, whose pending rows its own verify list replays. (Its own lists' rounds give the same ids, not the same
+//       state: the delta-net states part from the fourth GDN layer on, the first after an attention layer.)
 //   D4  four slots' rounds at K 7 together (the batched draft of four blocks, one 32-row verify_rows) against each
 //       alone (its block alone, its 8-row step): the ids printed (the 32-row list's DPAS attention rounds apart from
-//       the 8-row v2), every round completing.
+//       the 8-row v2), every round completing; each slot's state saved after them (the flush) bitwise the same rounds'
+//       state whose pending rows the slot's own verify list replays.
 // `runs [int8] [dflash]` (tp_slots_runs_test, _runs_int8_, _runs_dflash_): several slots' prompt rows in one call of two
 // passes (TpEngine::prefill_runs), the pool's engine (MTP head, or the drafter without it), the KV form B70_KV_CACHE's:
 //   P-R1  one run is TpEngine::prefill: 1,200 ids (one pair), and a 300-id run after 1,500 ids - the slot's state and
@@ -54,6 +59,7 @@
 // 645,120 positions.
 // argv: [1] the checkpoint; [2] "int8" - the prompt pass on l0-int8 (tp_slots_int8_test), else l0; or "dflash"; or "runs"; or "far".
 // Exits 77 (SKIP) with fewer than two GPUs or without peer access both ways.
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -128,6 +134,28 @@ std::vector<float> rows_logits(const TpEngine& e, uint32_t r0, uint32_t n) {
   std::vector<float> out(size_t(n) * V);
   e.read_rows_logits_into(out.data(), r0, n);
   return out;
+}
+
+// The delta-net part of the selected slot's saved state (save_state's layout: every GDN layer's heads, then the conv
+// rows), its pending rows replayed into it by the flush.
+std::vector<uint8_t> gdn_state(const TpEngine& e) {
+  std::vector<uint8_t> st(e.state_bytes());
+  e.save_state(st.data());
+  const model::ModelDesc& d = model::qwen38();
+  constexpr size_t kD = model::Qwen35::kGdnHeadDim;
+  st.resize(size_t(d.gdn_layers) * d.gdn_v_heads * kD * kD * 4);
+  return st;
+}
+
+// The same with the pending rows replayed by the slot's own verify list at K `k` instead (its drafts first): the
+// verify clears the pending count, so save_state's flush has nothing left to replay.
+std::vector<uint8_t> gdn_state_replayed(TpEngine& e, uint32_t k) {
+  if (e.has_drafter())
+    e.draft_tap(k, 0.0f, 0);
+  else
+    e.draft(k);
+  e.verify(k);
+  return gdn_state(e);
 }
 
 // The engine with the split DFlash drafter (the drafter first: the engine borrows it), no MTP head.
@@ -214,16 +242,28 @@ int dflash_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const
       e.ingest(s == 0 ? prose : code);
     }
   };
-  std::vector<std::vector<uint32_t>> alone(2), together(2);
+  std::vector<std::vector<uint32_t>> alone(2), together(2), own(2);
+  std::vector<std::vector<uint8_t>> alone_state(2);
   for (uint32_t s : {0u, 1u}) {
     prepare();
     dflash_rounds(e, {s}, 4, 3, false, alone);
+    alone_state[s] = gdn_state_replayed(e, 3);
+    prepare();
+    dflash_rounds(e, {s}, 4, 3, true, own);
   }
   prepare();
   dflash_rounds(e, {0, 1}, 4, 3, false, together);
   CHECK(together == alone);
-  std::printf("D2 ok: two slots' rounds together = each alone (%zu / %zu ids)\n", together[0].size(),
-              together[1].size());
+  CHECK(together == own);
+  for (uint32_t s : {0u, 1u}) {
+    e.select(s);
+    if (gdn_state(e) != alone_state[s]) {
+      std::fprintf(stderr, "D2: slot %u's flushed state after the rounds together differs from its rounds alone\n", s);
+      CHECK(false);
+    }
+  }
+  std::printf("D2 ok: two slots' rounds together = each alone = each on its own lists (%zu / %zu ids); each slot's "
+              "flushed state = its rounds alone replayed by its own verify\n", together[0].size(), together[1].size());
   // D3: a row step whose crossing fails (card 1's list dropped) with a slot's projection deferred: the step throws
   // within its bounds, and reset() recovers every slot.
   {
@@ -269,6 +309,11 @@ int dflash_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const
     }
     prepare4();
     dflash_rounds(e, {0, 1, 2, 3}, 3, 7, false, together4);
+    std::vector<std::vector<uint8_t>> flushed(4);
+    for (uint32_t s = 0; s < 4; ++s) {
+      e.select(s);
+      flushed[s] = gdn_state(e);
+    }
     std::printf("D4: four slots at K 7 together (32 rows) against each alone:");
     for (uint32_t s = 0; s < 4; ++s) {
       CHECK(!together4[s].empty());
@@ -277,6 +322,18 @@ int dflash_mode(l0::Context& d0, l0::Context& d1, const std::string& ckpt, const
       std::printf(" slot %u %zu / %zu ids equal before parting;", s, same, together4[s].size());
     }
     std::printf("\n");
+    std::vector<std::vector<uint32_t>> again(4);
+    prepare4();
+    dflash_rounds(e, {0, 1, 2, 3}, 3, 7, false, again);
+    CHECK(again == together4);
+    for (uint32_t s = 0; s < 4; ++s) {
+      e.select(s);
+      if (gdn_state_replayed(e, std::min(7u, e.max_verify_k())) != flushed[s]) {
+        std::fprintf(stderr, "D4: slot %u's flushed state differs from its own verify's replay\n", s);
+        CHECK(false);
+      }
+    }
+    std::printf("D4 ok: every slot's state flushed after the 32-row rounds = its own verify's replay, bitwise\n");
   }
   std::printf("tp_slots_test dflash OK\n");
   return 0;
@@ -701,11 +758,24 @@ int main(int argc, char** argv) {
     // W2: the 32-row step above (ids_b: slots 0..5) against each slot's own 4-row step from the same state.
     uint32_t agree = 0;
     std::vector<uint32_t> wide(e.rows_ids(), e.rows_ids() + 4 * kSlots);
+    std::vector<std::vector<uint8_t>> flushed(kSlots);
     for (uint32_t s = 0; s < kSlots; ++s) {
       e.select(s);
       e.commit(3, wide[4 * s + 3]);
-      CHECK_EQ(e.generate(2).size(), 2u);   // a lone step over the flushed pending rows
+      flushed[s] = gdn_state(e);
+      CHECK_EQ(e.generate(2).size(), 2u);   // a lone step after the row step
     }
+    row_step(8, ids_b, lg_b, 8);   // the same step again: each slot's pending rows replayed by its own verify
+    CHECK(std::equal(wide.begin(), wide.end(), ids_b.begin()));
+    for (uint32_t s = 0; s < kSlots; ++s) {
+      e.select(s);
+      e.commit(3, wide[4 * s + 3]);
+      if (gdn_state_replayed(e, 3) != flushed[s]) {
+        std::fprintf(stderr, "W2: slot %u's flushed state differs from its own verify's replay\n", s);
+        CHECK(false);
+      }
+    }
+    std::printf("W2 ok: every slot's state flushed after the 32-row step = its own verify's replay, bitwise\n");
     for (uint32_t s = 0; s < kSlots; ++s) {
       prepare_all();
       e.select(s);

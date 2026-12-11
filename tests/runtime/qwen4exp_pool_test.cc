@@ -1,38 +1,38 @@
 // Qwen3.8-Flash-Next's several requests on the KV page pool (GPU only; label checkpoint;qwen4exp; SKIP 77 without the
-// checkpoint, and under pp2 / tp with one GPU):
-//   qwen4exp_pool_test <checkpoint> <ids> one|pp2|tp [kv8] [seqs:N]
-// on one card, two cards' pp (the default split) or tp, with the MTP head, N requests (default 4) on the pool. A
+// checkpoint, and under tp with one GPU):
+//   qwen4exp_pool_test <checkpoint> <ids> one|tp [kv8] [seqs:N]
+// on one card or two cards' tp, with the MTP head, N requests (default 4) on the pool. A
 // request's run (its trace): a prompt fed in pieces (prefill calls of kBlock ids, so pieces of several requests
 // interleave page by page), then 12 greedy MTP iterations at K 3 (draft, verify, accept, commit), recording every id
 // and the logits after each commit. The one-request engine (desc.seqs 1, contiguous KV) gives each prompt's trace
 // alone; then the pool engine:
 //   P1 a lone request on the pool (request 0, then the last request) is bitwise its trace on the one-request engine;
-//      one card / pp: every layer's persistent bytes too (read_layer_state, the KV through its page table);
+//      one card: every layer's persistent bytes too (read_layer_state, the KV through its page table);
 //   P2 the page tables: after every pool call (each prompt piece, each iteration, each reset) every request's table as
-//      every device / card holds it equals the host pool's; the pages free plus those held are the pool's;
+//      the card (tp: each card) holds it equals the host pool's; the pages free plus those held are the pool's;
 //   P3 N requests interleaved piece by piece and iteration by iteration (their pages scattered over the pool): each
 //      bitwise itself alone;
 //   P4 the pages given back: after every request's reset all pages are free, and the interleaved run again (now over
 //      pages other requests wrote and gave back) is bitwise the first;
 //   P5 a snapshot taken from one request (its first block: state and KV) restored into another (other pages) and its
 //      prompt continued: bitwise the first request's trace alone;
-//   P6 memory_use is the plan's (one card / pp: plan, tp: tp_plan): the pool once, every request's own state, scratch
-//      and hand-off (tp: crossings), and on one card the shared rows' stage (build_rows).
+//   P6 memory_use is the plan's (one card: plan, tp: tp_plan): the pool once, every request's own state, scratch
+//      (tp: and crossings), and on one card the shared rows' stage (build_rows).
 // Both engines load the same expert tier, 8 of each layer's 512 experts resident and the rest read from host memory
 // (more than the prompt scratch lends on the 4-layer synthetic), so
 // the pool engine lends each idle request's own buffers to the tier (Q4LendState::add_request): every request above
 // starts on buffers it took back from the tier and zeroed, and its ids are held to its run alone.
-//   P7 every request on its own thread (bind: b70-serve's form - pp's two in flight, tp's turns a step at a time), its
+//   P7 every request on its own thread (bind: b70-serve's form - tp's turns a step at a time), its
 //      prompt in pieces and its iterations: each bitwise itself alone, and every page free after the resets.
-// With `pass`: several requests' prompt pieces in one pass (Qwen4ExpEngine::prefill_runs - pp2: two passes walked as a
-// pair - or Qwen4ExpTpEngine::prefill_runs, a 4096-row scratch), each ending piece's head after it (prefill_head),
+// With `pass`: several requests' prompt pieces in one pass (Qwen4ExpEngine::prefill_runs or
+// Qwen4ExpTpEngine::prefill_runs, a 4096-row scratch), each ending piece's head after it (prefill_head),
 // then the requests' iterations - each request against its trace alone on the one-request engine at the same cuts
 // (prefill of each piece), every piece's rows and the pass's on the same side of the small GEMM's 1024 rows:
-//   B1 a lone request's pieces of 1536 ids a pass each: bitwise prefill() (pp2 / tp: it is prefill());
+//   B1 a lone request's pieces of 1536 ids a pass each: bitwise prefill() (tp: it is prefill());
 //   B2 two requests' pieces of 1536 ids into passes of 3072 rows, and three requests' of 1280 into 3840: each bitwise
 //      itself alone (B4: the others' different prompts leave its pages and state alone);
 //   B3 every request's pieces of 128 ids into passes of up to 512 rows: each bitwise itself alone;
-//   pp2 / tp: B6 up to four requests' 2048 ids into two passes of 4096 rows (pp2: a pair; tp: two in flight), and B7
+//   tp: B6 up to four requests' 2048 ids into two passes of 4096 rows (two in flight), and B7
 //      two requests' 2560 ids into 4096 + 1024 rows - the second's run split over both passes, alone cut the same
 //      way (1536, then 1024): each bitwise itself alone.
 // With `rows` (one card): the requests' prompts in pieces as above, then each iteration's verifies in one list
@@ -74,7 +74,7 @@ constexpr uint32_t kIters = 12, kK = 3, kPiece = rq::Qwen4ExpEngine::kBlock;
 struct Trace {
   Ids ids;
   std::vector<std::vector<float>> logits;   // after each commit
-  std::vector<std::vector<uint8_t>> layers; // one card / pp: every layer's persistent bytes at the end
+  std::vector<std::vector<uint8_t>> layers; // one card: every layer's persistent bytes at the end
   bool operator==(const Trace& o) const { return ids == o.ids && logits == o.logits && layers == o.layers; }
 };
 const char* first_difference(const Trace& a, const Trace& b) {
@@ -89,12 +89,21 @@ std::vector<Ids> pieces(const Ids& p, size_t cut = kPiece) {
 }
 
 template <class E>
-uint32_t devices_of(E& e) {
-  if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>) return 2;
-  else return e.devices();
+uint32_t cards_of(E&) {
+  return std::is_same_v<E, rq::Qwen4ExpTpEngine> ? 2 : 1;
+}
+template <class E>
+std::vector<uint32_t> page_table(E& e, uint32_t card, uint32_t seq) {
+  if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>) return e.read_page_table(card, seq);
+  else return e.read_page_table(seq);
+}
+template <class E>
+runtime::MemoryComponents memory_of(E& e, uint32_t card) {
+  if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>) return e.memory_use(card);
+  else return e.memory_use();
 }
 
-// P2: every request's table on every device / card is the host pool's, and the pages add up.
+// P2: every request's table on the card (tp: each card) is the host pool's, and the pages add up.
 template <class E>
 int check_tables(E& e, const char* after) {
   uint32_t held = 0;
@@ -102,9 +111,9 @@ int check_tables(E& e, const char* after) {
   for (uint32_t r = 0; r < e.seqs(); ++r) {
     const std::vector<uint32_t> host = e.pool_pages_of(r);
     held += uint32_t(host.size());
-    for (uint32_t dev = 0; dev < devices_of(e); ++dev)
-      if (e.read_page_table(dev, r) != host) {
-        std::fprintf(stderr, "P2: after %s request %u's page table on device %u is not the host pool's\n", after, r, dev);
+    for (uint32_t dev = 0; dev < cards_of(e); ++dev)
+      if (page_table(e, dev, r) != host) {
+        std::fprintf(stderr, "P2: after %s request %u's page table on card %u is not the host pool's\n", after, r, dev);
         return 1;
       }
   }
@@ -438,7 +447,7 @@ int rows_cost(const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t s
     double all = 0;
     for (const auto& [label, us] : prof) {
       const size_t b = label.rfind(' ');   // "<where> <entry> <variant>", "d<card> " ahead in profile_wide's
-      if (b == std::string::npos || b == 0) continue;
+      if (b == std::string::npos || b == 0 || label.ends_with(" span")) continue;
       const size_t a = label.rfind(' ', b - 1) + 1;
       m[label.substr(a, b - a)] += us;
       all += us;
@@ -493,8 +502,8 @@ int run_passes(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, co
       for (size_t i = 0; i < cases[c].reqs.size(); ++i)
         alone[c].push_back(together(*one, {0}, {prompt(cases[c], cases[c].reqs[i])}, bad, cases[c].cut,
                                     cases[c].lens.empty() ? std::vector<size_t>{} : cases[c].lens[i],
-                                    // two devices: a piece alone at one chunk, as in its pass (a lone run is
-                                    // prefill() at its own chunk)
+                                    // tp: a piece alone at one chunk, as in its pass (a lone run is prefill()
+                                    // at its own chunk)
                                     two && cases[c].cut > 1024 && cases[c].reqs.size() > 1 ? rq::kPfCWide : 0)[0]);
   }
   std::unique_ptr<E> e = build(n);
@@ -546,12 +555,12 @@ int run(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, const Ids
       plan = rq::plan(md.desc, md.placement, e->max_len(), false, true);
       e->build_rows();   // one card: the shared rows' stage the plan counts (b70-serve builds it)
     }
-    for (uint32_t dev = 0; dev < devices_of(*e); ++dev) {
-      const runtime::MemoryComponents m = e->memory_use(dev);
-      std::printf("P6: device %u kv %zu / plan %zu, decode state %zu / %zu\n", dev, m.kv, plan[dev].kv,
+    for (uint32_t dev = 0; dev < cards_of(*e); ++dev) {
+      const runtime::MemoryComponents m = memory_of(*e, dev);
+      std::printf("P6: card %u kv %zu / plan %zu, decode state %zu / %zu\n", dev, m.kv, plan[dev].kv,
                   m.decode_state, plan[dev].decode_state);
       if (m.kv != plan[dev].kv || m.decode_state != plan[dev].decode_state) {
-        std::fprintf(stderr, "P6: device %u's allocation is not its plan\n", dev);
+        std::fprintf(stderr, "P6: card %u's allocation is not its plan\n", dev);
         ++bad;
       }
     }
@@ -658,7 +667,7 @@ int run(const std::function<std::unique_ptr<E>(uint32_t seqs)>& build, const Ids
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: qwen4exp_pool_test <checkpoint> <ids> one|pp2|tp [kv8] [seqs:N] [pass|rows]\n");
+    std::fprintf(stderr, "usage: qwen4exp_pool_test <checkpoint> <ids> one|tp [kv8] [seqs:N] [pass|rows]\n");
     return 2;
   }
   std::string why;
@@ -668,7 +677,7 @@ int main(int argc, char** argv) {
     return 77;
   }
   const std::string mode = argv[3];
-  CHECK(mode == "one" || mode == "pp2" || mode == "tp");
+  CHECK(mode == "one" || mode == "tp");
   bool kv8 = false, pass = false, rows = false, cost = false;
   uint32_t n = 4;
   for (int i = 4; i < argc; ++i) {
@@ -711,19 +720,14 @@ int main(int argc, char** argv) {
   } else {
     qwen4exp_rig::Options base;
     base.max_len = max_len;
-    base.devices = mode == "pp2" ? 2 : 1;
     base.mtp = true;
-    qwen4exp_rig::open(rig, base.devices);
-    const model::Q4Placement pl = qwen4exp_rig::placement(d, base);
-    rq::ExpertBudget b = rq::expert_budget(d, pl, max_len, true, true, true,
-                                           {rig.c0->memory_bytes(), rig.c1 ? rig.c1->memory_bytes() : 0}, reserve);
-    for (uint32_t i = 0; i < pl.devices && !cost; ++i)   // 8 of each layer's 512
-      b.cache[i] = size_t(pl.end(i) - pl.first(i)) * (d.experts / 64) * b.expert_bytes;
+    const model::Q4Placement pl = model::Q4Placement::one(d);
+    rq::ExpertBudget b = rq::expert_budget(d, pl, max_len, true, true, true, {rig.c0->memory_bytes(), 0}, reserve);
+    if (!cost) b.cache[0] = size_t(d.layers) * (d.experts / 64) * b.expert_bytes;   // 8 of each layer's 512
     const rq::ExpertTier tier = rq::fill_tier(d, b, nullptr);
     const std::function<std::unique_ptr<rq::Qwen4ExpEngine>(uint32_t)> build = [&](uint32_t seqs) {
           qwen4exp_rig::Options o;
           o.max_len = max_len;
-          o.devices = mode == "pp2" ? 2 : 1;
           o.tier = &tier;
           o.mtp = true;
           o.kv8 = kv8;
@@ -734,7 +738,7 @@ int main(int argc, char** argv) {
           qwen4exp_rig::build(rig, snap, o);
           return std::unique_ptr<rq::Qwen4ExpEngine>(rig.eng.release());
         };
-    bad = pass ? run_passes<rq::Qwen4ExpEngine>(build, src, n, mode == "pp2")
+    bad = pass ? run_passes<rq::Qwen4ExpEngine>(build, src, n, false)
           : cost ? rows_cost(build, src, n)
           : rows ? run_rows(build, src, n)
                  : run<rq::Qwen4ExpEngine>(build, src, n);

@@ -7,7 +7,7 @@
 #include "l0/context.h"
 #include "l0/memory.h"
 #include "loader/qwen4exp_loader.h"
-#include "runtime/capture.h"   // CapturedStep, StageLink - the same records
+#include "runtime/capture.h"   // CapturedStep - the same records
 #include "runtime/qwen4exp/qwen4exp_buffers.h"
 #include "runtime/qwen4exp/qwen4exp_cpu_experts.h"
 
@@ -19,8 +19,8 @@
 // **The pending combine.** The residual H (4 streams x 2560 bf16) is materialised only by the combines: a
 // block's output y and its inject weights are folded into H by the NEXT q4_hc_combine_norm (vLLM's fusion), so
 // the walk carries what is pending - the embedding (layer 0: _E), a mixer's GEMV slices (_S<S>), the MoE's y
-// (_Y) or nothing (_X) - into the next combine; the PLE layer and device 0's end on two cards materialise it
-// with a combine-only _Y_NN. One gated residual = combine_norm, the down||inject gemv_bf16, up_mix:
+// (_Y) or nothing (_X) - into the next combine; the PLE layer materialises it with a combine-only _Y_NN. One gated
+// residual = combine_norm, the down||inject gemv_bf16, up_mix:
 //
 //   device 0     embed_gather (into x; layer 0's combine _E repeats it into the 4 streams)
 //   GDN layer    hc(attn) [3] - qkv||z GEMV, a||b gemv_bf16, gdn_step, prep_gated_head _SIG, out_proj GEMV -
@@ -37,21 +37,15 @@
 // host-USM rows [qsa layers][M][kListRow] the caller writes before each replay, and q4_qsa_score / _select are not
 // in the list (2 launches fewer a QSA layer).
 //
-// **Two cards** (`link` non-null; cut and hand-offs): device 0's list ends with a combine-only _Y_NN
-// (the MATERIALISED H, as vLLM's PP carries it) and hands H off: a device-to-device copy into the landing buffer
-// and a barrier signalling the cross-device event. Device 1's list starts with the wait, the copy into its own H,
-// then its first layer with
-// nothing pending (_X; the PLE layer's prologue skips its _Y_NN when it is device 1's first layer).
-//
 // tap (debug): H copied to tap row l right after the combine that materialises layer l's output (the next
-// layer's first combine, the PLE prologue's, device 0's last, or the final mixer's) - the reference's H.L<l>.
+// layer's first combine, the PLE prologue's, or the final mixer's) - the reference's H.L<l>.
 //
 // **lists** (`spec.kind`; runtime/engine.h's draft / verify / commit contracts):
 //   Verify at M = k + 1 rows, every device: the decode list at M rows (Control::cur_token[0..M) the ids, positions
 //     pos .. pos + M - 1; every kernel row-independent - the verify row r IS the M = 1 step at its position)
 //     with gdn_step_defer_M<M>_G1 (the rows the last commit left replayed into the state
 //     first, the M rows' recurrence inputs into the other parity of the pending rows, no per-row state) and, on the PLE
-//     layer at M > 1, q4_pf_ple's gate / conv / ring at C = 4 for q4_ple_block; the hand-off carries M rows; on the
+//     layer at M > 1, q4_pf_ple's gate / conv / ring at C = 4 for q4_ple_block; on the
 //     last device the final mixer, lm_head and argmax at M (out_token[0..M), pos += M), then a copy of the M
 //     pre-mixer rows of H into the head's hh rows 1..M, then the head's KV pass over the M rows - positions pos - 1 ..
 //     pos + M - 2 (the head's Control), inputs (hh[r], cur_token[r]) = (R_{pos-1+r}, t_{pos+r}): q4_mtp_norm,
@@ -76,10 +70,12 @@
 //     step is the DEFERRED build (its conv ring is 32 deep), K / V and the compressed keys are per position (a
 //     rejected row's are rewritten before any row reads them). The MoE is the union read (with `cpu`, its CPU route;
 //     tp: the card's halves, the two cards' partials summed between the down and the finish over the list's own
-//     crossings - the Q4TpBinding's link / moe are the 16-row ones). The 8-row lists (one card, pp or tp, M = 5..8
+//     crossings - the Q4TpBinding's link / moe are the 16-row ones). The 8-row lists (one card or tp, M = 5..8
 //     rows: the DFlash drafter's 4..7 drafts) are this form at M rows, their ids in Control::cur_token / out_token (8
 //     slots; tp: the winners' values in out_value) and the engine's copy in wide_cur (the PLE gather's and the
 //     commit's), without the head's KV pass beside the drafter (tp: over the 16-row lists' crossings).
+//     At the shape set's hc_tail_rows (q4m's 16 rows) a normed combine after the MoE's finish (and under tp after
+//     tp_sum) runs in that launch (the _HCT forms, q4_hc_tail.h: one launch fewer a gated residual, the same bits).
 //   WideCommit (every device): after commit(j) of a Wide list, the ring writes of rows 0..j - q4_qsa_ring of every QSA
 //     layer from its wide_idx rows, q4_pf_ple_ring on the PLE layer's device, and the head's q4_qsa_ring from the
 //     head pass's indexer rows (b.idx_f32, which only the head pass writes in the Wide list) on the last device (tp:
@@ -111,7 +107,7 @@ struct ListSpec {
   CaptureOptions opt;
   // Probes only: launch i signals prof->events[i] (runtime/capture.h's ProfileEvents; observes only).
   ProfileEvents* prof = nullptr;
-  // Decode / Verify, one card, pp or tp: each MoE layer with a host mirror hands its host-RAM experts
+  // Decode / Verify, one card or tp: each MoE layer with a host mirror hands its host-RAM experts
   // to the CPU (qwen4exp_cpu_experts.h: the copies out, `ready`, gate||up _CPU, the wait on `done`, down _CPU); `card` is
   // this list's part (tp: its rank).
   const CpuExperts* cpu = nullptr;
@@ -121,10 +117,10 @@ struct ListSpec {
   // the engine writes them before each commit. The list reads no other Control, so it may ride a later submission.
   void* commit_ctl = nullptr;
   void* commit_hctl = nullptr;
-  // Verify or Wide, one card or pp, with the DFlash drafter in place of the MTP head (runtime/tap_drafter.h): after the
+  // Verify or Wide, one card, with the DFlash drafter in place of the MTP head (runtime/tap_drafter.h): after the
   // combine that materialises layer l's output, for each l in `df_layers` this device holds, tap_mean writes the mean
   // of H's four streams of the list's M rows into `df_taps` (bf16 [rows][df_layers.size()][hidden], row r at its
-  // offset, tap t at t x hidden; device 0's straight into the drafter's device's memory, before its hand-off) - or,
+  // offset, tap t at t x hidden) - or,
   // where the taps are read at the next layer's attention input (kernels::qwen4exp::taps_at_read), the device holding
   // layer l + 1 copies that layer's x rows there. Such a
   // list has no head's KV pass and needs no MtpBinding.
@@ -178,7 +174,7 @@ struct Q4TpBinding {
 };
 
 CapturedStep build(l0::Context& ctx, const loader::Q4LoadedModel& m, const loader::Q4DevicePart& part,
-                   Qwen4ExpBuffers& b, const runtime::StageLink* link, l0::Mem* tap = nullptr,
+                   Qwen4ExpBuffers& b, l0::Mem* tap = nullptr,
                    const l0::Mem* injected = nullptr, const ListSpec& spec = {}, const MtpBinding* mtp = nullptr,
                    const Q4TpBinding* tp = nullptr);
 

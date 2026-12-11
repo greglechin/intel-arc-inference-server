@@ -28,6 +28,7 @@
 #include "runtime/prompt_media.h"
 #include "runtime/side_thread.h"
 #include "runtime/tap_drafter.h"
+#include "runtime/top_logits.h"
 
 // Qwen3.8 decode with tensor parallelism over two B70s (`b70-decode --parallel tp`).
 //
@@ -44,7 +45,7 @@
 // that logit (Control::out_token / out_value) and advances pos. After both fences the host takes the larger value, ties
 // to the lower id (card 0's ids are the lower half), and writes the winner into BOTH Controls' out_token and
 // cur_token - argmax.cl's comparator, so the id is one card's argmax. That is the one host action per token beside
-// the two fence waits, as --parallel pp's Control mirror is.
+// the two fence waits.
 //
 // **Bounded (T4).** Every fence wait is bounded (TpOptions::timeout_ms) and every in-list wait by spin_limit loads,
 // a failure recorded in each card's state words and every later wait skipping its spin. A failed step throws naming
@@ -97,14 +98,14 @@
 // slot API on both cards - every single-sequence call above acts on the SELECTED slot, whose own lists (plain, MTP
 // verify and draft) are bound to its state on each card; verify_rows runs ONE row list a card over several slots'
 // rows (runtime::build_tp_rows: the crossings at the step's rows) and draft_rows one row draft list a card a draft
-// index (runtime::build_tp_draft_rows), each row's two winners merged as a step's. A slot's own lists keep the slot
-// build (every row's state written, commit moves gdn_live), so a slot alone runs exactly the one-sequence engine's
-// arithmetic over its own state. With the MTP head the row lists exist at 16 and 32 rows too (a step of 9..16 or
-// 17..32 rows runs the wider list, the rows past its n_active the table's padding; their crossings on their own
-// landing laid out for 32 rows), and every row list keeps a run's delta-net rows pending (gdn_step's DEFERRED row
-// build: the run's state read at its state 0 and its committed rows replayed first, commit records the rows in the
-// slot's Control::gdn_pend): one state read and write a run a step, and no state slot a row. A slot's own lists read
-// a flushed state (its flush list replays the pending rows into state 0 on both cards first).
+// index (runtime::build_tp_draft_rows), each row's two winners merged as a step's. With a proposer a slot's own verify
+// lists and every row list keep the delta-net rows pending, as one card's verify lists do (gdn_step's DEFERRED build:
+// the state read at its state 0 and the committed rows replayed first, commit records the rows in the slot's
+// Control::gdn_pend): one state read and write a sequence a step, and no state slot a row - so a slot alone runs
+// exactly the one-sequence engine's arithmetic over its own state. With the MTP head the row lists exist at 16 and 32
+// rows too (a step of 9..16 or 17..32 rows runs the wider list, the rows past its n_active the table's padding; their
+// crossings on their own landing laid out for 32 rows). A slot's plain list, a snapshot and a prompt pass read a
+// flushed state (its flush list replays the pending rows into state 0 on both cards first).
 //
 // Not here: prompt lookup's own proposer (lookup verifies through the MTP verify lists, so it needs the head loaded),
 // profiling.
@@ -183,6 +184,12 @@ class TpEngine {
   void set_prefill_backend(PrefillBackend backend);
   uint32_t prefill_chunk_cap() const { return pf_cap_; }
   void set_prefill_chunk_cap(uint32_t cap);
+  // The device memory each card's plan leaves free (set before prepare_prefill): prepare_prefill holds linears' prompt
+  // slabs there for the session, layer by layer while they fit - l0-int8 every linear's int8 slabs (no requant a
+  // chunk), l0 the mixer linears' bf16 slabs (no dequant a chunk). Bitwise either way. prefill_resident_bytes: a
+  // card's after prepare_prefill.
+  void set_prefill_resident_budget(const std::array<size_t, model::kTpSize>& bytes) { pf_resident_budget_ = bytes; }
+  size_t prefill_resident_bytes(uint32_t card) const { return pf_resident_bytes_[card]; }
   size_t prefill_launches() const;   // the prefill lists' launches so far, both cards'
   // Whether the crossings ran on the copy engines (the wavefront) or, on a device without a copy-only queue group,
   // in order on the compute lists. Valid after prepare_prefill().
@@ -264,6 +271,19 @@ class TpEngine {
   void read_logits_into(float* host, uint32_t rows = 1) const;
   void read_draft_logits_into(float* host, uint32_t i) const;   // draft i's full row, the same gather
   float* host_rows(size_t floats);   // pinned host rows of the one context (either card's copies reach them)
+  // A sampled acceptance's candidate rows a card at a time (runtime::TopLogits): the selected slot's rows [0, rows) of
+  // its last verify (or, before its commit, its run's rows of the last verify_rows; read_logits_into's rows after a
+  // plain step or a prompt), row r's kTopLogits best of card 0's half, then card 1's, at ids / logits
+  // [rows][top_logits_width()] (2 kTopLogits: the row's kTopLogits best are among them).
+  // top_logits_width(vocab_used): 2 kTopLogits where both halves' binaries are built and the sampler masks at the
+  // model's vocab_used, else 0 (the caller reads the whole rows).
+  static constexpr uint32_t kTopLogits = runtime::kTopLogits;
+  uint32_t top_logits_width(uint32_t vocab_used) const;
+  void read_top_logits_into(uint32_t* ids, float* logits, uint32_t rows);
+  // the selected slot's draft i's head row (read_draft_logits_into's halves) as candidates, the same layout at one row.
+  void read_draft_top_logits_into(uint32_t* ids, float* logits, uint32_t i);
+  // run m's draft row of the last draft_rows step (read_draft_rows_logits_into's) as candidates, the same layout.
+  void read_draft_rows_top_logits_into(uint32_t* ids, float* logits, uint32_t m);
   const CapturedStep& verify_step(uint32_t card, uint32_t M) const;
   const CapturedStep& draft_step(uint32_t card, uint32_t i) const;
   uint32_t verify_deep_lists() const;   // the per-M lists captured twice (by depth), one card's count
@@ -343,6 +363,8 @@ class TpEngine {
   void set_options_for_test(const TpOptions& o) { opt_ = o; }
 
  private:
+  // rows [row0, row0 + rows) of the cards' logits halves as candidates (read_top_logits_into's layout)
+  void top_rows_at(uint32_t row0, uint32_t rows, uint32_t* ids, float* logits);
   struct Card;
   // One sequence slot (Engine::Seq's, on both cards): its region of the page table, its GDN states, the session
   // state the single-sequence calls act on, and per card its Controls, state addresses and lists. Slot 0 of one
@@ -469,12 +491,14 @@ class TpEngine {
   std::array<l0::CmdList*, model::kTpSize> pending_tail_{};
   BlockHook block_hook_;
   [[=gs::Outside("pinned host memory: outside the device plan")]] std::unique_ptr<l0::Mem> host_rows_;
+  std::array<std::string, model::kTpSize> top_variant_;   // read_top_logits_into's binaries, a card's half each
   // the prefill half (allocated by prepare_prefill; deleted through the pointer prefill code set, so this
   // archive needs none of it), its chunk cap and each card's device bytes (memory_use). Declared after cards_: it
   // goes first.
   uint32_t pf_cap_;
   PrefillBackend pf_backend_ = PrefillBackend::L0;
   std::array<size_t, model::kTpSize> pf_bytes_{}, pf_int8_bytes_{};
+  std::array<size_t, model::kTpSize> pf_resident_budget_{}, pf_resident_bytes_{};
   std::unique_ptr<TpPrefill, void (*)(TpPrefill*)> pf_{nullptr, nullptr};
 };
 

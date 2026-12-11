@@ -213,9 +213,8 @@ uint32_t eos_of(const Qwen4ExpDesc& d, const common::json::Value& t) {
 
 const char* q4_form_name(Q4Form f) { return f == Q4Form::Bf16 ? "bf16" : "int4"; }
 
-Q4Placement Q4Placement::one(const Qwen4ExpDesc& d) { return {1, d.layers, d.layers}; }
-Q4Placement Q4Placement::two(const Qwen4ExpDesc& d, uint32_t split) { return {2, split, d.layers}; }
-Q4Placement Q4Placement::tp2(const Qwen4ExpDesc& d, Q4TpEnds ends) { return {2, d.layers, d.layers, true, ends}; }
+Q4Placement Q4Placement::one(const Qwen4ExpDesc& d) { return {1, d.layers}; }
+Q4Placement Q4Placement::tp2(const Qwen4ExpDesc& d, Q4TpEnds ends) { return {2, d.layers, true, ends}; }
 
 const char* q4_tp_ends_name(Q4TpEnds e) { return e == Q4TpEnds::Both ? "both" : "split"; }
 
@@ -256,25 +255,11 @@ void validate(const Q4Placement& p, const Qwen4ExpDesc& d) {
     throw std::invalid_argument("Q4Placement: placed " + std::to_string(p.layers) + " layers, " + d.name + " has " +
                                 std::to_string(d.layers));
   if (d.idx_bf16 && p.devices != 1)
-    throw std::invalid_argument(d.name + ": B70_QSA_BF16=1 (the bf16 indexer) is built for one card; pp and tp are not "
-                                "- run on one card, or unset it");
-  if (p.tp) {
-    if (p.devices != kQ4TpCards || p.split != d.layers)
-      throw std::invalid_argument("Q4Placement: tensor parallel is two devices, each holding every layer");
-    return;
-  }
-  if (p.devices == 1) {
-    if (p.split != d.layers)
-      throw std::invalid_argument("Q4Placement: one device holds every layer (split " + std::to_string(p.split) +
-                                  " != " + std::to_string(d.layers) + ")");
-    return;
-  }
-  if (p.devices != 2)
-    throw std::invalid_argument("Q4Placement: " + std::to_string(p.devices) + " devices (two are supported)");
-  if (p.split < 1 || p.split + 1 > d.layers)
-    throw std::invalid_argument("Q4Placement: split " + std::to_string(p.split) + " is outside [1, " +
-                                std::to_string(d.layers > 0 ? d.layers - 1 : 0) +
-                                "] - each device must hold at least one layer");
+    throw std::invalid_argument(d.name + ": B70_QSA_BF16=1 (the bf16 indexer) is built for one card; tp is not - run "
+                                "on one card, or unset it");
+  if (p.tp ? p.devices != kQ4TpCards : p.devices != 1)
+    throw std::invalid_argument("Q4Placement: " + std::to_string(p.devices) + " devices - one card, or tensor parallel "
+                                "on two (each holding every layer)");
 }
 
 uint32_t Qwen4ExpDesc::qsa_before(uint32_t l) const {

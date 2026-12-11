@@ -86,6 +86,15 @@
 #ifndef KV8
 #define KV8 0
 #endif
+// **QSA_IDX4** (set on the int8-cache binaries where it measured faster; unset in every other): the cache rows of a
+// lane's two list entries a tile (t0 + l, t0 + 16 + l) read 4 tiles ahead into a ring of registers, so no gathered K / V
+// load waits on its list word (and, paged, its page word). The same rows, the same values: every O word.
+// qwen4exp_pf_sparse_test --bench, captured layer-19 lists, 4k / the last 32k chunk: _KV8 0.965-0.985x, Flash-Next's
+// _KV8_I8SQ 0.939-0.955x; not on the bf16 forms (0.989-1.020x), Qwen4's _KV8_I8SQ (1.105-1.154x) or any _KV8_I8S
+// (Flash-Next 1.013-1.022x, Qwen4 1.165-1.177x).
+#ifndef QSA_IDX4
+#define QSA_IDX4 0
+#endif
 // WIDE: a lane's K and V loads 64 bytes (two dim atoms, four 8-dim blocks) - at GQA <= 8 and on the int8 cache; the
 // bf16 GQA > 8 forms keep 32 bytes, 2 - 5 % faster there (qwen4exp_pf_sparse_test --bench). The same values either way.
 #define WIDE (GQA <= 8 || KV8)
@@ -336,6 +345,17 @@ __kernel void q4_pf_sparse_attn(__global const Q_T* restrict Q, __global const K
 #endif
   // The tile's scores: sacc[b] component r = head r, lane = list entry t0 + 16 b + l (its position kp[b]).
 #ifdef KV_PAGED
+#define ROW_OF(e) (pages[list[e] / KV_PAGED] * KV_PAGED + list[e] % KV_PAGED)
+#else
+#define ROW_OF(e) list[e]
+#endif
+#if QSA_IDX4
+  // entry t0 + 16 b + l of the tile at tbase: kq.s0 (b = 0) or kq.s1 (b = 1) - the tile's rows from the ring
+#define KP_LOAD(t0)                                                                          \
+  uint kp[NKA];                                                                              \
+  _Pragma("unroll") for (uint b = 0; b < NKA; ++b)                                           \
+    kp[b] = (((t0) - tbase) / 16u + b) != 0u ? kq.s1 : kq.s0;
+#elif defined(KV_PAGED)
 #define KP_LOAD(t0)                                                                          \
   uint kp[NKA];                                                                              \
   _Pragma("unroll") for (uint b = 0; b < NKA; ++b) {                                         \
@@ -429,8 +449,21 @@ __kernel void q4_pf_sparse_attn(__global const Q_T* restrict Q, __global const K
     o[2 * q + 1] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(v1), pb, o[2 * q + 1]);          \
   }
 #endif
+#if QSA_IDX4
+  // kr[i]: the rows of the tile i ahead (entries past the count read entry count - 1, as KP_LOAD's)
+#define RING_ROWS(tt) (uint2)(ROW_OF(min((tt) + l, count - 1u)), ROW_OF(min((tt) + 16u + l, count - 1u)))
+  uint2 kr[4];
+#pragma unroll
+  for (uint i = 0; i < 4u; ++i) kr[i] = RING_ROWS(i * KT);
+#endif
   uint tp = 0;
   for (uint t0 = 0; t0 < count; t0 += KT) {
+#if QSA_IDX4
+    const uint tbase = t0;
+    const uint2 kq = kr[0];
+    kr[0] = kr[1]; kr[1] = kr[2]; kr[2] = kr[3];
+    kr[3] = RING_ROWS(min(t0 + 4u * KT, count - 1u));
+#endif
 #if GQA <= 8
     // sub-group s scores the tile's atom s (entries t0 + 16 s ..), the tile's max per head from both through Ms; its P
     // rows into Ps, sub-group 1's fp32 p to sub-group 0 (Pf) for the row sum p0 + p1 - the one-sub-group walk's values
@@ -514,6 +547,8 @@ __kernel void q4_pf_sparse_attn(__global const Q_T* restrict Q, __global const K
 #undef K_ATOM2
 #undef K_ATOM
 #undef K_SCALE
+#undef ROW_OF
+#undef RING_ROWS
 
 #undef PV_T_PUT
 #undef PV_T_ACC

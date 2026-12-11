@@ -3,7 +3,7 @@
 // takes the first's host tables. Each prompt runs twice, one request at a time, through the router: the two runs land on
 // the two pairs and their greedy ids must be bitwise equal; both pairs must serve, and a lone first request leaves the
 // second pair idle.
-//   same_cards_replica_q4_test <checkpoint> tp|pp [layers 12]
+//   same_cards_replica_q4_test <checkpoint> tp [layers 12]
 // Two cards with peer access both ways and the checkpoint, else SKIP (77).
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +16,6 @@
 #include "cli/replica_engine.h"
 #include "l0/context.h"
 #include "loader/qwen4exp_loader.h"
-#include "runtime/qwen4exp/qwen4exp_engine.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"
 #include "runtime/qwen4exp/qwen4exp_tp_engine.h"
 #include "runtime/qwen4exp_rig.h"
@@ -67,38 +66,26 @@ void drain(server::Scheduler& s) {
   CHECK(s.waiting() == 0 && s.active() == 0);
 }
 
-template <bool Tp>
 struct Pair {
-  using E = std::conditional_t<Tp, rq::Qwen4ExpTpEngine, rq::Qwen4ExpEngine>;
+  using E = rq::Qwen4ExpTpEngine;
   std::unique_ptr<E> engine;
   std::unique_ptr<cli::pp::PipelineEngineAdapterT<E>> adapter;
   uint32_t chunk = 0;
   Pair(const std::string& snap, uint32_t layers, std::vector<l0::Context*> ctx, const Pair* share) {
     const model::Qwen4ExpDesc d = loader::qwen4exp_checkpoint_desc(snap, layers, false);
     const loader::Q4LoadedModel* host = share ? &share->engine->model() : nullptr;
-    if constexpr (Tp) {
-      const model::Q4Placement pl = model::Q4Placement::tp2(d, model::Q4TpEnds::Split);
-      engine = std::make_unique<E>(
-          *ctx[0], *ctx[1],
-          loader::load_qwen4exp(ctx, snap, kMaxLen, pl, loader::LmHeadForm::Int8, layers, false, nullptr, nullptr,
-                                rq::kPfC, false, false, false, "", host),
-          kMaxLen);
-      chunk = rq::kTpPfChunks * engine->model().pf_rows;
-    } else {
-      const model::Q4Placement pl = model::Q4Placement::two(d, rq::pp_split(d, kMaxLen, true, false, true).split);
-      engine = std::make_unique<E>(
-          ctx,
-          loader::load_qwen4exp(ctx, snap, kMaxLen, pl, loader::LmHeadForm::Int8, layers, false, nullptr, nullptr,
-                                rq::kPfC, false, false, false, "", host),
-          kMaxLen);
-      chunk = 2 * engine->model().pf_rows;
-    }
+    const model::Q4Placement pl = model::Q4Placement::tp2(d, model::Q4TpEnds::Split);
+    engine = std::make_unique<E>(
+        *ctx[0], *ctx[1],
+        loader::load_qwen4exp(ctx, snap, kMaxLen, pl, loader::LmHeadForm::Int8, layers, false, nullptr, nullptr,
+                              rq::kPfC, false, false, false, "", host),
+        kMaxLen);
+    chunk = rq::kTpPfChunks * engine->model().pf_rows;
     engine->prepare_prefill();
     adapter = std::make_unique<cli::pp::PipelineEngineAdapterT<E>>(*engine, kVocabUsed, engine->vocab(), 0, false, false);
   }
 };
 
-template <bool Tp>
 int run(const std::string& snap, uint32_t layers) {
   const std::vector<std::vector<uint32_t>> prompts = {prompt_of(1, 300), prompt_of(2, 1500, 700, 9),
                                                       prompt_of(3, 1900, 700, 9), prompt_of(4, 4200)};
@@ -108,14 +95,14 @@ int run(const std::string& snap, uint32_t layers) {
   l0::Context b1(root, 1u);
   server::SchedulerOptions so;
   so.eos_ids = {248046};
-  Pair<Tp> p0(snap, layers, {&root, &b0}, nullptr);
-  Pair<Tp> p1(snap, layers, {&a1, &b1}, &p0);
+  Pair p0(snap, layers, {&root, &b0}, nullptr);
+  Pair p1(snap, layers, {&a1, &b1}, &p0);
   // One request at a time (two pairs on the same two cards cannot run at once: their crossing kernels spin for a
   // partner on the other card and block one another; four cards share none). A fresh router puts a lone request on its
   // first card, so each prompt runs once with the pairs in order (pair 0 serves it) and once swapped (pair 1 serves
   // it, on the first's host tables): the two runs' greedy ids must be bitwise equal.
   uint32_t on[2] = {0, 0};
-  const auto serve = [&](Pair<Tp>& x, Pair<Tp>& y, Req& r) {
+  const auto serve = [&](Pair& x, Pair& y, Req& r) {
     std::vector<cli::ReplicaEngine::Card> cards = {{x.adapter.get(), x.chunk, nullptr}, {y.adapter.get(), y.chunk, nullptr}};
     cli::ReplicaEngine router(cards, false, /*wide_stride=*/true);
     server::Scheduler sched(router, so);
@@ -135,8 +122,8 @@ int run(const std::string& snap, uint32_t layers) {
     ++on[1];
   }
   CHECK(on[0] > 0 && on[1] > 0);
-  std::printf("two %s pairs: %u requests on pair 0, %u on pair 1, each prompt's ids bitwise equal on both\n",
-              Tp ? "tp" : "pp", on[0], on[1]);
+  std::printf("two tp pairs: %u requests on pair 0, %u on pair 1, each prompt's ids bitwise equal on both\n", on[0],
+              on[1]);
   return 0;
 }
 
@@ -144,7 +131,7 @@ int run(const std::string& snap, uint32_t layers) {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: same_cards_replica_q4_test <checkpoint> tp|pp [layers]\n");
+    std::fprintf(stderr, "usage: same_cards_replica_q4_test <checkpoint> tp [layers]\n");
     return 2;
   }
   std::string why;
@@ -155,8 +142,8 @@ int main(int argc, char** argv) {
   }
   const uint32_t layers = argc > 3 ? uint32_t(std::atoi(argv[3])) : 12;
   const std::string mode = argv[2];
-  CHECK(mode == "tp" || mode == "pp");
-  const int rc = mode == "tp" ? run<true>(snap, layers) : run<false>(snap, layers);
+  CHECK(mode == "tp");
+  const int rc = run(snap, layers);
   std::printf("same_cards_replica_q4_test %s: passed\n", mode.c_str());
   return rc;
 }

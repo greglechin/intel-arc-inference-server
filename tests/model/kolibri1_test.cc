@@ -17,7 +17,6 @@ namespace {
 using model::KolAttnForm;
 using model::Kolibri1Desc;
 using model::KolLinearId;
-using model::KolPlacement;
 
 std::string slurp(const std::string& p) {
   std::ifstream f(p);
@@ -135,33 +134,6 @@ int main(int argc, char** argv) {
   refused_by(replaced(s5, "\"num_hidden_layers\": 5", "\"num_hidden_layers\": 0"), "num_hidden_layers",
              [](const common::json::Value& c) { (void)model::kolibri1_desc(c, KolAttnForm::Bf16); });
 
-  // --- placement ---------------------------------------------------------------------------------
-  {
-    const KolPlacement p{2, 25, 50};
-    model::validate(p, d);
-    CHECK(p.device_of(24) == 0 && p.device_of(25) == 1);
-    CHECK(p.first(1) == 25 && p.end(1) == 50 && p.end(0) == 25 && p.count(1) == 25);
-    const KolPlacement one{1, 50, 50};
-    model::validate(one, d);
-    CHECK(one.end(0) == 50 && one.device_of(49) == 0);
-    CHECK(KolPlacement::one(d5).end(0) == 5 && KolPlacement::two(d5, 3).first(1) == 3);
-    for (uint32_t s : {0u, 50u}) {
-      bool threw = false;
-      try {
-        model::validate(KolPlacement{2, s, 50}, d);
-      } catch (const std::invalid_argument&) {
-        threw = true;
-      }
-      CHECK(threw);
-    }
-    bool threw = false;
-    try {
-      model::validate(KolPlacement{1, 49, 50}, d);
-    } catch (const std::invalid_argument&) {
-      threw = true;
-    }
-    CHECK(threw);
-  }
   std::puts("kolibri1_test OK");
   return 0;
 }

@@ -71,6 +71,23 @@
 #ifndef SH_X
 #define SH_X 0
 #endif
+// COMBINE_TP 1 (a tp card's down, the shared expert's rows only, COMBINE_K routed slots): the work items are the shared
+// expert's 64-row runs in token order (item i: rows hdr[1] + 64 i .., up to hdr[3] = C tokens; `items` unused), and the
+// epilogue is q4_pf_moe_combine_tp's over the routed rows the down before it wrote into `y` (its W_sh null): per token
+// t and column n, sum = 0; for k in the route row's slots, sum = sum + f32(y[pair_row[t][k]][n]) x w_k; then
+// out[t][n] = rne(sum + f32(rne(acc)) x sg) - the same fp32 chain in the same order, the shared row's rne(acc) the
+// value the plain epilogue would have stored, so the shared expert's rows are neither written nor read back. The
+// work-group's shared rows go through local memory (one barrier, past the work-group's uniform returns) and each row is
+// combined by one sub-group over the work-group's 256 columns in 256-byte reads; read straight from the
+// accumulators, 64 bytes a read and a row at a time, the pair ran x1.07-1.43 of the down + combine
+// (qwen4exp_pf_glue_test --tp-combine).
+#ifndef COMBINE_TP
+#define COMBINE_TP 0
+#endif
+#if COMBINE_TP && (NB != 2 || NA != 8 || WGN != 8 || MS > 1 || SILU_EPI || SH_X || A_IDX || !defined(COMBINE_K) || \
+                   COMBINE_K > 10)
+#error "pf_moe_q4gemm: COMBINE_TP is the plain down's epilogue at 64 x 32 a sub-group, 8 of them, up to 10 routed slots"
+#endif
 // A_IDX 1 (the _AIX gate||up binary): every A row is read from the chunk's x through the sort's row table (`A` is x
 // [C][K], `row_tok` the extra argument after `out`: sorted row r is token row_tok[r], NONE a zero row), so the gather's
 // copy of the rows (pf_moe_gather_routed, q4_pf_gather_routed) is not written. A 2D block read cannot gather (one
@@ -226,12 +243,21 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
 #if SH_X
                             , __global const ushort* restrict XC, __global const uint* restrict hdr
 #endif
+#if COMBINE_TP
+                            , __global const uint* restrict hdr, __global const uint* restrict route,
+                            __global const uint* restrict pair_row, __global const ushort* restrict y
+#endif
 #if SILU_SIG
                             , __global const ushort* restrict sig
 #endif
                             ) {
   const uint it = get_group_id(1);
+#if COMBINE_TP
+  if (R * it >= hdr[3]) return;   // uniform: past the chunk's tokens
+  const uint e = EXPERTS;
+#else
   const uint e = items[4 * it];
+#endif
   if (e == NONE || (e == EXPERTS && W_sh == 0)) return;   // uniform; no barrier below (no W_sh: the caller runs the
                                                           // shared block another way)
   if (e != EXPERTS && W == 0) return;   // no W: the shared block's items only (l0-int8's bf16 shared expert)
@@ -242,8 +268,13 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
   const uint nb = get_group_id(0) * WG_N + CN * sn;
   const uint mb = row0;
 #else
+#if COMBINE_TP
+  const uint row0 = hdr[1] + R * it;
+  const uint rows = min((uint)R, (hdr[3] + 31u) / 32u * 32u - R * it);   // whole 32-row tiles, as the sort's items
+#else
   const uint row0 = items[4 * it + 1];
   const uint rows = items[4 * it + 2];
+#endif
   const uint s = get_sub_group_id();
   const uint nb = get_group_id(0) * WG_N + CN * s;    // this sub-group's first column
   const uint mb = row0;                               // its first row (one sub-group a column block)
@@ -268,6 +299,9 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
   const bool full = NA == 4 || rows >= 64u;
 
   float8 acc[NA][NB];
+#if COMBINE_TP
+  __local ushort cmb_sh[R][WG_N];   // the work-group's shared rows rne(acc), for the combine a row at a time
+#endif
 #pragma unroll
   for (int a = 0; a < NA; ++a)
 #pragma unroll
@@ -554,6 +588,67 @@ __kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const 
       PF_BF16_ROW(0) PF_BF16_ROW(1) PF_BF16_ROW(2) PF_BF16_ROW(3) PF_BF16_ROW(4) PF_BF16_ROW(5) PF_BF16_ROW(6) PF_BF16_ROW(7)
     }
 #undef PF_BF16_ROW
+#elif COMBINE_TP
+  {
+#pragma OPENCL FP_CONTRACT OFF
+    // the shared rows into local memory; then sub-group s combines the item's rows s, s + 8, .. over all WG_N
+    // columns, a 256-byte piece a read (lane l: columns 16 j + l); every row's loads are issued (a row past the item
+    // reads the last one again and is not stored)
+    const uint lane = get_sub_group_local_id();
+#pragma unroll
+    for (int a = 0; a < NA; ++a)
+#pragma unroll
+      for (int b = 0; b < NB; ++b) {
+        const float8 v = acc[a][b];
+        const uint c = CN * s + 16u * (uint)b + lane;
+        cmb_sh[8 * a + 0][c] = rne_bf16(v.s0); cmb_sh[8 * a + 1][c] = rne_bf16(v.s1);
+        cmb_sh[8 * a + 2][c] = rne_bf16(v.s2); cmb_sh[8 * a + 3][c] = rne_bf16(v.s3);
+        cmb_sh[8 * a + 4][c] = rne_bf16(v.s4); cmb_sh[8 * a + 5][c] = rne_bf16(v.s5);
+        cmb_sh[8 * a + 6][c] = rne_bf16(v.s6); cmb_sh[8 * a + 7][c] = rne_bf16(v.s7);
+      }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint t0 = mb - hdr[1], n0 = get_group_id(0) * WG_N;
+    const uint live = min((uint)R, hdr[3] - t0);   // the item's tokens (its rows past them are padding)
+#define CMB_RPS (R / WGN)
+    uint rw[CMB_RPS], pr[CMB_RPS];
+#pragma unroll
+    for (uint i = 0; i < CMB_RPS; ++i) {
+      const uint row = s + WGN * i, t = t0 + min(row, live - 1u);
+      rw[i] = route[(size_t)t * 32 + 16 + lane];   // the slots' weights, the shared gate at word 26 (lane 10)
+      pr[i] = lane < COMBINE_K ? pair_row[(size_t)t * COMBINE_K + lane] : 0u;
+    }
+#pragma unroll
+    for (uint i = 0; i < CMB_RPS; ++i) {
+      const uint row = min(s + WGN * i, live - 1u);
+      float sum[WG_N / 16];
+#pragma unroll
+      for (uint j = 0; j < WG_N / 16; ++j) sum[j] = 0.0f;
+#pragma unroll
+      for (uint k = 0; k < COMBINE_K; ++k) {
+        const float wk = as_float(intel_sub_group_shuffle(rw[i], k));
+        const __global ushort* yr = y + (size_t)intel_sub_group_shuffle(pr[i], k) * N + n0;
+#pragma unroll
+        for (uint q = 0; q < WG_N / 128; ++q) {
+          const ushort8 d = intel_sub_group_block_read_us8(yr + 128 * q);
+          sum[8 * q + 0] = sum[8 * q + 0] + bf16f(d.s0) * wk; sum[8 * q + 1] = sum[8 * q + 1] + bf16f(d.s1) * wk;
+          sum[8 * q + 2] = sum[8 * q + 2] + bf16f(d.s2) * wk; sum[8 * q + 3] = sum[8 * q + 3] + bf16f(d.s3) * wk;
+          sum[8 * q + 4] = sum[8 * q + 4] + bf16f(d.s4) * wk; sum[8 * q + 5] = sum[8 * q + 5] + bf16f(d.s5) * wk;
+          sum[8 * q + 6] = sum[8 * q + 6] + bf16f(d.s6) * wk; sum[8 * q + 7] = sum[8 * q + 7] + bf16f(d.s7) * wk;
+        }
+      }
+      const float sg = as_float(intel_sub_group_shuffle(rw[i], 10u));
+      __global ushort* o = out + (size_t)(t0 + row) * N + n0;
+#pragma unroll
+      for (uint q = 0; q < WG_N / 128; ++q) {
+        ushort ov[8];
+#pragma unroll
+        for (uint j = 0; j < 8; ++j)
+          ov[j] = rne_bf16(sum[8 * q + j] + bf16f(cmb_sh[row][128 * q + 16 * j + lane]) * sg);
+        if (s + WGN * i < live) intel_sub_group_block_write_us8(o + 128 * q, vload8(0, ov));
+      }
+    }
+#undef CMB_RPS
+  }
 #else
   __global ushort* restrict Y = out + (size_t)mb * N;
   const int y_w = N * 2, y_h = live_rows, y_p = N * 2;

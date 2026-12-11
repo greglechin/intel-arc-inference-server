@@ -164,6 +164,18 @@ l0::Mem& PrefillScratch::gemm_slab(const void* w, size_t bytes, bool& fresh) {
   if (it->second.size() != bytes) throw std::logic_error("runtime::PrefillScratch::gemm_slab: one weight, two sizes");
   return it->second;
 }
+const l0::Mem* PrefillScratch::resident_slabs(const void* w) const {
+  const auto it = resident_.find(w);
+  return it == resident_.end() ? nullptr : &it->second;
+}
+l0::Mem& PrefillScratch::make_resident_slabs(const void* w, size_t bytes) {
+  return resident_.try_emplace(w, *ctx_, l0::MemKind::Device, bytes).first->second;
+}
+size_t PrefillScratch::resident_bytes() const {
+  size_t b = 0;
+  for (const auto& [w, m] : resident_) b += m.size();
+  return b;
+}
 size_t PrefillScratch::lazy_bytes() const {
   size_t g = 0;
   for (const auto& [w, m] : gemm_slabs_) g += m.size();

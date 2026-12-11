@@ -77,28 +77,6 @@ void check_layer_types(const Kolibri1Desc& d, const common::json::Value& c, uint
 
 const char* kol_attn_form_name(KolAttnForm a) { return a == KolAttnForm::Bf16 ? "bf16" : "int4"; }
 
-KolPlacement KolPlacement::one(const Kolibri1Desc& d) { return {1, d.layers, d.layers}; }
-KolPlacement KolPlacement::two(const Kolibri1Desc& d, uint32_t split) { return {2, split, d.layers}; }
-
-void validate(const KolPlacement& p, const Kolibri1Desc& d) {
-  if (p.layers != d.layers)
-    throw std::invalid_argument("KolPlacement: placed " + std::to_string(p.layers) + " layers, " + d.name +
-                                " has " + std::to_string(d.layers));
-  if (p.devices == 1) {
-    if (p.split != d.layers)
-      throw std::invalid_argument("KolPlacement: one device holds every layer (split " +
-                                  std::to_string(p.split) + " != " + std::to_string(d.layers) + ")");
-    return;
-  }
-  if (p.devices != 2)
-    throw std::invalid_argument("KolPlacement: " + std::to_string(p.devices) +
-                                " devices (two are supported)");
-  if (p.split < 1 || p.split + 1 > d.layers)
-    throw std::invalid_argument("KolPlacement: split " + std::to_string(p.split) + " is outside [1, " +
-                                std::to_string(d.layers > 0 ? d.layers - 1 : 0) +
-                                "] - each device must hold at least one layer");
-}
-
 uint32_t Kolibri1Desc::full_before(uint32_t l) const { return l / full_every; }
 uint32_t Kolibri1Desc::sliding_before(uint32_t l) const { return l - full_before(l); }
 

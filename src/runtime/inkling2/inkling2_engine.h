@@ -15,6 +15,7 @@
 #include "l0/kernel.h"
 #include "l0/module.h"
 #include "l0/queue.h"
+#include "l0/sync_event.h"
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_control.h"
 #include "runtime/inkling2/inkling2_buffers.h"
@@ -22,6 +23,7 @@
 #include "runtime/inkling2/inkling2_prefill.h"
 #include "runtime/kv_pool.h"
 #include "runtime/prompt_media.h"
+#include "runtime/top_logits.h"
 
 namespace runtime::inkling2 {
 
@@ -100,11 +102,11 @@ class Engine {
   uint32_t pos() const { return committed_; }
   // The selected request's images (runtime/prompt_media.h; only `rows`: Inkling's positions are the index, a media with
   // pos or shift is refused), held for every later prefill of the request until the next set_media - reset(),
-  // load_state() and a prefix cache restore keep them. A prompt pass (prefill, prefill_runs; pp's card 0, both tp
-  // cards) copies the rows over the embedding of the tokens they cover, by absolute position, so a restore that
-  // starts inside or after an image reads the same rows; the DFlash 2 and DSpark drafters read the target's tap rows,
-  // which come from the injected ones, and embed only the anchor. Only a prompt pass reads the rows: a step's
-  // token (verify, append, ingest) takes the table's, so the prompt must end in text. null: the table's rows again.
+  // load_state() and a prefix cache restore keep them. A prompt pass (prefill, prefill_runs; both tp cards) copies the
+  // rows over the embedding of the tokens they cover, by absolute position, so a restore that starts inside or after an
+  // image reads the same rows; the DFlash 2 and DSpark drafters read the target's tap rows, which come from the
+  // injected ones, and embed only the anchor. Only a prompt pass reads the rows: a step's token (verify, append,
+  // ingest) takes the table's, so the prompt must end in text. null: the table's rows again.
   void set_media(std::shared_ptr<const PromptMedia> m);
   const PromptMedia* media() const { return media_.get(); }
   // Several requests: within the pages the request holds (the scheduler takes them for its K before the step).
@@ -143,6 +145,14 @@ class Engine {
   std::span<const uint32_t> verify(std::span<const uint32_t> tokens, bool candidates = false);
   void commit(uint32_t rows);
   void read_logits(uint32_t row, std::span<float> out);
+  // A sampled acceptance's candidate rows (runtime::TopLogits over the head_candidates binary): rows [row0, row0 + rows)
+  // of the last verify (read_logits') or row step (read_row_logits'), each row's kTopLogits best ids below vocab_used
+  // with their logits softcapped as read_logits gives them, at ids / logits [rows][kTopLogits]. The softcap is monotone,
+  // so the raw logits' best are the capped ones'. top_logits_width(vocab_used): kTopLogits where the binary is built,
+  // the sampler masks at the live vocabulary and the scratch holds a row step's rows, else 0 (read the whole rows).
+  static constexpr uint32_t kTopLogits = runtime::kTopLogits;
+  uint32_t top_logits_width(uint32_t vocab_used) const;
+  void read_top_logits(uint32_t row0, uint32_t rows, uint32_t* ids, float* logits);
   // The drafter's tap slots (bf16 [rows][4][hidden], DSpark's taps) of rows [first, first + rows): the last verify's,
   // or with `prompt` the last prompt chunk's (b70-decode --dump-taps reads them from a block hook).
   void read_taps(bool prompt, uint32_t first, uint32_t rows, void* host)
@@ -205,9 +215,14 @@ class Engine {
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   // With a hook, prefill() cuts its chunks at the snapshot points (runtime::prefill_chunk_rows over kBlock, the
   // stride of a chunk wider than a block) and calls the hook on the host after each chunk that ends at a block end
-  // before the prompt's end (pos == end_pos, no step in flight), then once at the prompt's end (its first id chosen,
-  // head_id() readable). Empty: uniform chunks, no call. Several requests: the selected request's hook.
-  void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
+  // before the prompt's end (pos == end_pos; no step in flight unless store-only), then once at the prompt's end (its
+  // first id chosen, head_id() readable). Empty: uniform chunks, no call. Several requests: the selected request's hook.
+  // `store_only`: a mid-prompt call only stores (save_state, save_kv) and runs once the next chunk is in flight, the
+  // state from the block end's shadow image; otherwise it may read the chunk's scratch (--dump-taps' taps).
+  void set_block_hook(BlockHook hook, bool store_only = true) {
+    block_hook_ = std::move(hook);
+    store_only_hook_ = store_only;
+  }
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t positions) const;
   void save_state(void* host) pre(pending_ == 0);
@@ -217,32 +232,19 @@ class Engine {
 
  private:
   friend struct PrefillTestAccess;
-  friend struct PpProbeAccess;   // tools/probe/probe_ink_pp_step.cc
   friend struct ReplayProbeAccess;   // tools/probe/probe_ink_replay.cc
   friend struct RowsProbeAccess;     // tools/probe/probe_ink_rows_step.cc
-  friend class PpEngine;
   friend class TpEngine;
-  // `--parallel pp` (PpEngine): one card's share of the walk. Its weights are not uploaded here - PpEngine streams the
-  // checkpoint once into both cards, then calls loaded(). The split is kPpSplit's (handoff_rows says what crosses).
-  // `--parallel tp` (TpEngine): card tp.rank's part at its layout (tp_weights'), uploaded by TpEngine as under pp.
+  // `--parallel tp` (TpEngine): card tp.rank's part at its layout (tp_weights'); its weights are not uploaded here -
+  // TpEngine streams the checkpoint once into both cards, then calls loaded().
   // `pool` (seqs > 1): several requests on a KV page pool (the public pool constructor's; tp's), max_len its cap.
   Engine(l0::Context& context, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len, bool draft,
-         uint32_t prefill_rows, bool kv8, bool int8_pass, const Stage& stage,
-         const loader::Inkling2WeightLayout& layout, const Tp& tp = {}, const PoolShape& pool = {})
+         uint32_t prefill_rows, bool kv8, bool int8_pass, const loader::Inkling2WeightLayout& layout,
+         const Tp& tp = {}, const PoolShape& pool = {})
       pre(prefill_rows <= kPrefillRows)
       pre(!int8_pass || kv8)
-      pre(stage.whole() || (stage.first == 0 ? stage.end == kPpSplit : stage.first == kPpSplit && stage.head()))
-      pre(!tp.on() || stage.whole())
-      pre(pool.seqs <= 1 || (stage.whole() && pool.cap == max_len));
+      pre(pool.seqs <= 1 || pool.cap == max_len);
   void loaded();   // after the upload: the int8 pass's rotated linears, then reset()
-  // The rows live at the split in this card's scratch, in handoff_row_bytes' order: the stage input (residual 0),
-  // the finished blocks 0 and 1, the previous pass's layer-12 input and output (residuals 3 and 4), each `rows` x
-  // hidden f32, then the rows' tap slots (bf16 [rows][4][hidden]; size 0 without taps). Decode's verify scratch, or
-  // with `prompt` the prompt pass's.
-  std::array<std::pair<void*, size_t>, 6> handoff_rows(uint32_t rows, bool prompt) const;
-  uint32_t slot(const model::Inkling2Visit& v) const {   // the visit's cache slot on this card
-    return v.kv_slot - (v.window ? share_.window_base : share_.full_base);
-  }
   template <class T>
   static void argument(l0::Kernel& kernel, uint32_t index, T value) {
     if constexpr (std::is_pointer_v<T> || std::is_null_pointer_v<T>) kernel.arg_ptr(index, value);
@@ -276,8 +278,8 @@ class Engine {
   // head's logits are what read_logits returns.
   // deep: a verify for depth (deep_verify), its full visits' attention on the split prompt flash.
   void record_target(l0::CmdList& list, uint32_t rows, bool candidates = false, bool deep = false);
-  // `--parallel tp`: the all-reduce of `rows` fp32 hidden rows - this card's `part` into the other card's landing
-  // (tp_send), then both cards' parts summed in one order (card 0's first) into `sum` (tp_sum); bounded waits. A
+  // `--parallel tp`: the all-reduce of `rows` fp32 hidden rows in one launch (tp.cl tp_mail) - this card's `part` into
+  // the other card's landing, then both cards' parts summed in one order (card 0's first) into `sum`; bounded waits. A
   // 16-row step's crossings use their own landing and counters (TpBuffers' wide ones, laid out for 16 rows).
   void record_all_reduce(l0::CmdList& list, uint32_t rows, const void* part, void* sum);
   void record_candidate_head(l0::CmdList& list, uint32_t rows);
@@ -285,9 +287,7 @@ class Engine {
   void record_step_inputs(l0::CmdList& list);
   void record_step_outputs(l0::CmdList& list, bool round);
   void build_candidate_head();
-  // count: the accepted rows on the device from elsewhere (pp's card 0: card 1's count in its StepIo).
-  void record_commit(l0::CmdList& list, uint32_t rows, uint32_t accepted, bool on_device = false,
-                     const uint32_t* count = nullptr);
+  void record_commit(l0::CmdList& list, uint32_t rows, uint32_t accepted, bool on_device = false);
   void set_commit_control(uint32_t rows);
   void record_draft(l0::CmdList& list);
   // `--parallel tp`: the card's first tile and scale of a k-major int8 head cut by rows (its kTpHeadHalf rows from rank
@@ -342,7 +342,7 @@ class Engine {
   // request's Control at the prompt's end `end`; waited for.
   void head_from_row(const PrefillBuffers& s, uint32_t row, uint32_t end);
   // One prompt chunk's walk, recorded in parts: under `--parallel tp` a part ends where an all-reduce crosses (after
-  // o_proj, after the experts' sum); on one card and under pp the chunk is one part. `s` is the chunk's scratch (tp
+  // o_proj, after the experts' sum); on one card the chunk is one part. `s` is the chunk's scratch (tp
   // runs two chunks in flight, each with its own), `quantized` its int8 pass's cached input.
   // The selected request's device state: its Control, its rings', histories' and drafter rings' byte offsets in their
   // buffers, its draft control and StepIo, its slice of the page table (null: one request, contiguous full visits).
@@ -400,6 +400,9 @@ class Engine {
   // the state a snapshot stores, copied into `shadow` (the state buffers' images, Buffers::tp_shadow) - before the
   // chunk after it rewrites them. `visit` the walk's index.
   void record_visit_shadow(l0::CmdList& list, uint32_t visit, uint32_t shadow);
+  // One card: the state a snapshot at `pos` stores (state_runs'), copied into the shadow image in the host's layout at
+  // a mid-prompt block end's chunk end - the chunk after it runs while the hook stores the image.
+  void record_state_shadow(l0::CmdList& list, uint32_t pos);
   // The offset of tensor t's image in one tp shadow (the state tensors' buffers whole, in SnapTensor order).
   size_t shadow_image(SnapTensor t) const;
   // The prompt pass's linear, on the walk's scratch (pf_) and its cached int8 input (quantized_).
@@ -407,6 +410,7 @@ class Engine {
   void rotate_int8_linears();
   void make_s4_experts();
   void copy_logits(uint32_t row, std::span<float> out);
+  std::unique_ptr<TopLogits> top_;   // read_top_logits' kernels (made at the first call)
   void report_profile(const std::string& what, double wall);
   void profile_list(const std::string& what, const std::function<void(l0::CmdList&)>& record);
   void linear(l0::CmdList& list, const std::string& name, uint32_t rows, const void* input, void* output);
@@ -444,9 +448,7 @@ class Engine {
   const uint32_t prefill_rows_;
   const bool kv8_;
   const bool int8_pass_;
-  const Stage stage_;
   const Tp tp_;
-  const StageShare share_;
   Buffers buffers_;
   Control* ctrl_;
   l0::Queue queue_;
@@ -471,6 +473,10 @@ class Engine {
   // the next chunks (the positions they read are final) and are joined before prefill() returns.
   bool overlap_kv_ = false;
   std::unique_ptr<l0::CmdList> kv_store_;
+  // one card, inside a store-only mid-prompt hook: save_state reads the shadow image (record_state_shadow), which
+  // shadowed_ signals written.
+  bool store_only_hook_ = true, shadow_ = false;
+  std::unique_ptr<l0::SyncEvent> shadowed_;
   bool prefill_logits_ = false;
   uint32_t prefill_end_ = 0;   // the prompt being recorded ends here (the DFlash 2 drafter's in-window rows)
   // prefill_runs' ending runs, for prefill_head: each slot's prompt end and its head row of the pass (row UINT32_MAX:
@@ -498,7 +504,7 @@ class Engine {
   std::array<const void*, model::Inkling2Desc::layers> s4_experts_{};
   const void* quantized_ = nullptr;
   PrefillBuffers* pf_ = nullptr;   // the scratch of the walk being recorded
-  // `--parallel tp`: the other card's landing (its TpBuffers::tp_landing, written by this card's tp_send) and the
+  // `--parallel tp`: the other card's landing (its TpBuffers::tp_landing, written by this card's tp_mail) and the
   // waits' bound in flag loads; TpEngine sets both before any list is recorded.
   void* peer_landing_ = nullptr, *peer_landing_wide_ = nullptr;
   uint32_t spin_limit_ = 0;

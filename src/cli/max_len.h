@@ -238,9 +238,9 @@ inline runtime::PoolShape settle_pool(l0::Context& ctx, loader::LoadedModel& m, 
 // 4096 (the three-argument form below) - Qwen3.8 one card, MTP on: max_len 157,184 at 2048 against 133,120 at 4096,
 // prompts 4k 1,850 -> 1,974 t/s (+6.7 %), 30k 1,586 -> 1,685 (+6.2 %). The longer context stays with l0-int8 (its int8
 // cache), two cards, or an explicit --max-len N (4096 only when it fits beside N, as before). Kolibri-1 and Flash-Next settle elsewhere, unchanged. Qwen3.8's two-card
-// servers plan 4096 too (b70_serve.cc; both keep the full 262,144 context at it, tp_plan_test / pp_serve_plan_test):
+// servers plan 4096 too (b70_serve.cc; tp keeps the full 262,144 context at it, tp_plan_test):
 // tp at 4096 rows a card for one request (served cold first token 16k 6.06 -> 5.69 s, 32k 13.28 -> 12.31 s, 4k and
-// decode level), pp 4096-row chunks from 32k ids on (runtime::PipelineEngine::chunk_rows).
+// decode level).
 // The int8 prompt pass (l0-int8) under --max-len auto plans at 4096 the same way, and runs the 4096-row chunks to
 // a prompt's end: its weights' requant runs once a chunk. Qwen3.8 one card, the default
 // server (DFlash drafter, int8 cache): max_len 262,144 -> 245,504, cold prompts' first token 4k 1.49 -> 1.33 s,
@@ -269,11 +269,13 @@ inline uint32_t planned_chunk_cap(uint32_t asked, const model::ModelDesc& d, con
 // settles each card on its own).
 // Returns `path` at the cap chosen: the engine is given it (set_prefill_chunk_cap).
 // `pool`: the KV page pool settle_pool gave (--max-num-seqs N) - every plan here is then plan_pool's at it.
+// `spare`: set to the device memory the plan at the cap chosen leaves free (Engine::set_prefill_resident_budget).
 inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::LoadedModel& m,
                                              uint32_t max_len, size_t reserve_bytes,
                                              const runtime::PrefillPath& path, runtime::KvCache kv,
                                              const runtime::DrafterPlan& drafter, uint32_t asked, uint32_t card = 0,
-                                             uint32_t cards = 1, const runtime::PoolShape* pool = nullptr) {
+                                             uint32_t cards = 1, const runtime::PoolShape* pool = nullptr,
+                                             size_t* spare = nullptr) {
   const size_t weights = m.report.total() - m.report.rope_bytes;
   const auto plan_at = [&](const runtime::PrefillPath& p) {
     return pool ? runtime::plan_pool(*m.desc, *pool, m.mtp != nullptr, weights, p, kv, drafter)
@@ -310,6 +312,8 @@ inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::Loa
              runtime::vram_block({runtime::vram_parts(p, runtime::vram_state_name(p), "DFlash drafter"),
                                   reserve_bytes, ctx.memory_bytes()},
                                  card, cards, runtime::vram_utf8()));
+  if (spare)
+    *spare = p.total() + reserve_bytes < ctx.memory_bytes() ? ctx.memory_bytes() - p.total() - reserve_bytes : 0;
   return at;
 }
 

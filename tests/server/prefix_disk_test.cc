@@ -562,6 +562,44 @@ void test_dead_write_same_name() {
   std::printf("dead write, same name: the reaped write of a dead entry leaves the newer entry's file OK\n");
 }
 
+// A stub whose file is gone when a plan reads it leaves no name behind: the pruner reports a deleted file's name when
+// its pass ends, which may be after that plan, and the report then finds no entry. Here a file is put back under the
+// name and pruned; a second file's prune says the pruner is past the pass that reported the first.
+void test_pruned_after_missing() {
+  TempDir dir;
+  const Ids a = seq(4, 100);
+  {
+    MallocAlloc m;
+    PrefixCache c(1 << 20, kState, kKv, kB, m);
+    c.enable_disk(dir.config());
+    prefill(c, a);
+    wait_for("the writes", [&] { return c.disk_entries() == 2; });   // the block at 4 and the snapshot at 4
+  }
+  const uint64_t session = dir.bytes();
+  server::DiskMeta meta;
+  meta.end = kB;
+  meta.id = server::disk_chain(0, a.data(), kB);
+  const fs::path block = dir.files()[0].parent_path() / server::disk_file_name(meta);
+  MallocAlloc m;
+  PrefixCache c(1 << 20, kState, kKv, kB, m);
+  c.enable_disk(dir.config(session));    // the cap: what the session holds
+  // An old file larger than the cap, then a session of three times the cap: one of its writes starts a prune, which
+  // deletes the oldest file first.
+  const auto prune = [&](const fs::path& file, uint32_t base) {
+    std::ofstream(file) << std::string(session + 1, 'x');
+    fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::minutes(30));
+    prefill(c, seq(12, base));
+    wait_for("the prune", [&] { return !fs::exists(file); });
+  };
+  fs::remove(block);                     // the plan's read finds it gone: the block and the snapshot under it die
+  CHECK(c.plan(cat(a, seq(3, 900)), {}, false).kind == PrefixCache::Plan::Cold);
+  c.release();
+  prune(block, 2000);
+  prune(block.parent_path() / "b-ffffffff-0000000000000000.kv", 3000);
+  (void)c.disk_entries();                // reaps the block's name
+  std::printf("pruned after a missing read: the name's later report finds no entry OK\n");
+}
+
 // The writer's queue is bounded: what does not fit is skipped, never waited for, and written once a later pass over
 // the entry finds room.
 void test_queue_full() {
@@ -718,6 +756,31 @@ void test_dir_lock() {
   CHECK(server::disk_dir_lock(t.path).find("another server uses") != std::string::npos);
 }
 
+// A checkpoint's files key the namespace: the same directory gives the same hash, and a weights file written into it
+// again (the same size, a later modification time) gives another.
+void test_snapshot_hash() {
+  TempDir t;
+  std::ofstream(t.path + "/config.json") << "{}";
+  const fs::path weights = fs::path(t.path) / "model.safetensors";
+  std::ofstream(weights) << "weights";
+  const uint64_t h = server::disk_snapshot_hash(t.path);
+  CHECK_EQ(server::disk_snapshot_hash(t.path), h);
+  std::ofstream(weights) << "WEIGHTS";
+  fs::last_write_time(weights, fs::last_write_time(weights) + std::chrono::seconds(10));
+  CHECK(server::disk_snapshot_hash(t.path) != h);
+  std::printf("snapshot hash: the same files the same, a weights file written again another OK\n");
+}
+
+// auto: half of what the filesystem can give the directory, at most 64 GiB, off under 1 GiB.
+void test_auto_cap() {
+  const uint64_t gib = uint64_t(1) << 30;
+  CHECK_EQ(server::auto_disk_cap(10 * gib, 0), 5 * gib);
+  CHECK_EQ(server::auto_disk_cap(1000 * gib, 20 * gib), server::kAutoDiskCapMax);
+  CHECK_EQ(server::kAutoDiskCapMax, 64 * gib);
+  CHECK_EQ(server::auto_disk_cap(gib, 0), uint64_t(0));
+  std::printf("auto cap: half the filesystem's space, at most 64 GiB, off under 1 GiB OK\n");
+}
+
 int main() {
   test_restart();
   test_evict_and_promote();
@@ -729,10 +792,13 @@ int main() {
   test_fallback_after_eviction();
   test_parent_without_file();
   test_dead_write_same_name();
+  test_pruned_after_missing();
   test_queue_full();
   test_forget_and_temporaries();
   test_prune_and_read();
   test_dir_lock();
+  test_snapshot_hash();
+  test_auto_cap();
   std::printf("prefix_disk_test OK\n");
   return 0;
 }

@@ -51,9 +51,11 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
+#include "common/bf16.h"
 #include "gdn_ref.h"
 #include "kernels/kernels.h"
 #include "kernels/prefill/pf_kernels.h"
@@ -62,6 +64,7 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "loader/small_layout.h"
+#include "model/model_desc.h"
 #include "prefill/pf_harness.h"
 #include "prep_ref.h"
 #include "runtime/buffers.h"
@@ -415,12 +418,110 @@ void check_solve_dispatch(Dev& d, runtime::PrefillScratch& s, l0::Mem& d_qkvz,
               selected, built, built, opposite, built, built + 1,
               walk_launches(s, false));
 }
+
+// `--slices`: the walk as the prompt pass binds it - one card (bf16 qkv||z words past kPfSmallMaxRows rows, a||b at
+// the dense GEMM's pitch, pf_gdn_intra) and a tensor-parallel card (8 / 24 heads, fp32 partials, pf_ab_proj's pitch,
+// the four intra-chunk launches) - over C rows in one call against the same rows in calls of `width` (the qkv||z,
+// a||b and y rows and the position offset a call, the scratch reused): each sliced walk's state and y BITWISE the one
+// call's, then the time of each as interleaved pairs after a warm-up, the median of 15.
+bool slices(Dev& dv) {
+  bool ok = true;
+  const model::ModelDesc& one = model::qwen38();
+  for (const bool one_card : {true, false}) {
+    const model::ModelDesc& d = one_card ? one : model::tp_card_desc(one, model::TpCrossing::Slices);
+    const uint32_t cap = runtime::PrefillScratchDims::kCMax;
+    runtime::PrefillScratch s(dv.ctx, 16384, d, cap);
+    const uint32_t V = d.gdn_v_heads, conv = d.gdn_conv_dim(), mix = V * G::kDim;
+    const uint32_t qkvz_n = d.shape(model::LinearId::QkvZ).N, ab_n = d.shape(model::LinearId::AB).N;
+    const uint32_t ab_pitch = runtime::prefill::ab_on_gemm(d) ? kernels::pf_route_slab_pitch(ab_n) : ab_n;
+    const loader::SmallLayout lay = d.small_layout();
+    std::mt19937 rng(0x51ce + V);
+    std::normal_distribution<float> q(0.0f, 0.5f), a(0.0f, 1.0f), cw(0.0f, 0.5f);
+    std::uniform_real_distribution<float> negA(-4.0f, -1.0f), gw(0.5f, 1.5f);
+    std::vector<float> qkvz(size_t(cap) * qkvz_n), ab(size_t(cap) * ab_pitch, 0.0f), small(lay.gdn_block_bytes / 4, 0.0f);
+    for (float& v : qkvz) v = q(rng);
+    std::vector<uint16_t> qkvz16(qkvz.size());
+    for (size_t i = 0; i < qkvz.size(); ++i) qkvz16[i] = common::f32_to_bf16(qkvz[i]);
+    for (uint32_t m = 0; m < cap; ++m)
+      for (uint32_t h = 0; h < 2 * V; ++h) ab[size_t(m) * ab_pitch + h] = a(rng);
+    for (size_t i = 0; i < size_t(conv) * G::kConvTaps; ++i) small[lay.gdn_off_conv / 4 + i] = cw(rng);
+    for (uint32_t h = 0; h < V; ++h) {
+      small[lay.gdn_off_nega / 4 + h] = negA(rng);
+      small[lay.gdn_off_dtbias / 4 + h] = -4.0f;
+    }
+    uint16_t* gwp = reinterpret_cast<uint16_t*>(small.data()) + lay.gdn_off_gated_norm / 2;
+    for (uint32_t i = 0; i < G::kDim; ++i) gwp[i] = common::f32_to_bf16(gw(rng));
+    l0::Mem dq = pf_harness::upload(dv.ctx, dv.imm, qkvz), dq16 = pf_harness::upload(dv.ctx, dv.imm, qkvz16),
+            da = pf_harness::upload(dv.ctx, dv.imm, ab), ds = pf_harness::upload(dv.ctx, dv.imm, small);
+    const size_t state_bytes = size_t(V) * G::kDim * G::kDim * 4,
+                 ring_bytes = size_t(runtime::PersistentBuffers::kConvRing) * conv * 2;
+    l0::Mem st(dv.ctx, l0::MemKind::Device, state_bytes), s0(dv.ctx, l0::MemKind::Device, state_bytes),
+        rg(dv.ctx, l0::MemKind::Device, ring_bytes), r0(dv.ctx, l0::MemKind::Device, ring_bytes),
+        y(dv.ctx, l0::MemKind::Device, size_t(cap) * mix * 2), stamps(dv.ctx, l0::MemKind::Host, 64);
+    dv.imm.fill(s0.ptr(), 0u, state_bytes);
+    dv.imm.fill(r0.ptr(), 0u, ring_bytes);
+    uint64_t* stamp = stamps.as<uint64_t>();
+    const auto walk = [&](uint32_t C, uint32_t width) {
+      const bool zb = runtime::prefill::qkvz_bf16(d, C);
+      for (uint32_t p = 0; p < C; p += width) {
+        const void* z = zb ? static_cast<const void*>(dq16.as<uint16_t>() + size_t(p) * qkvz_n)
+                           : static_cast<const void*>(dq.as<float>() + size_t(p) * qkvz_n);
+        runtime::prefill::gdn_chunk(dv.cx, dv.kc, s, p, std::min(width, C - p), z,
+                                    da.as<float>() + size_t(p) * ab_pitch, st.as<float>(), rg.as<uint16_t>(), ds.ptr(),
+                                    y.as<uint16_t>() + size_t(p) * mix, zb, one_card);
+      }
+    };
+    const auto timed = [&](uint32_t C, uint32_t width) {
+      dv.cx.copy(st.ptr(), s0.ptr(), state_bytes);
+      dv.cx.copy(rg.ptr(), r0.ptr(), ring_bytes);
+      dv.cx.timestamp(stamp);
+      walk(C, width);
+      dv.cx.timestamp(stamp + 1);
+      dv.cx.wait();
+      return dv.cx.timestamp_ms(stamp[0], stamp[1]);
+    };
+    const auto result = [&](uint32_t C, uint32_t width) {
+      timed(C, width);
+      std::vector<float> sv(state_bytes / 4);
+      std::vector<uint16_t> yv(size_t(C) * mix);
+      dv.imm.copy(sv.data(), st.ptr(), state_bytes);
+      dv.imm.copy(yv.data(), y.ptr(), yv.size() * 2);
+      return std::pair{sv, yv};
+    };
+    for (uint32_t C : {2048u, 4096u}) {
+      const auto ref = result(C, C);
+      for (uint32_t width : {256u, 512u, 1024u, 2048u}) {
+        if (width >= C) continue;
+        const bool bit = result(C, width) == ref;
+        ok = ok && bit;
+        for (int r = 0; r < 3; ++r) { timed(C, C); timed(C, width); }
+        std::vector<double> to, ts;
+        for (int r = 0; r < 15; ++r) {
+          if (r % 2) { ts.push_back(timed(C, width)); to.push_back(timed(C, C)); }
+          else { to.push_back(timed(C, C)); ts.push_back(timed(C, width)); }
+        }
+        std::sort(to.begin(), to.end());
+        std::sort(ts.begin(), ts.end());
+        std::printf("  slices Qwen3.8 %-8s %u / %u heads C %u: one %.4f ms, %4u-row %.4f ms (x%.3f) %s\n",
+                    one_card ? "one card" : "tp card", d.gdn_k_heads, V, C, to[7], width, ts[7], ts[7] / to[7],
+                    bit ? "bitwise" : "DIFFER");
+      }
+    }
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   kC = b70test::take_chunk_cap_arg(argc, argv);   // --chunk-cap 4096 (the test seam)
   Dev d;
   std::printf("device: %s\n", d.ctx.name().c_str());
+  if (argc == 2 && std::string(argv[1]) == "--slices") {
+    const bool ok = slices(d);
+    std::printf("gdn_chunk_test --slices %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+  }
   const Fixture f = make_fixture();
 
   runtime::PrefillScratch s(d.ctx, 16384, model::qwen38(), kC);

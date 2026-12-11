@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Shared pieces of the Kolibri-1 quantisation stages (tools/quantize_kolibri1.sh).
+"""Shared pieces of the Kolibri-1 and Bienenelfe 1.1 quantisation stages (tools/quantize_kolibri1.sh,
+tools/quantize_bienenelfe11.sh).
 
-Paths, the model shim (the bf16 snapshot plus our transformers port, wired through `auto_map`), the
+Paths, the two models (`VARIANTS`, told apart by config.json's model_type: kolibri1 or kolibri1_1),
+the model shim (the bf16 snapshot plus our transformers port, wired through `auto_map`), the
 packed-row files every stage passes on, the pinned German document source, and the reference
 (tools/oracle/kolibri_ref.py) the coverage and evaluation stages run on.
 """
@@ -18,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 ORACLE = os.path.join(REPO, "tools", "oracle")
 PORT_DIR = os.path.join(ORACLE, "third_party", "kolibri1")
+PORT_DIR_1_1 = os.path.join(ORACLE, "third_party", "kolibri1_1")
 PROMPTS = os.path.join(HERE, "prompts")
 
 SEQLEN = 2048
@@ -47,6 +50,34 @@ WIKI_EVAL_FILE = "20231101.de/train-00019-of-00020.parquet"
 BAR_DE_TARGET, BAR_DE_MIN, BAR_EN = 0.060, 0.069, 0.013
 PUBLISHED = [("Aleph-Alpha/Kolibri-1 (FP8, official)", 0.060, 0.928, 0.010, 0.972),
              ("Padakovec/Kolibri-1-W4A16-GPTQ (asym int4 g128, experts only)", 0.069, 0.915, None, None)]
+
+# The two models. Bienenelfe 1.1 is published as FP8 only (Aleph-Alpha/Bienenelfe-1.1): the `bf16`
+# stage of tools/quantize_bienenelfe11.sh (dequant_fp8.py) writes the bf16 snapshot every later stage
+# reads. Its port (third_party/kolibri1_1) imports Kolibri-1's, so its shim carries both. No KL of
+# the FP8 release is published: the bars stay Kolibri-1's.
+VARIANTS = {
+    "kolibri1": {
+        "name": "Kolibri-1", "model": "Aleph-Alpha/Kolibri-1-BF16", "port": PORT_DIR,
+        "files": [(PORT_DIR, "modeling_kolibri1.py"), (PORT_DIR, "configuration_kolibri1.py")],
+        "auto_map": {"AutoConfig": "configuration_kolibri1.Kolibri1Config",
+                     "AutoModel": "modeling_kolibri1.Kolibri1Model",
+                     "AutoModelForCausalLM": "modeling_kolibri1.Kolibri1ForCausalLM"},
+        "sampling": SAMPLING, "published": PUBLISHED,
+        "repo": "urakozz/Kolibri-1-W4A16-g64-AutoRound-GPTQ",
+    },
+    "kolibri1_1": {
+        "name": "Bienenelfe-1.1", "model": "Aleph-Alpha/Bienenelfe-1.1", "port": PORT_DIR_1_1,
+        "files": [(PORT_DIR, "modeling_kolibri1.py"), (PORT_DIR, "configuration_kolibri1.py"),
+                  (PORT_DIR_1_1, "modeling_kolibri1_1.py"), (PORT_DIR_1_1, "configuration_kolibri1_1.py"),
+                  (PORT_DIR_1_1, "indexed_attention.py")],
+        "auto_map": {"AutoConfig": "configuration_kolibri1_1.Kolibri1_1Config",
+                     "AutoModel": "modeling_kolibri1_1.Kolibri1_1Model",
+                     "AutoModelForCausalLM": "modeling_kolibri1_1.Kolibri1_1ForCausalLM"},
+        "sampling": {"temperature": 1.0, "top_p": 0.99, "top_k": 128},   # its generation_config.json
+        "published": [],
+        "repo": "urakozz/Bienenelfe-1.1-W4A16-g64-AutoRound-GPTQ",
+    },
+}
 
 
 def log(*a):
@@ -93,11 +124,25 @@ def resolve_model(model: str, revision: str | None = None) -> str:
     return snapshot_download(repo_id=model, revision=revision)
 
 
+# config.json keys an export may differ in from its source: the quantisation, the dtype, where the
+# code is
+CONFIG_KEEP_OUT = ("quantization_config", "auto_map", "dtype", "torch_dtype", "transformers_version", "architectures")
+
+
+def variant(model_dir: str) -> dict:
+    """VARIANTS entry of a snapshot or export, by its config.json's model_type."""
+    mt = read_json(os.path.join(model_dir, "config.json")).get("model_type")
+    if mt not in VARIANTS:
+        raise SystemExit(f"{model_dir}: model_type {mt!r}, expected one of {sorted(VARIANTS)}")
+    return VARIANTS[mt]
+
+
 def make_shim(src: str, dst: str) -> str:
     """dst: every file of the snapshot `src` symlinked, config.json copied with an `auto_map` to our
-    port, and the port's two files copied in - so `AutoModelForCausalLM.from_pretrained(dst,
-    trust_remote_code=True)` (AutoRound's loader) builds third_party/kolibri1's Kolibri1ForCausalLM on
-    the original weights. Idempotent; the snapshot is never written."""
+    port, and the port's files copied in - so `AutoModelForCausalLM.from_pretrained(dst,
+    trust_remote_code=True)` (AutoRound's loader) builds third_party/kolibri1's Kolibri1ForCausalLM
+    (third_party/kolibri1_1's Kolibri1_1ForCausalLM) on the original weights. Idempotent; the
+    snapshot is never written."""
     os.makedirs(dst, exist_ok=True)
     for fn in sorted(os.listdir(src)):
         if fn in ("config.json",) or fn.endswith(".py"):
@@ -110,18 +155,27 @@ def make_shim(src: str, dst: str) -> str:
             os.remove(link)
         os.symlink(target, link)
     cfg = read_json(os.path.join(src, "config.json"))
-    if cfg.get("model_type") != "kolibri1":
-        raise SystemExit(f"{src}: model_type {cfg.get('model_type')!r}, expected kolibri1")
-    cfg["auto_map"] = {"AutoConfig": "configuration_kolibri1.Kolibri1Config",
-                       "AutoModel": "modeling_kolibri1.Kolibri1Model",
-                       "AutoModelForCausalLM": "modeling_kolibri1.Kolibri1ForCausalLM"}
+    v = variant(src)
+    if cfg.get("quantization_config"):
+        raise SystemExit(f"{src} is quantised ({cfg['quantization_config'].get('quant_method')}); the shim needs "
+                         "the bf16 snapshot (Bienenelfe 1.1: the bf16 stage writes it)")
+    cfg["auto_map"] = v["auto_map"]
+    # AutoRound's streamed loader builds the class `architectures` names when transformers has one, and transformers
+    # ships its own Kolibri1_1ForCausalLM (another forward); a name it lacks sends the loader to auto_map, the port.
+    # The export's config.json names the class that saved it (the port's), so the release's name comes back there.
+    cfg["architectures"] = [a + "Port" for a in cfg.get("architectures") or []]
     write_json(os.path.join(dst, "config.json"), cfg)
-    for fn in ("modeling_kolibri1.py", "configuration_kolibri1.py"):
-        with open(os.path.join(PORT_DIR, fn), "rb") as f:
+    copy_port(v, dst)
+    return dst
+
+
+def copy_port(v: dict, dst: str) -> None:
+    """The port's python files of variant v into dst (a shim or an export)."""
+    for d, fn in v["files"]:
+        with open(os.path.join(d, fn), "rb") as f:
             data = f.read()
         with open(os.path.join(dst, fn), "wb") as f:
             f.write(data)
-    return dst
 
 
 def load_tokenizer(model_dir: str):

@@ -378,7 +378,7 @@ void share_ple_ptrs(Q4LoadedModel& m, l0::Context& ctx) {
 Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o, Q4Checkpoint& ck,
                       const SafetensorsSet& set, const model::Qwen4ExpDesc& full, const model::Qwen4ExpDesc& d,
                       const QuantScan& scan, uint32_t max_len, const model::Q4Placement& placement, LmHeadForm lm_form,
-                      const std::array<size_t, runtime::kPpDevices>& caps, size_t reserve, const char* forced,
+                      const std::array<size_t, model::kQ4TpCards>& caps, size_t reserve, const char* forced,
                       const runtime::qwen4exp::ExpertTier* tier, const runtime::qwen4exp::ExpertTier* tier1, bool mtp,
                       uint32_t pf_rows, std::chrono::steady_clock::time_point t0, double open_s, double checks_s,
                       bool ple_ssd, const std::string& weights_cache, const Q4LoadedModel* share) {
@@ -768,7 +768,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   // The expert tier: where each routed expert lives, and which form the layers bind. Without
   // one, every expert is resident - or B70_Q4_RESIDENT's test placement (any caller: the golden tests and tools run
   // under it unchanged).
-  std::array<size_t, runtime::kPpDevices> caps{};
+  std::array<size_t, model::kQ4TpCards> caps{};
   for (uint32_t i = 0; i < placement.devices; ++i) caps[i] = devices[i]->memory_bytes();
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const char* forced = std::getenv("B70_Q4_RESIDENT");
@@ -816,9 +816,8 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   if (!host_share)
     check_q4_host_fit(ple_host ? q4_ple_pinned_bytes(*ple_host, ple_ssd) : 0, T.host_bytes(d) + q4_embed_bytes(d), 0,
                       q4_mem_available());
-  // The PLE table, once, through the context of the device holding the PLE layer; its rows are read from the disk
-  // while the layers load.
-  m.ple_device = d.has_ple() ? placement.device_of(d.ple_layer) : 0;
+  // The PLE table, once, through device 0's context; its rows are read from the disk while the layers load.
+  m.ple_device = 0;
   if (ple_host && host_share) {
     share_ple(m, *host_share, *devices[m.ple_device]);
   } else if (ple_host) {
@@ -836,7 +835,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   Q4HostLayer hosts[2];
   double repack_s = 0, upload_s = 0, host_s = 0;   // the layer loop's parts (where a load's time goes)
   LayerReadAhead ahead(set, d.prefix, d.layers);
-  // --weights-cache: each layer whole as the piece `layer-<l>` (one card and pp place whole layers); a hit reads it in
+  // --weights-cache: each layer whole as the piece `layer-<l>` (one card places whole layers); a hit reads it in
   // place of the repack.
   const WeightsCache cache(weights_cache, d.name + "-whole", o.snap, cache_layout(d, "whole layers,"),
                            "repack v" + std::to_string(kRepackVersion));
@@ -849,12 +848,12 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
     Uploader up(ctx);   // the layers through pinned buffers on its own thread
     Q4DevicePart& P = m.parts[dev];
     P.device = dev;
-    P.first = placement.first(dev);
-    P.end = placement.end(dev);
+    P.first = 0;
+    P.end = d.layers;
     if (dev == 0 && host_share) {
       P.embed = host_share->parts[0].embed;
       ck.embed();   // read as consumed: the first load's table is the one in use
-    } else if (dev == 0) {   // the table in host RAM, device 0's part owning it (both devices' gathers read it there)
+    } else if (dev == 0) {   // the table in host RAM, device 0's part owning it
       P.embed = std::make_shared<l0::Mem>(ctx, l0::MemKind::Host, q4_embed_bytes(d));
       std::memcpy(P.embed->ptr(), ck.embed(), q4_embed_bytes(d));
     }

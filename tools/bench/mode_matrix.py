@@ -7,7 +7,7 @@
         -- CHECK COMMAND ...
 
 The modes are the ones a change to a decode or prompt path has to hold in: the MTP head and the DFlash 2 drafter,
-each on one card, `pp`, `tp` and `replica`, with one request and with the most at once the mode takes
+each on one card, `tp` and `replica`, with one request and with the most at once the mode takes
 (docs/17-running-models.md: 4 a card, `tp` 8 or 4 beside the drafter, `replica` 4 on each card). For each:
   docker run -d --device /dev/dri IMAGE MODEL --parallel P --max-num-seqs N --spec S --prefix-split-last
              [--draft-model D, with dflash]
@@ -39,7 +39,7 @@ import urllib.request
 
 # (spec, --parallel, --max-num-seqs): one request and the most at once each mode takes
 MODES = [(spec, par, n) for spec in ("mtp", "dflash") for par, n in
-         (("1", 1), ("1", 4), ("pp", 1), ("pp", 4), ("tp", 1), ("tp", 8 if spec == "mtp" else 4), ("replica", 8))]
+         (("1", 1), ("1", 4), ("tp", 1), ("tp", 8 if spec == "mtp" else 4), ("replica", 8))]
 DEVICE_ENV = ("ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR")
 
 

@@ -65,15 +65,17 @@ void linear_l0(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::De
     return;
   }
   const bool wide = wide_chunk(M);
-  l0::Kernel& dq = dequant_kernel(kc, s, w, wide);
-  l0::Mem& slab = s.slab_buffer();
+  const l0::Mem* res = s.resident_slabs(w.mem.ptr());   // the slabs held for the session: no dequant
+  l0::Kernel* dq = res ? nullptr : &dequant_kernel(kc, s, w, wide);
   for (uint32_t n0 = 0; n0 < sh.N; n0 += kNs) {
-    cx.launch(dq, kNs / 16, sh.K / 64, 1,
-              {PtrArg(w.mem.ptr()), PtrArg(scales), PtrArg(slab.ptr()), arg_val(n0)});
-    profile_wait(cx, Phase::kSlabDequant);   // only when B70_PREFILL_PROFILE=1
+    const uint16_t* slab = res ? res->as<uint16_t>() + size_t(n0) * sh.K : s.slab_buffer().as<uint16_t>();
+    if (dq) {
+      cx.launch(*dq, kNs / 16, sh.K / 64, 1, {PtrArg(w.mem.ptr()), PtrArg(scales), PtrArg(slab), arg_val(n0)});
+      profile_wait(cx, Phase::kSlabDequant);   // only when B70_PREFILL_PROFILE=1
+    }
     // B = the slab [K][1024] (ldb 1024); C = partials from column n0 (ldc N). gemm_l0 pads M.
     const GemmBatch b{M, sh.K, kNs, 1, sh.K, kNs, sh.N, 0, 0, 0};
-    gemm_l0(cx, kc, b, x, slab.as<uint16_t>(), at_col(n0), /*transB=*/false, wide, bf16_out);
+    gemm_l0(cx, kc, b, x, slab, at_col(n0), /*transB=*/false, wide, bf16_out);
     profile_wait(cx, Phase::kSlabGemm);      // splits the old `linear_l0` row in two
   }
 }
@@ -114,5 +116,15 @@ void linear_l0_silu(Context& cx, KernelCache& kc, PrefillScratch& s,
   }
 }
 
+void make_resident_l0(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::DeviceWeight& w) {
+  const model::GemvShape& sh = w.shape;
+  require(sh.N % kNs == 0 && (sh.layout == 0 || sh.layout == 1), "a resident weight is the walk's int4 linear");
+  l0::Mem& m = s.make_resident_slabs(w.mem.ptr(), size_t(sh.K) * sh.N * 2);
+  l0::Kernel& dq = dequant_kernel(kc, s, w, false);
+  for (uint32_t n0 = 0; n0 < sh.N; n0 += kNs)
+    cx.launch(dq, kNs / 16, sh.K / 64, 1,
+              {PtrArg(w.mem.ptr()), PtrArg(sh.layout == 0 ? w.scales->ptr() : nullptr),
+               PtrArg(m.as<uint16_t>() + size_t(n0) * sh.K), arg_val(n0)});
+}
 
 }  // namespace runtime::prefill

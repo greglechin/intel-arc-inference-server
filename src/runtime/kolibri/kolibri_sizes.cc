@@ -18,16 +18,10 @@ constexpr uint32_t kNormG = 20, kAttnTgt = 32, kAttnPart = 130, kArgmaxChunk = 1
 constexpr size_t kLine = 64;   // an empty group's allocation
 size_t line(size_t b) { return b ? b : kLine; }
 
-uint32_t count_full(const model::Kolibri1Desc& d, uint32_t first, uint32_t end) {
-  uint32_t n = 0;
-  for (uint32_t l = first; l < end; ++l) n += d.is_sliding(l) ? 0 : 1;
-  return n;
-}
 }  // namespace
 
-PersistentSizes persistent_sizes(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev,
-                                 uint32_t max_len) {
-  const uint32_t full = count_full(d, p.first(dev), p.end(dev)), sliding = p.count(dev) - full;
+PersistentSizes persistent_sizes(const model::Kolibri1Desc& d, uint32_t max_len) {
+  const uint32_t full = d.full_before(d.layers), sliding = d.layers - full;
   PersistentSizes s;
   s.control = sizeof(Control);
   s.full_k = s.full_v = line(size_t(full) * full_layer_rows_bytes(d, max_len));
@@ -67,12 +61,8 @@ VerifySizes verify_sizes(const model::Kolibri1Desc& d) {
   v.control_hi = sizeof(Control);
   return v;
 }
-PpLandingLayout verify_landing_layout(const model::Kolibri1Desc& d) {
-  return pp_landing_layout(size_t(kVerifyRows) * d.hidden * 2, size_t(kNormG) * kVerifyRows * 4);
-}
-size_t verify_link_bytes(const model::Kolibri1Desc& d, uint32_t dev) { return dev == 0 ? 0 : verify_landing_layout(d).total; }
-size_t verify_device_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev, uint32_t M) {
-  return device_launches(d, p, dev) + (M > kAttnRowsMax ? size_t(p.count(dev)) * 2 : 0);
+size_t verify_list_launches(const model::Kolibri1Desc& d, uint32_t M) {
+  return decode_launches(d) + (M > kAttnRowsMax ? size_t(d.layers) * 2 : 0);
 }
 uint32_t drafter_prefill_r0(uint32_t pos, uint32_t C, uint32_t end, uint32_t window, bool hooked, uint32_t block) {
   const uint32_t stop = pos + C;
@@ -80,32 +70,12 @@ uint32_t drafter_prefill_r0(uint32_t pos, uint32_t C, uint32_t end, uint32_t win
   const uint32_t from = end > window ? end - window : 0;
   return from > pos ? std::min(C, from - pos) : 0;
 }
-size_t spec_device_bytes(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev, const SpecReserve& s) {
-  size_t b = 0;
-  if (s.verify) b += verify_sizes(d).total() + (p.devices == 2 ? verify_link_bytes(d, dev) : 0);
-  if (dev + 1 == p.devices) b += s.drafter + s.replica;
-  return b;
+size_t spec_bytes(const model::Kolibri1Desc& d, const SpecReserve& s) {
+  return (s.verify ? verify_sizes(d).total() : 0) + s.drafter + s.replica;
 }
 
-PpLandingLayout landing_layout(const model::Kolibri1Desc& d) {
-  return pp_landing_layout(size_t(kM) * d.hidden * 2, size_t(kNormG) * kM * 4);
-}
-size_t link_bytes(const model::Kolibri1Desc& d, uint32_t dev) {
-  return dev == 0 ? 0 : landing_layout(d).total;
-}
-
-size_t device_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev) {
-  (void)d;
-  size_t n = size_t(p.count(dev)) * 15;
-  if (dev == 0) n += 2;                     // embed_gather, prep_res_fold SP0
-  if (dev + 1 == p.devices) n += 4;         // the head
-  return n;
-}
-
-size_t decode_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p) {
-  size_t n = 0;
-  for (uint32_t dev = 0; dev < p.devices; ++dev) n += device_launches(d, p, dev);
-  return n;
+size_t decode_launches(const model::Kolibri1Desc& d) {
+  return size_t(d.layers) * 15 + 2 + 4;   // embed_gather + prep_res_fold SP0, the layers, the head
 }
 
 // --- the prefill chunk ---------------------------------------------------------------------
@@ -158,99 +128,44 @@ PrefillSizes prefill_sizes(const model::Kolibri1Desc& d) {
   return s;
 }
 
-PpLandingLayout pf_landing_layout(const model::Kolibri1Desc& d) {
-  return pp_landing_layout(size_t(kPfC) * d.hidden * 2, size_t(kNormG) * kPfC * 4);
-}
-size_t pf_link_bytes(const model::Kolibri1Desc& d, uint32_t dev) {
-  return dev == 0 ? 0 : pf_landing_layout(d).total;
-}
-
-size_t prefill_device_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t dev) {
+size_t prefill_chunk_launches(const model::Kolibri1Desc& d) {
   size_t slabs = 0;
   for (model::KolLinearId id : d.layer_linears()) slabs += pf_slabs(d.linear(id).shape.N);
   static_assert(kSlabLinears == 2, "q||k||v and o_proj");
   // norm, 2 x slabs, prep, flash, fold _Z + post_add, norm, router, route, sort, gather, gate||up and
   // down batches x 2, combine, fold SP0 + post_add
   const size_t per_layer = 1 + 2 * slabs + 1 + 1 + 2 + 1 + 1 + 1 + 1 + 1 + 2 * (pf_batches_gu(d) + pf_batches_dn(d)) + 1 + 2;
-  size_t n = size_t(p.count(dev)) * per_layer;
-  if (dev == 0) n += 2;   // pf_embed_gather, pf_res_fold SP0
-  return n;
-}
-size_t prefill_chunk_launches(const model::Kolibri1Desc& d, const model::KolPlacement& p) {
-  size_t n = 0;
-  for (uint32_t dev = 0; dev < p.devices; ++dev) n += prefill_device_launches(d, p, dev);
-  return n;
+  return size_t(d.layers) * per_layer + 2;   // the layers, pf_embed_gather + pf_res_fold SP0
 }
 
-std::vector<size_t> pp_layer_bytes(const model::Kolibri1Desc& d, uint32_t max_len) {
-  const size_t w = loader::kol_layer_bytes(d).total();
-  std::vector<size_t> v(d.layers);
-  for (uint32_t l = 0; l < d.layers; ++l)
-    v[l] = w + (d.is_sliding(l) ? ring_bytes_per_layer(d) : full_bytes_per_layer(d, max_len));
-  return v;
+DevicePlan plan(const model::Kolibri1Desc& d, uint32_t max_len, bool int8_head, bool debug_tap, bool prefill,
+                const SpecReserve& spec) {
+  DevicePlan dp;
+  dp.weights = loader::kol_weight_bytes(d, int8_head);
+  dp.rope = loader::kol_has_sliding(d) ? d.rope_table_bytes(max_len) : 0;
+  dp.model = dp.weights + dp.rope;
+  const PersistentSizes ps = persistent_sizes(d, max_len);
+  dp.full_kv = ps.full_k + ps.full_v;
+  dp.rings = ps.ring_k + ps.ring_v;
+  dp.kv = ps.kv();
+  dp.decode_state = ps.control + scratch_sizes(d).total() + (debug_tap ? tap_bytes(d) : 0);
+  dp.prefill_scratch = prefill ? prefill_sizes(d).total() : 0;
+  // Kolibri DSpark: the drafter and its replica as `drafter`, the verify terms in decode_state.
+  dp.drafter = spec.drafter + spec.replica;
+  dp.decode_state += spec_bytes(d, spec) - dp.drafter;
+  return dp;
 }
 
-namespace {
-size_t fixed_state(const model::Kolibri1Desc& d) {
-  return sizeof(Control) + scratch_sizes(d).total();
-}
-// a device's prefill scratch and its prefill link (two devices), when the run prefills.
-size_t prefill_state(const model::Kolibri1Desc& d, uint32_t devices, uint32_t dev, bool prefill) {
-  if (!prefill) return 0;
-  return prefill_sizes(d).total() + (devices > 1 ? pf_link_bytes(d, dev) : 0);
-}
-}  // namespace
-
-PpBalance pp_split(const model::Kolibri1Desc& d, uint32_t max_len, bool int8_head, bool prefill,
-                   const SpecReserve& spec) {
-  if (d.layers < 2) throw std::invalid_argument(d.name + ": " + std::to_string(d.layers) + " layer(s), nothing to split");
-  const size_t rope = d.rope_table_bytes(max_len), state = fixed_state(d);
-  const model::KolPlacement two = model::KolPlacement::two(d, 1);   // the spec terms do not depend on the split
-  const size_t dev0 = loader::kol_embed_bytes(d) + rope + state + link_bytes(d, 0) + prefill_state(d, 2, 0, prefill) +
-                      spec_device_bytes(d, two, 0, spec);
-  const size_t dev1 = loader::kol_final_norm_bytes(d) + loader::kol_lm_head_bytes(d, int8_head) + rope + state +
-                      link_bytes(d, 1) + prefill_state(d, 2, 1, prefill) + spec_device_bytes(d, two, 1, spec);
-  return pp_balance(pp_layer_bytes(d, max_len), dev0, dev1);
-}
-
-std::vector<DevicePlan> plan(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t max_len,
-                             bool int8_head, bool debug_tap, bool prefill, const SpecReserve& spec) {
-  model::validate(p, d);
-  std::vector<DevicePlan> out(p.devices);
-  for (uint32_t dev = 0; dev < p.devices; ++dev) {
-    DevicePlan& dp = out[dev];
-    dp.device = dev;
-    dp.weights = loader::kol_device_weight_bytes(d, p, dev, int8_head);
-    dp.rope = loader::kol_device_has_sliding(d, p, dev) ? d.rope_table_bytes(max_len) : 0;
-    dp.model = dp.weights + dp.rope;
-    const PersistentSizes ps = persistent_sizes(d, p, dev, max_len);
-    dp.full_kv = ps.full_k + ps.full_v;
-    dp.rings = ps.ring_k + ps.ring_v;
-    dp.kv = ps.kv();
-    dp.link = p.devices > 1 ? link_bytes(d, dev) : 0;
-    dp.decode_state = ps.control + scratch_sizes(d).total() + (debug_tap ? tap_bytes(d) : 0) + dp.link;
-    dp.prefill_scratch = prefill_state(d, p.devices, dev, prefill);
-    // Kolibri DSpark: the drafter and its replica as `drafter`, the verify terms in decode_state.
-    if (dev + 1 == p.devices) dp.drafter = spec.drafter + spec.replica;
-    dp.decode_state += spec_device_bytes(d, p, dev, spec) - dp.drafter;
-  }
-  return out;
-}
-
-uint32_t max_len_that_fits(const model::Kolibri1Desc& d, const model::KolPlacement& p, bool int8_head,
-                           const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, uint32_t cap,
-                           bool prefill, const SpecReserve& spec) {
+uint32_t max_len_that_fits(const model::Kolibri1Desc& d, bool int8_head, size_t device_bytes, size_t reserve,
+                           uint32_t cap, bool prefill, const SpecReserve& spec) {
   if (cap == 0 || cap > d.trained_max_len) cap = d.trained_max_len;
   if (cap < kMaxLenQuantum)
     throw std::invalid_argument("kolibri::max_len_that_fits: the cap " + std::to_string(cap) + " is below one " +
                                 std::to_string(kMaxLenQuantum) + "-position quantum");
   const auto fits = [&](uint32_t len) {
-    const std::vector<DevicePlan> pl = plan(d, p, len, int8_head, false, prefill, spec);
-    for (uint32_t i = 0; i < p.devices; ++i)
-      if (pl[i].total() + reserve > device_bytes[i]) return false;
-    return true;
+    return plan(d, len, int8_head, false, prefill, spec).total() + reserve <= device_bytes;
   };
-  // Every term is non-decreasing in max_len on every device: the quanta that fit are a prefix.
+  // Every term is non-decreasing in max_len: the quanta that fit are a prefix.
   uint32_t lo = std::min(kMinAutoMaxLen, cap) / kMaxLenQuantum, hi = cap / kMaxLenQuantum;
   if (!fits(lo * kMaxLenQuantum)) return 0;
   while (lo < hi) {
@@ -263,60 +178,23 @@ uint32_t max_len_that_fits(const model::Kolibri1Desc& d, const model::KolPlaceme
   return lo * kMaxLenQuantum;
 }
 
-PpChoice pp_split_and_len(const model::Kolibri1Desc& d, bool int8_head,
-                          const std::array<size_t, kPpDevices>& device_bytes, size_t reserve, uint32_t cap,
-                          bool prefill, const SpecReserve& spec) {
-  uint32_t best_len = 0;
-  for (uint32_t s = 1; s < d.layers; ++s) {
-    const uint32_t len =
-        max_len_that_fits(d, model::KolPlacement::two(d, s), int8_head, device_bytes, reserve, cap, prefill, spec);
-    best_len = std::max(best_len, len);
-  }
-  if (best_len == 0) return {};
-  // At that length, the split by bytes - the pipeline-parallel rule - among the splits that reach it.
-  const PpBalance b = pp_split(d, best_len, int8_head, prefill, spec);
-  if (max_len_that_fits(d, model::KolPlacement::two(d, b.split), int8_head, device_bytes, reserve, cap, prefill, spec) ==
-      best_len)
-    return {b.split, best_len};
-  for (uint32_t s = 1; s < d.layers; ++s)   // the balanced split does not reach it: the first that does
-    if (max_len_that_fits(d, model::KolPlacement::two(d, s), int8_head, device_bytes, reserve, cap, prefill, spec) ==
-        best_len)
-      return {s, best_len};
-  return {};
-}
-
 bool fits_one_card(const model::Kolibri1Desc& d, bool int8_head, size_t device_bytes, size_t reserve, bool prefill,
                    const SpecReserve& spec) {
   const uint32_t len = std::min(kMinAutoMaxLen, d.trained_max_len);
-  const std::vector<DevicePlan> pl =
-      plan(d, model::KolPlacement::one(d), len, int8_head, false, prefill, spec);
-  return pl[0].total() + reserve <= device_bytes;
+  return plan(d, len, int8_head, false, prefill, spec).total() + reserve <= device_bytes;
 }
 
-std::string describe(const std::vector<DevicePlan>& p, const model::KolPlacement& pl, uint32_t max_len,
-                     const std::array<size_t, kPpDevices>& device_bytes, size_t reserve) {
-  std::string head;
-  if (pl.devices > 1)
-    head = std::format("pipeline plan at max_len {:d}, split {:d} (device 0 layers [0, {:d}), device 1 "
-      "layers [{:d}, {:d})):", max_len, pl.split, pl.split, pl.split, pl.layers);
-  else
-    head = std::format("plan at max_len {:d} (one card, layers [0, {:d})):", max_len, pl.layers);
-  std::string out = head;
-  for (const DevicePlan& dp : p) {
-    const std::string label = "\n  device " + std::to_string(dp.device);
-    out += format_memory(label.c_str(), dp, device_bytes[dp.device]);
-    std::string tail;
-    tail = std::format("; + reserve {:.3f} GB = {:.3f} GB (weights {:.3f} GB, RoPE {:.3f} GB, full KV {:.3f} GB, "
-      "rings {:.3f} GB, hand-off {:d} B)", reserve / 1e9, (dp.total() + reserve) / 1e9, dp.weights / 1e9,
-      dp.rope / 1e9, dp.full_kv / 1e9, dp.rings / 1e9, dp.link);
-    out += tail;
-  }
-  return out;
+std::string describe(const DevicePlan& p, const model::Kolibri1Desc& d, uint32_t max_len, size_t device_bytes,
+                     size_t reserve) {
+  return std::format("plan at max_len {:d} (one card, layers [0, {:d})):", max_len, d.layers) +
+         format_memory("\n  card", p, device_bytes) +
+         std::format("; + reserve {:.3f} GB = {:.3f} GB (weights {:.3f} GB, RoPE {:.3f} GB, full KV {:.3f} GB, "
+                     "rings {:.3f} GB)", reserve / 1e9, (p.total() + reserve) / 1e9, p.weights / 1e9, p.rope / 1e9,
+                     p.full_kv / 1e9, p.rings / 1e9);
 }
 
 // --- prefix-cache snapshots ---------------------------------------------------------------
-std::vector<SnapRun> state_runs(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t pos) {
-  model::validate(p, d);
+std::vector<SnapRun> state_runs(const model::Kolibri1Desc& d, uint32_t pos) {
   const uint32_t W = state_positions(d), R = model::Kolibri1Desc::kRing;
   if (W > R)
     throw std::invalid_argument("runtime::kolibri::state_runs: the ring's " + std::to_string(R) +
@@ -326,21 +204,20 @@ std::vector<SnapRun> state_runs(const model::Kolibri1Desc& d, const model::KolPl
   for (SnapTensor t : {SnapTensor::RingK, SnapTensor::RingV}) {
     for (uint32_t l = 0; l < d.layers; ++l) {
       if (!d.is_sliding(l)) continue;
-      const uint32_t dev = p.device_of(l);
-      const size_t base = size_t(d.sliding_before(l) - d.sliding_before(p.first(dev))) * ring_layer_rows_bytes(d);
+      const size_t base = size_t(d.sliding_before(l)) * ring_layer_rows_bytes(d);
       // Positions q in [pos - W, pos): those below 0 first (one zero run over their slots
       // [R - (W - pos), R)), then the rest through the ring, split where the slots wrap.
       int64_t q = int64_t(pos) - int64_t(W);
       const int64_t end = int64_t(pos);
       if (q < 0) {
         const uint32_t n = uint32_t(-q);
-        runs.push_back({dev, t, base + size_t(R - n) * row, size_t(n) * row, true});
+        runs.push_back({t, base + size_t(R - n) * row, size_t(n) * row, true});
         q = 0;
       }
       while (q < end) {
         const uint32_t slot = uint32_t(q) & (R - 1);
         const uint32_t n = uint32_t(std::min<int64_t>(end - q, int64_t(R - slot)));
-        runs.push_back({dev, t, base + size_t(slot) * row, size_t(n) * row, false});
+        runs.push_back({t, base + size_t(slot) * row, size_t(n) * row, false});
         q += n;
       }
     }
@@ -348,9 +225,7 @@ std::vector<SnapRun> state_runs(const model::Kolibri1Desc& d, const model::KolPl
   return runs;
 }
 
-std::vector<SnapRun> kv_runs(const model::Kolibri1Desc& d, const model::KolPlacement& p, uint32_t max_len,
-                             uint32_t begin, uint32_t end) {
-  model::validate(p, d);
+std::vector<SnapRun> kv_runs(const model::Kolibri1Desc& d, uint32_t max_len, uint32_t begin, uint32_t end) {
   if (begin > end || end > max_len)
     throw std::invalid_argument("runtime::kolibri::kv_runs: range [" + std::to_string(begin) + ", " +
                                 std::to_string(end) + ") is not within [0, max_len " + std::to_string(max_len) + ")");
@@ -360,9 +235,8 @@ std::vector<SnapRun> kv_runs(const model::Kolibri1Desc& d, const model::KolPlace
   for (SnapTensor t : {SnapTensor::FullK, SnapTensor::FullV}) {
     for (uint32_t l = 0; l < d.layers; ++l) {
       if (d.is_sliding(l)) continue;
-      const uint32_t dev = p.device_of(l);
-      const size_t base = size_t(d.full_before(l) - d.full_before(p.first(dev))) * full_layer_rows_bytes(d, max_len);
-      runs.push_back({dev, t, base + size_t(begin) * row, size_t(end - begin) * row, false});
+      const size_t base = size_t(d.full_before(l)) * full_layer_rows_bytes(d, max_len);
+      runs.push_back({t, base + size_t(begin) * row, size_t(end - begin) * row, false});
     }
   }
   return runs;

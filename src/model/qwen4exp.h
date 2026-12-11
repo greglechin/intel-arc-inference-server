@@ -84,25 +84,18 @@ struct Qwen4ExpDesc;
 enum class Q4TpEnds { Split, Both };
 const char* q4_tp_ends_name(Q4TpEnds e);
 
-// Layers [0, split) on device 0, [split, layers) on device 1 (cut). One device: devices == 1
-// and split == layers (Kolibri's KolPlacement, the same rules). tensor-parallel form (`tp`): two
-// devices, each holding its half of EVERY layer (q4_tp_card's shapes; split == layers), the final mixer and its
-// vocabulary half of lm_head on both, the embedding and the head as `ends` places them.
+// Every device holds every layer: one card, or the tensor-parallel form (`tp`) - two devices, each holding its half
+// of EVERY layer (q4_tp_card's shapes), the final mixer and its vocabulary half of lm_head on both, the embedding and
+// the head as `ends` places them.
 struct Q4Placement {
-  uint32_t devices = 1, split = 0, layers = 0;
+  uint32_t devices = 1, layers = 0;
   bool tp = false;
   Q4TpEnds ends = Q4TpEnds::Split;
-  uint32_t first(uint32_t dev) const { return tp || dev == 0 ? 0 : split; }
-  uint32_t end(uint32_t dev) const { return tp || dev != 0 ? layers : split; }
-  uint32_t device_of(uint32_t layer) const { return !tp && devices > 1 && layer >= split ? 1 : 0; }
-  uint32_t count(uint32_t dev) const { return end(dev) - first(dev); }
   bool holds_mtp(uint32_t dev) const { return dev + 1 == devices || (tp && ends == Q4TpEnds::Both); }
   static Q4Placement one(const Qwen4ExpDesc& d);
-  static Q4Placement two(const Qwen4ExpDesc& d, uint32_t split);
   static Q4Placement tp2(const Qwen4ExpDesc& d, Q4TpEnds ends);
 };
-// Throws std::invalid_argument unless devices is 1 (split == layers) or 2 (1 <= split <= layers - 1; tp: split ==
-// layers).
+// Throws std::invalid_argument unless the placement holds the descriptor's layers on one device or, tp, on two.
 void validate(const Q4Placement& p, const Qwen4ExpDesc& d);
 
 // card `rank`'s descriptor under tp (Qwen3.8's model::tp_card_desc rule): half the QSA q / kv heads (12 /

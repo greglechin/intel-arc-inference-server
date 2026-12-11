@@ -59,7 +59,7 @@ struct LookupInDFlashOptions {
   uint32_t wide_after = 1;
 };
 
-// lookup inside MTP: the head's round a lookup verify would replace, in plain steps of the server's measured costs
+// lookup inside MTP: the head's round a lookup verify would replace, in plain steps of the server's round costs
 // (LiveCost). With it, propose() takes the narrow or wide verify with the most expected ids a plain step and only when
 // that beats the head's round: expected ids from each proposer's own acceptance this request (a draft kept with alpha,
 // the run cut at the first miss), the head's from observe_head(), lookup's from observe().

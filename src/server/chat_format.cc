@@ -34,6 +34,8 @@ bool inkling_effort(const json& e) {
   if (e.is_number()) return e.get<double>() >= 0.0 && e.get<double>() <= 0.99;
   return e.is_string() && kolibri_effort(e.get<std::string>());
 }
+// Inkling's prompt end with thinking off: the reply starts inside a text block.
+const std::string kInklingAnswer = "<|message_model|><|content_text|>";
 const char* const kInklingEfforts = "must be one of none, minimal, low, medium, high, xhigh, max, or a number from 0 to 0.99";
 
 }  // namespace
@@ -112,12 +114,20 @@ json request_template_kwargs(const ChatFormat& format, const json& kwargs, const
   return kwargs;
 }
 
+std::string inkling_prompt_end(const ChatFormat& format, const json& kwargs, bool thinking) {
+  if (format.kind != ChatFormat::Kind::Inkling) return "";
+  const json effort = kwargs.is_object() && kwargs.contains("reasoning_effort") ? kwargs.at("reasoning_effort") : json();
+  const bool off = !thinking || effort == "none" || (effort.is_number() && effort.get<double>() == 0.0);
+  return off ? kInklingAnswer : "";
+}
+
 std::unique_ptr<OutputParser> make_output_parser(const ChatFormat& format, const std::string& prompt,
                                                  const json& /*kwargs*/, const json& tools) {
   // Kolibri: the model opens its reasoning itself; the parser reads it from the output.
   if (format.kind == ChatFormat::Kind::Kolibri) return std::make_unique<KolibriOutputStream>(tools);
-  // Inkling: the model opens its blocks; the parser reads them from the output.
-  if (format.kind == ChatFormat::Kind::Inkling) return std::make_unique<Inkling2OutputStream>(tools);
+  // Inkling: the model opens its blocks, unless thinking off opened the text block in the prompt.
+  if (format.kind == ChatFormat::Kind::Inkling)
+    return std::make_unique<Inkling2OutputStream>(tools, ends_with(prompt, kInklingAnswer));
   // Qwen4: the prompt ends in "<think>" unless effort off closed it ("<think></think>").
   if (format.kind == ChatFormat::Kind::Qwen4) return std::make_unique<OutputStream>(ends_with(prompt, "<think>"), tools);
   // Qwen: with thinking on, the prompt ends in "<think>\n" and the output opens with reasoning.

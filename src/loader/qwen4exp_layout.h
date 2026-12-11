@@ -227,7 +227,7 @@ inline size_t q4_mtp_bytes(const model::Qwen4ExpDesc& d) {
 inline size_t q4_device_weight_bytes(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev,
                                      bool int8_head, bool mtp) {
   size_t b = 0;
-  for (uint32_t l = p.first(dev); l < p.end(dev); ++l) b += q4_layer_bytes(d, l).total();
+  for (uint32_t l = 0; l < p.layers; ++l) b += q4_layer_bytes(d, l).total();
   if (dev + 1 == p.devices) {
     b += q4_final_mixer_bytes(d) + q4_lm_head_bytes(d, int8_head);
     if (mtp) b += q4_mtp_bytes(d);
@@ -237,7 +237,7 @@ inline size_t q4_device_weight_bytes(const model::Qwen4ExpDesc& d, const model::
 // Whether device `dev` holds a QSA layer (and so a RoPE table): one of its layers, or the MTP head's.
 inline bool q4_device_has_qsa(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t dev, bool mtp) {
   if (mtp && dev + 1 == p.devices) return true;
-  for (uint32_t l = p.first(dev); l < p.end(dev); ++l)
+  for (uint32_t l = 0; l < p.layers; ++l)
     if (d.is_qsa(l)) return true;
   return false;
 }

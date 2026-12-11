@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -219,6 +220,9 @@ int main(int argc, char** argv) {
                       {loader::load_tp(d0, ckpt, {0, runtime::kTpDefaultCrossing}, kMaxLen, kHead),
                        loader::load_tp(d1, ckpt, {1, runtime::kTpDefaultCrossing}, kMaxLen, kHead)},
                       kMaxLen, opt, kv);
+  // every mixer linear's bf16 slabs held for the session (the CLI holds as many as the plan leaves room for): the walk
+  // reads them in place of its dequant, every printed byte count as main's
+  e.set_prefill_resident_budget({SIZE_MAX, SIZE_MAX});
   e.prepare_prefill();
   std::printf("tp: crossing %s, crossings %s\n", model::tp_crossing_name(e.crossing()),
               e.prefill_overlaps() ? "on the copy engines (the wavefront)" : "on the compute lists");

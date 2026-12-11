@@ -297,8 +297,8 @@ struct EngineIface {
   virtual uint32_t lookup_wide_k() { return 0; }
   // The wide verify's bars for this engine (LookupInDFlashOptions::wide_keep / wide_after); the default keeps them.
   virtual void lookup_policy(LookupInDFlashOptions& o) { (void)o; }
-  // lookup inside MTP, the server's measured costs at pos in plain steps (LiveCost; server::HeadRound): the head's
-  // round at K (its draft pass and verify) and a verify of `rows` rows (1 .. lookup_wide_k() + 1). 0 = not measured:
+  // lookup inside MTP, the server's round costs at pos in plain steps (LiveCost; server::HeadRound): the head's
+  // round at K (its draft pass and verify) and a verify of `rows` rows (1 .. lookup_wide_k() + 1). 0 = no table:
   // lookup then runs as its policy proposes, unpriced.
   virtual double round_cost(uint32_t pos, uint32_t k) {
     (void)pos, (void)k;

@@ -1,10 +1,10 @@
 // Qwen3.8-27B's images in runtime::Engine: a request's M-RoPE positions and injected embedding rows
-// (runtime::PromptMedia) through the prompt pass and the decode lists, on one card, pp and tp.
-//   qwen_media_test <checkpoint> [one|pp|tp ...] [--mtp]
+// (runtime::PromptMedia) through the prompt pass and the decode lists, on one card and tp.
+//   qwen_media_test <checkpoint> [one|tp ...] [--mtp]
 // The real checkpoint (any model runtime::Engine serves: Qwen3.8-27B), loaded as
-// b70-serve loads it (int8 head, max_len 16384); each mode named (default: one, then pp and tp when two cards with peer
+// b70-serve loads it (int8 head, max_len 16384); each mode named (default: one, then tp when two cards with peer
 // access are present; tp is Qwen3.8's) gets its engine in turn. `--mtp` loads the MTP head, so the decode lists are the
-// verify and commit lists. SKIP 77 without a card (or without two for pp and tp). What it checks, per mode (a text
+// verify and commit lists. SKIP 77 without a card (or without two for tp). What it checks, per mode (a text
 // prompt, then the prompt with 64 image pad ids at 200):
 //   1. text: set_media(null), and media with every position equal to the index, give the same logits row and ids bit
 //      for bit (the _MR kernels at identity positions are the plain kernels' bits)
@@ -18,7 +18,7 @@
 //   4. the media is used: the same rows with identity positions, and the 3D positions without the rows, give a logits
 //      row further from the image run's than the cuts are (kUse x the largest cut distance)
 //   5. a request after set_media(null) and reset() gives step 1's text row bit for bit (nothing is held over)
-// Across modes the one-card image run's row is the bar for pp and tp (same distance rule). kTol is an upper bound for
+// Across modes the one-card image run's row is the bar for tp (same distance rule). kTol is an upper bound for
 // bf16 chunking noise; the printed distances say how far under it the run is.
 #include <algorithm>
 #include <cmath>
@@ -37,8 +37,6 @@
 #include "loader/loader.h"
 #include "model/qwen35.h"
 #include "runtime/engine.h"
-#include "runtime/pipeline_engine.h"
-#include "runtime/pipeline_place.h"
 #include "runtime/prompt_media.h"
 #include "runtime/tp_engine.h"
 
@@ -113,13 +111,12 @@ struct Row {
   Ids ids;                     // the first kGen ids
 };
 
-// the engines' logits rows: Engine's by its buffer, the two-card engines' by their own read
+// the engines' logits rows: Engine's by its buffer, the two-card engine's by its own read
 std::vector<float> read_logits(runtime::Engine& e, l0::CmdList& imm) {
   std::vector<float> row(model::Qwen35::kVocab);
   imm.copy(row.data(), e.buffers().logits.ptr(), row.size() * sizeof(float));
   return row;
 }
-std::vector<float> read_logits(runtime::PipelineEngine& e, l0::CmdList&) { return e.read_logits(); }
 std::vector<float> read_logits(runtime::TpEngine& e, l0::CmdList&) { return e.read_logits(); }
 
 template <class E>
@@ -213,7 +210,7 @@ int main(int argc, char** argv) {
   bool mtp = false;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
-    if (a == "one" || a == "pp" || a == "tp")
+    if (a == "one" || a == "tp")
       modes.push_back(a);
     else if (a == "--mtp")
       mtp = true;
@@ -231,7 +228,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<l0::Context> d1;
   if (gpus >= 2) d1 = std::make_unique<l0::Context>(d0, 1u);
   const bool peers = d1 && d0.can_access_peer(*d1) && d1->can_access_peer(d0);
-  if (modes.empty()) modes = peers ? std::vector<std::string>{"one", "pp", "tp"} : std::vector<std::string>{"one"};
+  if (modes.empty()) modes = peers ? std::vector<std::string>{"one", "tp"} : std::vector<std::string>{"one"};
   const Ids src = golden::read_ids("tests/golden/prompts/prose.ids");
   CHECK(src.size() >= 400);
   bool ok = true;
@@ -252,17 +249,6 @@ int main(int argc, char** argv) {
       runtime::TpEngine e(d0, *d1, std::move(cards), kMaxLen, {}, runtime::default_kv_cache());
       e.prepare_prefill();
       ok = check_mode("tp", e, imm, src, hidden, used, &one_card) && ok;
-    } else if (mode == "pp") {
-      loader::LoadedModel full = loader::load(d0, ckpt, kMaxLen, mtp, kHead);
-      const model::ModelDesc& d = *full.desc;
-      const uint32_t hidden = d.hidden, used = d.vocab_used;
-      const runtime::PpWeights w = runtime::pp_weights(full);
-      const uint32_t split = runtime::pp_auto_split(d, w, kMaxLen);
-      std::printf("qwen media: pp, %s, max_len %u, split %u\n", d.name.c_str(), kMaxLen, split);
-      runtime::PipelineEngine e(d0, *d1, runtime::place_stages(d0, *d1, std::move(full), split), kMaxLen, {},
-                                runtime::default_kv_cache());
-      e.prepare_prefill();
-      ok = check_mode("pp", e, imm, src, hidden, used, &one_card) && ok;
     } else {
       loader::LoadedModel full = loader::load(d0, ckpt, kMaxLen, mtp, kHead);
       const uint32_t hidden = full.desc->hidden, used = full.desc->vocab_used;

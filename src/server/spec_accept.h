@@ -46,6 +46,24 @@ struct FilteredProbs {
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail = {});
 
+// A verify row's top candidates read back instead of the whole row (the device's df_candidate top C a row, both
+// halves' under tp): row i's `c` ids and their logits at ids[i * c], logits[i * c], in any order, holding the row's
+// `cover` best ids below vocab_used by filter_probs' order (larger logit, equal logits by id) - entries at or above
+// vocab_used (the kernel's empty places) are skipped.
+struct TopRows {
+  const uint32_t* ids;
+  const float* logits;
+  uint32_t c, cover;
+};
+// Whether the filtered p of a row is exactly filter_probs' from its `cover` best ids: top-k set and at most `cover`,
+// no penalty (one can demote a leader and bring in an id from past the candidates). Temperature, min_p, top-p and the
+// logit transform read the top-k only.
+bool top_rows_exact(const Sampling& s, uint32_t cover);
+// filter_probs over one row's `c` candidates: the same ids, probabilities and mass as filter_probs over the whole row,
+// bit for bit, whenever top_rows_exact holds for the candidates' cover (the top-k chosen by the same order, the same
+// fp32 logits into the same softmax). Throws std::logic_error when fewer than top-k candidates are below vocab_used.
+FilteredProbs filter_top(const uint32_t* ids, const float* logits, uint32_t c, uint32_t vocab_used, const Sampling& s);
+
 // Hugging Face's repetition penalty (logits_process.py, RepetitionPenaltyLogitsProcessor) on the host
 // logits row, applied BEFORE filter_probs - before temperature, top-k and top-p, HF's order, so the penalty can demote a
 // leader out of the top-k: each listed id's logit l becomes `l < 0 ? l * penalty : l / penalty`. The ids are gathered
@@ -62,6 +80,9 @@ void apply_additive_penalties(float* logits, uint32_t vocab_used, const SeenIds*
 
 // One draw from the filtered distribution (what `sample()` returns).
 uint32_t draw(const FilteredProbs& f, std::mt19937_64& rng);
+// A plain step's draw from row i of the candidate rows: the id and RNG use of draw(filter_probs(row)) over the whole row
+// (top_rows_exact must hold; filter_top throws otherwise).
+uint32_t draw(const TopRows& p, uint32_t i, uint32_t vocab_used, const Sampling& s, std::mt19937_64& rng);
 
 // j drafts kept, then one token from p (the correction on a rejection, the bonus
 // when all k are kept). The iteration emits the pending token, d_1 .. d_j, and
@@ -87,6 +108,15 @@ AcceptResult accept_sampled(const float* p_rows /*[k+1][row_stride]*/,
                             uint32_t k, uint32_t vocab_used, size_t row_stride,
                             const Sampling& s, std::mt19937_64& rng, std::span<const uint32_t> history = {});
 
+// accept_sampled on the candidate rows: the same result and RNG use as over the whole rows (top_rows_exact must hold;
+// throws std::logic_error otherwise). The same for accept_point_mass and accept_sparse below.
+AcceptResult accept_sampled(const TopRows& p, const float* q_rows /*[k][row_stride]*/, const uint32_t* drafts,
+                            uint32_t k, uint32_t vocab_used, size_t row_stride, const Sampling& s,
+                            std::mt19937_64& rng);
+// ... and the draft head's rows q as candidates too (the MTP head's top C a draft, sample_draft's below).
+AcceptResult accept_sampled(const TopRows& p, const TopRows& q, const uint32_t* drafts, uint32_t k,
+                            uint32_t vocab_used, const Sampling& s, std::mt19937_64& rng);
+
 // lossless sampling when the drafts are DETERMINISTIC
 // (prompt lookup: the proposal is a point mass, q_i = 1 on d_i and 0 elsewhere). The rule
 // above with that q: accept d_i with probability min(1, p(d_i) / 1) = p(d_i) (the filtered,
@@ -100,6 +130,9 @@ AcceptResult accept_point_mass(const float* p_rows /*[k+1][row_stride]*/, const 
                                uint32_t k, uint32_t vocab_used, size_t row_stride,
                                const Sampling& s, std::mt19937_64& rng, std::span<const uint32_t> history = {});
 
+AcceptResult accept_point_mass(const TopRows& p, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
+                               const Sampling& s, std::mt19937_64& rng);
+
 // With a penalty, `history` is {x, d_1 .. d_k} (the pending id, then the drafts): row i's penalty covers
 // s.seen and history[0 .. i], the ids consumed before the row's own - what a plain step at that position would use.
 // Empty history (no penalty): rows are filtered as they are.
@@ -107,6 +140,8 @@ AcceptResult accept_point_mass(const float* p_rows /*[k+1][row_stride]*/, const 
 // A draft sampled from the head's row q_i, filtered like p (`tail`: the pending id and the drafts before it).
 uint32_t sample_draft(const float* q_row, uint32_t vocab_used, const Sampling& s,
                       std::mt19937_64& rng, std::span<const uint32_t> tail = {});
+// The same draw from row i of the head's candidate rows: the same id and RNG use (top_rows_exact must hold).
+uint32_t sample_draft(const TopRows& q, uint32_t i, uint32_t vocab_used, const Sampling& s, std::mt19937_64& rng);
 
 // --- the DFlash drafter's sparse q --------------
 //
@@ -135,5 +170,7 @@ float dflash_temperature(const Sampling& s);
 AcceptResult accept_sparse(const float* p_rows /*[k+1][row_stride]*/, const SparseQ* q /*[k]*/,
                            const uint32_t* drafts, uint32_t k, uint32_t vocab_used, size_t row_stride,
                            const Sampling& s, std::mt19937_64& rng, std::span<const uint32_t> history = {});
+AcceptResult accept_sparse(const TopRows& p, const SparseQ* q, const uint32_t* drafts, uint32_t k, uint32_t vocab_used,
+                           const Sampling& s, std::mt19937_64& rng);
 
 }  // namespace server

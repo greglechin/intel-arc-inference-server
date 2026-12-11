@@ -799,7 +799,7 @@ def test_fp32_state_dump():
                     "qsa.sel.L3": (3, 4)}
         for l in range(3):
             expected[f"state.L{l}.gdn"] = (4, 16, 16)
-            expected[f"state.L{l}.conv"] = (16, 128)
+            expected[f"state.L{l}.conv"] = (32, 128)
         for l in range(4):
             expected[f"route.ids.L{l}"] = (3, 2)
         for k, shape in expected.items():

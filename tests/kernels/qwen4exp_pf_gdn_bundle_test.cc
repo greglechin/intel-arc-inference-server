@@ -20,12 +20,14 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "check.h"
 #include "common/bf16.h"
 #include "kernels/prefill/pf_kernels.h"
+#include "kernels/qwen4exp_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
@@ -268,10 +270,121 @@ bool shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefill::Ke
   return ds_ + dr + dy == 0 && split && pb_bit && spill_free;
 }
 
+
+// `--slices`: the walk as the prompt pass binds it (bf16 qkv||z words, a||b at the dense GEMM's 256 pitch) over C rows
+// in one call against the same rows in calls of `width` (the qkv||z, a||b and y rows and the position offset a call,
+// the scratch reused): each sliced walk's state and y BITWISE the one call's, then the time of each as interleaved pairs
+// after a warm-up, the median of 15.
+bool slices(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefill::KernelCache& kc, const char* what,
+            uint32_t K, uint32_t V) {
+  constexpr uint32_t kMax = 8192, kPitch = kernels::qwen4exp::kPfAbPitch;
+  const uint32_t conv = (2 * K + V) * kHd, qkvz_n = conv + V * kHd, mix = V * kHd;
+  const size_t nega = size_t(conv) * 4, gated_off = (nega + 2 * V) * 4, small_bytes = gated_off + kHd * 2;
+  const size_t state_bytes = size_t(V) * kHd * kHd * 4, ring_bytes = size_t(rq::kConvRing) * conv * 2;
+  l0::CmdList imm = l0::CmdList::immediate(ctx);
+  std::mt19937 rng(0x51ce + V);
+  std::normal_distribution<float> q(0.0f, 0.5f), a(0.0f, 1.0f), cw(0.0f, 0.5f);
+  std::uniform_real_distribution<float> negA(-4.0f, -1.0f), gw(0.5f, 1.5f);
+  std::vector<uint16_t> qkvz(size_t(kMax) * qkvz_n);
+  std::vector<float> ab(size_t(kMax) * kPitch, 0.0f), small(small_bytes / 4, 0.0f);
+  for (uint16_t& v : qkvz) v = common::f32_to_bf16(q(rng));
+  for (uint32_t m = 0; m < kMax; ++m)
+    for (uint32_t h = 0; h < 2 * V; ++h) ab[size_t(m) * kPitch + h] = a(rng);
+  for (size_t i = 0; i < nega; ++i) small[i] = cw(rng);
+  for (uint32_t h = 0; h < V; ++h) {
+    small[nega + h] = negA(rng);
+    small[nega + V + h] = -4.0f;
+  }
+  uint16_t* gwp = reinterpret_cast<uint16_t*>(small.data()) + gated_off / 2;
+  for (uint32_t i = 0; i < kHd; ++i) gwp[i] = common::f32_to_bf16(gw(rng));
+  const auto up = [&](const void* p, size_t bytes) {
+    l0::Mem m(ctx, l0::MemKind::Device, bytes);
+    imm.copy(m.ptr(), p, bytes);
+    return m;
+  };
+  const l0::Mem dq = up(qkvz.data(), qkvz.size() * 2), da = up(ab.data(), ab.size() * 4),
+                ds = up(small.data(), small_bytes);
+  const rq::GdnScratchSizes gs = rq::gdn_scratch_sizes(kMax);
+  l0::Mem st(ctx, l0::MemKind::Device, state_bytes), s0(ctx, l0::MemKind::Device, state_bytes),
+      rg(ctx, l0::MemKind::Device, ring_bytes), r0(ctx, l0::MemKind::Device, ring_bytes), y(ctx, l0::MemKind::Device, size_t(kMax) * mix * 2),
+      scratch(ctx, l0::MemKind::Device, gs.total()), st_stamp(ctx, l0::MemKind::Host, 64);
+  imm.fill(s0.ptr(), 0u, state_bytes);
+  imm.fill(r0.ptr(), 0u, ring_bytes);
+  rq::GdnChunkBuffers b;
+  b.k_heads = K;
+  b.v_heads = V;
+  b.qkvz_bf16 = true;
+  b.ab_pitch = kPitch;
+  b.state = st.as<float>();
+  b.ring = rg.as<uint16_t>();
+  b.small = ds.ptr();
+  b.gated_norm_off = gated_off;
+  {
+    uint8_t* base = static_cast<uint8_t*>(scratch.ptr());
+    size_t off = 0;
+    const std::pair<void**, size_t> parts[] = {{&b.xb, gs.xb}, {&b.seed, gs.seed}, {&b.g, gs.g}, {&b.beta, gs.beta},
+                                               {&b.A, gs.A}, {&b.A2, gs.A2}, {&b.w, gs.w}, {&b.u, gs.u}, {&b.o, gs.o}};
+    for (auto [p, n] : parts) {
+      *p = base + off;
+      off += n;
+    }
+  }
+  // rows [0, C) at pos 0 in calls of `width`; the state and ring from zero
+  const auto walk = [&](uint32_t C, uint32_t width) {
+    for (uint32_t p = 0; p < C; p += width) {
+      rq::GdnChunkBuffers c = b;
+      c.qkvz = dq.as<uint16_t>() + size_t(p) * qkvz_n;
+      c.ab = da.as<float>() + size_t(p) * kPitch;
+      c.y = y.as<uint16_t>() + size_t(p) * mix;
+      rq::gdn_chunk_q4(cx, kc, c, p, std::min(width, C - p));
+    }
+  };
+  const auto reset = [&] {
+    cx.copy(st.ptr(), s0.ptr(), state_bytes);
+    cx.copy(rg.ptr(), r0.ptr(), ring_bytes);
+  };
+  uint64_t* stamp = st_stamp.as<uint64_t>();
+  const auto timed = [&](uint32_t C, uint32_t width) {
+    reset();
+    cx.timestamp(stamp);
+    walk(C, width);
+    cx.timestamp(stamp + 1);
+    cx.wait();
+    return cx.timestamp_ms(stamp[0], stamp[1]);
+  };
+  const auto result = [&](uint32_t C, uint32_t width) {
+    timed(C, width);
+    std::vector<float> s(state_bytes / 4);
+    std::vector<uint16_t> yy(size_t(C) * mix);
+    imm.copy(s.data(), st.ptr(), state_bytes);
+    imm.copy(yy.data(), y.ptr(), yy.size() * 2);
+    return std::pair{s, yy};
+  };
+  bool ok = true;
+  for (uint32_t C : {2048u, 4096u, 8192u}) {
+    const auto one = result(C, C);
+    for (uint32_t width : {256u, 512u, 1024u, 2048u}) {
+      if (width >= C) continue;
+      const bool bit = result(C, width) == one;
+      ok = ok && bit;
+      for (int r = 0; r < 3; ++r) { timed(C, C); timed(C, width); }
+      std::vector<double> to, ts;
+      for (int r = 0; r < 15; ++r) {
+        if (r % 2) { ts.push_back(timed(C, width)); to.push_back(timed(C, C)); }
+        else { to.push_back(timed(C, C)); ts.push_back(timed(C, width)); }
+      }
+      std::printf("  slices %-14s %u / %u heads C %5u: one %.4f ms, %4u-row %.4f ms (x%.3f) %s\n", what, K, V, C,
+                  median(to), width, median(ts), median(ts) / median(to), bit ? "bitwise" : "DIFFER");
+    }
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const bool timing = argc > 1 && std::string(argv[1]) == "--time";
+  const bool sliced = argc > 1 && std::string(argv[1]) == "--slices";
   if (l0::Context::gpu_count() < 1) {
     std::printf("SKIP: no GPU\n");
     return 77;
@@ -282,6 +395,13 @@ int main(int argc, char** argv) {
   std::printf("qwen4exp_pf_gdn_bundle_test on %s (scan entry %s)\n", ctx.name().c_str(),
               runtime::prefill::gdn_scan_entry_name());
   bool ok = true;
+  if (sliced) {
+    const std::tuple<const char*, uint32_t, uint32_t> cases[] = {
+        {"Qwen4 one", 16, 32}, {"Qwen4 tp", 8, 16}, {"Flash-Next one", 16, 48}, {"Flash-Next tp", 8, 24}};
+    for (auto [what, K, V] : cases) ok = slices(ctx, cx, kc, what, K, V) && ok;
+    std::printf("qwen4exp_pf_gdn_bundle_test --slices %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+  }
   const std::pair<uint32_t, uint32_t> heads[] = {{16, 48}, {8, 24}};   // one card / pp, a tp card
   for (auto [K, V] : heads) ok = shape(ctx, cx, kc, K, V, timing) && ok;
   if (!ok) {

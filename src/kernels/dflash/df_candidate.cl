@@ -77,13 +77,11 @@ __kernel void df_candidate_stage1(__global const float* restrict logits, __globa
   }
 }
 
-__attribute__((intel_reqd_sub_group_size(SG)))
-__attribute__((reqd_work_group_size(WG, 1, 1)))
-__kernel void df_candidate_stage2(__global const float* restrict part, __global uint* restrict cand GATE_ARG) {
-  GATE_RETURN
+// Row r's C best of the chunks' lists, best first, into cand[r][C] and (val non-null) their values into val[r][C]
+// (-inf past the live ones).
+inline void stage2_rank(__global const float* restrict part, __global uint* restrict cand, __global float* restrict val,
+                        __local float* sv, __local uint* si) {
   const uint r = get_group_id(0), lid = get_local_id(0);
-  __local float sv[WG / SG];
-  __local uint si[WG / SG];
   float v[PER2];
   uint id[PER2];
   for (uint k = 0; k < PER2; ++k) { v[k] = -INFINITY; id[k] = NO_IDX; }
@@ -99,39 +97,65 @@ __kernel void df_candidate_stage2(__global const float* restrict part, __global 
   for (uint c = 0; c < C; ++c) {
     float value;
     const uint i = pick(v, id, PER2, &cursor, sv, si, &value);
-    if (lid == 0) cand[(size_t)r * C + c] = i;
+    if (lid == 0) {
+      cand[(size_t)r * C + c] = i;
+      if (val) val[(size_t)r * C + c] = value;
+    }
   }
 }
 
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(WG, 1, 1)))
+__kernel void df_candidate_stage2(__global const float* restrict part, __global uint* restrict cand GATE_ARG) {
+  GATE_RETURN
+  __local float sv[WG / SG];
+  __local uint si[WG / SG];
+  stage2_rank(part, cand, 0, sv, si);
+}
+
+// stage 2 with the values: a sampled verify row's top C (ids and logits, best first) - what the host's acceptance
+// filters instead of the whole row when the request's top-k is at most C (server::filter_top).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(WG, 1, 1)))
+__kernel void df_candidate_values(__global const float* restrict part, __global uint* restrict cand,
+                                  __global float* restrict val) {
+  __local float sv[WG / SG];
+  __local uint si[WG / SG];
+  stage2_rank(part, cand, val, sv, si);
+}
+
 // stage 1 by a radix select instead of 64 serial picks - the same 64 (value, id) pairs of the
-// chunk (the best by `better`: larger value, then the lower id; NaN never), written in id order rather than rank
-// order. Stage 2 re-sorts them (its insert is order-free), so `cand` is bitwise stage 1's. A value's key is its
-// float bits made orderable; eight 4-bit passes over the WG's 4096 keys find the 64th best key T (a histogram of
-// the keys under the prefix found so far, summed over the sub-groups in SLM); every key > T is taken, and of the keys
-// equal to T the lowest ids fill the rest (all of them in one go when they all fit - the case without ties).
+// chunk (the best by `better`: larger value, then the lower id; NaN never), written in the lanes' order (lane by lane,
+// each lane's ids ascending) rather than rank order. Stage 2 re-sorts them (its insert is order-free), so `cand` is
+// bitwise stage 1's. A value's key is its float bits made orderable; eight 4-bit passes over the WG's 4096 keys find
+// the 64th best key T (a histogram of the keys under the prefix found so far, summed over the sub-groups in SLM);
+// every key > T is taken, and of the keys equal to T the lowest ids fill the rest (all of them in one go when they
+// all fit - the case without ties).
 inline uint okey(float x) {
   if (x != x) return 0u;   // NaN never wins
   const uint u = as_uint(x);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-__attribute__((intel_reqd_sub_group_size(SG)))
-__attribute__((reqd_work_group_size(WG, 1, 1)))
-__kernel void df_candidate_select1(__global const float* restrict logits, __global float* restrict part GATE_ARG) {
-  GATE_RETURN
-  const uint chunk = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
+// a work-group exclusive count of `mine` over the lanes before this one (offs: WG / SG words of SLM, not to be
+// written again before another barrier)
+inline uint wg_before(uint mine, __local uint* offs, uint* total) {
   const uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
-  __local uint hist[WG / SG][16];
-  __local uint tot[16];
-  __local uint offs[WG / SG];
-  __local uchar eq_take[CH];
-  uint key[PER1];
-  float val[PER1];
-  for (uint k = 0; k < PER1; ++k) {
-    const uint i = chunk * CH + k * WG + lid;
-    val[k] = i < USED ? logits[(size_t)r * N + i] : -INFINITY;
-    key[k] = i < USED ? okey(val[k]) : 0u;
+  const uint before = sub_group_scan_exclusive_add(mine);
+  if (lane == SG - 1) offs[sg] = before + mine;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint at = before, all = 0;
+  for (uint g = 0; g < WG / SG; ++g) {
+    if (g < sg) at += offs[g];
+    all += offs[g];
   }
+  *total = all;
+  return at;
+}
+
+inline void select1_radix(const uint* key, const float* val, uint chunk, uint r, __global float* restrict part,
+                          __local uint (*hist)[16], __local uint* tot, __local uint* offs, __local uchar* eq_take) {
+  const uint lid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
   uint prefix = 0, need = C, eq_count = 0;
   for (int shift = 28; shift >= 0; shift -= 4) {
     const uint hi_mask = shift == 28 ? 0u : ~((1u << (shift + 4)) - 1u);
@@ -179,11 +203,8 @@ __kernel void df_candidate_select1(__global const float* restrict logits, __glob
     const bool take = key[k] != 0u && (key[k] > prefix || (key[k] == prefix && (all_eq || eq_take[k * WG + lid])));
     mine += take;
   }
-  const uint before = sub_group_scan_exclusive_add(mine);
-  if (lane == SG - 1) offs[sg] = before + mine;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  uint at_c = before;
-  for (uint g = 0; g < sg; ++g) at_c += offs[g];
+  uint total;
+  uint at_c = wg_before(mine, offs, &total);
   for (uint k = 0; k < PER1; ++k) {
     const bool take = key[k] != 0u && (key[k] > prefix || (key[k] == prefix && (all_eq || eq_take[k * WG + lid])));
     if (take) {
@@ -192,6 +213,84 @@ __kernel void df_candidate_select1(__global const float* restrict logits, __glob
       part[at + 1] = (float)(chunk * CH + k * WG + lid);
       ++at_c;
     }
+  }
+}
+
+// The same pairs in the same places by a threshold first: T = the C-th largest of the 256 lanes' best keys. At least
+// C keys are >= T (those lanes' best), so the chunk's C best all are: the keys >= T (~C x 1.2 of 4096 on iid
+// logits) are gathered into SLM in the lanes' order, each ranked against the others by `better`, and the ones ranked
+// under C written in that order - radix_select's places. More than WG of them (or fewer than C live lanes) take
+// the radix select. Bench (7 x 248320 logits, a list of 40 launches): 106 -> 28 us a launch.
+#define SCAP WG
+__attribute__((intel_reqd_sub_group_size(SG)))
+__attribute__((reqd_work_group_size(WG, 1, 1)))
+__kernel void df_candidate_select1(__global const float* restrict logits, __global float* restrict part GATE_ARG) {
+  GATE_RETURN
+  const uint chunk = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
+  __local uint hist[WG / SG][16];
+  __local uint tot[16];
+  __local uint offs[WG / SG], offs2[WG / SG];
+  __local uchar eq_take[CH];
+  __local uint best[WG];
+  __local uint skey[SCAP];
+  __local uint sid[SCAP];
+  __local float sval[SCAP];
+  uint key[PER1];
+  float val[PER1];
+  uint mk = 0;
+  for (uint k = 0; k < PER1; ++k) {
+    const uint i = chunk * CH + k * WG + lid;
+    val[k] = i < USED ? logits[(size_t)r * N + i] : -INFINITY;
+    key[k] = i < USED ? okey(val[k]) : 0u;
+    mk = max(mk, key[k]);
+  }
+  best[lid] = mk;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  // the C-th largest lane best: the lane whose best has fewer than C larger and at least C as large
+  uint gt = 0, ge = 0;
+  for (uint j0 = 0; j0 < WG; j0 += SG) {
+    const uint o = best[j0 + get_sub_group_local_id()];
+    for (uint t = 0; t < SG; ++t) {
+      const uint b = sub_group_shuffle(o, t);
+      gt += b > mk;
+      ge += b >= mk;
+    }
+  }
+  if (gt < C && ge >= C) tot[0] = mk;   // every such lane holds the same key
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint T = tot[0];
+  uint mine = 0;
+  for (uint k = 0; k < PER1; ++k) mine += key[k] != 0u && key[k] >= T;
+  uint S;
+  uint at = wg_before(mine, offs, &S);
+  if (T == 0u || S > SCAP) {
+    select1_radix(key, val, chunk, r, part, hist, tot, offs, eq_take);
+    return;
+  }
+  for (uint k = 0; k < PER1; ++k)
+    if (key[k] != 0u && key[k] >= T) {
+      skey[at] = key[k];
+      sid[at] = chunk * CH + k * WG + lid;
+      sval[at] = val[k];
+      ++at;
+    }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  // each lane's survivor against all of them, 16 at a time through the sub-group (the key above its id's
+  // complement: larger value, then the lower id - unique)
+  const ulong mine64 = lid < S ? ((ulong)skey[lid] << 32) | (ulong)~sid[lid] : 0ul;
+  uint rank = 0;
+  for (uint j0 = 0; get_sub_group_id() * SG < S && j0 < S; j0 += SG) {
+    const uint j = j0 + get_sub_group_local_id();
+    const ulong other = j < S ? ((ulong)skey[j] << 32) | (ulong)~sid[j] : 0ul;
+    for (uint t = 0; t < SG; ++t) rank += sub_group_shuffle(other, t) > mine64;
+  }
+  const uint taken = lid < S && rank < C;
+  uint all;
+  const uint at_c = wg_before(taken, offs2, &all);
+  if (taken) {
+    const size_t o = ((size_t)r * CHUNKS + chunk) * C * 2 + at_c * 2;
+    part[o] = sval[lid];
+    part[o + 1] = (float)sid[lid];
   }
 }
 

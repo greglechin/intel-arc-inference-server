@@ -45,7 +45,7 @@ class KernelCache;
 
 // The target engine's side of a drafter, apart from the proposer's - what an engine's verify lists,
 // commit, prefill, reset and snapshots need (the methods below up to key()). runtime::kolibri::KolibriEngine holds a
-// TapSink (its drafter is runtime::dflash::DSparkDrafter); runtime::Engine and runtime::PipelineEngine hold the TapDrafter below, which adds the Qwen3.8 proposer's calls.
+// TapSink (its drafter is runtime::dflash::DSparkDrafter); runtime::Engine and runtime::TpEngine hold the TapDrafter below, which adds the Qwen3.8 proposer's calls.
 class TapSink {
  public:
   virtual ~TapSink() = default;
@@ -85,7 +85,7 @@ class TapDrafter : public TapSink {
   // Throws unless the drafter can draft k at e's pos (k <= e.max_verify_k()).
   virtual const dflash::DFlashDraftOut& draft(Engine& e, uint32_t k, float temperature, uint64_t seed) = 0;
 
-  // --parallel pp, runtime::PipelineEngine: the same proposer beside a target that is not a runtime::Engine.
+  // the same proposer beside a target that is not a runtime::Engine.
   // attach_target captures the draft list once against `target` (its embedding and head on the drafter's device) and
   // that device's Control block `control` (the anchor pos / cur_token[0]; the drafts go to its cur_token[1..k]); the drafter's buffers must be at `max_len`.
   // draft_with drafts k ids (1 .. max_k(); the caller bounds k by its own max_verify_k) by handing the draft list to

@@ -1,5 +1,5 @@
 // A second pair of cards loaded over the first's host tables (load_qwen4exp's host_share), on the two cards of the
-// test machine: the stand-in for four cards. Per mode (tp, pp), at --layers N with half of every layer's experts in
+// test machine: the stand-in for four cards. Under tp, at --layers N with half of every layer's experts in
 // the host mirrors: the second load owns no host table of its own (the n-gram table's ranges, the embedding and each
 // mirror are the first's), and the same prompt then the same 24 greedy ids on each engine, one engine at a time, give
 // bitwise equal logits and ids. The experts run on the CPU (--host-experts cpu): the second engine's route is built on the
@@ -66,56 +66,36 @@ int main(int argc, char** argv) {
   std::vector<uint32_t> ids = qwen4exp_rig::read_ids(argv[2], d.vocab);
   CHECK(ids.size() >= 48);
   ids.resize(48);
-  const std::array<size_t, runtime::kPpDevices> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
+  const std::array<size_t, model::kQ4TpCards> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const char* forced = "random:0.5:7";   // half of every layer's experts in the host mirrors
 
-  for (const std::string mode : {"tp", "pp"}) {
+  {
+    const std::string mode = "tp";
     const size_t avail0 = loader::q4_mem_available();
     size_t avail1 = avail0, avail2 = avail0;
     std::vector<std::vector<uint32_t>> out;
     std::vector<std::vector<float>> first_logits;
     loader::Q4LoadedModel* kept = nullptr;
     std::unique_ptr<rq::Qwen4ExpTpEngine> tp[2];
-    std::unique_ptr<rq::Qwen4ExpEngine> pp[2];
     for (uint32_t g = 0; g < 2; ++g) {
-      if (mode == "tp") {
-        const model::Q4Placement pl = model::Q4Placement::tp2(d, model::Q4TpEnds::Split);
-        const rq::ExpertBudget b = rq::tp_expert_budget(d, pl, max_len, true, false, true, caps, reserve);
-        const rq::ExpertTier t0 = rq::tp_fill_tier(d, b, 0, nullptr, forced), t1 = rq::tp_fill_tier(d, b, 1, nullptr, forced);
-        loader::Q4LoadedModel m = loader::load_qwen4exp(
-            rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, &t0, &t1, rq::kPfC, false, false, false,
-            "", g ? &tp[0]->model() : nullptr);
-        tp[g] = std::make_unique<rq::Qwen4ExpTpEngine>(*rig.c0, *rig.c1, std::move(m), max_len, rq::Q4TpOptions{},
-                                                       rq::CpuExperts::Mode::All, nullptr,
-                                                       g ? tp[0]->cpu_experts() : nullptr);
-        CHECK(tp[g]->cpu_experts() != nullptr);
-        if (g) CHECK(tp[1]->cpu_experts()->same_pool(*tp[0]->cpu_experts()));
-        if (g) check_shared(tp[0]->model(), tp[1]->model());
-        tp[g]->reset();
-        tp[g]->ingest(ids);
-        first_logits.push_back(tp[g]->read_logits());
-        out.push_back(tp[g]->generate(24));
-        (g ? avail2 : avail1) = loader::q4_mem_available();
-      } else {
-        const model::Q4Placement pl = model::Q4Placement::two(d, rq::pp_split(d, max_len, true, false, true).split);
-        const rq::ExpertTier t = rq::fill_tier(d, rq::expert_budget(d, pl, max_len, true, false, true, caps, reserve),
-                                               nullptr, forced);
-        loader::Q4LoadedModel m = loader::load_qwen4exp(
-            rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, &t, nullptr, rq::kPfC, false, false,
-            false, "", g ? &pp[0]->model() : nullptr);
-        pp[g] = std::make_unique<rq::Qwen4ExpEngine>(rig.ctx, std::move(m), max_len, false, runtime::PipelineOptions{},
-                                                     runtime::CaptureOptions{}, rq::CpuExperts::Mode::All, nullptr,
-                                                     g ? pp[0]->cpu_experts() : nullptr);
-        CHECK(pp[g]->cpu_experts() != nullptr);
-        if (g) CHECK(pp[1]->cpu_experts()->same_pool(*pp[0]->cpu_experts()));
-        if (g) check_shared(pp[0]->model(), pp[1]->model());
-        pp[g]->reset();
-        pp[g]->ingest(ids);
-        first_logits.push_back(pp[g]->read_logits());
-        out.push_back(pp[g]->generate(24));
-        (g ? avail2 : avail1) = loader::q4_mem_available();
-      }
+      const model::Q4Placement pl = model::Q4Placement::tp2(d, model::Q4TpEnds::Split);
+      const rq::ExpertBudget b = rq::tp_expert_budget(d, pl, max_len, true, false, true, caps, reserve);
+      const rq::ExpertTier t0 = rq::tp_fill_tier(d, b, 0, nullptr, forced), t1 = rq::tp_fill_tier(d, b, 1, nullptr, forced);
+      loader::Q4LoadedModel m = loader::load_qwen4exp(
+          rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, &t0, &t1, rq::kPfC, false, false, false,
+          "", g ? &tp[0]->model() : nullptr);
+      tp[g] = std::make_unique<rq::Qwen4ExpTpEngine>(*rig.c0, *rig.c1, std::move(m), max_len, rq::Q4TpOptions{},
+                                                     rq::CpuExperts::Mode::All, nullptr,
+                                                     g ? tp[0]->cpu_experts() : nullptr);
+      CHECK(tp[g]->cpu_experts() != nullptr);
+      if (g) CHECK(tp[1]->cpu_experts()->same_pool(*tp[0]->cpu_experts()));
+      if (g) check_shared(tp[0]->model(), tp[1]->model());
+      tp[g]->reset();
+      tp[g]->ingest(ids);
+      first_logits.push_back(tp[g]->read_logits());
+      out.push_back(tp[g]->generate(24));
+      (g ? avail2 : avail1) = loader::q4_mem_available();
     }
     (void)kept;
     const double first_gb = (double(avail0) - double(avail1)) / 1e9, second_gb = (double(avail1) - double(avail2)) / 1e9;

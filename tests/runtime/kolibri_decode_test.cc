@@ -1,7 +1,6 @@
 // KL3 on decode: KolibriEngine on one card. GPU only (label checkpoint;golden;kolibri).
-//   kolibri_decode_test <checkpoint> <ids> [int8] [pp2]
-// <checkpoint>: a synthetic one (tools/oracle/kolibri_ref.py synth) on one card, or the real one
-// with `pp2` (two cards, the split by bytes) - one card cannot hold it (SKIP).
+//   kolibri_decode_test <checkpoint> <ids> [int8]
+// <checkpoint>: a synthetic one (tools/oracle/kolibri_ref.py synth); the real one does not fit one card (SKIP).
 //
 //   1. the plan == the allocation, component by component (runtime::kolibri::plan vs memory_use);
 //      the list's launches == decode_launches (756 / 856 scaled to the layers)
@@ -55,18 +54,11 @@ int main(int argc, char** argv) {
     std::printf("SKIP: no Kolibri-1 checkpoint at '%s'\n", argc > 1 ? argv[1] : "");
     return 77;
   }
-  bool int8 = false, pp2 = false;
-  for (int i = 3; i < argc; ++i) {
-    int8 = int8 || std::string(argv[i]) == "int8";
-    pp2 = pp2 || std::string(argv[i]) == "pp2";
-  }
+  bool int8 = false;
+  for (int i = 3; i < argc; ++i) int8 = int8 || std::string(argv[i]) == "int8";
   const model::Kolibri1Desc d0 = loader::kolibri1_checkpoint_desc(snap);
-  if (pp2 && l0::Context::gpu_count() < 2) {
-    std::printf("SKIP: pp2 needs two GPUs, Level Zero shows %u\n", l0::Context::gpu_count());
-    return 77;
-  }
-  if (!pp2 && !runtime::kolibri::fits_one_card(d0, int8, size_t(32530000000ull), size_t(1.5e9))) {
-    std::printf("SKIP: %s (%u layers) does not fit one card - kolibri_pp_test runs it on two\n", snap.c_str(), d0.layers);
+  if (!runtime::kolibri::fits_one_card(d0, int8, size_t(32530000000ull), size_t(1.5e9))) {
+    std::printf("SKIP: %s (%u layers) does not fit one card\n", snap.c_str(), d0.layers);
     return 77;
   }
   std::vector<uint32_t> ids = kolibri_rig::read_ids(argc > 2 ? argv[2] : "", d0.vocab);
@@ -75,22 +67,18 @@ int main(int argc, char** argv) {
   kolibri_rig::Options o;
   o.max_len = kMaxLen;
   o.int8_head = int8;
-  o.devices = pp2 ? 2 : 1;
   kolibri_rig::build(rig, snap, o);
   runtime::kolibri::KolibriEngine& e = *rig.eng;
   const model::Kolibri1Desc& d = e.model().desc;
 
-  // 1. plan == allocation, per device; the launch count
+  // 1. plan == allocation; the launch count
   {
-    const std::vector<runtime::kolibri::DevicePlan> pl =
-        runtime::kolibri::plan(d, e.model().placement, kMaxLen, int8, false);
-    for (uint32_t dev = 0; dev < e.devices(); ++dev) {
-      const runtime::MemoryComponents got = e.memory_use(dev);
-      CHECK_EQ(got.model, pl[dev].model);
-      CHECK_EQ(got.kv, pl[dev].kv);
-      CHECK_EQ(got.decode_state, pl[dev].decode_state);
-    }
-    CHECK_EQ(e.launches(), runtime::kolibri::decode_launches(d, e.model().placement));
+    const runtime::kolibri::DevicePlan pl = runtime::kolibri::plan(d, kMaxLen, int8, false);
+    const runtime::MemoryComponents got = e.memory_use();
+    CHECK_EQ(got.model, pl.model);
+    CHECK_EQ(got.kv, pl.kv);
+    CHECK_EQ(got.decode_state, pl.decode_state);
+    CHECK_EQ(e.launches(), runtime::kolibri::decode_launches(d));
     std::printf("plan == allocation; %zu launches a token (flash attention); %s\n", e.launches(),
                 e.memory_line().c_str());
   }

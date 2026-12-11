@@ -64,6 +64,10 @@ inline std::string fold_variant(unsigned M) { return prep_res_fold_variant(M, kH
 inline std::string embed_variant(unsigned M) { return name("embed", {M}); }
 inline std::string argmax1_variant(unsigned M) { return name("argmax1", {M}); }
 inline std::string argmax2_variant() { return std::string(variant(kDecodeVariants, "argmax2")); }
+// df_candidate.cl at Kolibri's head: a sampled row's best kCandidates ids among the tokenizer's kCandidateUsed and their
+// logits (kCandidates: generation_config.json's default top-k 128, so a default request reads candidates).
+inline constexpr unsigned kCandidateUsed = 127998, kCandidates = 128;
+inline std::string candidate_variant() { return std::string(variant(kDecodeVariants, "candidate")); }
 
 // The attention arm's GEMV rows (the int4 arm's S from the descriptor: PROVISIONAL S2 / S4). `M`: Kolibri DSpark's
 // verify lists run them at M = K + 1 rows (gemv.cl / gemv_bf16.cl / gemv_i8w.cl compute each row as at M = 1).

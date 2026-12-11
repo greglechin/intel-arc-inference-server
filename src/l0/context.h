@@ -18,7 +18,7 @@ struct CopyEngine {
 // devices of the first driver, in enumeration order (default 0).
 //
 // Device selection (the zero-config cleanup): the CLIs run on
-// the supported cards they find - device 0, or devices 0 and 1 under --parallel pp;
+// the supported cards they find - device 0, or devices 0 and 1 under --parallel tp;
 // probes and tests pass their index. `ZE_AFFINITY_MASK` sits underneath: it is a
 // driver-level filter deciding which devices are enumerated at all. We never set
 // it and nothing here reads it; under a mask the index refers to the masked

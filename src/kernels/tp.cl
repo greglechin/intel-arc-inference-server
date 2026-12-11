@@ -97,6 +97,13 @@
 #error "tp.cl TP_WIRE_COLS: tp_sum of the slices form, whole sender chunks under each work-group"
 #endif
 #define WIRE_G (K / TP_WIRE_COLS)
+// the flag and stamp of sender chunk c for row m: gemv.cl's sender (64 columns) publishes one a row, gemm_sm.cl's (32)
+// one for all the chunk's rows at row 0's j (the rows' call numbers are level)
+#if TP_WIRE_COLS == 32
+#define WIRE_J(c, m) ((c) * TP_MROWS)
+#else
+#define WIRE_J(c, m) ((c) * TP_MROWS + (m))
+#endif
 #define WIRE_PER_G (CHUNK / TP_WIRE_COLS)
 #define WIRE_WAITS (WIRE_PER_G * S_MSG)
 #define J_CHUNKS (WIRE_G * S_MSG * TP_MROWS)
@@ -255,6 +262,63 @@ __kernel void tp_res_fold(__global const float* restrict mine, __global const ui
 #endif  // !TP_WIRE_COLS
 
 #ifdef TP_SUM
+#if HC_TAIL
+// HC_TAIL (_HCT, with TP_WIRE_COLS at one slice): tp_sum and the next gated residual's combine and norm in one launch -
+// tp_sum(mine, land, ctr, state, spin_limit, ctrl, H, inj, norm_w, xn), grid (1, M), WG 1024: lane c < WIRE_G waits for
+// the sender's chunk c of row m (tp_sum's waits, its counters), the row's sums in tp_sum's order, y = rne(0 + sum) in
+// SLM (q4_hc_combine_norm _S1's fold of that one slice), then q4_hc_tail.h: bitwise tp_sum + _S1.
+#if !defined(TP_WIRE_COLS) || S_MSG != 1 || TP_SUM != 1
+#error "tp.cl HC_TAIL: tp_sum of one slice over the sender's chunks"
+#endif
+#define HIDDEN K
+#include "qwen4exp/q4_hc_tail.h"
+__attribute__((reqd_work_group_size(HCT_WG, 1, 1)))
+__kernel void tp_sum(__global const float* restrict mine, __global const uint* land, __global uint* ctr,
+                     __global uint* state, uint spin_limit, __global const uint* restrict ctrl, __global ushort* restrict H,
+                     __global const float* restrict inj, __global const float* restrict norm_w,
+                     __global ushort* restrict xn) {
+  const uint m = get_group_id(1);
+  const uint lid = get_local_id(0);
+  const uint k0 = 0u;   // REMOTE_SRC's: the row's whole K
+  __local uint s_want[WIRE_G];
+  __local ushort yrow[K];
+  __local float red[HCT_WG];
+  for (uint c = lid; c < WIRE_G; c += HCT_WG) {
+    const uint j = WIRE_J(c, m);
+    const uint want = tp_next(ctr, c, m);
+    s_want[c] = want;
+    const uint slot = want & 1u;
+    if (SYS_LOAD(state, memory_order_relaxed) == 0u) {
+      uint got = 0u, i = 0u;
+      do {
+        got = SYS_LOAD(land + FLAG(slot, j), memory_order_acquire);
+      } while (got != want && ++i < spin_limit);
+      const uint stamp = got == want ? tp_stamp(state, land + TRAILER(slot, j), want, spin_limit)
+                                     : SYS_LOAD(land + TRAILER(slot, j), memory_order_acquire);
+      const uint status = got != want ? 1u : (stamp != want ? 2u : 0u);
+      if (status != 0u) tp_record(state, status, got, stamp, want, j);
+      if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+  for (uint k = lid; k < K; k += HCT_WG) {
+    float acc = 0.f;
+#if RANK == 0
+    LOCAL_PART(acc)
+    REMOTE_PART(acc)
+#else
+    REMOTE_PART(acc)
+    LOCAL_PART(acc)
+#endif
+    float ys = 0.0f;
+    ys += acc;
+    yrow[k] = rne_bf16(ys);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (m < hct_rows(ctrl)) hc_tail(m, lid, yrow, red, H, inj, norm_w, xn);   // uniform
+}
+#else
 // the DFlash drafter's all-reduce - tp_res_fold's wait and its fixed order (card 0's part first), the sum
 // written whole in fp32 into `out` slice 0 ([M][K]: the conv's finish side folds it into the drafter's fp32 residual)
 // and zeros into slices 1 .. TP_SUM - 1 (a consumer that folds TP_SUM split-K slices then reads the sum, + 0 exactly).
@@ -269,7 +333,7 @@ __kernel void tp_sum(__global const float* restrict mine, __global const uint* l
   __local uint s_want[WIRE_WAITS];
   if (lid < WIRE_WAITS) {
     const uint c = (lid / WIRE_PER_G) * WIRE_G + g * WIRE_PER_G + lid % WIRE_PER_G;
-    const uint j = c * TP_MROWS + m;
+    const uint j = WIRE_J(c, m);
     const uint want = tp_next(ctr, c, m);
     s_want[lid] = want;
 #else
@@ -313,7 +377,73 @@ __kernel void tp_sum(__global const float* restrict mine, __global const uint* l
     for (uint s = 1; s < TP_SUM; ++s) out[((size_t)s * M + m) * K + k] = 0.f;
   }
 }
+#endif  // HC_TAIL
 #endif  // TP_SUM
+
+#ifdef TP_MAIL
+// tp_send and tp_sum in one launch over the mailbox (tp_mail.h; Inkling's all-reduce): work-group (g, m) puts its chunk
+// of `mine` into the peer's box, waits for the peer's words in its own, and sums the two in tp_sum's order (card 0's
+// part first) into `out` - bitwise tp_sum of the slices form at S_LOC 1, its bf16 wire's roundings included (each part
+// rounded to bf16 before the add; the bf16 wire packs a pair a word, as tp_send's). The two boxes are the landing's two
+// data slots, by the chunk's call number (its counter, as tp_sum's), so back-to-back crossings never share a box; the
+// trailers and flags are unused.
+#if S_MSG != 1 || defined(TP_WIRE_COLS)
+#error "tp.cl TP_MAIL: one slice a row (S_LOC 1, not folded), its own chunks"
+#endif
+#include "tp_mail.h"
+#if TP_WIRE_BF16
+#define TP_MAIL_T float2
+#else
+#define TP_MAIL_T float
+#endif
+__attribute__((reqd_work_group_size(WG, 1, 1)))
+__kernel void tp_mail(__global const float* restrict mine, __global uint* peer_land, __global uint* land,
+                      __global uint* ctr, __global uint* state, uint spin_limit, __global float* restrict out) {
+  const uint g = get_group_id(0);
+  const uint m = get_group_id(1);
+  const uint lid = get_local_id(0);
+  const uint j = g * TP_MROWS + m;
+  __local uint s_n;
+  if (lid == 0) s_n = tp_next(ctr, g, m);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const size_t box = (size_t)(s_n & 1u) * DATA_WORDS, row = box + (size_t)m * K;
+  const uint k0 = g * CHUNK;
+  uint k1 = k0 + CHUNK;
+  if (k1 > K) k1 = K;
+#if TP_WIRE_BF16
+  // one lane a bf16 pair packed in one word (tp_send's wire): the word's inverse the flag, the one pair whose inverse is
+  // 0 (two 0xFFFF NaNs) sent as two canonical NaNs
+  for (uint k = k0 + 2 * lid; k + 1 < k1; k += 2 * WG) {
+    const uint p = (uint)rne_bf16(mine[(size_t)m * K + k + 1]) << 16 | rne_bf16(mine[(size_t)m * K + k]);
+    mail_put(peer_land + box + (((size_t)m * K + k) >> 1), as_float(p == ~0u ? 0x7fc07fc0u : p));
+  }
+  for (uint k = k0 + 2 * lid; k + 1 < k1; k += 2 * WG) {
+    const uint w = as_uint(mail_take(land, box + (((size_t)m * K + k) >> 1), state, spin_limit, j));
+    const float2 a = (float2)(bf16f(rne_bf16(mine[(size_t)m * K + k])), bf16f(rne_bf16(mine[(size_t)m * K + k + 1])));
+    const float2 b = (float2)(bf16f((ushort)(w & 0xFFFFu)), bf16f((ushort)(w >> 16)));
+#else
+  for (uint k = k0 + lid; k < k1; k += WG) mail_put(peer_land + row + k, mine[(size_t)m * K + k]);
+  for (uint k = k0 + lid; k < k1; k += WG) {
+    const float b = mail_take(land, row + k, state, spin_limit, j);
+    const float a = mine[(size_t)m * K + k];
+#endif
+    TP_MAIL_T acc = (TP_MAIL_T)(0.f);   // tp_sum's chain: from 0, card 0's part first
+#if RANK == 0
+    acc += a;
+    acc += b;
+#else
+    acc += b;
+    acc += a;
+#endif
+#if TP_WIRE_BF16
+    out[(size_t)m * K + k] = acc.x;
+    out[(size_t)m * K + k + 1] = acc.y;
+#else
+    out[(size_t)m * K + k] = acc;
+#endif
+  }
+}
+#endif  // TP_MAIL
 #endif  // TP_CROSS
 
 #if TP_ARGMAX

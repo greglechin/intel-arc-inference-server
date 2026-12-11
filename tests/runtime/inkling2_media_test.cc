@@ -1,8 +1,8 @@
 // Inkling 2 Mini's images in the engine: a request's embedding rows (runtime::PromptMedia) over the image tokens of a
-// prompt pass, on one card, pp and tp.
-//   inkling2_media_test <snapshot> [one|pp|tp ...] [kv8|int8] [dflash=<DFlash 2 drafter folder>]
+// prompt pass, on one card and tp.
+//   inkling2_media_test <snapshot> [one|tp ...] [kv8|int8] [dflash=<DFlash 2 drafter folder>]
 // The real checkpoint with a 5,200-id prompt and a 16 x 16 image at 1,900 (its tokens straddle the 2,048 block end);
-// each mode named (default: one, then pp and tp when a second card is present) gets its own engine in turn. SKIP 77
+// each mode named (default: one, then tp when a second card is present) gets its own engine in turn. SKIP 77
 // without the checkpoint or a card. What it checks, per mode:
 //   1. refusals: a media with positions or a shift, and rows that are not whole, are refused by set_media
 //   2. identity: the image tokens' rows set to the bf16 embed_norm(table row) of the text the plain prompt has there
@@ -16,8 +16,7 @@
 //      the cuts are (kUse x the largest cut distance)
 //   5. the drafter: the first ids of a drafted run after the image prompt are the plain steps' (greedy is lossless)
 //   6. text after set_media(null) and reset() gives the first plain run's logits bit for bit (nothing is held over)
-// Across modes the one-card image run is the bar: pp's logits and ids equal it bit for bit (each pp card runs the
-// one-card launches in order), tp's within kTol.
+// Across modes the one-card image run is the bar: tp's logits and ids within kTol.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -35,7 +34,6 @@
 #include "common/bf16.h"
 #include "loader/safetensors.h"
 #include "runtime/inkling2/inkling2_engine.h"
-#include "runtime/inkling2/inkling2_pp_engine.h"
 #include "runtime/inkling2/inkling2_tp_engine.h"
 
 namespace {
@@ -220,8 +218,7 @@ bool check_mode(const char* mode, E& e, const Prompts& p, const loader::Safetens
     } else {
       const double d = distance(rand.logits, one_card->logits);
       const bool bits = same_bits(rand.logits, one_card->logits);
-      say(std::string_view(mode) == "pp" ? bits && rand.ids == one_card->ids : d <= kTol && rand.ids == one_card->ids,
-          "image run vs the one-card run", d, bits);
+      say(d <= kTol && rand.ids == one_card->ids, "image run vs the one-card run", d, bits);
     }
   }
   return ok;
@@ -230,7 +227,7 @@ bool check_mode(const char* mode, E& e, const Prompts& p, const loader::Safetens
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: %s <snapshot> [one|pp|tp ...] [kv8|int8] [dflash=DIR]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <snapshot> [one|tp ...] [kv8|int8] [dflash=DIR]\n", argv[0]);
     return 2;
   }
   std::vector<std::string> modes;
@@ -238,7 +235,7 @@ int main(int argc, char** argv) {
   bool kv8 = false, int8_pass = false;
   for (int i = 2; i < argc; ++i) {
     const std::string_view a = argv[i];
-    if (a == "one" || a == "pp" || a == "tp") modes.emplace_back(a);
+    if (a == "one" || a == "tp") modes.emplace_back(a);
     else if (a == "kv8") kv8 = true;
     else if (a == "int8") kv8 = int8_pass = true;
     else if (a.starts_with("dflash=")) dflash = std::string(a.substr(7));
@@ -257,8 +254,7 @@ int main(int argc, char** argv) {
     return 77;
   }
   if (modes.empty())
-    modes = l0::Context::gpu_count() >= 2 ? std::vector<std::string>{"one", "pp", "tp"}
-                                          : std::vector<std::string>{"one"};
+    modes = l0::Context::gpu_count() >= 2 ? std::vector<std::string>{"one", "tp"} : std::vector<std::string>{"one"};
   const loader::Inkling2Checkpoint checkpoint(argv[1], dflash);
   const loader::SafetensorsSet set(checkpoint.directory());
   const Prompts p = prompts();
@@ -277,13 +273,8 @@ int main(int argc, char** argv) {
       ok = check_mode("one", e, p, set, checkpoint.desc().eps, &one_card) && ok;
     } else {
       l0::Context card1(card0, 1);
-      if (mode == "pp") {
-        ink::PpEngine e(card0, card1, checkpoint, kMaxLen, true, ink::kPrefillRows, kv8, int8_pass);
-        ok = check_mode("pp", e, p, set, checkpoint.desc().eps, &one_card) && ok;
-      } else {
-        ink::TpEngine e(card0, card1, checkpoint, kMaxLen, true, ink::kPrefillRows, kv8, int8_pass);
-        ok = check_mode("tp", e, p, set, checkpoint.desc().eps, &one_card) && ok;
-      }
+      ink::TpEngine e(card0, card1, checkpoint, kMaxLen, true, ink::kPrefillRows, kv8, int8_pass);
+      ok = check_mode("tp", e, p, set, checkpoint.desc().eps, &one_card) && ok;
     }
   }
   std::printf("inkling2_media_test %s\n", ok ? "OK" : "FAILED");

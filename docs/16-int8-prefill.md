@@ -20,7 +20,7 @@ On Qwen3.8-27B, one card, served by `b70-serve` with MTP on, it reads a prompt 1
 | 60,609 | 1,395 | 1,687 | 1,985 | 1.42x |
 | 122,435 | 1,072 | 1,234 | 1,500 | 1.40x |
 
-Two cards (`tp`, `pp`) run the same form; they have not been timed or gated with it yet (see "Tensor parallel").
+Two cards (`tp`) run the same form; they have not been timed or gated with it yet (see "Tensor parallel").
 
 What it costs, measured against the bf16 prompt pass on the same server: none of 12 long tool calls that copy exact
 text (8k to 99k tokens) came out different; the most likely next token differed at 3 of 585 positions over 4k to
@@ -64,7 +64,7 @@ On the dense model Qwen3.8 every prompt linear runs h8: the MLP's gate‖up and 
 gated delta-net's input and output projections, and attention's q‖k‖v and o_proj), all with the same 1024-wide
 rotation. Only the gated delta-net's small a‖b projection and the output head stay bf16.
 
-On one card (and in the two-card pipeline), a short chunk (640 rows or fewer) runs every linear in bf16 instead;
+On one card, a short chunk (640 rows or fewer) runs every linear in bf16 instead;
 under `tp` it stays h8. The h8 path rebuilds every weight as rotated int8 on each chunk, whatever its length, so a
 30-row chunk paid a full chunk's weight rebuild. The bf16 short-chunk GEMMs read the int4 weights directly and
 spread the few rows over every core. The MLP of a 16-row chunk then takes 46 ms instead of 244 ms (all 64 layers),
@@ -184,8 +184,7 @@ quantisation, and needs neither another crossing of activations between the card
 The other per-card widths already fit whole blocks: out_proj / o_proj K = 3072 and the column-parallel linears
 K = 5120, and every output width is whole 1024-column slabs. As on one card, every linear runs int8, the mixer
 linears included. Each card keeps its half of the context in int8 and scores its 12 query heads against its 2 KV
-heads in int8, with the same kernel built at the card's head counts; the pipeline (`pp`) runs the one-card form on
-each card's layers.
+heads in int8, with the same kernel built at the card's head counts.
 
 A 512-wide local rotation was tried first and removed after f32-rejected differences of up to 30.67 bf16 ulps.
 Rotating at full width before splitting would need activation and weight data from the other card at the split
@@ -205,8 +204,7 @@ Measured idle on both cards with an earlier build of this all-linears form, inte
 | 16384 | 2673.31 | 3047.73 (+14.0 %) |
 
 On that build the TP gate's one differing row, `t2_explain-loader` row 32, picked a token 2.55 bf16 ulps below the
-f32 top, inside the near-miss bar. The current build has not been timed or gated on two cards yet, under `tp` or
-`pp`.
+f32 top, inside the near-miss bar. The current build has not been timed or gated on two cards yet, under `tp`.
 
 ## Limits
 
@@ -225,7 +223,7 @@ flip. More generally the int8 path's results drift further from the
 reference than bf16's, which is why it is never the default.
 
 Everything else works on either prefill backend: flash attention and 128k context, prefix caching, MTP and the other
-proposers (DFlash, prompt lookup), and `--parallel pp`, which splits the prefill across both cards. On one card Qwen3.8 prefills in 4096-row chunks where the memory plan has room (`--max-len auto` sizes the
+proposers (DFlash, prompt lookup). On one card Qwen3.8 prefills in 4096-row chunks where the memory plan has room (`--max-len auto` sizes the
 context for them on both backends), and both passes run them to the prompt's end, so a follow-up turn restarts at
 most 4095 positions back. `l0-int8` requantises the weights once a chunk, so a 4k prompt in two 2048-row chunks paid
 it twice (a cold 4k prompt's first token 1.49 -> 1.33 s, 32k 13.61 -> 12.45 s at 4096 rows); the bf16 pass gains less

@@ -17,7 +17,7 @@
 // convolution histories); each unit's crossing then has the other chunk's unit to hide behind. Both cards record the same units in the same order.
 // With the prefix cache's hook a chunk that ends at a mid-prompt block end copies each visit's state slots into a
 // shadow right after the visit (the next chunk rewrites them a visit later) and the host stores that block end while
-// the next chunks run, as under pp: the copies of block end h are recorded only after the hook stored h - 2.
+// the next chunks run: the copies of block end h are recorded only after the hook stored h - 2.
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -34,6 +34,10 @@ namespace {
 using D = model::Inkling2Desc;
 namespace k = kernels::inkling2;
 constexpr uint32_t kCrossings = 4 * D::visit_count + 1;   // a split chunk's all-reduces and gathers, at most
+// The bf16 copy of an all-reduce's part (tp_part's fp32 rows), behind them (its rows' capacity x hidden x 6 bytes).
+std::byte* packed(const PrefillBuffers& s) {
+  return static_cast<std::byte*>(s.tp_part->ptr()) + s.tp_part->size() / 6 * 4;
+}
 }  // namespace
 
 uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
@@ -181,11 +185,12 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
                                 (c % 2) * (walk.s->tp_landing->size() / 2);
           for (const auto& [first, rows] : sum_ranges(x, r)) {
             if (!rows) continue;
-            const size_t off = size_t(first) * D::hidden * sizeof(float);
-            const void* mine = static_cast<const std::byte*>(x.part) + off;
+            const size_t off = size_t(first) * D::hidden * sizeof(uint16_t);
+            const void* mine = packed(*walk.s) + off;
             const void* theirs = landing + off;
             e.launch(list, std::string(k::kTpPrefillGlue), "ink_tp_sum", 128, D::hidden / 128, rows,
-                     r == 0 ? mine : theirs, r == 0 ? theirs : mine, static_cast<std::byte*>(x.sum) + off);
+                     r == 0 ? mine : theirs, r == 0 ? theirs : mine,
+                     static_cast<std::byte*>(x.sum) + size_t(first) * D::hidden * sizeof(float));
           }
         }
       }
@@ -198,22 +203,23 @@ uint32_t TpEngine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
         const uint32_t c = u;
         Engine& peer = *cards_[1 - r];
         const auto& theirs = j % 2 ? peer.buffers_.prefill_b : peer.buffers_.prefill;
+        if (crossing->part)   // the part's rows to bf16 behind them: what crosses and what this card sums
+          e.launch(list, std::string(k::kTpPrefillGlue), "ink_pack", 128, crossing->rows * D::hidden / 128, 1,
+                   crossing->part, packed(*walk.s));
         list.barrier_signal(ready(j, c, r));
         copy_[r]->wait_event(ready(j, c, r));
         if (crossing->part) {   // the rows the other card sums, into its landing
           auto* landing = static_cast<std::byte*>(theirs.tp_landing->ptr()) + (c % 2) * (theirs.tp_landing->size() / 2);
-          constexpr size_t row = D::hidden * sizeof(float);
+          constexpr size_t row = D::hidden * sizeof(uint16_t);
           for (const auto& [first, rows] : sum_ranges(*crossing, 1 - r))
-            if (rows)
-              copy_[r]->copy(landing + first * row, static_cast<const std::byte*>(crossing->part) + first * row,
-                             rows * row);
-        } else {   // this card's rows of the glue's output, into the other card's same place
+            if (rows) copy_[r]->copy(landing + first * row, packed(*walk.s) + first * row, rows * row);
+        } else {   // this card's rows of the glue's output (and their route rows), into the other card's same place
           const PrefillBuffers& mine = *walk.s;
           for (uint32_t i = 0; i < crossing->ranges; ++i) {
             const auto [from, bytes] = crossing->gather[i];
             const auto* p = static_cast<const std::byte*>(from);
             void* to = nullptr;
-            for (const auto member : {&PrefillBuffers::inputs, &PrefillBuffers::draft_taps}) {
+            for (const auto member : {&PrefillBuffers::inputs, &PrefillBuffers::draft_taps, &PrefillBuffers::routes}) {
               const auto& own = mine.*member;
               const auto* base = own ? static_cast<const std::byte*>(own->ptr()) : nullptr;
               if (base && p >= base && p + bytes <= base + own->size())
@@ -397,7 +403,7 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
         if (x.part) {
           const auto* landing = static_cast<const std::byte*>(walk.s->tp_landing->ptr()) +
                                 (c % 2) * (walk.s->tp_landing->size() / 2);
-          const void* mine = x.part;
+          const void* mine = packed(*walk.s);
           const void* theirs = landing;
           e.launch(list, std::string(k::kTpPrefillGlue), "ink_tp_sum", 128, D::hidden / 128, x.rows,
                    r == 0 ? mine : theirs, r == 0 ? theirs : mine, x.sum);
@@ -419,10 +425,12 @@ void TpEngine::prefill_runs(std::span<const Engine::PrefillRunIn> runs) {
         const uint32_t c = u;
         Engine& peer = *cards_[1 - r];
         const auto& theirs = j % 2 ? peer.buffers_.prefill_b : peer.buffers_.prefill;
+        e.launch(list, std::string(k::kTpPrefillGlue), "ink_pack", 128, crossing->rows * D::hidden / 128, 1,
+                 crossing->part, packed(*walk.s));
         list.barrier_signal(ready(j, c, r));
         copy_[r]->wait_event(ready(j, c, r));
         auto* landing = static_cast<std::byte*>(theirs.tp_landing->ptr()) + (c % 2) * (theirs.tp_landing->size() / 2);
-        copy_[r]->copy(landing, crossing->part, size_t(crossing->rows) * D::hidden * sizeof(float));
+        copy_[r]->copy(landing, packed(*walk.s), size_t(crossing->rows) * D::hidden * sizeof(uint16_t));
         copy_[r]->barrier_signal(sent(j, c, r));
       } else {
         contract_assert(walk.done);

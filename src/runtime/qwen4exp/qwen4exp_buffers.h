@@ -40,8 +40,8 @@ struct Qwen4ExpBuffers {
                   uint32_t mtp_rows = kVerifyRows, l0::MemKind control_kind = l0::MemKind::Shared);
 
   // --- persistent: zeroed by zero() (Qwen4ExpEngine::reset) -------------------------------------------------
-  l0::Mem control;      // runtime::Control: shared memory (tp, one card and pp: device memory with a host mirror)
-  // one card and pp: the host's copy of `control` (host memory, Qwen4ExpEngine's stage): every list captured over these
+  l0::Mem control;      // runtime::Control: shared memory (tp; one card: device memory with a host mirror)
+  // one card: the host's copy of `control` (host memory, Qwen4ExpEngine's stage): every list captured over these
   // buffers copies it in first and back last, so no Shared page migrates between the host and a step
   void* control_host = nullptr;
   l0::Mem kv;           // bf16 [its QSA layers][K | V][max_len][2][256] (int8 codes with desc.kv8)
@@ -77,7 +77,7 @@ struct Qwen4ExpBuffers {
   const Qwen4ExpPool* pool = nullptr;
   const uint32_t* pages = nullptr;
 
-  bool holds(uint32_t layer) const { return layer >= placement.first(device) && layer < placement.end(device); }
+  bool holds(uint32_t layer) const { return layer < placement.layers; }
   bool holds_ple() const { return holds(desc.ple_layer); }
   // Layer `layer`'s rows on this device (it must live here and be of the kind asked) - with a pool, the layer's whole
   // pool rows (the lists read a request's positions through `pages`).
