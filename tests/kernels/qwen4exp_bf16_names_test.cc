@@ -1,10 +1,10 @@
 // host: every binary Qwen3.8-Flash-Next's lists bind with its GDN and / or QSA projections bf16 (model::Q4Forms; the
 // arms kernels::qwen4exp::dense_bf16_variants, tp_dense_bf16_variants, pf_dense_bf16_variants) is a name the build
 // makes (the build's kernel_manifest.txt, every add_ocloc_kernel name): for each of the three bf16 forms (GDN, QSA,
-// both), one card's decode, verify at 1..4 rows (both linear kinds), the 8-row and 16-row lists, the prompt pass at 2048,
-// 4096 and 8192 rows and its int8 walk; a tensor-parallel card's decode, verify, 8- and 16-row lists at both ranks and
-// its prompt pass - each with bf16 and int8 KV, and the paged twins the several-request lists bind. Then the arms
-// themselves: the export's forms bind none of them, and a bf16 out_proj under tp crosses through the bf16 binary.
+// both), one card's decode, verify at 1..4 rows (both linear kinds), the 8-row and 16-row lists, the prompt pass at
+// 2048, 4096 and 8192 rows and its int8 walk; a tensor-parallel card's decode, verify, 8- and 16-row lists at both
+// ranks and its prompt pass - each with bf16 and int8 KV, and the paged twins the several-request lists bind. Then the
+// arms themselves: the export's forms bind none of them, and a bf16 out_proj under tp crosses through the bf16 binary.
 #include <cstdio>
 #include <fstream>
 #include <set>

@@ -713,7 +713,8 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   model::Qwen4ExpDesc full = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
   full.kv8 = kv8;
   full.pf_int8 = pf_int8;
-  if (model::q4_dense_name(full.forms) != "int4" && kernels::qwen4exp::shapes_of(full) != &kernels::qwen4exp::kFlashNext)
+  if (model::q4_dense_name(full.forms) != "int4" &&
+      kernels::qwen4exp::shapes_of(full) != &kernels::qwen4exp::kFlashNext)
     throw std::runtime_error(full.name + ": its GDN / QSA projections are " + model::q4_dense_name(full.forms) +
                              " - the bf16 projections' kernels are built at Qwen3.8-Flash-Next's widths only; serve "
                              "this model's int4 export (tools/quantize/quantize_qwen4exp.sh)");
