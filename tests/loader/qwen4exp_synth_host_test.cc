@@ -152,8 +152,8 @@ int main(int argc, char** argv) {
     const model::Qwen4ExpDesc pre = model::qwen4exp_desc(cfg, model::Q4Forms{});
     const model::Qwen4ExpDesc d = model::qwen4exp_desc(cfg, loader::q4_forms(set, pre));
     CHECK_EQ(d.layers, 4u);
-    CHECK(d.forms.dense == model::Q4Form::Int4);
-    CHECK(d.forms.shared == d.forms.dense && d.forms.mtp_experts == model::Q4Form::Bf16);
+    CHECK(d.forms.gdn == model::Q4Form::Int4 && d.forms.qsa == model::Q4Form::Int4);
+    CHECK(d.forms.shared == model::Q4Form::Int4 && d.forms.mtp_experts == model::Q4Form::Bf16);
     CHECK_EQ(qc.group_size, 64u);
     const loader::QuantScan scan = loader::assert_quant_invariants(set);
     loader::check_quant_scan(qc, scan);
@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
     std::printf("  %s: %zu tensors, forms dense %s / shared %s / experts g64, 4 layers + the MTP head repacked "
                 "(bytes = the layout), 128 PLE shards skipped by design, the int8 file (%s scales, %zu B) = the "
                 "descriptor, 0 unconsumed; both tensor-parallel halves of every layer join back bitwise\n",
-                form, set.tensors().size(), model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared),
+                form, set.tensors().size(), model::q4_dense_name(d.forms).c_str(), model::q4_form_name(d.forms.shared),
                 loader::q4_ple_scale_name(table.scale()), table.bytes());
   }
   std::printf("qwen4exp_synth_host_test OK\n");

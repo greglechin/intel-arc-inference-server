@@ -59,12 +59,13 @@ inline constexpr size_t q4_layout0_bytes(uint32_t K, uint32_t N) {
 }
 inline constexpr size_t q4_bf16_bytes(uint32_t K, uint32_t N) { return size_t(K) * N * 2; }
 
-// The descriptor of the MTP head's layer: one QSA layer whose dense projections and shared expert are bf16
-// (expected_names: `mtp.*` is outside AutoRound's block), its routed experts int4
+// The descriptor of the MTP head's layer: one QSA layer whose projections and shared expert (a dense model: its MLP)
+// are bf16 (expected_names: `mtp.*` is outside AutoRound's block), its routed experts int4
 // g64 (shipped, or RTN-quantised at load from bf16 - rule, loader/rtn.h).
 inline model::Qwen4ExpDesc q4_mtp_desc(const model::Qwen4ExpDesc& d) {
   model::Qwen4ExpDesc m = d;
-  m.forms.dense = model::Q4Form::Bf16;
+  m.forms.gdn = model::Q4Form::Bf16;
+  m.forms.qsa = model::Q4Form::Bf16;
   m.forms.shared = model::Q4Form::Bf16;
   return m;
 }

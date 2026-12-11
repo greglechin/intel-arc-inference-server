@@ -212,6 +212,10 @@ uint32_t eos_of(const Qwen4ExpDesc& d, const common::json::Value& t) {
 }  // namespace
 
 const char* q4_form_name(Q4Form f) { return f == Q4Form::Bf16 ? "bf16" : "int4"; }
+std::string q4_dense_name(const Q4Forms& f) {
+  if (f.gdn == f.qsa) return q4_form_name(f.gdn);
+  return std::string("gdn ") + q4_form_name(f.gdn) + ", qsa " + q4_form_name(f.qsa);
+}
 
 Q4Placement Q4Placement::one(const Qwen4ExpDesc& d) { return {1, d.layers}; }
 Q4Placement Q4Placement::tp2(const Qwen4ExpDesc& d, Q4TpEnds ends) { return {2, d.layers, true, ends}; }
@@ -270,23 +274,25 @@ uint32_t Qwen4ExpDesc::qkvz_n() const { return conv_rows() + gdn_z_n(); }
 uint32_t Qwen4ExpDesc::router_n() const { return (experts + 1 + 15) / 16 * 16; }
 
 Q4Linear Qwen4ExpDesc::linear(Q4LinearId id) const {
-  const bool di4 = forms.dense == Q4Form::Int4;
-  const WeightKind dk = di4 ? WeightKind::Int4 : WeightKind::Bf16;
+  // each linear in its group's form: GDN, QSA, or (a dense model's MLP) the shared group
+  const bool gi4 = forms.gdn == Q4Form::Int4, qi4 = forms.qsa == Q4Form::Int4, mi4 = forms.shared == Q4Form::Int4;
+  const auto kind = [](bool i4) { return i4 ? WeightKind::Int4 : WeightKind::Bf16; };
   switch (id) {
     case Q4LinearId::GdnQkvz:
-      return {id, {hidden, qkvz_n(), 1, 0}, dk, Fuse::Concat, {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z"}};
+      return {id, {hidden, qkvz_n(), 1, 0}, kind(gi4), Fuse::Concat,
+              {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z"}};
     case Q4LinearId::GdnAb:
       return {id, {hidden, kAbPaddedN, 1, 0}, WeightKind::Bf16, Fuse::Concat,
               {"linear_attn.in_proj_a", "linear_attn.in_proj_b"}};
     case Q4LinearId::GdnOut:
-      return {id, {gdn_z_n(), hidden, di4 ? gdn_out_s : 1u, 0}, dk, Fuse::Single, {"linear_attn.out_proj"}};
+      return {id, {gdn_z_n(), hidden, gi4 ? gdn_out_s : 1u, 0}, kind(gi4), Fuse::Single, {"linear_attn.out_proj"}};
     case Q4LinearId::QsaQkvg:
-      return {id, {hidden, qkvg_n(), di4 ? qkvg_s : 1u, 0}, dk, Fuse::Concat,
+      return {id, {hidden, qkvg_n(), qi4 ? qkvg_s : 1u, 0}, kind(qi4), Fuse::Concat,
               {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"}};
     case Q4LinearId::QsaIdx:
       return {id, {hidden, idx_n(), 1, 0}, WeightKind::Bf16, Fuse::Single, {"self_attn.indexer.index_qk_proj"}};
     case Q4LinearId::QsaO:
-      return {id, {q_n(), hidden, di4 ? o_s : 1u, 0}, dk, Fuse::Single, {"self_attn.o_proj"}};
+      return {id, {q_n(), hidden, qi4 ? o_s : 1u, 0}, kind(qi4), Fuse::Single, {"self_attn.o_proj"}};
     case Q4LinearId::Router:
       return {id, {hidden, router_n(), 1, 0}, WeightKind::Bf16, Fuse::Concat, {"mlp.gate", "mlp.shared_expert_gate"}};
     case Q4LinearId::PleKv:
@@ -294,10 +300,10 @@ Q4Linear Qwen4ExpDesc::linear(Q4LinearId id) const {
     case Q4LinearId::LmHead:
       return {id, {hidden, vocab, 1, 0}, WeightKind::Bf16, Fuse::Single, {"lm_head"}};
     case Q4LinearId::MlpGateUp:
-      return {id, {hidden, 2 * dense_inter, di4 ? dense_gu_s : 1u, 0}, dk, Fuse::Interleave16,
+      return {id, {hidden, 2 * dense_inter, mi4 ? dense_gu_s : 1u, 0}, kind(mi4), Fuse::Interleave16,
               {"mlp.gate_proj", "mlp.up_proj"}};
     case Q4LinearId::MlpDown:
-      return {id, {dense_inter, hidden, di4 ? dense_dn_s : 1u, 0}, dk, Fuse::Single, {"mlp.down_proj"}};
+      return {id, {dense_inter, hidden, mi4 ? dense_dn_s : 1u, 0}, kind(mi4), Fuse::Single, {"mlp.down_proj"}};
     case Q4LinearId::kCount:
       break;
   }

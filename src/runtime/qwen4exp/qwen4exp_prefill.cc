@@ -433,7 +433,6 @@ class Walk {
     const bool i4 = w.kind == model::WeightKind::Int4;
     require(i4 ? (w.shape.layout == 0 && bool(w.scales)) : w.kind == model::WeightKind::Bf16,
             "a Qwen3.8-Flash-Next dense linear is int4 GPTQ layout 0 with its scales, or bf16 tiled");
-    require(i4 == (d_.forms.dense == model::Q4Form::Int4), "the linear's form is not the descriptor's dense arm");
     require(!quantised || (s_.i8 && i4), "activations quantised for a linear outside the int8 walk");
     if (s_.i8 && i4)
       int8_linear(w, x, out, ld, bf16_out, quantised);

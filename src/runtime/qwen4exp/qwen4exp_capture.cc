@@ -331,7 +331,7 @@ class Walk {
     require(tp_->link && tp_->moe && tp_->card && tp_->embed && tp_->slots,
             "a tensor-parallel list without its crossings, card, embedding or slots");
     const model::Qwen4ExpDesc& c = *tp_->card;
-    require(d_.forms.dense == model::Q4Form::Int4 && d_.forms.shared == model::Q4Form::Int4 && !d_.dense(),
+    require(model::q4_dense_name(d_.forms) == "int4" && d_.forms.shared == model::Q4Form::Int4 && !d_.dense(),
             "tensor parallel runs a MoE int4 export (" + d_.name + "; a dense model's card down is split-K " +
                 std::to_string(c.dense_dn_s) + " where the crossing folds " + std::to_string(kq::kTpOutS) + ")");
     require((d_.dense() ? c.dense_inter * 2 == d_.dense_inter : c.moe_inter == kq::tp_inter(sh())) &&

@@ -440,7 +440,7 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
 
 MixerSlabPlan mixer_slab_plan(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end) {
   MixerSlabPlan result;
-  if (card.forms.dense != model::Q4Form::Int4) return result;
+  if (model::q4_dense_name(card.forms) != "int4") return result;
   const uint32_t qa = count_qsa(card, first, end);
   for (const model::Q4LinearId id : kMixerLinears) {
     const bool qsa = id == model::Q4LinearId::QsaQkvg || id == model::Q4LinearId::QsaO;
@@ -684,7 +684,7 @@ std::string budget_json(const ExpertBudget& b) {
                   ",\"pf_rows\":" + std::to_string(b.pf_rows) +
                   ",\"mtp\":" + (b.mtp ? "true" : "false") + ",\"prefill\":" + (b.prefill ? "true" : "false") +
                   ",\"int8_head\":" + (b.int8_head ? "true" : "false") + ",\"dense\":\"" +
-                  model::q4_form_name(b.forms.dense) + "\",\"shared\":\"" + model::q4_form_name(b.forms.shared) +
+                  model::q4_dense_name(b.forms) + "\",\"shared\":\"" + model::q4_form_name(b.forms.shared) +
                   "\",\"mtp_experts\":\"" + model::q4_form_name(b.forms.mtp_experts) +
                   "\",\"layers\":" +
                   std::to_string(b.layers) + ",\"experts\":" + std::to_string(b.experts) + ",\"top_k\":" +

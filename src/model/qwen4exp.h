@@ -44,14 +44,20 @@ namespace model {
 // Bf16), all-or-nothing per group (loader::q4_forms).
 enum class Q4Form { Int4, Bf16 };
 const char* q4_form_name(Q4Form f);
-// A descriptor's forms: (a) the dense projections (GDN in_proj_qkv / in_proj_z / out_proj, QSA
-// q / k / v / o_proj), (b) the shared experts, (c) the MTP head's routed experts. The main model's routed
-// experts are always int4 g64.
-//   the model (ours)      {Int4, Int4, per-expert .weight} - loader::q4_forms refuses any other dense / shared form
-//   the MTP head's layer  {Bf16, Bf16, -}           - loader::q4_mtp_desc
+// A descriptor's forms: (a) the GDN projections (in_proj_qkv / in_proj_z / out_proj), (b) the QSA projections
+// (q / k / v / o_proj), (c) the shared experts - a dense model's MLP (gate / up / down_proj) is this group: the
+// layer's always-on MLP -, (d) the MTP head's routed experts. The main model's routed experts are always int4 g64.
+//   the model (ours)      {Int4, Int4, Int4, per-expert .weight}
+//   bf16 projections      {Bf16 and / or Bf16, Int4, -} - each group on its own (Qwen3.8-Flash-Next's shapes only);
+//                         loader::q4_forms refuses a bf16 shared group
+//   the MTP head's layer  {Bf16, Bf16, Bf16, -}     - loader::q4_mtp_desc
 struct Q4Forms {
-  Q4Form dense = Q4Form::Int4, shared = Q4Form::Int4, mtp_experts = Q4Form::Int4;
+  Q4Form gdn = Q4Form::Int4, qsa = Q4Form::Int4, shared = Q4Form::Int4, mtp_experts = Q4Form::Int4;
 };
+// The GDN and QSA projections' forms as one name: q4_form_name when both groups agree ("int4", the export's), else
+// "gdn <form>, qsa <form>" - what the weights cache's layout text, the disk prefix cache's namespace and the load line
+// say for them.
+std::string q4_dense_name(const Q4Forms& f);
 
 // The family's GEMV rows that are not routed experts (the routed experts are the loader's blocks).
 //   GdnQkvz  in_proj_qkv || in_proj_z (Fuse::Concat, Qwen3.8's qkv||z)     2560 x 16384

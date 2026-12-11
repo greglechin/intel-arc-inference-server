@@ -464,7 +464,7 @@ int main(int argc, char** argv) {
   eng.set_injected_selection(inject);
   std::printf("%s: %u layers, %s dense, lm_head %s, flash attention, %zu launches a token%s; "
               "tolerances: routing %.1e (B70_Q4_TIE_TOL), selection %.1e (B70_Q4_SEL_TOL)\n", snap.c_str(), d.layers,
-              model::q4_form_name(d.forms.dense), o.int8_head ? "int8" : "bf16",
+              model::q4_dense_name(d.forms).c_str(), o.int8_head ? "int8" : "bf16",
               eng.launches(), inject ? " (INJECTED selections)" : "", double(tie_tol), double(sel_tol));
   if (prefill) std::printf("the prompt through Qwen4ExpEngine::prefill (chunks of %u)\n", chunk ? chunk : rq::kPfC);
 
