@@ -547,6 +547,18 @@ python3 tools/quantize/qwen4exp/make_synth.py $B70_DATA/oracle-out/flash-next/sy
   --tokenizer $B70_DATA/oracle-out/flash-next/orig-small
 python3 tools/quantize/qwen4exp/ple_int8.py $B70_DATA/oracle-out/flash-next/synth/ours/ckpt $B70_DATA/oracle-out/flash-next/synth/ours/ckpt-ple-int8
 python3 tools/quantize/qwen4exp/check.py $B70_DATA/oracle-out/flash-next/synth/ours/ckpt --ple $B70_DATA/oracle-out/flash-next/synth/ours/ckpt-ple-int8
+# the same with the GDN and QSA projections bf16 `.weight` (the draws unquantised; the engine's bf16 projections):
+# synth/dense, read by the qwen4exp_*_dense_* card tests; its golden set from the CPU reference beside it
+S=$B70_DATA/oracle-out/flash-next/synth/dense
+python3 tools/quantize/qwen4exp/make_synth.py $S/ckpt --form ours --mtp --dense-bf16 gdn,qsa \
+  --tokenizer $B70_DATA/oracle-out/flash-next/orig-small
+python3 tools/quantize/qwen4exp/ple_int8.py $S/ckpt $S/ckpt-ple-int8
+python3 tools/quantize/qwen4exp/check.py $S/ckpt --ple $S/ckpt-ple-int8
+for p in q4exp_short q4exp_4k; do
+  cp tests/golden/prompts/$p.ids $S/
+  python3 tools/oracle/qwen4exp_ref.py run $S/ckpt --ple int8:$S/ckpt-ple-int8 --prompt $S/$p.ids \
+    --out $S/$p.golden.safetensors
+done
 ```
 
 ## The DFlash 2 drafter (`tools/quantize/quantize_dflash.sh`)

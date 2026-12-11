@@ -1,6 +1,7 @@
 // the loader's host half over make_synth.py's synthetic checkpoints - the Python writer and the C++
 // reader held to each other on real files, no device (host only; SKIP 77 without the data).
-//   qwen4exp_synth_host_test <oracle-out/flash-next/synth>      (<dir>/ours/ckpt and ckpt-ple-int8)
+//   qwen4exp_synth_host_test <oracle-out/flash-next/synth>      (<dir>/ours/ckpt and ckpt-ple-int8; <dir>/dense the
+//   same with the GDN and QSA projections bf16, when present)
 // config.json -> QuantConfig::parse and model::qwen4exp_desc at the checkpoint's 4 layers; the forms from the
 // names (int4 dense / shared, experts g64 = the config's group_size);
 // assert_quant_invariants; every name both ways with the MTP head; every layer and the head repacked, each
@@ -141,7 +142,10 @@ int main(int argc, char** argv) {
     std::printf("SKIP: no synthetic checkpoint under %s (make_synth.py; validation: r31.synth)\n", root.c_str());
     return 77;
   }
-  for (const char* form : {"ours"}) {
+  // `dense` (when present): the GDN and QSA projections bf16 (make_synth.py --dense-bf16 gdn,qsa)
+  for (const char* form : {"ours", "dense"}) {
+    const bool bf16 = std::strcmp(form, "dense") == 0;
+    if (bf16 && !fs::exists(fs::path(root) / form / "ckpt" / "config.json")) continue;
     const std::string snap = root + "/" + form + "/ckpt/", ple = root + "/" + form + "/ckpt-ple-int8/";
     std::ifstream f(snap + "config.json");
     std::stringstream s;
@@ -152,7 +156,8 @@ int main(int argc, char** argv) {
     const model::Qwen4ExpDesc pre = model::qwen4exp_desc(cfg, model::Q4Forms{});
     const model::Qwen4ExpDesc d = model::qwen4exp_desc(cfg, loader::q4_forms(set, pre));
     CHECK_EQ(d.layers, 4u);
-    CHECK(d.forms.gdn == model::Q4Form::Int4 && d.forms.qsa == model::Q4Form::Int4);
+    const model::Q4Form dense = bf16 ? model::Q4Form::Bf16 : model::Q4Form::Int4;
+    CHECK(d.forms.gdn == dense && d.forms.qsa == dense);
     CHECK(d.forms.shared == model::Q4Form::Int4 && d.forms.mtp_experts == model::Q4Form::Bf16);
     CHECK_EQ(qc.group_size, 64u);
     const loader::QuantScan scan = loader::assert_quant_invariants(set);
