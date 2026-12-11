@@ -84,10 +84,11 @@ void read_layer(const WeightsCache& c, const std::string& piece, Q4HostLayer& h)
   r.close();
 }
 
-// The cache's layout text and line (load_qwen4exp's --weights-cache).
-std::string cache_layout(const model::Qwen4ExpDesc& d, const char* form) {
-  return std::format("{} {:d} layers, dense {}, shared {}, routed experts int4 g64", form, d.layers,
-                     model::q4_dense_name(d.forms), model::q4_form_name(d.forms.shared));
+// The cache's layout text and line (load_qwen4exp's --weights-cache). The head's form is not in it: the pieces are the
+// layers' bytes, and the head is read and quantised at every load.
+std::string cache_layout(const model::Qwen4ExpDesc& d, const char* form, const Q4Sources& sources) {
+  return std::format("{} {:d} layers, dense {}, shared {}, routed experts int4 g64{}", form, d.layers,
+                     model::q4_dense_name(d.forms), model::q4_form_name(d.forms.shared), sources.text());
 }
 
 std::string cache_line(const WeightsCache& c, double s) {
@@ -382,7 +383,8 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
                       const std::array<size_t, model::kQ4TpCards>& caps, size_t reserve, const char* forced,
                       const runtime::qwen4exp::ExpertTier* tier, const runtime::qwen4exp::ExpertTier* tier1, bool mtp,
                       uint32_t pf_rows, std::chrono::steady_clock::time_point t0, double open_s, double checks_s,
-                      bool ple_ssd, const std::string& weights_cache, const Q4LoadedModel* share) {
+                      bool ple_ssd, const std::string& weights_cache, const Q4LoadedModel* share,
+                      const Q4Sources& sources, const std::string& source_lines, bool draft_head) {
   namespace rq = runtime::qwen4exp;
   const bool int8 = lm_form == LmHeadForm::Int8;
   const model::Qwen4ExpDesc card[2] = {model::q4_tp_card(d, 0), model::q4_tp_card(d, 1)};
@@ -482,7 +484,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   size_t mirror_bytes[2] = {0, 0};
   // --weights-cache: each card's halves as pieces `layer-<l>.card-<r>`; a hit reads them in place of the repack and
   // the cut, the next layer's while this one uploads.
-  const WeightsCache cache(weights_cache, d.name + "-tp", o.snap, cache_layout(d, "tp halves,"), "repack v" + std::to_string(kRepackVersion));
+  const WeightsCache cache(weights_cache, d.name + "-tp", o.snap, cache_layout(d, "tp halves,", sources), "repack v" + std::to_string(kRepackVersion));
   const auto piece = [](uint32_t l, uint32_t r) { return std::format("layer-{:02d}.card-{:d}", l, r); };
   // a hit reads each card's layer l into cached[card][l % 2]: the same two host layers each time, so the reads land
   // in pages already mapped (into a new layer each time they waited 13.6 s of a 22.4 s warm cached tp layer loop)
@@ -595,6 +597,11 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
     P.bytes += fm.size();
     P.lm_head = upload_lm_head(ctx, imm[r], lm + size_t(r) * card[r].vocab * d.hidden, d.hidden, card[r].vocab, int8,
                                m.lm_head_quant_seconds, P.bytes);
+    if (draft_head && !int8) {
+      size_t drafter_bytes = 0;
+      P.draft_head = upload_lm_head(ctx, imm[r], lm + size_t(r) * card[r].vocab * d.hidden, d.hidden, card[r].vocab,
+                                    true, m.lm_head_quant_seconds, drafter_bytes);
+    }
     const bool head = mtp && placement.holds_mtp(r);   // the MTP head whole, one card's layer
     if (head) {
       ck.repack_mtp(hosts[0]);
@@ -628,6 +635,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
              "embedding in host RAM), dense {}, hyper-connections int8, routed experts int4 g64; {:d} tensors, 0 "
              "unconsumed\n", o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers,
              model::q4_dense_name(d.forms), set.tensors().size());
+  std::print("{}", source_lines);
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards{}\n", visual, shards,
              mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
   for (const Q4DevicePart& P : m.parts) {
@@ -697,11 +705,11 @@ std::vector<uint32_t> load_q4_profile(const std::string& snapshot_or_repo, const
 }
 
 model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo, uint32_t layers_limit, bool kv8,
-                                             bool pf_int8) {
+                                             bool pf_int8, const Q4Sources& sources) {
   const Opened o = open(snapshot_or_repo);
   const model::Qwen4ExpDesc pre = model::qwen4exp_desc(o.cfg, model::Q4Forms{});
-  const SafetensorsSet set = q4_set(o.snap, pre);   // the headers only: the forms are read from the names
-  model::Qwen4ExpDesc d = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
+  SafetensorsSet set = q4_set(o.snap, pre);   // the headers only: the forms are read from the names
+  model::Qwen4ExpDesc d = model::qwen4exp_desc(o.cfg, q4_overlay(set, pre, sources).forms);
   d.kv8 = kv8;
   d.pf_int8 = pf_int8;
   d.idx_bf16 = qsa_bf16();
@@ -712,7 +720,8 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                             uint32_t max_len, const model::Q4Placement& placement, LmHeadForm lm_form,
                             uint32_t layers_limit, bool mtp, const runtime::qwen4exp::ExpertTier* tier,
                             const runtime::qwen4exp::ExpertTier* tier1, uint32_t pf_rows, bool kv8, bool ple_ssd,
-                            bool pf_int8, const std::string& weights_cache, const Q4LoadedModel* host_share) {
+                            bool pf_int8, const std::string& weights_cache, const Q4LoadedModel* host_share,
+                            const Q4Sources& sources, bool draft_head) {
   const auto t0 = std::chrono::steady_clock::now();
   const Opened o = open(snapshot_or_repo);
   const QuantConfig qc = check_qwen4exp_checkpoint_config(o.cfg);
@@ -720,7 +729,8 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   const model::Qwen4ExpDesc pre = model::qwen4exp_desc(o.cfg, model::Q4Forms{});
   SafetensorsSet set = q4_set(o.snap, pre);
   const double open_s = since(t0);
-  model::Qwen4ExpDesc full = model::qwen4exp_desc(o.cfg, q4_forms(set, pre));
+  const Q4Overlay ov = q4_overlay(set, pre, sources);
+  model::Qwen4ExpDesc full = model::qwen4exp_desc(o.cfg, ov.forms);
   full.kv8 = kv8;
   full.pf_int8 = pf_int8;
   full.idx_bf16 = qsa_bf16();
@@ -748,9 +758,9 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
     set.read_ahead(set.ranges(scanned), 16);
   }
   const QuantScan scan = assert_quant_invariants(set);
-  if (!qc.desc_act_declared && scan.g_idx_tensors != 0)
+  if (!qc.desc_act_declared && scan.g_idx_tensors != ov.g_idx)   // --experts-from's: that config's desc_act
     throw std::runtime_error("load_qwen4exp: config.json declares no desc_act but the checkpoint ships " +
-                             std::to_string(scan.g_idx_tensors) + " g_idx tensors");
+                             std::to_string(scan.g_idx_tensors - ov.g_idx) + " g_idx tensors");
   check_quant_scan(qc, scan);
   if (scan.ct_linears != 0)
     throw std::runtime_error("load_qwen4exp: compressed-tensors linears in a qwen4_exp checkpoint - this engine serves "
@@ -758,7 +768,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   if (qc.group_size != 64)
     throw std::runtime_error("load_qwen4exp: quantization_config.group_size is " + std::to_string(qc.group_size) +
                              " - this engine serves the int4 g64 export (AutoRound W4A16 g64)");
-  Q4Checkpoint ck(full, set);
+  Q4Checkpoint ck(full, set, ov.rerounded);
   ck.check_names(mtp);   // by name, both ways, before a byte is repacked
   const double checks_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
@@ -777,7 +787,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   const char* forced = std::getenv("B70_Q4_RESIDENT");
   if (placement.tp) {
     return load_tp(devices, o, ck, set, full, d, scan, max_len, placement, lm_form, caps, reserve, forced, tier, tier1, mtp,
-                   pf_rows, t0, open_s, checks_s, ple_ssd, weights_cache, host_share);
+                   pf_rows, t0, open_s, checks_s, ple_ssd, weights_cache, host_share, sources, ov.lines, draft_head);
   }
   const runtime::qwen4exp::ExpertTier T =
       tier ? *tier
@@ -840,7 +850,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   LayerReadAhead ahead(set, d.prefix, d.layers);
   // --weights-cache: each layer whole as the piece `layer-<l>` (one card places whole layers); a hit reads it in
   // place of the repack.
-  const WeightsCache cache(weights_cache, d.name + "-whole", o.snap, cache_layout(d, "whole layers,"),
+  const WeightsCache cache(weights_cache, d.name + "-whole", o.snap, cache_layout(d, "whole layers,", sources),
                            "repack v" + std::to_string(kRepackVersion));
   if (cache.hit()) ck.cached_layers(d.layers);
   double cache_s = 0;
@@ -943,6 +953,11 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
       P.bytes += fm.size();
       // lm_head: int8 rows + fp32 scales for gemv_i8w, or bf16 tiles for gemv_bf16.
       P.lm_head = upload_lm_head(ctx, imm, ck.lm_head(), d.hidden, d.vocab, int8, m.lm_head_quant_seconds, P.bytes);
+      if (draft_head && !int8) {
+        size_t drafter_bytes = 0;
+        P.draft_head = upload_lm_head(ctx, imm, ck.lm_head(), d.hidden, d.vocab, true, m.lm_head_quant_seconds,
+                                      drafter_bytes);
+      }
       if (mtp) {
         ck.repack_mtp(hosts[0]);
         P.mtp = std::make_unique<Q4Layer>(upload_layer(up, hosts[0], P.bytes));
@@ -984,6 +999,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
              o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers, d.qsa_before(d.layers),
              model::q4_dense_name(d.forms), model::q4_form_name(d.forms.shared),
              scan.subnormal_scales, set.tensors().size());
+  std::print("{}", ov.lines);
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards (the int8 file replaces them){}\n", visual,
              shards, mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
   if (d.idx_bf16)

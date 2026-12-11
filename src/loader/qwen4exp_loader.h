@@ -14,6 +14,7 @@
 #include "loader/qwen4exp_layout.h"
 #include "loader/qwen4exp_ple.h"
 #include "loader/qwen4exp_ple_reader.h"
+#include "loader/qwen4exp_sources.h"
 #include "model/qwen4exp.h"
 #include "runtime/qwen4exp/qwen4exp_sizes.h"   // ExpertTier
 
@@ -70,6 +71,9 @@ struct Q4DevicePart {
   std::unique_ptr<l0::Mem> hc_sig;                 // every device: q4_hc_sig_table (128 KiB), the prompt up-mix's gate
   std::unique_ptr<l0::Mem> final_mixer;            // last device: q4_hc_offsets(inject = false)
   std::unique_ptr<DeviceWeight> lm_head;           // last device: int8 + fp32 row scales, or bf16 tiles
+  // a bf16 head beside the DFlash drafter (load_qwen4exp's draft_head): the int8 head (tp: the card's vocabulary half)
+  // the drafter scores its candidates with; its bytes are the plan's drafter part, not `bytes`
+  std::unique_ptr<DeviceWeight> draft_head;
   std::unique_ptr<Q4Layer> mtp;                    // last device, when loaded: the head's QSA layer + MoE
   std::unique_ptr<l0::Mem> mtp_fc;                 // q4_mtp_fc_offsets
   std::unique_ptr<l0::Mem> mtp_mixer;              // the head's own final mixer
@@ -113,8 +117,9 @@ bool is_qwen4exp_checkpoint(const std::string& snapshot_dir);
 
 // The descriptor load_qwen4exp would build, from config.json and the tensor names alone (no device, no tensor
 // read): the CLI's planner needs it before the load (--layers auto, --parallel, --max-len auto).
+// `sources`: the weights taken from a second checkpoint (loader/qwen4exp_sources.h), whose forms it reports.
 model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo, uint32_t layers_limit = 0,
-                                             bool kv8 = false, bool pf_int8 = false);
+                                             bool kv8 = false, bool pf_int8 = false, const Q4Sources& sources = {});
 
 // Loads the checkpoint (resolve_snapshot rules) onto `devices` (devices.size() == placement.devices; under tp device
 // 1 a view of device 0's context). Before a byte is allocated: config.json held to model::qwen4exp() at its layer
@@ -147,7 +152,10 @@ model::Qwen4ExpDesc qwen4exp_checkpoint_desc(const std::string& snapshot_or_repo
 // this load's tier either way. `host_share` (a second pair of cards loading the same model into the same process): an
 // earlier load of the same placement, tier and options whose host tables this one uses instead of its own - the PLE
 // ranges and reader, the host embedding and each layer's expert mirror are shared (the device tables, the pointer tables
-// and the layers' VRAM are this load's); nothing of them is allocated, read or pinned again.
+// and the layers' VRAM are this load's); nothing of them is allocated, read or pinned again. `sources` (off by
+// default): some of the export's weights taken from a second checkpoint (loader/qwen4exp_sources.h, one line each),
+// named in the weights cache's layout text. `draft_head` (the DFlash drafter loads beside this model): with a bf16
+// head, also its int8 form on the head's card (tp: each card's half) - Q4DevicePart::draft_head.
 Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std::string& snapshot_or_repo,
                             uint32_t max_len, const model::Q4Placement& placement,
                             LmHeadForm lm_head = LmHeadForm::Int8, uint32_t layers_limit = 0, bool mtp = false,
@@ -155,7 +163,8 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                             const runtime::qwen4exp::ExpertTier* tier1 = nullptr,
                             uint32_t pf_rows = runtime::qwen4exp::kPfC, bool kv8 = false, bool ple_ssd = false,
                             bool pf_int8 = false, const std::string& weights_cache = "",
-                            const Q4LoadedModel* host_share = nullptr);
+                            const Q4LoadedModel* host_share = nullptr, const Q4Sources& sources = {},
+                            bool draft_head = false);
 
 // The routing profile (`<snapshot>/expert-profile.safetensors`, shipped in our model repo, else
 // `<snapshot>-expert-profile.safetensors` beside the checkpoint: offload_curve.py profile's

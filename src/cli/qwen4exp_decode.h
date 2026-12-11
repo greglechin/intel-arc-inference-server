@@ -143,6 +143,7 @@ struct DecodeArgs {
   // --n-gram-location: where the PLE table's q rows are kept (settle resolves auto).
   enum class PleTable { Auto, Ram, Ssd } ple_table = PleTable::Ssd;
   std::string weights_cache;    // --weights-cache DIR (empty: off; loader/weights_cache.h)
+  loader::Q4Sources sources;    // b70-serve --dense-from / --experts-from (off by default; loader/qwen4exp_sources.h)
   // b70-serve --max-num-seqs: the requests whose state each card holds (Qwen4ExpDesc::seqs) - settle plans each one's
   // state and scratch and, above 1, the KV page pool of every request's pages at max_len, so the experts kept resident
   // and --max-len auto are those that leave room for them.
@@ -197,14 +198,13 @@ inline void check_args(const DecodeArgs& a) {
     throw std::runtime_error("--profile is not built for " + model_name(a.path) + " (--bench times it)");
   if (!a.dump_taps.empty() && (a.bench || a.pipe.tp() || a.n == 0))
     throw std::runtime_error("--dump-taps takes --ids and --n on one card");
-  if (a.pipe.tp() && !a.int8_head())
-    throw std::runtime_error("--parallel tp splits the int8 lm_head by vocabulary between the cards: add --lm-head int8");
 }
 
-inline model::Qwen4ExpDesc checkpoint_desc(const std::string& snapshot, bool kv8, bool pf_int8) {
+inline model::Qwen4ExpDesc checkpoint_desc(const std::string& snapshot, bool kv8, bool pf_int8,
+                                           const loader::Q4Sources& sources = {}) {
   const std::string dir = loader::resolve_snapshot(snapshot);
   (void)loader::check_qwen4exp_checkpoint_config(loader::read_json(dir + "config.json"));
-  return loader::qwen4exp_checkpoint_desc(dir, 0, kv8, pf_int8);
+  return loader::qwen4exp_checkpoint_desc(dir, 0, kv8, pf_int8, sources);
 }
 
 inline void check_checkpoint_args(const DecodeArgs& a, const model::Qwen4ExpDesc& d) {
@@ -693,6 +693,10 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
 template <class Redirect>
 int run_decode(DecodeArgs a) {
   check_args(a);   // before any tensor is read
+  // b70-decode's tp runner (cli/tp_decode.h) is built on the int8 head; b70-serve's tp lists run either form
+  if (a.pipe.tp() && !a.int8_head())
+    throw std::runtime_error(
+        "--parallel tp splits the int8 lm_head by vocabulary between the cards: add --lm-head int8");
   const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8, a.pf_int8());
   check_checkpoint_args(a, full);
   // --parallel auto: tp on two visible cards for the whole model (the int8 head split by vocabulary); the --layers

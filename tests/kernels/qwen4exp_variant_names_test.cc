@@ -89,7 +89,8 @@ model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh) {
   return model::qwen4exp_desc(common::json::parse(ss.str()), model::Q4Forms{});
 }
 
-// Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, the CPU's
+// Every name a tensor-parallel card's lists bind (bf16 and int8 KV): both ranks, the expert table or not, either head
+// form, the CPU's
 // host-RAM half experts, decode and verify at M 1..4, the 16-row list and (q4m) the drafter's 8-row ones, the prompt pass at every chunk width and PLE scale form, the int8
 // walk.
 std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d);
@@ -105,11 +106,12 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
   std::set<std::string> b;
   const auto add = [&](const std::vector<std::string>& v) { b.insert(v.begin(), v.end()); };
   for (unsigned rank : {0u, 1u})
-    for (bool table : {false, true}) {
-      add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, 1, false), d.kv8));
-      for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
-        add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, M, true), d.kv8));
-    }
+    for (bool table : {false, true})
+      for (bool int8 : {false, true}) {   // the head's half in each form (--lm-head)
+        add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, 1, false, false, int8), d.kv8));
+        for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
+          add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, M, true, false, int8), d.kv8));
+      }
   const bool shb = d.forms.shared == model::Q4Form::Bf16;
   for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_mail_variant(true, M, M > 1, true, sh, shb));
   if (!d.dense()) {   // the 16-row list a card (B70_VERIFY_M8), q4m's 8-row ones, the CPU route's MoE beside
@@ -119,7 +121,8 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
     for (unsigned rank : {0u, 1u})
       for (unsigned M : rows) {
         for (bool table : {false, true})
-          add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh), d.kv8));
+          for (bool int8 : {false, true})
+            add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh, int8), d.kv8));
         b.insert(kq::tp_wide_moe_variant(M, true, true, sh, shb));
         b.insert(kq::hc_combine_norm_variant(M, kq::HcSrc::Slices, 1, true, sh));   // the replicated rows' fold
       }

@@ -1428,15 +1428,18 @@ inline std::string tp_wide_moe_cross_variant(unsigned rank, unsigned M = kWideRo
   return "tp_cross_M" + std::to_string(M) + "_K" + std::to_string(2 * sh.hidden) + "_G" +
          std::to_string(2 * sh.hidden / 128) + "_S1_X_R" + std::to_string(rank) + "_sum";
 }
-// A tp card's int8 head half at M rows: gemm_sm_i8w at the verify lists' M >= 2 (kSmallMTuning's row), gemv_i8w at one.
-inline std::string tp_head_variant(unsigned M, unsigned hidden, unsigned vocab) {
+// A tp card's int8 head half at M rows: gemm_sm_i8w at the verify lists' M >= 2 (kSmallMTuning's row), gemv_i8w at one;
+// the bf16 head's half (b70-serve --lm-head bf16) gemv_bf16 at every M (bf16_m_variant: 16 rows as row groups).
+inline std::string tp_head_variant(unsigned M, unsigned hidden, unsigned vocab, bool int8 = true) {
+  if (!int8) return bf16_m_variant(M, hidden, vocab);
   const kernels::SmallMTuning* t = M >= 2 ? kernels::small_m_tuning(hidden, vocab, 1, 2) : nullptr;
   return t ? kernels::gemm_sm_variant(M, *t) : kernels::gemv_i8w_variant(M, hidden, vocab);
 }
 // (bf16 KV names: kv8_variants gives the int8 KV twins.)
 // `sh`: the model's shape set (the card's widths are half its heads, expert width and vocabulary).
 inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card, unsigned rank, bool table,
-                                                 unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext) {
+                                                 unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext,
+                                                 bool int8_head = true) {
   std::vector<std::string> v = {
       kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvz_n(), 1, 0)),
       kernels::gemm_sm_variant(M, *kernels::small_m_tuning(sh.hidden, card.qkvg_n(), 2, 0)),
@@ -1450,7 +1453,7 @@ inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card
       tp_wide_moe_tail_variant(M, sh),
       tp_wide_sum_tail_variant(rank, M, sh),
       tp_wide_moe_cross_variant(rank, M, sh),
-      tp_head_variant(M, sh.hidden, card.vocab),
+      tp_head_variant(M, sh.hidden, card.vocab, int8_head),
       kernels::tp_argmax_variant(M, card.vocab, card.vocab_used, rank * card.vocab),
   };
   if (card.gdn_z_n() != card.q_n()) v.push_back(tp_wide_out_variant(card.gdn_z_n(), M, sh));   // out_proj's K
@@ -1460,10 +1463,11 @@ inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card
 }
 
 // Every binary a tensor-parallel card's decode (M = 1) or verify (M = 1..4) list binds at rank `rank` (the card's halves
-// and the replicated one-card rows; the MoE's union read at M >= 2 unless `per_row`), bf16 KV - runtime/qwen4exp/
-// qwen4exp_capture.cc's check_tp, and tests/kernels/qwen4exp_variant_names_test.cc against a set's tp block.
+// and the replicated one-card rows; the MoE's union read at M >= 2 unless `per_row`), bf16 KV, the head's half in its
+// form - runtime/qwen4exp/qwen4exp_capture.cc's check_tp, and tests/kernels/qwen4exp_variant_names_test.cc against a
+// set's tp block.
 inline std::vector<std::string> tp_decode_variants(const model::Qwen4ExpDesc& one, unsigned rank, bool table, unsigned M,
-                                                   bool verify, bool per_row = false) {
+                                                   bool verify, bool per_row = false, bool int8_head = true) {
   const Q4Shapes& sh = shapes(one);
   const model::Qwen4ExpDesc c = model::q4_tp_card(one, rank);
   std::vector<std::string> v = {
@@ -1472,7 +1476,8 @@ inline std::vector<std::string> tp_decode_variants(const model::Qwen4ExpDesc& on
       tp_sum_variant(rank, M, true, sh), hc_combine_norm_variant(M, HcSrc::Slices, 1, true, sh),
       qsa_variant(M, false, sh), kernels::gemv_variant(M, one.hidden, c.qkvz_n(), 1, 0),
       kernels::gemv_variant(M, one.hidden, c.qkvg_n(), 2, 0), tp_out_gemv_variant(M, c.q_n(), sh),
-      tp_head_variant(M, one.hidden, c.vocab), kernels::tp_argmax_variant(M, c.vocab, c.vocab_used, rank * c.vocab)};
+      tp_head_variant(M, one.hidden, c.vocab, int8_head),
+      kernels::tp_argmax_variant(M, c.vocab, c.vocab_used, rank * c.vocab)};
   if (c.gdn_z_n() != c.q_n()) v.push_back(tp_out_gemv_variant(M, c.gdn_z_n(), sh));   // out_proj's K beside o_proj's
   for (const std::string& n : tp_dense_bf16_variants(c, rank, M, false, sh)) v.push_back(n);
   if (verify && M > 1 && sh.ple_heads) v.push_back(pf_ple_verify_variant(sh));

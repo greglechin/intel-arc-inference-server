@@ -1788,6 +1788,7 @@ if(B70_Q4EXP AND B70_TP)
   add_gemv_variant(1 3072 2560 2 0)   # controls (qwen4exp_tp_wire_test): the S2 split as it was
   add_gemv_variant(1 3072 2560 2 0 TP)
   add_gemv_i8w_variant(1 2560 124160)
+  add_gemv_bf16_variant(1 2560 124160 64 1)   # the bf16 head's vocabulary half (b70-serve --lm-head bf16)
   add_ocloc_kernel(prep_gated_head_M1_GK8V24_SIG SOURCE ${PREP_CL}
                    DEFINES M=1 GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
   add_ocloc_kernel(attn_prep_M1_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=1 FA_Q_HEADS=12 FA_KV_HEADS=1)
@@ -1838,6 +1839,7 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP)
       add_gemv_variant(${MM} 3072 2560 4 0 TP)
       add_gemv_variant(${MM} 3072 2560 2 0)   # control: the S2 split as it was
       add_gemv_i8w_variant(${MM} 2560 124160)
+      add_gemv_bf16_variant(${MM} 2560 124160 64 1)   # --lm-head bf16's vocabulary half
       add_ocloc_kernel(prep_gated_head_M${MM}_GK8V24_SIG SOURCE ${PREP_CL}
                        DEFINES M=${MM} GDN_GATE_SIGMOID=1 GDN_K_HEADS=8 GDN_V_HEADS=24)
       add_ocloc_kernel(attn_prep_M${MM}_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1)
@@ -2595,6 +2597,7 @@ endif()
 if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
   set(_wc CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=32 CTRL_OUT=48 CTRL_DEBUG=18)
   add_gemv_i8w_variant(16 2560 124160)
+  add_gemv_bf16_rowg(2560 124160 _tp_bf16_head)   # --lm-head bf16's vocabulary half as row groups
   add_ocloc_kernel(gdn_step_defer_M16_GK8V24_G1 SOURCE ${GDN_CL}
                    DEFINES ${CTRL_DEFINES} NEGA_OFF=20480 DTBIAS_OFF=20504 GDN_K_HEADS=8 GDN_V_HEADS=24 DEFERRED=1
                            CTRL_PEND=30 PEND_PAR=536576 M=16 GDN_COLS=64
@@ -2664,6 +2667,8 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
   foreach(MM 5 6 7 8)
     add_gemv_i8w_variant(${MM} 2560 124160)
     list(APPEND _q4te kernel_gemv_i8w_M${MM}_K2560_N124160)
+    add_gemv_bf16_variant(${MM} 2560 124160 64 1)   # --lm-head bf16's vocabulary half
+    list(APPEND _q4te kernel_gemv_bf16_M${MM}_K2560_N124160)
     _q4te_add(gdn_step_defer_M${MM}_GK8V24_G1 SOURCE ${GDN_CL}
               DEFINES ${CTRL_DEFINES} NEGA_OFF=20480 DTBIAS_OFF=20504 GDN_K_HEADS=8 GDN_V_HEADS=24 DEFERRED=1
                       CTRL_PEND=30 PEND_PAR=536576 M=${MM} GDN_COLS=64
@@ -4947,6 +4952,19 @@ endfunction()
 function(q4_tp_bind NAME)
   set_property(GLOBAL APPEND PROPERTY B70_Q4_SET_TP_${Q4_SET} ${NAME})
 endfunction()
+# --lm-head bf16: the head's vocabulary half in bf16 at MM rows (kernels::qwen4exp::tp_head_variant: 16 rows as row
+# groups)
+function(q4_tp_bf16_head MM K)
+  if(MM EQUAL 16)
+    add_gemv_bf16_rowg(${K} 124160 _n)
+  else()
+    set(_n gemv_bf16_M${MM}_K${K}_N124160)
+    if(NOT TARGET kernel_${_n})
+      add_gemv_bf16_variant(${MM} ${K} 124160 64 1)
+    endif()
+  endif()
+  q4_tp_bind(${_n})
+endfunction()
 function(q4_tp_gemv MM K N S)   # [TP]: tp_send folded in
   gemv_ko_suffix(${MM} ${K} ${N} ${S} 0 _ko)
   set(_n gemv_M${MM}_K${K}_N${N}_S${S}_L0${_ko})
@@ -5026,6 +5044,7 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU MR)
     else()   # the head's half on gemm_sm_i8w (kernels::qwen4exp::tp_head_variant; the gemm_sm block builds it)
       q4_tp_bind(gemm_sm_i8w_M${MM}_K${HIDDEN}_N124160${_tph})
     endif()
+    q4_tp_bf16_head(${MM} ${HIDDEN})
     q4_tp_bind(tp_argmax_M${MM}_N124160_U124160_B0)   # Qwen3.8's vocabulary halves
     q4_tp_bind(tp_argmax_M${MM}_N124160_U123917_B124160)
     q4_tp_kernel(prep_gated_head_M${MM}${_gs}${_sig} SOURCE ${PREP_CL} DEFINES M=${MM} ${_sigd} ${_gh})
@@ -5102,6 +5121,7 @@ function(add_q4_shape_set_tp HIDDEN LOW QH KVH GK GV E K INTER PLEH SILU MR)
         set(_ac ${_wc})
       endif()
       q4_tp_bind(gemm_sm_i8w_M${MM}_K${HIDDEN}_N124160${_tph})
+      q4_tp_bf16_head(${MM} ${HIDDEN})
       q4_tp_bind(tp_argmax_M${MM}_N124160_U124160_B0)
       q4_tp_bind(tp_argmax_M${MM}_N124160_U123917_B124160)
       q4_tp_kernel(gdn_step_defer_M${MM}${_gs}_G1 SOURCE ${GDN_CL}

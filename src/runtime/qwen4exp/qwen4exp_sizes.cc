@@ -427,6 +427,8 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
                    dflash_seqs_bytes(*dflash, d.hidden, d.vocab, max_len, df_format, d.seqs) +
                    df_staging_bytes(d.hidden, taps, df_staging_rows(w, d.seqs, pf_rows)) -
                    df_staging_bytes(d.hidden, taps, w);
+      // beside a bf16 head the int8 form the drafter reads (loader::Q4DevicePart::draft_head)
+      if (!int8_head) dp.drafter += loader::q4_lm_head_bytes(d, true);
     }
     // every request its own (Qwen4ExpEngine's seqs): the debug tap once
     const size_t tap = debug_tap ? tap_bytes(d) : 0;
@@ -959,6 +961,8 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
         dp.drafter = r == 0 ? dflash_plan_bytes(*dflash, one.hidden, one.vocab, max_len, df_format) - head + more
                             : tp_drafter_head_bytes(one) + head + staged +
                                   tp_drafter_halves_bytes(*dflash, one.hidden, one.vocab, max_len, df_format);
+        // beside a bf16 head each card's int8 half the drafter reads (loader::Q4DevicePart::draft_head)
+        if (!int8_head) dp.drafter += loader::q4_lm_head_bytes(c, true);
       }
       dp.mtp = head;
       dp.scratch = scratch_sizes(head ? one : c, max_len, kWideRows).total() +

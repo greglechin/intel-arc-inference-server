@@ -41,6 +41,11 @@ struct Flags {
   [[=Help("auto|gpu|cpu", "")]] std::string host_experts = "auto";
   [[=Help("N", "")]] Arg<uint32_t> max_num_seqs{1};
   [[=Help("l0|l0-int8", "")]] Arg<std::string> prefill_backend;
+  [[=Help("int8|bf16", "")]] Arg<std::string> lm_head;
+  [[=Help("DIR", "")]] std::string dense_from;
+  [[=Help("LIST", "")]] Arg<std::string> dense_groups;
+  [[=Help("int4|bf16", "")]] Arg<std::string> dense_form;
+  [[=Help("DIR", "")]] std::string experts_from;
 };
 
 server::Options base() {
@@ -164,6 +169,15 @@ void switch_spec() {
   CHECK(oj.at("applied").empty());
   CHECK(oj.at("refused")[0].at("reason") == "--spec dflash needs a restart: this server switches between mtp and off");
   CHECK(oj.at("refused")[1].at("reason") == "--spec-max 4: this server's mtp runs K 1..3; a larger K needs a restart");
+  // the load-time weight switches: a restart applies them
+  const auto weights = post(s, "/v1/control/reconfigure",
+                            R"({"lm-head": "bf16", "dense-from": "/x", "dense-groups": "qsa", "dense-form": "int4",
+                                "experts-from": "/y"})");
+  CHECK(weights);
+  const json wj = json::parse(weights->body);
+  CHECK(wj.at("applied").empty());
+  CHECK_EQ(wj.at("refused").size(), size_t(5));
+  for (const json& x : wj.at("refused")) CHECK(x.at("reason") == "needs a restart: it changes what is loaded");
   s.stop();
   std::printf("spec: mtp -> off -> mtp (auto) through the adapter, K 3 -> 2, every reply the same bytes; restart "
               "flags, unknown keys and another proposer refused with their reasons\n");

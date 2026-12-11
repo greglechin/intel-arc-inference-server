@@ -101,8 +101,9 @@ struct Q4PleConstants {
 class Q4Checkpoint {
  public:
   // `set` must outlive this object (its mmaps are the repack's source). `d` is the checkpoint's descriptor
-  // (its layers: the checkpoint's count; its forms: q4_forms').
-  Q4Checkpoint(const model::Qwen4ExpDesc& d, const SafetensorsSet& set);
+  // (its layers: the checkpoint's count; its forms: q4_forms'). `rerounded` (Q4Overlay's, --dense-form int4): int4
+  // linears (no suffix) the set holds as bf16 `.weight`, quantised here by rtn_int4_g64 where their int4 is read.
+  Q4Checkpoint(const model::Qwen4ExpDesc& d, const SafetensorsSet& set, std::set<std::string> rerounded = {});
 
   // Throws naming up to five unexpected tensors, else the first missing one. Before any repack.
   void check_names(bool mtp) const;
@@ -123,7 +124,9 @@ class Q4Checkpoint {
   const model::Qwen4ExpDesc& desc() const { return d_; }
 
  private:
-  LinearSrc int4(const std::string& prefix, uint32_t K, uint32_t N);
+  // `g128`: a g128 linear is accepted too (the routed experts, which only --experts-from can bring at g128: q4_forms
+  // refuses them in the export), its scales expanded to g64 by LinearSrc::classify.
+  LinearSrc int4(const std::string& prefix, uint32_t K, uint32_t N, bool g128 = false);
   LinearSrc bf16(const std::string& prefix, uint32_t K, uint32_t N);
   TensorInfo take(const std::string& name, uint64_t elems, const char* dtype = "BF16");
   void widen(const TensorInfo& t, float* dst) const;
@@ -139,6 +142,7 @@ class Q4Checkpoint {
   model::Qwen4ExpDesc d_;
   const SafetensorsSet& set_;
   std::set<std::string> consumed_;
+  std::set<std::string> rerounded_;
 };
 
 // The checks load_qwen4exp runs on config.json before any tensor is read: QuantConfig::parse.

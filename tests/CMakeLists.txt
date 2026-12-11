@@ -2244,6 +2244,31 @@ fi
   b70_serve_reject(cli_accept_serve_flags_draft ${B70_NO_MODEL} --spec dflash --draft-model /nonexistent/drafter
     --prefix-cache-gb auto --parallel auto --max-len auto
     EXPECT "not a directory and not an <org>/<name> repo id: /nonexistent/drafter")
+  # The Qwen4 family's load-time switches (--lm-head, --dense-from and its two, --experts-from): a bad value, a form
+  # or group list without --dense-from, another model (a config.json naming no architecture), a directory that is
+  # missing or not a checkpoint.
+  set(_q4_stub ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4exp)
+  set(_other ${CMAKE_CURRENT_SOURCE_DIR}/cli/config_no_architecture)
+  b70_serve_reject(cli_reject_serve_lm_head_value ${B70_NO_MODEL} --lm-head fp8
+    EXPECT "--lm-head expects int8 or bf16, got 'fp8'")
+  b70_serve_reject(cli_reject_serve_dense_form_value ${B70_NO_MODEL} --dense-from /x --dense-form fp8
+    EXPECT "--dense-form expects int4 or bf16, got 'fp8'")
+  b70_serve_reject(cli_reject_serve_dense_groups_value ${B70_NO_MODEL} --dense-from /x --dense-groups gdn,attn
+    EXPECT "--dense-groups: 'attn' is not a group")
+  b70_serve_reject(cli_reject_serve_dense_groups_alone ${B70_NO_MODEL} --dense-groups qsa
+    EXPECT "--dense-groups says how --dense-from's linears are served")
+  b70_serve_reject(cli_reject_serve_dense_form_alone ${B70_NO_MODEL} --dense-form int4
+    EXPECT "--dense-form says how --dense-from's linears are served")
+  b70_serve_reject(cli_reject_serve_lm_head_other ${_other} --lm-head bf16
+    EXPECT "--lm-head bf16 is built for Qwen3.8-Flash-Next and Qwen4-35B-A3B")
+  b70_serve_reject(cli_reject_serve_dense_from_other ${_other} --dense-from ${_q4_stub}
+    EXPECT "--dense-from is built for Qwen3.8-Flash-Next and Qwen4-35B-A3B")
+  b70_serve_reject(cli_reject_serve_experts_from_other ${_other} --experts-from ${_q4_stub}
+    EXPECT "--experts-from is built for Qwen3.8-Flash-Next and Qwen4-35B-A3B")
+  b70_serve_reject(cli_reject_serve_dense_from_missing ${_q4_stub} --dense-from /nonexistent/b70-src
+    EXPECT "--dense-from /nonexistent/b70-src: not a directory")
+  b70_serve_reject(cli_reject_serve_experts_from_not_checkpoint ${_q4_stub} --experts-from ${_q4_stub}
+    EXPECT "no model.safetensors.index.json")
   add_test(NAME cli_serve_help COMMAND sh -c [==[
 bin=$1
 shift
@@ -2252,7 +2277,8 @@ for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_h
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --host --port --log-requests --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
     --layers --kv-cache
-    --prefill-backend --vision --vision-max-pixels --vision-min-pixels)
+    --prefill-backend --vision --vision-max-pixels --vision-min-pixels --lm-head --dense-from --dense-groups --dense-form
+    --experts-from)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
   add_test(NAME cli_readme_flags COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cli/readme_flags_test.py
@@ -2817,7 +2843,8 @@ set_tests_properties(qwen4exp_test PROPERTIES LABELS qwen4exp)
 add_executable(qwen4exp_repack_test loader/qwen4exp_repack_test.cc)
 target_include_directories(qwen4exp_repack_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen4exp_repack_test PRIVATE b70_qwen4exp_loader)
-add_test(NAME qwen4exp_repack_test COMMAND qwen4exp_repack_test)
+add_test(NAME qwen4exp_repack_test COMMAND qwen4exp_repack_test
+         ${CMAKE_CURRENT_SOURCE_DIR}/loader/rtn_int4_g64_golden.safetensors)
 set_tests_properties(qwen4exp_repack_test PROPERTIES LABELS qwen4exp TIMEOUT 900)
 # the PLE table's host half - the hash against transformers' (tests/loader/qwen4exp_ple_fixture.h,
 # tools/oracle/qwen4exp_ple_fixture.py), the int8 file per head, the refusals by name.
