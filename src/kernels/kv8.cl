@@ -275,7 +275,8 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 // -DMROPE (the Qwen family's M-RoPE, mrope.h): the decode form (PF = 0) ropes row p at p + Control::rope_shift - with
 // BATCH_ROWS, at p + the row's own word BROW_SHIFT of the row table; the prefill form (PF = 1, MROPE_ROWS) reads each
 // frequency's position from the last argument `rpos`. Unset, ROPE_P is the identity and RCS(ii) the row pointer `cs`:
-// the source below is token for token what it was.
+// the source below is token for token what it was, but for the pair of parentheses ROPE_P leaves around pm in the
+// BATCH_ROWS builds.
 #ifdef MROPE
 #include "mrope.h"
 #if defined(MROPE_ROWS) != PF

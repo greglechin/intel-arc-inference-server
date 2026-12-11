@@ -319,7 +319,8 @@
 
 // -DMROPE (the Qwen family's M-RoPE, mrope.h): attn_prep ropes row p at p + Control::rope_shift - with BATCH_ROWS, at
 // p + the row's own word BROW_SHIFT of the row table (runtime::BatchRow::shift: each row is its slot's request's).
-// Unset, ROPE_P is the identity and the source below is token for token what it was.
+// Unset, ROPE_P is the identity and the source below is token for token what it was, but for the pair of parentheses
+// it leaves around pm in the BATCH_ROWS builds.
 #ifdef MROPE
 #ifdef BATCH_ROWS
 #ifndef BROW_SHIFT
