@@ -113,10 +113,11 @@ def check(ckpt: str, ple_dir: str | None = None, sample: int = 64, seed: int = 0
     mtp = any(n.startswith("mtp.") for n in names)
     head_q = "lm_head.qweight" in names
     mtp_q = "mtp.layers.0.mlp.experts.0.gate_proj.qweight" in names
+    shared_bf16 = "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight" in names
     parse_quant_config(cfg, errs)
     r = MS.ref()
     tc = r.text_config(ckpt, raw=cfg)
-    want = set(r.expected_names(tc, form, mtp=mtp, head_q=head_q, mtp_q=mtp_q))
+    want = set(r.expected_names(tc, form, mtp=mtp, head_q=head_q, mtp_q=mtp_q, shared_bf16=shared_bf16))
     for n in sorted(want - names)[:10]:
         errs.append(f"missing {n}")
     for n in sorted(names - want)[:10]:

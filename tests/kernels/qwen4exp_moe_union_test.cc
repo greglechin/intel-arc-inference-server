@@ -1,6 +1,7 @@
 // Qwen3.8-Flash-Next's union-read MoE (src/kernels/qwen4exp/q4_moe_union.cl, the _U binaries) is
 // BITWISE the per-row form (q4_moe.cl at the same M) at the real shapes - one card's I 640 (_SH4, direct and
 // the expert tier's table form) and a tensor-parallel card's I 320 halves (_TP_L, direct and table: the fp32 slots) - on random int4 expert blocks (layout 1), random rows and routes:
+// (each also with the shared expert's bf16 tiles, the _SHB builds, on random bf16 values)
 //   same        every row the same ten experts
 //   permuted    the same ten in a different slot order a row (an expert at a different rank in each row)
 //   disjoint    ten different experts a row
@@ -101,6 +102,7 @@ uint32_t u32(float f) {
 struct Weights {
   size_t gub, dnb;   // u32 words of one expert's blocks
   l0::Mem gu_all, dn_all, gu_pool, dn_pool, gu_host, dn_host, table, sh_gu, sh_dn;
+  l0::Mem shb_gu, shb_dn;   // the shared expert as bf16 tiles (the _SHB builds): gate||up [2I][D], down [D][I]
   Weights(Dev& d, uint32_t inter, uint32_t seed)
       : gub(size_t(2 * inter / 16) * (kD / 64) * 136),
         dnb(size_t(kD / 16) * (inter / 64) * 136),
@@ -112,7 +114,9 @@ struct Weights {
         dn_host(d.up(random_blocks(dnb * kHostPool, seed + 3), l0::MemKind::Host)),
         table(d.ctx, l0::MemKind::Device, 2 * kE * 8),
         sh_gu(d.up(random_blocks(gub, seed + 4))),
-        sh_dn(d.up(random_blocks(dnb, seed + 5))) {
+        sh_dn(d.up(random_blocks(dnb, seed + 5))),
+        shb_gu(d.up(random_bf16(size_t(2) * inter * kD, -0.05f, 0.05f, seed + 6))),
+        shb_dn(d.up(random_bf16(size_t(inter) * kD, -0.05f, 0.05f, seed + 7))) {
     std::vector<uint64_t> row(2 * kE);
     const auto at = [](const l0::Mem& m, size_t words) { return static_cast<const uint8_t*>(m.ptr()) + words * 4; };
     for (uint32_t e = 0; e < kE; ++e) {
@@ -190,8 +194,8 @@ Out run(Dev& d, const std::string& variant, uint32_t M, bool tp, bool tbl, bool 
   l0::Mem hb = d.zeros(size_t(M) * kS * inter * 2);
   l0::Mem yb = d.zeros(tp ? size_t(kS) * M * kD * 4 : size_t(M) * kD * 2);
   l0::Mem cnt = d.zeros(2 * (kE + 1) * 4);
-  const void* sgu = W.sh_gu.ptr();
-  const void* sdn = W.sh_dn.ptr();
+  const void* sgu = variant.find("_SHB") != std::string::npos ? W.shb_gu.ptr() : W.sh_gu.ptr();
+  const void* sdn = variant.find("_SHB") != std::string::npos ? W.shb_dn.ptr() : W.sh_dn.ptr();
   l0::Kernel gu(mod, "q4_moe_gate_up"), dn(mod, "q4_moe_down");
   if (tbl) {
     gu.indirect_host();
@@ -282,7 +286,8 @@ double time_pair(Dev& d, const std::string& variant, uint32_t M, bool tp, bool t
 }  // namespace
 
 int main(int argc, char** argv) {
-  const bool timing = argc > 1 && std::string(argv[1]) == "--time";
+  const bool timing = std::find(argv + 1, argv + argc, std::string("--time")) != argv + argc;
+  const bool shb = std::find(argv + 1, argv + argc, std::string("--shb")) != argv + argc;   // the _SHB twins built
   if (l0::Context::gpu_count() < 1) {
     std::printf("SKIP: no GPU\n");
     return 77;
@@ -306,6 +311,22 @@ int main(int argc, char** argv) {
       }
       report("M " + std::to_string(M) + " " + c.name + ": h, y / the tp slots bitwise the per-row form",
              bad.empty(), bad.empty() ? " (2 one-card + 2 tp binaries)" : " - differ:" + bad);
+      // the shared expert bf16 (_SHB): set 0 by q4_moe.cl's bf16 chain over the union's K slices
+      std::string bad_shb;
+      for (bool tbl : {false, true}) {
+        if (!shb) break;
+        const Out a = run(d, qk::moe_variant(M, true, tbl), M, false, tbl, false, pp, rb, xb, qk::kInter);
+        const Out b = run(d, qk::moe_variant(M, true, tbl, true), M, false, tbl, false, pp, rb, xb, qk::kInter);
+        if (!same(a, b)) bad_shb += " " + qk::moe_variant(M, true, tbl, true);
+        const std::string tr = qk::tp_moe_mail_variant(tbl, M, false, false, qk::kFlashNext, true);
+        const std::string tu = qk::tp_moe_mail_variant(tbl, M, true, false, qk::kFlashNext, true);
+        const Out ta = run(d, tr, M, true, tbl, false, tpw, rb, xb, qk::kTpInter);
+        const Out tb = run(d, tu, M, true, tbl, false, tpw, rb, xb, qk::kTpInter);
+        if (!same(ta, tb)) bad_shb += " " + tu;
+      }
+      if (shb)
+        report("M " + std::to_string(M) + " " + c.name + ": the bf16 shared expert's union bitwise its per-row form",
+               bad_shb.empty(), bad_shb.empty() ? " (2 one-card + 2 tp binaries)" : " - differ:" + bad_shb);
       if (M == 4) {
         std::string det;
         const Out a = run(d, qk::moe_variant(M, false, true), M, false, true, false, pp, rb, xb, qk::kInter);

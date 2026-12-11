@@ -547,6 +547,9 @@ python3 tools/quantize/qwen4exp/make_synth.py $B70_DATA/oracle-out/flash-next/sy
   --tokenizer $B70_DATA/oracle-out/flash-next/orig-small
 python3 tools/quantize/qwen4exp/ple_int8.py $B70_DATA/oracle-out/flash-next/synth/ours/ckpt $B70_DATA/oracle-out/flash-next/synth/ours/ckpt-ple-int8
 python3 tools/quantize/qwen4exp/check.py $B70_DATA/oracle-out/flash-next/synth/ours/ckpt --ple $B70_DATA/oracle-out/flash-next/synth/ours/ckpt-ple-int8
+# the same with the shared expert bf16 `.weight` (--shared-bf16) at synth/shb/ckpt (+ ckpt-ple-int8), its golden set
+# beside it (qwen4exp_ref.py run ... --ple int8:<ckpt>-ple-int8 --out synth/shb/<prompt>.golden.safetensors) - what
+# ctest -R 'qwen4exp_.*shb' reads
 ```
 
 ## The DFlash 2 drafter (`tools/quantize/quantize_dflash.sh`)
