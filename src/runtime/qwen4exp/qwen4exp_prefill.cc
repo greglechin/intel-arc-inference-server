@@ -1157,8 +1157,10 @@ class Walk {
     // pf_moe_i8_gu, whose epilogue writes h as int8 a row and 64-column group (hq, hs: one card in the partials past
     // xq, a tp card in xg, the gather's rows, idle here), and pf_moe_i8_dn over them. The shared expert's rows bf16 to
     // h where a bf16 down reads them: one card's (kq::pf_moe_i8_shared_bf16, the bf16 down over its items after the int8
-    // one) and a tp card's combine down.
-    const bool aix = pf_moe_aix(c_, C_), i8 = kq::pf_moe_i8(c_), cmb = tp_ && kq::tp_pf_moe_cmb(sh(), C_);
+    // one) and a tp card's combine down. A bf16 shared expert's rows are in place already: no combine down (its int4
+    // down over h's shared rows) - the plain tp combine reads them.
+    const bool aix = pf_moe_aix(c_, C_), i8 = kq::pf_moe_i8(c_);
+    const bool cmb = tp_ && kq::tp_pf_moe_cmb(sh(), C_) && !sh_bf16;
     const bool shb = kq::pf_moe_i8_shared_bf16(c_) && !sh_bf16;
     const void* w_sh = sh_bf16 ? nullptr : L.shared->ptr();
     const void* w_sh_dn = sh_bf16 ? nullptr : at(*L.shared, L.shared_down_offset);
