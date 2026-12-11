@@ -285,7 +285,9 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   tower, 250,368 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool (190,464 to 172,032
   positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps its context on one card
   (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to the host tier instead;
-  see [Memory: the expert tier](#memory-the-expert-tier).
+  see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where Qwen3.8-27B's prompt
+  pass keeps its linears' slabs for the session, is counted after the tower on card 0: with `--vision on` it may keep
+  fewer of them there and make the rest again each chunk, with the same bytes out.
 - **Without `--vision`.** No tower is loaded and no VRAM is held for images, so the planned context is what it is
   without image input. The attention preps of the three Qwen models (and the indexer preps of Qwen4-35B-A3B and
   Qwen3.8-Flash-Next) are the M-RoPE builds either way: a text request's three positions are its index, so they read
