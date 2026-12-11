@@ -211,7 +211,9 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   tower, 243,456 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool (190,464 to 172,032
   positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps its context on one card
   (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to the host tier instead;
-  see [Memory: the expert tier](#memory-the-expert-tier).
+  see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where Qwen3.8-27B's prompt
+  pass keeps its linears' slabs for the session, is counted after the tower on card 0: with `--vision on` it may keep
+  fewer of them there and make the rest again each chunk, with the same bytes out.
 - **Without `--vision`.** No tower is loaded and no VRAM is held for images, so the planned context is what it is
   without image input. The attention preps of the three Qwen models (and the indexer preps of Qwen4-35B-A3B and
   Qwen3.8-Flash-Next) are the M-RoPE builds either way: a text request's three positions are its index, so they read
@@ -1062,8 +1064,8 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
   1 plans the text alone; under `replica-tp` the two pairs take one pool shape, made with the tower's bytes kept off
   each pair's first card. Context lost at `--max-len auto`, the largest over every prompt pass, KV form and drafter
   (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions, tp 98,304; 1,048,576 under `tp` stops
-  only for 5 or 6 requests with the int8 prompt pass, whose pool holds one request up to 1,017,856 / 970,752 with the
-  tower (without `--vision on` none of it is held).
+  only for 5, 6 or 7 requests with the int8 prompt pass and the DFlash 2 drafter, whose pool holds one request up to
+  1,042,432 / 995,328 / 950,272 with the tower (without `--vision on` none of it is held).
 
 ```sh
 ./build/src/cli/b70-serve $I --vision on           # the tower on card 0
