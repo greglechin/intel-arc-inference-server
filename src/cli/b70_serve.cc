@@ -309,6 +309,20 @@ struct Flags {
           "Qwen3.8-27B; the most likely next token differs at 3 of 585 positions, 0 of 12 long\n"
           "exact-copy tool calls changed.",
           "l0")]] Arg<std::string> prefill_backend;
+  [[=Help("int8|bf16", "Qwen3.8-Flash-Next, Qwen4-35B-A3B: the output head's form - int8 quantises each row,\n"
+                       "bf16 serves the checkpoint's rows (twice the bytes a card holds and reads a token).",
+          "int8")]] Arg<std::string> lm_head;
+  [[=Help("DIR", "Qwen3.8-Flash-Next, Qwen4-35B-A3B: serve the --dense-groups linears from DIR (another\n"
+                 "checkpoint of the model whose linears are bf16 .weight) in place of the export's int4.")]]
+  std::string dense_from;
+  [[=Help("LIST", "--dense-from's groups, a comma list: gdn (the GDN projections), qsa (attention q, k, v, o),\n"
+                  "shared (the shared expert).")]] Arg<std::string> dense_groups{"gdn"};
+  [[=Help("int4|bf16", "--dense-from's form: int4 re-rounds each linear at load to int4 g64 (round to\n"
+                       "nearest; the export's kernels and bytes), bf16 serves it bf16.")]]
+  Arg<std::string> dense_form{"bf16"};
+  [[=Help("DIR", "Qwen3.8-Flash-Next, Qwen4-35B-A3B: the main layers' routed experts from DIR's GPTQ int4\n"
+                 "(g64 or g128, symmetric, no act-order), regrouped exactly to g64; the MTP head's stay.")]]
+  std::string experts_from;
   [[=Section("\n  Developer:\n"),
     =Help("", "Draft --spec-max ids every round and verify them all (MTP, DFlash), instead of the\n"
               "count the measured round costs pick, so two builds write the same text in an A/B.\n"
@@ -319,6 +333,46 @@ struct Flags {
                "multiple of 64 up to the width the engine planned (the default). For A/Bs of the width.")]]
   Arg<uint32_t> prefill_chunk;
 };
+
+// --lm-head, and --dense-from / --dense-groups / --dense-form / --experts-from (loader/qwen4exp_sources.h): the Qwen4
+// family's load-time switches, each directory resolved and canonical (the disk tier's namespace names it). Every value
+// refusal first, then a model the switches do not apply to, then a directory that is not a checkpoint.
+loader::Q4Sources q4_sources(const Flags& f, const std::string& path, loader::LmHeadForm& lm_head) {
+  if (f.lm_head.given && !loader::parse_lm_head_form(f.lm_head.value, lm_head))
+    throw std::runtime_error("--lm-head expects int8 or bf16, got '" + f.lm_head.value + "'");
+  loader::Q4Sources s;
+  if (f.dense_from.empty() && (f.dense_groups.given || f.dense_form.given))
+    throw std::runtime_error(std::string(f.dense_groups.given ? "--dense-groups" : "--dense-form") +
+                             " says how --dense-from's linears are served; give --dense-from DIR with it, or drop it");
+  if (!f.dense_from.empty()) {
+    loader::parse_dense_groups(f.dense_groups.value, s);
+    if (f.dense_form.value == "int4")
+      s.dense_form = model::Q4Form::Int4;
+    else if (f.dense_form.value != "bf16")
+      throw std::runtime_error("--dense-form expects int4 or bf16, got '" + f.dense_form.value + "'");
+  }
+  const bool sources = !f.dense_from.empty() || !f.experts_from.empty();
+  if ((sources || lm_head != loader::LmHeadForm::Int8) && !cli::qwen4exp::is_qwen4exp(path))
+    throw std::runtime_error(std::string(sources ? (f.dense_from.empty() ? "--experts-from" : "--dense-from")
+                                                 : "--lm-head bf16") +
+                             " is built for Qwen3.8-Flash-Next and Qwen4-35B-A3B (model_type qwen4_exp / qwen4_moe); "
+                             "this checkpoint is not one - drop it");
+  const auto dir = [](const char* flag, const std::string& v) {
+    std::string snap;
+    try {
+      snap = loader::resolve_snapshot(v);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(std::string(flag) + " " + v + ": " + e.what());
+    }
+    if (!std::filesystem::exists(snap + "model.safetensors.index.json"))
+      throw std::runtime_error(std::string(flag) + " " + v +
+                               ": no model.safetensors.index.json - a sharded safetensors checkpoint of the model");
+    return std::filesystem::canonical(snap).string() + "/";
+  };
+  if (!f.dense_from.empty()) s.dense_from = dir("--dense-from", f.dense_from);
+  if (!f.experts_from.empty()) s.experts_from = dir("--experts-from", f.experts_from);
+  return s;
+}
 
 // POST /v1/control/reconfigure (cli/serve_reconfigure.h): what run() resolved - the proposer, --host-experts - for the
 // serve paths to complete with their adapter and engine.
@@ -1029,7 +1083,7 @@ void q4_mtp_lookup(server::Options& options, bool on, uint32_t k) {
 struct Qwen4ExpFiles {
   Qwen4ExpFiles(const std::string& snapshot, const cli::qwen4exp::DecodeArgs& a)
       : eos(eos_ids(snapshot)), model_type(loader::model_type_of(loader::read_json(snapshot + "config.json"))),
-        full(cli::qwen4exp::checkpoint_desc(snapshot, a.kv8, a.pf_int8())),
+        full(cli::qwen4exp::checkpoint_desc(snapshot, a.kv8, a.pf_int8(), a.sources)),
         tokenizer(snapshot + "tokenizer.json"),
         chat_template(server::ChatFormat::for_model_type(model_type).kind == server::ChatFormat::Kind::Qwen4
                           ? std::unique_ptr<server::TemplateIface>(std::make_unique<NoTemplate>())
@@ -1127,7 +1181,8 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
       return loader::load_qwen4exp(pc, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                    s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                    s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                   s.ple_ssd, da.pf_int8(), da.weights_cache, g ? &engines[0]->model() : nullptr);
+                                   s.ple_ssd, da.pf_int8(), da.weights_cache, g ? &engines[0]->model() : nullptr,
+                                   da.sources);
     }();
     model.mixer_slab_bytes = s.mixer_slab_bytes;
     model.hc_slab_bytes = s.hc_slab_bytes;
@@ -1311,7 +1366,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     return loader::load_qwen4exp(ctx, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                  s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                 s.ple_ssd, da.pf_int8(), da.weights_cache);
+                                 s.ple_ssd, da.pf_int8(), da.weights_cache, nullptr, da.sources);
   }();
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
@@ -1480,7 +1535,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       return loader::load_qwen4exp(ctx1, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                    s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                    s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                   s.ple_ssd, da.pf_int8(), da.weights_cache);
+                                   s.ple_ssd, da.pf_int8(), da.weights_cache, nullptr, da.sources);
     }();
     model1.mixer_slab_bytes = s.mixer_slab_bytes;
     model1.hc_slab_bytes = s.hc_slab_bytes;
@@ -2108,7 +2163,9 @@ int run(int argc, char** argv) {
   // leaves free (runtime::kDefaultReserveGb), the int8 lm_head (every served model), the request
   // queue (server::Options::queue_depth) and the served name (cli::served_name, from the model).
   const size_t mem_reserve = size_t(runtime::kDefaultReserveGb * 1e9);
-  const loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;
+  // --lm-head bf16 and the second checkpoint's weights are the Qwen4 family's measurement switches (q4_sources).
+  loader::LmHeadForm lm_head = loader::LmHeadForm::Int8;
+  const loader::Q4Sources sources = q4_sources(f, path, lm_head);
   const std::string pp_backend_arg = f.prefill_backend.value;
   const bool have_pp_backend = f.prefill_backend.given;
   // system RAM, not VRAM; auto by default (cli/prefix_cache_size.h).
@@ -2159,6 +2216,9 @@ int run(int argc, char** argv) {
     options.prefix_disk.model += std::format(" files {:016x}", server::disk_snapshot_hash(snapshot));
     if (f.prefill_backend.given) options.prefix_disk.model += " prefill-backend " + f.prefill_backend.value;
     if (f.layers.given) options.prefix_disk.model += " layers " + f.layers.value;
+    // the switches that change the weights served (nothing when off: the default namespace is unchanged)
+    if (lm_head != loader::LmHeadForm::Int8) options.prefix_disk.model += " lm-head bf16";
+    options.prefix_disk.model += sources.text();
     // The build: another build may compute other numbers for the same ids, so its entries go to a namespace of their
     // own and an upgrade needs no cleanup: this build's files age out under the cap.
     options.prefix_disk.model += std::format(" build {:016x}", server::disk_build_hash(kernels::kernel_dir()));
@@ -2376,6 +2436,7 @@ int run(int argc, char** argv) {
       cli::qwen4exp::DecodeArgs qa;
       qa.max_len = max_len_arg;
       qa.kv8 = kv_cache == runtime::KvCache::Int8;
+      qa.sources = sources;
       q4_files.emplace(loader::resolve_snapshot(path), qa);
       if (get_hardware().cards >= 2) q4_mode = cli::Parallel::Tp;
     }
@@ -2472,7 +2533,7 @@ int run(int argc, char** argv) {
     qa.path = qs.snapshot_dir;
     qa.max_len = max_len_arg;
     qa.reserve = mem_reserve;
-    qa.lm_head = lm_head;   // int8, as every served model
+    qa.lm_head = lm_head;   // int8 unless --lm-head bf16
     qa.layers = q4_layers;
     qa.layers_auto = q4_layers_auto;
     qa.pipe = pipe;
@@ -2483,6 +2544,7 @@ int run(int argc, char** argv) {
     qa.host_experts_given = f.host_experts != "auto";
     qa.ple_table = ple_table;
     qa.weights_cache = f.weights_cache;
+    qa.sources = sources;
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
