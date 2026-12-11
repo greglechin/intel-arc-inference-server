@@ -168,6 +168,10 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
                                               df_staging_bytes(d.hidden, uint32_t(drafter_->tap_layers().size()),
                                                                df_staging_rows(drafter_->window(), d.seqs,
                                                                                kTpPfChunks * model_.pf_rows)));
+    if (drafter_ && seq_ == 0)
+      df_staging0_ = std::make_unique<l0::Mem>(
+          d0, l0::MemKind::Device,
+          df_staging_bytes(d.hidden, uint32_t(drafter_->tap_layers().size()), drafter_->window()));
     // The 16-row list a card, where its binaries are built (B70_VERIFY_M8): one marker names the block.
     // (none for a dense model, whose MLP has no 16-row form). Not at Qwen4-35B-A3B's widths: a long prompt after a
     // request whose decode ran the 16-row list faulted card 0 at the start of its prompt pass (writes to unmapped
@@ -1069,7 +1073,9 @@ const dflash::DFlashDraftOut& Qwen4ExpTpEngine::draft_tap(uint32_t k, float temp
 const l0::Mem& Qwen4ExpTpEngine::control_block(uint32_t card) const { return q().cards.at(card)->buffers.control; }
 
 size_t Qwen4ExpTpEngine::drafter_bytes() const {
-  return drafter_ ? drafter_->bytes() + (df_staging_ ? df_staging_->size() : 0) : 0;
+  return drafter_ ? drafter_->bytes() + (df_staging_ ? df_staging_->size() : 0) +
+                        (df_staging0_ ? df_staging0_->size() : 0)
+                  : 0;
 }
 
 MemoryComponents Qwen4ExpTpEngine::memory_use(uint32_t card) const {

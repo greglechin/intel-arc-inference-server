@@ -361,10 +361,11 @@ __kernel void ink_prefill_commit_conv(__global const float* pending, __global fl
 #endif
 
 #if INK_TP
-// The prompt pass's all-reduce: both cards' fp32 rows, card 0's first (both cards add the same bits), into `out`.
-__kernel void ink_tp_sum(__global const float* first, __global const float* second, __global float* out) {
+// The prompt pass's all-reduce: both cards' rows rounded to bf16 (ink_pack: the crossing carries 2 bytes a value),
+// summed in fp32, card 0's first (both cards add the same bits), into `out`.
+__kernel void ink_tp_sum(__global const ushort* first, __global const ushort* second, __global float* out) {
   const size_t i = (size_t)get_global_id(1) * H + get_global_id(0);
-  out[i] = first[i] + second[i];
+  out[i] = bf16f(first[i]) + bf16f(second[i]);
 }
 #endif
 
@@ -958,5 +959,157 @@ __kernel void ink_split_squares(__global const float* restrict mixed, __global f
   float sum = 0.f;
   ROW_LOOP(i) sum += x[i_step] * x[i_step];
   out_parts[row * WG + lane] = sum;
+}
+
+// The split chains as one launch each: a work-group of FUSED_WG a (row, stream), grid (1, rows, streams). Its first WG
+// work-items are the split kernels' lanes (lane L the same columns L + WG k in the same order) and take each lane sum;
+// the partials go through SLM instead of `parts` (ink_fused_tree: ink_split_tree's additions), and every work-item takes
+// FUSED_WG / H of the row's values (the split kernels' a work-item a value) into SLM between the sums. The same values,
+// sums and trees, so bitwise each split chain, with two barriers in place of each launch boundary:
+//   ink_fused_mix_norm    ink_split_sums, _mix, _squares, _norm
+//   ink_fused_mix_cat     ink_split_sums, _mix_cat, _cat_squares, _cat (and the mixed row into `mixed`)
+//   ink_fused_blend_norm  ink_split_blend, _squares, _norm (`mixed` read, not written back)
+#define FUSED_WG 768
+#if H % FUSED_WG != 0 || FUSED_WG < BANK * WG
+#error "ink_glue FUSED_WG: whole work-group steps over a row, a state's WG lanes each inside"
+#endif
+#define FUSED_LOOP(i)                                                                                     \
+  __attribute__((opencl_unroll_hint)) for (uint i##_step = 0, i = get_local_id(0); i##_step < H / FUSED_WG; \
+                                           ++i##_step, i += FUSED_WG)
+#define FUSED_ROW get_group_id(1)
+#define FUSED_STREAM get_group_id(2)
+
+inline float ink_fused_tree(const __local float* v) {
+  v += get_sub_group_local_id();
+  float w = ((v[0] + v[64]) + (v[32] + v[96])) + ((v[16] + v[80]) + (v[48] + v[112]));
+  for (uint s = 8; s; s >>= 1) w += intel_sub_group_shuffle_down(w, w, s);
+  return sub_group_broadcast(w, 0);
+}
+
+// ink_split_scales over the partials in SLM.
+inline void ink_fused_scales(const __local float* parts, uint count, float eps, float* scale) {
+  float score[BANK];
+  for (uint s = 0; s < count; ++s) {
+    const float sum = ink_fused_tree(parts + s * WG), dot = ink_fused_tree(parts + (BANK + s) * WG);
+    scale[s] = 1.0f / sqrt(sum / H + eps);
+    score[s] = dot * scale[s] / sqrt((float)H);
+  }
+  float high = score[0], total = 0.0f;
+  for (uint s = 1; s < count; ++s) high = fmax(high, score[s]);
+  for (uint s = 0; s < count; ++s) {
+    score[s] = exp(score[s] - high);
+    total += score[s];
+  }
+  for (uint s = 0; s < count; ++s) scale[s] *= score[s] / total;
+}
+
+// ink_split_sums' lane sums into `parts` - state s's of lane L by work-item s WG + L, the same chains - then the mixed
+// row into `mx` (and `mixed` when not null).
+inline void ink_fused_mix(__global const float* restrict states, __global const float* restrict last,
+                          __global const float* restrict query, uint count, uint rows, uint r, uint q,
+                          __local float* parts, __local float* mx, __global float* restrict mixed) {
+  SPLIT_ROWS(rowp, states, last, count, rows, r)
+  const uint st = get_local_id(0) / WG, lane = get_local_id(0) % WG;
+  if (st < count) {
+    const __global float* restrict w = query + (size_t)q * H;
+    const __global float* restrict h = rowp[st];
+    float sum = 0.0f, dot = 0.0f;
+    ROW_LOOP(i) {
+      const float wi = w[i], hi = h[i];
+      sum += hi * hi;
+      dot += wi * hi;
+    }
+    parts[st * WG + lane] = sum;
+    parts[(BANK + st) * WG + lane] = dot;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float scale[BANK];
+  ink_fused_scales(parts, count, 1e-6f, scale);
+  FUSED_LOOP(i) {
+    const float x = ink_split_value(rowp, scale, count, i);
+    mx[i] = x;
+    if (mixed) mixed[i] = x;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// ink_split_squares' lane sum of `mx` into `parts` (lane < WG).
+inline void ink_fused_squares(const __local float* mx, __local float* parts) {
+  const uint lane = get_local_id(0);
+  if (lane < WG) {
+    float x[H / WG];
+    ROW_LOOP(i) x[i_step] = mx[i];
+    float sum = 0.f;
+    ROW_LOOP(i) sum += x[i_step] * x[i_step];
+    parts[lane] = sum;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+__attribute__((reqd_work_group_size(FUSED_WG, 1, 1)))
+GLUE_SG
+__kernel void ink_fused_mix_norm(__global const float* restrict states, __global const float* restrict last,
+                                 __global const float* restrict query, __global ushort* restrict output, uint count,
+                                 uint rows, float eps, __global const float* gamma0, __global const float* gamma1,
+                                 __global const float* gamma2) {
+  const uint r = FUSED_ROW, q = FUSED_STREAM;
+  const size_t row = (size_t)q * rows + r;
+  __local float parts[SPLIT_SCALE_SUMS * WG], mx[H];
+  ink_fused_mix(states, last, query, count, rows, r, q, parts, mx, NULL);
+  ink_fused_squares(mx, parts);
+  const float inv = 1.f / sqrt(ink_fused_tree(parts) / H + eps);
+  const __global float* gamma = q == 0 ? gamma0 : q == 1 ? gamma1 : gamma2;
+  FUSED_LOOP(i) output[row * H + i] = rne_bf16((mx[i] * inv) * gamma[i]);
+}
+
+__attribute__((reqd_work_group_size(FUSED_WG, 1, 1)))
+GLUE_SG
+__kernel void ink_fused_mix_cat(__global const float* restrict bank, __global const float* restrict last,
+                                __global const float* restrict query, __global const float* restrict messages,
+                                __global float* restrict mixed, __global ushort* restrict cat, uint states, uint rows,
+                                uint shared, float eps) {
+  const uint r = FUSED_ROW, stream = FUSED_STREAM, lane = get_local_id(0);
+  const size_t row = (size_t)stream * rows + r, start = row * H;
+  __local float parts[SPLIT_SCALE_SUMS * WG], mx[H];
+  ink_fused_mix(bank, last, query, states, rows, r, shared ? 0 : stream, parts, mx, mixed + start);
+  if (lane < 2 * WG) {   // ink_split_cat_squares: the mixed row's lane sums by work-items 0..WG - 1, the message's after
+    const uint l = lane % WG;
+    float x[H / WG];
+    if (lane < WG) {
+      for (uint k = 0; k < H / WG; ++k) x[k] = mx[l + k * WG];
+    } else {
+      __attribute__((opencl_unroll_hint)) for (uint k = 0; k < H / WG; ++k) x[k] = messages[start + l + k * WG];
+    }
+    float sum = 0.f;
+    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < H / WG; ++k) sum += x[k] * x[k];
+    parts[lane] = sum;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float rx = 1.f / sqrt(ink_fused_tree(parts) / H + eps);
+  const float rm = 1.f / sqrt(ink_fused_tree(parts + WG) / H + eps);
+  FUSED_LOOP(i) {
+    cat[2 * start + i] = rne_bf16(mx[i] * rx);
+    cat[2 * start + H + i] = rne_bf16(messages[start + i] * rm);
+  }
+}
+
+__attribute__((reqd_work_group_size(FUSED_WG, 1, 1)))
+GLUE_SG
+__kernel void ink_fused_blend_norm(__global const float* restrict mixed, __global const float* restrict messages,
+                                   __global const float* restrict fg, __global ushort* restrict output, uint rows,
+                                   uint streams, float eps, __global const float* gamma0, __global const float* gamma1,
+                                   __global const float* gamma2) {
+  const uint r = FUSED_ROW, q = FUSED_STREAM;
+  const size_t row = (size_t)q * rows + r, start = row * H, gain = (size_t)streams * rows * H;
+  __local float parts[WG], mx[H];
+  FUSED_LOOP(i) {
+    const size_t j = start + i;
+    mx[i] = (1.f - tanh(fg[j])) * mixed[j] + tanh(fg[gain + j]) * messages[j];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  ink_fused_squares(mx, parts);
+  const float inv = 1.f / sqrt(ink_fused_tree(parts) / H + eps);
+  const __global float* gamma = q == 0 ? gamma0 : q == 1 ? gamma1 : gamma2;
+  FUSED_LOOP(i) output[start + i] = rne_bf16((mx[i] * inv) * gamma[i]);
 }
 #endif

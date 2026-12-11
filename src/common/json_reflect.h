@@ -13,9 +13,15 @@
 //   a struct      a nested object, held member by member
 // `Show` names the value found when it has the wrong type ('k' is 'x', not a non-negative integer); without it the
 // refusal reads 'k' is missing or not a non-negative integer.
+//
+// `read` takes an object's keys into such a struct where the config's values ARE the descriptor's (a drafter's widths):
+// uint32_t, double, bool and std::string members, or a std::optional of one. A member without an initializer is a
+// required key; one with an initializer keeps it when the key is absent or null, a std::optional stays empty. A value
+// of the wrong type calls `fail`: 'k' is missing or not a non-negative integer (a number, a boolean, a string).
 #include <cmath>
 #include <cstdint>
 #include <meta>
+#include <optional>
 #include <string>
 #include <type_traits>
 
@@ -69,6 +75,58 @@ void expect(const Value& o, const T& want, const Fail& fail) {
         expect<Show>(*v, w, fail);
     }
   }
+}
+
+template <class M>
+struct read_value {
+  using type = M;
+};
+template <class V>
+struct read_value<std::optional<V>> {
+  using type = V;
+};
+
+template <class T, class Fail>
+T read(const Value& o, const Fail& fail) {
+  T out{};
+  template for (constexpr std::meta::info m : std::define_static_array(
+                    std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))) {
+    using M = typename[:std::meta::type_of(m):];
+    using V = typename read_value<M>::type;
+    constexpr bool may_be_absent = !std::is_same_v<M, V> || std::meta::has_default_member_initializer(m);
+    const std::string name(std::meta::identifier_of(m));
+    const Value* v = o.find(name);
+    if (v && v->is_null()) v = nullptr;   // null is absent (transformers writes an unset value as null)
+    bool typed = false;
+    V got{};
+    const char* kind = "a string";
+    if constexpr (std::is_same_v<V, uint32_t>) {
+      kind = "a non-negative integer";
+      typed = v && v->is_number() && v->num() >= 0 && v->num() == std::floor(v->num()) && v->num() <= 4294967295.0;
+      if (typed) got = uint32_t(v->num());
+    } else if constexpr (std::is_same_v<V, double>) {
+      kind = "a number";
+      typed = v && v->is_number();
+      if (typed) got = v->num();
+    } else if constexpr (std::is_same_v<V, bool>) {
+      kind = "a boolean";
+      typed = v && v->is_bool();
+      if (typed) got = v->boolean();
+    } else {
+      static_assert(std::is_same_v<V, std::string>, "read: a member is uint32_t, double, bool, std::string or a "
+                                                    "std::optional of one");
+      typed = v && v->is_string();
+      if (typed) got = v->str();
+    }
+    if (!v && may_be_absent) {
+      // the initializer, or an empty optional
+    } else if (!typed) {
+      fail("'" + name + "' is missing or not " + kind);
+    } else {
+      out.[:m:] = std::move(got);
+    }
+  }
+  return out;
 }
 
 }  // namespace common::json

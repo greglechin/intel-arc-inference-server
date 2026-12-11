@@ -18,7 +18,7 @@ each), thinking off, the drafter on as each row's default (`--spec auto`). Each 
 last); **weighted** is BetterBench's combined score (code 0.3, reasoning 0.2, prose 0.15, json 0.15, file_edit 0.1,
 summarization 0.1). **standard** is its default profile, sampled (temperature 0.7, top-p 0.95, top-k 20), **greedy**
 the same at temperature 0. `b70-serve` streams each id as its own update: BetterBench reads 1.00 ids a stream update
-on every Qwen row and 1.01-1.03 on Inkling 2 Mini (its reasoning ends in an update of two). Every answer was read back
+on every Qwen row and 1.00-1.01 on Inkling 2 Mini. Every answer was read back
 from the server's records (`--log-requests`): none loops (more than 30 % of its 16-id windows seen before in it); the
 four Inkling file_edit answers near that mark are unified diffs that copy the module, not loops.
 
@@ -26,12 +26,12 @@ Qwen4-35B-A3B, one request, t/s:
 
 | setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| one card, DFlash 2 | standard | 310 | 359 | 317 | 478 | 226 | 275 | 176 | 298 | 432 |
+| one card, DFlash 2 | standard | 309 | 357 | 306 | 474 | 234 | 265 | 178 | 317 | 408 |
 | one card, DFlash 2 | greedy | 315 | 367 | 313 | 491 | 232 | 275 | 177 | 317 | 429 |
-| two cards `tp`, DFlash 2 | standard | 358 | 414 | 374 | 555 | 265 | 331 | 184 | 351 | 471 |
+| two cards `tp`, DFlash 2 | standard | 356 | 416 | 379 | 555 | 254 | 310 | 189 | 350 | 490 |
 | two cards `tp`, DFlash 2 | greedy | **347** | **411** | **336** | **531** | **264** | **304** | **183** | **349** | **456** |
 
-The standard rows are the current build's (every category: 160 measured requests a row, 45 of them on one card and 47 on `tp` stop at the prompt's `max_tokens`); the greedy rows were measured for 1.6.1.
+The standard rows are the current build's (every category: 160 measured requests a row, 46 of them on one card and 44 on `tp` stop at the prompt's `max_tokens`); the greedy rows were measured for 1.6.1.
 
 Several requests at once. BetterBench's concurrency sweep sends 48 requests at each level, at most N at a time. The
 total is all their ids over the level's wall time. The server runs with `--max-num-seqs` set to the largest N in the
@@ -39,13 +39,13 @@ row. Total t/s at each level:
 
 | setup | profile | 1 request | 2 requests | 4 requests | 8 requests |
 |---|---|---:|---:|---:|---:|
-| one card | standard | 272 | 327 | 399 | |
-| two cards `tp` | standard | 308 | 359 | 433 | 433 |
+| one card | standard | 271 | 332 | 404 | |
+| two cards `tp` | standard | 307 | 355 | 436 | 433 |
 | two cards `replica` | standard | 263 | 489 | 571 | **710** |
 | two cards `replica` | greedy | 260 | 476 | 501 | **631** |
 
-The standard rows are the current build's; each request at the top level gets a median 125 t/s on one card (4
-requests), 71 on `tp` and 124 on `replica` (8). The greedy row and the figures below were measured for 1.6.1: on
+The standard rows are the current build's; each request at the top level gets a median 129 t/s on one card (4
+requests), 73 on `tp` and 124 on `replica` (8). The greedy row and the figures below were measured for 1.6.1: on
 `replica` with 8 requests, code alone writes 835 t/s in total (963 greedy) and prose 448 (484 greedy); each request
 gets about 108 t/s (121 greedy). With 2 requests on a `replica` server for 2 the total is 449 (499 greedy), code 606
 and prose 317.
@@ -54,20 +54,21 @@ Qwen3.8-Flash-Next, two cards `tp`, DFlash 2 (`--weights-cache`, the n-gram tabl
 
 | setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| two cards `tp`, DFlash 2 | standard | 159 | 214 | 190 | 173 | 113 | 112 | 105 | 128 | 196 |
+| two cards `tp`, DFlash 2 | standard | 160 | 215 | 192 | 185 | 109 | 112 | 105 | 108 | 206 |
 | two cards `tp`, DFlash 2 | greedy | **147** | **190** | **178** | **170** | **102** | **105** | **104** | 97 | **188** |
 
 The README's projected PCIe 5.0 + DDR5 + AVX-512 row applies the `tp` shares below to these: decode x1.07-1.15, the
 prompt pass x1.05-1.13.
 
-Inkling 2 Mini (thinking off is its lowest effort, which still reasons first: 104 of its 160 standard requests stop at
-the prompt's `max_tokens` inside the answer or the reasoning, so its figures count reasoning ids too), t/s:
+Inkling 2 Mini (thinking off: the prompt ends in an open text block, so every reply is the answer; 16 of its 160
+standard requests on one card and 15 on `tp` stop at the prompt's `max_tokens`; the greedy rows count reasoning ids
+too, measured while thinking off still reasoned first), t/s:
 
 | setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| one card, DFlash 2 | standard | 123 | 129 | 142 | 142 | 100 | 135 | 101 | 111 | 154 |
+| one card, DFlash 2 | standard | 194 | 225 | 214 | 244 | 143 | 204 | 127 | 131 | 224 |
 | one card, DFlash 2 | greedy | 181 | 185 | 199 | 233 | 140 | 209 | 144 | 175 | 241 |
-| two cards `tp`, DFlash 2 | standard | 145 | 154 | 157 | 165 | 121 | 159 | 118 | 137 | 177 |
+| two cards `tp`, DFlash 2 | standard | 248 | 288 | 265 | 325 | 178 | 257 | 168 | 188 | 289 |
 | two cards `tp`, DFlash 2 | greedy | **235** | **245** | **258** | **297** | **184** | **272** | **178** | **234** | **309** |
 
 | setup | profile | total at 1 / 2 / 4 / 8 | code at 8 | prose at 8 | each request at 8 (median) |
@@ -79,9 +80,9 @@ Qwen3.8-27B, t/s:
 
 | setup | profile | weighted | code | file_edit | json | reasoning | summarization | prose | chat | math |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| one card, DFlash | standard | 122 | 148 | 144 | 171 | 89 | 104 | 66 | 116 | 157 |
+| one card, DFlash | standard | 136 | 169 | 163 | 185 | 95 | 113 | 71 | 112 | 170 |
 | one card, DFlash | greedy | 133 | 161 | 162 | 184 | 98 | 108 | 71 | 152 | 168 |
-| two cards `tp`, DFlash | standard | 156 | 194 | 180 | 204 | 114 | 134 | 89 | 150 | 203 |
+| two cards `tp`, DFlash | standard | 173 | 215 | 196 | 232 | 126 | 147 | 96 | 146 | 222 |
 | two cards `tp`, DFlash | greedy | **169** | **210** | **195** | **226** | **124** | **136** | **95** | **200** | **215** |
 
 | setup | profile | total at 1 / 2 / 4 / 8 | code at 8 | prose at 8 | each request at 8 (median) |
@@ -92,23 +93,23 @@ Qwen3.8-27B, t/s:
 ### Qwen3.8-Flash-Next
 
 Prefill served (`b70-serve`, DFlash 2, prefix cache on, a cold prompt): time to the first token, and the prompt's
-tokens a second over it:
+tokens a second over it. The 65,537-token column runs with `--max-len 131072`:
 
-| setup | 32,768-token prompt | 65,545-token prompt |
+| setup | 32,769-token prompt | 65,537-token prompt |
 |---|---:|---:|
-| two cards `tp` | 5.55 s (5,907 t/s) | 11.25 s (5,825 t/s) |
-| two cards `tp`, int8 prompt pass + int8 KV (`--prefill-backend l0-int8 --kv-cache int8`) | **5.21 s (6,295 t/s)** | **10.64 s (6,163 t/s)** |
+| two cards `tp` | 5.34 s (6,141 t/s) | 11.25 s (5,826 t/s) |
+| two cards `tp`, int8 prompt pass + int8 KV (`--prefill-backend l0-int8 --kv-cache int8`) | **4.68 s (7,003 t/s)** | **9.82 s (6,675 t/s)** |
 
 The prompt pass alone (`b70-decode`: no drafter, no prefix cache), t/s:
 
 | setup | 4k-token prompt | 32k-token prompt | 128k-token prompt |
 |---|---:|---:|---:|
-| two cards `tp` | 4,118 | 6,709 | 5,434 |
-| two cards `tp`, int8 prompt pass + int8 KV | **4,218** | **7,048** | 5,815 |
-| two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | - | ~7,400-8,000 `l0-int8` | |
+| two cards `tp` | 4,833 | 6,754 | 5,434 |
+| two cards `tp`, int8 prompt pass + int8 KV | **5,997** | **8,323** | 5,815 |
+| two cards `tp`, PCIe 5.0 x16 + DDR5 (projected) | - | ~7,600-8,200 `l0-int8` | |
 
-The int8 row's 4k and 32k figures are the current build's (`b70-decode --bench --prefill-length 4096,32768`), the
-default pass's were measured for 1.6.1; the 128k column predates them.
+The 4k and 32k figures are the current build's (`b70-decode --bench --prefill-length 4096,32768`); the 128k column
+predates them.
 
 A short prompt (38-61 tokens, cold) gets its first token in 0.15-0.19 s on `tp`
 
@@ -198,7 +199,8 @@ t/s:
 | setup | 4k | 16k | 32k | 64k |
 |---|---:|---:|---:|---:|
 | one card (bf16) | 5,110 | 4,808 | 4,429 | 3,838 |
-| one card, `--prefill-backend l0-int8 --kv-cache int8` | **5,367** | **5,029** | **4,596** | **3,915** |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` | **5,349** | **5,029** | **4,594** | **3,915** |
+| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` | **8,295** | **8,397** | **7,804** | **6,817** |
 
 On two cards `l0-int8` runs the experts' gate||up on a 4-bit copy made at load (3.6 GB a card on `tp`).
 
@@ -209,9 +211,9 @@ The prompt pass alone (`b70-decode --bench --prefill-length 4096,32768`: no draf
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
 | one card (bf16) | 2,042 | 1,671 |
-| one card, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,077** | **2,474** |
+| one card, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,276** | **2,596** |
 | two cards `tp` (bf16) | 3,034 | 2,436 |
-| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **3,763** | **3,294** |
+| two cards `tp`, `--prefill-backend l0-int8 --kv-cache int8` (opt-in) | **4,969** | **4,089** |
 
 With `--prefill-backend l0-int8`, `--max-len auto` sizes one card's context for 4096-row prompt chunks (245,504 with
 the DFlash drafter and the int8 cache; `--max-len 262144` for the full context at 2048-row chunks) and runs them to
@@ -330,12 +332,15 @@ ids before the timed ones, so the 4k pass is not timed on a card still at idle c
 | setup | 4k prompt | 32k prompt |
 |---|---:|---:|
 | one card, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 9,690 | 8,836 |
-| one card, prompt pass, `--prefill-backend l0-int8 --kv-cache int8` | 10,250 | 9,523 |
-| two cards `tp`, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16) | 10,760 | 11,860 |
-| two cards `tp`, prompt pass, `--prefill-backend l0-int8 --kv-cache int8` | **11,472** | 12,452 |
+| one card, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 10,956 | 10,146 |
+| two cards `tp`, prompt pass (`b70-decode --bench`, 4,096 / 32,768 ids, bf16), `--max-len 65536` | 13,416 | 15,320 |
+| two cards `tp`, prompt pass, `--prefill-backend l0-int8`, `--max-len 33280` | 14,517 | **17,127** |
 | two cards `replica`, 2 prompts sent together (total), DFlash 2 | 16,773 | |
 | two cards `replica`, 8 prompts sent together (total), DFlash 2 | 13,457 | |
 | two cards `tp`, 4 prompts sent together (total), DFlash 2 | 9,389 | |
+
+The two-card prompt-pass rows use `--max-len 65536` (bf16) and `--max-len 33280` (int8): up to 98k context the planner takes 8192-row chunks for a 32k
+prompt (4096-row ones past 5,120 ids); at `--max-len auto` (1M) it keeps 4096-row chunks.
 
 The prompts sent together are served (llama-benchy through `tools/bench/benchy_n.py`, cold), measured for 1.6.0: the
 prompt pass has not changed since.

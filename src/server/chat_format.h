@@ -18,10 +18,13 @@
 //               T 1.0, top-p 0.97, top-k 128 - Options::sampling_defaults) are b70-serve's.
 //   Inkling     Inkling 2 Mini (model_type inkling2_loop): the template reads the request's
 //               chat_template_kwargs - reasoning_effort (none | minimal | low | medium | high | xhigh | max, or
-//               a number in [0, 0.99]; the template's default 0.9), which it writes into a system message:
-//               there is no hard "thinking off", `none` is effort 0; enable_thinking false (top-level or a
-//               kwarg) is effort none unless the request names one. No generation prompt: the model opens its
-//               own blocks, so the parser keys reasoning on the output (server/toolcall_inkling2.h). Content
+//               a number in [0, 0.99]; the template's default 0.9), which it writes into a system message;
+//               enable_thinking false (top-level or a kwarg) is effort none unless the request names one. The
+//               template has no generation prompt and no hard "thinking off": at effort 0 the model still opens a
+//               thinking block first (and reopens one after an empty, closed one), so with thinking off
+//               (enable_thinking false, or effort none / 0) the server ends the prompt in an open text block
+//               (inkling_prompt_end) and the reply is the answer; a call block may follow it. Otherwise the model
+//               opens its own blocks, so the parser keys reasoning on the output (server/toolcall_inkling2.h). Content
 //               parts are the template's own. EOS 200006 (<|content_model_end_sampling|>) and the sampling
 //               defaults (generation_config.json) are b70-serve's.
 //   Qwen4       Qwen4-35B-A3B / Qwen4-27B (model_type qwen4_moe, qwen4 and their _text forms): the release's own encoder
@@ -73,6 +76,12 @@ void check_template_kwargs(const ChatFormat& format, const nlohmann::json& kwarg
 // format: the kwargs unchanged (reasoning_effort ignored, as before).
 nlohmann::json request_template_kwargs(const ChatFormat& format, const nlohmann::json& kwargs,
                                        const nlohmann::json& reasoning_effort, bool thinking = true);
+
+// What the server appends to Inkling's rendered prompt: with thinking off - `thinking` (the template's enable_thinking)
+// false, or `kwargs` (request_template_kwargs') reasoning_effort none or 0 - an open text block
+// "<|message_model|><|content_text|>", the start the template writes for an assistant message without reasoning;
+// otherwise nothing. Every other format: nothing.
+std::string inkling_prompt_end(const ChatFormat& format, const nlohmann::json& kwargs, bool thinking);
 
 // The parser of one chat request's output. `prompt` is the rendered prompt (its ending says
 // whether the output opens with reasoning), `kwargs` the request's chat_template_kwargs,

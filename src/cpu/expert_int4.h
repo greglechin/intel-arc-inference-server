@@ -29,7 +29,8 @@ struct Int4Matrix {
   size_t bytes() const { return q.size() + s.size() * 2; }
 };
 // codes [N][K] (0..15), scales [N][K/64] f16 words.
-Int4Matrix pack_int4(const uint8_t* codes, const uint16_t* scales, uint32_t K, uint32_t N);
+Int4Matrix pack_int4(const uint8_t* codes, const uint16_t* scales, uint32_t K, uint32_t N)
+  pre(K % kGroup == 0);
 
 // gate_up: K = hidden, N = 2 x inter, columns [0, inter) the gate, [inter, 2 inter) the up; down: K = inter, N = hidden.
 struct ExpertInt4 {
@@ -75,6 +76,7 @@ struct ExpertScratch {
 };
 // x: bf16 [M][hidden]; out: fp32 [M][hidden], the down sums. M in 1..8. pool null: the calling thread alone.
 void expert_forward(const ExpertInt4& e, const uint16_t* x, uint32_t M, float* out, ExpertScratch& sc, Pool* pool,
-                    Isa isa);
+                    Isa isa)
+  pre(M >= 1 && M <= kMaxRows);
 
 }  // namespace cpu

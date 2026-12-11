@@ -181,6 +181,9 @@ int main(int argc, char** argv) {
   runtime::Engine eng(ctx, std::move(model), kMaxLen, /*debug_resid=*/false,
                       int8_ctx ? runtime::KvCache::Int8 : runtime::default_kv_cache());
   eng.set_prefill_backend(backend);
+  // the first layers' slabs held for the session, as the CLIs hold them in the ~3.5 GB the plan leaves free: the walk
+  // reads them in place of its requant or dequant, the rest as before - the same rows
+  eng.set_prefill_resident_budget(size_t(4e9));
   std::printf("prefill backend: %s\n", runtime::prefill_backend_name(backend));
   // The scan selector's DISPATCH PROOF. A gate run
   // under a scan selector (gone since the zero-config cleanup) was not evidence unless it said which kernel it

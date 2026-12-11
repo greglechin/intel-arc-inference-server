@@ -551,7 +551,8 @@ class Walk {
     combine(src_, true, reinterpret_cast<const float*>(at(block, o.norm)));
     src_ = HcSrc::None;
     hc_down(block, o);
-    l0::Kernel& k = kernel(kq::hc_up_mix_variant(M_, inject, true, sh()), "q4_hc_up_mix", kq::up_mix_wg(M_, sh()));
+    l0::Kernel& k = kernel(kq::hc_up_mix_variant(M_, inject, true, sh(), kq::up_mix_act(M_, inject, sh())),
+                           "q4_hc_up_mix", kq::up_mix_wg(M_, sh()));
     k.arg_ptr(0, ctrl_);
     k.arg_ptr(1, b_->down_f32.ptr());
     k.arg_ptr(2, at(block, o.up));
@@ -566,8 +567,9 @@ class Walk {
   void hc_down(const l0::Mem& block, const loader::Q4HcOffsets& o) {
     require(b_->down_f32.size() >= size_t(M_) * o.down_n * 4, "down_f32 is smaller than [M][N]");
     const uint32_t mr = kq::hc_down_i8_mr(M_);
-    // at up_mix_kr's rows the down writes the up-mix's activations (_A)
-    l0::Kernel& k = kernel(kq::hc_down_i8_variant(M_, o.down_n == d_.hc_down_rows(), kq::up_mix_kr(M_) != 0, sh(), mr),
+    // at up_mix_act's rows the down writes the up-mix's activations (_A)
+    const bool inject = o.down_n == d_.hc_down_rows();
+    l0::Kernel& k = kernel(kq::hc_down_i8_variant(M_, inject, kq::up_mix_act(M_, inject, sh()), sh(), mr),
                            "q4_hc_down_i8", kq::hc_down_i8_wg());
     k.arg_ptr(0, at(block, o.down));
     k.arg_ptr(1, b_->xn.ptr());
@@ -632,7 +634,7 @@ class Walk {
                 "the send-folded linear is out_proj / o_proj's: N hidden, S 4, gemv or the 16-row list's gemm_sm "
                 "(kernels::qwen4exp::tp_out_gemv_variant, tp_wide_out_variant)");
       l0::Kernel& k = t ? kernel(send ? kq::tp_wide_out_variant(s.K, M_, sh()) : kernels::gemm_sm_variant(M_, *t),
-                                 kernels::gemm_sm_entry(*t), kernels::gemm_sm_wg_size(*t))
+                                 kernels::gemm_sm_entry(*t), kernels::gemm_sm_wg_size(M_, *t))
                         : kernel(send ? kq::tp_out_gemv_variant(M_, s.K, sh()) : kernels::gemv_variant(M_, s.K, s.N, s.S, s.layout),
                                  "gemv", kernels::gemv_wg_size(s.K, s.N, s.S, s.layout, M_));
       k.arg_ptr(0, w.mem.ptr());
@@ -644,7 +646,7 @@ class Walk {
         k.arg_ptr(5, send->send_ctr);
       }
       if (t)
-        launch(k, s.N / kernels::gemm_sm_cols(*t), kernels::gemm_sm_grid_y(*t));
+        launch(k, s.N / kernels::gemm_sm_cols(M_, *t), kernels::gemm_sm_grid_y(*t));
       else
         launch(k, s.N / 64, s.S);
       return t && !send ? kernels::gemm_sm_out_s(*t) : s.S;
@@ -1157,12 +1159,6 @@ class Walk {
     if (tap_ && layer_ >= 0)   // the debug tap: this layer's router logits (the golden test's routing diagnostic)
       step_.list.copy(at(*tap_, tap_router_at(d_) + size_t(layer_) * kM * d_.router_n() * 4), b_->logits_r.ptr(),
                       size_t(kM) * d_.router_n() * 4);
-    {
-      l0::Kernel& k = kernel(kq::route_variant(M_, sh()), "q4_route", kq::route_lanes(sh()));
-      k.arg_ptr(0, b_->logits_r.ptr());
-      k.arg_ptr(1, rt);
-      launch(k, 1, M_);
-    }
     // The expert tier: with a table row the _TBL binaries read each routed expert's blocks from
     // its address (VRAM or pinned host memory) - gate||up the row, down the row + 512 entries; the arithmetic is the
     // direct form's.
@@ -1171,9 +1167,9 @@ class Walk {
     // a verify (M >= 2) reads each distinct expert once for every row that chose it (q4_moe_union.cl, bitwise the
     // per-row form); q4_moe_finish is the per-row binary's
     const bool un = M_ > 1 && !shb && !spec_.opt.force_per_row_moe;   // the bf16 shared expert: q4_moe.cl's rows
-    // this layer's host-RAM experts to the CPU (qwen4exp_cpu_experts.h) - x and the route out, `ready`;
-    // gate||up without the CPU's experts; the wait on `done` before the down, which reads the CPU's sums (tp: the card's
-    // half experts, the CPU's sums its partials, sent to the peer as its own)
+    // this layer's host-RAM experts to the CPU (qwen4exp_cpu_experts.h) - x and the route out (the route's _HO binary
+    // writes both host copies), `ready`; gate||up without the CPU's experts; the wait on `done` before the down, which
+    // reads the CPU's sums (tp: the card's half experts, the CPU's sums its partials, sent to the peer as its own)
     const bool in_part = !part_.layers.empty() && std::less_equal<>()(&part_.layers.front(), &L) &&
                          std::less_equal<>()(&L, &part_.layers.back());   // not the head's layer
     const uint32_t li = in_part ? uint32_t(&L - part_.layers.data()) : 0;
@@ -1182,10 +1178,19 @@ class Walk {
     if (cpu) {
       ch = spec_.cpu->channel(spec_.card, M_, li);
       step_.list.reset_event(ch.done);
-      step_.list.copy(ch.x, b_->x.ptr(), size_t(M_) * d_.hidden * 2);
-      step_.list.copy(ch.route, rt, size_t(M_) * kRouteWords * 4);
-      step_.list.barrier_signal(ch.ready);
     }
+    {
+      l0::Kernel& k = kernel(kq::route_variant(M_, sh(), cpu), "q4_route", kq::route_lanes(sh()));
+      k.arg_ptr(0, b_->logits_r.ptr());
+      k.arg_ptr(1, rt);
+      if (cpu) {
+        k.arg_ptr(2, b_->x.ptr());
+        k.arg_ptr(3, ch.x);
+        k.arg_ptr(4, ch.route);
+      }
+      launch(k, 1, M_);
+    }
+    if (cpu) step_.list.barrier_signal(ch.ready);
     if (wide() || (rows() && spec_.kind != ListKind::Draft)) return moe_wide(L, rt, tbl, cpu, ch);
     const std::string mv =
         tpm ? kq::tp_moe_mail_variant(tbl, M_, un, cpu, sh()) : kq::moe_variant(M_, shb, tbl, un, cpu, sh());
@@ -1298,7 +1303,7 @@ class Walk {
       if (cpu) k.arg_ptr(5, ch.cpu_y);
       launch(k, d_.hidden / 16, (M_ * d_.top_k + 1 + d_.top_k) / (d_.top_k + 1) * ch_y);
     }
-    // the finish, held back under tp at the shape set's hc_tail_rows for the next combine (combine(): with its norm weights `w` the _HCT form, which writes H
+    // the finish, held back at the shape set's hc_tail_rows for the next combine (combine(): with its norm weights `w` the _HCT form, which writes H
     // and xn as q4_hc_combine_norm _Y does instead of y)
     void* y = b_->y.ptr();
     if (tpm) {
@@ -1341,7 +1346,7 @@ class Walk {
       };
     }
     tail_layer_ = layer_;
-    if (!tp_ || M_ != sh().hc_tail_rows) flush_tail();   // the HC tail only under tp at the rows it measured faster at (Q4Shapes)
+    if (M_ != sh().hc_tail_rows) flush_tail();   // the HC tail only at the rows it measured faster at (Q4Shapes)
     src_ = HcSrc::Y;
   }
   // an HC tail's arguments from `a` on: ctrl, H, inj, norm_w, xn (q4_hc_tail.h)

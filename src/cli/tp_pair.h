@@ -153,6 +153,7 @@ struct TpPair {
                                    " - --max-len auto gives the largest that fits");
       }
     }
+    std::array<size_t, 2> spare{};   // what the plan leaves free: the prompt pass's resident slabs
     for (uint32_t r = 0; r < 2; ++r) {
       const runtime::MemoryPlan p =
           pool.pages != 0
@@ -161,6 +162,7 @@ struct TpPair {
       std::print(stderr, "{}", runtime::vram_block({runtime::vram_parts(p, runtime::vram_state_name(p), "DFlash drafter"),
                                                     a.mem_reserve + (r == 0 ? a.vision.bytes : 0), card_bytes[r]},
                                                    r, 2, runtime::vram_utf8()));
+      spare[r] = p.total() + a.mem_reserve < dev[r] ? dev[r] - p.total() - a.mem_reserve : 0;
     }
     if (halves)
       drafter = std::make_unique<runtime::dflash::TpDFlashDrafter>(
@@ -178,6 +180,7 @@ struct TpPair {
                  tag, engine->slots(), layout.c_str(), engine->capture_ms());
     engine->set_prefill_backend(a.backend);
     engine->set_prefill_chunk_cap(path.chunk_cap);
+    engine->set_prefill_resident_budget(spare);
     engine->prepare_prefill();   // the two cards' prefill scratch, crossings and head rows at load, not in a request
     for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", engine->memory_line(r).c_str());
     adapter = std::make_unique<cli::pp::PipelineEngineAdapterT<runtime::TpEngine>>(

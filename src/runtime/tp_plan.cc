@@ -68,7 +68,7 @@ size_t tp_prefill_extra_bytes(const model::ModelDesc& card, uint32_t chunk_cap) 
 }
 
 TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, bool folded, bool tap, bool drafter,
-                          uint32_t wide_seqs) {
+                          uint32_t wide_seqs, uint32_t pend_seqs) {
   TpCardSizes s;
   s.land = L.total_bytes();
   s.send_ctr = s.fold_ctr = L.counter_bytes();
@@ -83,16 +83,16 @@ TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, boo
     s.land_w = W.total_bytes();
     s.send_ctr_w = s.fold_ctr_w = W.counter_bytes();
     s.own = size_t(W.mrows) * card.hidden * 4;
-    s.gdn_pend = size_t(wide_seqs) * 2 *
-                 kernels::gdn_pend_parity_bytes(card.gdn_layers, card.gdn_k_heads, card.gdn_v_heads);
   }
+  s.gdn_pend = size_t(pend_seqs) * 2 * kernels::gdn_pend_parity_bytes(card.gdn_layers, card.gdn_k_heads, card.gdn_v_heads);
   return s;
 }
 
 size_t tp_wide_rows_bytes(const model::ModelDesc& card, model::TpCrossing c, uint32_t seqs) {
   const tp::Layout L = tp::layout(card, c);
   const bool folded = c == model::TpCrossing::Folded;
-  return tp_card_sizes(card, L, folded, false, false, seqs).total() - tp_card_sizes(card, L, folded, false, false).total() +
+  return tp_card_sizes(card, L, folded, false, false, seqs, seqs).total() -
+         tp_card_sizes(card, L, folded, false, false, 0, 1).total() +
          DecodeScratchDims::sizes(0, card, DecodeScratchDims::kDeepM).total() -
          DecodeScratchDims::sizes(0, card, DecodeScratchDims::kWideM).total();
 }
@@ -110,6 +110,13 @@ MemoryPlan tp_card_plan(const model::ModelDesc& card, model::TpCrossing c, uint3
                         KvCache kv, const PrefillPath& path, bool mtp, const DrafterPlan& drafter) {
   MemoryPlan p = plan(card, max_len, /*mtp=*/false, model_bytes, path, kv, drafter);
   p.decode_state += tp_crossing_bytes(card, c);
+  // with a proposer the sequence's pending delta-net rows (its verify lists' DEFERRED build)
+  if (mtp || drafter.on()) {
+    const size_t pend =
+        tp_card_sizes(card, tp::layout(card, c), c == model::TpCrossing::Folded, false, false, 0, 1).gdn_pend;
+    p.deep += pend;
+    p.decode_state += pend;
+  }
   if (path.prefill) p.prefill_scratch += tp_prefill_extra_bytes(card, path.chunk_cap);
   // a drafter's tap staging is the prompt's last window here (TpPfCard::df_taps), not plan()'s chunk.
   if (path.prefill && drafter.on() && drafter.window) {

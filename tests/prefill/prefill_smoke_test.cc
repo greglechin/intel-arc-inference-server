@@ -167,11 +167,14 @@ int main(int argc, char** argv) {
   // the one-card walk runs each GDN layer's A / solve / w, u / A2 as one pf_gdn_intra launch (48 x 3
   // fewer a chunk, both backends; a pipeline stage and the tp card keep the four). Each norm of the walk is the one
   // fused pf_res_norm launch (two a layer).
+  // Each GDN layer's rows go to gdn_chunk in 256-row calls (gdn_call_rows), six launches a call: past 256 rows
+  // 48 x 6 a further call (gdn_calls below).
+  const auto gdn_calls = [](uint32_t C) { return size_t(48) * 6 * ((C + 255) / 256 - 1); };
   runtime::prefill::set_attn_mode_for_test(AttnMode::Composed);
   CHECK_EQ(runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, kShort),
            size_t(945));
   CHECK_EQ(runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, 2048),
-           size_t(8753));
+           size_t(8753) + gdn_calls(2048));
   // in Flash mode attention is ONE launch per FA layer, so a chunk drops by
   // 16 x (attn_chunk_launches_composed(C) - 1): 8129 on L0 at C = 1000 (drop 368) and 2048 (drop 624),
   // 1 + 48 x 129 + 16 x 121 (derived); at C = 64 (drop 176) L0 is 769 (1 + 48 x 13 + 16 x 9, one
@@ -195,7 +198,7 @@ int main(int argc, char** argv) {
       CHECK_EQ(composed - flash, drop);
       const bool l0 = b == runtime::PrefillBackend::L0;
       const bool l0_walk = l0 || C <= runtime::prefill::kInt8Bf16MlpMaxRows;
-      CHECK_EQ(flash, size_t(!l0_walk ? 4065 : C <= 320u ? 769 : C == 321u ? 5057 : 8129));
+      CHECK_EQ(flash, size_t(!l0_walk ? 4065 : C <= 320u ? 769 : C == 321u ? 5057 : 8129) + gdn_calls(C));
       CHECK_EQ(drop, size_t(C <= 256u ? 176 : C <= 321u ? 240 : C == 1000u ? 368 : 624));
     }
   runtime::prefill::set_attn_mode_for_test(env_mode);
@@ -317,7 +320,7 @@ int main(int argc, char** argv) {
                 runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, C, kv),
                 runtime::prefill::kStepHeadLaunches);
     CHECK_EQ(l0_delta, l0_want);
-    const size_t flash_count = 774 + widen;
+    const size_t flash_count = 774 + widen + gdn_calls(C);
     CHECK_EQ(l0_want, env_mode == AttnMode::Flash ? flash_count : flash_count + (C <= 256u ? 176 : 240));
   }
 
@@ -338,7 +341,7 @@ int main(int argc, char** argv) {
               runtime::prefill::step_chunk_launches(model::qwen38(), runtime::PrefillBackend::L0, 2048, kv),
               runtime::prefill::kStepHeadLaunches);
   CHECK_EQ(wide_delta, wide_want);
-  CHECK_EQ(wide_want, size_t(env_mode == AttnMode::Flash ? 8134 : 8758) + widen);
+  CHECK_EQ(wide_want, size_t(env_mode == AttnMode::Flash ? 8134 : 8758) + widen + gdn_calls(2048));
   }   // the first engine is gone: the check below needs fresh ones
 
   // ---- 9. a composed session after a flash session ----

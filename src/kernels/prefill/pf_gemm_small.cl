@@ -20,9 +20,19 @@
 // of 8 NA); rows past the chunk's are padding, as pf_gemm's are. SILU_EPI needs NB even (a
 // sub-group's atoms pair as gate, up - pf_gemm.cl's parity argument, the sub-group's n base a
 // multiple of 32).
+//
+// COL_SCALE (Inkling's short chunks; 0 on every other command line): pf_gemm.cl's COL_SCALE epilogue - each column's fp32
+// scale applied to the finished sum, acc * scale (the separate pass pf_ink_scale's y *= s, the same single rounding);
+// `col_scale` is the scale of C's column 0.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
+#ifndef COL_SCALE
+#define COL_SCALE 0
+#endif
+#if COL_SCALE && SILU_EPI
+#error "pf_gemm_small COL_SCALE: the plain epilogue"
+#endif
 
 #ifndef NA
 #error "pf_gemm_small: NA (8-row blocks per sub-group: 1, 2 or 4) must be defined"
@@ -85,7 +95,11 @@ __attribute__((reqd_work_group_size(SG * SN, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_gemm_small(__global const ushort* restrict A, __global const ushort* restrict B,
                             __global float* restrict C_base, uint M, uint K, uint N, uint lda,
-                            uint ldb, uint ldc) {
+                            uint ldb, uint ldc
+#if COL_SCALE
+                            , __global const float* restrict col_scale
+#endif
+                            ) {
   const uint s = get_sub_group_id();
   // Column tiles on grid dimension 0, row tiles on 1: consecutive work-groups share A's rows
   // and walk B's columns. The other order (pf_gemm's, rows first) timed erratically on the
@@ -174,6 +188,14 @@ __kernel void pf_gemm_small(__global const ushort* restrict A, __global const us
 #undef PF_SILU_ROW
 #else
   const int c_w = (int)(N * 4u), c_h = (int)M, c_p = (int)(ldc * 4u);
+#if COL_SCALE
+#pragma unroll
+  for (int b = 0; b < NB; ++b) {
+    const float sc = col_scale[nb + 16u * (uint)b + get_sub_group_local_id()];
+#pragma unroll
+    for (int a = 0; a < NA; ++a) acc[a][b] *= sc;
+  }
+#endif
 #pragma unroll
   for (int a = 0; a < NA; ++a)
 #pragma unroll

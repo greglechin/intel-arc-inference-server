@@ -4,25 +4,46 @@
 #include <stdexcept>
 #include <string_view>
 #include "common/expert_fp_config.h"
+#include "common/json_reflect.h"
 
 namespace model {
 namespace {
 using J = common::json::Value;
 using D = Inkling2Desc;
 
+[[noreturn]] void refuse(const std::string& what) {
+  throw std::runtime_error("Inkling 2 Mini: " + what + ". Use the fixed-loop Inkling 2 Mini checkpoint.");
+}
+
 [[noreturn]] void unsupported(std::string_view key, const std::string& expected) {
-  throw std::runtime_error("Inkling 2 Mini: " + std::string(key) + " must be " + expected +
-                           ". Use the fixed-loop Inkling 2 Mini checkpoint.");
+  refuse(std::string(key) + " must be " + expected);
 }
 
-void expect(const J& j, std::initializer_list<std::pair<const char*, uint32_t>> fields) {
-  for (const auto& [key, value] : fields)
-    if (j.at(key).num() != value) unsupported(key, std::to_string(value));
-}
-
-void expect_bool(const J& j, const char* key, bool value) {
-  if (j.at(key).boolean() != value) unsupported(key, value ? "true" : "false");
-}
+// config.json's keys held to the descriptor by common::json::expect, in the order the checks run: a member without an
+// initializer is required, the rest may be absent (their initializer is the class default the engine is written for).
+struct LoopKeys {
+  bool is_varloop;
+  uint32_t core_start, core_end, num_passes, gate_rank;
+};
+struct TextKeys {   // text_config
+  std::string model_type;
+  LoopKeys loop_config;
+  uint32_t num_hidden_layers, hidden_size, num_attention_heads, num_key_value_heads, head_dim, swa_head_dim,
+      swa_num_attention_heads, swa_num_key_value_heads, d_rel, rel_extent, sliding_window_size, sconv_kernel_size,
+      n_layers_per_attn_res_block, n_routed_experts, num_experts_per_tok, n_shared_experts, intermediate_size,
+      route_scale, vocab_size, unpadded_vocab_size, model_max_length;
+  double mlp_gate_softcap, mlp_up_softcap, final_logit_softcapping;
+  uint32_t log_scaling_n_floor;
+  bool q_bias, o_bias, use_value_norm_no_gamma, attn_res_normalize_values, use_gate_bias;
+  std::string scoring_func = "sigmoid";
+};
+struct DraftKeys {   // mtp_config: the DSpark drafter
+  uint32_t num_hidden_layers, hidden_size, num_attention_heads, num_key_value_heads, head_dim, intermediate_size,
+      sliding_window_size, markov_rank, block_size, rope_theta;
+  bool q_bias, o_bias;
+  std::string markov_head_type;
+  uint32_t max_position_embeddings = D::trained_max_len;
+};
 
 float positive(const J& j, const char* key) {
   const float n = float(j.at(key).num());
@@ -34,29 +55,25 @@ float positive(const J& j, const char* key) {
 
 Inkling2Desc inkling2_desc_from_config(const J& config, const J& quant) {
   if (!is_inkling2_model_type(config.at("model_type").str())) unsupported("model_type", "inkling2_loop");
+  const auto fail = [](const std::string& what) { refuse(what); };
   const auto& t = config.at("text_config");
-  if (t.at("model_type").str() != "inkling2_loop_text") unsupported("text_config.model_type", "inkling2_loop_text");
-  const auto& loop = t.at("loop_config");
-  expect_bool(loop, "is_varloop", false);
-  expect(loop, {{"core_start", D::core_start}, {"core_end", D::core_end}, {"num_passes", D::passes},
-                {"gate_rank", D::controller_rank}});
-  expect(t, {{"num_hidden_layers", D::layers}, {"hidden_size", D::hidden}, {"num_attention_heads", D::q_heads},
-             {"num_key_value_heads", D::kv_heads}, {"head_dim", D::head_dim}, {"swa_head_dim", D::head_dim},
-             {"swa_num_attention_heads", D::q_heads}, {"swa_num_key_value_heads", D::kv_heads},
-             {"d_rel", D::relative_dim}, {"rel_extent", D::relative_extent}, {"sliding_window_size", D::window},
-             {"sconv_kernel_size", D::conv_taps}, {"n_layers_per_attn_res_block", D::block_layers},
-             {"n_routed_experts", D::experts}, {"num_experts_per_tok", D::top_k}, {"n_shared_experts", 0},
-             {"intermediate_size", D::inter}, {"route_scale", D::routed_scale}, {"vocab_size", D::vocab},
-             {"unpadded_vocab_size", D::vocab_used}, {"model_max_length", D::trained_max_len},
-             {"mlp_gate_softcap", uint32_t(D::gate_cap)}, {"mlp_up_softcap", uint32_t(D::up_cap)},
-             {"final_logit_softcapping", uint32_t(D::logit_cap)}, {"log_scaling_n_floor", 8192}});
-  expect_bool(t, "q_bias", false);
-  expect_bool(t, "o_bias", false);
-  expect_bool(t, "use_value_norm_no_gamma", true);
-  expect_bool(t, "attn_res_normalize_values", true);
-  expect_bool(t, "use_gate_bias", true);
-  if (const auto* score = t.find("scoring_func"); score && score->str() != "sigmoid")
-    unsupported("scoring_func", "sigmoid");
+  common::json::expect(
+      t,
+      TextKeys{.model_type = "inkling2_loop_text",
+               .loop_config = {.is_varloop = false, .core_start = D::core_start, .core_end = D::core_end,
+                               .num_passes = D::passes, .gate_rank = D::controller_rank},
+               .num_hidden_layers = D::layers, .hidden_size = D::hidden, .num_attention_heads = D::q_heads,
+               .num_key_value_heads = D::kv_heads, .head_dim = D::head_dim, .swa_head_dim = D::head_dim,
+               .swa_num_attention_heads = D::q_heads, .swa_num_key_value_heads = D::kv_heads,
+               .d_rel = D::relative_dim, .rel_extent = D::relative_extent, .sliding_window_size = D::window,
+               .sconv_kernel_size = D::conv_taps, .n_layers_per_attn_res_block = D::block_layers,
+               .n_routed_experts = D::experts, .num_experts_per_tok = D::top_k, .n_shared_experts = 0,
+               .intermediate_size = D::inter, .route_scale = D::routed_scale, .vocab_size = D::vocab,
+               .unpadded_vocab_size = D::vocab_used, .model_max_length = D::trained_max_len,
+               .mlp_gate_softcap = D::gate_cap, .mlp_up_softcap = D::up_cap, .final_logit_softcapping = D::logit_cap,
+               .log_scaling_n_floor = 8192, .q_bias = false, .o_bias = false, .use_value_norm_no_gamma = true,
+               .attn_res_normalize_values = true, .use_gate_bias = true},
+      fail);
   D d;
   d.eps = positive(t, "rms_norm_eps");
   d.qk_clip = positive(t, "qk_l2_clip_threshold");
@@ -94,13 +111,14 @@ Inkling2Desc inkling2_desc_from_config(const J& config, const J& quant) {
   add(D::core_end, D::layers, D::passes - 1, false);
 
   const auto& m = config.at("mtp_config");
-  expect(m, {{"num_hidden_layers", D::draft_layers}, {"hidden_size", D::hidden}, {"num_attention_heads", D::q_heads},
-             {"num_key_value_heads", D::kv_heads}, {"head_dim", D::head_dim}, {"intermediate_size", D::draft_inter},
-             {"sliding_window_size", D::window}, {"markov_rank", D::markov_rank}, {"block_size", 8}, {"rope_theta", 1000000}});
-  expect_bool(m, "q_bias", false);
-  expect_bool(m, "o_bias", false);
-  if (m.at("markov_head_type").str() != "rnn_hidden") unsupported("mtp_config.markov_head_type", "rnn_hidden");
-  if (m.find("max_position_embeddings")) expect(m, {{"max_position_embeddings", D::trained_max_len}});
+  common::json::expect(m,
+                       DraftKeys{.num_hidden_layers = D::draft_layers, .hidden_size = D::hidden,
+                                 .num_attention_heads = D::q_heads, .num_key_value_heads = D::kv_heads,
+                                 .head_dim = D::head_dim, .intermediate_size = D::draft_inter,
+                                 .sliding_window_size = D::window, .markov_rank = D::markov_rank, .block_size = 8,
+                                 .rope_theta = 1000000, .q_bias = false, .o_bias = false,
+                                 .markov_head_type = "rnn_hidden"},
+                       fail);
   auto& draft = d.draft;
   draft.form = DFlashForm::InklingDSpark;
   draft.architecture = "Inkling 2 Mini DSpark";

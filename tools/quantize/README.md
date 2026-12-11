@@ -682,3 +682,33 @@ index's; `$B70_DATA/logs/ripple-quant/selftest-20261120-043938.log`): `RIPPLE SE
 | bf16 | 38 unquantised tensors bitwise the source's (restored from fp32) | 63 |
 | reload vs the engine's dequantisation | relative L2 1.5e-3, argmax 30/30 | 1.7e-3, 30/30 |
 | `check_gptq_export.py` | VERIFIED B70-READY | VERIFIED B70-READY |
+
+## d1-Omni-2B: our W8A8 file (`tools/quantize/quantize_d1.sh`)
+
+`LiquidAI/d1-Omni-2B` (text model) -> `d1-w8a8.safetensors`: AutoRound INT8_W8A8 over the model rotated by the
+int8 pass's R_K, in the engine's own layout. The engine loads this file for the W8A8 pass; the bf16 checkpoint is the
+reference the judge compares it against. `--iters 0` (AutoRound's RTN) is a smoke test of the pipeline, not a
+product. The commands, stages, flags and run times are in the script's header. What is particular:
+
+- **The model AutoRound tunes** is `d1/model.py`: `tools/oracle/d1_ref.py`'s `D1Text.forward` as torch modules
+  (`test_d1_w8a8.py` checks it bitwise equal in fp32 and bf16). The int8 linears are the engine's fused ones: a conv
+  layer's `conv.in_proj` and `conv.out_proj`, an attention layer's `self_attn.qkvg` (q||k||v||gate) and
+  `self_attn.o_proj`, every layer's `feed_forward.w13` (w1||w3) and `feed_forward.w2`. The embedding (the tied head),
+  the norms, the conv taps and the attention stay bf16.
+- **The rotation** is an AutoRound `BaseRotation` (`b70_rk`): every linear's weight becomes W R_K (fp64 product) over
+  K zero-extended to a multiple of 1024 (w2: 7680 -> 8192), and a pre-hook rotates its input. R_K = D_K
+  blockdiag(H_1024) / 32 with D_K from `std::mt19937(Kq)`, the int8 pass's signs (`int8_signs.h`, `int8_sim.py`).
+  Every linear's input is one the engine rotates: in_proj, qkvg and w13 in the norm before them, out_proj, o_proj
+  and w2 in `pf_quant_had` over their bf16 input.
+- **Activations** round as the engine does: s = max|x R_K| / 127 per row, round half to even (a registered
+  AutoRound dtype `int_b70`); weights are AutoRound's symmetric int8 per output channel (full range: the column's
+  largest magnitude at -128, so a scale may be negative).
+- **Samples** (`d1/calib.py`): synthetic, no dataset. Seeded requests over JSON states (tickets, orders, CRM leads,
+  sensor readings, invoices) and text states (service logs, e-mail threads, meeting notes) with 1-16 questions of
+  every type d1 reads (choices beyond 26 options included), packed by d1's own prompt and `set` packing, each row
+  right-padded to `--seqlen` with the padding out of the loss. The file's header records the set's sha256.
+- **The file**: per linear `<name>.w8` int8 [Kq/4][Np][4] (u32 VNNI-4 words, one slab over all columns) and
+  `<name>.ws` fp32 [Np], N padded to a multiple of 1024 with zero columns (scale 1), w13 in the engine's
+  interleave16 order; a JSON header (`b70` metadata key) with the model revision, the rotation, AutoRound's version,
+  commit and call, the calibration summary and its hash. `d1_w8a8.py check` re-reads it against the checkpoint and
+  checks every int8 within 1 of a direct rounding of W R_K at the file's scales.

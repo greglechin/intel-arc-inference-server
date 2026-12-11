@@ -791,7 +791,7 @@ int dump_inkling_taps(runtime::inkling2::Engine& engine, const Flags& f, const s
     const uint32_t first = std::max(chunk_start, tap_from);
     if (end > first) engine.read_taps(true, first - chunk_start, end - first, taps.data() + (first - tap_from) * tap_row);
     chunk_start = end;
-  });
+  }, /*store_only=*/false);
   uint32_t next = engine.prefill(prompt, chunk);
   engine.set_block_hook({});
   engine.read_prefill_logits(logits);
@@ -954,7 +954,8 @@ int run_inkling(const std::string& path, const Flags& f) {
                weights.draft_format == loader::DraftFormat::Int4G64 ? "packed int4 g64" : "int8 at load");
   if (int8_pass)
     std::print(stderr, "Inkling prompt pass: int8 - the attention linears int8 (rotated), int8 attention scores on the "
-               "int8 cache, the pass's intermediate rows in bf16; the experts as in the bf16 pass\n");
+               "int8 cache, the pass's intermediate rows in bf16; {}\n",
+               tp ? "the experts' gate||up int8 rows x their int4 copy" : "the experts as in the bf16 pass");
   if (tp) return run_inkling_on(*split, f, ids, n, cap, draft, prompt_pass, chunk, first);
   return run_inkling_on(*one, f, ids, n, cap, draft, prompt_pass, chunk, first);
 }
@@ -1460,8 +1461,10 @@ int run(int argc, char** argv) {
   const runtime::DrafterPlan drafter_plan = drafter_load ? drafter_load->plan : runtime::DrafterPlan{};
   max_len = cli::settle(ctx, model, max_len_arg, mem_reserve, pp_path, kv_cache, drafter_plan);
   if (max_len_arg.is_auto) check_len(max_len);
+  size_t spare = 0;   // what the plan leaves free: the prompt pass's resident slabs
   const runtime::PrefillPath settled =
-      cli::settle_chunk_cap(ctx, model, max_len, mem_reserve, pp_path, kv_cache, drafter_plan, asked_cap);
+      cli::settle_chunk_cap(ctx, model, max_len, mem_reserve, pp_path, kv_cache, drafter_plan, asked_cap, 0, 1,
+                            nullptr, &spare);
 
   // --profile forks here: it replays an instrumented capture and has to reset
   // 774 events before every replay, which is the caller's job by design
@@ -1495,9 +1498,13 @@ int run(int argc, char** argv) {
   if (have_prefill_len || prefill) {
     if (have_pp_backend) eng.set_prefill_backend(pp_backend);
     eng.set_prefill_chunk_cap(settled.chunk_cap);   // the cap the plan counted
+    eng.set_prefill_resident_budget(spare);
     std::print(stderr, "prefill backend: {}\n", runtime::prefill_backend_name(eng.prefill_backend()));
     cli::notice_int8_prefill(eng.prefill_backend(), *eng.model().desc);
     eng.prepare_prefill();
+    std::print(stderr, "prefill: resident {} slabs {:.3f} GB (the memory the plan leaves free)\n",
+               eng.prefill_backend() == runtime::PrefillBackend::L0Int8 ? "int8 linear" : "bf16 mixer",
+               eng.prefill_resident_bytes() / 1e9);
   }
   // every device byte this engine holds, before the first prefill.
   std::print(stderr, "{}\n", eng.memory_line().c_str());

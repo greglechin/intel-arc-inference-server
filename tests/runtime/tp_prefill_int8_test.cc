@@ -5,6 +5,7 @@
 // form l0-int8 runs in): a prompt's last kTail ids go as a second prefill, a follow-up turn's tail - two short chunks
 // deep in the cache (128 + 32 rows: the widened and the in-place split reads, own rows).
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -148,6 +149,9 @@ int main(int argc, char** argv) {
       {loader::load_tp(d0, ckpt, {0, runtime::kTpDefaultCrossing}, kMaxLen, kHead),
        loader::load_tp(d1, ckpt, {1, runtime::kTpDefaultCrossing}, kMaxLen, kHead)}, kMaxLen, {}, kv);
   e.set_prefill_backend(runtime::PrefillBackend::L0Int8);
+  // every linear's int8 slabs held for the session (the CLI holds as many as the plan leaves room for): the walk reads
+  // them in place of its requant, the ids as main's
+  e.set_prefill_resident_budget({SIZE_MAX, SIZE_MAX});
   e.prepare_prefill();
   return gate(e, cases, [&] {
     CHECK_EQ(e.control(0).cur_token[0], e.control(1).cur_token[0]);

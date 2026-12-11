@@ -701,20 +701,33 @@ __kernel void q4_qsa_select(__global const uint* restrict ctrl, __global const f
 //   q4_qsa_cand(ctrl, scores, stride, cand)                    grid (SEL_G, M), WG SEL_WG
 //   q4_qsa_select_cand(ctrl, scores, stride, cand, list, diag) grid (1, M),     WG SEL_WG
 // One work-group reading a row's n scores ~8 times is the decode cost deep in the cache: 127 us at 131072 positions,
-// 809 us at 1048576 a layer (kernels test --bench-qsa-i4 deep), the card's other cores idle. From n >= SEL_DEEP blocks
-// q4_qsa_cand cuts the row into SEL_G slices [g n / SEL_G, (g + 1) n / SEL_G) (each >= SEL_K blocks) and keeps each
-// slice's SEL_K = TOPB + 1 largest by (score desc, block asc), written in ascending block order: cand [M][SEL_G x
-// SEL_K] keys, then [M][SEL_G x SEL_K] their blocks. q4_qsa_select_cand runs q4_qsa_select's rule over those
-// SEL_G x SEL_K candidates - ascending in block, so "the lowest-index ties" is the same rule - and writes the blocks
+// 809 us at 1048576 a layer (kernels test --bench-qsa-i4 deep), the card's other cores idle. q4_qsa_cand cuts the row
+// into G = sel_groups(n) slices [g n / G, (g + 1) n / G) (each >= 2 SEL_K blocks; G = SEL_G from 2 SEL_G SEL_K blocks,
+// fewer below) and keeps each slice's SEL_K = TOPB + 1 largest by (score desc, block asc), written in ascending block
+// order: cand [M][SEL_G x SEL_K] keys, then [M][SEL_G x SEL_K] their blocks (the first G slices' used). One row at 32k
+// positions (G 8): q4_qsa_cand + q4_qsa_select_cand 43.5 -> 35.2 us a layer, the plain decode step 7.04 -> 6.93 ms
+// (Qwen4-35B-A3B one card).
+// q4_qsa_select_cand runs q4_qsa_select's rule over those G x SEL_K candidates - ascending in block, so "the
+// lowest-index ties" is the same rule - and writes the blocks
 // they name. The same lists and diag: the row's top TOPB by (score desc, block asc) are in the union of the slices' top
 // TOPB, and its (TOPB + 1)th (the diagnostic's 513th, a tie or the largest below T) in the union of their top TOPB + 1.
-// Below SEL_DEEP blocks q4_qsa_cand exits and q4_qsa_select_cand is q4_qsa_select.
+// Below two slices q4_qsa_cand exits and q4_qsa_select_cand is q4_qsa_select.
 #ifndef SEL_G
 #define SEL_G 16
 #endif
 #define SEL_K (TOPB + 1)
-#define SEL_DEEP (2 * SEL_G * SEL_K)
 #define SEL_CAND_ROW (2 * SEL_G * SEL_K)   // a row's cand words: the keys, then their blocks
+// The slices a row of n blocks is cut into. One row: as many as leave each slice 2 x SEL_K blocks, at most SEL_G - the
+// deep form from two slices (n >= 4 x SEL_K blocks). Several rows (verify, prompt pass): SEL_G from 2 x SEL_G x SEL_K
+// blocks, none below - their rows' select work-groups already run side by side (8 rows at 32k positions: 0.44 ms of
+// selects a step either way, the two launches 0.46).
+inline uint sel_groups(uint n) {
+#if M == 1
+  return min((uint)SEL_G, n / (2u * SEL_K));
+#else
+  return n >= 2u * SEL_G * SEL_K ? SEL_G : 0u;
+#endif
+}
 
 // The top-`top` threshold of keys [b0, b1): the `top`-th largest key T and `need`, how many keys equal to T are
 // taken (q4_qsa_select's MSB-first radix select over a range).
@@ -758,13 +771,13 @@ __kernel void q4_qsa_cand(__global const uint* restrict ctrl, __global const flo
                           __global uint* restrict cand) {
   const uint g = get_group_id(0), m = get_group_id(1), lid = get_local_id(0);
   if (m >= n_rows(ctrl)) return;   // uniform
-  const uint n = (ctrl[CTRL_POS] + m + 1) / BLK;
-  if (n < SEL_DEEP) return;   // uniform: q4_qsa_select_cand reads the scores
+  const uint n = (ctrl[CTRL_POS] + m + 1) / BLK, G = sel_groups(n);
+  if (G < 2 || g >= G) return;   // uniform: below two slices q4_qsa_select_cand reads the scores
   __global const uint* restrict key = (__global const uint*)(scores + (size_t)m * stride);
   __local uint hist[256];
   __local uint sh[4];
   __local uint sgt[SEL_WG / 16 + 1];
-  const uint s0 = (uint)((ulong)g * n / SEL_G), s1 = (uint)((ulong)(g + 1) * n / SEL_G);
+  const uint s0 = (uint)((ulong)g * n / G), s1 = (uint)((ulong)(g + 1) * n / G);
   uint T = 0u, need = 0u;
   sel_threshold(key, s0, s1, SEL_K, hist, sh, sgt, &T, &need);
   // contiguous chunks per lane, the ties before each, the taken keys written ascending
@@ -815,11 +828,12 @@ __kernel void q4_qsa_select_cand(__global const uint* restrict ctrl, __global co
     }
     return;
   }
-  const bool deep = n >= SEL_DEEP;   // uniform
+  const uint G = sel_groups(n);
+  const bool deep = G >= 2;   // uniform
   __global const uint* restrict key =
       deep ? cand + (size_t)m * SEL_CAND_ROW : (__global const uint*)(scores + (size_t)m * stride);
   __global const uint* restrict blk = cand + (size_t)m * SEL_CAND_ROW + SEL_G * SEL_K;   // deep only
-  const uint nk = deep ? SEL_G * SEL_K : n;
+  const uint nk = deep ? G * SEL_K : n;
   __local uint hist[256];
   __local uint sh[4];
   __local uint cnt[SEL_WG];
@@ -868,3 +882,46 @@ __kernel void q4_qsa_select_cand(__global const uint* restrict ctrl, __global co
     diag[m * 2 + 1] = all_ties > need ? as_float(T) : as_float(cnt[0]);
   }
 }
+
+#ifdef QSA_PF
+// The indexer split by rows on two cards: a card's selection rows cross to the peer as their blocks alone. A row of
+// more than TOPB complete blocks lists its TOPB blocks ascending, each as its BLK positions, then the open block's tail
+// and the count - all of it follows from the blocks' first positions and p; a row of at most TOPB is the identity list
+// 0 .. p, which follows from p alone. 2 KB a row cross instead of the list's 8 KB.
+//   q4_qsa_pack(list, packed, pos0, rows)   grid (1, rows), WG WG_SCORE: packed[m][j] = list[m][BLK j] (rows past TOPB
+//                                           blocks; p = pos0 + m)
+//   q4_qsa_unpack(list, pos0, rows)         grid (1, rows), WG WG_SCORE: in place - row m's first TOPB words hold its
+//                                           packed blocks (the copy lands them there) - the list q4_qsa_select writes
+#if TOPB % WG_SCORE
+#error "q4_qsa_pack / q4_qsa_unpack: TOPB is a multiple of WG_SCORE"
+#endif
+__attribute__((reqd_work_group_size(WG_SCORE, 1, 1)))
+__kernel void q4_qsa_pack(__global const uint* restrict list, __global uint* restrict packed, uint pos0, uint rows) {
+  const uint m = get_group_id(1);
+  if (m >= rows || (pos0 + m + 1) / BLK <= TOPB) return;   // uniform
+  for (uint j = get_local_id(0); j < TOPB; j += WG_SCORE)
+    packed[(size_t)m * TOPB + j] = list[(size_t)m * LIST_ROW + j * BLK];
+}
+__attribute__((reqd_work_group_size(WG_SCORE, 1, 1)))
+__kernel void q4_qsa_unpack(__global uint* list, uint pos0, uint rows) {
+  const uint m = get_group_id(1);
+  const uint lid = get_local_id(0);
+  if (m >= rows) return;   // uniform
+  const uint p = pos0 + m;
+  const uint n = (p + 1) / BLK;
+  __global uint* row = list + (size_t)m * LIST_ROW;
+  if (n <= TOPB) {
+    for (uint q = lid; q <= p; q += WG_SCORE) row[q] = q;
+    if (lid == 0) row[COUNT_W] = p + 1;
+    return;
+  }
+  uint b[TOPB / WG_SCORE];
+  for (uint k = 0; k < TOPB / WG_SCORE; ++k) b[k] = row[lid + k * WG_SCORE];
+  barrier(CLK_GLOBAL_MEM_FENCE);   // every packed word read before the row is written over them
+  for (uint k = 0; k < TOPB / WG_SCORE; ++k)
+    for (uint i = 0; i < BLK; ++i) row[(lid + k * WG_SCORE) * BLK + i] = b[k] + i;
+  const uint tail0 = n * BLK, ntail = p + 1 - tail0;
+  if (lid < ntail) row[TOPB * BLK + lid] = tail0 + lid;
+  if (lid == 0) row[COUNT_W] = TOPB * BLK + ntail;
+}
+#endif

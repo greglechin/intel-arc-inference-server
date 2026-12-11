@@ -163,6 +163,12 @@ class Engine {
   // are sized once; set it before prepare_prefill()). Defined in engine_prefill.cc.
   void set_prefill_chunk_cap(uint32_t cap);
   uint32_t prefill_chunk_cap() const;
+  // The device memory the plan leaves free (set before prepare_prefill): prepare_prefill holds linears' prompt slabs
+  // there for the session, layer by layer while they fit - l0-int8 every linear's int8 slabs (no requant a chunk), l0
+  // the mixer linears' bf16 slabs (no dequant a chunk); TpEngine's rule. Bitwise either way. prefill_resident_bytes:
+  // what prepare_prefill held.
+  void set_prefill_resident_budget(size_t bytes) { pf_resident_budget_ = bytes; }
+  size_t prefill_resident_bytes() const { return pf_resident_bytes_; }
 
   // one line summing the device memory this engine holds --
   //   memory: model <GB>, kv <GB>, decode state <GB>, prefill scratch <GB>, int8 <GB>,
@@ -606,6 +612,8 @@ class Engine {
   std::unique_ptr<PrefillEngine, void (*)(PrefillEngine*)> pfx_{nullptr, nullptr};
   std::optional<PrefillBackend> pf_backend_;   // unset = default_prefill_backend()
   std::optional<uint32_t> pf_chunk_cap_;       // unset = default_prefill_chunk_cap()
+  size_t pf_resident_budget_ = 0, pf_resident_bytes_ = 0;
+  bool pf_resident_made_ = false;
   BlockHook block_hook_;
   // the prompt walk's staging of a chunk's images: its rotary positions and the rows that replace image tokens' (made
   // by prepare_prefill)

@@ -381,22 +381,17 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
          weight(root + "embed_norm.weight"), current, desc_.eps);
 
   uint32_t finished = 0, visit = 0;
-  // The mixes and norms a row over kGlueSplit one-sub-group work-groups, bitwise the one-work-group kernels: the
-  // scale sums, then the mixed row (fp32, in the controller's `mixed` rows) and its norm sums, then the norm.
-  auto* parts = s.glue_parts->ptr();
-  auto* norm_parts = at(*s.glue_parts, size_t(3) * max_rows() * 2 * kGlueBank * kGlueLanes * f32);
+  // The mixes and norms a (row, stream) a work-group of kGlueFused, each chain of the split kernels in one launch
+  // (bitwise them: ink_glue.cl, ink_fused_*): the mixed row, its norm, and around the controller's two GEMVs its
+  // A row (the mixed row kept fp32 in the controller's `mixed` rows for the blend), then the blend and its norm.
   auto* mixed = s.controller->ptr();
-  const auto split = [&](const char* entry, uint32_t streams, auto... args) {
-    launch_3d(list, split_glue, entry, 16, kGlueSplit, m, streams, args...);
+  const auto fused = [&](const char* entry, uint32_t streams, auto... args) {
+    launch_3d(list, split_glue, entry, kGlueFused, 1, m, streams, args...);
   };
   const auto mix_norm = [&](const void* last, const void* query, uint32_t queries, const void* q,
                             const void* k = nullptr, const void* v = nullptr) {
     stage("mix");
-    split("ink_split_sums", queries, bank(0), last, query, parts, finished + 1, m, 0u);
-    launch_3d(list, split_glue, "ink_split_mix", 128, D::hidden / 128, m, queries, bank(0), last, parts, mixed,
-              finished + 1, m);
-    split("ink_split_squares", queries, mixed, norm_parts, m);
-    split("ink_split_norm", queries, mixed, norm_parts, activ(0), m, desc_.eps, q, k, v);
+    fused("ink_fused_mix_norm", queries, bank(0), last, query, activ(0), finished + 1, m, desc_.eps, q, k, v);
   };
   const auto control = [&](const void* last, const void* query, const void* messages,
                            const std::string& layer, std::array<const char*, 3> names,
@@ -415,19 +410,15 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     stage(streams == 1 ? "controller mlp" : "controller qkv");
     // The attention residual is already in `last` (o_proj's epilogue or ink_post_conv).
     contract_assert(raw == nullptr);
-    split("ink_split_sums", streams, bank(0), last, query, parts, finished + 1, m, uint32_t(shared_mix));
-    launch_3d(list, split_glue, "ink_split_mix_cat", 128, D::hidden / 128, m, streams, bank(0), last, parts, mixed,
-              finished + 1, m);
-    split("ink_split_cat_squares", streams, mixed, messages, norm_parts, m);
-    split("ink_split_cat", streams, mixed, messages, norm_parts, cat, m, desc_.eps);
+    fused("ink_fused_mix_cat", streams, bank(0), last, query, messages, mixed, cat, finished + 1, m,
+          uint32_t(shared_mix), desc_.eps);
     launch_3d(list, k::controller(m, true), "gemv_bf16", k::kControllerDown.cols * k::kControllerDown.ksplit,
               D::controller_rank / k::kControllerDown.cols, streams, 1,
               down[0], down[1], down[2], nullptr, nullptr, nullptr, cat, low);
     launch_3d(list, k::controller(m, false), "gemv_bf16", 64, D::hidden / 64, streams, 2,
               forget[0], forget[1], forget[2], gain[0], gain[1], gain[2], low, fg);
-    launch_3d(list, split_glue, "ink_split_blend", 128, D::hidden / 128, m, streams, mixed, messages, fg, m, streams);
-    split("ink_split_squares", streams, mixed, norm_parts, m);
-    split("ink_split_norm", streams, mixed, norm_parts, activ(0), m, desc_.eps, norms[0], norms[1], norms[2]);
+    fused("ink_fused_blend_norm", streams, mixed, messages, fg, activ(0), m, streams, desc_.eps, norms[0], norms[1],
+          norms[2]);
   };
   for (const auto& v : desc_.visits) {
     const auto l = v.layer;
@@ -523,7 +514,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     const auto attn = recording_rows_ ? std::string()
                                       : (tp_.on() ? k::tp_attn(m, bool(v.window)) : k::attn(m, bool(v.window))) +
                                             (kv8 ? "_KV8" : "");
-    const uint32_t row_split = tp_.on() && m > 1 ? k::kTpAttnRowSplit : 1;   // the rows over grid z (ATTN_RSPLIT)
+    // the rows over grid z (ATTN_RSPLIT): tp's verify rows, one card's from kOneCardAttnRowSplitFrom rows
+    const uint32_t row_split = m > 1 && (tp_.on() || m >= k::kOneCardAttnRowSplitFrom) ? k::kTpAttnRowSplit : 1;
     const auto attn_decode = attn + (row_split > 1 ? "_RS2" : "");
     const std::string prep_variant = tp_.on() ? std::string(k::kTpPrep) : prep;
     auto* part = s.attention_parts->ptr();
@@ -562,7 +554,7 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
         launch(list, pv, "ink_qkv_prep", 128, heads, m, q, relative, q_scale, r_scale, fresh.k, fresh.v, kc, vc, k_taps,
                v_taps, kt, vt, ck, cv, ctrl_, ring, desc_.eps, desc_.qk_clip, desc_.relative_clip, desc_.log_floor,
                desc_.log_alpha, pages);
-      // a request's own list: tp's row split at 2..8 rows (attn_decode); a row step: the prompt flash's verify form on
+      // a request's own list: the row split (attn_decode); a row step: the prompt flash's verify form on
       // DPAS over the row table, a work-group a (run, kv head, key span) - a step carries at most one run a request and
       // m rows - then its merge. Against kol_attn's row form (one fma chain a head and row), kernels alone at 4,096
       // positions, 20 window + 4 full visits (bf16 cache): 4 requests x 4 rows 3.80 -> 2.10 ms, 4 x 2 rows 2.68 ->
@@ -688,11 +680,8 @@ void Engine::record_target(l0::CmdList& list, uint32_t m, bool candidates, bool 
     } else {
       stage("mix");
       contract_assert(raw == nullptr);
-      split("ink_split_sums", 1, bank(0), next, mlp_query, parts, finished + 1, m, 0u);
-      launch_3d(list, split_glue, "ink_split_mix", 128, D::hidden / 128, m, 1, bank(0), next, parts, mixed,
-                finished + 1, m);
-      split("ink_split_squares", 1, mixed, norm_parts, m);
-      split("ink_split_norm", 1, mixed, norm_parts, activ(0), m, desc_.eps, mlp_norm, nullptr, nullptr);
+      fused("ink_fused_mix_norm", 1, bank(0), next, mlp_query, activ(0), finished + 1, m, desc_.eps, mlp_norm, nullptr,
+            nullptr);
     }
 
     auto* route = at(*s.routes, size_t(visit) * m * 32 * sizeof(uint32_t));

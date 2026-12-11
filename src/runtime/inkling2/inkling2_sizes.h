@@ -7,8 +7,8 @@
 namespace runtime::inkling2 {
 
 inline constexpr uint32_t kRows = 8, kRing = 4096, kDraftRing = 2048, kPartitions = 32;
-// ink_glue.cl INK_GLUE_SPLIT: a row's work-groups (one sub-group each), its WG lanes, the depth bank's states.
-inline constexpr uint32_t kGlueSplit = 8, kGlueLanes = 128, kGlueBank = 5;
+// ink_glue.cl INK_GLUE_SPLIT's fused mixes and controller norms: a work-group of FUSED_WG a (row, stream)
+inline constexpr uint32_t kGlueFused = 768;
 // The drafter's full layer: its key spans a kv head (df_attn FULL_TARGETS; 32 / 64 / 128 / 256 spans: 13.9 / 7.1 / 5.0 /
 // 4.7 ms at 128k keys, 54.6 / 27.8 / 19.1 / 19.2 at 512k - probe_ink_draft_attn).
 inline constexpr uint32_t kDraftPartitions = 128;
@@ -112,8 +112,6 @@ struct ScratchSizes {
   // The candidate head's working set: the top-C passes' parts, the candidates, their gathered int8 columns and scales,
   // and their exact scores (kCandidate* below).
   [[=gs::scratch]] size_t head_candidates = 0;
-  // The split mixes' partial sums (ink_glue.cl INK_GLUE_SPLIT): a (stream, row)'s scale sums, then its norm sums.
-  [[=gs::scratch]] size_t glue_parts = 0;
   // The plain and drafted steps' host side (host memory, StepIo): their inputs copied into Control and the draft
   // control at the list's head, their outputs copied back at its end, so the host never touches those shared pages
   // in a step (a host write there migrates the page: ~0.2-0.28 ms a step).
@@ -166,13 +164,13 @@ struct PrefillSizes {
   [[=gs::scratch]] size_t draft_taps = 0;
   [[=gs::scratch]] size_t draft_projection = 0;
   [[=gs::scratch]] size_t prelude_trace = 0;
-  // The int8 prompt pass: a linear's input rows rotated and quantised (int8 [rows][K]), their scales.
+  // The int8 prompt pass: a linear's input rows rotated and quantised (int8 [rows][K]), their scales (on two cards
+  // a row's 64-k groups': the experts' rows).
   [[=gs::scratch]] size_t int8_rows = 0;
   [[=gs::scratch]] size_t int8_scales = 0;
-  // ... and on two cards the experts' rows' scales in their sorted order (the rows themselves in expert_inputs).
-  [[=gs::scratch]] size_t int8_sorted_scales = 0;
-  // `--parallel tp`: the chunk's part of an all-reduce (fp32 [rows][hidden]) and the landing of the other card's,
-  // two slots (an all-reduce uses slot n % 2), written by that card's copy engine.
+  // `--parallel tp`: the chunk's part of an all-reduce (fp32 [rows][hidden], then its bf16 copy - what crosses and is
+  // summed) and the landing of the other card's bf16 rows, two slots (an all-reduce uses slot n % 2), written by that
+  // card's copy engine.
   [[=gs::scratch]] size_t tp_part = 0;
   [[=gs::scratch]] size_t tp_landing = 0;
 };
@@ -183,8 +181,10 @@ static_assert(gs::sizes_problem<DraftSizes, SnapTensor>().empty(), gs::sizes_pro
 static_assert(gs::sizes_problem<PrefillSizes, SnapTensor>().empty(), gs::sizes_problem<PrefillSizes, SnapTensor>());
 static_assert(gs::snapshot_problem<SnapTensor, PersistentSizes, DraftSizes>().empty());
 
-// `--parallel tp`: the prefix cache's two images of the state buffers (Engine::shadow_image), each visit's slots
-// copied right after the visit (the next chunk in flight rewrites them a visit later).
+// The prefix cache's shadow: under `--parallel tp` two images of the state buffers (Engine::shadow_image), each visit's
+// slots copied right after the visit (the next chunk in flight rewrites them a visit later); on one card one image of
+// the state a snapshot stores, the window rings' last window - 1 rows, at the block end's chunk end
+// (Engine::record_state_shadow).
 struct ShadowSizes {
   [[=gs::scratch]] size_t snapshot_shadow = 0;
 };

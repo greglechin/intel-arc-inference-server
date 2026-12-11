@@ -522,6 +522,7 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
                                 ? kwargs.at("enable_thinking").get<bool>()
                                 : r.enable_thinking;
       prompt = deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, r.messages), r.tools, thinking, kwargs);
+      prompt += inkling_prompt_end(opts_.chat_format, kwargs, thinking);
     } else {
       prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking);
     }

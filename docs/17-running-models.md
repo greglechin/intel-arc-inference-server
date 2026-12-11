@@ -948,9 +948,10 @@ What it supports:
 - `--spec auto` (the default) runs the drafter with a K each request's acceptance picks, up to `--spec-max` (1 to 7);
   `--spec off` decodes one id a step. Greedy output is the drafter-off output where no verify width flips a near-tie.
 - The reasoning effort is the request's `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`): `none`,
-  `minimal`, `low`, `medium`, `high` (the default, 0.9), `xhigh`, `max`, or a number from 0 to 0.99. The model has no
-  hard "thinking off": `none` (or `enable_thinking: false`) is effort 0, and at effort 0 it still opens most answers
-  with a reasoning block (hundreds of ids before code). Its reasoning comes back as `reasoning_content` and its ids are counted in
+  `minimal`, `low`, `medium`, `high` (the default, 0.9), `xhigh`, `max`, or a number from 0 to 0.99. `none` (or
+  `enable_thinking: false`) is thinking off: the template writes effort 0, at which the model still opens its answers
+  with a reasoning block, so the server also ends the prompt in an open text block and the reply is the answer (a tool
+  call may follow it). Its reasoning comes back as `reasoning_content` and its ids are counted in
   `usage.completion_tokens_details.reasoning_tokens`; its tool calls come back as OpenAI tool calls (several a turn).
 - `--parallel 1`, `replica` and `tp`. `--max-num-seqs N` runs several requests at once (below): up to 4 on one
   card, 8 under `replica` (4 a card) and under `tp` 4 with the drafter, 8 without it (`--spec auto` above 4 decodes

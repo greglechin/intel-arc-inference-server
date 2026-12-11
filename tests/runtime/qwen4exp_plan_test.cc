@@ -50,7 +50,8 @@
 //       requests with the MTP head, at 65536 and the longest auto keeps an expert cache at (up to the trained 1M): the
 //       plan builds, the pool holds a request's KV at the cap, and with the tier it fits; with its DFlash 2 drafter the
 //       same, and with several requests on one card the shared 16 rows' stage (Qwen4ExpEngine::build_rows), on
-//       tp the row cards (Qwen4ExpTpEngine::build_rows).
+//       tp the row cards (Qwen4ExpTpEngine::build_rows); under tp the prompt pass's rows startup picks (the 8192-row
+//       scratch up to 98304) fit with every routed expert still on the cards.
 //   17. The vision tower's bytes on device 0 under Qwen4-35B-A3B's plan.
 //   18. The same for Flash-Next (out_hidden 2560): one card (--layers auto) and tp x l0 / l0-int8 x kv bf16 / int8 x
 //       the MTP head or the DFlash drafter x 1, 2 and 4 requests (tp) at 65536 and the longest context that keeps
@@ -140,6 +141,32 @@ bool any_fit(const Qwen4ExpDesc& d, uint32_t n, uint32_t max_len, bool mtp) {
   const Qwen4ExpDesc t = rq::truncated(d, n);
   const std::array<size_t, model::kQ4TpCards> caps = {kCard, kCard};
   return rq::fits(rq::plan(t, Q4Placement::one(t), max_len, true, mtp), caps, kReserve);
+}
+
+// tp's prompt-pass rows at `max_len` with the shape set built up to 8192 rows (cli/qwen4exp_decode.h's tp_chunk_choice,
+// host memory holding any tier): the plan at those rows with each card's tier fits, and a plan that keeps every routed
+// expert on the cards at kPfC still does at them. The rows it picks.
+uint32_t tp_rows_fit(const Qwen4ExpDesc& d, uint32_t max_len, bool mtp, const model::DFlashDesc* df,
+                     loader::DraftFormat format) {
+  const std::array<size_t, model::kQ4TpCards> caps = {kCard, kCard};
+  const Q4Placement pl = Q4Placement::tp2(d, model::Q4TpEnds::Split);
+  const auto at = [&](uint32_t rows) {
+    return rq::tp_expert_budget(d, pl, max_len, true, mtp, true, caps, kReserve, rows, df, format);
+  };
+  const uint32_t rows =
+      rq::tp_chunk_choice(d, max_len, at, [](const rq::ExpertBudget&) { return true; }, nullptr, rq::kPfCLong).rows;
+  CHECK(rows == rq::kPfC || rows == rq::kPfCWide || (rows == rq::kPfCLong && max_len <= rq::kPfCLongMaxLen));
+  const rq::ExpertBudget b = at(rows);
+  const std::vector<rq::DevicePlan> pd = rq::tp_plan(d, pl, max_len, true, mtp, false, true, rows, df, format);
+  std::vector<rq::DevicePlan> fit;
+  for (uint32_t r = 0; r < 2; ++r) {
+    std::vector<rq::DevicePlan> c{pd[r]};
+    rq::apply_tier(c, model::q4_tp_card(d, r), rq::tp_fill_tier(d, b, r, nullptr));
+    fit.push_back(c[0]);
+  }
+  CHECK(rq::fits(fit, caps, kReserve));
+  if (rq::all_resident(d, at(rq::kPfC), true)) CHECK(rq::all_resident(d, b, true));
+  return rows;
 }
 
 }  // namespace
@@ -319,11 +346,20 @@ int main(int argc, char** argv) {
     // a gated residual: combine, the down slab + pf_gemm, q4_hc_up_act, then past 1024 rows the up linear in one slab
     // + pf_gemm with the fin in its epilogue, at most 1024 rows (hc_short) its 10 slabs + pf_gemm and q4_hc_up_fin
     const size_t hc = 1 + 2 + 1 + 2, hc_short = 1 + 2 + 1 + 20 + 1;
-    const size_t gdn = 2 * hc + 32 + 2 + rq::gdn_chunk_q4_launches() + 6 + moe,
+    // the GDN chain in calls of gdn_call_rows rows: 256 at 48 v heads (8 calls at 2048 rows, 2 at 300), 512 at
+    // Qwen4-35B-A3B's 32, 1024 on its tp card (16), one call on Flash-Next's tp card (24)
+    const size_t calls = 2048 / 256, calls_short = 2;
+    const size_t gdn = 2 * hc + 32 + 2 + calls * rq::gdn_chunk_q4_launches() + 6 + moe,
                  qsa = 2 * hc + 26 + 2 + 3 + 1 + 6 + moe, ple = 1 + 1 + 26 + 3;
-    const size_t gdn_short = gdn + 2 * (hc_short - hc), qsa_short = qsa + 2 * (hc_short - hc);
+    const size_t gdn_short = gdn + 2 * (hc_short - hc) - (calls - calls_short) * rq::gdn_chunk_q4_launches(),
+                 qsa_short = qsa + 2 * (hc_short - hc);
     CHECK_EQ(rq::gdn_chunk_q4_launches(), size_t(6));
-    CHECK_EQ(gdn, size_t(62) + rq::gdn_chunk_q4_launches());
+    CHECK_EQ(rq::gdn_call_rows(48), 256u);
+    CHECK_EQ(gdn, size_t(62) + calls * rq::gdn_chunk_q4_launches());
+    CHECK_EQ(rq::gdn_rows_launches(32, 4096), size_t(8 * 6));
+    CHECK_EQ(rq::gdn_rows_launches(16, 3919), size_t(4 * 6));
+    CHECK_EQ(rq::gdn_rows_launches(16, 1024), size_t(6));
+    CHECK_EQ(rq::gdn_rows_launches(24, 8192), size_t(6));
     CHECK_EQ(qsa, size_t(60));
     CHECK_EQ(rq::pf_batches_gu(ours), 7u);
     CHECK_EQ(rq::pf_batches_dn(ours), 4u);
@@ -620,7 +656,8 @@ int main(int argc, char** argv) {
     CHECK(bd.f() <= b0.f() + 1e-12);
     // tp: the drafter split - its layers, ring and buffers on card 0, the int8 head, the selector, the vocabulary
     // halves' rows and the staging on card 1; the two cards' terms add up to the whole drafter beside the whole head
-    // and card 1's half of the 2-bit copy with its rows
+    // and card 1's half of the 2-bit copy with its rows, and card 0's window staging (its rows under the gated
+    // residuals' row split)
     {
       const Q4Placement tp = Q4Placement::tp2(ours, model::Q4TpEnds::Split);
       const auto pt = rq::tp_plan(ours, tp, L, true, false, false, false, rq::kPfC, &dd, i8);
@@ -628,7 +665,8 @@ int main(int argc, char** argv) {
                    halves = rq::tp_drafter_halves_bytes(dd, ours.hidden, ours.vocab, L, i8);
       CHECK(pt[0].dflash && pt[1].dflash && head > 0);
       CHECK(halves > size_t(124160 / 16) * (ours.hidden / 64) * 72 * 4);
-      CHECK_EQ(pt[0].drafter + pt[1].drafter, want + rq::tp_drafter_head_bytes(ours) + halves);
+      const size_t staging0 = rq::df_staging_bytes(ours.hidden, uint32_t(dd.taps.size()), dd.max_window());
+      CHECK_EQ(pt[0].drafter + pt[1].drafter, want + rq::tp_drafter_head_bytes(ours) + halves + staging0);
       CHECK(pt[0].drafter > pt[1].drafter - rq::tp_drafter_head_bytes(ours));
       std::printf("dflash tp: card 0 %.3f GB (the layers), card 1 %.3f GB (the int8 head %.3f + the head side %.3f + "
                   "the staging)\n", pt[0].drafter / 1e9, pt[1].drafter / 1e9, rq::tp_drafter_head_bytes(ours) / 1e9,
@@ -1091,9 +1129,10 @@ int main(int argc, char** argv) {
               CHECK(R >= 65536u);
               const rq::PfChunkChoice ch =
                   mode == 2 ? rq::tp_chunk_choice(d, R, [&](uint32_t rows) { return at_rows(R, rows); },
-                                                  [](const rq::ExpertBudget&) { return true; }, nullptr, rq::kPfCWide)
+                                                  [](const rq::ExpertBudget&) { return true; }, nullptr, rq::kPfCLong)
                             : rq::pf_chunk_choice(d, at_rows(R, rq::kPfC), at_rows(R, rq::kPfCWide), nullptr, false);
-              CHECK_EQ(ch.rows, rq::kPfCWide);
+              // tp the long scratch up to kPfCLongMaxLen when it keeps them all, one card the wide one
+              CHECK(ch.rows == rq::kPfCWide || (mode == 2 && R <= rq::kPfCLongMaxLen && ch.rows == rq::kPfCLong));
               CHECK(rq::all_resident(d, at_rows(R, ch.rows), mode == 2));
               if (R < d.trained_max_len) CHECK(!rq::all_resident(d, at_rows(2 * R, rq::kPfCWide), mode == 2));
               std::printf("auto residency: Qwen4-35B-A3B %s, %u request(s), %s, kv %s: every expert resident up to %u "
@@ -1137,6 +1176,8 @@ int main(int argc, char** argv) {
                   rq::apply_tier(fit, d, rq::fill_tier(d, b, nullptr));
                 }
                 CHECK(rq::fits(fit, caps, kReserve));
+                if (mode == 2)   // the prompt pass's rows startup picks (8192 up to kPfCLongMaxLen when they fit)
+                  std::printf("%s: chunk %u\n", what.c_str(), tp_rows_fit(d, L, true, nullptr, loader::DraftFormat::Int8));
                 const auto before = fit;
                 const auto slab_bytes = rq::reserve_mixer_slabs(d, pl, fit, caps, kReserve);
                 CHECK(rq::fits(fit, caps, kReserve));
@@ -1302,6 +1343,7 @@ int main(int argc, char** argv) {
                     rq::apply_tier(fit, d, rq::fill_tier(d, b, nullptr));
                   }
                   CHECK(rq::fits(fit, caps, kReserve));
+                  if (tp) std::printf("%s: chunk %u\n", what.c_str(), tp_rows_fit(d, L, false, &qd, format));
                   ++df_cases;
                 } catch (const std::exception& e) {
                   std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());

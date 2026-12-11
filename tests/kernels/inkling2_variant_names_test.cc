@@ -52,6 +52,11 @@ int main() {
     want.insert(ink::int8(m, ink::D::hidden, 512));                     // the candidate head's rescore
     want.insert(kernels::gemv_i8w_variant(m, ink::D::hidden, ink::kTapColumns));
     if (m == 1) want.insert(kernels::gemv_i8w_variant(m, ink::D::hidden, ink::kTapColumns) + "_KS");
+    if (m >= ink::kOneCardAttnRowSplitFrom)   // one card's decode rows over two work-groups, own lists and pages
+      for (const std::string& v : {ink::attn(m, true), ink::attn(m, false), ink::attn(m, false) + "_KV8"}) {
+        want.insert(v + "_RS2");
+        if (v != ink::attn(m, true)) want.insert(v + "_RS2_PAGED");
+      }
     // `--parallel tp`
     want.insert(ink::tp_qkv(m));
     want.insert(ink::tp_o_proj(m));
@@ -163,9 +168,15 @@ int main() {
   prompt.emplace(ink::kTpDraftContextPrefill);
   for (unsigned k : {ink::D::hidden, 3072u, 1536u}) prompt.insert("ink_int8_K" + std::to_string(k));   // the int8 pass
   for (unsigned n : {ink::D::inter, 2 * ink::D::inter}) prompt.insert(ink::prefill_expert_s4(n));   // two cards' s4 experts
-  for (unsigned sn : {2u, 4u}) prompt.insert(kernels::pf_gemm_small_variant(2, 2, sn, false) + (sn == 2 ? "_INK" : ""));
+  prompt.emplace(ink::kTpPrefillExpertI8);   // `tp`'s int8 gate||up, the fused form
+  CHECK_EQ(std::string(ink::kTpPrefillExpertI8), std::string("pf_moe_i8gu_K2304_N1152_INK_S4"));
+  for (unsigned sn : {2u, 4u}) {
+    prompt.insert(kernels::pf_gemm_small_variant(2, 2, sn, false) + (sn == 2 ? "_INK" : ""));
+    prompt.insert(kernels::pf_gemm_small_variant(2, 2, sn, false) + (sn == 2 ? "_INK_CS" : "_CS"));   // int8 scales
+  }
   for (const std::string& n : {kernels::pf_gemm_variant(false), std::string("pf_gemm_T0_CS"), std::string("pf_ink_slab"),
-                               kernels::pf_gemm_i8_variant(false)})
+                               kernels::pf_gemm_i8_variant(false),
+                               kernels::pf_gemm_i8_m128_variant(kernels::pf_gemm_i8_variant(false))})
     prompt.insert(n);
   CHECK(same("prompt", prompt, ink::kPrefillVariants));
 }

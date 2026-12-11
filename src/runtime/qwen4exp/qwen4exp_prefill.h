@@ -121,7 +121,8 @@ struct Qwen4ExpMtpPrefill {
 // row-parallel unit - out_proj / o_proj (the GEMM over the card's K
 // half: the card's fp32 partial [C][2560]), and the MoE (the down over the card's K half of every expert, bf16 rows,
 // then q4_pf_moe_combine_tp - the card's partial of the block's output summed in fp32 and rounded once to bf16
-// [C][2560]: half the bytes to write, read and cross of fp32 rows) - the partial goes into slice `rank` of the unit's
+// [C][2560]: half the bytes to write, read and cross of fp32 rows; at q4m's widths past 1024 rows the shared expert's
+// down carries that combine as its epilogue) - the partial goes into slice `rank` of the unit's
 // fold slot (slot u & 1, u counting the units from 0 each chunk), the card copies it into the same slice of the peer's
 // slot, signals sent(rank, u) and waits sent(1 - rank, u); the next combine folds both slices, card 0's first, with one
 // rounding (q4_hc_combine_norm _S2 / _B2). Both cards fold the same two rows, so both hold the same
@@ -161,18 +162,34 @@ struct Q4TpPrefill {
   // (prefill_pair_tp) - waits for the peer's rows before the attention. Selection rows: the scratch's per-layer rows,
   // or (`lists`, the pair's second chunk) one layer's [kPfC][kListRow] that every QSA layer reuses: the peer copies
   // into them only after its wait for this card's crossing of a unit between, which follows this card's attention.
+  // With a copy-engine list the rows cross as their blocks alone (q4_qsa_pack into `packed`, this chunk's u32
+  // [tp_packed_rows][kListPacked]; the copy into the peer's rows at their pitch; q4_qsa_unpack there in place).
   Control* rctl = nullptr;
   void* lists = nullptr;
   void* peer_lists = nullptr;   // the peer's selection rows of this chunk (its scratch's lists, or its `lists`)
+  void* packed = nullptr;
   // The gated residuals split by rows (Q4TpChunk::rsplit): each card folds, norms and up-mixes its rows only - card 0
   // [0, tp_rows_cut(C)), card 1 the rest - and the cards exchange those rows' x (bf16 [rows][hidden]) before each
-  // block, and at the PLE layer their residual rows. `x` the chunk's own x rows (the first chunk's: the scratch's x,
-  // every chunk its own so a chunk's x outlives the next chunk's gated residual); the peer's x and residual rows of
-  // this chunk. Events from ev_off: x ready / sent (8 + card, 10 + card) and the residual rows' (12 + card, 14 + card),
-  // each x units.
+  // block, and at the PLE layer card 0 the residual rows card 1's PLE rows start with (pctl). `x` the chunk's own x
+  // rows (the first chunk's: the scratch's x, every chunk its own so a chunk's x outlives the next chunk's gated
+  // residual); the peer's x and residual rows of this chunk. Events from ev_off: x ready / sent (8 + card, 10 + card)
+  // and the residual rows' (12 + card, 14 + card), each x units.
   void* x = nullptr;
   void* peer_x = nullptr;
   void* peer_H = nullptr;
+  // Each card routes its own rows of a MoE block's x (the router and q4_route) and sends those route rows into the
+  // peer's landing rows of the chunk, u32 [rows][kRouteWords] (events 16 + card ready, 18 + card sent), copied into the
+  // layer's route rows before the block: the peer writes them while this card's earlier chunks still read the layer's.
+  void* routes = nullptr;
+  void* peer_routes = nullptr;
+  // The PLE block split by rows with them (tp_ple_first): each card gathers, projects, gates and convolves its rows under
+  // `pctl` (host: the chunk's Control at its PLE rows), card 1 with the kTpPleHalo rows before them, whose residual
+  // rows card 0 sends (events 12 + 0 ready, 14 + 0 sent). Card 1 then sends its PLE conv ring into card 0's landing
+  // ring of the chunk, bf16 [16][hc_n] (events 20 + 1 ready, 22 + 1 sent), copied over card 0's ring before its block:
+  // the rows the ring holds are card 1's.
+  Control* pctl = nullptr;
+  void* ple_ring = nullptr;
+  void* peer_ple_ring = nullptr;
 };
 
 // The host-memory experts read ahead. With the expert tier a layer's missed experts
@@ -207,7 +224,7 @@ struct Q4PfRing {
   bool issue_first = true;                // this walk copies the first two layers (tp: the pair's first chunk)
   bool issue_rest = true;                 // this walk releases each buffer and copies the layers after (tp: the last)
   // tp's 8192-row walk with its crossings on the copy-engine list: the layers after the first two copy there, a piece after each
-  // crossing (Q4PfRingState::defer), instead of on `list` beside it - the one copy engine time-slices the two lists,
+  // crossing or, under the row split, at each block's start (Q4PfRingState::defer), instead of on `list` beside it - the one copy engine time-slices the two lists,
   // and a crossing queued beside a layer's whole copy waited for it (b70-decode tp 32k: ~9 ms before one mixer block a
   // layer, 0.43 / 0.52 s a card of the 0.75 / 0.85 s idle; in 24 MB pieces here the idle 0.50 / 0.62 s, 32k 6,214 ->
   // 6,410 t/s, `l0-int8` 6,651 -> 6,778)
@@ -450,7 +467,7 @@ struct Q4TpChunk {
   const Q4PfRing* ring = nullptr;            // the host-memory experts read ahead, or null (read in place)
   const Q4PfTaps* taps = nullptr;            // the drafter's taps of the chunk (card 1 beside the drafter), or null
   const void* ple_stage = nullptr;           // --n-gram-location ssd: the chunk's staged PLE rows (both cards read them)
-  bool rsplit = false;                       // the gated residuals split by rows (Q4TpPrefill::x; the whole set's)
+  bool rsplit = false;                       // the gated residuals split by rows (Q4TpPrefill::x; both cards')
   const Q4PfMedia* media = nullptr;          // the chunk's images (both cards read it: each gathers the embedding)
   // a pass of several requests' runs in place of one chunk (prefill_pass' rules on this card's layers; no row split):
   // pos / C / ctl / ids / mtp / ple_stage / taps are then the pass's (C its rows, ctl its Control, ids from its first
@@ -466,11 +483,12 @@ struct Q4TpChunk {
 // on the in-order compute list, so the state (KV, GDN, rings) of a layer is A's when B reads it, as two consecutive
 // chunks on one card. Leaves each chunk as Q4TpChunk says (and the head's pass on its card, per chunk in order).
 //
-// With Q4TpChunk::rsplit (every chunk of the set) a unit is appended in two parts a chunk: its gated residual (the
-// wait for the unit u - 1 crossing, the PLE layer's residual rows sent (both cards), then its rows' gated residual and
-// their x sent (both cards)) and later its block (the wait for the peer's x rows, the block, the row split's second
-// part), the gated residuals of the next chunks between them. A chunk's x is its own (Q4TpPrefill::x), so another
-// chunk's gated residual does not overwrite the x a block reads.
+// With Q4TpChunk::rsplit (on any chunk of the set) a split chunk's unit is appended in two parts: its gated residual
+// (the wait for the unit u - 1 crossing, the PLE layer's residual rows sent (both cards), then its rows' gated residual
+// and their x sent (both cards)) and later its block (the wait for the peer's x rows, the block, the row split's second
+// part), the other chunks' parts between them (each chunk a part behind the one before; a chunk not split runs its
+// unit whole in its block's place). A chunk's x is its own (Q4TpPrefill::x), so another chunk's gated residual does
+// not overwrite the x a block reads.
 //
 // `before`: called with (chunk h, card r, unit u, ple) right before card r's list takes chunk h's unit u (u < 2 x
 // layers; under the row split ple names the gated residual's part - the PLE layer's block runs there - and !ple the
@@ -480,8 +498,9 @@ struct Q4TpChunk {
 void prefill_pair_tp(const loader::Q4LoadedModel& m, const std::array<std::array<Q4TpChunk, 2>, kTpPfChunks>& chunks,
                      const uint32_t* pos, const uint32_t* C, uint32_t n,
                      const std::function<void(uint32_t h, uint32_t r, uint32_t u, bool ple)>& before = {});
-// A chunk of C rows whose gated residuals can be split by rows (Q4TpChunk::rsplit): at least 1024 rows, each half whole
-// 256-row tiles (the up-mix GEMM pads its M: card 0's padding would write card 1's x rows).
+// A chunk of C rows whose gated residuals can be split by rows (Q4TpChunk::rsplit): at least 1024 rows. Card 0's rows
+// are whole 256-row tiles (tp_rows_cut: the up-mix GEMM pads its M, card 0's padding would write card 1's x rows);
+// card 1's may be ragged (a prefix-cache walk's last chunk ends at the prompt), its padding past C in the chunk's x.
 bool tp_rsplit_rows(uint32_t C);
 
 // The tail only the LAST chunk runs: decode's final mixer over row `last_row` (its H, the pending

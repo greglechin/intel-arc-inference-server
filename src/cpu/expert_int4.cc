@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <simd>
 #include <stdexcept>
 
 #include "common/bf16.h"
@@ -14,7 +15,6 @@
 namespace cpu {
 
 Int4Matrix pack_int4(const uint8_t* codes, const uint16_t* scales, uint32_t K, uint32_t N) {
-  if (K % kGroup) throw std::invalid_argument("pack_int4: K is not a multiple of 64");
   const uint32_t G = K / kGroup;
   Int4Matrix m;
   m.K = K;
@@ -105,12 +105,11 @@ inline float silu_up(float gate, float up) {
   return common::bf16_to_f32(common::f32_to_bf16(s * u));
 }
 
-inline float hsum256(__m256 v) {
-  __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-  a = _mm_add_ps(a, _mm_movehl_ps(a, a));
-  a = _mm_add_ss(a, _mm_shuffle_ps(a, a, 1));
-  return _mm_cvtss_f32(a);
-}
+using f8 = std::simd::vec<float, 8>;   // one ymm
+using i8 = std::simd::vec<int32_t, 8>;
+
+// std::simd has no fma, and -ffp-contract=off keeps a * b + c two roundings: the intrinsic, on the same ymm.
+inline f8 fmadd(f8 a, f8 b, f8 c) { return _mm256_fmadd_ps(a, b, c); }
 
 // One K slice (gs groups) of C adjacent columns with M rows of x (fp32, row stride K), added into part[c][m]. q / s: the
 // slice's first column; a column is gs groups on. The weight is (c - 8) * scale, exact in fp32 (a 4-bit integer times an
@@ -118,9 +117,8 @@ inline float hsum256(__m256 v) {
 // first and scales the sum, so the two differ by fp32 summation-order noise only. M * C accumulators hide the fma latency
 // (5 cycles, 2 a cycle); the slice keeps x (M x 512 floats, 16 KB at M = 8) in L1 across the columns of a block.
 template <int M, int C>
-inline void acc_cols_avx2(const uint8_t* q, const uint16_t* s, uint32_t gs, const float* x, uint32_t K, __m256* part) {
-  const __m256i m0f = _mm256_set1_epi32(0x0F);
-  __m256 acc[C][M];
+inline void acc_cols_avx2(const uint8_t* q, const uint16_t* s, uint32_t gs, const float* x, uint32_t K, f8* part) {
+  f8 acc[C][M];
   for (int c = 0; c < C; ++c)
     for (int m = 0; m < M; ++m) acc[c][m] = part[c * M + m];
   for (uint32_t g = 0; g < gs; ++g) {
@@ -131,19 +129,20 @@ inline void acc_cols_avx2(const uint8_t* q, const uint16_t* s, uint32_t gs, cons
     }
     const float* xg = x + size_t(g) * kGroup;
     for (int t = 0; t < 4; ++t) {   // bytes 8t..8t+7: low nibbles k = 8t.., high nibbles k = 32 + 8t..
-      __m256 xl[M], xh[M];
+      f8 xl[M], xh[M];
       for (int m = 0; m < M; ++m) {
-        xl[m] = _mm256_loadu_ps(xg + size_t(m) * K + 8 * t);
-        xh[m] = _mm256_loadu_ps(xg + size_t(m) * K + 32 + 8 * t);
+        xl[m] = std::simd::unchecked_load<f8>(xg + size_t(m) * K + 8 * t, 8);
+        xh[m] = std::simd::unchecked_load<f8>(xg + size_t(m) * K + 32 + 8 * t, 8);
       }
       for (int c = 0; c < C; ++c) {
-        const __m256i b = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + (size_t(c) * gs + g) * 32 + 8 * t)));
-        const __m256 scv = _mm256_broadcast_ss(&sc[c]), nscv = _mm256_broadcast_ss(&nsc[c]);
-        const __m256 wl = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256(b, m0f)), scv, nscv);
-        const __m256 wh = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(b, 4)), scv, nscv);
+        // 8 bytes, zero-extended to int32 (vpmovzxbd)
+        const i8 b = std::simd::unchecked_load<i8>(q + (size_t(c) * gs + g) * 32 + 8 * t, 8);
+        const f8 scv(sc[c]), nscv(nsc[c]);
+        const f8 wl = fmadd(f8(b & 0x0F), scv, nscv);
+        const f8 wh = fmadd(f8(b >> 4), scv, nscv);   // b is 0..255: the arithmetic shift is the logical one
         for (int m = 0; m < M; ++m) {
-          acc[c][m] = _mm256_fmadd_ps(wl, xl[m], acc[c][m]);
-          acc[c][m] = _mm256_fmadd_ps(wh, xh[m], acc[c][m]);
+          acc[c][m] = fmadd(wl, xl[m], acc[c][m]);
+          acc[c][m] = fmadd(wh, xh[m], acc[c][m]);
         }
       }
     }
@@ -154,6 +153,7 @@ inline void acc_cols_avx2(const uint8_t* q, const uint16_t* s, uint32_t gs, cons
 
 #define B70_AVX512 __attribute__((target("avx512f,avx512bw")))
 // The same over 16 lanes. VNNI (int8 x int8) is not used: it needs the activations in int8, which is not the card's math.
+// Intrinsics, not std::simd: a vec takes its registers from -march, so 16 floats under this target attribute are two ymm.
 template <int M, int C>
 B70_AVX512 inline void acc_cols_avx512(const uint8_t* q, const uint16_t* s, uint32_t gs, const float* x, uint32_t K, __m512* part) {
   const __m512i m0f = _mm512_set1_epi32(0x0F);
@@ -237,7 +237,8 @@ constexpr uint32_t kBlock = 16;   // columns a thread keeps partial sums for whi
         for (int m = 0; m < M; ++m) out[size_t(m) * N + n + c] = r[c * M + m];                                          \
     }                                                                                                                   \
   }
-B70_RANGE(avx2, acc_cols_avx2, __m256, hsum256, )
+// std::simd::reduce of 8 floats adds (lo + hi), then (0 + 2) + (1 + 3): vaddps of the halves, movhlps, shufps.
+B70_RANGE(avx2, acc_cols_avx2, f8, std::simd::reduce, )
 B70_RANGE(avx512, acc_cols_avx512, __m512, _mm512_reduce_add_ps, B70_AVX512)
 
 #define B70_TABLE(NAME, PH) \
@@ -285,7 +286,6 @@ bool cpu_has_avx512() {
 }
 
 void expert_forward(const ExpertInt4& e, const uint16_t* x, uint32_t M, float* out, ExpertScratch& sc, Pool* pool, Isa isa) {
-  if (M < 1 || M > kMaxRows) throw std::invalid_argument("expert_forward: M must be 1..8");
   if (isa == Isa::Avx512 && !cpu_has_avx512()) throw std::runtime_error("expert_forward: this CPU has no AVX-512");
   const uint32_t hidden = e.hidden(), inter = e.inter();
   sc.x.resize(size_t(M) * hidden);

@@ -5,6 +5,8 @@
 //
 //   ink_quant_rot(x, xq, xs)          grid (rows), WG 16 K / 256   bf16 x [rows][K] -> int8 (x R_K) [rows][K], per-row
 //                                                                 scale xs = max |x R_K| / 127 (pf_quant_had's rule)
+//   ink_quant_rot_g64(x, xq, xs)      grid (rows), WG 16 K / 256   the same rotation, a scale a row and 64-k group
+//                                                                 (xs [rows][K / 64]): pf_moe_i8.cl INK_S4's rows
 //   ink_rot_weight(w, sc, w8, ws, N)   grid (N), WG 16             load time: the int8 weight (tile layout
 //                                                                 [N / 16][K][16], its row scale sc[n]) -> int8
 //                                                                 (q R_K) per column at max / 127, pf_gemm_i8's
@@ -75,6 +77,29 @@ __kernel void ink_quant_rot(__global const ushort* restrict x, __global char* re
   if (b == 0u && l == 0u) xs[m] = scale;
 #pragma unroll
   for (uint j = 0; j < 16u; ++j) xq[base + 16u * j + l] = convert_char_sat_rte(v[j] * iv);
+}
+
+// A 64-k group q of block b is v[4 q .. 4 q + 3] of every lane.
+__attribute__((reqd_work_group_size(SG * NBLK, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void ink_quant_rot_g64(__global const ushort* restrict x, __global char* restrict xq,
+                                __global float* restrict xs) {
+  const uint m = get_group_id(0), b = get_sub_group_id(), l = get_sub_group_local_id();
+  const size_t base = (size_t)m * K + b * 256u;
+  float v[16];
+#pragma unroll
+  for (uint j = 0; j < 16u; ++j) v[j] = bf16f(x[base + 16u * j + l]) * ink_sign(b * 256u + 16u * j + l);
+  ink_fwht256(v, l);
+#pragma unroll
+  for (uint q = 0; q < 4u; ++q) {
+    const float amax = sub_group_reduce_max(
+        fmax(fmax(fabs(v[4u * q]), fabs(v[4u * q + 1u])), fmax(fabs(v[4u * q + 2u]), fabs(v[4u * q + 3u]))));
+    const float scale = amax / 127.0f;
+    const float iv = scale == 0.0f ? 0.0f : 1.0f / scale;
+    if (l == 0u) xs[(size_t)m * (K / 64u) + 4u * b + q] = scale;
+#pragma unroll
+    for (uint j = 4u * q; j < 4u * q + 4u; ++j) xq[base + 16u * j + l] = convert_char_sat_rte(v[j] * iv);
+  }
 }
 
 __attribute__((reqd_work_group_size(SG, 1, 1)))

@@ -66,8 +66,8 @@ TpPfDeviceSizes tp_pf_device_sizes(const model::ModelDesc& card, uint32_t chunk_
 // name, runtime/tp_engine_card.h): the crossing - the landing buffer (the other card's tp_send writes it), the two call
 // counter arrays, the shared state words (a step's first failure), the folded row - the debug tap and a drafter's GDN
 // slots 1..7 at the card's shapes; with the 16- and 32-row lists across requests (several sequences with the MTP
-// head) their own landing laid out for 32 rows and its counters (`_w`), the folded row at 32 rows, and every
-// sequence's pending delta-net rows (two parities of the card's 48 layers at 8 / 24 heads, sequence q at q x two).
+// head) their own landing laid out for 32 rows and its counters (`_w`) and the folded row at 32 rows; with a proposer
+// every sequence's pending delta-net rows (two parities of the card's 48 layers at 8 / 24 heads, sequence q at q x two).
 struct TpCardSizes {
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]]
   size_t land = 0;
@@ -92,12 +92,13 @@ struct TpCardSizes {
   size_t total() const { return gs::bytes(*this); }
 };
 static_assert(gs::sizes_problem<TpCardSizes, EngineSnap>().empty(), gs::sizes_problem<TpCardSizes, EngineSnap>());
-// `wide_seqs` - the sequences of an engine with the 16- and 32-row lists (0: none).
+// `wide_seqs` - the sequences of an engine with the 16- and 32-row lists (0: none); `pend_seqs` - the sequences whose
+// pending delta-net rows it holds (with a proposer every sequence, 0: none).
 TpCardSizes tp_card_sizes(const model::ModelDesc& card, const tp::Layout& L, bool folded, bool tap, bool drafter,
-                          uint32_t wide_seqs = 0);
-// What the 16- and 32-row lists add on a card beside tp_card_plan's - tp_card_sizes' `wide_seqs` terms and the decode
-// scratch at DecodeScratchDims::kDeepM rows (the MTP head's rows at 32: its 24 q heads are two cards' 12) for its
-// kWideM.
+                          uint32_t wide_seqs = 0, uint32_t pend_seqs = 0);
+// What the 16- and 32-row lists add on a card beside tp_card_plan's - tp_card_sizes' `wide_seqs` terms, the further
+// sequences' pending rows (tp_card_plan holds one sequence's) and the decode scratch at DecodeScratchDims::kDeepM rows
+// (the MTP head's rows at 32: its 24 q heads are two cards' 12) for its kWideM.
 size_t tp_wide_rows_bytes(const model::ModelDesc& card, model::TpCrossing c, uint32_t seqs);
 // The crossing's device bytes on one card (TpCardSizes without the tap and the drafter's slots).
 size_t tp_crossing_bytes(const model::ModelDesc& card, model::TpCrossing c);

@@ -17,10 +17,12 @@
 // The builds' spill sizes are printed (spill 0 required of the new route, gather and combines and of the four direct
 // expert GEMMs; the plain gate||up, the _TBL ones and the _DB twins spill). `--time` adds each kernel's
 // time old against new at C 2048 (interleaved pairs after a warm-up round). `--q4m` alone: the one-card expert GEMMs
-// at 4096 rows, Qwen4-35B-A3B's and Flash-Next's, against their _CVT0 builds (q4m below).
+// at 4096 rows, Qwen4-35B-A3B's and Flash-Next's, against their _CVT0 builds (q4m below). `--tp-aix` alone:
+// Qwen4-35B-A3B's tp card gate||up, the _AIX binary against the gather + _SHX at 2048, 4096 and 8192 rows (tp_aix below).
 // Needs a B70; exit 77 (SKIP) without a GPU.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -45,6 +47,7 @@
 #include "l0/module.h"
 #include "l0/queue.h"
 #include "pf_moe_ref.h"
+#include "runtime/prefill/int8_signs.h"
 
 namespace {
 namespace qk = kernels::qwen4exp;
@@ -628,16 +631,16 @@ void q4m(Dev& d, const moe_ref::Shape& sh, uint32_t gu_wg, bool even) {
   }
 }
 
-// ---- --q4m-w4a8 -------------------------------------------------------------------------------------------------
-// The two passes' gate||up through the expert tier's table row (the walk's binaries), random top-k routes, at C rows:
-// l0-int8's (pf_quant_g64, pf_moe_gather_i8g, the _SHX binary over the shared expert's items, pf_moe_w4a8 over the
-// routed ones) against l0's (from kQ4AixMinRows rows the _AIX binary, below q4_pf_gather_routed + the _SHX binary) -
-// the time of each launch sequence (interleaved pairs after a warm-up round).
-void w4a8_vs_bf16(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool tp) {
+// ---- --moe-i8 ---------------------------------------------------------------------------------------------------
+// The int8 pass's experts on the int8 DPAS (pf_moe_i8.cl) against the bf16 pass's, through the expert tier's table
+// row, random top-k routes, at C rows: A the bf16 gate||up (from kQ4AixMinRows rows the walk's _AIX binary where it
+// is built, else q4_pf_gather_routed + the _SHX binary) and down; B pf_moe_i8_quant + pf_moe_i8_gu writing bf16 h +
+// the bf16 down; C pf_moe_i8_quant + pf_moe_i8_gu writing int8 h + pf_moe_i8_dn. The time of each sequence (interleaved
+// pairs after a warm-up round), and B's and C's down rows against A's: the median and worst row cosine, the relL2.
+// A tp card's down runs over every row here (the walk's combine down past 1024 rows is the same in A and C).
+void moe_i8(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool tp) {
   if (tp) sh.inter = qk::tp_inter(qs);
-  const uint32_t E = sh.experts, TK = sh.top_k, D = sh.hidden, NG = 2 * sh.inter, G = D / 64;
-  const uint32_t wgn = tp ? qk::kTpPfGuWgN : kernels::pf_moe::kQ4WgN;
-  const std::string gu = tp ? qk::tp_pf_moe_gu_variant(true, qs) : qk::pf_moe_gu_variant(true, qs);
+  const uint32_t E = sh.experts, TK = sh.top_k, D = sh.hidden, I = sh.inter, NG = 2 * I, G = D / 64;
   std::mt19937 rng(C);
   std::vector<uint32_t> ids(E), routes(size_t(C) * moe_ref::kWords, 0);
   std::iota(ids.begin(), ids.end(), 0u);
@@ -647,7 +650,136 @@ void w4a8_vs_bf16(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C,
   }
   const pf_moe_ref::Sorted st = pf_moe_ref::sort(routes.data(), C, sh);
   const std::vector<uint32_t> it = pf_moe_ref::items(st, sh, C, kMi);
-  const uint32_t n_it = uint32_t(it.size() / 4), T = pf_moe_ref::tmax(sh, C);
+  const uint32_t n_it = uint32_t(it.size() / 4), T = pf_moe_ref::tmax(sh, C), RT = T * kTm, rows = st.rows_used();
+  const l0::Mem items = d.up(it), row_tok = d.up(st.row_tok), hdr = d.up(st.hdr);
+  const l0::Mem x = d.up(random_bf16(size_t(C) * D, -1.0f, 1.0f, 43));
+  const l0::Mem wgu = d.up(random_blocks(sh.gate_up_words() * (E + 1), 4097)),
+                wdn = d.up(random_blocks(sh.down_words() * (E + 1), 4098));
+  std::vector<uint64_t> rg(E), rd(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    rg[e] = reinterpret_cast<uint64_t>(wgu.as<uint32_t>() + size_t(e) * sh.gate_up_words());
+    rd[e] = reinterpret_cast<uint64_t>(wdn.as<uint32_t>() + size_t(e) * sh.down_words());
+  }
+  const l0::Mem tg = d.up(rg), td = d.up(rd);
+  const void* gsh = wgu.as<uint32_t>() + size_t(E) * sh.gate_up_words();
+  const void* dsh = wdn.as<uint32_t>() + size_t(E) * sh.down_words();
+  l0::Mem xq = d.filled(size_t(C) * (D + G * 4), 0u), xg = d.filled(size_t(RT) * D * 2, 0u),
+          h = d.filled(size_t(RT) * I * 2, 0u), hq = d.filled(size_t(RT) * I + size_t(RT) * (I / 64) * 4, 0u);
+  l0::Mem ya = d.filled(size_t(RT) * D * 2, 0u), yb = d.filled(size_t(RT) * D * 2, 0u), yc = d.filled(size_t(RT) * D * 2, 0u);
+  void* xs = xq.as<uint8_t>() + size_t(C) * D;
+  void* hs = hq.as<uint8_t>() + size_t(RT) * I;
+  const bool aix = C >= kernels::pf_moe::kQ4AixMinRows && (tp ? qk::tp_pf_moe_gu_aix(qs) : qk::pf_moe_gu_aix(qs));
+  const uint32_t wgn = tp ? qk::kTpPfGuWgN : kernels::pf_moe::kQ4WgN;
+  const uint32_t aix_cols = tp ? qk::tp_pf_moe_gu_aix_cols(qs) : qk::pf_moe_gu_aix_cols(qs);
+  const uint32_t i8wgn = NG / 32 > 32 ? 20 : NG / 32;   // the binaries' WGN (src/kernels/CMakeLists.txt)
+  const std::string sfx = "_K" + std::to_string(D) + "_N" + std::to_string(NG) + "_TBL";
+  K quant(d, "pf_moe_i8gu" + sfx, "pf_moe_i8_quant", 64),
+      gat(d, qk::pf_moe_variant(qs), "q4_pf_gather_routed", 64),
+      gu(d, aix ? (tp ? qk::tp_pf_moe_gu_aix_variant(true, qs) : qk::pf_moe_gu_aix_variant(true, qs))
+                : (tp ? qk::tp_pf_moe_gu_variant(true, qs) : qk::pf_moe_gu_variant(true, qs)),
+         "pf_moe_q4gemm", aix ? aix_cols / 2 : wgn / 2),
+      dn(d, tp ? qk::tp_pf_moe_dn_variant(true, qs) : kernels::pf_moe_q4gemm_variant(I, D, false, true), "pf_moe_q4gemm",
+         128),
+      gb(d, "pf_moe_i8gu" + sfx, "pf_moe_i8_gu", 16 * i8wgn), gc(d, "pf_moe_i8gu" + sfx, "pf_moe_i8_gu", 16 * i8wgn),
+      dc(d, "pf_moe_i8dn_K" + std::to_string(I) + "_N" + std::to_string(D) + "_TBL", "pf_moe_i8_dn", 128);
+  const auto args = [](K& k, std::initializer_list<const void*> a) {
+    uint32_t i = 0;
+    for (const void* p : a) k.k.arg_ptr(i++, p);
+  };
+  args(quant, {x.ptr(), xq.ptr(), xs});
+  quant.k.arg(3, C);
+  args(gat, {x.ptr(), hdr.ptr(), row_tok.ptr(), xg.ptr()});
+  if (aix)
+    args(gu, {items.ptr(), x.ptr(), tg.ptr(), gsh, h.ptr(), row_tok.ptr(), d.sig()});
+  else
+    args(gu, {items.ptr(), xg.ptr(), tg.ptr(), gsh, h.ptr(), x.ptr(), hdr.ptr(), d.sig()});
+  args(dn, {items.ptr(), h.ptr(), td.ptr(), dsh, ya.ptr()});
+  for (K* k : {&gb, &gc}) {
+    args(*k, {items.ptr(), xq.ptr(), xs, tg.ptr(), gsh, h.ptr(), hq.ptr(), hs, row_tok.ptr()});
+    k->k.arg(9, k == &gb ? 2u : 0u);
+    k->k.arg_ptr(10, d.sig());
+  }
+  args(dc, {items.ptr(), hq.ptr(), hs, td.ptr(), dsh, yc.ptr()});
+  for (K* k : {&gu, &dn, &gb, &gc, &dc}) k->k.indirect_host();
+  const uint32_t gx = aix ? NG / aix_cols : NG / wgn;
+  const auto a_gu = [&](l0::CmdList& l) {
+    if (!aix) l.launch(gat.k, T * kTm);
+    l.launch(gu.k, gx, n_it);
+  };
+  const auto a_dn = [&](l0::CmdList& l) { l.launch(dn.k, D / 256, n_it); };
+  const auto b_gu = [&](l0::CmdList& l) {
+    l.launch(quant.k, (C + 3) / 4);
+    l.launch(gb.k, NG / (32 * i8wgn), n_it);
+  };
+  const auto c_gu = [&](l0::CmdList& l) {
+    l.launch(quant.k, (C + 3) / 4);
+    l.launch(gc.k, NG / (32 * i8wgn), n_it);
+  };
+  const auto c_dn = [&](l0::CmdList& l) { l.launch(dc.k, D / 256, n_it); };
+  d.run([&](l0::CmdList& l) { a_gu(l); a_dn(l); });
+  const std::vector<uint16_t> va = d.read<uint16_t>(ya, size_t(RT) * D);
+  d.run([&](l0::CmdList& l) { b_gu(l); });
+  dn.k.arg_ptr(4, yb.ptr());
+  d.run([&](l0::CmdList& l) { a_dn(l); });
+  dn.k.arg_ptr(4, ya.ptr());
+  const std::vector<uint16_t> vb = d.read<uint16_t>(yb, size_t(RT) * D);
+  d.run([&](l0::CmdList& l) { c_gu(l); c_dn(l); });
+  const std::vector<uint16_t> vc = d.read<uint16_t>(yc, size_t(RT) * D);
+  const auto cmp = [&](const std::vector<uint16_t>& v, double& med, double& worst, double& rel) {
+    std::vector<double> cs;
+    double num = 0, den = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+      if (st.row_tok[r] == pf_moe_ref::kNone) continue;
+      double ab = 0, aa = 0, bb = 0;
+      for (uint32_t c = 0; c < D; ++c) {
+        const double p = common::bf16_to_f32(va[size_t(r) * D + c]), q = common::bf16_to_f32(v[size_t(r) * D + c]);
+        ab += p * q;
+        aa += p * p;
+        bb += q * q;
+        num += (p - q) * (p - q);
+      }
+      den += aa;
+      if (aa > 0 && bb > 0) cs.push_back(ab / std::sqrt(aa * bb));
+    }
+    std::sort(cs.begin(), cs.end());
+    med = cs.empty() ? 0 : cs[cs.size() / 2];
+    worst = cs.empty() ? 0 : cs.front();
+    rel = den > 0 ? std::sqrt(num / den) : 0;
+  };
+  double mb, wb, rb, mc, wc, rc;
+  cmp(vb, mb, wb, rb);
+  cmp(vc, mc, wc, rc);
+  std::printf("%s%s C %u (%u items, %s): B int8 gate||up, bf16 h: row cosine median %.6f worst %.6f relL2 %.4f; "
+              "C int8 h + int8 down: median %.6f worst %.6f relL2 %.4f; spill gu %u dn %u B\n",
+              qs.name, tp ? " tp card" : "", C, n_it, aix ? "_AIX" : "gather + _SHX", mb, wb, rb, mc, wc, rc,
+              gc.spill(), dc.spill());
+  CHECK(mc > 0.99);
+  time_pair(d, "gate||up: bf16 (A) against int8, bf16 h (B)", a_gu, b_gu);
+  time_pair(d, "gate||up: bf16 (A) against int8, int8 h (C)", a_gu, c_gu);
+  time_pair(d, "down: bf16 (A) against int8 (C)", a_dn, c_dn);
+  time_pair(d, "gate||up + down: A against C", [&](l0::CmdList& l) { a_gu(l); a_dn(l); },
+            [&](l0::CmdList& l) { c_gu(l); c_dn(l); });
+  std::printf("    pf_moe_i8_quant %8.1f us\n", d.time([&](l0::CmdList& l) { l.launch(quant.k, (C + 3) / 4); }));
+}
+
+// ---- --tp-aix ---------------------------------------------------------------------------------------------------
+// Qwen4-35B-A3B's tp card gate||up at C rows, random top-k routes: q4_pf_gather_routed + the _SHX binary against the
+// _AIX one (every row read from x through row_tok, all 512 columns a work-group) - every output word of the routed and
+// shared rows, and the time (interleaved pairs after a warm-up round). `tbl` the expert tier's table form, its rows in
+// VRAM here.
+void tp_aix(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C, bool tbl) {
+  sh.inter = qk::tp_inter(qs);
+  const uint32_t E = sh.experts, TK = sh.top_k, D = sh.hidden, I = sh.inter, NG = 2 * I, wgn = qk::kTpPfGuWgN;
+  std::mt19937 rng(C);
+  std::vector<uint32_t> ids(E), routes(size_t(C) * moe_ref::kWords, 0);
+  std::iota(ids.begin(), ids.end(), 0u);
+  for (uint32_t t = 0; t < C; ++t) {
+    std::shuffle(ids.begin(), ids.end(), rng);
+    for (uint32_t j = 0; j < TK; ++j) routes[size_t(t) * moe_ref::kWords + moe_ref::kIds + j] = ids[j];
+  }
+  const pf_moe_ref::Sorted st = pf_moe_ref::sort(routes.data(), C, sh);
+  const std::vector<uint32_t> it = pf_moe_ref::items(st, sh, C, kMi);
+  const uint32_t n_it = uint32_t(it.size() / 4), T = pf_moe_ref::tmax(sh, C), rows = st.rows_used();
   const l0::Mem items = d.up(it), row_tok = d.up(st.row_tok), hdr = d.up(st.hdr);
   const l0::Mem x = d.up(random_bf16(size_t(C) * D, -1.0f, 1.0f, 43));
   const l0::Mem wgu = d.up(random_blocks(sh.gate_up_words() * (E + 1), 4097));
@@ -655,59 +787,233 @@ void w4a8_vs_bf16(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C,
   for (uint32_t e = 0; e < E; ++e)
     row[e] = reinterpret_cast<uint64_t>(wgu.as<uint32_t>() + size_t(e) * sh.gate_up_words());
   const l0::Mem table = d.up(row);
+  const void* w = tbl ? table.ptr() : wgu.ptr();
   const void* w_sh = wgu.as<uint32_t>() + size_t(E) * sh.gate_up_words();
-  l0::Mem xq = d.filled(size_t(C) * (D + G * 4), 0u), xg = d.filled(size_t(T) * kTm * D * 2, 0u),
-          xg8 = d.filled(size_t(T) * kTm * (D + G * 4), 0u), h = d.filled(size_t(T) * kTm * sh.inter * 2, 0u);
-  void* xs = xq.as<uint8_t>() + size_t(C) * D;
-  void* xsg = xg8.as<uint8_t>() + size_t(T) * kTm * D;
-  const std::string wv = kernels::pf_moe_w4a8_variant(D, NG) + "_TBL";
-  K quant(d, wv, "pf_quant_g64", 16 * (G > 32 ? G / 2 : G)), gat8(d, wv, "pf_moe_gather_i8g", 64),
-      w4a8(d, wv, "pf_moe_w4a8", wgn), shx(d, gu, "pf_moe_q4gemm", wgn / 2), shx_all(d, gu, "pf_moe_q4gemm", wgn / 2),
-      gat(d, qk::pf_moe_variant(qs), "q4_pf_gather_routed", 64),
-      aix(d, qk::pf_moe_gu_aix_variant(true, qs), "pf_moe_q4gemm", qk::pf_moe_gu_aix_cols(qs) / 2);
+  l0::Mem xg = d.filled(size_t(T) * kTm * D * 2, 0u), ha = d.filled(size_t(T) * kTm * I * 2, 0u);
+  K gat(d, qk::pf_moe_variant(qs), "q4_pf_gather_routed", 64), shx(d, qk::tp_pf_moe_gu_variant(tbl, qs), "pf_moe_q4gemm", wgn / 2);
   const auto args = [](K& k, std::initializer_list<const void*> a) {
     uint32_t i = 0;
     for (const void* p : a) k.k.arg_ptr(i++, p);
   };
-  args(quant, {x.ptr(), xq.ptr(), xs});
-  quant.k.arg(3, C);
-  args(gat8, {xq.ptr(), xs, hdr.ptr(), row_tok.ptr(), xg8.ptr(), xsg});
-  args(w4a8, {items.ptr(), xg8.ptr(), xsg, table.ptr(), nullptr, h.ptr()});
-  args(shx, {items.ptr(), xg.ptr(), nullptr, w_sh, h.ptr(), x.ptr(), hdr.ptr(), d.sig()});
-  args(shx_all, {items.ptr(), xg.ptr(), table.ptr(), w_sh, h.ptr(), x.ptr(), hdr.ptr(), d.sig()});
   args(gat, {x.ptr(), hdr.ptr(), row_tok.ptr(), xg.ptr()});
-  args(aix, {items.ptr(), x.ptr(), table.ptr(), w_sh, h.ptr(), row_tok.ptr(), d.sig()});
-  shx.k.indirect_host();
-  shx_all.k.indirect_host();
-  w4a8.k.indirect_host();
-  aix.k.indirect_host();
-  const bool use_aix = !tp && qk::pf_moe_gu_aix(qs) && C >= kernels::pf_moe::kQ4AixMinRows;
-  const auto int8 = [&](l0::CmdList& l) {
-    l.launch(quant.k, C);
-    l.launch(gat8.k, T * kTm);
+  args(shx, {items.ptr(), xg.ptr(), w, w_sh, ha.ptr(), x.ptr(), hdr.ptr(), d.sig()});
+  if (tbl) shx.k.indirect_host();
+  const auto old = [&](l0::CmdList& l) {
+    l.launch(gat.k, T * kTm);
     l.launch(shx.k, NG / wgn, n_it);
-    l.launch(w4a8.k, NG / wgn, n_it);
   };
-  const auto bf16 = [&](l0::CmdList& l) {
-    if (use_aix) {
-      l.launch(aix.k, NG / qk::pf_moe_gu_aix_cols(qs), n_it);
-    } else {
-      l.launch(gat.k, T * kTm);
-      l.launch(shx_all.k, NG / wgn, n_it);
+  d.run(old);
+  const std::vector<uint16_t> a = d.read<uint16_t>(ha, size_t(rows) * I);
+  std::printf("%s tp card C %u (%u items): gather + _SHX against _AIX\n", qs.name, C, n_it);
+  const std::string v = qk::tp_pf_moe_gu_aix_variant(tbl, qs);
+  l0::Mem hb = d.filled(size_t(T) * kTm * I * 2, 0u);
+  K ix(d, v, "pf_moe_q4gemm", qk::tp_pf_moe_gu_aix_cols(qs) / 2);
+  args(ix, {items.ptr(), x.ptr(), w, w_sh, hb.ptr(), row_tok.ptr(), d.sig()});
+  if (tbl) ix.k.indirect_host();
+  const auto nw = [&](l0::CmdList& l) { l.launch(ix.k, NG / qk::tp_pf_moe_gu_aix_cols(qs), n_it); };
+  d.run(nw);
+  const std::vector<uint16_t> b = d.read<uint16_t>(hb, size_t(rows) * I);
+  size_t bad = 0;
+  for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
+  std::printf("   %s: %zu of %zu words differ from the gathered form; spill %u B\n", v.c_str(), bad, a.size(),
+              ix.spill());
+  CHECK_EQ(bad, size_t(0));
+  time_pair(d, v.c_str(), old, nw);
+}
+
+// --tp-combine: a tp card's down + q4_pf_moe_combine_tp against the down over the routed rows only (no W_sh) + the
+// shared expert's down with the combine as its epilogue (pf_moe_q4gemm _CMB) - every output word, then each launch
+// timed alone and the two pairs against each other.
+void tp_combine(Dev& d, moe_ref::Shape sh, const qk::Q4Shapes& qs, uint32_t C) {
+  sh.inter = qk::tp_inter(qs);
+  const uint32_t E = sh.experts, TK = sh.top_k, D = sh.hidden, I = sh.inter, wgn = kernels::pf_moe::kQ4WgN;
+  std::mt19937 rng(C + 7);
+  std::uniform_real_distribution<float> uw(0.0f, 0.3f);
+  std::vector<uint32_t> ids(E), routes(size_t(C) * qk::route::kWords, 0);
+  std::iota(ids.begin(), ids.end(), 0u);
+  for (uint32_t t = 0; t < C; ++t) {
+    uint32_t* r = routes.data() + size_t(t) * qk::route::kWords;
+    std::shuffle(ids.begin(), ids.end(), rng);
+    for (uint32_t j = 0; j < TK; ++j) {
+      r[qk::route::kIds + j] = ids[j];
+      const float w = common::bf16_to_f32(common::f32_to_bf16(uw(rng)));
+      std::memcpy(&r[qk::route::kWeights + j], &w, 4);
+    }
+    const float sg = common::bf16_to_f32(common::f32_to_bf16(uw(rng) * 3.0f));
+    std::memcpy(&r[qk::route::kSharedGate], &sg, 4);
+  }
+  const pf_moe_ref::Sorted st = pf_moe_ref::sort(routes.data(), C, sh);
+  const std::vector<uint32_t> it = pf_moe_ref::items(st, sh, C, kMi);
+  const uint32_t n_it = uint32_t(it.size() / 4), T = pf_moe_ref::tmax(sh, C), n_sh = (C + kMi - 1) / kMi;
+  const l0::Mem items = d.up(it), hdr = d.up(st.hdr), pair_row = d.up(st.pair_row), rt = d.up(routes);
+  const l0::Mem h = d.up(random_bf16(size_t(T) * kTm * I, -1.0f, 1.0f, 44));
+  const l0::Mem wdn = d.up(random_blocks(sh.down_words() * (E + 1), 4099));
+  const void* w_sh = wdn.as<uint32_t>() + size_t(E) * sh.down_words();
+  l0::Mem y = d.filled(size_t(T) * kTm * D * 2, 0u), oa = d.filled(size_t(C) * D * 2, 0u),
+          ob = d.filled(size_t(C) * D * 2, 0u);
+  K dn(d, qk::tp_pf_moe_dn_variant(false, qs), "pf_moe_q4gemm", wgn / 2),
+      dr(d, qk::tp_pf_moe_dn_variant(false, qs), "pf_moe_q4gemm", wgn / 2),
+      cb(d, qk::tp_pf_combine_variant(qs), "q4_pf_moe_combine_tp", 64),
+      cm(d, qk::tp_pf_moe_dn_variant(false, qs) + "_CMB", "pf_moe_q4gemm", wgn / 2);
+  const auto args = [](K& k, std::initializer_list<const void*> a) {
+    uint32_t i = 0;
+    for (const void* p : a) k.k.arg_ptr(i++, p);
+  };
+  args(dn, {items.ptr(), h.ptr(), wdn.ptr(), w_sh, y.ptr()});
+  args(dr, {items.ptr(), h.ptr(), wdn.ptr(), nullptr, y.ptr()});
+  args(cb, {rt.ptr(), hdr.ptr(), pair_row.ptr(), y.ptr(), oa.ptr()});
+  cb.k.arg(5, C);
+  args(cm, {items.ptr(), h.ptr(), wdn.ptr(), w_sh, ob.ptr(), hdr.ptr(), rt.ptr(), pair_row.ptr(), y.ptr()});
+  const auto l_dn = [&](l0::CmdList& l) { l.launch(dn.k, D / wgn, n_it); };
+  const auto l_dr = [&](l0::CmdList& l) { l.launch(dr.k, D / wgn, n_it); };
+  const auto l_cb = [&](l0::CmdList& l) { l.launch(cb.k, D / qk::kPfCombineCols, C); };
+  const auto l_cm = [&](l0::CmdList& l) { l.launch(cm.k, D / wgn, n_sh); };
+  const auto old = [&](l0::CmdList& l) {
+    l_dn(l);
+    l_cb(l);
+  };
+  const auto nw = [&](l0::CmdList& l) {
+    l_dr(l);
+    l_cm(l);
+  };
+  d.run(old);
+  d.run(nw);
+  const std::vector<uint16_t> a = d.read<uint16_t>(oa, size_t(C) * D), b = d.read<uint16_t>(ob, size_t(C) * D);
+  size_t bad = 0;
+  for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
+  std::printf("%s tp card C %u (%u items, %u shared): down + combine_tp against routed down + _CMB: %zu of %zu words "
+              "differ; _CMB spill %u B\n",
+              qs.name, C, n_it, n_sh, bad, a.size(), cm.spill());
+  CHECK_EQ(bad, size_t(0));
+  CHECK(std::any_of(a.begin(), a.end(), [](uint16_t v) { return v != 0; }));
+  for (int r = 0; r < 2; ++r) {   // the first round a warm-up
+    const double t_dn = d.time(l_dn), t_dr = d.time(l_dr), t_cb = d.time(l_cb), t_cm = d.time(l_cm);
+    if (r)
+      std::printf("  alone: down %.1f us, routed down %.1f, combine_tp %.1f, _CMB %.1f\n", t_dn, t_dr, t_cb, t_cm);
+  }
+  time_pair(d, "down + combine_tp -> routed down + _CMB", old, nw);
+}
+
+// The int8 prompt pass's GDN head ending in the rotation and quantisation (pf_gated_head_had) against the head's bf16
+// rows and pf_quant_had over them, as the GDN walk runs them: C rows in calls of w (each call's head, then one quant
+// over the C rows; or each call's pf_gated_head_had) at the card's v heads (one card, or a tp card's half), the qkv||z
+// partials as bf16 words (_PB) - every int8 word and scale. `timing`: the walk's launches old against new
+// (interleaved pairs after a warm-up round).
+void had_fold(Dev& d, const qk::Q4Shapes& sh, bool tp, uint32_t C, uint32_t w, bool timing) {
+  const uint32_t gk = tp ? sh.gdn_k_heads / 2 : sh.gdn_k_heads, gv = tp ? sh.gdn_v_heads / 2 : sh.gdn_v_heads;
+  const uint32_t kw = gv * 128, qkvz_n = (2 * gk + 2 * gv) * 128, nblk = kw / 1024;
+  const std::string hv = kernels::pf_gated_head_variant(gk, gv) + (sh.gate_silu ? "_OB" : "_SIG_OB") + "_PB";
+  const l0::Mem qkvz = d.up(random_bf16(size_t(C) * qkvz_n, -3.f, 3.f, 700)),
+                o = d.up(random_bf16(size_t(C) * kw, -2.f, 2.f, 701)), gw = d.up(random_bf16(128, 0.5f, 1.5f, 702)),
+                sgn = d.up(runtime::prefill::int8_signs(kw));
+  l0::Mem y = d.filled(size_t(C) * kw * 2, 0u), xa = d.filled(size_t(C) * kw, 0u), sa = d.filled(size_t(C) * 4, 0u),
+          xb = d.filled(size_t(C) * kw, 0u), sb = d.filled(size_t(C) * 4, 0u);
+  K head(d, hv, "pf_gated_head_sg", 128), quant(d, kernels::pf_quant_had_variant(kw), "pf_quant_had", 16 * nblk),
+      had(d, hv, "pf_gated_head_had", 16 * nblk);
+  const auto at = [](const l0::Mem& m, size_t off) { return static_cast<const uint8_t*>(m.ptr()) + off; };
+  quant.k.arg_ptr(0, y.ptr());
+  quant.k.arg_ptr(1, sgn.ptr());
+  quant.k.arg_ptr(2, xa.ptr());
+  quant.k.arg_ptr(3, sa.ptr());
+  quant.k.arg(4, kw);
+  const auto old = [&](l0::CmdList& l) {
+    for (uint32_t p = 0; p < C; p += w) {
+      const uint32_t n = std::min(w, C - p);
+      head.k.arg_ptr(0, at(qkvz, size_t(p) * qkvz_n * 2));
+      head.k.arg_ptr(1, at(o, size_t(p) * kw * 2));
+      head.k.arg_ptr(2, gw.ptr());
+      head.k.arg_ptr(3, at(y, size_t(p) * kw * 2));
+      head.k.arg(4, n);
+      l.launch(head.k, gv / 8, n);
+    }
+    l.launch(quant.k, C);
+  };
+  const auto nw = [&](l0::CmdList& l) {
+    for (uint32_t p = 0; p < C; p += w) {
+      const uint32_t n = std::min(w, C - p);
+      had.k.arg_ptr(0, at(qkvz, size_t(p) * qkvz_n * 2));
+      had.k.arg_ptr(1, at(o, size_t(p) * kw * 2));
+      had.k.arg_ptr(2, gw.ptr());
+      had.k.arg_ptr(3, sgn.ptr());
+      had.k.arg_ptr(4, at(xb, size_t(p) * kw));
+      had.k.arg_ptr(5, at(sb, size_t(p) * 4));
+      l.launch(had.k, 1, n);
     }
   };
-  const auto each = [&](const char* what, const std::function<void(l0::CmdList&)>& f) {
-    std::printf("    %-26s %8.1f us\n", what, d.time(f));
+  d.run(old);
+  d.run(nw);
+  const std::vector<uint8_t> a = d.read<uint8_t>(xa, size_t(C) * kw), b = d.read<uint8_t>(xb, size_t(C) * kw);
+  const std::vector<uint32_t> as = d.read<uint32_t>(sa, C), bs = d.read<uint32_t>(sb, C);
+  size_t bad = 0, bad_s = 0;
+  for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
+  for (uint32_t m = 0; m < C; ++m) bad_s += as[m] != bs[m];
+  std::printf("had %s %s C %u in %u-row calls (%s, K %u): %zu of %zu int8 words, %zu of %u scales differ; spill %u B\n",
+              sh.name, tp ? "tp card" : "one card", C, w, hv.c_str(), kw, bad, a.size(), bad_s, C, had.spill());
+  CHECK_EQ(bad, size_t(0));
+  CHECK_EQ(bad_s, size_t(0));
+  CHECK(std::any_of(as.begin(), as.end(), [](uint32_t v) { return v != 0; }));
+  CHECK_EQ(had.spill(), 0u);
+  if (timing)
+    time_pair(d, ("head + quant -> head_had " + std::string(sh.name) + (tp ? " tp " : " ") + std::to_string(C) + "/" +
+                  std::to_string(w)).c_str(), old, nw);
+}
+
+// The int8 prompt pass's attention gate ending in the rotation and quantisation (pf_attn_gate_had, over the int8
+// cache pf_attn_gate_kv8_had) against the gate's bf16 rows and pf_quant_had over them: every int8 word and scale of
+// C rows at the card's q heads (one card, or a tp card's half). `timing`: the two launches against the one.
+void gate_fold(Dev& d, const qk::Q4Shapes& sh, bool tp, bool kv8, uint32_t C, bool timing) {
+  const uint32_t qh = tp ? sh.q_heads / 2 : sh.q_heads, kvh = tp ? std::max(1u, sh.kv_heads / 2) : sh.kv_heads;
+  const uint32_t kw = qh * 256, qkv_n = (2 * qh + 2 * kvh) * 256, nblk = kw / 1024;
+  const std::string base = tp ? qk::tp_pf_gate_variant(sh) : qk::pf_gate_q4_variant(sh);
+  const std::string gv = kv8 ? qk::kv8_variant(base) : base;
+  std::vector<float> of(size_t(qh) * C * 256), pf(size_t(C) * qkv_n);
+  std::mt19937 rng(800);
+  std::uniform_real_distribution<float> u(-4.f, 4.f);
+  for (float& v : of) v = u(rng);
+  for (float& v : pf) v = u(rng);
+  const l0::Mem o = d.up(of), part = d.up(pf), sgn = d.up(runtime::prefill::int8_signs(kw));
+  l0::Mem y = d.filled(size_t(C) * kw * 2, 0u), xa = d.filled(size_t(C) * kw, 0u), sa = d.filled(size_t(C) * 4, 0u),
+          xb = d.filled(size_t(C) * kw, 0u), sb = d.filled(size_t(C) * 4, 0u);
+  K gate(d, gv, kv8 ? "pf_attn_gate_kv8" : "pf_attn_gate", 256),
+      quant(d, kernels::pf_quant_had_variant(kw), "pf_quant_had", 16 * nblk),
+      had(d, gv, kv8 ? "pf_attn_gate_kv8_had" : "pf_attn_gate_had", 16 * nblk);
+  gate.k.arg_ptr(0, o.ptr());
+  gate.k.arg_ptr(1, part.ptr());
+  gate.k.arg_ptr(2, y.ptr());
+  gate.k.arg(3, C * 256);
+  quant.k.arg_ptr(0, y.ptr());
+  quant.k.arg_ptr(1, sgn.ptr());
+  quant.k.arg_ptr(2, xa.ptr());
+  quant.k.arg_ptr(3, sa.ptr());
+  quant.k.arg(4, kw);
+  had.k.arg_ptr(0, o.ptr());
+  had.k.arg_ptr(1, part.ptr());
+  had.k.arg_ptr(2, sgn.ptr());
+  had.k.arg_ptr(3, xb.ptr());
+  had.k.arg_ptr(4, sb.ptr());
+  had.k.arg(5, C * 256);
+  const auto old = [&](l0::CmdList& l) {
+    l.launch(gate.k, qh, C);
+    l.launch(quant.k, C);
   };
-  std::printf("%s%s C %u (%u items): the int8 pass's gate||up against the bf16 pass's (%s)\n", qs.name,
-              tp ? " tp card" : "", C, n_it,
-              use_aix ? "_AIX" : "gather + _SHX");
-  time_pair(d, "gate||up: l0-int8 (old) against l0 (new)", int8, bf16);
-  each("pf_quant_g64", [&](l0::CmdList& l) { l.launch(quant.k, C); });
-  each("pf_moe_gather_i8g", [&](l0::CmdList& l) { l.launch(gat8.k, T * kTm); });
-  each("_SHX shared only", [&](l0::CmdList& l) { l.launch(shx.k, NG / wgn, n_it); });
-  each("pf_moe_w4a8 routed", [&](l0::CmdList& l) { l.launch(w4a8.k, NG / wgn, n_it); });
-  std::printf("    pf_moe_w4a8 spill %u B\n", w4a8.spill());
+  const auto nw = [&](l0::CmdList& l) { l.launch(had.k, 1, C); };
+  d.run(old);
+  d.run(nw);
+  const std::vector<uint8_t> a = d.read<uint8_t>(xa, size_t(C) * kw), b = d.read<uint8_t>(xb, size_t(C) * kw);
+  const std::vector<uint32_t> as = d.read<uint32_t>(sa, C), bs = d.read<uint32_t>(sb, C);
+  size_t bad = 0, bad_s = 0;
+  for (size_t i = 0; i < a.size(); ++i) bad += a[i] != b[i];
+  for (uint32_t m = 0; m < C; ++m) bad_s += as[m] != bs[m];
+  std::printf("gate %s %s%s C %u (%s, K %u): %zu of %zu int8 words, %zu of %u scales differ; spill %u B\n", sh.name,
+              tp ? "tp card" : "one card", kv8 ? " int8 KV" : "", C, gv.c_str(), kw, bad, a.size(), bad_s, C,
+              had.spill());
+  CHECK_EQ(bad, size_t(0));
+  CHECK_EQ(bad_s, size_t(0));
+  CHECK(std::any_of(as.begin(), as.end(), [](uint32_t v) { return v != 0; }));
+  CHECK_EQ(had.spill(), 0u);
+  if (timing)
+    time_pair(d, ("gate + quant -> gate_had " + std::string(sh.name) + (tp ? " tp" : "") + (kv8 ? " kv8 " : " ") +
+                  std::to_string(C)).c_str(), old, nw);
 }
 }  // namespace
 
@@ -726,12 +1032,45 @@ int main(int argc, char** argv) {
     std::printf("qwen4exp_pf_glue_test --q4m OK\n");
     return 0;
   }
-  if (argc > 1 && std::string(argv[1]) == "--q4m-w4a8") {
-    for (const bool tp : {false, true})
-      for (const uint32_t C : {4096u, 2048u, 1024u, 512u}) {
-        w4a8_vs_bf16(d, moe_ref::e256_shape(), qk::kQwen4Moe, C, tp);
-        w4a8_vs_bf16(d, {kE, kK, kD, qk::kInter, kRn}, qk::kFlashNext, C, tp);
+  if (argc > 1 && std::string(argv[1]) == "--tp-aix") {
+    for (const uint32_t C : {2048u, 4096u, 8192u})
+      for (const bool tbl : {false, true}) tp_aix(d, moe_ref::e256_shape(), qk::kQwen4Moe, C, tbl);
+    std::printf("qwen4exp_pf_glue_test --tp-aix OK\n");
+    return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--tp-combine") {
+    for (const uint32_t C : {8u, 37u, 124u, 256u, 512u, 1024u, 2048u, 4096u, 8192u}) {
+      tp_combine(d, moe_ref::e256_shape(), qk::kQwen4Moe, C);
+      tp_combine(d, {kE, kK, kD, qk::kInter, kRn}, qk::kFlashNext, C);
+    }
+    std::printf("qwen4exp_pf_glue_test --tp-combine OK\n");
+    return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--had") {
+    const bool t = argc > 2 && std::string(argv[2]) == "--time";
+    // the chunks the walks run (one card 4096; tp 2048 at a 4096-row prompt, 8192 past it) in their GDN calls
+    for (const qk::Q4Shapes* sh : {&qk::kQwen4Moe, &qk::kFlashNext})
+      for (const bool tp : {false, true}) {
+        const uint32_t v = tp ? sh->gdn_v_heads / 2 : sh->gdn_v_heads;
+        const uint32_t w = v == 48 ? 256 : v == 32 ? 512 : v == 16 ? 1024 : 8192;
+        for (const uint32_t C : tp ? std::vector<uint32_t>{2048u, 8192u} : std::vector<uint32_t>{4096u})
+          had_fold(d, *sh, tp, C, std::min(w, C), t);
       }
+    for (const qk::Q4Shapes* sh : {&qk::kQwen4Moe, &qk::kFlashNext})
+      for (const bool tp : {false, true})
+        for (const bool kv8 : {false, true})
+          for (const uint32_t C : tp ? std::vector<uint32_t>{2048u, 8192u} : std::vector<uint32_t>{4096u})
+            gate_fold(d, *sh, tp, kv8, C, t);
+    std::printf("qwen4exp_pf_glue_test --had OK\n");
+    return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--moe-i8") {
+    for (const bool tp : {false, true})
+      for (const uint32_t C : {512u, 1024u, 2048u, 4096u, 8192u}) {
+        moe_i8(d, moe_ref::e256_shape(), qk::kQwen4Moe, C, tp);
+        moe_i8(d, {kE, kK, kD, qk::kInter, kRn}, qk::kFlashNext, C, tp);
+      }
+    std::printf("qwen4exp_pf_glue_test --moe-i8 OK\n");
     return 0;
   }
   const std::vector<uint32_t> routes = route(d, timing);

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <simd>
 #include <stdexcept>
 #include <vector>
 
@@ -53,41 +54,49 @@ inline uint16_t silu_up(float gate, float up) {
   return common::f32_to_bf16(rf(g / (1.0f + exp_torch(-g))) * u);
 }
 
+using f8 = std::simd::vec<float, 8>;   // one ymm
+using i8 = std::simd::vec<int32_t, 8>;
+using u8 = std::simd::vec<uint32_t, 8>;
+
+// std::simd has no fma, and -ffp-contract=off keeps a * b + c two roundings: the intrinsic, on the same ymm.
+inline f8 fmadd(f8 a, f8 b, f8 c) { return _mm256_fmadd_ps(a, b, c); }
+
 // One n-tile's 16 columns over k-groups [0, ng) from `tile` (its group g0), R rows of fp32 x (row stride ld, at
 // k = 64 g0): res[r][lane]. Lanes 0..7 then 8..15, a ymm each. The first product of a word is a multiply where the
 // card adds it to 0: equal except for the sign of a zero, which the group sum (from +0) absorbs.
 template <int R>
 inline void tile_dot(const uint32_t* tile, uint32_t ng, const float* x, size_t ld, float* res) {
-  const __m256i m0f = _mm256_set1_epi32(0xF), eight = _mm256_set1_epi32(8);
   for (int h = 0; h < 2; ++h) {
-    __m256 acc[R];
-    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    f8 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = f8(0.0f);
     const uint32_t* t = tile;
     for (uint32_t g = 0; g < ng; ++g, t += kTile) {
-      const __m256 sc = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t + 128 + h * 4)));
-      __m256 gacc[R];
-      for (int r = 0; r < R; ++r) gacc[r] = _mm256_setzero_ps();
+      // the 8 f16 scales sit in the uint32 tile: vcvtph2ps reads them where a float16_t load would alias them
+      const f8 sc = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(t + 128 + h * 4)));
+      f8 gacc[R];
+      for (int r = 0; r < R; ++r) gacc[r] = f8(0.0f);
       for (int j = 0; j < 8; ++j) {
-        __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + j * 16 + h * 8));
-        __m256 c[8];
+        u8 w = std::simd::unchecked_load<u8>(t + j * 16 + h * 8, 8);
+        f8 c[8];
         for (int i = 0; i < 8; ++i) {
-          c[i] = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(w, m0f), eight));
-          w = _mm256_srli_epi32(w, 4);
+          c[i] = f8(i8(w & 0xFu) - 8);
+          w >>= 4;
         }
         for (int r = 0; r < R; ++r) {
           const float* xv = x + size_t(r) * ld + size_t(g) * 64 + j * 8;
-          __m256 a = _mm256_mul_ps(c[0], _mm256_broadcast_ss(xv));
-          for (int i = 1; i < 8; ++i) a = _mm256_fmadd_ps(c[i], _mm256_broadcast_ss(xv + i), a);
-          gacc[r] = _mm256_add_ps(gacc[r], a);
+          f8 a = c[0] * f8(xv[0]);
+          for (int i = 1; i < 8; ++i) a = fmadd(c[i], f8(xv[i]), a);
+          gacc[r] = gacc[r] + a;
         }
       }
-      for (int r = 0; r < R; ++r) acc[r] = _mm256_add_ps(acc[r], _mm256_mul_ps(gacc[r], sc));
+      for (int r = 0; r < R; ++r) acc[r] = acc[r] + gacc[r] * sc;
     }
-    for (int r = 0; r < R; ++r) _mm256_storeu_ps(res + r * 16 + h * 8, acc[r]);
+    for (int r = 0; r < R; ++r) std::simd::unchecked_store(acc[r], res + r * 16 + h * 8, 8);
   }
 }
 
 #define B70_AVX512 __attribute__((target("avx512f")))
+// Intrinsics, not std::simd: a vec takes its registers from -march, so 16 floats under this target attribute are two ymm.
 // The same, the 16 lanes in one zmm: each lane's operations in the same order, so the same bits. A code becomes its
 // float (c - 8) by a 16-entry table lookup (vpermps reads an index's low 4 bits: a shift, no mask, sub or convert).
 // VNNI / AVX512-BF16 dot products are not used: they take int8 or bf16-pair inputs and sum in another order.
@@ -222,9 +231,7 @@ void run_phase(void* p, unsigned, unsigned) {
 }  // namespace
 
 void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, uint32_t inter) {
-  for (uint32_t e = 0; e < count; ++e)
-    if (jobs[e].n < 1 || jobs[e].n > kMaxRows) throw std::invalid_argument("q4_experts: 1..8 rows");
-  if (inter != kQ4Inter && inter != kQ4TpInter) throw std::invalid_argument("q4_experts: inter 640 or 320");
+  for (uint32_t e = 0; e < count; ++e) contract_assert(jobs[e].n >= 1 && jobs[e].n <= kMaxRows);
   if (isa == Isa::Avx512 && !cpu_has_avx512()) throw std::runtime_error("q4_experts: this CPU has no AVX-512");
   if (count == 0) return;
   thread_local std::vector<uint16_t> h;
@@ -252,7 +259,6 @@ void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, uint32_t
 
 void q4_expert(const uint32_t* gu, const uint32_t* dn, const uint16_t* const* x, uint32_t n, float* const* out,
                Pool* pool, Isa isa, uint32_t inter) {
-  if (n < 1 || n > kMaxRows) throw std::invalid_argument("q4_expert: 1..8 rows");
   Q4Job j;
   j.gu = gu;
   j.dn = dn;

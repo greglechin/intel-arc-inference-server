@@ -7,7 +7,9 @@
 //   lone K k        request 0 alone, its own lists: the draft (draft_tap / draft), verify(k), the commit
 //   n x r rows      n requests as a row step: the drafts (draft_tap_rows, or the head's draft_rows), verify_rows, the
 //                   acceptance and the deferred commits
-// Printed per arm: the round's wall and each part, the ids a request keeps a round, t/s a request and in all.
+// Printed per arm: the round's wall and each part, the ids a request keeps a round, t/s a request and in all, and an
+// FNV-1a hash of every row's verdict and kept ids (the warm-up rounds' too); at the end each request's state
+// (save_state: its delta-net state after any pending rows, its conv ring) hashed - two builds' runs compare bitwise.
 // --profile N: after the first arm at 8, 16 and 32 rows its row list built again on both cards with per-launch events
 // (TpEngine::profile_rows), N replays: ms a step per kernel family on each card (a crossing's wait is in its launch;
 // events add a flush each: shares, not times). --launches also prints every profiled launch with its mean device time in
@@ -50,14 +52,23 @@ std::vector<uint32_t> read_ids(const char* path) {
 struct Parts {
   double wall = 0, draft = 0, verify = 0, commit = 0;
   uint64_t kept = 0;
+  uint64_t ids = 1469598103934665603ull;   // FNV-1a over every row's accepted count and kept ids
+  void hash(uint32_t v) {
+    for (int b = 0; b < 4; ++b) ids = (ids ^ ((v >> (8 * b)) & 0xFFu)) * 1099511628211ull;
+  }
 };
+uint64_t fnv(const uint8_t* p, size_t n) {
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
 void report(const std::string& name, const Parts& p, uint32_t rounds, uint32_t n) {
   const double r = rounds;
   std::printf("%-14s round %6.2f ms (draft %5.2f, verify %6.2f, commit %5.2f, rest %5.2f), ids a request a round "
-              "%.2f, %6.1f t/s a request, %6.1f t/s in all\n",
+              "%.2f, %6.1f t/s a request, %6.1f t/s in all, ids %016llx\n",
               name.c_str(), p.wall / r, p.draft / r, p.verify / r, p.commit / r,
               (p.wall - p.draft - p.verify - p.commit) / r, p.kept / r / n, p.kept / r / n * 1e3 / (p.wall / r),
-              p.kept * 1e3 / p.wall);
+              p.kept * 1e3 / p.wall, static_cast<unsigned long long>(p.ids));
 }
 
 void lone(TpEngine& e, bool dflash, uint32_t k, uint32_t rounds) {
@@ -80,6 +91,8 @@ void lone(TpEngine& e, bool dflash, uint32_t k, uint32_t rounds) {
     if (dflash) d.assign(e.slot_control(0)->cur_token + 1, e.slot_control(0)->cur_token + 1 + kk);   // the merged drafts
     uint32_t j = 0;
     while (j < kk && d[j] == e.verify_ids()[j]) ++j;
+    p.hash(j);
+    for (uint32_t i = 0; i <= j; ++i) p.hash(e.verify_ids()[i]);
     const auto t2 = Clock::now();
     e.commit(j, e.verify_ids()[j], /*defer_projection=*/true);
     const double tc = ms_since(t2);
@@ -145,6 +158,8 @@ void rows(TpEngine& e, bool dflash, uint32_t n, uint32_t k, uint32_t rounds) {
     for (uint32_t s = 0; s < n; ++s) {
       uint32_t j = 0;
       while (j < k && d[s][j] == out[r0 + j]) ++j;
+      p.hash(j);
+      for (uint32_t i = 0; i <= j; ++i) p.hash(out[r0 + i]);
       e.select(s);
       e.commit(j, out[r0 + j], /*defer_projection=*/true);
       ids += j + 1;
@@ -236,6 +251,12 @@ int run(int argc, char** argv) {
     rows(e, false, 8, 2, rounds);
     rows(e, false, 8, 3, rounds);
     lone(e, false, 3, rounds);
+  }
+  std::vector<uint8_t> state(e.state_bytes());
+  for (uint32_t s = 0; s < seqs; ++s) {
+    e.select(s);
+    e.save_state(state.data());
+    std::printf("request %u state %016llx\n", s, static_cast<unsigned long long>(fnv(state.data(), state.size())));
   }
   if (g_prof) {
     std::sort(g_widths.begin(), g_widths.end());

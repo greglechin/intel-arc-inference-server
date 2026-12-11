@@ -51,7 +51,7 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
       uint32_t fp4 = 0;
       for (uint32_t l = 0; l < D::layers; ++l) fp4 += d.expert_format[l] == common::ExpertFpFormat::Nvfp4;
       out.weights.prompt_experts = size_t(fp4) * D::experts * s4_expert_bytes(tp);
-      out.prefill.int8_sorted_scales = out.prefill.expert_rows / sizeof(uint32_t) * sizeof(float);
+      out.prefill.int8_scales = rows * (D::hidden / 64) * sizeof(float);   // ink_quant_rot_g64's a 64-k group
     }
   }
   auto& p = out.persistent;
@@ -85,7 +85,6 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
   s.logits = m * D::head_rows * 4;
   s.argmax_parts = m * ((D::head_rows + 1023) / 1024) * 2 * sizeof(uint32_t);
   s.step_io = sizeof(StepIo);
-  s.glue_parts = m * 3 * (2 * kGlueBank + 2) * kGlueLanes * sizeof(float);   // up to 3 streams a row
   if (draft) s.draft_taps = m * d.draft.taps.size() * D::hidden * 2;
   s.head_candidates = kCandidateParts + kCandidateIds + kCandidateWeights + kCandidateScales + kCandidateScores;
   if (tp.on()) {
@@ -131,10 +130,11 @@ Sizes sizes(const D& d, const L& layout, uint32_t max_len, bool draft, uint32_t 
     x.markov = (m * 3 + 3) * D::markov_rank * 4;
     x.draft_logits = (m + 2) * D::head_rows * 4;
   }
-  if (tp.on() && prefill_rows) {   // two images of the state buffers (Engine::shadow_image)
+  if (prefill_rows) {   // tp: two images of the state buffers (Engine::shadow_image); one card: one of a snapshot's state
     const auto& x = out.draft;
-    out.shadow.snapshot_shadow = 2 * (p.ring_k + p.ring_v + p.conv_k + p.conv_v + p.conv_attn + p.conv_mlp +
-                                      x.draft_ring_k + x.draft_ring_v + x.draft_tap);
+    const size_t rings = tp.on() ? p.ring_k + p.ring_v : 2 * size_t(d.window_visits) * (D::window - 1) * kv_row;
+    out.shadow.snapshot_shadow = (tp.on() ? 2 : 1) * (rings + p.conv_k + p.conv_v + p.conv_attn + p.conv_mlp +
+                                                      x.draft_ring_k + x.draft_ring_v + x.draft_tap);
   }
   if (prefill_rows && tp.on()) out.prefill_b = out.prefill;
   return out;
@@ -172,7 +172,7 @@ Sizes pool_sizes(const D& d, const L& layout, const PoolShape& pool, bool draft,
                                   &ScratchSizes::full_taps, &ScratchSizes::attention_parts, &ScratchSizes::attn_output,
                                   &ScratchSizes::routes, &ScratchSizes::expert_union, &ScratchSizes::expert_hidden,
                                   &ScratchSizes::expert_output, &ScratchSizes::pending_conv, &ScratchSizes::logits,
-                                  &ScratchSizes::argmax_parts, &ScratchSizes::draft_taps, &ScratchSizes::glue_parts})
+                                  &ScratchSizes::argmax_parts, &ScratchSizes::draft_taps})
     sc.*f = sc.*f / kRows * kStepRows;
   if (tp.on()) {   // the 16-row step's part, and its crossings' own landing and counters
     const runtime::tp::Layout wide{D::hidden, 1, kTpFoldG, kStepRows};

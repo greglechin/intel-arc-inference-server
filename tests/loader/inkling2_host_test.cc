@@ -93,6 +93,17 @@ int main(int argc, char** argv) {
   } catch (const std::runtime_error& err) {
     CHECK(std::string(err.what()).find("is_varloop") != std::string::npos);
   }
+  // One width off the descriptor: refused naming the key and both values.
+  auto narrow = cfg.obj();
+  auto narrow_text = narrow.at("text_config").obj();
+  narrow_text["num_hidden_layers"] = common::json::Value::make_num(23);
+  narrow["text_config"] = common::json::Value::make_obj(std::move(narrow_text));
+  try {
+    (void)model::inkling2_desc_from_config(common::json::Value::make_obj(std::move(narrow)), quant);
+    CHECK(false);
+  } catch (const std::runtime_error& err) {
+    CHECK(std::string(err.what()).find("'num_hidden_layers' is 23, the descriptor says 24") != std::string::npos);
+  }
   std::printf("Inkling headers: %zu tensors, %zu packed weight bytes, %u / %u positions with / without drafter\n",
               checkpoint.tensor_count(), weights.total(true), fit, plain);
 }

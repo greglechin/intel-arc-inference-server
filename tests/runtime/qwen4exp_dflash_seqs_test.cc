@@ -9,8 +9,9 @@
 // Qwen4-35B-A3B's drafter: a list a card over row cards of their own) also runs b70-serve's step of several requests (Qwen4ExpEngine / Qwen4ExpTpEngine::build_rows): both requests' blocks in one batched draft
 // (draft_tap_rows), one verify over their rows (verify_rows), each commit, at K 3 (4 rows each, their 8-row list) and at two requests'
 // deepest K 7 (8 rows each); each request's ids are its ids alone at that K (the drafts may differ: the batched
-// draft's attention sums in another order). On tp at K 3 alone verifies on the narrow form and the row list on the wide
-// one, so there the ids are reported up to where they part. With seqs:N (N > 2, two cards up to 8: past 4 the drafter's
+// draft's attention sums in another order), and its state saved after the row steps (the flush of its pending rows)
+// its state alone. On tp at K 3 alone verifies on the narrow form and the row list on the wide one, so there the ids
+// are reported up to where they part and the state is not compared. With seqs:N (N > 2, two cards up to 8: past 4 the drafter's
 // lists and the row lists two groups of requests) a step of all N requests, each its own prompt, at K 3 against each
 // alone the same way; then three of them with the middle one at the deepest K (8 rows, the other two 4) against each
 // alone at its K.
@@ -313,10 +314,13 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
       }
       for (const uint32_t k : {3u, e.rows_max_k(2)}) {
         Run alone_k[2], rows[2];
+        std::vector<uint8_t> alone_state[2];
         for (uint32_t r = 0; r < 2; ++r) {
           e.select(r);
           start(r);
           rounds(e, alone_k[r], k);
+          alone_state[r].resize(e.state_bytes());
+          e.save_state(alone_state[r].data());
           e.reset();
         }
         for (uint32_t r = 0; r < 2; ++r) {
@@ -325,6 +329,20 @@ int run(E& e, runtime::dflash::DFlashDrafter& d, const model::DFlashDesc& dd, lo
           rows[r].ids.push_back(e.pending());
         }
         for (uint32_t i = 0; i < kRounds; ++i) rows_round(e, rows, {k, k});
+        // each request's state after the row steps (the flush replays its pending rows) against its state alone, where
+        // the ids are bitwise (compare's forms)
+        if (!(std::is_same_v<E, rq::Qwen4ExpTpEngine> && k <= rq::kMaxDraft))
+          for (uint32_t r = 0; r < 2; ++r) {
+            e.select(r);
+            e.save_state(state.data());
+            const bool same = state == alone_state[r];
+            std::printf("dflash seqs: request %u's state after the row lists' step at K %u: %s\n", r, k,
+                        same ? "bitwise its state alone" : "DIFFERS from its state alone");
+            if (!same) {
+              std::fprintf(stderr, "dflash seqs: request %u's state after the row lists' step at K %u differs\n", r, k);
+              ++bad;
+            }
+          }
         reset_both();
         e.select(0);
         bad += compare<E>(rows, alone_k, 2, k);

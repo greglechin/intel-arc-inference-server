@@ -167,6 +167,13 @@ constexpr uint32_t kPfHcDownLd = 512;   // kernels::qwen4exp::kPfHcDownLd; the i
 
 // phase 2: conv + l2norm in one launch; A / solve / W-U / A2 in one (pf_gdn_intra)
 size_t gdn_chunk_q4_launches() { return kGdnChunkLaunches - 1 - 3; }
+uint32_t gdn_call_rows(uint32_t v_heads) {
+  return v_heads == 48 ? 256 : v_heads == 32 ? 512 : v_heads == 16 ? 1024 : kPfCMax;
+}
+size_t gdn_rows_launches(uint32_t v_heads, uint32_t C) {
+  const uint32_t w = gdn_call_rows(v_heads);
+  return gdn_chunk_q4_launches() * ((C + w - 1) / w);
+}
 
 GdnScratchSizes gdn_scratch_sizes(uint32_t C) {
   // Qwen3.8's GDN shape (the family's): 16 k / 48 v heads x 128, 10240 conv channels.
@@ -264,12 +271,11 @@ PfDevDeviceSizes pf_dev_sizes(const model::Qwen4ExpDesc& d, uint32_t rows, bool 
 }
 
 bool pf_moe_aix(const model::Qwen4ExpDesc& d, uint32_t C) {
-  return C >= kernels::pf_moe::kQ4AixMinRows &&
+  return C >= kernels::pf_moe::kQ4AixMinRows && !kernels::qwen4exp::pf_moe_i8(d) &&
          ((d.experts == 256 && d.hidden == 2048 && d.moe_inter == 512) ||
-          (d.experts == 512 && d.hidden == 2560 && d.moe_inter == 640));
+          (d.experts == 512 && d.hidden == 2560 && d.moe_inter == 640) ||
+          (d.experts == 256 && d.hidden == 2048 && d.moe_inter == 256));
 }
-
-bool tp_pf_moe_w4a8(const model::Qwen4ExpDesc& card, uint32_t C) { return card.pf_int8 && !card.dense() && C <= kPfC; }
 
 bool pf_select_deep(uint32_t pos, uint32_t C) {
   return C <= kernels::qwen4exp::kPfSelDeepRows && (pos + C) / kernels::qwen4exp::kBlock >= kernels::qwen4exp::kSelDeep;
@@ -282,7 +288,7 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   if (C == 0 || C > kPfCMax) throw std::invalid_argument("qwen4exp::prefill_device_launches: C = " + std::to_string(C));
   const uint32_t dense = pf_dense_rows(pos, C), sparse = C - dense;
   const auto lin = [&](uint32_t N) { return size_t(2) * pf_slabs(N); };   // a slab kernel + pf_gemm per slab
-  // the four int4 dense linears: under l0-int8 one quantiser more (requant + pf_gemm_i8 a slab)
+  // the int4 dense linears in (qkv||z, q||gate||k||v): under l0-int8 one quantiser more (requant + pf_gemm_i8 a slab)
   const auto dense_lin = [&](uint32_t N) { return lin(N) + (d.pf_int8 ? 1 : 0); };
   // combine, the down slabs + pf_gemm, q4_hc_up_act, the up linear's hi||lo slabs + pf_gemm, q4_hc_up_fin (past
   // kPfSmallMaxRows rows one slab and the fin in the GEMM's epilogue)
@@ -291,11 +297,15 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   // launches, one fused GEMM a projection; the router and a||b are a slab re-lay + pf_gemm each (one
   // launch more than the GEMV)
   // A dense model: gate||up's slabs (pf_gemm with the SiLU epilogue) and down's (the int8 pass is not built for it).
-  const size_t moe = d.dense() ? lin(2 * d.dense_inter) + lin(d.hidden) : 10 - (pf_moe_aix(d, C) ? 1 : 0);
+  // (one card's int8 experts: the shared expert's bf16 down beside the int8 one)
+  const size_t moe = d.dense() ? lin(2 * d.dense_inter) + lin(d.hidden)
+                               : 10 - (pf_moe_aix(d, C) ? 1 : 0) + (kernels::qwen4exp::pf_moe_i8_shared_bf16(d) ? 1 : 0);
+  // out_proj without a quantiser: under l0-int8 the GDN head writes its int8 rows (pf_gated_head_had)
   const size_t gdn =
-      2 * hc + dense_lin(d.qkvz_n()) + 2 + gdn_chunk_q4_launches() + dense_lin(d.linear(model::Q4LinearId::GdnOut).shape.N) + moe;
+      2 * hc + dense_lin(d.qkvz_n()) + 2 + gdn_rows_launches(d.gdn_v_heads, C) + lin(d.linear(model::Q4LinearId::GdnOut).shape.N) + moe;
+  // o_proj likewise: under l0-int8 the gate writes its int8 rows (pf_attn_gate_had)
   size_t qsa =
-      2 * hc + dense_lin(d.qkvg_n()) + lin(d.idx_n()) + 3 + 1 + dense_lin(d.linear(model::Q4LinearId::QsaO).shape.N) + moe;
+      2 * hc + dense_lin(d.qkvg_n()) + lin(d.idx_n()) + 3 + 1 + lin(d.linear(model::Q4LinearId::QsaO).shape.N) + moe;
   if (sparse > 0 && !injected) qsa += pf_select_deep(pos, C) ? 3 : 2;   // q4_qsa_score, the select's one or two
   if (dense > 0) qsa += 1;                        // pf_flash_attn
   if (sparse > 0) qsa += 1;                       // q4_pf_sparse_attn
@@ -864,7 +874,10 @@ TpPfDevSizes tp_pf_dev_sizes(const model::Qwen4ExpDesc& one, uint32_t rows, bool
   s.H1 = size_t(kTpPfChunks - 1) * rows * one.hc_n() * 2;
   s.inj1 = size_t(kTpPfChunks - 1) * rows * one.hc * 4;
   s.lists1 = size_t(kTpPfChunks - 1) * rows * kListRow * 4;
+  s.packed = size_t(kTpPfChunks) * tp_packed_rows(rows) * kListPacked * 4;
   s.x1 = size_t(kTpPfChunks - 1) * rows * one.hidden * 2;
+  s.route_rows = size_t(kTpPfChunks) * rows * kRouteWords * 4;   // each chunk's landing route rows (Q4TpPrefill::routes)
+  s.ple_ring = size_t(kTpPfChunks) * kPleRing * one.hc_n() * 2;   // each chunk's landing PLE conv ring (Q4TpPrefill::ple_ring)
   if (head) {   // the head's pass on its card
     s.mtp_R = mtp_prefill_R_bytes(one, rows);
     s.mtp_part = size_t(rows) * pf_ld(one.qkvg_n()) * 4;
@@ -922,17 +935,16 @@ std::vector<DevicePlan> tp_plan(const model::Qwen4ExpDesc& one, const model::Q4P
       // whole, card 1 beside the drafter the drafter and the whole int8 head it reads.
       const bool head = mtp && p.holds_mtp(r);
       if (dflash) {   // split: the layers, ring and buffers on card 0; the rerank's head, the selector and the
-                      // prompt tap staging on card 1 (dflash::DFlashDrafter::attach_split, the tp prefill's taps)
+                      // prompt tap staging on card 1 (dflash::DFlashDrafter::attach_split, the tp prefill's taps);
+                      // card 0 a window's staging too (its own rows under the gated residuals' row split)
         // (beside several requests the staging holds a prompt call's runs: df_staging_rows, kTpPfChunks passes)
         const uint32_t taps = uint32_t(dflash->taps.size()), w = dflash->max_window();
         const size_t head = tp_drafter_split_head_bytes(*dflash, one.hidden, one.vocab, max_len, df_format),
-                     staging = df_staging_bytes(one.hidden, taps, w),
                      staged = df_staging_bytes(one.hidden, taps, df_staging_rows(w, one.seqs, kTpPfChunks * pf_rows));
         // several requests: their sessions beside the layers on card 0 (the head side's rows are every session's)
         const size_t more = dflash_seqs_bytes(*dflash, one.hidden, one.vocab, max_len, df_format, one.seqs);
         dp.dflash = true;
-        dp.drafter = r == 0 ? dflash_plan_bytes(*dflash, one.hidden, one.vocab, max_len, df_format) - head - staging +
-                                  more
+        dp.drafter = r == 0 ? dflash_plan_bytes(*dflash, one.hidden, one.vocab, max_len, df_format) - head + more
                             : tp_drafter_head_bytes(one) + head + staged +
                                   tp_drafter_halves_bytes(*dflash, one.hidden, one.vocab, max_len, df_format);
       }

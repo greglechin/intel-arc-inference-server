@@ -1,4 +1,4 @@
-// q4_pf_attn.cl's sparse flash (q4_pf_sparse_attn_Q<q>KV<kv>, its _KV8 and _KV8_I8SQ builds) at every head form whose
+// q4_pf_attn.cl's sparse flash (q4_pf_sparse_attn_Q<q>KV<kv>, its _KV8, _KV8_I8SQ and _KV8_I8S builds) at every head form whose
 // binaries are built (Flash-Next's 24 / 2, a shape set's, a tensor-parallel card's) - synthetic inputs, no
 // checkpoint; exits 77 (SKIP) without a GPU. Rows at positions 2051 and 30000, each over its own q4ref::qsa_select list:
 //   R   the bf16 build against the walk in fp64 (s = q.k / 16, softmax, P V), cosine >= 0.99999 per row and head;
@@ -123,14 +123,18 @@ void run(Dev& dv, l0::Kernel& k, std::array<uint32_t, 3> g) {
 bool exists(const std::string& p) { return std::ifstream(p).good(); }
 
 struct Form { std::string tag; uint32_t qh, kvh; };
-// the builds: bf16 cache, int8 cache (bf16 scores), int8 cache with int8 scores on the bf16 q (the same arguments)
-const char* const kKinds[] = {"", "_KV8", "_KV8_I8SQ"};
+// the builds: bf16 cache, int8 cache (bf16 scores), int8 cache with int8 scores on the bf16 q (the same arguments),
+// int8 scores on the writer's int8 q (its q scales one more argument, after Ks / Vs)
+const char* const kKinds[] = {"", "_KV8", "_KV8_I8SQ", "_KV8_I8S"};
+bool is_i8s(const char* kind) { return std::strcmp(kind, "_KV8_I8S") == 0; }
 
 // One case: rows [0, C) at positions pos .. pos + C - 1 (all sparse), the cache's rows [0, depth) at kv heads kvh,
 // in whole pages.
 struct Case {
   uint32_t qh, kvh, pos, C, depth, cache_rows;
   std::vector<uint16_t> qb;    // bf16 q [C][qh][256]
+  std::vector<int8_t> q8;      // its int8 rows and fp32 scales [C][qh] (kv8.cl's writer under KV8_I8S: s = amax / 127)
+  std::vector<float> qs;
   std::vector<uint16_t> kb, vb;  // bf16 cache [cache_rows][kvh][256]
   std::vector<int8_t> k8, v8;  // its int8 rows (kv8::encode) and fp16 scales
   std::vector<uint16_t> ks, vs;
@@ -142,6 +146,15 @@ struct Case {
     const std::vector<float> qf = rnd(size_t(C) * qh * HD, -2.f, 2.f, seed);
     qb.resize(qf.size());
     for (size_t i = 0; i < qf.size(); ++i) qb[i] = common::f32_to_bf16(qf[i]);
+    q8.assign(qb.size(), 0);
+    qs.assign(size_t(C) * qh, 0.f);
+    for (size_t r = 0; r < qs.size(); ++r) {
+      float am = 0.f;
+      for (uint32_t i = 0; i < HD; ++i) am = std::max(am, std::fabs(common::bf16_to_f32(qb[r * HD + i])));
+      qs[r] = am / 127.f;
+      for (uint32_t i = 0; i < HD; ++i)
+        q8[r * HD + i] = qs[r] == 0.f ? 0 : int8_t(std::clamp(std::rint(common::bf16_to_f32(qb[r * HD + i]) / qs[r]), -127.f, 127.f));
+    }
     kb.assign(size_t(cache_rows) * kvh * HD, 0);
     vb = kb;
     k8.assign(kb.size(), 0);
@@ -182,11 +195,19 @@ struct Case {
 
 // The device buffers of one case for one build kind.
 struct Bufs {
-  l0::Mem q, k, v, ks, vs, lists, o;
-  Bufs(Dev& dv, const Case& c, bool kv8)
-      : q(dv.up(c.qb)), k(kv8 ? dv.up(c.k8) : dv.up(c.kb)), v(kv8 ? dv.up(c.v8) : dv.up(c.vb)), ks(dv.up(c.ks)),
-        vs(dv.up(c.vs)), lists(dv.up(c.lists)), o(dv.zeros(size_t(c.qh) * c.C * HD * 4)) {}
+  l0::Mem q, k, v, ks, vs, qs, lists, o;
+  bool kv8, i8s;
+  Bufs(Dev& dv, const Case& c, bool kv8_, bool i8s_)
+      : q(i8s_ ? dv.up(c.q8) : dv.up(c.qb)), k(kv8_ ? dv.up(c.k8) : dv.up(c.kb)), v(kv8_ ? dv.up(c.v8) : dv.up(c.vb)),
+        ks(dv.up(c.ks)), vs(dv.up(c.vs)), qs(dv.up(c.qs)), lists(dv.up(c.lists)),
+        o(dv.zeros(size_t(c.qh) * c.C * HD * 4)), kv8(kv8_), i8s(i8s_) {}
   std::vector<const l0::Mem*> ptrs() const { return {&q, &k, &v, &lists, &o}; }
+  // the arguments after rows: [Ks, Vs[, QS]]
+  std::vector<const l0::Mem*> tail() const {
+    if (!kv8) return {};
+    if (i8s) return {&ks, &vs, &qs};
+    return {&ks, &vs};
+  }
 };
 
 // O of row m, head h in fp64 over the row's list (bf16 cache)
@@ -228,7 +249,7 @@ void correctness(Dev& dv, const Form& f, const std::string& against) {
   for (const char* kind : kKinds) {
     const std::string v = "q4_pf_sparse_attn_" + f.tag + kind;
     if (!exists(kernels::path(v))) continue;
-    const bool kv8 = kind[0] != '\0', paged = exists(kernels::path(kernels::kv_paged(v)));
+    const bool kv8 = kind[0] != '\0', i8s = is_i8s(kind), paged = exists(kernels::path(kernels::kv_paged(v)));
     const bool other = !against.empty() && exists(against + "/" + v + ".bin");
     double worst = 1.0;
     size_t pdiff = 0, adiff = 0, words = 0;
@@ -236,9 +257,8 @@ void correctness(Dev& dv, const Form& f, const std::string& against) {
       const Case c(f.qh, f.kvh, pos, C, seed);
       const size_t on = size_t(f.qh) * C * HD;
       words += on;
-      Bufs b(dv, c, kv8);
-      const std::vector<const l0::Mem*> sc = kv8 ? std::vector<const l0::Mem*>{&b.ks, &b.vs}
-                                                 : std::vector<const l0::Mem*>{};
+      Bufs b(dv, c, kv8, i8s);
+      const std::vector<const l0::Mem*> sc = b.tail();
       const std::array<uint32_t, 3> g{C, f.kvh, 1};
       l0::Module mm(dv.ctx, kernels::path(v));
       l0::Kernel k = bound(mm, wg, b.ptrs(), C, sc);
@@ -268,10 +288,9 @@ void correctness(Dev& dv, const Form& f, const std::string& against) {
           std::copy_n(c.ks.begin() + p * pr, pr, pc.ks.begin() + table[p] * pr);
           std::copy_n(c.vs.begin() + p * pr, pr, pc.vs.begin() + table[p] * pr);
         }
-        Bufs pb(dv, pc, kv8);
+        Bufs pb(dv, pc, kv8, i8s);
         l0::Mem tm = dv.up(table);
-        std::vector<const l0::Mem*> pt = kv8 ? std::vector<const l0::Mem*>{&pb.ks, &pb.vs}
-                                             : std::vector<const l0::Mem*>{};
+        std::vector<const l0::Mem*> pt = pb.tail();
         pt.push_back(&tm);
         l0::Module mp(dv.ctx, kernels::path(kernels::kv_paged(v)));
         l0::Kernel kp = bound(mp, wg, pb.ptrs(), C, pt);
@@ -348,9 +367,8 @@ void bench(Dev& dv, const Form& f, const std::string& against, const Captured* c
       const std::string v = "q4_pf_sparse_attn_" + f.tag + kind;
       if (!exists(kernels::path(v))) continue;
       const bool kv8 = kind[0] != '\0', other = !against.empty() && exists(against + "/" + v + ".bin");
-      Bufs b(dv, c, kv8);
-      const std::vector<const l0::Mem*> sc = kv8 ? std::vector<const l0::Mem*>{&b.ks, &b.vs}
-                                                 : std::vector<const l0::Mem*>{};
+      Bufs b(dv, c, kv8, is_i8s(kind));
+      const std::vector<const l0::Mem*> sc = b.tail();
       l0::Module mm(dv.ctx, kernels::path(v));
       l0::Kernel k = bound(mm, wg, b.ptrs(), C, sc);
       const char* sel = cap ? "captured selections" : own ? "own selection a row" : "one selection";

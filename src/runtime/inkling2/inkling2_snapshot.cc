@@ -147,6 +147,14 @@ void Engine::record_visit_shadow(l0::CmdList& list, uint32_t visit, uint32_t sha
   copy(SnapTensor::ConvMlp, visit * hidden, hidden);
 }
 
+void Engine::record_state_shadow(l0::CmdList& list, uint32_t pos) {
+  auto* to = static_cast<std::byte*>(buffers_.shadow.snapshot_shadow->ptr());
+  for (const SnapRun& r : state_runs(pos)) {   // the host's layout: save_state copies the image in one order
+    if (!r.zero) list.copy(to, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
+    to += r.bytes;
+  }
+}
+
 size_t Engine::state_bytes() const {
   size_t n = 0;
   for (const SnapRun& r : state_runs(0)) n += r.bytes;
@@ -166,10 +174,14 @@ void Engine::save_state(void* host) {
   // 36 -> 23 ms at 32k).
   auto list = l0::CmdList::immediate_copy(ctx_);
   auto* h = static_cast<std::byte*>(host);
+  // inside a mid-prompt hook: the block end's image (record_state_shadow), in the host's layout
+  const std::byte* image = shadow_ ? static_cast<const std::byte*>(buffers_.shadow.snapshot_shadow->ptr()) : nullptr;
   for (const SnapRun& r : state_runs(committed_)) {
+    const std::byte* from = image ? image : static_cast<const std::byte*>(r.mem->ptr()) + r.offset;
     if (r.zero) std::memset(h, 0, r.bytes);   // positions before 0: never read
-    else list.copy(h, static_cast<const std::byte*>(r.mem->ptr()) + r.offset, r.bytes);
+    else list.copy(h, from, r.bytes);
     h += r.bytes;
+    if (image) image += r.bytes;
   }
   list.host_synchronize();
 }

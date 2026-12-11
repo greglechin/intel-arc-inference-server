@@ -36,7 +36,7 @@ void require(bool ok, const std::string& what) {
 void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunkBuffers& b, uint32_t pos, uint32_t C) {
   require(C > 0 && C <= kq::kPfCMax,
           "C = " + std::to_string(C) + " is outside (0, " + std::to_string(kq::kPfCMax) + "]");
-  require(b.qkvz && b.ab && b.state && b.ring && b.small && b.y && b.xb && b.seed && b.g && b.beta && b.A && b.A2 && b.w &&
+  require(b.qkvz && b.ab && b.state && b.ring && b.small && (b.y || (b.had_sgn && b.xq && b.xs)) && b.xb && b.seed && b.g && b.beta && b.A && b.A2 && b.w &&
               b.u && b.o,
           "a buffer is missing");
   const char* const scan_entry = prefill::gdn_scan_entry_name();   // gdn.cc's (gdn.h)
@@ -85,8 +85,13 @@ void gdn_chunk_q4(prefill::Context& cx, prefill::KernelCache& kc, const GdnChunk
   // 10 - the gated head with the model's gate (sigmoid: pf_gated_head _SIG_OB, bitwise _SIG; silu: _OB), one sub-group
   //      a (position, head), 8 heads a work-group, on the bf16 o: the mixer's last launch, y post-gate.
   const std::string head = kernels::pf_gated_head_variant(kKHeads, kVHeads) + (b.gate_silu ? "_OB" : "_SIG_OB") + pb;
-  cx.launch(kc(head, "pf_gated_head_sg"), kVHeads / 8, C, 1,
-            {PtrArg(b.qkvz), PtrArg(b.o), PtrArg(gated_w), PtrArg(b.y), arg_val(C)});
+  //      The int8 pass: pf_gated_head_had, a position's heads a work-group, the row rotated and quantised into xq / xs.
+  if (b.xq)
+    cx.launch(kc(head, "pf_gated_head_had"), 1, C, 1,
+              {PtrArg(b.qkvz), PtrArg(b.o), PtrArg(gated_w), PtrArg(b.had_sgn), PtrArg(b.xq), PtrArg(b.xs)});
+  else
+    cx.launch(kc(head, "pf_gated_head_sg"), kVHeads / 8, C, 1,
+              {PtrArg(b.qkvz), PtrArg(b.o), PtrArg(gated_w), PtrArg(b.y), arg_val(C)});
   prefill::profile_wait(cx, Phase::kGdnHead);
 }
 
