@@ -8,7 +8,7 @@
 // dense / shared / experts, with the MTP head (bf16 dense / shared / experts) - into a temporary directory, read back through loader::SafetensorsSet exactly as load_qwen4exp
 // does, every layer repacked and decoded back:
 //
-//   1. q4_forms per group; a mixed group, a bf16 dense or shared group, a g128 expert, a bf16 or fused routed
+//   1. q4_forms per group; a mixed group, a bf16 dense group, a g128 expert, a bf16 or fused routed
 //      expert are each refused naming the first odd tensor (a names-only checkpoint);
 //   2. q4_expected_names == the file's names both ways (the tower and the PLE shards skipped by design);
 //      check_names refuses a missing and an extra tensor, each by name;
@@ -45,6 +45,7 @@
 #include "loader/lm_head_int8.h"
 #include "loader/qwen4exp_layout.h"
 #include "loader/qwen4exp_repack.h"
+#include "loader/qwen4exp_tp_split.h"
 #include "loader/quant.h"
 #include "loader/rtn.h"
 #include "loader/safetensors.h"
@@ -457,13 +458,46 @@ void check_forms_refusals() {
   variant("mixed_shared", l2s + ".", {l2s + ".weight"}, {}, l2s + ".weight");
   const std::string l0d = Qwen4ExpDesc::layer_prefix(0) + "linear_attn.in_proj_qkv";
   variant("bf16_dense", l0d + ".", {l0d + ".weight"}, {}, l0d + ".weight");
-  const std::string l0s = Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.gate_proj";
-  variant("bf16_shared", l0s + ".", {l0s + ".weight"}, {}, l0s + ".weight");
+  // a bf16 shared group is served; layer 0's gate alone bf16 mixes the group, named by its first int4 member
+  const std::string l0s = Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.";
+  variant("lone_bf16_shared", l0s + "gate_proj.", {l0s + "gate_proj.weight"}, {}, l0s + "up_proj.qweight");
   const std::string e = Qwen4ExpDesc::layer_prefix(1) + "mlp.experts.6.up_proj";
   variant("g128_expert", "@none", {}, {{e + ".scales", {d.hidden / 128, d.moe_inter}}}, e + ".scales");
   variant("bf16_expert", e + ".", {e + ".weight"}, {}, e + ".weight");
   const std::string fused = Qwen4ExpDesc::layer_prefix(2) + "mlp.experts.gate_up_proj";
   variant("fused", "@none", {fused}, {}, fused);
+}
+
+// The bf16 shared expert: gate||up gemv_bf16 tiles in interleave16's column order (fused column c is gate row
+// (c / 32) x 16 + c % 16, up 16 columns on), down's tiles in place; each tensor-parallel card's cut is its width's
+// interleaved columns [I r, + I) and down's K rows [I r, + I) (I the card's width), element for element.
+void check_shared_bf16(const Qwen4ExpDesc& d, uint32_t l, const loader::Q4HostLayer& h, const Tensors& ts,
+                       const std::string& lp) {
+  const uint32_t H = d.hidden, SI = d.shared_inter;
+  const uint16_t* gu = reinterpret_cast<const uint16_t*>(h.shared.data());
+  const uint16_t* dn = reinterpret_cast<const uint16_t*>(h.shared.data() + h.shared_gate_up);
+  const uint16_t* g = view<uint16_t>(ts, lp + "mlp.shared_expert.gate_proj.weight");
+  const uint16_t* u = view<uint16_t>(ts, lp + "mlp.shared_expert.up_proj.weight");
+  const uint16_t* w = view<uint16_t>(ts, lp + "mlp.shared_expert.down_proj.weight");
+  CHECK_EQ(h.shared_gate_up, loader::q4_bf16_bytes(H, 2 * SI));
+  for (uint32_t c = 0; c < 2 * SI; c += 7)
+    for (uint32_t k = 0; k < H; k += 29) {
+      const uint32_t r = (c / 32) * 16 + c % 16;
+      CHECK(tiled(gu, H, k, c) == (c % 32 < 16 ? g : u)[size_t(r) * H + k]);
+    }
+  for (uint32_t n = 0; n < H; n += 13)
+    for (uint32_t k = 0; k < SI; k += 3) CHECK(tiled(dn, SI, k, n) == w[size_t(n) * SI + k]);
+  for (uint32_t r = 0; r < 2; ++r) {
+    const loader::Q4HostLayer c = loader::q4_tp_layer(d, l, h, r);
+    const uint32_t I = model::q4_tp_card(d, r).shared_inter;
+    const uint16_t* cgu = reinterpret_cast<const uint16_t*>(c.shared.data());
+    const uint16_t* cdn = reinterpret_cast<const uint16_t*>(c.shared.data() + c.shared_gate_up);
+    CHECK_EQ(2 * c.shared_gate_up, h.shared_gate_up);
+    for (uint32_t j = 0; j < 2 * I; j += 5)
+      for (uint32_t k = 0; k < H; k += 31) CHECK(tiled(cgu, H, k, j) == tiled(gu, H, k, r * 2 * I + j));
+    for (uint32_t n = 0; n < H; n += 11)
+      for (uint32_t k = 0; k < I; k += 3) CHECK(tiled(cdn, I, k, n) == tiled(dn, SI, r * I + k, n));
+  }
 }
 
 void check_form(const Q4Forms& want, bool mtp) {
@@ -535,7 +569,9 @@ void check_form(const Q4Forms& want, bool mtp) {
           }
       }
       // the shared expert
-      {
+      if (d.forms.shared == Q4Form::Bf16) {
+        check_shared_bf16(d, l, h, ts, lp);
+      } else {
         const uint32_t* gu = reinterpret_cast<const uint32_t*>(h.shared.data());
         const uint32_t* q = view<uint32_t>(ts, lp + "mlp.shared_expert.up_proj.qweight");
         for (uint32_t r = 0; r < H / 8; r += 5) CHECK(l1_word(gu, H, r, 16) == q[size_t(r) * I + 0]);
@@ -685,6 +721,7 @@ void check_form(const Q4Forms& want, bool mtp) {
 int main() {
   check_forms_refusals();
   check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16}, true);   // ours, with the MTP head
+  check_form({Q4Form::Int4, Q4Form::Bf16, Q4Form::Bf16}, true);   // the shared expert bf16
 
   // 10. the real descriptor's derived bytes (the formulas the planner and the loader share).
   const Qwen4ExpDesc& d = model::qwen4exp();

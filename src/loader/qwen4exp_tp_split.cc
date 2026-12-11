@@ -202,13 +202,26 @@ Q4HostLayer q4_tp_layer(const Qwen4ExpDesc& one, uint32_t layer, const Q4HostLay
     l1_halves(&full.gate_up[e * gu1], &full.down[e * dn1], one, one.moe_inter, rank, &o.gate_up[e * guc],
               &o.down[e * dnc]);
   });
-  // The shared expert: the experts' cuts (int4 layout-1 blocks).
+  // The shared expert: the experts' cuts - int4 layout-1 blocks, or bf16 tiles cut the same way (gate||up's interleaved
+  // columns [I r, + I), the card's gate and up rows; down's K rows [I r, + I), I the card's width).
   const size_t sg1 = q4_shared_gate_up_bytes(one), sgc = q4_shared_gate_up_bytes(card);
   o.shared.assign(sgc + q4_shared_down_bytes(card), 0);
   o.shared_gate_up = sgc;
-  l1_halves(reinterpret_cast<const uint32_t*>(full.shared.data()),
-            reinterpret_cast<const uint32_t*>(full.shared.data() + sg1), one, one.shared_inter, rank,
-            reinterpret_cast<uint32_t*>(o.shared.data()), reinterpret_cast<uint32_t*>(o.shared.data() + sgc));
+  if (one.forms.shared == model::Q4Form::Int4) {
+    l1_halves(reinterpret_cast<const uint32_t*>(full.shared.data()),
+              reinterpret_cast<const uint32_t*>(full.shared.data() + sg1), one, one.shared_inter, rank,
+              reinterpret_cast<uint32_t*>(o.shared.data()), reinterpret_cast<uint32_t*>(o.shared.data() + sgc));
+  } else {
+    const uint32_t H = one.hidden, SI = one.shared_inter, I = card.shared_inter;
+    const uint16_t* t = reinterpret_cast<const uint16_t*>(full.shared.data());
+    std::vector<uint32_t> c;
+    range(c, 0, 2 * SI, rank);
+    const std::vector<uint16_t> gu = q4_tiles_cols({t, t + sg1 / 2}, H, 2 * SI, c, 2 * I);
+    const std::vector<uint16_t> dn = q4_tiles_krows({t + sg1 / 2, t + full.shared.size() / 2}, SI, H, rank * I, I);
+    require(gu.size() * 2 == sgc && dn.size() * 2 == o.shared.size() - sgc, "the bf16 shared expert's card cut");
+    std::memcpy(o.shared.data(), gu.data(), sgc);
+    std::memcpy(o.shared.data() + sgc, dn.data(), dn.size() * 2);
+  }
   const Q4LayerBytes want = q4_layer_bytes(card, layer), got = o.bytes();
   require(got.total() == want.total() && got.experts() == want.experts() && got.shared() == want.shared(),
           "layer " + std::to_string(layer) + "'s card bytes are not q4_layer_bytes(q4_tp_card)'s");

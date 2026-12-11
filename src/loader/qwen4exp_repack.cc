@@ -109,7 +109,6 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
                                "AutoRound-GPTQ)");
   };
   int4_only(f.dense, d0, "dense projections");
-  if (!d.dense()) int4_only(f.shared, s0, "shared experts");
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (d.is_qsa(l))
