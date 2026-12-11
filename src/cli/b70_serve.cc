@@ -373,6 +373,13 @@ loader::Q4Sources q4_sources(const Flags& f, const std::string& path, loader::Lm
                                                  : "--lm-head bf16") +
                              " is built for Qwen3.8-Flash-Next and Qwen4-35B-A3B (model_type qwen4_exp / qwen4_moe); "
                              "this checkpoint is not one - drop it");
+  // the bf16 projections' and shared expert's kernels are built at Flash-Next's widths (the loader refuses another
+  // model's bf16 forms too; this says it before the device)
+  if (!f.dense_from.empty() && s.dense_form == model::Q4Form::Bf16 &&
+      cli::qwen4exp::model_name(path) != "Qwen3.8-Flash-Next")
+    throw std::runtime_error("--dense-form bf16 serves the linears on kernels built at Qwen3.8-Flash-Next's widths; " +
+                             cli::qwen4exp::model_name(path) + " takes --dense-form int4 (each linear re-rounded to "
+                             "the export's int4 g64)");
   const auto dir = [](const char* flag, const std::string& v) {
     std::string snap;
     try {

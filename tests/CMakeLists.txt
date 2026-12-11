@@ -2269,6 +2269,9 @@ fi
     EXPECT "--dense-from /nonexistent/b70-src: not a directory")
   b70_serve_reject(cli_reject_serve_experts_from_not_checkpoint ${_q4_stub} --experts-from ${_q4_stub}
     EXPECT "no model.safetensors.index.json")
+  # bf16 GDN / QSA / shared-expert kernels are built at Qwen3.8-Flash-Next's widths: Qwen4-35B-A3B takes the int4 form
+  b70_serve_reject(cli_reject_serve_dense_form_bf16_qwen4_moe ${CMAKE_CURRENT_SOURCE_DIR}/model/qwen4-moe
+    --dense-from ${_q4_stub} --dense-groups qsa,shared EXPECT "Qwen4-35B-A3B takes --dense-form int4")
   add_test(NAME cli_serve_help COMMAND sh -c [==[
 bin=$1
 shift

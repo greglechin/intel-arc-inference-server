@@ -739,6 +739,11 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
     throw std::runtime_error(full.name + ": its GDN / QSA projections are " + model::q4_dense_name(full.forms) +
                              " - the bf16 projections' kernels are built at Qwen3.8-Flash-Next's widths only; serve "
                              "this model's int4 export (tools/quantize/quantize_qwen4exp.sh)");
+  if (!full.dense() && full.forms.shared == model::Q4Form::Bf16 &&
+      kernels::qwen4exp::shapes_of(full) != &kernels::qwen4exp::kFlashNext)
+    throw std::runtime_error(full.name + ": its shared expert is bf16 - the bf16 shared expert's kernels are built at "
+                             "Qwen3.8-Flash-Next's widths only; serve this model's int4 export "
+                             "(tools/quantize/quantize_qwen4exp.sh)");
   if (full.dense() && pf_int8)
     throw std::runtime_error(full.name + ": --prefill-backend l0-int8 is not built for a dense model's MLP; use "
                              "--prefill-backend l0, or omit it");
