@@ -194,7 +194,9 @@ void Qwen4ExpTpEngine::prepare_prefill() {
     for (const std::string& v : kernels::qwen4exp::pf_int8_variants(q().cards[0]->desc, kernels::qwen4exp::shapes(d)))
       require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
   if (pooled(d))   // several requests: the walk's KV binaries are the paged twins
-    for (const std::string& v : kernels::qwen4exp::pool_variants(d.kv8, true, mtp(), false, kernels::qwen4exp::shapes(d)))
+    for (const std::string& v : kernels::qwen4exp::pool_variants(d.kv8, true, mtp(), false,
+                                                                 kernels::qwen4exp::shapes(d),
+                                                                 d.forms.qsa == model::Q4Form::Bf16))
       require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
   auto* ps = new Q4TpPrefillState(q().cards[0]->ctx, q().cards[1]->ctx, 2 * d.layers);
   pf_ = std::unique_ptr<Q4TpPrefillState, void (*)(Q4TpPrefillState*)>(ps, &destroy_tp_prefill);

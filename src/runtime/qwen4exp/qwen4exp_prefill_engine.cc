@@ -132,7 +132,8 @@ void Qwen4ExpEngine::prepare_prefill() {
                 v + " is not compiled (" + kernels::path(v) + "): build with B70_Q4EXP=ON and B70_MTP=ON");
   if (pooled(d))   // several requests: the walk's KV binaries are the paged twins
     for (const std::string& v : kernels::qwen4exp::idx_bf16_variants(
-             kernels::qwen4exp::pool_variants(d.kv8, false, q().mtp != nullptr, false, kernels::qwen4exp::shapes(d)),
+             kernels::qwen4exp::pool_variants(d.kv8, false, q().mtp != nullptr, false, kernels::qwen4exp::shapes(d),
+                                              d.forms.qsa == model::Q4Form::Bf16),
              d.idx_bf16))
       require(std::ifstream(kernels::path(v)).good(), v + " is not compiled (" + kernels::path(v) + ")");
   auto* ps = new Qwen4ExpPrefillState();

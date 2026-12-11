@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
   const std::string pg = kernels::kv_paged("");
   CHECK(pg == "_PG2048");
   std::set<std::string> bound;
-  for (const std::string& v : kq::pool_variants(kv8, tp, mtp, m8)) {
+  for (const std::string& v : kq::pool_variants(kv8, tp, mtp, m8, kq::kFlashNext, true)) {   // the bf16 QSA writers too
     CHECK(v.size() > pg.size() && v.compare(v.size() - pg.size(), pg.size(), pg) == 0);
     CHECK(bound.insert(v).second);   // no name twice
   }
@@ -66,7 +66,10 @@ int main(int argc, char** argv) {
   CHECK(!mtp || (bound.count("attn_prep_M2_Q24KV2_S1_PG2048") && bound.count("q4_qsa_M2048_T512_W256_PF_I4H_PG2048") &&
                  bound.count("pf_attn_prep_q16_Q24KV2_KVO_PG2048")));   // the MTP head keeps index positions
   CHECK(!tp || (bound.count("attn_prep_M1_Q12KV1_MR_PG2048") && bound.count("pf_attn_prep_q16_Q12KV1_MR_PG2048")));
-  // a main layer's bf16 q||gate||k||v (the bf16 QSA projections): the target's twin at one slice
+  // a main layer's bf16 q||gate||k||v (the bf16 QSA projections): the target's twin at one slice, which the export's
+  // forms do not check for at startup
+  CHECK(kq::pool_variants(kv8, tp, mtp, m8).size() + (1 + tp) * (kv8 ? 2 : 1) * (mtp ? (m8 ? 9 : 4) : 1) ==
+        kq::pool_variants(kv8, tp, mtp, m8, kq::kFlashNext, true).size());
   CHECK(bound.count("attn_prep_M1_Q24KV2_MR_S1_PG2048") && (!tp || bound.count("attn_prep_M1_Q12KV1_MR_S1_PG2048")));
   for (const auto& [name, own] : sets) {
     const kq::Q4Shapes* sh = nullptr;

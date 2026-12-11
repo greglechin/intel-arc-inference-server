@@ -1567,7 +1567,9 @@ inline std::vector<std::string> mtp_prefill_variants(unsigned C = kPfC, const Q4
 // at its heads, its 16-row list, and the 8-row ones only where it has a drafter (q4m; its tp card lists 1..4 and 16 rows).
 // tests/kernels/
 // qwen4exp_pool_names_test.cc holds it equal to the block's list (B70_Q4EXP_POOL_KERNELS, B70_Q4EXP_POOL_KERNELS_<set>).
-inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool m8, const Q4Shapes& sh = kFlashNext) {
+// `qsa_bf16` (Flash-Next's set): also a main layer's bf16 q||gate||k||v writers (model::Q4Forms' qsa).
+inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool m8, const Q4Shapes& sh = kFlashNext,
+                                              bool qsa_bf16 = false) {
   std::vector<std::string> v;
   const auto add = [&](const std::string& n) { v.push_back(kernels::kv_paged(n)); };
   std::vector<unsigned> rows{1};
@@ -1588,7 +1590,7 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
         add(n);
         if (kv8) add(kv8_variant(n));
       }
-    if (&sh == &kFlashNext) {   // a main layer's bf16 q||gate||k||v (dense_bf16_variants, tp_dense_bf16_variants)
+    if (qsa_bf16 && &sh == &kFlashNext) {   // a main layer's bf16 q||gate||k||v (dense_bf16_variants, tp_dense_...)
       std::vector<std::string> b16{attn_prep_q4_variant(M, 1, sh, true)};
       if (tp) b16.push_back(tp_attn_prep_variant(M, sh, 1));
       for (const std::string& n : b16) {
@@ -1625,7 +1627,7 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
 // capture or prepare_prefill checks are built before it appends a command (`idx_bf16`: the bf16 indexer's twins).
 inline std::vector<std::string> paged_twins(const std::vector<std::string>& v, const Q4Shapes& sh = kFlashNext,
                                             bool idx_bf16 = false) {
-  const std::vector<std::string> all = idx_bf16_variants(pool_variants(true, true, true, true, sh), idx_bf16);
+  const std::vector<std::string> all = idx_bf16_variants(pool_variants(true, true, true, true, sh, true), idx_bf16);
   std::vector<std::string> out;
   for (const std::string& n : v)
     if (std::find(all.begin(), all.end(), kernels::kv_paged(n)) != all.end()) out.push_back(kernels::kv_paged(n));
