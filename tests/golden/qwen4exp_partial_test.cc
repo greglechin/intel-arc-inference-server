@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
   rq::Qwen4ExpEngine& eng = *rig.eng;
   const model::Qwen4ExpDesc& d = eng.model().desc;
   std::printf("%s: layers [0, %u) of %u, %s dense, lm_head %s, %zu launches a token\n", snap.c_str(), d.layers,
-              eng.model().checkpoint_layers, model::q4_form_name(d.forms.dense), o.int8_head ? "int8" : "bf16",
+              eng.model().checkpoint_layers, model::q4_dense_name(d.forms).c_str(), o.int8_head ? "int8" : "bf16",
               eng.launches());
   bool ok_all = true;
   std::vector<double> sa, sb;

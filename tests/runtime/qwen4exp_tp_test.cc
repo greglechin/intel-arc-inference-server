@@ -12,7 +12,10 @@
 //       lists' combine), another fp32 order than one card's, and at --layers 18 the rows' ids part as the forced rows
 //       go on (2026-12-09: 26 of 32 argmax equal, 4 inside 2 ulps, 2 at 4.7 and 25.6 ulps; cosines 0.986700 - 0.999995, median
 //       0.998882; before the mailbox crossing 24 / 4 / 4 at 4.0 - 5.4 ulps, median 0.998224). The ids are the f32
-//       judge's to hold (force:, below); this gate catches a crossing that delivers wrong data.
+//       judge's to hold (force:, below); this gate catches a crossing that delivers wrong data. A checkpoint with its
+//       GDN / QSA projections bf16 (the synthetic's dense form) is held to the same cosine: each card sums its half of
+//       out_proj's / o_proj's K rows in its own chain and the halves are added after the crossing - judged, not
+//       bitwise.
 //   (b) tp: `steps` greedy steps from position 0 with no crossing failure (submit throws on a timeout or stale word)
 //   (c) decode at the ids' length (4096 for q4exp_4k.ids): the prompt fed, a warm-up of 64, then `bench` runs of 64
 //       generated tokens; each run's t/s and the median

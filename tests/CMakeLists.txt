@@ -2860,6 +2860,11 @@ add_test(NAME qwen4exp_load_synth_ours_test COMMAND qwen4exp_load_checkpoint_tes
 add_test(NAME qwen4exp_load_layers_test COMMAND qwen4exp_load_checkpoint_test ${B70_Q4EXP_SNAPSHOT} 18)
 set_tests_properties(qwen4exp_load_synth_ours_test qwen4exp_load_layers_test
   PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+# the synthetic checkpoint with its GDN and QSA projections bf16 (make_synth.py --dense-bf16 gdn,qsa): <dir>/dense/ckpt
+add_test(NAME qwen4exp_load_synth_dense_test COMMAND qwen4exp_load_checkpoint_test ${B70_Q4EXP_SYNTH_DIR}/dense/ckpt 0
+  mtp)
+set_tests_properties(qwen4exp_load_synth_dense_test PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77
+  TIMEOUT 3600)
 # ==== Qwen3.8-Flash-Next descriptor and loader ==== (end) ====
 
 # ==== Qwen3.8-Flash-Next decode (label qwen4exp) ==== (begin) ====
@@ -2899,6 +2904,9 @@ if(B70_Q4EXP)
     kernel_q4_ple_gather_M1_BF16_ST
     kernel_q4_ple_gather_M1_F32 kernel_q4_ple_block_M1 kernel_gemv_bf16_M1_K2560_N12800
     kernel_gemv_bf16_M1_K2560_N248320 kernel_gemv_i8w_M1_K2560_N248320 kernel_argmax_stage1_M1 kernel_argmax_stage2)
+  # the bf16 projections' arm (kernels::qwen4exp::dense_bf16_variants: GDN and / or QSA bf16)
+  list(APPEND B70_Q4EXP_DECODE_KERNELS kernel_gemv_bf16_M1_K2560_N16384 kernel_gemv_bf16_M1_K2560_N13312
+    kernel_gemv_bf16_M1_K6144_N2560 kernel_attn_prep_M1_Q24KV2_S1 kernel_q4_hc_combine_norm_M1_S1)
   # Host: the names the capture binds (kernels::qwen4exp::decode_variants) are exactly this list.
   add_executable(qwen4exp_variant_names_test kernels/qwen4exp_variant_names_test.cc)
   target_include_directories(qwen4exp_variant_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -2982,6 +2990,15 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
   add_test(NAME qwen4exp_pool_names_test COMMAND qwen4exp_pool_names_test
     --kv8 ${_sw_kv8} --tp ${_sw_tp} --mtp ${_sw_mtp} --m8 ${_sw_m8} ${_q4pool})
   set_tests_properties(qwen4exp_pool_names_test PROPERTIES LABELS qwen4exp)
+  # Host: every name the lists bind with the GDN and / or QSA projections bf16 (one card, tp, both KV forms, the prompt
+  # pass, the paged twins) is in the build's kernel manifest.
+  if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
+    add_executable(qwen4exp_bf16_names_test kernels/qwen4exp_bf16_names_test.cc)
+    target_include_directories(qwen4exp_bf16_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+    target_link_libraries(qwen4exp_bf16_names_test PRIVATE b70_qwen4exp_model)
+    add_test(NAME qwen4exp_bf16_names_test COMMAND qwen4exp_bf16_names_test ${CMAKE_BINARY_DIR}/kernel_manifest.txt)
+    set_tests_properties(qwen4exp_bf16_names_test PROPERTIES LABELS qwen4exp)
+  endif()
   # F2 on the card: every binary of the block at the real shapes against qwen4exp_ref.h (no checkpoint);
   # --bench-attn (evidence: attn_v2 at 24 / 2 against the sparse kernel) and --ple-rate opt-in.
   add_executable(qwen4exp_kernels_test kernels/qwen4exp_kernels_test.cc)
@@ -3067,6 +3084,18 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
     list(APPEND _q4tests qwen4exp_decode_synth_${f}_test qwen4exp_golden_synth_${f}_test qwen4exp_golden_synth_${f}_i8head_test
       qwen4exp_golden_synth_${f}_inject_test)
   endforeach()
+  # the bf16 GDN + QSA projections' synthetic (<dir>/dense: make_synth.py --dense-bf16 gdn,qsa and its golden set)
+  add_test(NAME qwen4exp_golden_synth_dense_test COMMAND qwen4exp_golden_test ${_q4s}/dense/ckpt ${_q4s}/dense)
+  add_test(NAME qwen4exp_golden_synth_dense_i8head_test COMMAND qwen4exp_golden_test ${_q4s}/dense/ckpt ${_q4s}/dense
+    int8)
+  add_test(NAME qwen4exp_golden_synth_dense_inject_test COMMAND qwen4exp_golden_test ${_q4s}/dense/ckpt ${_q4s}/dense
+    inject)
+  set(_q4dense qwen4exp_golden_synth_dense_test qwen4exp_golden_synth_dense_i8head_test
+    qwen4exp_golden_synth_dense_inject_test)
+  add_test(NAME qwen4exp_decode_synth_dense_test COMMAND qwen4exp_decode_test ${_q4s}/dense/ckpt
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids 2200)
+  set_tests_properties(${_q4dense} qwen4exp_decode_synth_dense_test
+    PROPERTIES LABELS "checkpoint;golden;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   add_test(NAME qwen4exp_partial_test COMMAND qwen4exp_partial_test ${B70_Q4EXP_SNAPSHOT} ${B70_Q4EXP_ORACLE_DIR}
     ${B70_ORACLE}/flash-next/golden-ours-L18 18 int8)
   set_tests_properties(${_q4tests} qwen4exp_partial_test
@@ -3156,6 +3185,9 @@ if(B70_Q4EXP)
     kernel_q4_qsa_M4096_T512_W256_MR_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
     kernel_q4_pf_ple_C4096 kernel_pf_dequant_slab_K2560_N16384_L0_BS kernel_pf_dequant_slab_K2560_N13312_L0_BS
     kernel_pf_gemm_T0_R kernel_pf_gemm_T0_B16_R kernel_pf_gemm_T0_HCFIN_R)
+  # the bf16 projections' slabs (kernels::qwen4exp::pf_dense_bf16_variants: GDN and / or QSA bf16)
+  list(APPEND B70_Q4EXP_PREFILL_KERNELS kernel_q4_pf_bf16_slab_K2560_N16384 kernel_q4_pf_bf16_slab_K6144_N2560
+    kernel_q4_pf_bf16_slab_K2560_N13312)
   # Host: the names the walk binds (kernels::qwen4exp::prefill_variants) are exactly this list.
   add_executable(qwen4exp_pf_variant_names_test kernels/qwen4exp_pf_variant_names_test.cc)
   target_include_directories(qwen4exp_pf_variant_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -3260,6 +3292,19 @@ if(B70_Q4EXP)
   add_test(NAME qwen4exp_prefill_synth_kv8_test COMMAND qwen4exp_prefill_test ${_q4s}/ours/ckpt ${_q4ids} all kv8)
   add_test(NAME qwen4exp_prefill_wide_kv8_test COMMAND qwen4exp_prefill_test ${_q4s}/ours/ckpt ${_q4ids} wide kv8)
   set_tests_properties(qwen4exp_prefill_synth_kv8_test qwen4exp_prefill_wide_kv8_test
+    PROPERTIES LABELS "checkpoint;qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  # the bf16 GDN + QSA projections' synthetic (make_synth.py --dense-bf16 gdn,qsa): the prompt pass on l0 and l0-int8
+  # (its bf16 linears on the bf16 slabs, the int4 ones on the int8 walk), both KV forms, and on the golden set
+  add_test(NAME qwen4exp_prefill_synth_dense_test COMMAND qwen4exp_prefill_test ${_q4s}/dense/ckpt ${_q4ids} all)
+  add_test(NAME qwen4exp_prefill_synth_dense_kv8_test COMMAND qwen4exp_prefill_test ${_q4s}/dense/ckpt ${_q4ids} all
+    kv8)
+  add_test(NAME qwen4exp_prefill_synth_dense_l0i8_test COMMAND qwen4exp_prefill_test ${_q4s}/dense/ckpt ${_q4ids} all
+    kv8 l0-int8)
+  add_test(NAME qwen4exp_prefill_wide_dense_test COMMAND qwen4exp_prefill_test ${_q4s}/dense/ckpt ${_q4ids} wide)
+  add_test(NAME qwen4exp_golden_synth_dense_prefill_test COMMAND qwen4exp_golden_test ${_q4s}/dense/ckpt ${_q4s}/dense
+    prefill)
+  set_tests_properties(qwen4exp_prefill_synth_dense_test qwen4exp_prefill_synth_dense_kv8_test
+    qwen4exp_prefill_synth_dense_l0i8_test qwen4exp_prefill_wide_dense_test qwen4exp_golden_synth_dense_prefill_test
     PROPERTIES LABELS "checkpoint;qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   foreach(n 18)
     set(_q4judge${n} "")
@@ -3671,6 +3716,9 @@ if(B70_Q4EXP AND B70_MTP)
   set(_q4mtp_reused ${B70_Q4EXP_DECODE_KERNELS} ${B70_Q4EXP_PREFILL_KERNELS} kernel_argmax_stage1_M2
     kernel_argmax_stage1_M3 kernel_argmax_stage1_M4 kernel_draft_prob_N248320_U248077 ${_q4moe_per_row}
     kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_up_mix_M4096_I_D512_R4C64_Q8)   # the head's pass up-mix
+  foreach(MM 2 3 4)   # the bf16 projections' qkv||z at the verify rows (src/kernels/CMakeLists.txt's one-card block)
+    list(APPEND _q4mtp_reused kernel_gemv_bf16_M${MM}_K2560_N16384)
+  endforeach()
   if(TARGET qwen4exp_snapshot_gpu_test)   # its `mtp` mode binds the head's lists
     add_dependencies(qwen4exp_snapshot_gpu_test ${B70_Q4EXP_MTP_KERNELS})
   endif()
@@ -3854,6 +3902,19 @@ if(B70_Q4EXP AND B70_MTP)
     ${CMAKE_SOURCE_DIR}/tests/runtime)
   target_link_libraries(qwen4exp_tier_test PRIVATE b70_qwen4exp_prefill b70_l0)
   add_dependencies(qwen4exp_tier_test ${B70_Q4EXP_MTP_KERNELS} ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_DECODE_KERNELS})
+  # several requests on the bf16 GDN + QSA projections' synthetic, one card: the pool, its passes and its verify rows
+  foreach(form "" _pass _rows)
+    string(REPLACE "_" "" _f "${form}")
+    foreach(kv bf16 kv8)
+      set(_kv_arg "")
+      if(kv STREQUAL "kv8")
+        set(_kv_arg kv8)
+      endif()
+      set(_n qwen4exp_pool_one_dense_${kv}${form}_test)
+      add_test(NAME ${_n} COMMAND qwen4exp_pool_test ${B70_Q4EXP_SYNTH_DIR}/dense/ckpt ${_q4m_ids} one ${_kv_arg} ${_f})
+      set_tests_properties(${_n} PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    endforeach()
+  endforeach()
   add_test(NAME qwen4exp_tier_synth_test COMMAND qwen4exp_tier_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m_ids} 1)
   add_test(NAME qwen4exp_tier_check_test COMMAND qwen4exp_tier_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m_ids} check)
   set_tests_properties(qwen4exp_tier_synth_test qwen4exp_tier_check_test
@@ -4010,6 +4071,45 @@ if(B70_Q4EXP AND B70_MTP)
       tp2 cpu)
     set_tests_properties(qwen4exp_tier_synth_tp_test qwen4exp_tier_synth_tp_cpu_test PROPERTIES
       LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    # the bf16 GDN + QSA projections' synthetic under tp: against one card (qwen4exp_tp_test at its 4 layers - judged:
+    # the cards' halves of out_proj / o_proj's K rows are summed after each card's own chain, not bitwise one card's),
+    # its several requests (pool, passes), and the 16- and 8-row verify lists (tp against its own plain steps)
+    if(TARGET qwen4exp_tp_test)
+      foreach(kv "" -kv8)   # one card writes the rows tp reads (a fixture a KV form)
+        foreach(mode one tp)
+          add_test(NAME qwen4exp_tp_${mode}${kv}_dense_test COMMAND qwen4exp_tp_test ${B70_Q4EXP_SYNTH_DIR}/dense/ckpt
+            ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode}${kv}
+            ${CMAKE_BINARY_DIR}/qwen4exp_tp_dense${kv}_rows.f32 4 256)
+          set_tests_properties(qwen4exp_tp_${mode}${kv}_dense_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+            SKIP_RETURN_CODE 77 TIMEOUT 3600)
+        endforeach()
+        set_tests_properties(qwen4exp_tp_one${kv}_dense_test PROPERTIES FIXTURES_SETUP qwen4exp_tp_dense${kv}_rows)
+        set_tests_properties(qwen4exp_tp_tp${kv}_dense_test PROPERTIES FIXTURES_REQUIRED qwen4exp_tp_dense${kv}_rows)
+      endforeach()
+    endif()
+    if(TARGET qwen4exp_pool_test)
+      foreach(kv bf16 kv8)
+        set(_kv_arg "")
+        if(kv STREQUAL "kv8")
+          set(_kv_arg kv8)
+        endif()
+        foreach(form "" _pass)
+          string(REPLACE "_" "" _f "${form}")
+          set(_n qwen4exp_pool_tp_dense_${kv}${form}_test)
+          add_test(NAME ${_n} COMMAND qwen4exp_pool_test ${B70_Q4EXP_SYNTH_DIR}/dense/ckpt
+            ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_kv_arg} ${_f})
+          set_tests_properties(${_n} PROPERTIES LABELS "checkpoint;qwen4exp;tp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+        endforeach()
+      endforeach()
+    endif()
+    if(DEFINED _q4tp_modes)
+      foreach(mode ${_q4tp_modes})
+        add_test(NAME qwen4exp_tp_mtp_${mode}_dense_test COMMAND qwen4exp_tp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/dense/ckpt
+          ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} unused 0)
+        set_tests_properties(qwen4exp_tp_mtp_${mode}_dense_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+          SKIP_RETURN_CODE 77 TIMEOUT 3600)
+      endforeach()
+    endif()
   endif()
 endif()
 # b70-serve serves this family (src/cli/qwen4exp_serve.h; cli_reject_qwen4exp_serve is gone). The

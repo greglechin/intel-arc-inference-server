@@ -215,7 +215,7 @@ void Qwen4ExpTpEngine::prepare_prefill() {
       Q4TpPrefillState::Dev& D = *ps->dev[r];
       D.i8 = prepare_pf_int8(q().cards[r]->ctx, D.cx, D.kc, model_.parts[r], q().cards[r]->desc, rows);
       D.s.i8 = D.i8.get();
-      require(D.i8->bytes() <= pf_int8_bytes(q().cards[r]->desc, rows), "card " + std::to_string(r) +
+      require(!D.i8 || D.i8->bytes() <= pf_int8_bytes(q().cards[r]->desc, rows), "card " + std::to_string(r) +
               "'s int8 walk state is more than the plan's (pf_int8_bytes)");
     }
     prepare_mixer_slabs(q().cards[r]->ctx, ps->dev[r]->cx, ps->dev[r]->kc, model_.parts[r], model_.mixer_slab_bytes[r],

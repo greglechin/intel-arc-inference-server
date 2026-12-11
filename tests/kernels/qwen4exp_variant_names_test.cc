@@ -1,5 +1,6 @@
 // the binaries a Qwen3.8-Flash-Next decode list binds (kernels::qwen4exp::decode_variants - the
-// names runtime/qwen4exp/qwen4exp_capture.cc forms) for every head form, attention form, PLE scale form and card count, against the ones src/kernels/CMakeLists.txt's block
+// names runtime/qwen4exp/qwen4exp_capture.cc forms) for every head form, attention form, PLE scale form, card count and
+// the GDN / QSA projections' forms (int4 or bf16 each), against the ones src/kernels/CMakeLists.txt's block
 // builds (passed as arguments: tests/CMakeLists.txt's B70_Q4EXP_DECODE_KERNELS, `kernel_<name>`; the reused
 // binaries other blocks build - Qwen3.8's gdn_step_M1 / argmax, Kolibri's shared shapes - are in the list
 // too). Host only: a name the capture would ask for that no CMake line builds fails here on the Mac, not at capture
@@ -271,9 +272,15 @@ int main(int argc, char** argv) {
   CHECK(d.vocab == kq::kVocab && d.vocab_used == kq::kVocabUsed && d.qkvz_n() == kq::kQkvzN);
   CHECK(d.linear(model::Q4LinearId::GdnQkvz).shape.S == 1 && d.qkvg_s == 2 && d.gdn_out_s == 8 && d.o_s == 8);
   std::set<std::string> bound;
-  for (bool int8 : {false, true})
-    for (bool ple_bf16 : {false, true})
-      for (const std::string& v : kq::decode_variants(d, int8, ple_bf16)) bound.insert(v);
+  for (const model::Q4Form g : {model::Q4Form::Int4, model::Q4Form::Bf16})   // the projections' forms, each group's
+    for (const model::Q4Form q : {model::Q4Form::Int4, model::Q4Form::Bf16}) {
+      model::Qwen4ExpDesc f = d;
+      f.forms.gdn = g;
+      f.forms.qsa = q;
+      for (bool int8 : {false, true})
+        for (bool ple_bf16 : {false, true})
+          for (const std::string& v : kq::decode_variants(f, int8, ple_bf16)) bound.insert(v);
+    }
   for (const std::string& v : bound)
     if (!built.count(v)) {
       std::fprintf(stderr, "the Qwen3.8-Flash-Next decode list binds %s, which no CMake line builds\n", v.c_str());
@@ -335,6 +342,24 @@ int main(int argc, char** argv) {
     silu.gdn_v_heads = 32;
     CHECK(kq::gated_head_q4_variant(3, silu) == "prep_gated_head_M3_GK16V32");
     CHECK(bound.count("prep_gated_head_M1_SIG") && !bound.count("prep_gated_head_M1"));   // Flash-Next's list unchanged
+  }
+  {   // the export's forms bind no bf16 projection; GDN bf16 adds qkv||z, out_proj and the _S1 fold, QSA bf16 its own
+    const std::vector<std::string> i4 = kq::decode_variants(d, true, true);
+    const std::set<std::string> base(i4.begin(), i4.end());
+    CHECK(!base.count("gemv_bf16_M1_K2560_N16384") && !base.count("q4_hc_combine_norm_M1_S1"));
+    model::Qwen4ExpDesc g = d;
+    g.forms.gdn = model::Q4Form::Bf16;
+    const std::vector<std::string> gv = kq::decode_variants(g, true, true);
+    const std::set<std::string> gs(gv.begin(), gv.end());
+    CHECK(gs.count("gemv_bf16_M1_K2560_N16384") && gs.count("gemv_bf16_M1_K6144_N2560") &&
+          gs.count("q4_hc_combine_norm_M1_S1") && !gs.count("attn_prep_M1_Q24KV2_S1"));
+    model::Qwen4ExpDesc q = d;
+    q.forms.qsa = model::Q4Form::Bf16;
+    q.kv8 = true;
+    const std::vector<std::string> qv = kq::decode_variants(q, true, true);
+    const std::set<std::string> qs(qv.begin(), qv.end());
+    CHECK(qs.count("gemv_bf16_M1_K2560_N13312") && qs.count("attn_prep_M1_Q24KV2_S1_KV8") &&
+          !qs.count("gemv_bf16_M1_K2560_N16384"));
   }
   // The names carry their shapes (a host / device disagreement names a binary that does not exist).
   CHECK(kq::hc_combine_norm_variant(1, kq::HcSrc::Slices, 4, true) == "q4_hc_combine_norm_M1_S4");

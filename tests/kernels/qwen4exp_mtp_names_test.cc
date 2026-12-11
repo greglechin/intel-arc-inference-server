@@ -12,6 +12,7 @@
 //   a draft step: 27, + 2 when it selects (step 0);
 //   the prefill's head pass a chunk: 1 + 26 (just the _Y_NN when the chunk has no head row: pos 0, one id).
 #include <cstdio>
+#include <initializer_list>
 #include <set>
 #include <string>
 #include <vector>
@@ -65,14 +66,17 @@ int main(int argc, char** argv) {
 
   std::set<std::string> bound;
   const model::Qwen4ExpDesc& d = model::qwen4exp();
+  model::Qwen4ExpDesc bf = d;   // the GDN and QSA projections bf16 (each group's arm: kq::dense_bf16_variants)
+  bf.forms.gdn = bf.forms.qsa = model::Q4Form::Bf16;
   for (bool ple_bf16 : {false, true})
     for (bool int8 : {false, true}) {
-      for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) {
-        for (const std::string& v : kq::verify_variants(d, M, int8, ple_bf16)) bound.insert(v);
-        // the tests' override binds gemv / gemv_i8w at M >= 2 (CaptureOptions::force_linear)
-        for (const std::string& v : kq::verify_variants(d, M, int8, ple_bf16, kernels::LinearKind::Gemv))
-          bound.insert(v);
-      }
+      for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
+        for (const model::Qwen4ExpDesc* f : std::initializer_list<const model::Qwen4ExpDesc*>{&d, &bf}) {
+          for (const std::string& v : kq::verify_variants(*f, M, int8, ple_bf16)) bound.insert(v);
+          // the tests' override binds gemv / gemv_i8w at M >= 2 (CaptureOptions::force_linear)
+          for (const std::string& v : kq::verify_variants(*f, M, int8, ple_bf16, kernels::LinearKind::Gemv))
+            bound.insert(v);
+        }
       for (const std::string& v : kq::draft_variants(int8)) bound.insert(v);
       bound.insert(kq::gdn_defer_runs_variant());   // the list over several requests' verifies
       for (unsigned M = 2; M <= kq::kMtpVerifyRows; ++M)   // a draft step over several requests

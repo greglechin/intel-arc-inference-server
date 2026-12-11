@@ -96,31 +96,31 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
                              ".weight - no " + what + " to read");
   };
   model::Q4Forms f;
-  const std::string d0 = Qwen4ExpDesc::layer_prefix(0) + "linear_attn.in_proj_qkv";
-  const std::string s0 = Qwen4ExpDesc::layer_prefix(0) + "mlp.shared_expert.gate_proj";
-  f.dense = form_of(d0, "dense projection");
-  f.shared = d.dense() ? f.dense : form_of(s0, "shared expert");
-  // The model's dense projections and shared experts are int4 g64 (AutoRound's block); only the MTP head's layer is
-  // bf16 (q4_mtp_desc).
-  const auto int4_only = [](Q4Form form, const std::string& name, const char* what) {
-    if (form != Q4Form::Int4)
-      throw std::runtime_error("load_qwen4exp: '" + name + ".weight' is bf16 - this engine serves the export whose " +
-                               what + " are int4 g64 (AutoRound W4A16 g64, urakozz/Qwen3.8-Flash-Next-W4A16-g64-"
-                               "AutoRound-GPTQ)");
-  };
-  int4_only(f.dense, d0, "dense projections");
-  if (!d.dense()) int4_only(f.shared, s0, "shared experts");
+  // each group's leader: layer 0's GDN in_proj_qkv, the first QSA layer's q_proj, layer 0's shared expert (a dense
+  // model: its MLP's gate_proj)
+  uint32_t q0 = 0;
+  while (q0 < d.layers && !d.is_qsa(q0)) ++q0;
+  const std::string g0 = Qwen4ExpDesc::layer_prefix(0) + "linear_attn.in_proj_qkv";
+  const std::string a0 = Qwen4ExpDesc::layer_prefix(q0) + "self_attn.q_proj";
+  const std::string s0 = Qwen4ExpDesc::layer_prefix(0) + (d.dense() ? "mlp.gate_proj" : "mlp.shared_expert.gate_proj");
+  f.gdn = form_of(g0, "GDN projection");
+  if (q0 < d.layers) f.qsa = form_of(a0, "attention projection");
+  f.shared = form_of(s0, d.dense() ? "MLP" : "shared expert");
+  // The model's shared experts (a dense model's MLP) are int4 g64 (AutoRound's block); only the MTP head's layer is
+  // bf16 (q4_mtp_desc). The GDN and QSA projections are int4 g64 or bf16, each group on its own.
+  if (f.shared != Q4Form::Int4)
+    throw std::runtime_error("load_qwen4exp: '" + s0 + ".weight' is bf16 - this engine serves the export whose " +
+                             (d.dense() ? "MLP rows" : "shared experts") + " are int4 g64 (AutoRound W4A16 g64, "
+                             "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ)");
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (d.is_qsa(l))
-      for (const char* n : kQsaDense) agree(st, lp + n, f.dense, "dense projection", d0.c_str());
+      for (const char* n : kQsaDense) agree(st, lp + n, f.qsa, "attention projection", a0.c_str());
     else
-      for (const char* n : kGdnDense) agree(st, lp + n, f.dense, "dense projection", d0.c_str());
+      for (const char* n : kGdnDense) agree(st, lp + n, f.gdn, "GDN projection", g0.c_str());
     for (const char* m : kMlp)
-      if (d.dense())   // a dense model: the MLP rows read with the dense projections
-        agree(st, lp + "mlp." + m, f.dense, "dense projection", d0.c_str());
-      else
-        agree(st, lp + "mlp.shared_expert." + m, f.shared, "shared expert", s0.c_str());
+      agree(st, lp + (d.dense() ? "mlp." : "mlp.shared_expert.") + m, f.shared, d.dense() ? "MLP" : "shared expert",
+            s0.c_str());
   }
   // The main model's routed experts: int4 g64 only.
   for (uint32_t l = 0; l < d.layers; ++l) {
@@ -160,22 +160,22 @@ std::vector<std::string> q4_expected_names(const Qwen4ExpDesc& d, const model::Q
   const std::string P = d.prefix;
   std::vector<std::string> v = {P + "embed_tokens.weight", "lm_head.weight"};
   hc_names(v, P + "hyper_connection_mixer", false);
-  const bool dq = f.dense == Q4Form::Int4, sq = f.shared == Q4Form::Int4;
+  const bool gq = f.gdn == Q4Form::Int4, qq = f.qsa == Q4Form::Int4, sq = f.shared == Q4Form::Int4;
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string b = Qwen4ExpDesc::layer_prefix(l);
     hc_names(v, b + "attn_hyper_connection", true);
     hc_names(v, b + "mlp_hyper_connection", true);
     if (d.dense())
-      for (const char* m : kMlp) lin(v, b + "mlp." + m, dq);
+      for (const char* m : kMlp) lin(v, b + "mlp." + m, sq);
     else
       moe_names(v, d, b, true, sq);
     if (!d.is_qsa(l)) {
       for (const char* n : {"linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.conv1d.weight",
                             "linear_attn.norm.weight", "linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight"})
         v.push_back(b + n);
-      for (const char* n : kGdnDense) lin(v, b + n, dq);
+      for (const char* n : kGdnDense) lin(v, b + n, gq);
     } else {
-      qsa_names(v, b, dq);
+      qsa_names(v, b, qq);
     }
     if (l == d.ple_layer) {
       const std::string p = b + "ple.";
@@ -257,7 +257,8 @@ void Q4Checkpoint::check_names(bool mtp) const {
   }
   if (n_bad != 0)
     throw std::runtime_error("load_qwen4exp: the checkpoint has " + std::to_string(n_bad) + " tensor(s) " + d_.name +
-                             " (model/qwen4exp.h; dense " + model::q4_form_name(d_.forms.dense) + ", shared " +
+                             " (model/qwen4exp.h; GDN " + model::q4_form_name(d_.forms.gdn) + ", QSA " +
+                             model::q4_form_name(d_.forms.qsa) + ", shared " +
                              model::q4_form_name(d_.forms.shared) + ", experts g64) does not describe: " + bad +
                              (n_bad > 5 ? ", ..." : "") +
                              " - refusing to guess what they are (a quantised router or HC, an extra expert or layer, "

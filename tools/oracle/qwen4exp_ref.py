@@ -258,7 +258,8 @@ INT4 = (".qweight", ".qzeros", ".scales")
 BF16_GROUPS = {"shared": "mlp.shared_expert.", "qsa": "self_attn.", "gdn": "linear_attn.", "routed": ""}
 
 
-def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q: bool = False) -> list[str]:
+def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q: bool = False,
+                   dense_bf16=()) -> list[str]:
     """Every text-model tensor of a checkpoint in `form` (vision excluded):
       "bf16"  the original: fused routed experts `mlp.experts.gate_up_proj` / `down_proj`, all bf16
       "ours": per-expert int4 g64 experts, and int4 for the shared experts, QSA q/k/v/o and
@@ -267,7 +268,9 @@ def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q:
       "tiny"  qikp/tiny-random-...: `model.layers.*` prefix, per-expert `.weight` experts
     `mtp` adds the head's `mtp.*` (the original's and ours; the tiny has none). export
     (tools/quantize/quantize_qwen4exp.sh): "ours" with `head_q` (`lm_head` int4) and `mtp_q` (the MTP head's
-    routed experts int4, the rest of the head bf16)."""
+    routed experts int4, the rest of the head bf16). `dense_bf16` ("ours"): these groups' projections ("gdn":
+    in_proj_qkv / in_proj_z / out_proj, "qsa": q / k / v / o_proj) bf16 `.weight` in every layer - the engine's bf16
+    GDN / QSA projections (make_synth.py --dense-bf16)."""
     if form not in ("bf16", "ours", "tiny"):
         raise ValueError(form)
     P = "model." if form == "tiny" else "model.language_model."
@@ -320,9 +323,9 @@ def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q:
             names += [b + "linear_attn.A_log", b + "linear_attn.dt_bias", b + "linear_attn.conv1d.weight",
                       b + "linear_attn.norm.weight", b + "linear_attn.in_proj_a.weight", b + "linear_attn.in_proj_b.weight"]
             for s in GDN_LINEARS:
-                names += lin(f"{b}linear_attn.{s}", q_dense)
+                names += lin(f"{b}linear_attn.{s}", q_dense and "gdn" not in dense_bf16)
         else:
-            names += qsa(b, q_dense)
+            names += qsa(b, q_dense and "qsa" not in dense_bf16)
         if i in ple_layers:
             p = b + "ple."
             names += [p + "conv1d.weight", p + "key_proj.weight", p + "value_proj.weight", p + "norm_conv.weight",

@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
   loader::Q4LoadedModel m =
       loader::load_qwen4exp(devs, snap, max_len, model::Q4Placement::one(pre), loader::LmHeadForm::Int8, layers, mtp);
   const model::Qwen4ExpDesc& d = m.desc;
-  CHECK(d.layers == pre.layers && d.forms.dense == pre.forms.dense);
+  CHECK(d.layers == pre.layers && d.forms.gdn == pre.forms.gdn && d.forms.qsa == pre.forms.qsa);
   CHECK_EQ(m.unconsumed, size_t(0));
   CHECK_EQ(m.parts.size(), size_t(1));
   const loader::Q4DevicePart& P = m.parts[0];
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
   }
   std::printf("qwen4exp_load_checkpoint_test OK: %u layers, dense %s, experts g64%s, %zu B of weights, the PLE table "
               "%zu B pinned in %.1f s (MemAvailable %.1f -> %.1f GB)\n",
-              d.layers, model::q4_form_name(d.forms.dense), mtp ? ", MTP head" : "", P.bytes,
+              d.layers, model::q4_dense_name(d.forms).c_str(), mtp ? ", MTP head" : "", P.bytes,
               m.ple.bytes, m.ple.seconds, m.ple.mem_before / 1e9, m.ple.mem_after / 1e9);
   return 0;
 }

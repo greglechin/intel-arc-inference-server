@@ -38,12 +38,12 @@ namespace loader {
 // rewrite ~67 GB on its first load.
 inline constexpr int kRepackVersion = 1;
 
-// The forms from the names (model::Q4Forms): the dense group from layer 0's linear_attn.in_proj_qkv (a dense model's
-// MLP rows are in it), the shared group from layer 0's mlp.shared_expert.gate_proj (a dense model: the dense group's) -
-// both int4, a bf16 one is refused - and the MTP head's experts from expert 0's gate_proj (Bf16 when the checkpoint has
-// no head). Every member of every group in every layer of `d` must agree, else throws naming the first tensor that
-// does not. A bf16, fused or non-g64 routed expert in the main model is refused by name (the bf16 original is the
-// reference's input, never the engine's).
+// The forms from the names (model::Q4Forms): the GDN group from layer 0's linear_attn.in_proj_qkv, the QSA group from
+// the first QSA layer's self_attn.q_proj (each int4 or bf16), the shared group from layer 0's
+// mlp.shared_expert.gate_proj (a dense model: its mlp.gate_proj; int4, a bf16 one is refused) and the MTP head's
+// experts from expert 0's gate_proj (Bf16 when the checkpoint has no head). Every member of every group in every layer
+// of `d` must agree, else throws naming the first tensor that does not. A bf16, fused or non-g64 routed expert in the
+// main model is refused by name (the bf16 original is the reference's input, never the engine's).
 model::Q4Forms q4_forms(const SafetensorsSet& st, const model::Qwen4ExpDesc& d);
 
 // Every text-model tensor the checkpoint of `d` in forms `f` ships, by name (qwen4exp_ref.expected_names

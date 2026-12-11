@@ -167,9 +167,19 @@ int main() {
     CHECK(d.linear(Q4LinearId::PleKv).shape.K == 2560 && d.linear(Q4LinearId::PleKv).shape.N == 12800);
     CHECK(d.linear(Q4LinearId::LmHead).shape.N == 248320);
     Qwen4ExpDesc head = d;
-    head.forms.dense = head.forms.shared = Q4Form::Bf16;
+    head.forms.gdn = head.forms.qsa = head.forms.shared = Q4Form::Bf16;
     CHECK(head.linear(Q4LinearId::QsaQkvg).kind == model::WeightKind::Bf16);
     CHECK(head.linear(Q4LinearId::QsaO).kind == model::WeightKind::Bf16 && head.linear(Q4LinearId::QsaO).shape.S == 1);
+    // each projection group in its own form: GDN bf16 leaves the QSA rows int4 at their split-K, and the other way
+    Qwen4ExpDesc g = d;
+    g.forms.gdn = Q4Form::Bf16;
+    CHECK(g.linear(Q4LinearId::GdnQkvz).kind == model::WeightKind::Bf16 && g.linear(Q4LinearId::GdnOut).shape.S == 1);
+    CHECK(g.linear(Q4LinearId::QsaQkvg).kind == model::WeightKind::Int4 && g.linear(Q4LinearId::QsaO).shape.S == d.o_s);
+    CHECK(model::q4_dense_name(g.forms) == "gdn bf16, qsa int4" && model::q4_dense_name(d.forms) == "int4");
+    Qwen4ExpDesc q = d;
+    q.forms.qsa = Q4Form::Bf16;
+    CHECK(q.linear(Q4LinearId::GdnOut).kind == model::WeightKind::Int4 && q.linear(Q4LinearId::GdnOut).shape.S == 8);
+    CHECK(q.linear(Q4LinearId::QsaQkvg).kind == model::WeightKind::Bf16 && q.linear(Q4LinearId::QsaO).shape.S == 1);
     bool threw = false;
     try {
       d.linear(Q4LinearId::kCount);
@@ -211,7 +221,7 @@ int main() {
     CHECK_EQ(s4.layers, 4u);
     CHECK_EQ(s4.ple_base, uint64_t(1000));
     CHECK_EQ(s4.qsa_before(4), 1u);
-    CHECK(s4.forms.dense == Q4Form::Int4);
+    CHECK(s4.forms.gdn == Q4Form::Int4 && s4.forms.qsa == Q4Form::Int4);
     const Qwen4ExpDesc r = model::qwen4exp_desc(common::json::parse(real), Q4Forms{});
     CHECK(r.layers == 48 && r.ple_base == 20000000);
     // A seed in the config is read (and held by the check); a synthetic with N = 1 drops the PLE layer.

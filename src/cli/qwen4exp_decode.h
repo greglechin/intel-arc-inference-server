@@ -854,12 +854,13 @@ int run_decode(DecodeArgs a) {
     if (sha == nullptr || *sha == '\0') sha = "unknown";
     std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} | {:d} | {:d} | {:.2f} | {:.2f} |\n", sha, eng.model().desc.layers,
                a.int8_head() ? " int8-head" : "",
-               eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
+               model::q4_dense_name(eng.model().desc.forms) == "bf16" ? " bf16-dense" : "",
                "flash", "", len, a.tg, eng.last_tok_per_s(), ms_per_token);
     // the pp row, a second line as the Kolibri / Qwen paths print it (depth, chunk, ms, t/s).
     if (a.pp)
       std::print("| b70-decode {} qwen4exp L{:d}{}{} {}{} l0 pp | {:d} | {:d} | {:.1f} | {:.2f} |\n", sha, eng.model().desc.layers,
-                 a.int8_head() ? " int8-head" : "", eng.model().desc.forms.dense == model::Q4Form::Bf16 ? " bf16-dense" : "",
+                 a.int8_head() ? " int8-head" : "",
+                 model::q4_dense_name(eng.model().desc.forms) == "bf16" ? " bf16-dense" : "",
                  "flash", "", len, run_chunk,
                  ingest_ms, ingest_ms > 0.0 ? double(run.size()) * 1000.0 / ingest_ms : 0.0);
     print_misses(eng.max_len() - eng.pos(), [&] { eng.generate(1); },

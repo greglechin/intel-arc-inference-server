@@ -1278,7 +1278,7 @@ int main(int argc, char** argv) {
   qwen4exp_rig::Rig rig;
   qwen4exp_rig::build(rig, snap_dir, o);
   std::printf("%s: %u layers, %s dense, flash attention, max_len %u; prompt %u ids\n",
-              snap_dir.c_str(), rig.eng->model().desc.layers, model::q4_form_name(rig.eng->model().desc.forms.dense),
+              snap_dir.c_str(), rig.eng->model().desc.layers, model::q4_dense_name(rig.eng->model().desc.forms).c_str(),
               rig.eng->max_len(), kN);
   if (!dump_path.empty()) {
     // every layer's route rows after a prefill of the first dump_chunks chunks of the ids (kPfC each), for

@@ -20,6 +20,7 @@
 #include "common/json.h"
 #include "common/repack.h"
 #include "l0/cmdlist.h"
+#include "kernels/qwen4exp_kernels.h"
 #include "loader/load_hash.h"
 #include "loader/qwen4exp_repack.h"
 #include "loader/uploader.h"
@@ -86,7 +87,7 @@ void read_layer(const WeightsCache& c, const std::string& piece, Q4HostLayer& h)
 // The cache's layout text and line (load_qwen4exp's --weights-cache).
 std::string cache_layout(const model::Qwen4ExpDesc& d, const char* form) {
   return std::format("{} {:d} layers, dense {}, shared {}, routed experts int4 g64", form, d.layers,
-                     model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared));
+                     model::q4_dense_name(d.forms), model::q4_form_name(d.forms.shared));
 }
 
 std::string cache_line(const WeightsCache& c, double s) {
@@ -626,7 +627,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   std::print("load_qwen4exp: {}\n  model       {} ({}): {:d} of {:d} layers, tensor parallel over two cards (the "
              "embedding in host RAM), dense {}, hyper-connections int8, routed experts int4 g64; {:d} tensors, 0 "
              "unconsumed\n", o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers,
-             model::q4_form_name(d.forms.dense), set.tensors().size());
+             model::q4_dense_name(d.forms), set.tensors().size());
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards{}\n", visual, shards,
              mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
   for (const Q4DevicePart& P : m.parts) {
@@ -723,9 +724,11 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   full.kv8 = kv8;
   full.pf_int8 = pf_int8;
   full.idx_bf16 = qsa_bf16();
-  if (full.dense() && full.forms.dense != model::Q4Form::Int4)
-    throw std::runtime_error(full.name + ": its dense MLP is bf16 - this engine serves the int4 export of a dense model; "
-                             "quantise it with tools/quantize/quantize_qwen4exp.sh");
+  if (model::q4_dense_name(full.forms) != "int4" &&
+      kernels::qwen4exp::shapes_of(full) != &kernels::qwen4exp::kFlashNext)
+    throw std::runtime_error(full.name + ": its GDN / QSA projections are " + model::q4_dense_name(full.forms) +
+                             " - the bf16 projections' kernels are built at Qwen3.8-Flash-Next's widths only; serve "
+                             "this model's int4 export (tools/quantize/quantize_qwen4exp.sh)");
   if (full.dense() && pf_int8)
     throw std::runtime_error(full.name + ": --prefill-backend l0-int8 is not built for a dense model's MLP; use "
                              "--prefill-backend l0, or omit it");
@@ -979,7 +982,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
              "hyper-connections int8, routed experts int4 g64, {:d} subnormal f16 scales; {:d} tensors, every name "
              "accounted for, 0 unconsumed\n",
              o.snap.c_str(), d.name.c_str(), d.architecture.c_str(), d.layers, full.layers, d.qsa_before(d.layers),
-             model::q4_form_name(d.forms.dense), model::q4_form_name(d.forms.shared),
+             model::q4_dense_name(d.forms), model::q4_form_name(d.forms.shared),
              scan.subnormal_scales, set.tensors().size());
   std::print("  skipped     by design: {:d} visual tensors, {:d} bf16 PLE shards (the int8 file replaces them){}\n", visual,
              shards, mtp ? "" : (", " + std::to_string(mtp_skipped) + " mtp.* (the head not loaded)").c_str());
