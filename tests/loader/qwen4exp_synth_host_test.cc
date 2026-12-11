@@ -1,6 +1,7 @@
 // the loader's host half over make_synth.py's synthetic checkpoints - the Python writer and the C++
 // reader held to each other on real files, no device (host only; SKIP 77 without the data).
-//   qwen4exp_synth_host_test <oracle-out/flash-next/synth>      (<dir>/ours/ckpt and ckpt-ple-int8)
+//   qwen4exp_synth_host_test <oracle-out/flash-next/synth>      (<dir>/ours/ckpt and ckpt-ple-int8; <dir>/shb too when
+//   there: make_synth.py --shared-bf16, the shared expert bf16)
 // config.json -> QuantConfig::parse and model::qwen4exp_desc at the checkpoint's 4 layers; the forms from the
 // names (int4 dense / shared, experts g64 = the config's group_size);
 // assert_quant_invariants; every name both ways with the MTP head; every layer and the head repacked, each
@@ -128,6 +129,20 @@ void check_tp_halves(const model::Qwen4ExpDesc& d, uint32_t l, const loader::Q4H
             {&h[0].down[e * dn1 / 2], &h[1].down[e * dn1 / 2]}, d.hidden, d.moe_inter);
   const size_t sg1 = full.shared_gate_up, sgc = h[0].shared_gate_up;
   CHECK_EQ(2 * sgc, sg1);
+  if (d.forms.shared == model::Q4Form::Bf16) {   // bf16 tiles: gate||up's fused columns [SI r, + SI), down's K half
+    const uint32_t H = d.hidden, SI = d.shared_inter;
+    const uint16_t* f = reinterpret_cast<const uint16_t*>(full.shared.data());
+    const std::vector<uint16_t> gu1(f, f + sg1 / 2), dn1(f + sg1 / 2, f + full.shared.size() / 2);
+    for (uint32_t r = 0; r < 2; ++r) {
+      std::vector<uint32_t> cols(SI);
+      for (uint32_t j = 0; j < SI; ++j) cols[j] = SI * r + j;
+      const uint16_t* c = reinterpret_cast<const uint16_t*>(h[r].shared.data());
+      CHECK(loader::q4_tiles_cols(gu1, H, 2 * SI, cols, SI) == std::vector<uint16_t>(c, c + sgc / 2));
+      CHECK(loader::q4_tiles_krows(dn1, SI, H, r * SI / 2, SI / 2) ==
+            std::vector<uint16_t>(c + sgc / 2, c + h[r].shared.size() / 2));
+    }
+    return;
+  }
   const auto u = [](const loader::Q4HostLayer& L, size_t off) { return reinterpret_cast<const uint32_t*>(L.shared.data() + off); };
   join_l1(u(full, 0), u(full, sg1), {u(h[0], 0), u(h[1], 0)}, {u(h[0], sgc), u(h[1], sgc)}, d.hidden, d.shared_inter);
 }
@@ -141,7 +156,9 @@ int main(int argc, char** argv) {
     std::printf("SKIP: no synthetic checkpoint under %s (make_synth.py; validation: r31.synth)\n", root.c_str());
     return 77;
   }
-  for (const char* form : {"ours"}) {
+  for (const char* form : {"ours", "shb"}) {   // shb: make_synth.py --shared-bf16, when made
+    const bool shb = std::string(form) == "shb";
+    if (shb && !fs::exists(fs::path(root) / form / "ckpt" / "config.json")) continue;
     const std::string snap = root + "/" + form + "/ckpt/", ple = root + "/" + form + "/ckpt-ple-int8/";
     std::ifstream f(snap + "config.json");
     std::stringstream s;
@@ -153,7 +170,7 @@ int main(int argc, char** argv) {
     const model::Qwen4ExpDesc d = model::qwen4exp_desc(cfg, loader::q4_forms(set, pre));
     CHECK_EQ(d.layers, 4u);
     CHECK(d.forms.dense == model::Q4Form::Int4);
-    CHECK(d.forms.shared == d.forms.dense && d.forms.mtp_experts == model::Q4Form::Bf16);
+    CHECK(d.forms.shared == (shb ? model::Q4Form::Bf16 : d.forms.dense) && d.forms.mtp_experts == model::Q4Form::Bf16);
     CHECK_EQ(qc.group_size, 64u);
     const loader::QuantScan scan = loader::assert_quant_invariants(set);
     loader::check_quant_scan(qc, scan);
