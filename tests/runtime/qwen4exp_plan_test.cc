@@ -63,8 +63,9 @@
 //       MTP head or the DFlash drafter, and the vision tower on or off at 65536 and the longest auto plan and fit; tp
 //       and Flash-Next refused.
 //   20. The GDN and / or QSA projections bf16: the layer bytes, the budget's non-routed growth a device, tp's send
-//       launches; one card (an engine of --parallel replica) and tp x l0 / l0-int8 x kv bf16 / int8 x MTP / DFlash /
-//       none x 1, 2, 4 requests at 65536 and the longest auto: planned, and fitting with the tier wherever int4 does.
+//       launches; with the shared expert bf16 too (every group), one card, tp and replica x l0 / l0-int8 x kv bf16 /
+//       int8 x MTP / DFlash / none x 1, 2, 4 requests at 65536 and the longest auto (every group bf16 also with the
+//       vision tower): planned, and fitting with the tier wherever int4 does.
 //   21. The bf16 output head (--lm-head bf16), Flash-Next and Qwen4-35B-A3B: every mode, pass, KV form and proposer at
 //       1, 2 and 4 requests, at 65536 and the longest auto: the head's bytes (and the drafter's int8 copy) on the
 //       devices holding it, nothing else moved, and with the tier it fits.
