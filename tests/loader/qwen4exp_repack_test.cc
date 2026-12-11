@@ -50,6 +50,7 @@
 #include "common/repack.h"
 #include "loader/lm_head_int8.h"
 #include "loader/qwen4exp_layout.h"
+#include "loader/qwen4exp_loader.h"
 #include "loader/qwen4exp_repack.h"
 #include "loader/qwen4exp_sources.h"
 #include "loader/qwen4exp_tp_split.h"
@@ -844,6 +845,57 @@ void check_overlay() {
   CHECK(all.text() == " dense-from " + all.dense_from + " groups gdn,qsa,shared form int4 experts-from " +
                           all.experts_from);
   CHECK(Q4Sources{}.text().empty());
+  {   // each switch's weights-cache layout text and disk-tier namespace text (b70-serve appends " lm-head bf16" and
+      // Q4Sources::text() to prefix_disk.model) differ from the default's and from each other's; the default's are
+      // the texts before the switches (the namespace adds nothing, the layout reads as it did)
+    const Qwen4ExpDesc& fn = model::qwen4exp();
+    CHECK(loader::q4_cache_layout(fn, "whole layers,", {}) ==
+          "whole layers, 48 layers, dense int4, shared int4, routed experts int4 g64");
+    CHECK(loader::q4_cache_layout(fn, "tp halves,", {}) ==
+          "tp halves, 48 layers, dense int4, shared int4, routed experts int4 g64");
+    struct Arm {
+      const char* name;
+      bool lm_bf16;
+      Q4Sources s;
+      Q4Forms forms;
+    };
+    const auto src = [&](bool g, bool q, bool sh, Q4Form form, bool experts) {
+      Q4Sources s;
+      if (g || q || sh) {
+        s.dense_from = "/src/dense/";
+        s.gdn = g;
+        s.qsa = q;
+        s.shared = sh;
+        s.dense_form = form;
+      }
+      if (experts) s.experts_from = "/src/experts/";
+      return s;
+    };
+    const Q4Form I4 = Q4Form::Int4, B = Q4Form::Bf16;
+    const std::vector<Arm> arms = {
+        {"default", false, {}, {I4, I4, I4, B}},
+        {"lm-head bf16", true, {}, {I4, I4, I4, B}},
+        {"dense int4 gdn", false, src(true, false, false, I4, false), {I4, I4, I4, B}},
+        {"dense bf16 gdn", false, src(true, false, false, B, false), {B, I4, I4, B}},
+        {"dense bf16 qsa,shared", false, src(false, true, true, B, false), {I4, B, B, B}},
+        {"dense bf16 gdn,qsa,shared", false, src(true, true, true, B, false), {B, B, B, B}},
+        {"experts-from", false, src(false, false, false, B, true), {I4, I4, I4, B}},
+        {"everything", true, src(true, true, true, B, true), {B, B, B, B}},
+    };
+    std::set<std::string> layouts, spaces;
+    for (const Arm& a : arms) {
+      Qwen4ExpDesc d = fn;
+      d.forms = a.forms;
+      const std::string layout = loader::q4_cache_layout(d, "whole layers,", a.s);
+      const std::string space = (a.lm_bf16 ? std::string(" lm-head bf16") : "") + a.s.text();
+      std::printf("  %-26s layout '%s', namespace '%s'\n", a.name, layout.c_str(), space.c_str());
+      CHECK(space.empty() == (std::string(a.name) == "default"));
+      spaces.insert(space);
+      if (!a.lm_bf16 || a.s.on()) layouts.insert(layout);   // the head's form is not the cache's (read every load)
+    }
+    CHECK_EQ(spaces.size(), arms.size());
+    CHECK_EQ(layouts.size(), arms.size() - 1);
+  }
   {
     loader::SafetensorsSet set(exp_dir.string() + "/");
     const loader::Q4Overlay ov = loader::q4_overlay(set, d, all);

@@ -2883,6 +2883,14 @@ target_include_directories(qwen4exp_synth_host_test PRIVATE ${CMAKE_SOURCE_DIR}/
 target_link_libraries(qwen4exp_synth_host_test PRIVATE b70_qwen4exp_loader)
 add_test(NAME qwen4exp_synth_host_test COMMAND qwen4exp_synth_host_test ${B70_Q4EXP_SYNTH_DIR})
 set_tests_properties(qwen4exp_synth_host_test PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# The second checkpoint's switches (--dense-from / --dense-form, --experts-from) over <synth>/dense and <synth>/shb:
+# each overlaid repack against the checkpoints' own, field by field (host only; SKIP 77 without both).
+add_executable(qwen4exp_overlay_synth_test loader/qwen4exp_overlay_synth_test.cc)
+target_include_directories(qwen4exp_overlay_synth_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(qwen4exp_overlay_synth_test PRIVATE b70_qwen4exp_loader)
+add_test(NAME qwen4exp_overlay_synth_test COMMAND qwen4exp_overlay_synth_test ${B70_Q4EXP_SYNTH_DIR})
+set_tests_properties(qwen4exp_overlay_synth_test PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77
+  TIMEOUT 3600)
 add_executable(qwen4exp_load_checkpoint_test loader/qwen4exp_load_checkpoint_test.cc)
 target_include_directories(qwen4exp_load_checkpoint_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen4exp_load_checkpoint_test PRIVATE b70_qwen4exp_loader b70_l0)

@@ -84,13 +84,7 @@ void read_layer(const WeightsCache& c, const std::string& piece, Q4HostLayer& h)
   r.close();
 }
 
-// The cache's layout text and line (load_qwen4exp's --weights-cache). The head's form is not in it: the pieces are the
-// layers' bytes, and the head is read and quantised at every load.
-std::string cache_layout(const model::Qwen4ExpDesc& d, const char* form, const Q4Sources& sources) {
-  return std::format("{} {:d} layers, dense {}, shared {}, routed experts int4 g64{}", form, d.layers,
-                     model::q4_dense_name(d.forms), model::q4_form_name(d.forms.shared), sources.text());
-}
-
+// The cache's line (load_qwen4exp's --weights-cache).
 std::string cache_line(const WeightsCache& c, double s) {
   if (!c.on()) return "";
   size_t bytes = 0;
@@ -484,7 +478,8 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
   size_t mirror_bytes[2] = {0, 0};
   // --weights-cache: each card's halves as pieces `layer-<l>.card-<r>`; a hit reads them in place of the repack and
   // the cut, the next layer's while this one uploads.
-  const WeightsCache cache(weights_cache, d.name + "-tp", o.snap, cache_layout(d, "tp halves,", sources), "repack v" + std::to_string(kRepackVersion));
+  const WeightsCache cache(weights_cache, d.name + "-tp", o.snap, q4_cache_layout(d, "tp halves,", sources),
+                           "repack v" + std::to_string(kRepackVersion));
   const auto piece = [](uint32_t l, uint32_t r) { return std::format("layer-{:02d}.card-{:d}", l, r); };
   // a hit reads each card's layer l into cached[card][l % 2]: the same two host layers each time, so the reads land
   // in pages already mapped (into a new layer each time they waited 13.6 s of a 22.4 s warm cached tp layer loop)
@@ -662,6 +657,11 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
 }
 
 }  // namespace
+
+std::string q4_cache_layout(const model::Qwen4ExpDesc& d, const char* form, const Q4Sources& sources) {
+  return std::format("{} {:d} layers, dense {}, shared {}, routed experts int4 g64{}", form, d.layers,
+                     model::q4_dense_name(d.forms), model::q4_form_name(d.forms.shared), sources.text());
+}
 
 size_t Q4LoadedModel::total_bytes() const {
   size_t t = 0;
@@ -855,7 +855,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   LayerReadAhead ahead(set, d.prefix, d.layers);
   // --weights-cache: each layer whole as the piece `layer-<l>` (one card places whole layers); a hit reads it in
   // place of the repack.
-  const WeightsCache cache(weights_cache, d.name + "-whole", o.snap, cache_layout(d, "whole layers,", sources),
+  const WeightsCache cache(weights_cache, d.name + "-whole", o.snap, q4_cache_layout(d, "whole layers,", sources),
                            "repack v" + std::to_string(kRepackVersion));
   if (cache.hit()) ck.cached_layers(d.layers);
   double cache_s = 0;

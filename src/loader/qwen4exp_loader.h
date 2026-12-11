@@ -114,6 +114,11 @@ struct Q4LoadedModel {
 // True when `snapshot_dir`'s config.json says model_type "qwen4_exp" (or "qwen4_exp_text") - the CLIs' dispatch.
 bool is_qwen4exp_checkpoint(const std::string& snapshot_dir);
 
+// The weights cache's layout text (load_qwen4exp's --weights-cache; `form`: "whole layers," or "tp halves,"): the
+// layers' forms and the second checkpoint's sources, so a switch that changes the repacked bytes reads its own entry.
+// The head's form is not in it: the pieces are the layers' bytes, and the head is read and quantised at every load.
+std::string q4_cache_layout(const model::Qwen4ExpDesc& d, const char* form, const Q4Sources& sources);
+
 
 // The descriptor load_qwen4exp would build, from config.json and the tensor names alone (no device, no tensor
 // read): the CLI's planner needs it before the load (--layers auto, --parallel, --max-len auto).
