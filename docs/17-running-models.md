@@ -197,7 +197,7 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
 - **Other requests.** An image is decoded and encoded on its request's own thread, one image at a time across the
   server: a large image delays other requests' images, not their text.
 - **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch at the default 4,194,304
-  pixels: 1.244 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next (2560) and 1.2 GB on Qwen4-35B-A3B
+  pixels: 1.248 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next (2560) and 1.2 GB on Qwen4-35B-A3B
   (2048); 1.77 GB at the processor's 16,777,216. With `--vision on` the plan keeps it off card 0 before the context and
   the experts are sized (the startup chart counts it in card 0's reserve; `--vision-max-pixels` shrinks its scratch);
   without it none of it is held. Only card 0 runs the tower. On one card and under `tp` card 0's plan gives up its bytes
@@ -212,12 +212,11 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps its context on one card
   (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to the host tier instead;
   see [Memory: the expert tier](#memory-the-expert-tier).
-- **Without `--vision`.** The server loads no tower and plans the same memory and context as a release without image
-  input. The target's attention preps (and the Qwen4 engines' indexer preps) are the M-RoPE builds either way, and a
-  text request's three positions are its index, so they read the rotary table rows the plain builds read; the binaries
-  are not release 1.7.0's ([12-kernels.md](12-kernels.md#m-rope-the-_mr-twins): 326 `_MR` builds added, 115 plain
-  builds no longer built). `tools/probe/mrope_pocl.py` checks on the CPU that the `_MR` builds at identity positions
-  are the plain builds' bits; step 1 of `qwen_media_test` and `qwen4exp_media_test` checks it on a card.
+- **Without `--vision`.** No tower is loaded and no VRAM is held for images, so the planned context is what it is
+  without image input. The attention preps of the three Qwen models (and the indexer preps of Qwen4-35B-A3B and
+  Qwen3.8-Flash-Next) are the M-RoPE builds either way: a text request's three positions are its index, so they read
+  the rotary table rows the single-position builds read, bit for bit on the CPU (`tools/probe/mrope_pocl.py`).
+  [12-kernels.md](12-kernels.md#m-rope-the-_mr-twins) lists the binaries and what was compared.
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
   sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
   tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one.
