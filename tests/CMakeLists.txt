@@ -2866,6 +2866,9 @@ if(B70_Q4EXP)
     kernel_q4_ple_gather_M1_BF16_ST
     kernel_q4_ple_gather_M1_F32 kernel_q4_ple_block_M1 kernel_gemv_bf16_M1_K2560_N12800
     kernel_gemv_bf16_M1_K2560_N248320 kernel_gemv_i8w_M1_K2560_N248320 kernel_argmax_stage1_M1 kernel_argmax_stage2)
+  # the bf16 projections' arm (kernels::qwen4exp::dense_bf16_variants: GDN and / or QSA bf16)
+  list(APPEND B70_Q4EXP_DECODE_KERNELS kernel_gemv_bf16_M1_K2560_N16384 kernel_gemv_bf16_M1_K2560_N13312
+    kernel_gemv_bf16_M1_K6144_N2560 kernel_attn_prep_M1_Q24KV2_S1 kernel_q4_hc_combine_norm_M1_S1)
   # Host: the names the capture binds (kernels::qwen4exp::decode_variants) are exactly this list.
   add_executable(qwen4exp_variant_names_test kernels/qwen4exp_variant_names_test.cc)
   target_include_directories(qwen4exp_variant_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -3110,6 +3113,9 @@ if(B70_Q4EXP)
     kernel_q4_qsa_M4096_T512_W256_PF_I4H kernel_q4_ple_gather_M4096_BF16_PF kernel_q4_ple_gather_M4096_F32_PF
     kernel_q4_pf_ple_C4096 kernel_pf_dequant_slab_K2560_N16384_L0_BS kernel_pf_dequant_slab_K2560_N13312_L0_BS
     kernel_pf_gemm_T0_R kernel_pf_gemm_T0_B16_R kernel_pf_gemm_T0_HCFIN_R)
+  # the bf16 projections' slabs (kernels::qwen4exp::pf_dense_bf16_variants: GDN and / or QSA bf16)
+  list(APPEND B70_Q4EXP_PREFILL_KERNELS kernel_q4_pf_bf16_slab_K2560_N16384 kernel_q4_pf_bf16_slab_K6144_N2560
+    kernel_q4_pf_bf16_slab_K2560_N13312)
   # Host: the names the walk binds (kernels::qwen4exp::prefill_variants) are exactly this list.
   add_executable(qwen4exp_pf_variant_names_test kernels/qwen4exp_pf_variant_names_test.cc)
   target_include_directories(qwen4exp_pf_variant_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -3625,6 +3631,9 @@ if(B70_Q4EXP AND B70_MTP)
   set(_q4mtp_reused ${B70_Q4EXP_DECODE_KERNELS} ${B70_Q4EXP_PREFILL_KERNELS} kernel_argmax_stage1_M2
     kernel_argmax_stage1_M3 kernel_argmax_stage1_M4 kernel_draft_prob_N248320_U248077 ${_q4moe_per_row}
     kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_up_mix_M4096_I_D512_R4C64_Q8)   # the head's pass up-mix
+  foreach(MM 2 3 4)   # the bf16 projections' qkv||z at the verify rows (src/kernels/CMakeLists.txt's one-card block)
+    list(APPEND _q4mtp_reused kernel_gemv_bf16_M${MM}_K2560_N16384)
+  endforeach()
   if(TARGET qwen4exp_snapshot_gpu_test)   # its `mtp` mode binds the head's lists
     add_dependencies(qwen4exp_snapshot_gpu_test ${B70_Q4EXP_MTP_KERNELS})
   endif()

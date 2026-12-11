@@ -85,8 +85,9 @@ void prepare_mixer_slabs(l0::Context& ctx, prefill::Context& cx, prefill::Kernel
 // walk's own slab kernels (q4_hc_slab_i8, q4_hc_up_slab_i8): the same words a chunk would unpack.
 void prepare_hc_slabs(l0::Context& ctx, prefill::Context& cx, prefill::KernelCache& kc, const model::Qwen4ExpDesc& d,
                       loader::Q4DevicePart& part, size_t bytes);
-// The int8 walk's state for device `part`'s layers at the scratch's rows, with every one of its four int4 dense linears'
-// column scales computed now (pf_colmax_rot, one wait each: outside any chunk).
+// The int8 walk's state for device `part`'s layers at the scratch's rows, with every one of its int4 mixer linears'
+// column scales computed now (pf_colmax_rot, one wait each: outside any chunk); a bf16 one runs its bf16 slab. Null
+// when no mixer linear is int4 (both projection groups bf16: the `l0` walk).
 std::unique_ptr<prefill::Int8State> prepare_pf_int8(l0::Context& ctx, prefill::Context& cx, prefill::KernelCache& kc,
                                                     const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& card,
                                                     uint32_t rows);

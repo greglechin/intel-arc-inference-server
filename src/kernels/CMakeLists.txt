@@ -1684,6 +1684,43 @@ if(B70_Q4EXP)
 endif()
 # ==== Qwen3.8-Flash-Next decode ==== (end) ====
 
+# ==== Qwen3.8-Flash-Next's bf16 projections, one card ==== (begin) ====
+# Additive only: new names. A checkpoint whose GDN projections (in_proj_qkv, in_proj_z, out_proj) and / or QSA
+# projections (q / k / v / o_proj) are bf16 `.weight` (model::Q4Forms' gdn / qsa; kernels::qwen4exp::
+# dense_bf16_variants, pf_dense_bf16_variants): gemv_bf16 at qkv||z 2560 x 16384 and at out_proj / o_proj 6144 x 2560
+# at every list's rows - 1 (decode), 2..4 (the verify lists), 5..8 (the drafter's 8-row lists) and the 16-row list's
+# ROWG groups - and the bf16 slabs at both for the prompt pass (`l0`, and `l0-int8`, which runs a bf16 linear on its
+# slab). q||gate||k||v 2560 x 13312 (its gemv_bf16, ROWG and slab), attn_prep _S1 with its KV8 and paged twins, the
+# combines' _S1 and out_proj / o_proj at 1..4 rows are the MTP head's builds.
+if(B70_Q4EXP)
+  add_gemv_bf16_variant(1 2560 16384 64 1)   # qkv||z bf16
+  foreach(row "2560 16384" "6144 2560")
+    separate_arguments(f UNIX_COMMAND "${row}")
+    list(GET f 0 K)
+    list(GET f 1 N)
+    add_ocloc_kernel(q4_pf_bf16_slab_K${K}_N${N} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/slab_bf16.cl
+                     DEFINES K=${K} N=${N})
+  endforeach()
+  if(B70_MTP)
+    foreach(MM 2 3 4)
+      add_gemv_bf16_variant(${MM} 2560 16384 64 1)
+    endforeach()
+  endif()
+  if(B70_MTP AND B70_VERIFY_M8)
+    foreach(MM 5 6 7 8)
+      add_gemv_bf16_variant(${MM} 2560 16384 64 1)
+      add_gemv_bf16_variant(${MM} 6144 2560 64 1)
+    endforeach()
+    foreach(_kn "2560 16384" "6144 2560")   # the 16-row list's row groups (add_gemv_bf16_rowg)
+      separate_arguments(_kn)
+      list(GET _kn 0 _k)
+      list(GET _kn 1 _n)
+      add_gemv_bf16_rowg(${_k} ${_n} _rg)
+    endforeach()
+  endif()
+endif()
+# ==== Qwen3.8-Flash-Next's bf16 projections, one card ==== (end) ====
+
 # ==== Qwen3.8-Flash-Next tensor parallel decode (`--parallel tp`) ==== (begin) ====
 # Additive only: new names; q4_qsa_attn.cl's Q4_Q_HEADS / Q4_KV_HEADS and q4_moe.cl's MOE_TP_PART are unset in every
 # existing binary. A card's M = 1 decode list at model::q4_tp_card's shapes (runtime/qwen4exp/qwen4exp_capture.cc, tp):

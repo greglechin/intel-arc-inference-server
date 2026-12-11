@@ -1639,7 +1639,7 @@ void prepare_mixer_slabs(l0::Context& ctx, prefill::Context& cx, prefill::Kernel
   decltype(part.mixer_weights) weights;
   for (const loader::Q4Layer& layer : part.layers)
     for (const loader::DeviceWeight* w : {layer.gdn_qkvz.get(), layer.gdn_out.get(), layer.qsa_qkvg.get(), layer.qsa_o.get()}) {
-      if (!w) continue;
+      if (!w || w->kind != model::WeightKind::Int4) continue;   // mixer_slab_plan's: a bf16 linear keeps its tiles
       const uint32_t K = w->shape.K, N = w->shape.N;
       if (i8) {   // the int8 walk's requant of each slab (the scales prepare_pf_int8's), the slabs back to back
         const uint32_t Kq = int8_padded_k(K);
@@ -1919,16 +1919,17 @@ void prefill_head_tp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPre
 std::unique_ptr<prefill::Int8State> prepare_pf_int8(l0::Context& ctx, prefill::Context& cx, prefill::KernelCache& kc,
                                                     const loader::Q4DevicePart& part, const model::Qwen4ExpDesc& card,
                                                     uint32_t rows) {
+  if (pf_int8_max_k(card) == 0) return nullptr;   // every mixer linear bf16: their bf16 slabs, as `l0`
   auto q = std::make_unique<prefill::Int8State>(ctx, pf_int8_max_k(card), rows);
   for (uint32_t l = part.first; l < part.end; ++l) {
     const loader::Q4Layer& L = part.layer(l);
     const loader::DeviceWeight* ws[2] = {card.is_qsa(l) ? L.qsa_qkvg.get() : L.gdn_qkvz.get(),
                                          card.is_qsa(l) ? L.qsa_o.get() : L.gdn_out.get()};
     for (const loader::DeviceWeight* w : ws) {
-      require(w && w->kind == model::WeightKind::Int4 && w->shape.layout == 0,
-              "layer " + std::to_string(l) + "'s dense linears are not int4 layout 0: the int8 prompt pass rotates "
-              "those only");
-      q->scales(cx, kc, *w);
+      require(w && (w->kind == model::WeightKind::Bf16 || w->shape.layout == 0),
+              "layer " + std::to_string(l) + "'s int4 mixer linears are not layout 0: the int8 prompt pass rotates "
+              "those");
+      if (w->kind == model::WeightKind::Int4) q->scales(cx, kc, *w);   // a bf16 one runs its bf16 slab
     }
   }
   return q;

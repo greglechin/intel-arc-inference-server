@@ -329,17 +329,20 @@ namespace {
 constexpr model::Q4LinearId kMixerLinears[] = {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut,
                                               model::Q4LinearId::QsaQkvg, model::Q4LinearId::QsaO};
 }  // namespace
+// (the int8 walk rotates the int4 mixer linears only: a bf16 one runs its bf16 slab)
 uint32_t pf_int8_max_k(const model::Qwen4ExpDesc& d) {
   uint32_t k = 0;
-  for (model::Q4LinearId id : kMixerLinears) k = std::max(k, int8_padded_k(d.linear(id).shape.K));
+  for (model::Q4LinearId id : kMixerLinears)
+    if (d.linear(id).kind == model::WeightKind::Int4) k = std::max(k, int8_padded_k(d.linear(id).shape.K));
   return k;
 }
 size_t pf_int8_bytes(const model::Qwen4ExpDesc& d, uint32_t rows) {
-  if (!d.pf_int8) return 0;
+  if (!d.pf_int8 || pf_int8_max_k(d) == 0) return 0;   // no int4 mixer linear: no int8 walk state (prepare_pf_int8)
   const Int8ScratchSizes sc = int8_scratch_sizes(pf_int8_max_k(d), rows);
   size_t b = sc.xq + sc.xs + sc.w8;
   std::vector<uint32_t> ks;
   for (model::Q4LinearId id : kMixerLinears) {
+    if (d.linear(id).kind != model::WeightKind::Int4) continue;
     const model::GemvShape sh = d.linear(id).shape;
     const bool qsa = id == model::Q4LinearId::QsaQkvg || id == model::Q4LinearId::QsaO;
     uint32_t layers = 0;
@@ -440,9 +443,9 @@ std::vector<DevicePlan> plan(const model::Qwen4ExpDesc& d, const model::Q4Placem
 
 MixerSlabPlan mixer_slab_plan(const model::Qwen4ExpDesc& card, uint32_t first, uint32_t end) {
   MixerSlabPlan result;
-  if (model::q4_dense_name(card.forms) != "int4") return result;
   const uint32_t qa = count_qsa(card, first, end);
   for (const model::Q4LinearId id : kMixerLinears) {
+    if (card.linear(id).kind != model::WeightKind::Int4) continue;   // a bf16 linear runs its bf16 slab each chunk
     const bool qsa = id == model::Q4LinearId::QsaQkvg || id == model::Q4LinearId::QsaO;
     const uint32_t layers = qsa ? qa : end - first - qa;
     const model::GemvShape shape = card.linear(id).shape;

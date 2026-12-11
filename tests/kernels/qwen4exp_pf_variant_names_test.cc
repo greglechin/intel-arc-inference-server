@@ -1,6 +1,7 @@
 // the binaries a Qwen3.8-Flash-Next prefill chunk binds (kernels::qwen4exp::prefill_variants - the
-// names runtime/qwen4exp/qwen4exp_prefill.cc forms) for both attention forms and both PLE scale forms, against the ones the build makes for it (passed as arguments: tests/CMakeLists.txt's
-// B70_Q4EXP_PREFILL_KERNELS, `kernel_<name>` - src/kernels/CMakeLists.txt's block, plus the reused names other
+// names runtime/qwen4exp/qwen4exp_prefill.cc forms) for both attention forms, both PLE scale forms and the GDN / QSA
+// projections' forms (int4 or bf16 each), against the ones the build makes for it (passed as arguments:
+// tests/CMakeLists.txt's B70_Q4EXP_PREFILL_KERNELS, `kernel_<name>` - src/kernels/CMakeLists.txt's block, plus the reused names other
 // blocks build: pf_gemm_T0, Qwen3.8's pf_gdn_*, q4_route_M1, Kolibri's 6144 x 2560 slab). Host only: a
 // name the walk would ask for that no CMake line builds fails here on the Mac, not at prepare_prefill on the GPU machine; and
 // nothing listed is dead. Also pins the prefill constants the walk and the planner share with the kernels' names.
@@ -60,9 +61,23 @@ int main(int argc, char** argv) {
   CHECK_EQ(kq::pf_attn_prep_q4_variant(), std::string("pf_attn_prep_q16_Q24KV2"));
   CHECK_EQ(kq::pf_gate_q4_variant(), std::string("pf_attn_Q24KV2"));
   std::set<std::string> bound;
-  for (bool ple_bf16 : {false, true})
-    for (unsigned C : {kq::kPfC, kq::kPfCWide})   // the 2048- and the 4096-row chunk's scratch
-      for (const std::string& v : kq::prefill_variants(ple_bf16, C)) bound.insert(v);
+  for (const model::Q4Form g : {model::Q4Form::Int4, model::Q4Form::Bf16})   // the projections' forms, each group's
+    for (const model::Q4Form q : {model::Q4Form::Int4, model::Q4Form::Bf16}) {
+      model::Qwen4ExpDesc f = model::qwen4exp();
+      f.forms.gdn = g;
+      f.forms.qsa = q;
+      for (bool ple_bf16 : {false, true})
+        for (unsigned C : {kq::kPfC, kq::kPfCWide})   // the 2048- and the 4096-row chunk's scratch
+          for (const std::string& v : kq::prefill_variants(f, ple_bf16, C)) bound.insert(v);
+    }
+  // the export's walk binds no bf16 projection slab; both groups bf16 bind all three
+  CHECK(kq::pf_dense_bf16_variants(model::qwen4exp()).empty());
+  {
+    model::Qwen4ExpDesc f = model::qwen4exp();
+    f.forms.gdn = f.forms.qsa = model::Q4Form::Bf16;
+    CHECK_EQ(kq::pf_dense_bf16_variants(f).size(), size_t(4));
+    CHECK_EQ(kq::pf_dense_bf16_variants(f)[0], std::string("q4_pf_bf16_slab_K2560_N16384"));
+  }
   for (const std::string& v : bound)
     if (!built.count(v)) {
       std::fprintf(stderr, "the Qwen3.8-Flash-Next prefill walk binds %s, which B70_Q4EXP_PREFILL_KERNELS does not list\n",

@@ -497,6 +497,23 @@ inline std::vector<std::string> kv8_variants(std::vector<std::string> v, bool kv
   return v;
 }
 
+// The bf16 projections (model::Q4Forms' gdn / qsa Bf16; built at Flash-Next's shapes, loader::load_qwen4exp refuses
+// another set's): what a one-card list at M rows binds for them beside the int4 arm's names - gemv_bf16 (the 16-row
+// list's ROWG groups, bf16_m_variant) for qkv||z and out_proj, q||gate||k||v and o_proj, attn_prep _S1 (q||gate||k||v
+// as one slice), and the combine folding out_proj's / o_proj's one slice (_S1).
+inline std::string bf16_m_variant(unsigned M, unsigned K, unsigned N);
+inline std::vector<std::string> dense_bf16_variants(const model::Qwen4ExpDesc& d, unsigned M) {
+  const Q4Shapes& sh = shapes(d);
+  const bool g = d.forms.gdn == model::Q4Form::Bf16, q = d.forms.qsa == model::Q4Form::Bf16;
+  std::vector<std::string> v;
+  if (g) v.push_back(bf16_m_variant(M, sh.hidden, sh.qkvz_n()));
+  if (q) v.push_back(bf16_m_variant(M, sh.hidden, sh.qkvg_n()));
+  if (q) v.push_back(attn_prep_q4_variant(M, 1u, sh));
+  if (g || q) v.push_back(bf16_m_variant(M, sh.z_n(), sh.hidden));
+  if (g || q) v.push_back(hc_combine_norm_variant(M, HcSrc::Slices, 1, true, sh));
+  return v;
+}
+
 // Every binary an M = 1 decode list binds, for a head form and
 // the PLE scale form. Two-card lists add nothing new (the materialising _Y_NN is in every list: the PLE
 // layer's prologue). Capture checks each exists before appending a command;
@@ -568,11 +585,13 @@ inline std::vector<std::string> dense_head_variants(const Q4Shapes& sh) {
   return {gemv_bf16_variant(1, sh.hidden, 2 * sh.dense, gemv_bf16_tiling(2 * sh.dense)), dense_silu_variant(1, sh.dense, 1),
           gemv_bf16_variant(1, sh.dense, sh.hidden, gemv_bf16_tiling(sh.hidden))};
 }
-// The descriptor's forms (int4 dense and shared: loader::q4_forms refuses any other) at its shape set.
+// The descriptor's forms (int4 shared: loader::q4_forms refuses a bf16 one; the projections by dense_bf16_variants)
+// at its shape set.
 inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bool int8_head, bool ple_bf16_scale = true) {
   std::vector<std::string> v = decode_variants(int8_head, ple_bf16_scale, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, 1, LinearKind::Gemv, shapes(d))) v.push_back(n);
+  for (const std::string& n : dense_bf16_variants(d, 1)) v.push_back(n);
   return kv8_variants(v, d.kv8);
 }
 
@@ -855,11 +874,23 @@ inline std::vector<std::string> pf_dense_variants(const model::Qwen4ExpDesc& c, 
   if (fold) v.push_back(pf_hc_combine_norm_variant(HcSrc::Slices, false, C, sh));
   return v;
 }
+// The bf16 projections' slabs (`c`: one card's descriptor or a tp card's, model::q4_tp_card): each bf16 mixer linear's
+// prefill/slab_bf16.cl at its K x N, before the same pf_gemm.
+inline std::vector<std::string> pf_dense_bf16_variants(const model::Qwen4ExpDesc& c) {
+  std::vector<std::string> v;
+  for (const model::Q4LinearId id : {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut, model::Q4LinearId::QsaQkvg,
+                                     model::Q4LinearId::QsaO}) {
+    const model::Q4Linear l = c.linear(id);
+    if (l.kind == model::WeightKind::Bf16) v.push_back(pf_bf16_slab_variant(l.shape.K, l.shape.N));
+  }
+  return v;
+}
 inline std::vector<std::string> prefill_variants(const model::Qwen4ExpDesc& d, bool ple_bf16_scale = true,
                                                 unsigned C = kPfC) {
   std::vector<std::string> v = prefill_variants(ple_bf16_scale, C, shapes(d));
   if (d.dense())
     for (const std::string& n : pf_dense_variants(d, C, true, shapes(d))) v.push_back(n);
+  for (const std::string& n : pf_dense_bf16_variants(d)) v.push_back(n);
   return v;
 }
 
@@ -895,8 +926,9 @@ inline std::string pf_moe_i8_dn_variant(const model::Qwen4ExpDesc& card, bool ta
 inline constexpr unsigned kPfMoeI8DnCols = 256;
 inline constexpr unsigned kPfMoeI8QuantRows = 4;   // pf_moe_i8_quant's tokens a work-group
 
-// The int8 walk's binaries (desc.pf_int8) for `card`'s four int4 dense linears (one card's descriptor, or a tp
-// card's: model::q4_tp_card) - the rotating quantiser at each K, the requant (_PAD where K is not whole 1024 blocks),
+// The int8 walk's binaries (desc.pf_int8) for `card`'s int4 mixer linears (one card's descriptor, or a tp card's:
+// model::q4_tp_card; a bf16 one runs its bf16 slab under the int8 walk too) - the rotating quantiser at each K, the
+// requant (_PAD where K is not whole 1024 blocks),
 // pf_gemm_i8 and its bf16-output form, each also in 128-row work-groups (pf_gemm_i8_wg_m); and the experts' pf_moe_i8
 // binaries where they are built.
 inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card) {
@@ -904,6 +936,7 @@ inline std::vector<std::string> pf_int8_variants(const model::Qwen4ExpDesc& card
                                 pf_gemm_i8_m128_variant("pf_gemm_i8_B16"), pf_hcfin_i8_variant(card.hidden)};
   for (model::Q4LinearId id : {model::Q4LinearId::GdnQkvz, model::Q4LinearId::GdnOut, model::Q4LinearId::QsaQkvg,
                                model::Q4LinearId::QsaO}) {
+    if (card.linear(id).kind != model::WeightKind::Int4) continue;
     const unsigned K = card.linear(id).shape.K;
     for (const std::string& b : {pf_quant_had_variant(K), pf_requant_rot_variant(0, K % 1024 != 0)})
       if (std::find(v.begin(), v.end(), b) == v.end()) v.push_back(b);
@@ -1160,6 +1193,7 @@ inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, un
   std::vector<std::string> v = verify_variants(M, int8_head, ple_bf16_scale, k, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, M, k, shapes(d))) v.push_back(n);
+  for (const std::string& n : dense_bf16_variants(d, M)) v.push_back(n);
   return kv8_variants(v, d.kv8);
 }
 inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, unsigned M, bool int8_head,
@@ -1251,6 +1285,7 @@ inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool
       v.push_back(n);
   if (d.dense())
     for (const std::string& n : dense_variants(d, M, k, sh)) v.push_back(n);
+  for (const std::string& n : dense_bf16_variants(d, M)) v.push_back(n);
   if (head)   // the head's KV pass
     for (const std::string& h : {mtp_variant(M, false, sh), fc_variant(M, sh), fc_variant(kMtpVerifyRows, sh),
                                  qkvg_m_variant(M, false, LinearKind::Gemv, sh), attn_prep_q4_variant(M, 1u, sh)})
