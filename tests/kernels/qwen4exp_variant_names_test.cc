@@ -171,7 +171,7 @@ int check_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const
 }
 
 // Flash-Next's `_MR` names every list binds: one card and a tp card, bf16 and int8 KV, and the prompt pass at every
-// chunk width the walk runs (set_bound / tp_bound stop at 4096 rows; the pool block's 8192 and 16384 are built too).
+// chunk width the walk runs (set_bound / tp_bound stop at 8192 rows; the pool block's 16384 is built too).
 std::set<std::string> flash_next_mr_bound() {
   std::set<std::string> b;
   const model::Qwen4ExpDesc& f = model::qwen4exp();
@@ -188,15 +188,14 @@ std::set<std::string> flash_next_mr_bound() {
           if (n.find("_MR") != std::string::npos) b.insert(n);
       }
   for (bool kv8 : {false, true})
-    for (bool ple_bf16 : {false, true})
-      for (unsigned C : {8192u, kq::kPfCMax}) {
-        model::Qwen4ExpDesc d = f;
-        d.kv8 = kv8;
-        for (const std::vector<std::string>& v :
-             {kq::prefill_variants(d, ple_bf16, C), kq::tp_prefill_variants(d, ple_bf16, C)})
-          for (const std::string& n : kq::kv8_variants(v, kv8))
-            if (n.find("_MR") != std::string::npos) b.insert(n);
-      }
+    for (bool ple_bf16 : {false, true}) {
+      model::Qwen4ExpDesc d = f;
+      d.kv8 = kv8;
+      for (const std::vector<std::string>& v :
+           {kq::prefill_variants(d, ple_bf16, kq::kPfCMax), kq::tp_prefill_variants(d, ple_bf16, kq::kPfCMax)})
+        for (const std::string& n : kq::kv8_variants(v, kv8))
+          if (n.find("_MR") != std::string::npos) b.insert(n);
+    }
   return b;
 }
 

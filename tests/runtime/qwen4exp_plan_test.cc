@@ -52,12 +52,13 @@
 //       same, and with several requests on one card the shared 16 rows' stage (Qwen4ExpEngine::build_rows), on
 //       tp the row cards (Qwen4ExpTpEngine::build_rows); under tp the prompt pass's rows startup picks (the 8192-row
 //       scratch up to 98304) fit with every routed expert still on the cards.
-//   17. The vision tower's bytes on device 0 under Qwen4-35B-A3B's plan.
+//   17. The vision tower's bytes on device 0 under Qwen4-35B-A3B's plan; under tp the prompt pass's rows startup picks
+//       fit what the tower leaves.
 //   18. The same for Flash-Next (out_hidden 2560): one card (--layers auto) and tp x l0 / l0-int8 x kv bf16 / int8 x
 //       the MTP head or the DFlash drafter x 1, 2 and 4 requests (tp) at 65536 and the longest context that keeps
-//       every card an expert cache: the tower's bytes come off device 0, every plan builds and fits what is left, the
-//       tier sized without the tower would not fit; the experts moved to the host tier, the projected decode and the
-//       context lost are printed per mode.
+//       every card an expert cache: the tower's bytes come off device 0, every plan builds and fits what is left
+//       (under tp at the prompt pass's rows startup picks too), the tier sized without the tower would not fit; the
+//       experts moved to the host tier, the projected decode and the context lost are printed per mode.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -145,10 +146,11 @@ bool any_fit(const Qwen4ExpDesc& d, uint32_t n, uint32_t max_len, bool mtp) {
 
 // tp's prompt-pass rows at `max_len` with the shape set built up to 8192 rows (cli/qwen4exp_decode.h's tp_chunk_choice,
 // host memory holding any tier): the plan at those rows with each card's tier fits, and a plan that keeps every routed
-// expert on the cards at kPfC still does at them. The rows it picks.
+// expert on the cards at kPfC still does at them. The rows it picks. `caps`: the cards' bytes (card 0's less a vision
+// tower's).
 uint32_t tp_rows_fit(const Qwen4ExpDesc& d, uint32_t max_len, bool mtp, const model::DFlashDesc* df,
-                     loader::DraftFormat format) {
-  const std::array<size_t, model::kQ4TpCards> caps = {kCard, kCard};
+                     loader::DraftFormat format,
+                     const std::array<size_t, model::kQ4TpCards>& caps = {kCard, kCard}) {
   const Q4Placement pl = Q4Placement::tp2(d, model::Q4TpEnds::Split);
   const auto at = [&](uint32_t rows) {
     return rq::tp_expert_budget(d, pl, max_len, true, mtp, true, caps, kReserve, rows, df, format);
@@ -1481,6 +1483,7 @@ int main(int argc, char** argv) {
                     fit.push_back(c[0]);
                   }
                   CHECK(rq::fits(fit, vcaps, kReserve));
+                  tp_rows_fit(d, L, true, nullptr, loader::DraftFormat::Int8, vcaps);   // the rows startup picks
                 } else {
                   std::vector<rq::DevicePlan> fit = pd;
                   rq::apply_tier(fit, d, rq::fill_tier(d, b, nullptr));
@@ -1661,6 +1664,7 @@ int main(int argc, char** argv) {
                   };
                   CHECK(rq::fits(apply(b), vcaps, kReserve));
                   if (b0.cache[0] > 0) CHECK(!rq::fits(apply(b0), vcaps, kReserve));
+                  tp_rows_fit(d, L, mtp, df, i4, vcaps);   // the prompt pass's rows startup picks
                   // the experts a layer resident on each card without the tower and with it
                   const std::vector<uint32_t> none;
                   for (uint32_t card = 0; card < 2; ++card) {
