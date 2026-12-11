@@ -52,6 +52,9 @@
 //       same, and with several requests on one card the shared 16 rows' stage (Qwen4ExpEngine::build_rows), on
 //       tp the row cards (Qwen4ExpTpEngine::build_rows); under tp the prompt pass's rows startup picks (the 8192-row
 //       scratch up to 98304) fit with every routed expert still on the cards.
+//   17. The GDN and / or QSA projections bf16: the layer bytes, the budget's non-routed growth a device, tp's send
+//       launches; one card (an engine of --parallel replica) and tp x l0 / l0-int8 x kv bf16 / int8 x MTP / DFlash /
+//       none x 1, 2, 4 requests at 65536 and the longest auto: planned, and fitting with the tier wherever int4 does.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -1348,6 +1351,142 @@ int main(int argc, char** argv) {
     std::printf("Qwen4-35B-A3B with its DFlash 2 drafter: %zu configurations (one card, tp; l0 / l0-int8; kv bf16 / "
                 "int8; int8 and int4 drafters; 1, 2, 4 and 8 requests; 65536 and the longest auto) planned and fit\n",
                 df_cases);
+  }
+  // --- 17. The GDN and / or QSA projections bf16 (model::Q4Forms) - every mode, pass, KV form and proposer -----------
+  // the layer bytes follow the form (bf16 tiles in place of int4 layout 0, a tp card's half of each), each device's
+  // weights grow by exactly those bytes (its budget by them less the slices freed), a tp card's list by one send a bf16
+  // out_proj / o_proj;
+  // then one card (each engine of --parallel replica) and tp x l0 / l0-int8 x kv bf16 / int8 x MTP / DFlash / none x
+  // 1, 2, 4 requests at 65536 and the longest --max-len auto keeps an expert cache at: the plan builds, startup's chunk
+  // choice runs, and the plan fits with the tier wherever the export's (int4) one does - none refuses to start.
+  {
+    const model::DFlashDesc dd = flash_next_drafter(ours);
+    const loader::DraftFormat i4 = loader::DraftFormat::Int4G64;
+    Qwen4ExpDesc gdn = ours, both = ours;
+    gdn.forms.gdn = both.forms.gdn = both.forms.qsa = model::Q4Form::Bf16;
+    const auto reads = [](const Qwen4ExpDesc& d) {
+      size_t r = loader::q4_final_mixer_bytes(d) + loader::q4_lm_head_bytes(d, true);
+      for (uint32_t l = 0; l < d.layers; ++l) r += loader::q4_layer_read_per_token(d, l);
+      return r;
+    };
+    std::printf("bf16 projections: a token reads %.3f GB (int4) / %.3f GB (GDN bf16) / %.3f GB (GDN + QSA bf16)\n",
+                reads(ours) / 1e9, reads(gdn) / 1e9, reads(both) / 1e9);
+    CHECK(reads(ours) < reads(gdn) && reads(gdn) < reads(both));
+    for (const Qwen4ExpDesc* f : {&gdn, &both}) {
+      const Qwen4ExpDesc& d = *f;
+      CHECK_EQ(loader::q4_layer_bytes(d, 0).gdn_qkvz, loader::q4_bf16_bytes(2560, 16384));
+      CHECK_EQ(loader::q4_layer_bytes(d, 0).gdn_out, loader::q4_bf16_bytes(6144, 2560));
+      CHECK_EQ(loader::q4_layer_bytes(d, 3).qsa_qkvg, d.forms.qsa == model::Q4Form::Bf16
+                                                          ? loader::q4_bf16_bytes(2560, 13312)
+                                                          : loader::q4_layer_bytes(ours, 3).qsa_qkvg);
+      const Qwen4ExpDesc c = model::q4_tp_card(d, 1);
+      CHECK_EQ(loader::q4_layer_bytes(c, 0).gdn_qkvz, loader::q4_bf16_bytes(2560, 8192));
+      CHECK_EQ(loader::q4_layer_bytes(c, 0).gdn_out, loader::q4_bf16_bytes(3072, 2560));
+      // one send launch more a bf16 out_proj / o_proj under tp
+      const size_t sends = 36 + (d.forms.qsa == model::Q4Form::Bf16 ? 12 : 0);
+      CHECK_EQ(rq::tp_device_launches(d), rq::tp_device_launches(ours) + sends);
+      // the budget's non-routed bytes (no prompt scratch: the int4 linears' resident slabs aside) grow by the layers'
+      for (const bool tp : {false, true}) {
+        const Q4Placement pl = tp ? Q4Placement::tp2(d, model::Q4TpEnds::Split) : Q4Placement::one(d);
+        const auto at = [&](const Qwen4ExpDesc& x) {
+          return tp ? rq::tp_expert_budget(x, pl, 65536, true, true, false, caps, kReserve)
+                    : rq::expert_budget(x, pl, 65536, true, true, false, caps, kReserve);
+        };
+        const rq::ExpertBudget b4 = at(ours), b16 = at(d);
+        for (uint32_t dev = 0; dev < pl.devices; ++dev) {
+          const Qwen4ExpDesc x = tp ? model::q4_tp_card(d, dev) : d, x4 = tp ? model::q4_tp_card(ours, dev) : ours;
+          size_t grow = 0;
+          for (uint32_t l = 0; l < d.layers; ++l)
+            grow += loader::q4_layer_bytes(x, l).total() - loader::q4_layer_bytes(x4, l).total();
+          // the weights by exactly the layers' growth; the budget by it less the slice scratch a one-slice bf16
+          // q||gate||k||v frees (GDN + QSA bf16: 16 rows x (2 x 13312 - 16384) fp32, 655360 B on one card)
+          const auto weights = [&](const Qwen4ExpDesc& x) {
+            return (tp ? rq::tp_plan(x, pl, 65536, true, true) : rq::plan(x, pl, 65536, true, true))[dev].weights;
+          };
+          CHECK_EQ(weights(d) - weights(ours), grow);
+          CHECK(b16.non_routed[dev] - b4.non_routed[dev] <= grow &&
+                b16.non_routed[dev] - b4.non_routed[dev] + (size_t(1) << 20) > grow);
+          std::printf("bf16 projections (%s), %s device %u at 65536: +%.3f GB non-routed, "
+                      "expert cache %.3f -> %.3f GB\n",
+                      model::q4_dense_name(d.forms).c_str(), tp ? "tp" : "one card", dev, grow / 1e9,
+                      b4.cache[dev] / 1e9, b16.cache[dev] / 1e9);
+        }
+      }
+    }
+    size_t cases = 0, int4_refused = 0;
+    for (const Qwen4ExpDesc* f : {&gdn, &both})
+      for (const char* mode : {"one card", "tp"})
+        for (const bool pf_int8 : {false, true})
+          for (const bool kv8 : {false, true})
+            for (const char* prop : {"none", "MTP", "DFlash"})
+              for (const uint32_t n : {1u, 2u, 4u}) {
+                const bool tp = std::strcmp(mode, "tp") == 0, mtp = std::strcmp(prop, "MTP") == 0;
+                const model::DFlashDesc* df = std::strcmp(prop, "DFlash") == 0 ? &dd : nullptr;
+                Qwen4ExpDesc d = *f, d4 = ours;
+                d.pf_int8 = d4.pf_int8 = pf_int8;
+                d.kv8 = d4.kv8 = kv8;
+                d.seqs = d4.seqs = n;
+                const Q4Placement pl = tp ? Q4Placement::tp2(d, model::Q4TpEnds::Split) : Q4Placement::one(d);
+                const auto at = [&](const Qwen4ExpDesc& x, uint32_t L, uint32_t rows) {
+                  return tp ? rq::tp_expert_budget(x, pl, L, true, mtp, true, caps, kReserve, rows, df, i4)
+                            : rq::expert_budget(x, pl, L, true, mtp, true, caps, kReserve, rows, df, i4);
+                };
+                uint32_t longest = 65536;   // the longest of 65536 / 131072 / 262144 keeping every card a cache
+                for (uint32_t L = 131072; L <= d.trained_max_len; L *= 2) {
+                  const rq::ExpertBudget b = at(d, L, rq::kPfC);
+                  if (b.cache[0] == 0 || (b.devices == 2 && b.cache[1] == 0)) break;
+                  longest = L;
+                }
+                for (const uint32_t L : {65536u, longest}) {
+                  const std::string what = std::format("{}, {}, {}, kv {}, {}, {} requests at {}",
+                                                       model::q4_dense_name(d.forms), mode, pf_int8 ? "l0-int8" : "l0",
+                                                       kv8 ? "int8" : "bf16", prop, n, L);
+                  try {
+                    // startup's prompt-pass rows (one request; several plan the 2048-row scratch, as section 14)
+                    const auto rows_of = [&](const Qwen4ExpDesc& x) {
+                      const auto b = [&](uint32_t r) { return at(x, L, r); };
+                      if (n > 1) return rq::kPfC;
+                      const auto any = [](const rq::ExpertBudget&) { return true; };
+                      return tp ? rq::tp_chunk_choice(x, L, b, any, nullptr).rows
+                                : rq::pf_chunk_choice(x, b(rq::kPfC), b(rq::kPfCWide), nullptr, false).rows;
+                    };
+                    const auto fit = [&](const Qwen4ExpDesc& x) {
+                      const uint32_t rows = rows_of(x);
+                      const rq::ExpertBudget b = at(x, L, rows);
+                      std::vector<rq::DevicePlan> pd = tp ? rq::tp_plan(x, pl, L, true, mtp, false, true, rows, df, i4)
+                                                          : rq::plan(x, pl, L, true, mtp, false, true, rows, df, i4);
+                      std::vector<rq::DevicePlan> out;
+                      for (uint32_t r = 0; r < pd.size(); ++r) {
+                        std::vector<rq::DevicePlan> c{pd[r]};
+                        if (tp)
+                          rq::apply_tier(c, model::q4_tp_card(x, r), rq::tp_fill_tier(x, b, r, nullptr));
+                        else
+                          rq::apply_tier(c, x, rq::fill_tier(x, b, nullptr));
+                        out.push_back(c[0]);
+                      }
+                      return rq::fits(out, caps, kReserve);
+                    };
+                    bool fits4 = false;   // the export's own configuration (a refusal there is not the form's)
+                    try {
+                      fits4 = fit(d4);
+                    } catch (const std::exception&) {
+                      ++int4_refused;
+                      continue;
+                    }
+                    const bool fits16 = fit(d);
+                    if (fits4 && !fits16) std::fprintf(stderr, "bf16 projections do not fit where int4 does: %s\n",
+                                                       what.c_str());
+                    CHECK(fits16 || !fits4);
+                    ++cases;
+                  } catch (const std::exception& e) {
+                    std::fprintf(stderr, "bf16 projections: planning refused (%s): %s\n", what.c_str(), e.what());
+                    CHECK(false);
+                  }
+                }
+              }
+    std::printf("bf16 projections: %zu configurations (GDN, GDN + QSA; one card, tp; l0 / l0-int8; kv bf16 / int8; "
+                "none / MTP / DFlash; 1, 2, 4 requests; 65536 and the longest auto) planned, fit where int4 does; %zu "
+                "the export refuses as well\n", cases, int4_refused);
   }
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",
