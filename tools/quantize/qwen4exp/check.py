@@ -113,9 +113,10 @@ def check(ckpt: str, ple_dir: str | None = None, sample: int = 64, seed: int = 0
     mtp = any(n.startswith("mtp.") for n in names)
     head_q = "lm_head.qweight" in names
     mtp_q = "mtp.layers.0.mlp.experts.0.gate_proj.qweight" in names
-    # a GDN / QSA group bf16 (make_synth.py --dense-bf16): its first projection is a `.weight` in the first such layer
-    dense_bf16 = tuple(g for g in MS.DENSE_GROUPS
-                       if any(n.endswith(f".{MS.GROUP_MODULE[g]}.{MS.GROUP_LINEARS[g][0]}.weight") for n in names))
+    # a GDN / QSA group bf16 (make_synth.py --dense-bf16): its first projection a `.weight` in the main model (the MTP
+    # head's are bf16 in every form)
+    lead = {g: f".{MS.GROUP_MODULE[g]}.{MS.GROUP_LINEARS[g][0]}.weight" for g in MS.DENSE_GROUPS}
+    dense_bf16 = tuple(g for g in MS.DENSE_GROUPS if any(n.startswith(MS.P) and n.endswith(lead[g]) for n in names))
     parse_quant_config(cfg, errs)
     r = MS.ref()
     tc = r.text_config(ckpt, raw=cfg)
