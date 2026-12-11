@@ -24,7 +24,9 @@
 //   8. the MTP head's bf16 experts equal rtn_int4_g64 of the source, block for block;
 //   9. skip_layers_from(2) consumes layers 2..3, skip_prefix the tower and the head; 0 unconsumed;
 //  10. the derived bytes: every host layer = q4_layer_bytes field by field; the real descriptor's formulas
-//      (experts a layer, HC a layer, the final mixer, the int8 head, a GDN / QSA layer, the MTP head) printed.
+//      (experts a layer, HC a layer, the final mixer, the int8 head, a GDN / QSA layer, the MTP head) printed;
+//  11. rtn_int4_g64 bit for bit against tools/oracle/rtn_int4_golden.py's golden (argv[1]);
+//  12. the second checkpoint's switches (loader/qwen4exp_sources.h): check_overlay.
 #include <unistd.h>
 
 #include <cmath>
@@ -33,10 +35,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "check.h"
@@ -45,6 +49,7 @@
 #include "loader/lm_head_int8.h"
 #include "loader/qwen4exp_layout.h"
 #include "loader/qwen4exp_repack.h"
+#include "loader/qwen4exp_sources.h"
 #include "loader/quant.h"
 #include "loader/rtn.h"
 #include "loader/safetensors.h"
@@ -680,9 +685,267 @@ void check_form(const Q4Forms& want, bool mtp) {
               mtp ? ", the MTP head = rtn_int4_g64 of its bf16 experts" : "");
 }
 
+
+// loader::rtn_int4_g64 against tools/oracle/rtn_int4_golden.py's torch statement of its rule (`golden`: w BF16 [N][K],
+// qweight I32 [K/8][N], scales F16 [K/64][N]), bit for bit.
+void check_rtn_golden(const std::string& golden) {
+  const loader::MappedFile f(golden);
+  std::map<std::string, loader::TensorInfo> t;
+  for (auto& [n, info] : loader::SafetensorsSet::parse_header(f.data(), f.size())) t[n] = info;
+  uint64_t hlen = 0;
+  std::memcpy(&hlen, f.data(), 8);
+  const auto at = [&](const char* n) { return f.data() + 8 + hlen + t.at(n).begin; };
+  const uint32_t N = uint32_t(t.at("w").shape[0]), K = uint32_t(t.at("w").shape[1]);
+  CHECK(t.at("qweight").shape == (std::vector<uint64_t>{K / 8, N}));
+  CHECK(t.at("scales").shape == (std::vector<uint64_t>{K / 64, N}));
+  std::vector<uint16_t> w(size_t(N) * K);
+  std::memcpy(w.data(), at("w"), w.size() * 2);
+  std::vector<uint32_t> q(size_t(K / 8) * N);
+  std::vector<uint16_t> sc(size_t(K / 64) * N);
+  loader::rtn_int4_g64(w.data(), K, N, q.data(), sc.data());
+  CHECK(std::memcmp(q.data(), at("qweight"), q.size() * 4) == 0);
+  CHECK(std::memcmp(sc.data(), at("scales"), sc.size() * 2) == 0);
+  std::printf("  rtn_int4_g64 = tools/oracle/rtn_int4_golden.py's rule on [%u][%u], bit for bit\n", N, K);
+}
+
+// The second checkpoint's switches (loader/qwen4exp_sources.h) over the fixture: a dense source (bf16 `.weight` of
+// every GDN, QSA and shared linear, and a tensor in a shard that is not on the disk: only the files holding a needed
+// tensor are opened) and an experts source (GPTQ int4 g128 with identity g_idx). --dense-form int4: each linear is
+// rtn_int4_g64 of its source, the experts' blocks are the g128 source's words with each scale on both of its g64
+// groups, the MTP head stays the export's, every name consumed. --dense-form bf16: the set shows the `.weight` tensors
+// in place of the triplets (the forms read them). The refusals each name their tensor.
+void check_overlay() {
+  using loader::Q4Sources;
+  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16});
+  const uint32_t H = d.hidden, I = d.moe_inter, SI = d.shared_inter;
+  const Tensors ts = fixture(d, true);
+  const fs::path exp_dir = tmpdir("overlay_export"), dense_dir = tmpdir("overlay_dense"), ex_dir = tmpdir("overlay_ex");
+  write_checkpoint(exp_dir, ts);
+  Tensors dn;
+  for (uint32_t l = 0; l < d.layers; ++l) {
+    const std::string b = Qwen4ExpDesc::layer_prefix(l);
+    if (!d.is_qsa(l)) {
+      lin(dn, b + "linear_attn.in_proj_qkv", H, d.conv_rows(), false);
+      lin(dn, b + "linear_attn.in_proj_z", H, d.gdn_z_n(), false);
+      lin(dn, b + "linear_attn.out_proj", d.gdn_z_n(), H, false);
+    } else {
+      lin(dn, b + "self_attn.q_proj", H, 2 * d.q_n(), false);
+      lin(dn, b + "self_attn.k_proj", H, d.kv_n(), false);
+      lin(dn, b + "self_attn.v_proj", H, d.kv_n(), false);
+      lin(dn, b + "self_attn.o_proj", d.q_n(), H, false);
+    }
+    lin(dn, b + "mlp.shared_expert.gate_proj", H, SI, false);
+    lin(dn, b + "mlp.shared_expert.up_proj", H, SI, false);
+    lin(dn, b + "mlp.shared_expert.down_proj", SI, H, false);
+  }
+  write_checkpoint(dense_dir, dn);
+  {   // lm_head.weight in a second shard that was never written: opening it would throw
+    std::ifstream in(dense_dir / "model.safetensors.index.json");
+    std::string ix((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string head = "\"weight_map\":{";
+    ix.insert(ix.find(head) + head.size(), "\"lm_head.weight\":\"model-00002-of-00002.safetensors\",");
+    std::ofstream(dense_dir / "model.safetensors.index.json") << ix;
+  }
+  // the experts' source: g128, identity g_idx; `bad` plants one refusal
+  const auto write_experts = [&](const std::string& bad) {
+    fs::remove_all(ex_dir);
+    Tensors ex;
+    for (uint32_t l = 0; l < d.layers; ++l)
+      for (uint32_t e = 0; e < d.experts; ++e)
+        for (const auto& [m, K, N] : {std::tuple{"gate_proj", H, I}, std::tuple{"up_proj", H, I},
+                                      std::tuple{"down_proj", I, H}}) {
+          const std::string b = Qwen4ExpDesc::layer_prefix(l) + "mlp.experts." + std::to_string(e) + "." + m;
+          lin(ex, b, K, N, true, 128);
+          Tensor gi{"I32", {K}, std::vector<uint8_t>(size_t(K) * 4)};
+          for (uint32_t k = 0; k < K; ++k) reinterpret_cast<int32_t*>(gi.bytes.data())[k] = int32_t(k / 128);
+          ex[b + ".g_idx"] = std::move(gi);
+        }
+    const std::string b1 = Qwen4ExpDesc::layer_prefix(1) + "mlp.experts.3.down_proj";
+    if (bad == "qzeros") reinterpret_cast<uint32_t*>(ex[b1 + ".qzeros"].bytes.data())[5] = 0x77777778u;
+    if (bad == "g_idx") std::swap(reinterpret_cast<int32_t*>(ex[b1 + ".g_idx"].bytes.data())[0],
+                                  reinterpret_cast<int32_t*>(ex[b1 + ".g_idx"].bytes.data())[200]);
+    if (bad == "scales") ex[b1 + ".scales"].shape = {I / 32, H};
+    if (bad == "missing") ex.erase(b1 + ".qzeros");
+    write_checkpoint(ex_dir, ex);
+    std::ofstream(ex_dir / "config.json") << "{\"quantization_config\":{\"bits\":4,\"group_size\":128,\"sym\":true,"
+                                             "\"quant_method\":\"auto-round\","
+                                             "\"packing_format\":\"auto_round:auto_gptq\"}}";
+    return ex;
+  };
+  const Tensors ex = write_experts("");
+  Q4Sources all;
+  all.dense_from = dense_dir.string() + "/";
+  all.gdn = all.qsa = all.shared = true;
+  all.dense_form = Q4Form::Int4;
+  all.experts_from = ex_dir.string() + "/";
+  CHECK(all.text() == " dense-from " + all.dense_from + " groups gdn,qsa,shared form int4 experts-from " +
+                          all.experts_from);
+  CHECK(Q4Sources{}.text().empty());
+  {
+    loader::SafetensorsSet set(exp_dir.string() + "/");
+    const loader::Q4Overlay ov = loader::q4_overlay(set, d, all);
+    CHECK(ov.forms.dense == Q4Form::Int4 && ov.forms.shared == Q4Form::Int4 && ov.forms.mtp_experts == Q4Form::Bf16);
+    CHECK_EQ(ov.rerounded.size(), size_t(3 * 3 + 4 + 4 * 3));
+    CHECK_EQ(ov.g_idx, size_t(d.layers) * d.experts * 3);
+    std::printf("%s", ov.lines.c_str());
+    for (const char* w : {"  gdn         9 linears", "  qsa         4 linears", "  shared      12 linears", "g128"})
+      CHECK(ov.lines.find(w) != std::string::npos);
+    const loader::QuantScan scan = loader::assert_quant_invariants(set);
+    CHECK_EQ(scan.g_idx_tensors, ov.g_idx);
+    loader::Q4Checkpoint ck(d, set, ov.rerounded);
+    ck.check_names(true);
+    // the expected int4 of a re-rounded linear: rtn_int4_g64 of its source, as triplet tensors
+    Tensors rt;
+    const auto rtn = [&](const std::string& base, uint32_t K, uint32_t N) {
+      Tensor q{"I32", {K / 8, N}, std::vector<uint8_t>(size_t(K / 8) * N * 4)};
+      Tensor sc{"F16", {K / 64, N}, std::vector<uint8_t>(size_t(K / 64) * N * 2)};
+      loader::rtn_int4_g64(view<uint16_t>(dn, base + ".weight"), K, N, reinterpret_cast<uint32_t*>(q.bytes.data()),
+                           reinterpret_cast<uint16_t*>(sc.bytes.data()));
+      rt[base + ".qweight"] = std::move(q);
+      rt[base + ".scales"] = std::move(sc);
+    };
+    for (uint32_t l = 0; l < d.layers; ++l) {
+      const std::string lp = Qwen4ExpDesc::layer_prefix(l);
+      loader::Q4HostLayer h;
+      ck.repack_layer(l, h);
+      CHECK_EQ(h.bytes().total(), loader::q4_layer_bytes(d, l).total());
+      if (!d.is_qsa(l)) {
+        rtn(lp + "linear_attn.in_proj_qkv", H, d.conv_rows());
+        rtn(lp + "linear_attn.in_proj_z", H, d.gdn_z_n());
+        rtn(lp + "linear_attn.out_proj", d.gdn_z_n(), H);
+        check_dense_int4(h.gdn_qkvz, rt, lp,
+                         {{"linear_attn.in_proj_qkv", d.conv_rows()}, {"linear_attn.in_proj_z", d.gdn_z_n()}});
+        check_dense_int4(h.gdn_out, rt, lp, {{"linear_attn.out_proj", H}});
+      } else {
+        rtn(lp + "self_attn.q_proj", H, 2 * d.q_n());
+        rtn(lp + "self_attn.k_proj", H, d.kv_n());
+        rtn(lp + "self_attn.v_proj", H, d.kv_n());
+        rtn(lp + "self_attn.o_proj", d.q_n(), H);
+        check_dense_int4(h.qsa_qkvg, rt, lp,
+                         {{"self_attn.q_proj", 2 * d.q_n()}, {"self_attn.k_proj", d.kv_n()},
+                          {"self_attn.v_proj", d.kv_n()}});
+        check_dense_int4(h.qsa_o, rt, lp, {{"self_attn.o_proj", H}});
+      }
+      {   // the shared expert: the layout-1 blocks of the re-rounded gate||up and down, byte for byte
+        const std::string sp = lp + "mlp.shared_expert.";
+        rtn(sp + "gate_proj", H, SI);
+        rtn(sp + "up_proj", H, SI);
+        rtn(sp + "down_proj", SI, H);
+        const auto part = [&](const std::string& b, uint32_t N) {
+          return common::Part{view<uint32_t>(rt, b + ".qweight"), view<uint16_t>(rt, b + ".scales"), N};
+        };
+        std::vector<uint8_t> want(h.shared.size(), 0);
+        const common::Part g = part(sp + "gate_proj", SI), u = part(sp + "up_proj", SI);
+        common::repack_int4_layout1_cols(H, 2 * SI, common::cols_interleave16(g, u),
+                                         reinterpret_cast<uint32_t*>(want.data()));
+        common::repack_int4_layout1_cols(SI, H, common::cols_concat({part(sp + "down_proj", H)}),
+                                         reinterpret_cast<uint32_t*>(want.data() + h.shared_gate_up));
+        CHECK(want == h.shared);
+      }
+      check_experts(d, h, ex, lp, 128);
+      rt.clear();
+    }
+    {   // the MTP head's experts: the export's bf16, re-rounded as before
+      loader::Q4HostLayer h;
+      ck.repack_mtp(h);
+      std::vector<uint32_t> q(size_t(H / 8) * I);
+      std::vector<uint16_t> sc(size_t(H / 64) * I);
+      loader::rtn_int4_g64(view<uint16_t>(ts, "mtp.layers.0.mlp.experts.0.gate_proj.weight"), H, I, q.data(),
+                           sc.data());
+      CHECK(l1_word(h.gate_up.data(), H, 7, 3) == q[size_t(7) * I + 3]);
+    }
+    (void)ck.embed();
+    (void)ck.lm_head();
+    (void)ck.final_mixer();
+    (void)ck.ple_constants();
+    (void)ck.mtp_fc();
+    (void)ck.mtp_mixer();
+    ck.skip_ple_shards();
+    ck.skip_prefix("model.visual.");
+    std::string names;
+    const size_t left = ck.unconsumed(&names);
+    if (left) std::fprintf(stderr, "unconsumed: %s\n", names.c_str());
+    CHECK_EQ(left, size_t(0));
+  }
+  {   // --dense-form bf16 (gdn): the set shows the source's `.weight`, no triplet; this base's q4_forms refuses a bf16
+      // dense group, so a refusal there is the forms' and not the overlay's
+    loader::SafetensorsSet set(exp_dir.string() + "/");
+    Q4Sources b;
+    b.dense_from = all.dense_from;
+    try {
+      (void)loader::q4_overlay(set, d, b);
+    } catch (const std::exception& e) {
+      CHECK(std::string(e.what()).find("in_proj_qkv.weight") != std::string::npos);
+    }
+    const std::string l0 = Qwen4ExpDesc::layer_prefix(0) + "linear_attn.in_proj_qkv";
+    const std::string l3 = Qwen4ExpDesc::layer_prefix(3) + "self_attn.q_proj";
+    CHECK(set.tensors().contains(l0 + ".weight") && !set.tensors().contains(l0 + ".qweight") &&
+          !set.tensors().contains(l0 + ".scales") && !set.tensors().contains(l0 + ".qzeros"));
+    CHECK(set.tensors().contains(l3 + ".qweight") && !set.tensors().contains(l3 + ".weight"));
+    CHECK(std::memcmp(set.data(set.tensors().at(l0 + ".weight")), view<uint8_t>(dn, l0 + ".weight"),
+                      size_t(d.conv_rows()) * H * 2) == 0);
+  }
+  {   // refusals, each naming its tensor
+    const auto refused = [&](const Q4Sources& s, const std::string& naming, bool scan = false) {
+      loader::SafetensorsSet set(exp_dir.string() + "/");
+      throws_naming(naming, [&] {
+        (void)loader::q4_overlay(set, d, s);
+        if (scan) (void)loader::assert_quant_invariants(set);
+      });
+    };
+    const std::string b1 = Qwen4ExpDesc::layer_prefix(1) + "mlp.experts.3.down_proj";
+    Q4Sources e;
+    e.experts_from = all.experts_from;
+    write_experts("qzeros");
+    refused(e, b1 + ".qzeros", true);
+    write_experts("g_idx");
+    refused(e, b1 + ".g_idx", true);
+    write_experts("scales");
+    refused(e, b1 + ".scales");
+    write_experts("missing");
+    refused(e, b1 + ".qzeros");
+    // a dense source with a linear missing, and one of another shape
+    Tensors dn2;
+    const std::string o3 = Qwen4ExpDesc::layer_prefix(3) + "self_attn.o_proj";
+    for (const auto& [n, t] : dn)
+      if (n.find(".self_attn.") != std::string::npos && n != o3 + ".weight") dn2[n] = t;
+    const fs::path d2 = tmpdir("overlay_dense2");
+    write_checkpoint(d2, dn2);
+    Q4Sources q;
+    q.dense_from = d2.string() + "/";
+    q.gdn = false;
+    q.qsa = true;
+    q.dense_form = Q4Form::Int4;
+    refused(q, o3 + ".weight");
+    dn2[o3 + ".weight"] = dn.at(o3 + ".weight");
+    dn2[o3 + ".weight"].shape = {d.q_n(), H};
+    fs::remove_all(d2);
+    write_checkpoint(d2, dn2);
+    refused(q, o3 + ".weight");
+    fs::remove_all(d2);
+    Q4Sources g;
+    throws_naming("'attn'", [&] { loader::parse_dense_groups("gdn,attn", g); });
+    throws_naming("'qsa' is named twice", [&] { loader::parse_dense_groups("qsa,gdn,qsa", g); });
+    loader::parse_dense_groups("shared,gdn", g);
+    CHECK(g.gdn && !g.qsa && g.shared && g.groups() == "gdn,shared");
+  }
+  fs::remove_all(exp_dir);
+  fs::remove_all(dense_dir);
+  fs::remove_all(ex_dir);
+  std::printf("  the second checkpoint's switches: re-rounded dense = rtn_int4_g64 of the source, g128 experts word "
+              "for word with each scale on both g64 groups, the MTP head the export's, 0 unconsumed; bf16 form shown "
+              "as `.weight`; only the needed shard opened; every refusal names its tensor\n");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: qwen4exp_repack_test <tests/loader/rtn_int4_g64_golden.safetensors>\n");
+    return 2;
+  }
+  check_rtn_golden(argv[1]);
+  check_overlay();
   check_forms_refusals();
   check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16}, true);   // ours, with the MTP head
 

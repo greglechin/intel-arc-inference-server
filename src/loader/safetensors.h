@@ -80,7 +80,12 @@ class SafetensorsSet {
   void read_bytes(const TensorInfo& t, uint64_t off, size_t n, void* dst) const;
   // Tensor `t`'s first byte as an offset into its file (the header included), and that file's path.
   uint64_t file_offset(const TensorInfo& t) const { return data_start_[t.file] + t.begin; }
-  std::string file_path(const TensorInfo& t) const { return dir_ + names_[t.file]; }
+  std::string file_path(const TensorInfo& t) const { return dirs_[t.file] + names_[t.file]; }
+  // Tensors from a second checkpoint folder `dir` (its index; only the files holding a tensor `take` holds for are
+  // opened): every tensor of this set `drop` holds for is removed first, then each tensor of `dir` that `take` holds
+  // for joins the set (in place of one of the same name). Returns how many joined.
+  size_t overlay(const std::string& dir, const std::function<bool(const std::string&)>& drop,
+                 const std::function<bool(const std::string&)>& take);
 
   // Parses one safetensors header (8-byte LE length + JSON). Exposed for tests.
   static std::vector<std::pair<std::string, TensorInfo>> parse_header(const uint8_t* p, size_t n);
@@ -91,6 +96,7 @@ class SafetensorsSet {
   std::vector<MappedFile> files_;
   std::vector<size_t> data_start_;   // per file: 8 + header_len
   std::vector<std::string> names_;
+  std::vector<std::string> dirs_;   // per file: the directory its name is relative to (an overlay's: its own)
   std::string dir_;   // the snapshot directory the names are relative to
   std::map<std::string, TensorInfo> tensors_;
 };

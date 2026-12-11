@@ -2784,7 +2784,8 @@ set_tests_properties(qwen4exp_test PROPERTIES LABELS qwen4exp)
 add_executable(qwen4exp_repack_test loader/qwen4exp_repack_test.cc)
 target_include_directories(qwen4exp_repack_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen4exp_repack_test PRIVATE b70_qwen4exp_loader)
-add_test(NAME qwen4exp_repack_test COMMAND qwen4exp_repack_test)
+add_test(NAME qwen4exp_repack_test COMMAND qwen4exp_repack_test
+         ${CMAKE_CURRENT_SOURCE_DIR}/loader/rtn_int4_g64_golden.safetensors)
 set_tests_properties(qwen4exp_repack_test PROPERTIES LABELS qwen4exp TIMEOUT 900)
 # the PLE table's host half - the hash against transformers' (tests/loader/qwen4exp_ple_fixture.h,
 # tools/oracle/qwen4exp_ple_fixture.py), the int8 file per head, the refusals by name.

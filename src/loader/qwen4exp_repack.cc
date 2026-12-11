@@ -240,10 +240,20 @@ bool q4_ple_shard(const Qwen4ExpDesc& d, const std::string& name) {
   return starts_with(name, Qwen4ExpDesc::layer_prefix(d.ple_layer) + kPleShards);
 }
 
-Q4Checkpoint::Q4Checkpoint(const Qwen4ExpDesc& d, const SafetensorsSet& set) : d_(d), set_(set) {}
+Q4Checkpoint::Q4Checkpoint(const Qwen4ExpDesc& d, const SafetensorsSet& set, std::set<std::string> rerounded)
+    : d_(d), set_(set), rerounded_(std::move(rerounded)) {}
 
 void Q4Checkpoint::check_names(bool mtp) const {
-  const std::vector<std::string> exp = q4_expected_names(d_, d_.forms, mtp);
+  std::vector<std::string> exp = q4_expected_names(d_, d_.forms, mtp);
+  if (!rerounded_.empty()) {   // a re-rounded linear ships its source's `.weight` in place of the int4 triplet
+    std::vector<std::string> v;
+    for (const std::string& n : exp) {
+      const std::string base = n.substr(0, n.rfind('.'));
+      if (!rerounded_.contains(base)) v.push_back(n);
+      else if (ends_with(n, ".qweight")) v.push_back(base + ".weight");
+    }
+    exp = std::move(v);
+  }
   const std::set<std::string> all(exp.begin(), exp.end());
   const std::string shards = Qwen4ExpDesc::layer_prefix(d_.ple_layer) + kPleShards;
   std::string bad;
@@ -270,7 +280,23 @@ void Q4Checkpoint::check_names(bool mtp) const {
   }
 }
 
-LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N) {
+LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N, bool g128) {
+  if (rerounded_.contains(prefix)) {   // its bf16 `.weight` to int4 g64, owned by the returned LinearSrc
+    const LinearSrc w = bf16(prefix, K, N);
+    auto q = std::make_shared<std::vector<uint32_t>>(size_t(K / 8) * N);
+    auto sc = std::make_shared<std::vector<uint16_t>>(size_t(K / 64) * N);
+    rtn_int4_g64(w.weight, K, N, q->data(), sc->data());
+    LinearSrc s;
+    s.kind = WKind::Int4;
+    s.K = K;
+    s.N = N;
+    s.qweight = q->data();
+    s.scales = sc->data();
+    s.owned_qweight = std::move(q);
+    s.expanded_scales = std::move(sc);
+    s.name = prefix;
+    return s;
+  }
   LinearSrc s = LinearSrc::classify(set_, prefix);
   if (s.kind != WKind::Int4 || s.packing != Int4Packing::Gptq)
     throw std::runtime_error("load_qwen4exp: '" + prefix + "' is not an int4 GPTQ linear; " + d_.name +
@@ -278,7 +304,7 @@ LinearSrc Q4Checkpoint::int4(const std::string& prefix, uint32_t K, uint32_t N) 
   if (s.K != K || s.N != N)
     throw std::runtime_error("load_qwen4exp: '" + prefix + "' is K=" + std::to_string(s.K) + " N=" + std::to_string(s.N) +
                              ", the descriptor says K=" + std::to_string(K) + " N=" + std::to_string(N));
-  if (s.group != 64)
+  if (s.group != 64 && !(g128 && s.group == 128))
     throw std::runtime_error("load_qwen4exp: '" + prefix + ".scales' is g" + std::to_string(s.group) +
                              ", expected g64 (the export is int4 g64 everywhere)");
   for (const std::string& suffix : s.suffixes()) consumed_.insert(prefix + suffix);
@@ -475,7 +501,8 @@ void Q4Checkpoint::moe(const Qwen4ExpDesc& d, const std::string& lp, bool mtp, Q
     src.reserve(E);
     for (uint32_t e = 0; e < E; ++e) {
       const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
-      src.push_back({int4(ep + "gate_proj", H, I), int4(ep + "up_proj", H, I), int4(ep + "down_proj", I, H)});
+      src.push_back({int4(ep + "gate_proj", H, I, !mtp), int4(ep + "up_proj", H, I, !mtp),
+                     int4(ep + "down_proj", I, H, !mtp)});
       for (const LinearSrc& x : src.back()) L.src_int4_bytes += int4_src_bytes(x);
     }
     common::parallel_for(E, 0, [&](size_t e) {

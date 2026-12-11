@@ -92,6 +92,7 @@ SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, bool single_file
     const std::string fname = "model.safetensors";
     files_.emplace_back(snapshot_dir + fname);
     names_.push_back(fname);
+    dirs_.push_back(snapshot_dir);
     if (files_.back().size() < 8)
       throw std::runtime_error(snapshot_dir + fname + " is shorter than its 8-byte header length");
     uint64_t hlen = 0;
@@ -132,6 +133,7 @@ SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, bool single_file
       file_id[fname] = uint32_t(files_.size());
       files_.emplace_back(snapshot_dir + fname);
       names_.push_back(fname);
+      dirs_.push_back(snapshot_dir);
       auto entries = parse_header(files_.back().data(), files_.back().size());
       uint64_t hlen = 0;
       std::memcpy(&hlen, files_.back().data(), 8);
@@ -154,6 +156,27 @@ SafetensorsSet::SafetensorsSet(const std::string& snapshot_dir, bool single_file
                                std::to_string(avail) + "-byte data section");
     tensors_.emplace(tensor, std::move(t));   // index is the manifest: one entry per name
   }
+}
+
+size_t SafetensorsSet::overlay(const std::string& dir, const std::function<bool(const std::string&)>& drop,
+                               const std::function<bool(const std::string&)>& take) {
+  std::erase_if(tensors_, [&](const auto& kv) { return drop(kv.first); });
+  SafetensorsSet src(dir, [&](const std::string& name) { return !take(name); });
+  const uint32_t base = uint32_t(files_.size());
+  for (size_t i = 0; i < src.files_.size(); ++i) {
+    files_.push_back(std::move(src.files_[i]));
+    data_start_.push_back(src.data_start_[i]);
+    names_.push_back(src.names_[i]);
+    dirs_.push_back(src.dirs_[i]);
+  }
+  size_t n = 0;
+  for (auto& [name, t] : src.tensors_) {
+    if (!take(name)) continue;
+    t.file += base;
+    tensors_.insert_or_assign(name, t);
+    ++n;
+  }
+  return n;
 }
 
 const uint8_t* SafetensorsSet::data(const TensorInfo& t) const {
