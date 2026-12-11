@@ -430,10 +430,9 @@ inline std::string tp_gdn_defer_variant(unsigned M, const Q4Shapes& sh = kFlashN
   return "gdn_step_defer_M" + std::to_string(M) + gdn_suffix(sh.gdn_k_heads / 2, sh.gdn_v_heads / 2) + "_G1";
 }
 static_assert(gdn_pend_layer_bytes(8, 24) == 536576, "src/kernels/CMakeLists.txt's tp PEND_PAR");
-// S: q||gate||k||v's slices (2 int4; 1 bf16: gemv_bf16 writes [M][N], the _S1 build)
+// S: q||gate||k||v's slices (2 int4; 1 bf16: gemv_bf16 writes [M][N], the _S1 build); both the target's M-RoPE twins
 inline std::string tp_attn_prep_variant(unsigned M = 1, const Q4Shapes& sh = kFlashNext, unsigned S = 2) {
-  return (S == 1 ? attn_prep_s1_variant(M, sh.q_heads / 2, sh.kv_heads / 2)
-                 : attn_prep_variant(M, sh.q_heads / 2, sh.kv_heads / 2)) + mr_tag(sh);
+  return attn_prep_variant(M, sh.q_heads / 2, sh.kv_heads / 2) + mr_tag(sh) + (S == 1 ? "_S1" : "");
 }
 inline std::string tp_qsa_attn_variant(unsigned M = 1, const Q4Shapes& sh = kFlashNext) {
   return "q4_qsa_attn_M" + std::to_string(M) + "_T32_Q" + std::to_string(sh.q_heads / 2) + "KV" +
@@ -527,9 +526,11 @@ inline std::string argmax2_variant() { return argmax_stage2_variant(); }
 inline std::string gdn_variant(unsigned M, const Q4Shapes& sh = kFlashNext) {
   return gdn_step_variant(M, sh.gdn_k_heads, sh.gdn_v_heads);
 }
-// S: the fused q||gate||k||v GEMV's split-K (2 in the int4 arm, 1 in the bf16 arm: gemv_bf16 writes [M][N]).
-inline std::string attn_prep_q4_variant(unsigned M, unsigned S, const Q4Shapes& sh = kFlashNext) {
-  return S == 1 ? attn_prep_s1_variant(M, sh.q_heads, sh.kv_heads)
+// S: the fused q||gate||k||v GEMV's split-K (2 in the int4 arm, 1 in the bf16 arm: gemv_bf16 writes [M][N]). The
+// bf16 arm is the MTP head's (index positions, no twin) unless `target`: a main layer's bf16 q||gate||k||v (model::
+// Q4Forms' qsa), the M-RoPE twin _MR_S1 as the int4 arm's.
+inline std::string attn_prep_q4_variant(unsigned M, unsigned S, const Q4Shapes& sh = kFlashNext, bool target = false) {
+  return S == 1 ? attn_prep_variant(M, sh.q_heads, sh.kv_heads) + (target ? mr_tag(sh) : "") + "_S1"
                 : attn_prep_variant(M, sh.q_heads, sh.kv_heads) + mr_tag(sh);
 }
 inline std::string bf16_variant(unsigned K, unsigned N) { return gemv_bf16_variant(1, K, N, gemv_bf16_tiling(N)); }
@@ -589,7 +590,7 @@ inline std::vector<std::string> dense_bf16_variants(const model::Qwen4ExpDesc& d
   std::vector<std::string> v;
   if (g) v.push_back(bf16_m_variant(M, sh.hidden, sh.qkvz_n()));
   if (q) v.push_back(bf16_m_variant(M, sh.hidden, sh.qkvg_n()));
-  if (q) v.push_back(attn_prep_q4_variant(M, 1u, sh));
+  if (q) v.push_back(attn_prep_q4_variant(M, 1u, sh, true));
   if (g || q) v.push_back(bf16_m_variant(M, sh.z_n(), sh.hidden));
   if (g || q) v.push_back(hc_combine_norm_variant(M, HcSrc::Slices, 1, true, sh));
   return v;
@@ -1587,9 +1588,13 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
         add(n);
         if (kv8) add(kv8_variant(n));
       }
-    if (tp && &sh == &kFlashNext) {   // a card's bf16 q||gate||k||v (tp_dense_bf16_variants)
-      add(tp_attn_prep_variant(M, sh, 1));
-      if (kv8) add(kv8_variant(tp_attn_prep_variant(M, sh, 1)));
+    if (&sh == &kFlashNext) {   // a main layer's bf16 q||gate||k||v (dense_bf16_variants, tp_dense_bf16_variants)
+      std::vector<std::string> b16{attn_prep_q4_variant(M, 1, sh, true)};
+      if (tp) b16.push_back(tp_attn_prep_variant(M, sh, 1));
+      for (const std::string& n : b16) {
+        add(n);
+        if (kv8) add(kv8_variant(n));
+      }
     }
   }
   for (const unsigned C : {kPfC, kPfCWide, 8192u, kPfCMax})   // a set's walks: 2048, 4096 and 8192 rows

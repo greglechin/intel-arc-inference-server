@@ -66,6 +66,8 @@ int main(int argc, char** argv) {
   CHECK(!mtp || (bound.count("attn_prep_M2_Q24KV2_S1_PG2048") && bound.count("q4_qsa_M2048_T512_W256_PF_I4H_PG2048") &&
                  bound.count("pf_attn_prep_q16_Q24KV2_KVO_PG2048")));   // the MTP head keeps index positions
   CHECK(!tp || (bound.count("attn_prep_M1_Q12KV1_MR_PG2048") && bound.count("pf_attn_prep_q16_Q12KV1_MR_PG2048")));
+  // a main layer's bf16 q||gate||k||v (the bf16 QSA projections): the target's twin at one slice
+  CHECK(bound.count("attn_prep_M1_Q24KV2_MR_S1_PG2048") && (!tp || bound.count("attn_prep_M1_Q12KV1_MR_S1_PG2048")));
   for (const auto& [name, own] : sets) {
     const kq::Q4Shapes* sh = nullptr;
     for (const kq::Q4Shapes* s : kq::kShapeSets)

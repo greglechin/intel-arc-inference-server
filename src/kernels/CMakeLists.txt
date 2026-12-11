@@ -2725,7 +2725,8 @@ endif()
 # Additive only: new names. A card's bf16 GDN and / or QSA projections (model::Q4Forms; kernels::qwen4exp::
 # tp_dense_bf16_variants) at model::q4_tp_card's shapes, at every list's rows (1, 2..4, 5..8 and the 16-row list's ROWG
 # groups): gemv_bf16 at qkv||z 2560 x 8192, q||gate||k||v 2560 x 6656 and out_proj / o_proj 3072 x 2560 (the card's K
-# rows), attn_prep _S1 at 12 / 1 heads (and its int8 KV build), and the bf16 crossing - tp_send over gemv_bf16's one
+# rows), attn_prep _MR_S1 at 12 / 1 heads (the target's M-RoPE writer at one slice; and its int8 KV build), and the
+# bf16 crossing - tp_send over gemv_bf16's one
 # slice and tp_sum of the two cards' (card 0's first) in one binary, at the int4 crossing's landing layout so both
 # forms share the link's landing and counters (kernels::qwen4exp::tp_bf16_cross_variant): the narrow lists' TP_MROWS 32
 # x 40 chunks of 64 columns (_MR32; the int4 gemv sender's 4 slices x 8 rows x 40 chunks), the 16- and 8-row lists'
@@ -2751,12 +2752,12 @@ if(B70_Q4EXP AND B70_TP)
       add_gemv_bf16_variant(${MM} 2560 6656 64 1)   # q||gate||k||v, the card's half
       add_gemv_bf16_variant(${MM} 3072 2560 64 1)   # out_proj / o_proj, the card's K rows
     endif()
-    add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_S1 SOURCE ${ATTN_CL}
-                     DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 FA_Q_HEADS=12 FA_KV_HEADS=1)
+    add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_MR_S1 SOURCE ${ATTN_CL}
+                     DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
     if(B70_KV8)
-      add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+      add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_MR_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                        DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=1 FA_Q_HEADS=12
-                               FA_KV_HEADS=1)
+                               FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
     endif()
     foreach(R 0 1)
       if(MM LESS 5)
@@ -3043,6 +3044,9 @@ if(B70_Q4EXP)
     _q4p_add(attn_prep_M${MM}_Q24KV2_MR SOURCE ${ATTN_CL}
              DEFINES ${ATTN_DEFINES} M=${MM} ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     _q4p_add(attn_prep_M${MM}_Q24KV2_S1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+    # a main layer's bf16 q||gate||k||v (the bf16 QSA projections): the target's twin at one slice
+    _q4p_add(attn_prep_M${MM}_Q24KV2_MR_S1 SOURCE ${ATTN_CL}
+             DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
     if(MM LESS 5)
       _q4p_add(q4_qsa_M${MM}_T512_W1024_MR_I4H SOURCE ${Q4_CL}/q4_qsa.cl
                DEFINES ${CTRL_DEFINES} M=${MM} TOPB=512 SEL_WG=1024 ${Q4_LIST_DEFINES} QSA_I4H=1
@@ -3058,6 +3062,8 @@ if(B70_Q4EXP)
                DEFINES ${_kv8a} M=${MM} QKV_S=2 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
       _q4p_add(attn_prep_M${MM}_Q24KV2_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                DEFINES ${_kv8a} M=${MM} QKV_S=1 ${Q4_FA_HEADS})
+      _q4p_add(attn_prep_M${MM}_Q24KV2_MR_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+               DEFINES ${_kv8a} M=${MM} QKV_S=1 ${Q4_FA_HEADS} ${MROPE_DECODE_DEFINES})
       _q4p_add(q4_qsa_attn_M${MM}_T32_KV8 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} KV8=1)
     endif()
@@ -3066,12 +3072,12 @@ if(B70_Q4EXP)
                DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       _q4p_add(q4_qsa_attn_M${MM}_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
-      # a card's bf16 q||gate||k||v (the bf16 projections under tensor parallel)
-      _q4p_add(attn_prep_M${MM}_Q12KV1_S1 SOURCE ${ATTN_CL}
-               DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 FA_Q_HEADS=12 FA_KV_HEADS=1)
+      # a card's bf16 q||gate||k||v (the bf16 projections under tensor parallel): the target's twin at one slice
+      _q4p_add(attn_prep_M${MM}_Q12KV1_MR_S1 SOURCE ${ATTN_CL}
+               DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       if(B70_KV8)
-        _q4p_add(attn_prep_M${MM}_Q12KV1_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
-                 DEFINES ${_kv8d} M=${MM} QKV_S=1 FA_Q_HEADS=12 FA_KV_HEADS=1)
+        _q4p_add(attn_prep_M${MM}_Q12KV1_MR_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                 DEFINES ${_kv8d} M=${MM} QKV_S=1 FA_Q_HEADS=12 FA_KV_HEADS=1 ${MROPE_DECODE_DEFINES})
       endif()
       if(B70_KV8)
         _q4p_add(attn_prep_M${MM}_Q12KV1_MR_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
@@ -4052,6 +4058,22 @@ foreach(_t IN LISTS _mr_decode)
   add_mr_twin(${_n} ${_mr} 0)
 endforeach()
 # ==== the M-RoPE builds of the Qwen3.8 attention writers ==== (end) ====
+
+# ==== the M-RoPE builds of Qwen3.8-Flash-Next's bf16 q||gate||k||v writers ==== (begin) ====
+# Additive only: new names, each the command line of its plain binary (add_mr_twin) plus -DMROPE. A main layer whose QSA
+# projections are bf16 (model::Q4Forms' qsa; kernels::qwen4exp::dense_bf16_variants) writes its K / V at the target's
+# positions like the int4 arm's _MR writer: attn_prep_M<M>_Q24KV2_MR_S1[_KV8] at every row count the MTP head's
+# one-slice build has. A tp card's (12 / 1 heads) are the bf16 tp block's, the paged forms the pool block's.
+if(B70_Q4EXP)
+  get_property(_mr_s1 DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
+  list(FILTER _mr_s1 INCLUDE REGEX "^kernel_attn_prep_M[0-9]+_Q24KV2_S1(_KV8)?$")
+  foreach(_t IN LISTS _mr_s1)
+    string(REGEX REPLACE "^kernel_" "" _n "${_t}")
+    string(REGEX REPLACE "_S1" "_MR_S1" _mr "${_n}")
+    add_mr_twin(${_n} ${_mr} 0)
+  endforeach()
+endif()
+# ==== the M-RoPE builds of Qwen3.8-Flash-Next's bf16 q||gate||k||v writers ==== (end) ====
 
 # ==== The qwen4_exp shape sets ==== (begin) ====
 # Additive only: new names; the q4_ sources' shapes are #ifndef defines whose defaults are Flash-Next's, so every

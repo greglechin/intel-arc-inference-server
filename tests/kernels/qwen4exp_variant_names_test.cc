@@ -234,31 +234,39 @@ int check_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const
 
 // Flash-Next's `_MR` names every list binds: one card and a tp card, bf16 and int8 KV, and the prompt pass at every
 // chunk width the walk runs (set_bound / tp_bound stop at 4096 rows; the pool block's 8192 and 16384 are built too).
+// (the export's forms and the bf16 QSA projections', whose main layers bind the one-slice twins _MR_S1)
 std::set<std::string> flash_next_mr_bound() {
   std::set<std::string> b;
-  const model::Qwen4ExpDesc& f = model::qwen4exp();
-  for (const std::set<std::string>& s : {set_bound(f), tp_bound(f)})
-    for (const std::string& v : s)
-      if (v.find("_MR") != std::string::npos) b.insert(v);
-  for (bool kv8 : {false, true})   // a card's 8-row lists (the DFlash drafter's verifies)
-    for (unsigned rank : {0u, 1u})
-      for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) {
-        model::Qwen4ExpDesc d = f;
-        d.kv8 = kv8;
-        for (const std::string& n :
-             kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, false, M, kq::kFlashNext), kv8))
-          if (n.find("_MR") != std::string::npos) b.insert(n);
-      }
-  for (bool kv8 : {false, true})
-    for (bool ple_bf16 : {false, true})
-      for (unsigned C : {8192u, kq::kPfCMax}) {
-        model::Qwen4ExpDesc d = f;
-        d.kv8 = kv8;
-        for (const std::vector<std::string>& v :
-             {kq::prefill_variants(d, ple_bf16, C), kq::tp_prefill_variants(d, ple_bf16, C)})
-          for (const std::string& n : kq::kv8_variants(v, kv8))
-            if (n.find("_MR") != std::string::npos) b.insert(n);
-      }
+  const auto mr = [](const std::string& v) {   // the _MR tag (not the bf16 crossing's _MR32 row count)
+    const size_t at = v.find("_MR");
+    return at != std::string::npos && (at + 3 == v.size() || v[at + 3] == '_');
+  };
+  for (const model::Q4Form qsa : {model::Q4Form::Int4, model::Q4Form::Bf16}) {
+    model::Qwen4ExpDesc f = model::qwen4exp();
+    f.forms.qsa = qsa;
+    for (const std::set<std::string>& s : {set_bound(f), tp_bound(f)})
+      for (const std::string& v : s)
+        if (mr(v)) b.insert(v);
+    for (bool kv8 : {false, true})   // a card's 8-row lists (the DFlash drafter's verifies)
+      for (unsigned rank : {0u, 1u})
+        for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) {
+          model::Qwen4ExpDesc d = f;
+          d.kv8 = kv8;
+          for (const std::string& n :
+               kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, false, M, kq::kFlashNext), kv8))
+            if (mr(n)) b.insert(n);
+        }
+    for (bool kv8 : {false, true})
+      for (bool ple_bf16 : {false, true})
+        for (unsigned C : {8192u, kq::kPfCMax}) {
+          model::Qwen4ExpDesc d = f;
+          d.kv8 = kv8;
+          for (const std::vector<std::string>& v :
+               {kq::prefill_variants(d, ple_bf16, C), kq::tp_prefill_variants(d, ple_bf16, C)})
+            for (const std::string& n : kq::kv8_variants(v, kv8))
+              if (mr(n)) b.insert(n);
+        }
+  }
   return b;
 }
 
@@ -411,6 +419,7 @@ int main(int argc, char** argv) {
     CHECK(bound.count("prep_gated_head_M1_SIG") && !bound.count("prep_gated_head_M1"));   // Flash-Next's list unchanged
   }
   {   // the export's forms bind no bf16 projection; GDN bf16 adds qkv||z, out_proj and the _S1 fold, QSA bf16 its own
+      // (its writer the target's M-RoPE twin at one slice)
     const std::vector<std::string> i4 = kq::decode_variants(d, true, true);
     const std::set<std::string> base(i4.begin(), i4.end());
     CHECK(!base.count("gemv_bf16_M1_K2560_N16384") && !base.count("q4_hc_combine_norm_M1_S1"));
@@ -419,13 +428,13 @@ int main(int argc, char** argv) {
     const std::vector<std::string> gv = kq::decode_variants(g, true, true);
     const std::set<std::string> gs(gv.begin(), gv.end());
     CHECK(gs.count("gemv_bf16_M1_K2560_N16384") && gs.count("gemv_bf16_M1_K6144_N2560") &&
-          gs.count("q4_hc_combine_norm_M1_S1") && !gs.count("attn_prep_M1_Q24KV2_S1"));
+          gs.count("q4_hc_combine_norm_M1_S1") && !gs.count("attn_prep_M1_Q24KV2_MR_S1"));
     model::Qwen4ExpDesc q = d;
     q.forms.qsa = model::Q4Form::Bf16;
     q.kv8 = true;
     const std::vector<std::string> qv = kq::decode_variants(q, true, true);
     const std::set<std::string> qs(qv.begin(), qv.end());
-    CHECK(qs.count("gemv_bf16_M1_K2560_N13312") && qs.count("attn_prep_M1_Q24KV2_S1_KV8") &&
+    CHECK(qs.count("gemv_bf16_M1_K2560_N13312") && qs.count("attn_prep_M1_Q24KV2_MR_S1_KV8") &&
           !qs.count("gemv_bf16_M1_K2560_N16384"));
   }
   // The names carry their shapes (a host / device disagreement names a binary that does not exist).

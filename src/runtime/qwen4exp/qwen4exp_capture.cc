@@ -1041,7 +1041,9 @@ class Walk {
     {
       // attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v), grid (24 + 2, M)
       // d.kv8: kv8.cl's attn_prep_kv8 (q rotated; K, V rotated int8 + their scales, two more arguments)
-      const std::string pv = card() ? kq::tp_attn_prep_variant(M_, sh(), S) : kq::attn_prep_q4_variant(M_, S, sh());
+      // a main layer's bf16 q||gate||k||v (S 1) binds the M-RoPE twin, the head's (layer -2) its index-position build
+      const std::string pv =
+          card() ? kq::tp_attn_prep_variant(M_, sh(), S) : kq::attn_prep_q4_variant(M_, S, sh(), layer_ != -2);
       l0::Kernel& k = d_.kv8 ? kernel(pg(t, kq::kv8_variant(pv)), "attn_prep_kv8", kWgAttnPrep)
                              : kernel(pg(t, pv), "attn_prep", kWgAttnPrep);
       k.arg_ptr(0, ctrl_);
