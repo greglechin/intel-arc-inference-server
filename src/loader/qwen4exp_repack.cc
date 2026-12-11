@@ -106,12 +106,11 @@ model::Q4Forms q4_forms(const SafetensorsSet& st, const Qwen4ExpDesc& d) {
   f.gdn = form_of(g0, "GDN projection");
   if (q0 < d.layers) f.qsa = form_of(a0, "attention projection");
   f.shared = form_of(s0, d.dense() ? "MLP" : "shared expert");
-  // The model's shared experts (a dense model's MLP) are int4 g64 (AutoRound's block); only the MTP head's layer is
-  // bf16 (q4_mtp_desc). The GDN and QSA projections are int4 g64 or bf16, each group on its own.
-  if (f.shared != Q4Form::Int4)
-    throw std::runtime_error("load_qwen4exp: '" + s0 + ".weight' is bf16 - this engine serves the export whose " +
-                             (d.dense() ? "MLP rows" : "shared experts") + " are int4 g64 (AutoRound W4A16 g64, "
-                             "urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ)");
+  // A dense model's MLP is int4 g64 (AutoRound's block); the GDN projections, the QSA projections and a MoE model's
+  // shared experts are int4 g64 or bf16, each group on its own (the MTP head's layer is bf16: q4_mtp_desc).
+  if (d.dense() && f.shared != Q4Form::Int4)
+    throw std::runtime_error("load_qwen4exp: '" + s0 + ".weight' is bf16 - this engine serves the export whose MLP "
+                             "rows are int4 g64 (AutoRound W4A16 g64, urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ)");
   for (uint32_t l = 0; l < d.layers; ++l) {
     const std::string lp = Qwen4ExpDesc::layer_prefix(l);
     if (d.is_qsa(l))

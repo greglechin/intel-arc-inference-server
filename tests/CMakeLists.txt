@@ -2857,6 +2857,10 @@ add_executable(qwen4exp_load_checkpoint_test loader/qwen4exp_load_checkpoint_tes
 target_include_directories(qwen4exp_load_checkpoint_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(qwen4exp_load_checkpoint_test PRIVATE b70_qwen4exp_loader b70_l0)
 add_test(NAME qwen4exp_load_synth_ours_test COMMAND qwen4exp_load_checkpoint_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt 0 mtp)
+# the synthetic checkpoint with its shared expert bf16 (make_synth.py --shared-bf16): <synth>/shb/ckpt
+add_test(NAME qwen4exp_load_synth_shb_test COMMAND qwen4exp_load_checkpoint_test ${B70_Q4EXP_SYNTH_DIR}/shb/ckpt 0 mtp)
+set_tests_properties(qwen4exp_load_synth_shb_test PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77
+  TIMEOUT 3600)
 add_test(NAME qwen4exp_load_layers_test COMMAND qwen4exp_load_checkpoint_test ${B70_Q4EXP_SNAPSHOT} 18)
 set_tests_properties(qwen4exp_load_synth_ours_test qwen4exp_load_layers_test
   PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
@@ -2956,8 +2960,15 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
       endif()
     endforeach()
   endforeach()
+  # a bf16 shared expert's binaries (src/kernels/CMakeLists.txt's block, every list form built), the generic prefill's
+  # raster SiLU GEMM its 4096-row chunks bind
+  set(_q4shb_args "")
+  if(B70_MTP AND B70_TP AND B70_VERIFY_M8)
+    get_property(_q4shb GLOBAL PROPERTY B70_Q4EXP_SHB_KERNELS)
+    set(_q4shb_args --shb ${_q4shb} --shb-reused kernel_pf_gemm_T0_SILU_R)
+  endif()
   add_test(NAME qwen4exp_variant_names_test COMMAND qwen4exp_variant_names_test ${B70_Q4EXP_DECODE_KERNELS}
-    --mr ${_q4_mr} ${_q4_set_args} --gemm-sm ${B70_GEMM_SM_KERNELS})
+    --mr ${_q4_mr} ${_q4_set_args} --gemm-sm ${B70_GEMM_SM_KERNELS} ${_q4shb_args})
   set_tests_properties(qwen4exp_variant_names_test PROPERTIES LABELS qwen4exp)
   # Host: the paged binaries the pool-form lists bind (kernels::qwen4exp::pool_variants) are exactly the pool block's.
   add_executable(qwen4exp_pool_names_test kernels/qwen4exp_pool_names_test.cc)
@@ -3096,6 +3107,14 @@ q4_qsa_M[0-9]+_T512_W(1024|256))_MR"
     ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids 2200)
   set_tests_properties(${_q4dense} qwen4exp_decode_synth_dense_test
     PROPERTIES LABELS "checkpoint;golden;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  # the synthetic checkpoint with its shared expert bf16 (make_synth.py --shared-bf16, <synth>/shb/ckpt and its golden
+  # set): the _SHB lists - one row, the union read at 2..4 rows - on decode, F4 and F3 as `ours`
+  add_test(NAME qwen4exp_decode_synth_shb_test COMMAND qwen4exp_decode_test ${_q4s}/shb/ckpt
+    ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids 2200)
+  add_test(NAME qwen4exp_golden_synth_shb_test COMMAND qwen4exp_golden_test ${_q4s}/shb/ckpt ${_q4s}/shb)
+  add_test(NAME qwen4exp_golden_synth_shb_i8head_test COMMAND qwen4exp_golden_test ${_q4s}/shb/ckpt ${_q4s}/shb int8)
+  list(APPEND _q4tests qwen4exp_decode_synth_shb_test qwen4exp_golden_synth_shb_test
+    qwen4exp_golden_synth_shb_i8head_test)
   add_test(NAME qwen4exp_partial_test COMMAND qwen4exp_partial_test ${B70_Q4EXP_SNAPSHOT} ${B70_Q4EXP_ORACLE_DIR}
     ${B70_ORACLE}/flash-next/golden-ours-L18 18 int8)
   set_tests_properties(${_q4tests} qwen4exp_partial_test
@@ -3306,6 +3325,15 @@ if(B70_Q4EXP)
   set_tests_properties(qwen4exp_prefill_synth_dense_test qwen4exp_prefill_synth_dense_kv8_test
     qwen4exp_prefill_synth_dense_l0i8_test qwen4exp_prefill_wide_dense_test qwen4exp_golden_synth_dense_prefill_test
     PROPERTIES LABELS "checkpoint;qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  # the shared expert bf16 (<synth>/shb/ckpt): its slabs beside the grouped GEMMs and q4_pf_sh_place - F4, chunking,
+  # prefill against decode; the 4096-row chunk; the int8 KV cache; the int8 prompt pass
+  set(_q4pfshb "")
+  foreach(arm "all" "wide" "all;kv8" "all;l0-int8")
+    string(REPLACE ";" "_" _n "${arm}")
+    add_test(NAME qwen4exp_prefill_synth_shb_${_n}_test COMMAND qwen4exp_prefill_test ${_q4s}/shb/ckpt ${_q4ids} ${arm})
+    list(APPEND _q4pfshb qwen4exp_prefill_synth_shb_${_n}_test)
+  endforeach()
+  set_tests_properties(${_q4pfshb} PROPERTIES LABELS "checkpoint;qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 3600)
   foreach(n 18)
     set(_q4judge${n} "")
     # Relative counts require both complete routing audits; legacy single-reference dumps lack them.
@@ -3334,6 +3362,12 @@ if(B70_Q4EXP)
     list(APPEND _q4g qwen4exp_golden_prefill_synth_${f}_test qwen4exp_golden_prefill_synth_${f}_c16_test
       qwen4exp_golden_prefill_synth_${f}_i8head_test qwen4exp_golden_prefill_synth_${f}_inject_test)
   endforeach()
+  # F3 on prefill with the shared expert bf16 (<synth>/shb): one chunk and chunks of 16
+  add_test(NAME qwen4exp_golden_prefill_synth_shb_test COMMAND qwen4exp_golden_test ${_q4s}/shb/ckpt ${_q4s}/shb
+    prefill)
+  add_test(NAME qwen4exp_golden_prefill_synth_shb_c16_test COMMAND qwen4exp_golden_test ${_q4s}/shb/ckpt ${_q4s}/shb
+    prefill:16)
+  list(APPEND _q4g qwen4exp_golden_prefill_synth_shb_test qwen4exp_golden_prefill_synth_shb_c16_test)
   add_test(NAME qwen4exp_golden_prefill_layers_test COMMAND qwen4exp_golden_test ${B70_Q4EXP_SNAPSHOT}
     ${B70_ORACLE}/flash-next/golden-ours-L18 layers:18 int8 prefill)
   list(APPEND _q4g qwen4exp_golden_prefill_layers_test)
@@ -3397,6 +3431,24 @@ if(B70_Q4EXP AND B70_TP)
   endforeach()
   set_tests_properties(qwen4exp_tp_prefill_one_test PROPERTIES FIXTURES_SETUP qwen4exp_tp_pf_rows)
   set_tests_properties(qwen4exp_tp_prefill_tp_test PROPERTIES FIXTURES_REQUIRED qwen4exp_tp_pf_rows)
+  # the shared expert bf16 (<synth>/shb/ckpt, its 4 layers): one card's l0 rows, then tp on l0 and l0-int8 against
+  # them - each card's half of the shared expert on its bf16 slabs
+  foreach(arm "one;l0" "tp;l0" "tp;l0-int8")
+    list(GET arm 0 mode)
+    list(GET arm 1 backend)
+    set(_n ${mode})
+    if(backend STREQUAL "l0-int8")
+      set(_n tp_int8)
+    endif()
+    add_test(NAME qwen4exp_tp_prefill_shb_${_n}_test COMMAND qwen4exp_tp_prefill_test ${B70_Q4EXP_SYNTH_DIR}/shb/ckpt
+      ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} ${CMAKE_BINARY_DIR}/qwen4exp_tp_pf_shb_rows.f32 4
+      4500 0 ${backend})
+    set_tests_properties(qwen4exp_tp_prefill_shb_${_n}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+      SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  endforeach()
+  set_tests_properties(qwen4exp_tp_prefill_shb_one_test PROPERTIES FIXTURES_SETUP qwen4exp_tp_pf_shb_rows)
+  set_tests_properties(qwen4exp_tp_prefill_shb_tp_test qwen4exp_tp_prefill_shb_tp_int8_test PROPERTIES
+    FIXTURES_REQUIRED qwen4exp_tp_pf_shb_rows)
   # the same on Qwen4-35B-A3B's export, the whole model (40 layers): one card's l0 rows, then tp on l0 and on l0-int8 against
   # them - the tp card's own prompt-pass binaries (the q4m set's half width), which no other test loads. SKIP 77 while
   # B70_QWEN4_MOE_SNAPSHOT (declared with the drafter's tests below) is empty.
@@ -3892,6 +3944,19 @@ if(B70_Q4EXP AND B70_MTP)
         SKIP_RETURN_CODE 77 TIMEOUT 3600)
     endforeach()
   endforeach()
+  # the same with the shared expert bf16 (<synth>/shb/ckpt): several requests' passes and their verify rows
+  foreach(kv bf16 kv8)
+    set(_kv_arg "")
+    if(kv STREQUAL "kv8")
+      set(_kv_arg kv8)
+    endif()
+    foreach(form pass rows)
+      add_test(NAME qwen4exp_pool_one_shb_${kv}_${form}_test COMMAND qwen4exp_pool_test
+        ${B70_Q4EXP_SYNTH_DIR}/shb/ckpt ${_q4m_ids} one ${_kv_arg} ${form})
+      set_tests_properties(qwen4exp_pool_one_shb_${kv}_${form}_test PROPERTIES LABELS "checkpoint;qwen4exp"
+        SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    endforeach()
+  endforeach()
   # the expert tier on the ours synthetic (tests/runtime/qwen4exp_tier_test.cc): O0 / O1 - the
   # direct form against the table at all / none / random:0.5:7 / adversarial, prefill, decode and verify at M = 2..4,
   # one card (tp's arms in the tp block below); O3 - the load check refuses a corrupted mirror, arena or
@@ -3919,6 +3984,10 @@ if(B70_Q4EXP AND B70_MTP)
   add_test(NAME qwen4exp_tier_check_test COMMAND qwen4exp_tier_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt ${_q4m_ids} check)
   set_tests_properties(qwen4exp_tier_synth_test qwen4exp_tier_check_test
     PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  # the shared expert bf16 (<synth>/shb/ckpt): the _SHB direct forms against their table twins
+  add_test(NAME qwen4exp_tier_synth_shb_test COMMAND qwen4exp_tier_test ${B70_Q4EXP_SYNTH_DIR}/shb/ckpt ${_q4m_ids} 1)
+  set_tests_properties(qwen4exp_tier_synth_shb_test PROPERTIES LABELS "checkpoint;qwen4exp" SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
   # The union-read MoE (q4_moe_union.cl) bitwise the per-row q4_moe at M = 2..4, one card's I 640
   # (_SH4, direct / table with host-memory experts) and tp's I 320 halves; the counting builds (each chosen
   # expert read once a verify); --time opt-in. Needs a B70, no checkpoint.
@@ -3932,12 +4001,25 @@ if(B70_Q4EXP AND B70_MTP)
         list(APPEND _q4u_kernels kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F} kernel_q4_moe_M${MM}_E512_T10_D2560_I320_SH4_${F}_U)
       endforeach()
     endforeach()
+    # the shared expert bf16's twins (src/kernels/CMakeLists.txt's bf16 shared block, built with B70_MTP): --shb
+    set(_q4u_shb "")
+    if(B70_MTP)
+      set(_q4u_shb --shb)
+      foreach(MM 2 3 4)
+        foreach(F SHB_ SHB_TBL_)
+          list(APPEND _q4u_kernels kernel_q4_moe_M${MM}_E512_T10_D2560_I640_${F}U
+            kernel_q4_moe_M${MM}_E512_T10_D2560_I320_${F}TP_L kernel_q4_moe_M${MM}_E512_T10_D2560_I320_${F}TP_L_U)
+        endforeach()
+        list(APPEND _q4u_kernels kernel_q4_moe_M${MM}_E512_T10_D2560_I640_SHB
+          kernel_q4_moe_M${MM}_E512_T10_D2560_I640_SHB_TBL)
+      endforeach()
+    endif()
     add_executable(qwen4exp_moe_union_test kernels/qwen4exp_moe_union_test.cc)
     target_include_directories(qwen4exp_moe_union_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
     target_link_libraries(qwen4exp_moe_union_test PRIVATE b70_l0 b70_qwen4exp_loader)
     b70_target_kernel_dir(qwen4exp_moe_union_test)
     add_dependencies(qwen4exp_moe_union_test ${_q4u_kernels})
-    add_test(NAME qwen4exp_moe_union_test COMMAND qwen4exp_moe_union_test)
+    add_test(NAME qwen4exp_moe_union_test COMMAND qwen4exp_moe_union_test ${_q4u_shb})
     set_tests_properties(qwen4exp_moe_union_test PROPERTIES LABELS qwen4exp SKIP_RETURN_CODE 77 TIMEOUT 1800)
   endif()
   # The union MoE with its schedule (the 8- and 16-row lists' _U_PL, one card and a tp card, the several-request
@@ -4018,6 +4100,23 @@ if(B70_Q4EXP AND B70_MTP)
         set_tests_properties(qwen4exp_pool_tp_${kv}_pass_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
           SKIP_RETURN_CODE 77 TIMEOUT 3600)
       endforeach()
+      # the same with the shared expert bf16 (<synth>/shb/ckpt)
+      foreach(kv bf16 kv8)
+        set(_kv_arg "")
+        if(kv STREQUAL "kv8")
+          set(_kv_arg kv8)
+        endif()
+        foreach(form plain pass)
+          set(_f "")
+          if(form STREQUAL "pass")
+            set(_f pass)
+          endif()
+          add_test(NAME qwen4exp_pool_tp_shb_${kv}_${form}_test COMMAND qwen4exp_pool_test
+            ${B70_Q4EXP_SYNTH_DIR}/shb/ckpt ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tp ${_kv_arg} ${_f})
+          set_tests_properties(qwen4exp_pool_tp_shb_${kv}_${form}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+            SKIP_RETURN_CODE 77 TIMEOUT 3600)
+        endforeach()
+      endforeach()
     endif()
     foreach(mode plain mtp)
       add_test(NAME qwen4exp_tp_mtp_${mode}_test COMMAND qwen4exp_tp_mtp_test ${B70_Q4EXP_SNAPSHOT}
@@ -4053,6 +4152,13 @@ if(B70_Q4EXP AND B70_MTP)
         add_test(NAME qwen4exp_tp_mtp_${mode}_synth_test COMMAND qwen4exp_tp_mtp_test ${B70_Q4EXP_SYNTH_DIR}/ours/ckpt
           ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} unused 0)
         set_tests_properties(qwen4exp_tp_mtp_${mode}_synth_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+          SKIP_RETURN_CODE 77 TIMEOUT 3600)
+      endforeach()
+      # the same with the shared expert bf16 (<synth>/shb/ckpt): the tp card's _SHB 16- and 8-row lists
+      foreach(mode ${_q4tp_modes})
+        add_test(NAME qwen4exp_tp_mtp_${mode}_synth_shb_test COMMAND qwen4exp_tp_mtp_test
+          ${B70_Q4EXP_SYNTH_DIR}/shb/ckpt ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids ${mode} unused 0)
+        set_tests_properties(qwen4exp_tp_mtp_${mode}_synth_shb_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
           SKIP_RETURN_CODE 77 TIMEOUT 3600)
       endforeach()
     endif()

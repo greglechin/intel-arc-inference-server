@@ -4,7 +4,7 @@
 `qwen4`) at a config's widths.
 
     make_synth.py <out-dir> --form ours --tokenizer <dir> [--config <config.json>] [--layers 4]
-                  [--ple-base 1000] [--mtp] [--seed 0] [--dense-bf16 gdn,qsa]
+                  [--ple-base 1000] [--mtp] [--shared-bf16] [--seed 0] [--dense-bf16 gdn,qsa]
 
 loader, planner and engine are built before any real checkpoint is on the GPU machine, and
 golden gates need a checkpoint the engine and the reference both read. This writes one: every
@@ -26,6 +26,9 @@ tensor named, typed and shaped as the export of `form` names it (`tools/oracle/q
   --dense-bf16  (ours) these groups' projections bf16 `.weight`, the draws unquantised, every layer - gdn (in_proj_qkv /
                 in_proj_z / out_proj), qsa (q / k / v / o_proj); a second checkpoint's form, the engine's bf16 GDN / QSA
                 projections (model::Q4Forms). The config's extra_config keeps them at bits 16
+  --shared-bf16 (ours) every layer's shared expert mlp.shared_expert.{gate,up,down}_proj as bf16 `.weight`, the
+                same draws (a W4A16 export that leaves the shared expert unquantised; the engine serves it in
+                bf16), with an extra_config bits-16 rule for it
   a dense model (a config without experts - num_experts absent or 0: shapes/q4d.config.json, the Qwen4-27B guess,
                 written by transformers' Qwen4Config; it has no PLE): every layer's (and the head's) MLP is
                 mlp.gate_proj / up_proj / down_proj at intermediate_size, int4 g64 in `ours` (the head's bf16), no
@@ -134,7 +137,7 @@ def text_of(cfg: dict) -> dict:
     return cfg["text_config"] if "text_config" in cfg else cfg
 
 
-def extra_bf16(form: str, dense: bool = False, dense_bf16=()) -> dict:
+def extra_bf16(form: str, dense: bool = False, dense_bf16=(), shared_bf16: bool = False) -> dict:
     """The extra_config bits-16 rules of the export (the rows it keeps bf16). A dense model has no router: its
     `mlp.gate` rule would also name the quantised mlp.gate_proj, so it is left out. `dense_bf16`: the GDN / QSA
     groups kept bf16 (--dense-bf16)."""
@@ -143,6 +146,8 @@ def extra_bf16(form: str, dense: bool = False, dense_bf16=()) -> dict:
     if dense:
         keep = [k for k in keep if k not in (".*mlp\\.gate.*", ".*shared_expert_gate.*")]
     keep += [f".*{GROUP_MODULE[g]}\\.{n}.*" for g in DENSE_GROUPS if g in dense_bf16 for n in GROUP_LINEARS[g]]
+    if shared_bf16:
+        keep.append(".*mlp\\.shared_expert\\..*")
     return {k: {"bits": 16, "data_type": "float"} for k in keep}
 
 
@@ -151,7 +156,7 @@ def dense_width(t: dict) -> int:
     return 0 if t.get("num_experts") else int(t["intermediate_size"])
 
 
-def synth_config(src: dict, layers: int, form: str, ple_base: int, dense_bf16=()) -> dict:
+def synth_config(src: dict, layers: int, form: str, ple_base: int, dense_bf16=(), shared_bf16: bool = False) -> dict:
     if form not in ("ours", "bf16"):
         raise ValueError(f"--form {form!r}: ours or bf16")
     d = json.loads(json.dumps(src))
@@ -169,7 +174,8 @@ def synth_config(src: dict, layers: int, form: str, ple_base: int, dense_bf16=()
     d["quantization_config"] = {
         "quant_method": "auto-round", "packing_format": "auto_round:auto_gptq", "bits": 4, "group_size": 64,
         "sym": True, "data_type": "int", "iters": 0, "block_name_to_quantize": "model.language_model.layers",
-        "autoround_version": AR_OURS, "extra_config": extra_bf16(form, bool(dense_width(t)), dense_bf16)}
+        "autoround_version": AR_OURS,
+        "extra_config": extra_bf16(form, bool(dense_width(t)), dense_bf16, shared_bf16)}
     return d
 
 
@@ -248,10 +254,10 @@ def ple_specs(b: str, s: Shape, rows_per: int, parts: int) -> list:
     return out + [(f"{p}ple_embedding.ngram_embedding.shard_{k}.weight", (rows_per, s.pdim)) for k in range(parts)]
 
 
-def quantised(name: str, form: str, dense_bf16=()) -> bool:
+def quantised(name: str, form: str, dense_bf16=(), shared_bf16: bool = False) -> bool:
     """Whether `form`'s export packs this `.weight` (the routed experts and the dense rows; nothing in bf16, the
-    original's form; not the `dense_bf16` groups' projections)."""
-    if form != "ours" or name.startswith("mtp."):
+    original's form; not the `dense_bf16` groups' projections; with `shared_bf16` not the shared expert)."""
+    if form != "ours" or name.startswith("mtp.") or (shared_bf16 and ".mlp.shared_expert." in name):
         return False
     if any(f"{GROUP_MODULE[g]}.{n}." in name for g in dense_bf16 for n in GROUP_LINEARS[g]):
         return False
@@ -281,8 +287,8 @@ def draw(name: str, shape, g: torch.Generator) -> torch.Tensor:
     return torch.randn(shape, generator=g) / math.sqrt(shape[-1])
 
 
-def put(out: dict, name: str, w: torch.Tensor, form: str, dense_bf16=()) -> None:
-    if quantised(name, form, dense_bf16):
+def put(out: dict, name: str, w: torch.Tensor, form: str, dense_bf16=(), shared_bf16: bool = False) -> None:
+    if quantised(name, form, dense_bf16, shared_bf16):
         qw, sc, qz = pack(w.to(torch.bfloat16), 64)
         base = name[: -len(".weight")]
         out[base + ".qweight"], out[base + ".scales"], out[base + ".qzeros"] = qw, sc, qz
@@ -297,7 +303,7 @@ def ple_tables(t: dict):
 
 
 def layer_tensors(t: dict, s: Shape, i: int, form: str, seed: int, prefix: str = P, mtp: bool = False,
-                  dense_bf16=()) -> dict:
+                  dense_bf16=(), shared_bf16: bool = False) -> dict:
     """Layer i's tensors (checkpoint names), generated and packed here, nothing kept. `mtp`: the head's layer."""
     g = torch.Generator().manual_seed(seed * 1_000_003 + 17 + (100 + i if mtp else i))
     b = f"{prefix}layers.{i}."
@@ -320,7 +326,7 @@ def layer_tensors(t: dict, s: Shape, i: int, form: str, seed: int, prefix: str =
         if mtp:
             out[name] = draw(name, shape, g).to(torch.bfloat16)
         else:
-            put(out, name, draw(name, shape, g), form, dense_bf16)
+            put(out, name, draw(name, shape, g), form, dense_bf16, shared_bf16)
     if form == "bf16" and s.E:   # the original's fused experts (the same draws, stacked)
         gu = torch.empty(s.E, 2 * s.I, s.H, dtype=torch.bfloat16)
         dn = torch.empty(s.E, s.H, s.I, dtype=torch.bfloat16)
@@ -370,7 +376,7 @@ def mtp_top_tensors(s: Shape, seed: int) -> dict:
 
 def make(out: str, form: str, tokenizer: str | None = None, config: str | None = None, layers: int = 4,
          ple_base: int = 1000, mtp: bool = False, seed: int = 0, experts: int | None = None,
-         vocab: int | None = None, verbose: bool = True, dense_bf16=()) -> dict:
+         vocab: int | None = None, verbose: bool = True, dense_bf16=(), shared_bf16: bool = False) -> dict:
     """Write the checkpoint; returns {layers, form, bytes, tensors}. `experts` / `vocab` shrink the
     checkpoint for the tests only (the written config says so, so nothing mistakes it for the model). `dense_bf16`:
     the GDN / QSA groups written bf16 in `ours` (--dense-bf16)."""
@@ -379,7 +385,7 @@ def make(out: str, form: str, tokenizer: str | None = None, config: str | None =
     from safetensors.torch import save_file
     src = config or os.path.join(tokenizer, "config.json")
     with open(src, encoding="utf-8") as f:
-        cfg = synth_config(json.load(f), layers, form, ple_base, dense_bf16)
+        cfg = synth_config(json.load(f), layers, form, ple_base, dense_bf16, shared_bf16)
     t = text_of(cfg)
     if experts:
         t["num_experts"] = experts
@@ -400,7 +406,7 @@ def make(out: str, form: str, tokenizer: str | None = None, config: str | None =
 
     write(0, top_tensors(s, seed))
     for i in range(layers):
-        write(1 + i, layer_tensors(t, s, i, form, seed, dense_bf16=dense_bf16))
+        write(1 + i, layer_tensors(t, s, i, form, seed, dense_bf16=dense_bf16, shared_bf16=shared_bf16))
         if verbose:
             print(f"  layer {i} ({t['layer_types'][i]}) written, {time.time() - t0:.0f}s", flush=True)
     if mtp:
@@ -412,6 +418,7 @@ def make(out: str, form: str, tokenizer: str | None = None, config: str | None =
         json.dump(cfg, f, indent=1)
     with open(os.path.join(out, "qwen4exp_synth.json"), "w", encoding="utf-8") as f:
         json.dump({"form": form, "synthetic": True, "layers": layers, "ple_base": ple_base, "mtp": mtp, "seed": seed,
+                   **({"shared": "bf16"} if shared_bf16 else {}),
                    "experts": s.E, "vocab": s.V, "dense_bf16": list(dense_bf16),
                    "maker": "tools/quantize/qwen4exp/make_synth.py (RTN of random weights)"},
                   f, indent=1)
@@ -436,7 +443,8 @@ def check_names(out: str, mtp: bool) -> None:
     tc = r.text_config(out, raw=raw)
     with open(os.path.join(out, "model.safetensors.index.json"), encoding="utf-8") as f:
         have = set(json.load(f)["weight_map"])
-    want = set(r.expected_names(tc, form, mtp=mtp, dense_bf16=meta.get("dense_bf16", ())))
+    want = set(r.expected_names(tc, form, mtp=mtp, dense_bf16=meta.get("dense_bf16", ()),
+                                shared_bf16=meta.get("shared") == "bf16"))
     if want != have:
         raise SystemExit(f"make_synth: names differ from qwen4exp_ref.expected_names: missing {sorted(want - have)[:5]}, "
                          f"extra {sorted(have - want)[:5]}")
@@ -451,14 +459,19 @@ def main() -> None:
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--ple-base", type=int, default=1000)
     ap.add_argument("--mtp", action="store_true")
+    ap.add_argument("--shared-bf16", action="store_true", help="(ours) the shared experts as bf16 `.weight`")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--dense-bf16", default="", help="(ours) gdn, qsa or gdn,qsa: those projections bf16 .weight")
     a = ap.parse_args()
+    if a.shared_bf16 and a.form != "ours":
+        ap.error("--shared-bf16 needs --form ours (the bf16 form keeps every linear bf16)")
     groups = tuple(g for g in a.dense_bf16.split(",") if g)
-    r = make(a.out, a.form, a.tokenizer, a.config, a.layers, a.ple_base, a.mtp, a.seed, dense_bf16=groups)
+    r = make(a.out, a.form, a.tokenizer, a.config, a.layers, a.ple_base, a.mtp, a.seed, dense_bf16=groups,
+             shared_bf16=a.shared_bf16)
     check_names(a.out, a.mtp)
     print(f"wrote {a.out}: {r['tensors']} tensors, {r['bytes'] / 1e9:.2f} GB, {a.layers} layers, form {a.form}, "
-          f"PLE base {a.ple_base}{', MTP' if a.mtp else ''}{', bf16 ' + a.dense_bf16 if groups else ''}, "
+          f"PLE base {a.ple_base}{', MTP' if a.mtp else ''}{', bf16 ' + a.dense_bf16 if groups else ''}"
+          f"{', shared expert bf16' if a.shared_bf16 else ''}, "
           f"{r['seconds']:.0f}s; names = qwen4exp_ref.expected_names")
     print(json.dumps(r))
 

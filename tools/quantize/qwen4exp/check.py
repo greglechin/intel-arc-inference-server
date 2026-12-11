@@ -117,10 +117,12 @@ def check(ckpt: str, ple_dir: str | None = None, sample: int = 64, seed: int = 0
     # head's are bf16 in every form)
     lead = {g: f".{MS.GROUP_MODULE[g]}.{MS.GROUP_LINEARS[g][0]}.weight" for g in MS.DENSE_GROUPS}
     dense_bf16 = tuple(g for g in MS.DENSE_GROUPS if any(n.startswith(MS.P) and n.endswith(lead[g]) for n in names))
+    shared_bf16 = "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight" in names
     parse_quant_config(cfg, errs)
     r = MS.ref()
     tc = r.text_config(ckpt, raw=cfg)
-    want = set(r.expected_names(tc, form, mtp=mtp, head_q=head_q, mtp_q=mtp_q, dense_bf16=dense_bf16))
+    want = set(r.expected_names(tc, form, mtp=mtp, head_q=head_q, mtp_q=mtp_q, dense_bf16=dense_bf16,
+                                shared_bf16=shared_bf16))
     for n in sorted(want - names)[:10]:
         errs.append(f"missing {n}")
     for n in sorted(names - want)[:10]:

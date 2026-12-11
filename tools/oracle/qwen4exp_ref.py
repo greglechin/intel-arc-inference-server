@@ -259,7 +259,7 @@ BF16_GROUPS = {"shared": "mlp.shared_expert.", "qsa": "self_attn.", "gdn": "line
 
 
 def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q: bool = False,
-                   dense_bf16=()) -> list[str]:
+                   dense_bf16=(), shared_bf16: bool = False) -> list[str]:
     """Every text-model tensor of a checkpoint in `form` (vision excluded):
       "bf16"  the original: fused routed experts `mlp.experts.gate_up_proj` / `down_proj`, all bf16
       "ours": per-expert int4 g64 experts, and int4 for the shared experts, QSA q/k/v/o and
@@ -270,7 +270,8 @@ def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q:
     (tools/quantize/quantize_qwen4exp.sh): "ours" with `head_q` (`lm_head` int4) and `mtp_q` (the MTP head's
     routed experts int4, the rest of the head bf16). `dense_bf16` ("ours"): these groups' projections ("gdn":
     in_proj_qkv / in_proj_z / out_proj, "qsa": q / k / v / o_proj) bf16 `.weight` in every layer - the engine's bf16
-    GDN / QSA projections (make_synth.py --dense-bf16)."""
+    GDN / QSA projections (make_synth.py --dense-bf16). `shared_bf16`: "ours" with the shared experts' `.weight` bf16
+    (a checkpoint that keeps them as the original's, e.g. a W4A16 export with only the routed experts int4)."""
     if form not in ("bf16", "ours", "tiny"):
         raise ValueError(form)
     P = "model." if form == "tiny" else "model.language_model."
@@ -318,7 +319,7 @@ def expected_names(tc, form: str, mtp: bool = True, head_q: bool = False, mtp_q:
     for i, t in enumerate(tc.layer_types):
         b = f"{P}layers.{i}."
         names += hc(b + "attn_hyper_connection", True) + hc(b + "mlp_hyper_connection", True)
-        names += mlp(b, ex_form, q_dense, q_dense)
+        names += mlp(b, ex_form, q_dense and not shared_bf16, q_dense)
         if t == "linear_attention":
             names += [b + "linear_attn.A_log", b + "linear_attn.dt_bias", b + "linear_attn.conv1d.weight",
                       b + "linear_attn.norm.weight", b + "linear_attn.in_proj_a.weight", b + "linear_attn.in_proj_b.weight"]

@@ -665,6 +665,9 @@ for p in q4exp_short q4exp_4k; do
   python3 tools/oracle/qwen4exp_ref.py run $S/ckpt --ple int8:$S/ckpt-ple-int8 --prompt $S/$p.ids \
     --out $S/$p.golden.safetensors
 done
+# the same with the shared expert bf16 `.weight` (--shared-bf16) at synth/shb/ckpt (+ ckpt-ple-int8), its golden set
+# beside it (qwen4exp_ref.py run ... --ple int8:<ckpt>-ple-int8 --out synth/shb/<prompt>.golden.safetensors) - what
+# ctest -R 'qwen4exp_.*shb' reads
 ```
 
 ## The DFlash 2 drafter (`tools/quantize/quantize_dflash.sh`)

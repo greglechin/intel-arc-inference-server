@@ -84,6 +84,23 @@ def test_synth_names():
         assert cfg["text_config"]["num_hidden_layers"] == 4 and cfg["text_config"]["ngram_vocab_size_base"] == 1000
         assert cfg["quantization_config"]["group_size"] == 64
         print(f"  {form}{' + mtp' if mtp else ''}: names = expected_names both ways, check.py ACCEPTED")
+    # the shared expert kept bf16 (--shared-bf16): its three `.weight` instead of the int4 triples, the same draws
+    need_orig()
+    d = os.path.join(tempfile.mkdtemp(prefix="q4synth-shb-"), "ckpt")
+    MS.make(d, "ours", ORIG, layers=4, ple_base=1000, shared_bf16=True, **SMALL)
+    MS.check_names(d, False)
+    errs = CK.check(d, sample=8)
+    assert not errs, errs[:5]
+    from safetensors import safe_open
+    ix = json.load(open(os.path.join(d, "model.safetensors.index.json")))["weight_map"]
+    b = "model.language_model.layers.2.mlp.shared_expert."
+    assert not any(n.startswith(b) and not n.endswith(".weight") for n in ix)
+    with safe_open(os.path.join(d, ix[b + "down_proj.weight"]), "pt") as f:
+        w = f.get_tensor(b + "down_proj.weight")
+    with safe_open(os.path.join(synth("ours"), ix[b + "down_proj.weight"]), "pt") as f:
+        qw, sc = f.get_tensor(b + "down_proj.qweight"), f.get_tensor(b + "down_proj.scales")
+    assert w.dtype == torch.bfloat16 and torch.equal(MS.pack(w, 64)[0], qw) and torch.equal(MS.pack(w, 64)[1], sc)
+    print("  ours + shared bf16: names = expected_names both ways, check.py ACCEPTED, the int4 form's draws")
 
 
 def test_check_refuses():

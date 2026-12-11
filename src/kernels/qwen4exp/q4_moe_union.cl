@@ -68,9 +68,6 @@ inline float silu_t(float x) { return x / (1.0f + exp_torch(-x)); }
     !defined(SHARED_BF16)
 #error "q4_moe_union: MOE_E, MOE_K, HIDDEN, INTER, UP_KS, DN_KS and SHARED_BF16 must be defined"
 #endif
-#if SHARED_BF16
-#error "q4_moe_union: the shared expert is int4 layout-1 blocks (SHARED_BF16 0); the bf16 one is q4_moe.cl's at M = 1"
-#endif
 #if MOE_K < 1 || MOE_K > 15 || M < 1 || M > 16
 #error "q4_moe_union: MOE_K is 1..15 (the route row's ids), M 1..16"
 #endif
@@ -196,7 +193,40 @@ inline void tile_dot_rows(const __global uint* restrict tile, const __global ush
 #endif
 #endif
 }
+#if SHARED_BF16
+// SHARED_BF16 1 (_SHB): the shared expert in gemv_bf16 tiles (a checkpoint whose shared expert is bf16; q4_moe.cl's
+// _SHB slot) - set 0's dots are q4_moe.cl's bf16_dot chain per row over the same K slices, so every row's h, partial
+// and y are the per-row _SHB binary's bitwise (the routed sets' as above); the gate||up's DPAS forms run the routed
+// sets only.
+#define O_UP (HIDDEN / 8)          /* the bf16 shared gate||up tiles' k-octets */
+#define O_DN (INTER / 8)
+#if O_UP % UP_KS != 0 || O_DN % DN_KS != 0
+#error "q4_moe_union SHARED_BF16: UP_KS / DN_KS must divide the k-octets"
+#endif
+// q4_moe.cl's bf16_dot over nr rows at once (nr a constant at each call): the tile's 8 k-values a lane loaded once an
+// octet, per row r < nr its own chain from 0 in q4_moe.cl's order. Row r's activations start at x + xo[r].
+inline void bf16_dot_nr(const __global ushort* restrict tile, const __global ushort* restrict x,
+                        __private const uint* xo, const uint nr, uint o0, uint o1, __private float* acc) {
+  #pragma unroll
+  for (uint r = 0; r < nr; ++r) acc[r] = 0.f;
+  for (uint o = o0; o < o1; ++o) {
+    const ushort8 wv = intel_sub_group_block_read_us8(tile + (size_t)o * 128);
+    #pragma unroll
+    for (uint r = 0; r < nr; ++r) {
+      const ushort8 xv = vload8(0, x + xo[r] + o * 8);
+      float a = acc[r];
+      a += bf16f(wv.s0) * bf16f(xv.s0); a += bf16f(wv.s1) * bf16f(xv.s1);
+      a += bf16f(wv.s2) * bf16f(xv.s2); a += bf16f(wv.s3) * bf16f(xv.s3);
+      a += bf16f(wv.s4) * bf16f(xv.s4); a += bf16f(wv.s5) * bf16f(xv.s5);
+      a += bf16f(wv.s6) * bf16f(xv.s6); a += bf16f(wv.s7) * bf16f(xv.s7);
+      acc[r] = a;
+    }
+  }
+}
+#define SH_T __global const ushort*
+#else
 #define SH_T __global const uint*
+#endif
 
 // The union schedule in one sub-group's registers (every sub-group derives it alone: no SLM, no barrier): pair
 // p = lane + 16 i is held in register i. q4_union_sg: each pair's id and owner (the first pair with its id), whether it
@@ -465,7 +495,18 @@ __kernel void q4_moe_gate_up(__global const uint* restrict route, __global const
       xo[r] = (rs[r] / SLOTS) * HIDDEN;
     }
     float acc[M];
+#if SHARED_BF16
+    if (shared) {
+      const uint o0 = q * (O_UP / UP_KS);
+      bf16_dot_nr(w_sh + (size_t)n_tile * O_UP * 128, x, xo, M, o0, o0 + O_UP / UP_KS, acc);
+    } else {
 #if U_DPAS
+      tile_dot_dpas(tile, x, xo, n, g0, g0 + G_UP / UP_KS, lane, lut, acc);
+#else
+      tile_dot_rows(tile, x, xo, n, g0, g0 + G_UP / UP_KS, lane, acc);
+#endif
+    }
+#elif U_DPAS
     tile_dot_dpas(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, x, xo, n, g0, g0 + G_UP / UP_KS,
                   lane, lut, acc);
 #else
@@ -570,7 +611,12 @@ __kernel void q4_moe_down(__global const uint* restrict route, __global const us
           tile_dot_rows(Q4_EXPERT_DN(w, e) + ((size_t)n_tile * G_DN + g0) * TILE_U32, h, xo, n, g0, g0 + G_DN / DN_KS,
                         lane, acc);
         } else {
+#if SHARED_BF16
+          const uint o0 = q * (O_DN / DN_KS);
+          bf16_dot_nr(w_sh + (size_t)n_tile * O_DN * 128, h, xo, M, o0, o0 + O_DN / DN_KS, acc);
+#else
           tile_dot_rows(w_sh + ((size_t)n_tile * G_DN + g0) * TILE_U32, h, xo, n, g0, g0 + G_DN / DN_KS, lane, acc);
+#endif
         }
 #if MOE_TP_PART
         #pragma unroll
@@ -790,7 +836,18 @@ __kernel void q4_moe_gate_up(__global const uint* restrict plan, __global const 
       xo[r] = (rs[r] / SLOTS) * HIDDEN;
     }
     float acc[M];
+#if SHARED_BF16
+    if (shared) {
+      const uint o0 = q * (O_UP / UP_KS);
+      bf16_dot_nr(w_sh + (size_t)n_tile * O_UP * 128, x, xo, PL_N(PL_CH_UP), o0, o0 + O_UP / UP_KS, acc);
+    } else {
 #if PL_ROWS && !PL_DPAS
+      tile_dot_rows(tile, x, xo, n, g0, g0 + G_UP / UP_KS, lane, acc);
+#else
+      tile_dot_dpas(tile, x, xo, n, g0, g0 + G_UP / UP_KS, lane, lut, acc);
+#endif
+    }
+#elif PL_ROWS && !PL_DPAS
     tile_dot_rows(shared ? w_sh + ((size_t)n_tile * G_UP + g0) * TILE_U32 : tile, x, xo, n, g0, g0 + G_UP / UP_KS,
                   lane, acc);
 #else
@@ -860,7 +917,16 @@ __kernel void q4_moe_down(__global const uint* restrict plan, __global const ush
     float v[DN_KS][PL_N(PL_CH_DN)];
     for (uint q = 0; q < DN_KS; ++q) {   // K slice q: q4_moe_down's sub-group (slot, q) chain
       const uint g0 = q * (G_DN / DN_KS), g1 = g0 + G_DN / DN_KS;
+#if SHARED_BF16
+      if (shared) {
+        const uint o0 = q * (O_DN / DN_KS);
+        bf16_dot_nr(w_sh + (size_t)n_tile * O_DN * 128, h, xo, PL_N(PL_CH_DN), o0, o0 + O_DN / DN_KS, v[q]);
+        continue;
+      }
+      const __global uint* restrict wt = Q4_EXPERT_DN(w, e) + ((size_t)n_tile * G_DN + g0) * TILE_U32;
+#else
       const __global uint* restrict wt = (shared ? w_sh : Q4_EXPERT_DN(w, e)) + ((size_t)n_tile * G_DN + g0) * TILE_U32;
+#endif
       #pragma unroll
       for (uint r = 0; r < PL_N(PL_CH_DN); ++r) v[q][r] = 0.f;
       if (n == 1) tile_dot_nr(wt, h, xo, 1, g0, g1, lane, v[q]);
