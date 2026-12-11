@@ -26,12 +26,15 @@ model::DFlashDesc whole_desc(model::DFlashDesc d) {
 }
 }  // namespace
 
+// Each half's control block and readback in device memory with the host's copies (DFlashBuffers' host_copies, as the
+// one-card drafter): the host's writes between lists (a commit's projection rows, the draft's parameters) no longer
+// migrate a shared page - Qwen3.8 tp's commit 0.20 -> 0.01 ms a round, ~82 us a card in the projection's two writes.
 TpDFlashDrafter::Half::Half(l0::Context& c, loader::DFlashWeights wt, uint32_t max_len, uint32_t max_k,
                             const CaptureOptions& opt, uint32_t seqs)
     : ctx(c),
       w(std::move(wt)),
       b(c, w.desc, w.target_hidden, w.candidate_head ? w.candidate_head->shape.N : 0, max_len, w.format, true, true,
-        seqs > 1 ? seqs_rows(w.format, bool(w.candidate_head)) : kernels::dflash::kM),
+        seqs > 1 ? seqs_rows(w.format, bool(w.candidate_head)) : kernels::dflash::kM, true),
       k_max(max_k),
       imm(l0::CmdList::immediate(c)) {
   project.push_back(std::make_unique<CapturedStep>(build_dflash_project(c, w, b, opt)));

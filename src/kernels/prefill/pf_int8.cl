@@ -21,25 +21,15 @@
 #define SG 16
 #include "bf16.h"
 
-// The lane-shuffle butterfly stage: lane l keeps v + o, or o - v where bit h of l is set. FWHT_FMA 1 issues it
-// as one fma(v, +-1, o): v x +-1 is exact, so the single rounding is the add's or the subtract's own and every
-// value is the select form's bytes (o - v and o + (-v) round alike, 0 included).
-#ifndef FWHT_FMA
-#define FWHT_FMA 0
-#endif
-#if FWHT_FMA
-#define PF_BFLY(v, o, neg, sh) fma((v), (sh), (o))
-#else
-#define PF_BFLY(v, o, neg, sh) ((neg) ? ((o) - (v)) : ((v) + (o)))
-#endif
+#include "prefill/pf_had.h"   // PF_BFLY (FWHT_FMA) and pf_quant_had's rotation and quantisation
 
 #ifdef PF_QUANT_HAD
 #ifndef NBLK
 #error "pf_quant_had: NBLK (= K / 1024) must be defined"
 #endif
 // One sub-group per 1024-block, NBLK sub-groups per token row. Lane l's value j
-// is element 16 j + l of the block (sub-group block reads). FWHT stages
-// h = 1..8 are lane shuffles and 16..512 register butterflies, ascending.
+// is element 16 j + l of the block (sub-group block reads), then pf_had.h's
+// rotation and quantisation.
 __attribute__((reqd_work_group_size(16 * NBLK, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void pf_quant_had(__global const ushort* restrict x, __global const float* restrict sgn,
@@ -66,56 +56,7 @@ __kernel void pf_quant_had(__global const ushort* restrict x, __global const flo
     v[8u * r + 4u] = bf16f(u.s4) * sg.s4; v[8u * r + 5u] = bf16f(u.s5) * sg.s5;
     v[8u * r + 6u] = bf16f(u.s6) * sg.s6; v[8u * r + 7u] = bf16f(u.s7) * sg.s7;
   }
-#pragma unroll
-  for (uint h = 1u; h < 16u; h <<= 1) {
-#if FWHT_FMA
-    const float sh = (l & h) ? -1.0f : 1.0f;
-#endif
-#pragma unroll
-    for (uint j = 0; j < 64u; ++j) {
-      const float o = sub_group_shuffle_xor(v[j], h);
-      v[j] = PF_BFLY(v[j], o, l & h, sh);
-    }
-  }
-#pragma unroll
-  for (uint hj = 1u; hj < 64u; hj <<= 1) {
-#pragma unroll
-    for (uint j = 0; j < 64u; ++j) {
-      if ((j & hj) == 0u) {
-        const float a = v[j], c = v[j + hj];
-        v[j] = a + c;
-        v[j + hj] = a - c;
-      }
-    }
-  }
-  float amax = 0.0f;
-#pragma unroll
-  for (uint j = 0; j < 64u; ++j) {
-    v[j] *= (1.0f / 32.0f);
-    amax = fmax(amax, fabs(v[j]));
-  }
-  amax = sub_group_reduce_max(amax);
-  if (l == 0u) red[b] = amax;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  amax = 0.0f;
-  for (uint i = 0; i < (uint)NBLK; ++i) amax = fmax(amax, red[i]);
-  const float scale = amax / 127.0f;
-  const float iv = scale == 0.0f ? 0.0f : 1.0f / scale;
-  if (b == 0u && l == 0u) xs[m] = scale;
-  __global uchar* dst = (__global uchar*)(xq + (size_t)m * K + b * 1024u);
-#pragma unroll
-  for (uint r = 0; r < 8u; ++r) {
-    uchar8 o;
-    o.s0 = (uchar)convert_char_sat_rte(v[8u * r + 0u] * iv);
-    o.s1 = (uchar)convert_char_sat_rte(v[8u * r + 1u] * iv);
-    o.s2 = (uchar)convert_char_sat_rte(v[8u * r + 2u] * iv);
-    o.s3 = (uchar)convert_char_sat_rte(v[8u * r + 3u] * iv);
-    o.s4 = (uchar)convert_char_sat_rte(v[8u * r + 4u] * iv);
-    o.s5 = (uchar)convert_char_sat_rte(v[8u * r + 5u] * iv);
-    o.s6 = (uchar)convert_char_sat_rte(v[8u * r + 6u] * iv);
-    o.s7 = (uchar)convert_char_sat_rte(v[8u * r + 7u] * iv);
-    intel_sub_group_block_write_uc8(dst + r * 128u, o);
-  }
+  pf_had_quant(v, red, xq + (size_t)m * K, xs + m);
 }
 #endif  // PF_QUANT_HAD
 
@@ -331,8 +272,12 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #if HC8_FIN
 #pragma OPENCL FP_CONTRACT OFF
 #endif
+// I8_WG_M: the work-group's rows (128: 16 sub-groups, two work-groups a core where 256 rows hold one).
+#ifndef I8_WG_M
+#define I8_WG_M (HC8_FIN ? 128 : 256)
+#endif
 #define CHUNK 64
-#define WG_M (HC8_FIN ? 128 : 256)
+#define WG_M I8_WG_M
 #define SG_M 32
 #define NA 4
 #if I8_WIDE
@@ -351,6 +296,18 @@ __kernel void pf_colmax_rot(__global const uint* restrict qw, __global const hal
 #if SILU_EPI
 // pf_gemm.cl's chain, verbatim (the numerics contract with pf_prep.cl).
 inline float silu_f32(float x) { return x / (1.0f + exp(-x)); }
+#endif
+
+// I8_WIDE's weight prefetch: a sub-group 16 columns x 8 k-rows of a chunk, so NSG / 2 x 16 columns a pass. I8_B_PF_ALL
+// 1 walks every column of the work-group's 256 (two passes at 128-row work-groups' 16 sub-groups); 0 one pass.
+#define NSG ((WG_M / SG_M) * 4)
+#ifndef I8_B_PF_ALL
+#define I8_B_PF_ALL 0
+#endif
+#if I8_B_PF_ALL
+#define I8_B_PF (WG_N / (8 * NSG))
+#else
+#define I8_B_PF 1
 #endif
 
 __attribute__((reqd_work_group_size((WG_M / SG_M) * 4 * SG, 1, 1)))
@@ -404,9 +361,11 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
     intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void*)xq16, x_w, x_h, x_p,
                                                   (int2)(kpf / 2, (int)(m0 + 8u * s)));
 #if I8_WIDE
-    intel_sub_group_2d_block_prefetch_32b_8r16x1c(
-        (__global void*)w8, b_w, b_h, b_p,
-        (int2)((int)(n0 + 16u * (s >> 1)), kpf / 4 + 8 * (int)(s & 1u)));
+    #pragma unroll
+    for (int q = 0; q < I8_B_PF; ++q)
+      intel_sub_group_2d_block_prefetch_32b_8r16x1c(
+          (__global void*)w8, b_w, b_h, b_p,
+          (int2)((int)(n0 + 16u * (s >> 1) + (uint)(8 * NSG * q)), kpf / 4 + 8 * (int)(s & 1u)));
 #else
     intel_sub_group_2d_block_prefetch_32b_4r16x1c(
         (__global void*)w8, b_w, b_h, b_p,
@@ -433,9 +392,11 @@ __kernel void pf_gemm_i8(__global const ushort* restrict xq16, __global const fl
       intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void*)xq16, x_w, x_h, x_p,
                                                     (int2)(kpf / 2, (int)(m0 + 8u * s)));
 #if I8_WIDE
-      intel_sub_group_2d_block_prefetch_32b_8r16x1c(
-          (__global void*)w8, b_w, b_h, b_p,
-          (int2)((int)(n0 + 16u * (s >> 1)), kpf / 4 + 8 * (int)(s & 1u)));
+      #pragma unroll
+      for (int q = 0; q < I8_B_PF; ++q)
+        intel_sub_group_2d_block_prefetch_32b_8r16x1c(
+            (__global void*)w8, b_w, b_h, b_p,
+            (int2)((int)(n0 + 16u * (s >> 1) + (uint)(8 * NSG * q)), kpf / 4 + 8 * (int)(s & 1u)));
 #else
       intel_sub_group_2d_block_prefetch_32b_4r16x1c(
           (__global void*)w8, b_w, b_h, b_p,

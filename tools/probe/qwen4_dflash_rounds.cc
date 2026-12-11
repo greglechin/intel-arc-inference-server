@@ -37,7 +37,7 @@
 // session's length (default 16384; a 32k prompt needs more). `--launches` also prints every profiled launch in list
 // order with its mean device time (the verify lists' and the draft's), and on one card profiles the draft's
 // lists (the projection of 3 committed rows and the draft list on the drafter's card) as tp's are; it also times the
-// plain list's launches (profile_decode).
+// plain list's launches (profile_decode, each printed as "launch 1-row ...") and, where it is built, the 16-row list's.
 //   qwen4_dflash_rounds <checkpoint> <drafter> <prompt.ids>[,...]|<prompts.list> one|tp <rounds>
 //                       [weights-cache-dir|-] [stop|rows|list] [--kv-cache bf16|int8] [--max-len N] [--launches]
 #include <algorithm>
@@ -266,17 +266,25 @@ void run(E& e, const Ids& prompt, uint32_t rounds, bool stop, const server::Draf
   std::printf("plain: 64 ids, %.2f t/s, %.3f ms a step\n", e.last_tok_per_s(), 1000.0 / e.last_tok_per_s());
   if (g_launches) {   // the plain list's launches on the device (8 replays), against the step's wall above
     const auto sum = [](const std::vector<double>& us) { return std::accumulate(us.begin(), us.end(), 0.0) / 1000; };
+    // each launch in step_budget.py's line form, as the verify lists' ("launch 1-row <us> us d<card> <label>")
+    const auto lines = [](const std::vector<double>& us, const std::vector<std::string>& labels, uint32_t card) {
+      for (size_t i = 0; i < us.size(); ++i) std::printf("launch 1-row %9.3f us  d%u %s\n", us[i], card, labels[i].c_str());
+    };
     if constexpr (std::is_same_v<E, rq::Qwen4ExpTpEngine>) {
       const std::vector<double> a = e.profile_decode(0, 8), b = e.profile_decode(1, 8);
       std::printf("plain list on the devices: card 0 %.3f ms of %zu launches, card 1 %.3f ms of %zu\n", sum(a), a.size(),
                   sum(b), b.size());
+      lines(a, e.step(0).labels, 0);
+      lines(b, e.step(1).labels, 1);
     } else {
       const std::vector<double> a = e.profile_decode(8);
       std::printf("plain list on the device: %.3f ms of %zu launches\n", sum(a), a.size());
+      lines(a, e.step().labels, 0);
     }
   }
   rounds_from(e, prompt, rounds, nullptr, nullptr, nullptr);
   by_kernel(e.profile_wide(8, rq::kDfRows), rq::kDfRows);
+  if (g_launches && e.wide_built()) by_kernel(e.profile_wide(8, rq::kWideRows), rq::kWideRows);
   std::fflush(stdout);
 }
 

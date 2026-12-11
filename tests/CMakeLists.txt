@@ -118,7 +118,8 @@ target_link_libraries(linear_i8_test PRIVATE b70_prefill_host b70_runtime b70_l0
 b70_target_kernel_dir(linear_i8_test)
 add_dependencies(linear_i8_test kernel_pf_quant_had_K5120 kernel_pf_quant_had_K6144
                  kernel_pf_quant_had_K17408 kernel_pf_requant_rot_L0 kernel_pf_requant_rot_L1
-                 kernel_pf_gemm_i8 kernel_pf_gemm_i8_SILU kernel_pf_gemm_T0_SILU)
+                 kernel_pf_gemm_i8 kernel_pf_gemm_i8_SILU kernel_pf_gemm_T0_SILU kernel_pf_gemm_i8_M128
+                 kernel_pf_gemm_i8_M128_B16 kernel_pf_gemm_i8_M128_RES kernel_pf_gemm_i8_M128_SILU)
 add_test(NAME linear_i8_test COMMAND linear_i8_test)
 add_test(NAME linear_i8_cap4096_test COMMAND linear_i8_test --chunk-cap 4096)   # the 4096-row scratch
 
@@ -340,7 +341,9 @@ target_include_directories(pf_norm_fused_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(pf_norm_fused_test PRIVATE b70_l0)
 b70_target_kernel_dir(pf_norm_fused_test)
 add_dependencies(pf_norm_fused_test kernel_pf_res_fold_K5120_SP0_G20 kernel_pf_res_fold_K5120_SP1_G20
-                 kernel_pf_norm_finish_K5120_G20_W20 kernel_pf_res_norm_K5120_SP0_G20 kernel_pf_res_norm_K5120_SP1_G20)
+                 kernel_pf_norm_finish_K5120_G20_W20 kernel_pf_res_norm_K5120_SP0_G20 kernel_pf_res_norm_K5120_SP1_G20
+                 kernel_pf_quant_had_K5120 kernel_pf_res_norm_quant_K5120_SP0_G20 kernel_pf_res_norm_quant_K5120_SP1_G20
+                 kernel_pf_norm_finish_quant_K5120_G20)
 add_test(NAME pf_norm_fused_qwen_test COMMAND pf_norm_fused_test 5120)
 set_tests_properties(pf_norm_fused_qwen_test PROPERTIES LABELS "prefill")
 if(B70_MTP)   # the MTP head's prompt-pass forms (_Z, pf_mtp_front) against the launches they replace
@@ -682,7 +685,16 @@ if(B70_MTP)
     kernel_gdn_step_slots_M2 kernel_gdn_step_slots_M3 kernel_gdn_step_slots_M4)
   foreach(MM RANGE 1 8)   # DFlash's 8-slot builds too (B70_VERIFY_M8, on with MTP by default)
     add_dependencies(gdn_step_slots_test kernel_gdn_step_slots_M${MM}_N8)
+    if(B70_VERIFY_M8 AND B70_DFLASH)   # the deferred builds it checks (gdn_step_defer_M<M>, B70_DFLASH's block)
+      add_dependencies(gdn_step_slots_test kernel_gdn_step_defer_M${MM})
+    endif()
   endforeach()
+  if(B70_TP AND B70_VERIFY_M8 AND B70_KV8)   # the row lists' deferred build (column form) and its band-tree twin
+    foreach(_v M8 M8_W32 M8_GK8V24 M8_W32_GK8V24)
+      add_dependencies(gdn_step_slots_test kernel_gdn_step_rows_defer_${_v} kernel_gdn_step_rows_defer_${_v}_BAND)
+    endforeach()
+    add_dependencies(gdn_step_slots_test kernel_gdn_step_rows_defer_M8_W32_PREP kernel_gdn_step_rows_defer_M8_W32_GK8V24_PREP)
+  endif()
   add_test(NAME gdn_step_slots_test COMMAND gdn_step_slots_test)
 endif()
 # every name probe_mtp_steps' verify lists at M = 5..8 and
@@ -880,6 +892,7 @@ add_test(NAME qwen35_test COMMAND qwen35_test)
 add_executable(model_desc_test model/model_desc_test.cc)
 target_include_directories(model_desc_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(model_desc_test PRIVATE b70_model)
+target_compile_definitions(model_desc_test PRIVATE B70_SOURCE_DIR="${CMAKE_SOURCE_DIR}")   # the Qwen3.8 config
 add_test(NAME model_desc_test COMMAND model_desc_test)
 
 # the kernel variant names built from a descriptor - main's names at
@@ -1140,9 +1153,12 @@ set(B70_PREFILL_KERNELS
   # h8 path, which `--prefill-backend l0-int8` runs (pf_colmax_rot is in the
   # pf_requant_rot binaries).
   kernel_pf_quant_had_K5120 kernel_pf_quant_had_K6144 kernel_pf_quant_had_K17408
+  kernel_pf_res_norm_quant_K5120_SP0_G20 kernel_pf_res_norm_quant_K5120_SP1_G20
   kernel_pf_requant_rot_L0 kernel_pf_requant_rot_L1 kernel_pf_gemm_i8 kernel_pf_gemm_i8_SILU
   # out_proj / o_proj / down folding into the residual in the int8 GEMM's store.
   kernel_pf_gemm_i8_RES
+  # the int8 GEMM's 128-row work-groups (kernels::pf_gemm_i8_wg_m)
+  kernel_pf_gemm_i8_M128 kernel_pf_gemm_i8_M128_B16 kernel_pf_gemm_i8_M128_RES kernel_pf_gemm_i8_M128_SILU
   ${B70_DECODE_LIST_KERNELS})
 
 # The three gates. `tests/golden` is on the include path for
@@ -2305,6 +2321,7 @@ endif()
 # between the cards and replayed after reset bitwise; its `bench` mode times one crossing (row 79's speed stage). tp_fail_test (T4): a card's list
 # dropped, the step throws within its bounds, reset() recovers.
 list(TRANSFORM B70_TP_KERNELS PREPEND kernel_ OUTPUT_VARIABLE TP_TARGETS)   # the tp kernel table's builds
+add_dependencies(gdn_chunk_test ${B70_PREFILL_KERNELS} ${TP_TARGETS})   # --slices: one card's and a tp card's walk
 add_executable(tp_kernels_test kernels/tp_kernels_test.cc)
 target_include_directories(tp_kernels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(tp_kernels_test PRIVATE b70_l0 b70_model)
@@ -2836,7 +2853,7 @@ if(B70_Q4EXP)
     kernel_embed_gather_M1_D2560 kernel_q4_hc_combine_norm_M1_E
     kernel_q4_hc_combine_norm_M1_S8 kernel_q4_hc_combine_norm_M1_Y kernel_q4_hc_combine_norm_M1_Y_NN
     kernel_q4_hc_combine_norm_M1_X
-    kernel_q4_hc_up_mix_M1_I_Q8_B kernel_q4_hc_up_mix_M1_Q8_B kernel_q4_hc_down_i8_M1_N336_KS32
+    kernel_q4_hc_up_mix_M1_I_Q8_B_A kernel_q4_hc_up_mix_M1_Q8_B kernel_q4_hc_down_i8_M1_N336_KS32_A
     kernel_q4_hc_down_i8_M1_N320_KS32
     kernel_gemv_M1_K2560_N16384_S1_L0 kernel_gemv_bf16_M1_K2560_N128_C16_S16
     kernel_gdn_step_M1 kernel_prep_gated_head_M1_SIG kernel_gemv_M1_K6144_N2560_S8_L0
@@ -2930,7 +2947,8 @@ if(B70_Q4EXP)
   if(_moe_ks)
     add_dependencies(qwen4exp_kernels_test ${_moe_ks})
   endif()
-  add_dependencies(qwen4exp_kernels_test ${B70_Q4EXP_DECODE_KERNELS} kernel_q4_ple_gather_M4_BF16 kernel_q4_ple_gather_M4_BF16_ST kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
+  add_dependencies(qwen4exp_kernels_test ${B70_Q4EXP_DECODE_KERNELS} kernel_q4_hc_up_mix_M1_I_Q8_B
+    kernel_q4_hc_down_i8_M1_N336_KS32 kernel_q4_ple_gather_M4_BF16 kernel_q4_ple_gather_M4_BF16_ST kernel_attn_v2_M1_T${ATTN_V2_TGT}_Q24KV2
     kernel_q4_moe_M1_E512_T10_D2560_I640_SHB kernel_q4_hc_combine_norm_M1_S1   # the MTP head's bf16 shared expert, S 1
     kernel_q4_hc_up_mix_M2048_I_D512_R4C64_Q8 kernel_q4_hc_slab_i8_N336    # prefill forms (test 8)
     kernel_q4_qsa_M1_T512_W1024 kernel_q4_qsa_M2048_T512_W256_PF)   # test 9, --bench-qsa-i4: the bf16 reference forms
@@ -3068,6 +3086,7 @@ if(B70_Q4EXP)
     kernel_pf_embed_gather_D2560 kernel_q4_hc_combine_norm_M2048_E kernel_q4_hc_combine_norm_M2048_S1
     kernel_q4_hc_combine_norm_M2048_Y kernel_q4_hc_combine_norm_M2048_Y_MOE kernel_q4_hc_combine_norm_M2048_X kernel_q4_hc_combine_norm_M2048_Y_NN
     kernel_pf_gemm_T0 kernel_pf_gemm_small_A2_B2_S4 kernel_pf_gemm_small_A4_B2_S4 kernel_pf_ab_proj_D2560 kernel_q4_hc_up_gemm_M2048_D512
+    kernel_pf_gemm_T0_R_M64
     kernel_q4_hc_slab_i8_N336 kernel_pf_gdn_conv kernel_pf_gdn_intra kernel_pf_gdn_scan_OB kernel_pf_gdn_front_PL
     kernel_pf_gdn_front_PL_PB
     kernel_pf_gemm_T0_B16 kernel_pf_gemm_T0_HCFIN kernel_pf_gated_head_SIG_OB_PB
@@ -3108,15 +3127,19 @@ if(B70_Q4EXP)
     kernel_q4_qsa_M2048_T512_W256_PF   # the bf16 reference form
     kernel_q4_pf_bf16_slab_K10240_N336 kernel_q4_hc_up_mix_M2048_I_D512_R4C64   # the bf16 mixer form (tests 1, 2)
     kernel_pf_moe_gemm_K2560_N1280_SILU kernel_pf_moe_gemm_K640_N2560   # the batch walk (test 6's reference)
-    kernel_pf_gemm_i8 kernel_pf_gemm_i8_G kernel_pf_gemm_i8_GN kernel_pf_gemm_T0_R_M128 kernel_pf_gemm_T0_R_M128_T2)   # --bench-hc
+    kernel_pf_gemm_i8 kernel_pf_gemm_i8_G kernel_pf_gemm_i8_GN kernel_pf_gemm_T0_R_M128 kernel_pf_gemm_T0_R_M128_T2
+    kernel_pf_gemm_T0_R_M64_T2)   # --bench-hc
   if(TARGET kernel_pf_gemm_T0_HCFIN_R_D2048L256)   # --bench-hc at q4m's widths
     add_dependencies(qwen4exp_pf_kernels_test kernel_pf_gemm_T0_HCFIN_R_D2048L256 kernel_q4_hc_slab_i8_N272_D2048L256
       kernel_q4_hc_up_gemm_M4096_D512_D2048L256 kernel_q4_hc_combine_norm_M4096_Y_D2048L256
       kernel_q4_hc_combine_norm_M4096_Y_D2048L256_MOE kernel_q4_hc_combine_norm_M4096_S1_D2048L256
       kernel_q4_hc_combine_norm_M4096_Y_D2048L256_RS kernel_q4_hc_combine_norm_M4096_Y_D2048L256_MOE_RS
       kernel_q4_hc_combine_norm_M4096_Y_RS kernel_q4_hc_combine_norm_M4096_Y_MOE_RS
-      kernel_pf_gemm_T0_R_M128_T2_NA2048 kernel_pf_gemm_T0_R_NA2560 kernel_pf_gemm_T0_HCFIN_R_NA2048
-      kernel_pf_gemm_T0_HCFIN_R_NA2560)
+      kernel_pf_gemm_T0_R_M128_T2_NA2048 kernel_pf_gemm_T0_R_M64_T2_NA2048 kernel_pf_gemm_T0_R_NA2560
+      kernel_pf_gemm_T0_HCFIN_R_NA2048 kernel_pf_gemm_T0_HCFIN_R_NA2560
+      kernel_q4_hc_combine_norm_M8192_Y_D2048L256 kernel_q4_hc_combine_norm_M8192_Y_D2048L256_MOE
+      kernel_q4_hc_combine_norm_M8192_Y_D2048L256_RS kernel_q4_hc_combine_norm_M8192_Y_D2048L256_MOE_RS
+      kernel_q4_hc_up_gemm_M8192_D512_D2048L256)   # --bench-hc-seq at 8192 rows
   endif()
   add_test(NAME qwen4exp_pf_kernels_test COMMAND qwen4exp_pf_kernels_test)
   set_tests_properties(qwen4exp_pf_kernels_test PROPERTIES LABELS "qwen4exp;prefill" SKIP_RETURN_CODE 77 TIMEOUT 1800)
@@ -3258,7 +3281,8 @@ if(B70_Q4EXP AND B70_TP)
     ${B70_Q4EXP_TP_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS}
     # the l0-int8 arm (kernels::qwen4exp::pf_int8_variants, one card's and a tp card's)
     kernel_pf_quant_had_K2560 kernel_pf_quant_had_K3072 kernel_pf_quant_had_K6144 kernel_pf_requant_rot_L0
-    kernel_pf_requant_rot_L0_PAD kernel_pf_gemm_i8 kernel_pf_gemm_i8_B16)
+    kernel_pf_requant_rot_L0_PAD kernel_pf_gemm_i8 kernel_pf_gemm_i8_B16 kernel_pf_gemm_i8_M128
+    kernel_pf_gemm_i8_M128_B16)
   if(TARGET qwen4exp_tp_test)   # its forcepf: rows prefill
     add_dependencies(qwen4exp_tp_test ${B70_Q4EXP_PREFILL_KERNELS} ${B70_Q4EXP_TP_PREFILL_KERNELS})
   endif()
@@ -3311,6 +3335,16 @@ if(B70_Q4EXP AND B70_TP)
     set_tests_properties(qwen4_moe_tp_prefill_one_test PROPERTIES FIXTURES_SETUP qwen4_moe_tp_pf_rows)
     set_tests_properties(qwen4_moe_tp_prefill_tp_test qwen4_moe_tp_prefill_tp_int8_test PROPERTIES FIXTURES_REQUIRED
       qwen4_moe_tp_pf_rows)
+    # 3072 ids on the 2048-row scratch: a 2048-row chunk and a 1024-row one in flight together, the 1024-row one on the
+    # small GEMM path without the gated residuals' row split (such a pair was refused in prefill_chunk when the split
+    # reached 1024 rows); the walk's launches against its plan and two prefills bitwise, l0 and l0-int8
+    foreach(backend l0 l0-int8)
+      add_test(NAME qwen4_moe_tp_prefill_pair_${backend}_test COMMAND qwen4exp_tp_prefill_test "${B70_QWEN4_MOE_SNAPSHOT}"
+        ${CMAKE_SOURCE_DIR}/tests/golden/prompts/q4exp_4k.ids tpdump ${CMAKE_BINARY_DIR}/qwen4_moe_tp_pf_pair.f32 40
+        3072 0 ${backend})
+      set_tests_properties(qwen4_moe_tp_prefill_pair_${backend}_test PROPERTIES LABELS "checkpoint;qwen4exp;tp"
+        SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    endforeach()
   endif()
   # the MoE prompt-pass glue against the forms it replaced, no checkpoint - the prefill's one-sub-group
   # q4_route against decode's (every word, random and tied logits), q4_pf_gather_routed + the _SHX gate||up against
@@ -3327,7 +3361,19 @@ if(B70_Q4EXP AND B70_TP)
     kernel_q4_pf_moe_E512_T10_D2560_I640_L256_C1 kernel_q4_pf_moe_combine_tp_E512_T10_D2560_C1
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_AIX kernel_pf_moe_q4gemm_K2560_N1280_SILU_TBL_AIX
     kernel_pf_moe_q4gemm_K2560_N1280_SILU_SHX_DB kernel_pf_moe_q4gemm_K640_N2560_DB
-    kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX_DB kernel_pf_moe_q4gemm_K320_N2560_DB kernel_pf_gemm_T0_SILU)
+    kernel_pf_moe_q4gemm_K2560_N640_SILU_SHX_DB kernel_pf_moe_q4gemm_K320_N2560_DB kernel_pf_gemm_T0_SILU
+    kernel_pf_moe_q4gemm_K320_N2560_CMB)
+  # --moe-i8: the int8 pass's experts on the int8 DPAS (pf_moe_i8.cl) against the bf16 pass's
+  add_dependencies(qwen4exp_pf_glue_test kernel_pf_moe_i8gu_K2560_N1280_TBL kernel_pf_moe_i8dn_K640_N2560_TBL
+                   kernel_pf_moe_i8gu_K2560_N640_TBL kernel_pf_moe_i8dn_K320_N2560_TBL)
+  if("q4m" IN_LIST B70_Q4_SHAPES)
+    add_dependencies(qwen4exp_pf_glue_test kernel_pf_moe_i8gu_K2048_N1024_TBL kernel_pf_moe_i8dn_K512_N2048_TBL
+                     kernel_pf_moe_i8gu_K2048_N512_TBL kernel_pf_moe_i8dn_K256_N2048_TBL
+                     kernel_pf_moe_q4gemm_K2048_N1024_SILU_TBL_AIX
+                     kernel_pf_moe_q4gemm_K2048_N512_SILU_TBL_AIX kernel_pf_moe_q4gemm_K2048_N1024_SILU_TBL_SHX
+                     kernel_pf_moe_q4gemm_K2048_N512_SILU_TBL_SHX kernel_pf_moe_q4gemm_K512_N2048_TBL
+                     kernel_pf_moe_q4gemm_K256_N2048_TBL)
+  endif()
   # --q4m: the one-card expert GEMMs (_AIX gate||up, down) at a 4096-row chunk against their _CVT0 builds (the int4
   # conversion they replaced, pf_moe_q4gemm.cl Q4_CVT 0) - Flash-Next's, and Qwen4-35B-A3B's where its set is built
   set(_cvt0 "K2560_N1280_SILU_AIX K=2560 N=1280 EXPERTS=512 SILU_EPI=1 SILU_SIG=1 A_IDX=1 WGN=8"
@@ -3335,6 +3381,9 @@ if(B70_Q4EXP AND B70_TP)
   if("q4m" IN_LIST B70_Q4_SHAPES)
     list(APPEND _cvt0 "K2048_N1024_SILU_AIX K=2048 N=1024 EXPERTS=256 SILU_EPI=1 SILU_SIG=1 A_IDX=1 WGN=32"
                       "K512_N2048 K=512 N=2048 EXPERTS=256")
+    # --tp-aix: a tp card's _AIX gate||up against the gather + _SHX
+    add_dependencies(qwen4exp_pf_glue_test kernel_pf_moe_q4gemm_K2048_N512_SILU_AIX kernel_pf_moe_q4gemm_K2048_N512_SILU_SHX
+                     kernel_q4_pf_moe_E256_T8_D2048_I512_L128 kernel_pf_moe_q4gemm_K256_N2048_CMB)
   endif()
   foreach(row ${_cvt0})
     separate_arguments(f UNIX_COMMAND "${row}")
@@ -4587,6 +4636,7 @@ add_dependencies(inkling2_pf_moe_test kernel_ink_int8_K2304 kernel_pf_moe_q4gemm
 foreach(n 2304 1152)
   add_dependencies(inkling2_pf_moe_test kernel_pf_moe_w4a8_K2304_N${n}_INK_S4)
 endforeach()
+add_dependencies(inkling2_pf_moe_test kernel_pf_moe_i8gu_K2304_N1152_INK_S4)
 add_test(NAME inkling2_pf_moe_test COMMAND inkling2_pf_moe_test)
 
 # the int8 prompt pass's linears (rotation, quantiser, pf_gemm_i8) against the fp32 product.
@@ -4990,6 +5040,12 @@ if(B70_INKLING_SNAPSHOT)
     set_tests_properties(inkling2_prefill_${p}_test inkling2_prefill_${p}_kv8_test inkling2_prefill_${p}_int8_test
                          PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
+  # The agentic prompt under tp, as inkling2_prefill_agentic_test on one card: 12,116 ids in 4,096-row chunks, the last
+  # 3,924 rows with an 84-row tail past its 256-row tiles (a linear's whole N in one slab once wrote that tail past
+  # its padded output: DEVICE_LOST under tp).
+  add_test(NAME inkling2_prefill_agentic_tp_test COMMAND inkling2_prefill_test "${B70_INKLING_SNAPSHOT}"
+           "${_ink}/golden/agentic.fp32.golden.safetensors" "${_ink}/golden/agentic.bf16.golden.safetensors" tp)
+  set_tests_properties(inkling2_prefill_agentic_tp_test PROPERTIES SKIP_RETURN_CODE 77)
   foreach(n 4096 32768)
     foreach(mode kv8 int8)
       add_test(NAME inkling2_prefill_prose${n}_${mode}_test COMMAND inkling2_prefill_test "${B70_INKLING_SNAPSHOT}"
@@ -5089,6 +5145,16 @@ target_include_directories(toolcall_inkling2_test PRIVATE ${CMAKE_SOURCE_DIR}/sr
 target_link_libraries(toolcall_inkling2_test PRIVATE b70_server)
 add_test(NAME toolcall_inkling2_test COMMAND toolcall_inkling2_test ${CMAKE_SOURCE_DIR}/tests/tokenizer)
 set_tests_properties(toolcall_inkling2_test PROPERTIES LABELS inkling)
+# host: the server's Inkling chat path with the real template over a mock engine - thinking off ends the prompt in an open
+# text block and the reply is the answer; thinking on comes back as reasoning_content; no block marker
+# reaches a client, body or stream.
+if(B70_TOKENIZER_ENABLED)
+  add_executable(inkling_server_test server/inkling_server_test.cc)
+  target_include_directories(inkling_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(inkling_server_test PRIVATE b70_server b70_tokenizer)
+  add_test(NAME inkling_server_test COMMAND inkling_server_test ${CMAKE_SOURCE_DIR}/tests/tokenizer/inkling2)
+  set_tests_properties(inkling_server_test PROPERTIES LABELS inkling)
+endif()
 # the host-RAM expert on the CPU (src/cpu): AVX2 (and AVX-512 where present) against the scalar fp32 twin. Host only.
 add_executable(cpu_expert_test cpu/cpu_expert_test.cc)
 target_include_directories(cpu_expert_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests/cpu)
@@ -5144,7 +5210,8 @@ set(B70_HOST_TESTS
   dflash_tp_split_test dspark_desc_test dspark_loader_test dspark_plan_test engine_adapter_dflash_test
   engine_adapter_test expert_fp_test flash_next_dflash_desc_test flash_next_dflash_loader_test gemm_sm_names_test
   gemm_sm_ref_test gemv_kind_test gpu_state_test gpu_state_unannotated_test gpu_state_unplanned_test greedy_tie_test
-  hardware_pair_test inkling2_dflash_desc_test inkling2_ops_test inkling2_variant_names_test int4_test json_test
+  hardware_pair_test inkling2_dflash_desc_test inkling2_ops_test inkling2_variant_names_test inkling_server_test int4_test
+  json_test
   kernel_dir_test kolibri1_repack_test kolibri1_rope_test kolibri1_test kolibri_pf_ref_test
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
   kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_pool_test lm_head_int8_test

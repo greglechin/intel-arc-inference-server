@@ -129,6 +129,9 @@ constexpr uint32_t kArgmaxChunk = 1024;
 // gdn_step: CHUNK_V = 32 state columns per work-group, so 128/32 chunks of a
 // head (gdn_step.cl, "Grid and the tile mapping").
 constexpr uint32_t kGdnStateChunks = Qwen35::kGdnHeadDim / 32;
+// the one-card verify lists' DEFERRED build (gdn_step_defer_M<M>, GDN_COLS 64) and the row lists'
+// (gdn_step_rows_defer_M<M>, _M8_W32): a work-item a state column, 64 columns a work-group
+constexpr uint32_t kGdnDeferChunks = Qwen35::kGdnHeadDim / 64;
 
 // --- per-layer slices of the persistent state -------------------------------
 // The strides that runtime/buffers.cc sized these allocations with are
@@ -684,12 +687,13 @@ class Capture {
   // kernel finds conv/negA/dt_bias inside it at loader/small_layout.h's
   // offsets, passed to ocloc as NEGA_OFF/DTBIAS_OFF).
   void gdn_step(uint32_t layer, uint32_t g) {
-    // verify-cost-m8: a one-card verify list (or the flush list) handed the engine's pending rows binds the DEFERRED
+    // a verify list (one card's or a tp card's) or the flush list handed the engine's pending rows binds the DEFERRED
     // build, whose eighth argument is this layer's slice of them (gdn_step.cl, DEFERRED).
-    void* pend = mode_ == Mode::Verify || mode_ == Mode::GdnFlush ? sb_.gdn_pend
-                 : mode_ == Mode::VerifyTaps && sb_.gdn_pend     ? sb_.gdn_pend   // a slot's own
-                 : mode_ == Mode::VerifyTaps && tv_->gdn_pend    ? tv_->gdn_pend->ptr()
-                                                                 : nullptr;
+    const bool taps = mode_ == Mode::VerifyTaps || mode_ == Mode::TpVerifyTaps;
+    void* pend = mode_ == Mode::Verify || mode_ == Mode::TpVerify || mode_ == Mode::GdnFlush ? sb_.gdn_pend
+                 : taps && sb_.gdn_pend                                                     ? sb_.gdn_pend   // a slot's own
+                 : mode_ == Mode::VerifyTaps && tv_->gdn_pend                               ? tv_->gdn_pend->ptr()
+                                                                                            : nullptr;
     if (pend) {
       require(kernels::gdn_defer_built(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads),
               "gdn_step_defer_M<M> is built at Qwen3.8's GDN shapes only");
@@ -725,7 +729,7 @@ class Capture {
       k.arg_ptr(5, state0() + size_t(g) * gdn_state_stride());
       k.arg_ptr(6, b_.gdn_o.ptr());
       k.arg_ptr(7, static_cast<uint8_t*>(pend) + size_t(g) * pend_layer);
-      launch(k, d_.gdn_v_heads, kGdnStateChunks);
+      launch(k, d_.gdn_v_heads, kGdnDeferChunks);
       return;
     }
     // the verify list binds the SPEC_SLOTS build, whose eighth argument is
@@ -762,7 +766,7 @@ class Capture {
   void gdn_step_rows(uint32_t layer, uint32_t g) {
     const bool wide = kCapM > DecodeScratchDims::kM;
     if (wide) {   // the 16- and 32-row build's prep launch first (gdn_step.cl, GDN_PREP), its words after the qkv rows
-      l0::Kernel& p = kernel(kernels::gdn_step_rows_wide_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads),
+      l0::Kernel& p = kernel(kernels::gdn_rows_prep_variant(d_.gdn_layers, d_.gdn_k_heads, d_.gdn_v_heads),
                              "gdn_rows_prep", kWgGdn);
       p.arg_ptr(0, ctrl());
       p.arg_ptr(1, b_.partials.ptr());
@@ -798,7 +802,7 @@ class Capture {
       k.arg_ptr(10, static_cast<uint8_t*>(br_->pend) +
                         size_t(g) * kernels::gdn_pend_layer_bytes(d_.gdn_k_heads, d_.gdn_v_heads));
     if (wide) k.arg_ptr(11, gdn_prep());   // the prep launch's words (above)
-    launch(k, d_.gdn_v_heads, kGdnStateChunks, wide ? br_->seqs : 1);
+    launch(k, d_.gdn_v_heads, wide || br_->pend ? kGdnDeferChunks : kGdnStateChunks, wide ? br_->seqs : 1);
   }
   // the wide row step's prep words (gdn_step.cl GDN_PREP: qf, kf, the head scalars, v) in `partials` past the qkv||z
   // rows it reads - free until out_proj writes there after the step.

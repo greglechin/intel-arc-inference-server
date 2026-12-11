@@ -209,6 +209,12 @@ struct PrefillScratch : PrefillScratchDims {
   // the caller fills it - prefill::tiled_slab) and kept for the session; runtime::route_slab_bytes counts them.
   l0::Mem& gemm_slab(const void* w, size_t bytes, bool& fresh);
   size_t lazy_bytes() const;
+  // weight `w`'s bf16 slabs held for the session in the device memory the plan leaves free (linear_l0's walk,
+  // [N / 1024][K][1024]: it reads them in place of each chunk's dequant), null when none was made.
+  // make_resident_slabs allocates them (prefill::make_resident_l0 fills them).
+  const l0::Mem* resident_slabs(const void* w) const;
+  l0::Mem& make_resident_slabs(const void* w, size_t bytes);
+  size_t resident_bytes() const;
   // The lazy allocations (PrefillLazySizes' names), null until their accessor above makes them. Public so the
   // reflected walks reach them; the accessors are the way in.
   std::unique_ptr<l0::Mem> slab, pf_s, pf_p, kv8_raw;
@@ -221,6 +227,8 @@ struct PrefillScratch : PrefillScratchDims {
   uint32_t chunk_cap_;
   [[=gs::Outside("one slab per weight, made on first use: route_slab_bytes counts them")]]
   std::map<const void*, l0::Mem> gemm_slabs_;
+  [[=gs::Outside("the plan's spare memory, made by the engine after the plan: resident_bytes counts them")]]
+  std::map<const void*, l0::Mem> resident_;
 };
 
 // the MTP head's state, allocated ONLY when the model carries the

@@ -132,8 +132,12 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
   // the 16- and 32-row lists beside several sequences with a proposer (the class comment's **Sequence slots**)
   wide_ = (mtp_ || drafter_) && lens.size() > 1;
   const uint32_t wide_seqs = wide_ ? uint32_t(lens.size()) : 0;
-  cards_[0] = std::make_unique<Card>(d0, std::move(cards[0]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs);
-  cards_[1] = std::make_unique<Card>(d1, std::move(cards[1]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs);
+  // with a proposer every sequence's verify lists keep its committed delta-net rows pending (one card's verify lists)
+  const uint32_t pend_seqs = mtp_ || drafter_ ? uint32_t(lens.size()) : 0;
+  cards_[0] = std::make_unique<Card>(d0, std::move(cards[0]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs,
+                                     pend_seqs);
+  cards_[1] = std::make_unique<Card>(d1, std::move(cards[1]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs,
+                                     pend_seqs);
   const uint32_t rows = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     Card& c = cd(r);
@@ -218,6 +222,15 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
       z.tv.taps = &drafter_->card(r).taps();
       z.tv.layers = drafter_->card(r).tap_layers();
     }
+    // every sequence's slice of the card's pending delta-net rows (sequence q at q x two parities, the kernels'
+    // PEND_SEQ): its verify lists' DEFERRED build and its flush
+    if (c.gdn_pend) {
+      const size_t each = c.gdn_pend->size() / S;
+      for (uint32_t q = 0; q < S; ++q) {
+        seqs_[q].card[r].pend = c.gdn_pend->as<uint8_t>() + q * each;
+        seqs_[q].card[r].bind.gdn_pend = seqs_[q].card[r].pend;
+      }
+    }
   }
   if (S == 1) return;
   // the pool's table: every sequence's region of kv_pages(cap) entries, all page 0 until it takes pages - one host
@@ -282,13 +295,8 @@ void TpEngine::setup_slots(const std::vector<uint32_t>& lens, uint32_t pool_page
       b.taps = &drafter_->rows_taps(r);
       b.tap_layers = drafter_->card(r).tap_layers();
     }
-    // every row list keeps the runs' delta-net rows pending beside the wide lists: each slot's slice of the card's
-    // pending rows (sequence q at q x two parities, the kernels' PEND_SEQ) and its flush.
-    if (c.gdn_pend) {
-      b.pend = c.gdn_pend->ptr();
-      const size_t each = c.gdn_pend->size() / S;
-      for (uint32_t q = 0; q < S; ++q) seqs_[q].card[r].pend = c.gdn_pend->as<uint8_t>() + q * each;
-    }
+    // every row list keeps the runs' delta-net rows pending in the slots' slices (above)
+    if (c.gdn_pend) b.pend = c.gdn_pend->ptr();
     if (mtp_) {
       b.mtp = c.mtp.get();
       b.head_rows = c.slot_bufs->control_block(SlotDims::head_table_at(S));
@@ -321,11 +329,8 @@ void TpEngine::capture_slot(uint32_t q) {
     Card& c = cd(r);
     SlotCard& x = s.card[r];
     x.plain.emplace(build_tp(c.ctx, c.model, c.buffers, c.link, slots() == 1 ? c.tap.get() : nullptr, x.bind));
-    if (x.pend) {   // the flush of its pending rows into its state 0 (the slot's Control and state, its slice)
-      SlotBind fb = x.bind;
-      fb.gdn_pend = x.pend;
-      x.flush.emplace(build_gdn_flush(c.ctx, c.model, c.buffers, fb));
-    }
+    if (x.pend)   // the flush of its pending rows into its state 0 (the slot's Control and state, its slice)
+      x.flush.emplace(build_gdn_flush(c.ctx, c.model, c.buffers, x.bind));
     if (mtp_) capture_mtp_lists(r, s);
     if (drafter_) capture_tap_lists(r, s, {});
   }
@@ -1185,7 +1190,6 @@ void TpEngine::verify(uint32_t k) {
                                std::to_string(sc(0).ctl->cur_token[r]) +
                                " is outside the vocabulary or differs between the cards");
   need_pages(cur_, kv_write_from(cur_), pos + k + 1, "verify");   // the rows' KV, before anything is written
-  flush_gdn(cur_);   // the slot build reads a flushed state
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     SlotCard& x = sc(r);
     x.ctl->n_active = k + 1;
@@ -1205,6 +1209,8 @@ void TpEngine::verify(uint32_t k) {
     lists[r] = x.verify_deep[k] && pos + 1 >= x.verify_deep_from[k] ? &x.verify_deep[k]->list : &x.verifies[k].list;
   }
   run_lists(lists, true, "verify step", {sc(0).ctl, sc(1).ctl}, take_front(true));
+  // the list replayed the committed rows: a second replay must not (gdn_step.cl, DEFERRED)
+  for (uint32_t r = 0; r < model::kTpSize; ++r) sc(r).ctl->gdn_pend &= ~0xFFu;
   if (tails)
     for (uint32_t r = 1; r <= k; ++r)
       if (sc(1).ctl->cur_token[r] != sc(0).ctl->cur_token[r])
@@ -1229,10 +1235,9 @@ void TpEngine::commit(uint32_t j, uint32_t next_token, bool defer_projection) {
     Card& c = cd(r);
     SlotCard& x = sc(r);
     const size_t row = hid_bytes(*c.model.desc);
-    // Row j's state live (Engine::commit): MTP's 4 slots, the drafter's 8 - a row step's run of the slot build wrote
-    // the same indices; a deferred run left its rows pending: rows 0..j are what the next launch replays, in the
-    // parity the run wrote (gdn_step.cl, DEFERRED).
-    if (s.from_rows && rows_bind_[r].pend)
+    // Engine::commit's rule: a verify and a row step leave their rows pending - rows 0..j are what the next launch
+    // replays, in the parity the list wrote (gdn_step.cl, DEFERRED); without pending rows row j's state live.
+    if (x.pend)
       x.ctl->gdn_pend = (j + 1) | ((((x.ctl->gdn_pend >> 8) & 1u) ^ 1u) << 8);
     else
       x.ctl->gdn_live = (x.ctl->gdn_live + j) % s.states;

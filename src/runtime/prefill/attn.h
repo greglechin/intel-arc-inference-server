@@ -120,8 +120,12 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
 //     read straight out of `qkv_partials`. ONE launch, grid (24, C). `rows` is
 //     `pf_o`'s per-head slot stride in rows -- `attn_rows(C, backend)`, the same
 //     value `attn_chunk` laid the buffer out with.
+//     `xq` (the int8 pass): grid (1, C), the rows rotated and quantised - o_proj's int8 activations, the words and
+//     scales pf_quant_had makes of `out` - at xq / xs (`sgn` the rotation's signs over q-heads x 256), not `out`
+//     (pf_attn_gate_had).
 void attn_gate_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, uint32_t rows,
-                     const float* qkv_partials, uint16_t* out);
+                     const float* qkv_partials, uint16_t* out, const float* sgn = nullptr, void* xq = nullptr,
+                     float* xs = nullptr);
 
 // `--kv-cache int8`: the same three steps over the int8 KV cache, one launch
 // each, from src/kernels/kv8.cl. `kv` is one FA layer's int8 rows and fp16 scales
@@ -150,7 +154,8 @@ void attn_prep_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32
 void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                     const uint16_t* q, const KvLayer& kv, PrefillBackend backend, const void* pages = nullptr);
 void attn_gate_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C,
-                         uint32_t rows, const float* qkv_partials, uint16_t* out);
+                         uint32_t rows, const float* qkv_partials, uint16_t* out, const float* sgn = nullptr,
+                         void* xq = nullptr, float* xs = nullptr);
 
 // The L0 launches each appends. launch arithmetic reads these.
 inline constexpr size_t kAttnPrepLaunches = 1;

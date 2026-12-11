@@ -20,7 +20,7 @@ struct PersistentBuffers {
 struct ScratchBuffers {
   std::unique_ptr<l0::Mem> residual, block_bank, messages, controller, inputs, projections, full_taps, attention_parts,
       attn_output, routes, expert_union, expert_hidden, expert_output, pending_conv, logits, argmax_parts, draft_taps,
-      head_candidates, glue_parts, step_io;
+      head_candidates, step_io;
   ScratchBuffers(l0::Context& ctx, const ScratchSizes& sizes);
 };
 struct DraftBuffers {
@@ -33,7 +33,7 @@ struct PrefillBuffers {
       attention, split_parts, linear_slab, linear_tail_input, linear_tail_output, route_logits, routes, expert_counts,
       expert_header, expert_rows, expert_pairs,
       expert_items, expert_inputs, expert_hidden, expert_output, draft_taps, draft_projection, prelude_trace,
-      int8_rows, int8_scales, int8_sorted_scales, tp_part, tp_landing;
+      int8_rows, int8_scales, tp_part, tp_landing;
   PrefillBuffers(l0::Context& ctx, const PrefillSizes& sizes);
 };
 struct ShadowBuffers {

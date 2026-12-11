@@ -1,7 +1,10 @@
 #include "model/dflash.h"
 
+#include <optional>
 #include <stdexcept>
 #include <string>
+
+#include "common/json_reflect.h"
 
 // dflash.cc - the drafter's config.json read as tools/oracle/dflash_ref.py's `config_from_dict` reads it (the port's
 // line references are to vLLM's qwen3_dflash.py / qwen3_dflash2.py at 96b0efe6b0), with the refusals model/dflash.h
@@ -38,6 +41,32 @@ bool bool_or(const Value& o, const char* key, bool dflt) {
 }
 
 constexpr const char* kSliding = "sliding_attention";
+
+// The keys config_from_dict holds to one value (common::json::expect): each may be absent, the default it is held to.
+struct FixedKeys {
+  std::string hidden_act = "silu";
+  bool attention_bias = false;
+};
+struct RopeKeys {   // rope_parameters
+  std::string rope_type = "default";
+  double partial_rotary_factor = 1.0;
+};
+// The widths config_from_dict reads into the descriptor, in its order (common::json::read): a member without an
+// initializer is required, the rest keep their default when absent or null.
+struct WidthKeys {
+  uint32_t num_hidden_layers, hidden_size, num_attention_heads, num_key_value_heads;
+  std::optional<uint32_t> head_dim;   // absent: hidden_size / num_attention_heads
+  uint32_t intermediate_size, vocab_size;
+  std::optional<uint32_t> draft_vocab_size;   // held to vocab_size
+  double rms_norm_eps = 1e-6;
+  bool is_neox_style = true;
+  uint32_t num_target_layers = 0;   // 0: not stated
+};
+// dflash_config's DFlash 2 keys.
+struct Dflash2Keys {
+  uint32_t conv_group_size, conv_kernel_size, selector_rank, selector_top_k;
+  double input_embedding_scale = 1.0, output_multiplier = 1.0, final_logit_softcapping = 0.0;
+};
 
 }  // namespace
 
@@ -95,12 +124,10 @@ DFlashDesc vllm_desc_from_config(const Value& c, const std::string& architecture
                dc.find("conv_kernel_size"))
                   ? 2
                   : 1;
-  if (const Value* a = opt(c, "hidden_act"); a && (!a->is_string() || a->str() != "silu"))
-    refuse("hidden_act must be silu");
+  const auto fail = [](const std::string& what) { refuse(what); };
+  common::json::expect(c, FixedKeys{}, fail);
   if (const Value* rp = opt(c, "rope_parameters")) {
-    if (const Value* t = opt(*rp, "rope_type"); t && (!t->is_string() || t->str() != "default"))
-      refuse("rope_type must be default");
-    if (num_or(*rp, "partial_rotary_factor", 1.0) != 1.0) refuse("partial_rotary_factor must be 1.0");
+    if (rp->is_object()) common::json::expect(*rp, RopeKeys{}, fail);
     d.theta = num_or(*rp, "rope_theta", num_or(c, "rope_theta", 1e6));
   } else {
     d.theta = num_or(c, "rope_theta", 1e6);
@@ -108,7 +135,6 @@ DFlashDesc vllm_desc_from_config(const Value& c, const std::string& architecture
   if (bool_or(dc, "sample_from_anchor", false)) refuse("sample_from_anchor=true is not DFlash");
   if (!bool_or(dc, "use_aux_hidden_state", bool_or(c, "use_aux_hidden_state", true)))
     refuse("use_aux_hidden_state=false (no fc) is not supported");
-  if (bool_or(c, "attention_bias", false)) refuse("attention_bias=true is not supported");
   if (opt(dc, "attention_value_scale")) refuse("attention_value_scale is not supported");
   if (bool_or(dc, "attention_sink_bias", bool_or(c, "add_swa_attention_sink_bias", false)))
     refuse("attention_sink_bias is not supported");
@@ -118,23 +144,24 @@ DFlashDesc vllm_desc_from_config(const Value& c, const std::string& architecture
     if (!nr->arr().empty()) refuse("no_rope_layers: a drafter layer without RoPE is not supported");
   }
 
-  d.layers = u32(c, "num_hidden_layers");
-  d.hidden = u32(c, "hidden_size");
-  d.q_heads = u32(c, "num_attention_heads");
-  d.kv_heads = u32(c, "num_key_value_heads");
-  d.head_dim = opt(c, "head_dim") ? u32(c, "head_dim") : (d.q_heads ? d.hidden / d.q_heads : 0);
-  d.inter = u32(c, "intermediate_size");
-  d.vocab = u32(c, "vocab_size");
-  if (const Value* dv = opt(c, "draft_vocab_size"); dv && u32(c, "draft_vocab_size") != d.vocab)
+  const WidthKeys widths = common::json::read<WidthKeys>(c, fail);
+  d.layers = widths.num_hidden_layers;
+  d.hidden = widths.hidden_size;
+  d.q_heads = widths.num_attention_heads;
+  d.kv_heads = widths.num_key_value_heads;
+  d.head_dim = widths.head_dim ? *widths.head_dim : (d.q_heads ? d.hidden / d.q_heads : 0);
+  d.inter = widths.intermediate_size;
+  d.vocab = widths.vocab_size;
+  if (widths.draft_vocab_size && *widths.draft_vocab_size != d.vocab)
     refuse("draft_vocab_size != vocab_size: a drafter vocabulary of its own (d2t) is not supported");
   if (d.layers == 0 || d.hidden == 0 || d.q_heads == 0 || d.kv_heads == 0 || d.head_dim == 0 || d.inter == 0 ||
       d.vocab == 0)
     refuse("a zero width (num_hidden_layers / hidden_size / heads / head_dim / intermediate_size / vocab_size)");
   if (d.q_heads % d.kv_heads) refuse("num_attention_heads must be a multiple of num_key_value_heads");
   if (d.head_dim % 2) refuse("head_dim must be even (RoPE pairs)");
-  d.eps = float(num_or(c, "rms_norm_eps", 1e-6));
-  d.neox = bool_or(c, "is_neox_style", true);
-  if (opt(c, "num_target_layers")) d.num_target_layers = u32(c, "num_target_layers");
+  d.eps = float(widths.rms_norm_eps);
+  d.neox = widths.is_neox_style;
+  d.num_target_layers = widths.num_target_layers;
 
   d.block = u32(dc, "block_size");
   if (d.block < 2) refuse("block_size must be at least 2 (an anchor and a mask row)");
@@ -187,16 +214,17 @@ DFlashDesc vllm_desc_from_config(const Value& c, const std::string& architecture
   }
 
   if (d.v2()) {
-    d.conv_group = u32(dc, "conv_group_size");
-    d.conv_taps = u32(dc, "conv_kernel_size");
-    d.sel_rank = u32(dc, "selector_rank");
-    d.sel_top_k = u32(dc, "selector_top_k");
+    const Dflash2Keys k = common::json::read<Dflash2Keys>(dc, fail);
+    d.conv_group = k.conv_group_size;
+    d.conv_taps = k.conv_kernel_size;
+    d.sel_rank = k.selector_rank;
+    d.sel_top_k = k.selector_top_k;
     if (d.conv_group == 0 || d.hidden % d.conv_group) refuse("conv_group_size must divide hidden_size");
     if (d.conv_taps == 0) refuse("conv_kernel_size must be positive");
     if (d.sel_rank == 0 || d.sel_top_k == 0) refuse("selector_rank / selector_top_k must be positive");
-    d.in_scale = float(num_or(dc, "input_embedding_scale", 1.0));
-    d.out_mult = float(num_or(dc, "output_multiplier", 1.0));
-    d.softcap = float(num_or(dc, "final_logit_softcapping", 0.0));
+    d.in_scale = float(k.input_embedding_scale);
+    d.out_mult = float(k.output_multiplier);
+    d.softcap = float(k.final_logit_softcapping);
     if (const Value* m = opt(dc, "selector_softcap_mode")) {
       if (!m->is_string() || (m->str() != "before_correction" && m->str() != "after_correction"))
         refuse("selector_softcap_mode must be before_correction or after_correction");

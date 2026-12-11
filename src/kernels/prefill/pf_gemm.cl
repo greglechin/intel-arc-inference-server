@@ -139,16 +139,18 @@
 #define SG 16
 // WG_M 128 (the up-mix's _HCFIN builds, the hyper-connection down's _M128): 16 sub-groups a work-group, so two work-groups share a core and one's
 // epilogue (the fin's four sigmoids an output) runs beside the other's DPAS; the same tiles a sub-group, the same chain.
+// WG_M 64 (the hyper-connection down's _M64): 8 sub-groups, twice the work-groups of _M128 for a chunk of rows whose
+// 128-row blocks leave cores idle (2048 rows: 16 of 32); the same tiles and chain, so the same sums.
 #ifndef WG_M
 #define WG_M 256
 #endif
-#if WG_M != 256 && (WG_M != 128 || TRANSB)
-#error "pf_gemm: WG_M is 256, or 128 with B [K][N]"
+#if WG_M != 256 && ((WG_M != 128 && WG_M != 64) || TRANSB)
+#error "pf_gemm: WG_M is 256, or 128 or 64 with B [K][N]"
 #endif
 #define WG_N 256
 #define WG_K 32
-// TAIL_ATOM T (WG_M 128, the plain fp32 form): the last column block's work-groups also take the 16 columns
-// [N, N + 16) - a hyper-connection down's inject columns past its 256 down columns - in T more sub-groups, each 128 / T
+// TAIL_ATOM T (WG_M 128 or 64, the plain fp32 form): the last column block's work-groups also take the 16 columns
+// [N, N + 16) - a hyper-connection down's inject columns past its 256 down columns - in T more sub-groups, each WG_M / T
 // of the tile's rows x the 16 columns, in the tile's k order and barriers. Every sum is the one the 16 columns get
 // inside a 256-column tile (a DPAS output row and column depend only on their own A row and B column). The caller's
 // ldb and ldc reach N + 16. Qwen4-35B-A3B's 4096 x 8192 x 256 on card 0 (qwen4exp_pf_kernels_test --bench-hc): 185 us
@@ -157,8 +159,8 @@
 #ifndef TAIL_ATOM
 #define TAIL_ATOM 0
 #endif
-#if TAIL_ATOM && (WG_M != 128 || 4 % TAIL_ATOM != 0 || TRANSB || SILU_EPI || C_BF16 || HC_FIN || COL_SCALE)
-#error "pf_gemm: the tail atom is the plain fp32 form's at WG_M 128"
+#if TAIL_ATOM && (WG_M == 256 || (WG_M / 32) % TAIL_ATOM != 0 || TRANSB || SILU_EPI || C_BF16 || HC_FIN || COL_SCALE)
+#error "pf_gemm: the tail atom is the plain fp32 form's at WG_M 128 or 64"
 #endif
 
 #if SILU_EPI
@@ -336,7 +338,7 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
 #endif
 #if TAIL_ATOM
   if (s >= 2u * WG_M / SG) {   // a tail sub-group: 32-row blocks j0 .. j0 + TJ - 1
-#define TJ (4 / TAIL_ATOM)
+#define TJ (WG_M / 32 / TAIL_ATOM)
     const uint j0 = (s - 2u * WG_M / SG) * TJ;
     const bool tail = n0 + WG_N == N;   // uniform
     const int bt_w = (int)((N + 16u) * 2u), ct_w = (int)((N + 16u) * 4u);
@@ -421,6 +423,11 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
     intel_sub_group_2d_block_prefetch_16b_8r16x2c(
         (__global void*)B, b_w, b_h, b_p,
         (int2)((int)(n0 + 32u * (s & 7u)), k_pf + 16 + (int)(8u * (s >> 3))));
+#elif WG_M == 64
+#pragma unroll
+    for (int i = 1; i < 4; ++i)
+      intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void*)B, b_w, b_h, b_p,
+                                                    (int2)((int)(n0 + 32u * (s & 7u)), k_pf + 8 * i));
 #endif
 #endif
   }
@@ -510,6 +517,11 @@ __kernel void pf_gemm(__global const ushort* restrict A_base,
       intel_sub_group_2d_block_prefetch_16b_8r16x2c(
           (__global void*)B, b_w, b_h, b_p,
           (int2)((int)(n0 + 32u * (s & 7u)), k_pf + 16 + (int)(8u * (s >> 3))));
+#elif WG_M == 64
+#pragma unroll
+      for (int i = 1; i < 4; ++i)
+        intel_sub_group_2d_block_prefetch_16b_8r16x2c((__global void*)B, b_w, b_h, b_p,
+                                                      (int2)((int)(n0 + 32u * (s & 7u)), k_pf + 8 * i));
 #endif
 #endif
     }

@@ -180,10 +180,25 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
 // The ranking runs over the candidates only: T = the (TOP_K + 1)-th largest of the sub-groups' maxima, so at least
 // TOP_K + 1 experts have p >= T and every expert of rank <= TOP_K is among those with p >= T; the rest have p < T,
 // below every candidate, so a candidate's RANK over the candidates is its RANK over all 512 (the ids and p unchanged).
+// ROUTE_HANDOFF (_HO: the layers whose host-RAM experts the CPU computes, qwen4exp_cpu_experts.h): the hand-off's
+// host copies written here - the row's route words into route_host as into route, and x's row (ROUTE_HID bf16) into
+// x_host - in place of two list copies after the launch (Flash-Next tp 8-row verify: ~7.7 us a layer before
+// q4_moe_plan, 0.37 ms of an 18.3 ms list).
+#ifndef ROUTE_HANDOFF
+#define ROUTE_HANDOFF 0
+#endif
 __attribute__((reqd_work_group_size(ROUTE_WG, 1, 1))) Q4_SG16
-__kernel void q4_route(__global const float* restrict logits, __global uint* restrict route) {
+__kernel void q4_route(__global const float* restrict logits, __global uint* restrict route
+#if ROUTE_HANDOFF
+                       , __global const uint* restrict x, __global uint* restrict x_host,
+                       __global uint* restrict route_host
+#endif
+                       ) {
   const uint m = get_group_id(1);
   const uint lane = get_local_id(0);
+#if ROUTE_HANDOFF
+  for (uint i = lane; i < ROUTE_HID / 2; i += ROUTE_WG) x_host[(size_t)m * (ROUTE_HID / 2) + i] = x[(size_t)m * (ROUTE_HID / 2) + i];
+#endif
   __local float sl[ROUTE_E];     // the bf16-rounded logits, then the probabilities
   __local float red[ROUTE_E];    // the max, then the softmax sum tree
   __local uint top_id[ROUTE_K + 1];
@@ -276,6 +291,9 @@ __kernel void q4_route(__global const float* restrict logits, __global uint* res
     r[R_SG] = as_uint(rf(sigmoid_t(rf(lr[ROUTE_E]))));
     r[R_P10] = as_uint(top_p[ROUTE_K - 1]);
     r[R_P11] = as_uint(top_p[ROUTE_K]);
+#if ROUTE_HANDOFF
+    for (uint k = 0; k < RW; ++k) route_host[(size_t)m * RW + k] = r[k];
+#endif
   }
 }
 #endif  // ROUTE_SG
@@ -359,17 +377,20 @@ inline bool q4_cpu_slot(__global const uint* restrict rr, __global const uint* r
 #define CPU_ARGS
 #endif
 
-// moe.cl's dot8 / tile_dot, verbatim.
+// moe.cl's dot8 / tile_dot, the nibbles decoded as gemv.cl's GEMV_DEQ_SHIFT: signext4(q ^ 8) == q - 8 for every q in
+// [0, 16), so one xor a word and a shift pair a nibble give the same integers and the same products in the same order
+// (bitwise; Qwen4-35B-A3B's 1-row gate||up + down 33.60 -> 29.41 us, Flash-Next's one-card form 68.47 -> 60.66 us).
 inline float dot8(uint word, ushort8 xv) {
+  const uint u = word ^ 0x88888888u;
   float a = 0.f;
-  a += (float)((int)((word      ) & 0xFu) - 8) * bf16f(xv.s0);
-  a += (float)((int)((word >>  4) & 0xFu) - 8) * bf16f(xv.s1);
-  a += (float)((int)((word >>  8) & 0xFu) - 8) * bf16f(xv.s2);
-  a += (float)((int)((word >> 12) & 0xFu) - 8) * bf16f(xv.s3);
-  a += (float)((int)((word >> 16) & 0xFu) - 8) * bf16f(xv.s4);
-  a += (float)((int)((word >> 20) & 0xFu) - 8) * bf16f(xv.s5);
-  a += (float)((int)((word >> 24) & 0xFu) - 8) * bf16f(xv.s6);
-  a += (float)((int)((word >> 28) & 0xFu) - 8) * bf16f(xv.s7);
+  a += (float)(((int)(u << 28)) >> 28) * bf16f(xv.s0);
+  a += (float)(((int)(u << 24)) >> 28) * bf16f(xv.s1);
+  a += (float)(((int)(u << 20)) >> 28) * bf16f(xv.s2);
+  a += (float)(((int)(u << 16)) >> 28) * bf16f(xv.s3);
+  a += (float)(((int)(u << 12)) >> 28) * bf16f(xv.s4);
+  a += (float)(((int)(u <<  8)) >> 28) * bf16f(xv.s5);
+  a += (float)(((int)(u <<  4)) >> 28) * bf16f(xv.s6);
+  a += (float)(((int)(u      )) >> 28) * bf16f(xv.s7);
   return a;
 }
 inline void load_tile8(const __global uint* restrict tile, uint lane, uint* wv) {

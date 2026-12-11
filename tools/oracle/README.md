@@ -54,6 +54,8 @@ reference ran in vLLM XPU images (`vllm-xpu-env-next-p314-t216-vxkp0` from 2026-
 | `../quantize/kolibri/make_synth.py` | A synthetic Kolibri-1 checkpoint at the REAL widths, N layers, int4 or bf16 attention, RTN-packed into AutoRound's `auto_round:auto_gptq` export form (accepted by `check.py`) - what KL2 / KL3 run on before the real int4 checkpoint exists. The maintainer's validation builds both arms and their golden sets (prose, de_prose) on the CPU, and the real checkpoint's (prose, code, de_prose, de_chat). |
 | `kv_int8_probe.py` | Int8 KV schemes (per token, KIVI, Hadamard-rotated K, and `rotkv`); `run` = one layer-streamed forward whose batch carries the variants through a patched eager attention (per-position logits metrics, q/K/V capture); `replay` = fp64 attention from a capture at real and tiled depths. |
 | `kv_int8_probe.py` | Int8 KV schemes (per token, KIVI, Hadamard-rotated K, and `rotkv`); `run` = one layer-streamed forward whose batch carries the variants through a patched eager attention (per-position logits metrics, q/K/V capture); `replay` = fp64 attention from a capture at real and tiled depths. Takes the bf16 base checkpoint too (no `quantization_config`) and `--cont-ids` (teacher-forced ids from a file). |
+| `d1_ref.py` | The LiquidAI d1-Omni-2B reference, text model only: d1's own host code at the pinned revision (prompts, `set` packing, batches, readouts, pointer, calibration, imported from the Hugging Face cache) over our restated LFM3 forward (fused q‖k‖v‖gate and w1‖w3 as d1 serves them, the `set` mask on full layers, window 256 on sliding ones, `F.conv1d` short conv as d1 runs it off a GPU); `facts`, `run` (slot logits at the asked ids + fp32 logsumexp, state hiddens, calibrated answers), `hfcheck` (d1's own `system_one` on the checkpoint's class, bitwise). Needs transformers 5.19.0 (`d1_requirements.txt`). "d1-Omni-2B text reference" below. |
+| `d1_make_tiny.py`, `test_d1_ref.py` | A tiny d1 checkpoint (the 24 real layer kinds, window 256, hidden 64, the real vocabulary) and the bitwise check of `d1_ref.py` against d1's runner over the vendored LFM3 classes, fp32 and bf16, 1 and 4 packed questions, past the window, padded and alone. |
 | `kv8_qwen38_repeat.sh` | On the Mac: the int8-KV probe on `Qwen/Qwen3.8-27B` (bf16) in a 28 GB container, golden rows, A4, long32k[:4096] + replay, resumable; how to run and what decides the tolerances. |
 
 Prompts live in `tests/golden/prompts/`: `prose.txt` (plain English, **42 ids**),
@@ -858,3 +860,16 @@ suffix is the visit index. `K.L*` and `V.L*` hold each visit's remaining KV
 after generation, and `tap.*` contains the configured DSpark inputs.
 The acceptance command uses synthetic post-dense draft rows and the recurrent
 head against greedy target tokens. Dense draft inference is outside this check.
+
+### d1-Omni-2B text reference
+
+On the box in `~/b70/venvs/d1` (`tools/oracle/d1_requirements.txt`), from the repository root, 8 threads beside GPU
+work. The pinned revision's code is read from the Hugging Face cache; the weights in place.
+
+```sh
+python -m pytest -q tools/oracle/test_d1_ref.py
+S=~/.cache/huggingface/hub/models--LiquidAI--d1-Omni-2B/snapshots/a0b7ef8eb06a45718a171cf08ac774a5d34432b8
+python -m tools.oracle.d1_ref facts $S
+python -m tools.oracle.d1_ref run $S --request REQ.json --out OUT/NAME.d1.safetensors --dtype bf16
+python -m tools.oracle.d1_ref hfcheck $S --request REQ.json --dtype bf16
+```

@@ -63,8 +63,8 @@ SplitArea split_area(PrefillScratch& s, uint32_t pos, uint32_t C, uint32_t span)
   SplitArea a{flash_split_count(pos, span), nullptr, nullptr};
   a.part = s.pf_o.as<float>() + size_t(q_heads) * attn_rows(C, PrefillBackend::L0) * kHeadDim;
   a.ml = a.part + size_t(a.n) * q_heads * c8 * kHeadDim;
-  require(size_t(a.ml - s.pf_o.as<float>()) + size_t(2) * a.n * q_heads * c8 <= s.pf_o.size() / sizeof(float),
-          "the split's partials do not fit pf_o's spare rows");
+  // the split's partials fit pf_o's spare rows
+  contract_assert(size_t(a.ml - s.pf_o.as<float>()) + size_t(2) * a.n * q_heads * c8 <= s.pf_o.size() / sizeof(float));
   return a;
 }
 // The merge: the spans folded into pf_o's [q-heads][rows][256], grid (C, q-heads).
@@ -178,8 +178,7 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
     // RPW 8, grid (ceil(C / 8), 4, 1).
     // The WG size comes from the kernel's reqd_work_group_size (Context::launch).
     const uint32_t rows = attn_rows(C, backend);
-    require(s.pf_o.size() >= size_t(q_heads) * rows * kHeadDim * sizeof(float),
-            "pf_o is undersized");
+    contract_assert(s.pf_o.size() >= size_t(q_heads) * rows * kHeadDim * sizeof(float));
     if (const uint32_t span = flash_split_span(s.desc(), pos, C)) {   // a short chunk deep in the cache
       const SplitArea a = split_area(s, pos, C, span);
       if (pages)   // a slot's paged KV
@@ -250,9 +249,9 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
   // the score scratch is lazy -- allocated here, on the first composed call.
   l0::Mem& pf_s = s.pf_s_buffer();
   l0::Mem& pf_p = s.pf_p_buffer();
-  require(pf_s.size() >= size_t(group) * stride_l * sizeof(float), "pf_s is undersized");
-  require(pf_p.size() >= size_t(group) * stride_l * sizeof(uint16_t), "pf_p is undersized");
-  require(s.pf_o.size() >= size_t(q_heads) * stride_h * sizeof(float), "pf_o is undersized");
+  contract_assert(pf_s.size() >= size_t(group) * stride_l * sizeof(float));
+  contract_assert(pf_p.size() >= size_t(group) * stride_l * sizeof(uint16_t));
+  contract_assert(s.pf_o.size() >= size_t(q_heads) * stride_h * sizeof(float));
   float* S = pf_s.as<float>();
   uint16_t* P = pf_p.as<uint16_t>();
   float* O = s.pf_o.as<float>();
@@ -330,11 +329,16 @@ void attn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, u
 }
 
 void attn_gate_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C, uint32_t rows,
-                     const float* qkv_partials, uint16_t* out) {
+                     const float* qkv_partials, uint16_t* out, const float* sgn, void* xq, float* xs) {
   const uint32_t stride_h = uint32_t(size_t(rows) * kHeadDim);   // pf_o's head slot
   const uint32_t q_heads = s.desc().fa_q_heads;                    // grid (q-heads, C)
-  cx.launch(kc(kernels::pf_attn_variant(q_heads, s.desc().fa_kv_heads), "pf_attn_gate"), q_heads, C, 1,
-            {PtrArg(s.pf_o.ptr()), PtrArg(qkv_partials), PtrArg(out), arg_val(stride_h)});
+  const std::string v = kernels::pf_attn_variant(q_heads, s.desc().fa_kv_heads);
+  if (xq)
+    cx.launch(kc(v, "pf_attn_gate_had"), 1, C, 1,
+              {PtrArg(s.pf_o.ptr()), PtrArg(qkv_partials), PtrArg(sgn), PtrArg(xq), PtrArg(xs), arg_val(stride_h)});
+  else
+    cx.launch(kc(v, "pf_attn_gate"), q_heads, C, 1,
+              {PtrArg(s.pf_o.ptr()), PtrArg(qkv_partials), PtrArg(out), arg_val(stride_h)});
 }
 
 // --- the int8 KV cache -------------------------------------------------------
@@ -400,7 +404,7 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
   // [q-heads][rows][256] at rows = pad256(C). Widen raw integers once for all query tiles;
   // flash still applies K's scale to scores and V's scale to probabilities, bit for bit.
   const uint32_t rows = attn_rows(C, backend);
-  require(s.pf_o.size() >= size_t(q_heads) * rows * kHeadDim * sizeof(float), "pf_o is undersized");
+  contract_assert(s.pf_o.size() >= size_t(q_heads) * rows * kHeadDim * sizeof(float));
   // pos is slot-relative (the layer's K / V are at the slot's kv_base), so the widened rows fit one sequence's
   // positions - kv8_len, the longest slot - and V starts there.
   require(pos + C <= s.kv8_len, "pos + C = " + std::to_string(pos + C) + " exceeds the widening scratch's " +
@@ -518,12 +522,17 @@ void attn_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t po
 }
 
 void attn_gate_chunk_kv8(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t C,
-                         uint32_t rows, const float* qkv_partials, uint16_t* out) {
+                         uint32_t rows, const float* qkv_partials, uint16_t* out, const float* sgn, void* xq,
+                         float* xs) {
   const uint32_t stride_h = uint32_t(size_t(rows) * kHeadDim);
   const uint32_t q_heads = s.desc().fa_q_heads;
-  cx.launch(kc(kernels::pf_attn_gate_kv8_variant(q_heads, s.desc().fa_kv_heads), "pf_attn_gate_kv8"),
-            q_heads, C, 1,
-            {PtrArg(s.pf_o.ptr()), PtrArg(qkv_partials), PtrArg(out), arg_val(stride_h)});
+  const std::string v = kernels::pf_attn_gate_kv8_variant(q_heads, s.desc().fa_kv_heads);
+  if (xq)
+    cx.launch(kc(v, "pf_attn_gate_kv8_had"), 1, C, 1,
+              {PtrArg(s.pf_o.ptr()), PtrArg(qkv_partials), PtrArg(sgn), PtrArg(xq), PtrArg(xs), arg_val(stride_h)});
+  else
+    cx.launch(kc(v, "pf_attn_gate_kv8"), q_heads, C, 1,
+              {PtrArg(s.pf_o.ptr()), PtrArg(qkv_partials), PtrArg(out), arg_val(stride_h)});
 }
 
 }  // namespace runtime::prefill

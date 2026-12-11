@@ -43,6 +43,12 @@ struct GdnChunkBuffers {
   const void* small = nullptr;
   size_t gated_norm_off = 0;
   uint16_t* y = nullptr;
+  // the int8 prompt pass: the head's rows go straight to out_proj's int8 activations (pf_gated_head_had, the words and
+  // scales pf_quant_had makes of y) - xq / xs at the call's first row, the rotation's signs over the v heads x 128;
+  // y is not written
+  const float* had_sgn = nullptr;
+  void* xq = nullptr;
+  float* xs = nullptr;
   void *xb = nullptr, *seed = nullptr, *g = nullptr, *beta = nullptr, *A = nullptr, *A2 = nullptr, *w = nullptr,
        *u = nullptr, *o = nullptr;
 };

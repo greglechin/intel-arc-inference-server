@@ -74,8 +74,8 @@
 //     rows: the DFlash drafter's 4..7 drafts) are this form at M rows, their ids in Control::cur_token / out_token (8
 //     slots; tp: the winners' values in out_value) and the engine's copy in wide_cur (the PLE gather's and the
 //     commit's), without the head's KV pass beside the drafter (tp: over the 16-row lists' crossings).
-//     Under tp at the shape set's hc_tail_rows (q4m's 16 rows) a normed combine after the MoE's finish or tp_sum
-//     runs in that launch (the _HCT forms, q4_hc_tail.h: one launch fewer a gated residual, the same bits).
+//     At the shape set's hc_tail_rows (q4m's 16 rows) a normed combine after the MoE's finish (and under tp after
+//     tp_sum) runs in that launch (the _HCT forms, q4_hc_tail.h: one launch fewer a gated residual, the same bits).
 //   WideCommit (every device): after commit(j) of a Wide list, the ring writes of rows 0..j - q4_qsa_ring of every QSA
 //     layer from its wide_idx rows, q4_pf_ple_ring on the PLE layer's device, and the head's q4_qsa_ring from the
 //     head pass's indexer rows (b.idx_f32, which only the head pass writes in the Wide list) on the last device (tp:

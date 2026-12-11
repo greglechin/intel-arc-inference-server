@@ -2,6 +2,7 @@
 #include <string>
 
 #include "kernels/shape_suffix.h"
+#include "kernels/xe_cores.h"
 
 // Every prefill variant name. `M` is NEVER in a
 // name and never a `-D`: the prefill path takes the row count as a **runtime**
@@ -51,6 +52,14 @@ inline std::string pf_res_fold_variant(unsigned K, unsigned SP, unsigned G) {
 // pf_norm_fused.cl, pf_res_fold + pf_norm_finish (NORM_G = NORM_WGS = G) in one launch.
 inline std::string pf_res_norm_variant(unsigned K, unsigned SP, unsigned G) {
   return "pf_res_norm_K" + std::to_string(K) + "_SP" + std::to_string(SP) + "_G" + std::to_string(G);
+}
+// The same with the int8 prompt pass's rotation and quantisation of x inside (NORM_QUANT, entry pf_res_norm_quant).
+inline std::string pf_res_norm_quant_variant(unsigned K, unsigned SP, unsigned G) {
+  return "pf_res_norm_quant_K" + std::to_string(K) + "_SP" + std::to_string(SP) + "_G" + std::to_string(G);
+}
+// pf_norm_finish over a fold's G group sums, ending in the same rotation and quantisation (entry pf_norm_finish_quant).
+inline std::string pf_norm_finish_quant_variant(unsigned K, unsigned G) {
+  return "pf_norm_finish_quant_K" + std::to_string(K) + "_G" + std::to_string(G);
 }
 inline std::string pf_norm_finish_variant(unsigned K, unsigned G, unsigned W) {
   return "pf_norm_finish_K" + std::to_string(K) + "_G" + std::to_string(G) + "_W" +
@@ -244,8 +253,16 @@ inline std::string pf_gemm_hcfin_variant(bool raster = false) {
 // The raster form at 128 rows a work-group (WG_M 128) whose last column block's work-groups also take the 16 columns
 // past N in two more sub-groups (TAIL_ATOM 2): a hyper-connection down's 256 columns and its inject columns, the grid
 // (pad(M, 128) / 128, N / 256). Bitwise pf_gemm_T0_R's sums.
+// The same at 64 rows a work-group (WG_M 64) where the 128-row blocks put fewer work-groups than cores on the card (a
+// 2048-row chunk: 16 of 32); the same sums.
 inline constexpr unsigned kPfGemmTailM = 128;
-inline std::string pf_gemm_tail_variant() { return "pf_gemm_T0_R_M128_T2"; }
+inline constexpr unsigned pf_gemm_tail_m(unsigned M) { return M / kPfGemmTailM < kBuiltXeCores ? 64 : kPfGemmTailM; }
+inline std::string pf_gemm_tail_variant(unsigned wg_m = kPfGemmTailM) {
+  return "pf_gemm_T0_R_M" + std::to_string(wg_m) + "_T2";
+}
+// The raster form at 64 rows a work-group over every column (Qwen3.8-Flash-Next's 512-column hyper-connection down
+// slab where pf_gemm_tail_m picks 64): the same sums.
+inline std::string pf_gemm_m64_variant() { return "pf_gemm_T0_R_M64"; }
 // pf_gemm for a chunk of few rows (pf_gemm_small.cl) - NA 8-row blocks x NB 16-column
 // atoms a sub-group, SN sub-groups a work-group; bit-identical to pf_gemm_T0 / pf_gemm_T0_SILU.
 inline std::string pf_gemm_small_variant(unsigned NA, unsigned NB, unsigned SN, bool silu) {
@@ -282,6 +299,57 @@ inline std::string pf_gemm_i8_variant(bool silu, bool resid = false) {
 }
 // pf_gemm_i8's work-group columns (its I8_WIDE tile, 256 x 256): grid (M / 256, N / kPfGemmI8WgN).
 inline constexpr unsigned kPfGemmI8WgN = 256;
+// The same GEMM in 128-row work-groups with every weight column prefetched (pf_gemm_i8_M128[_B16|_RES|_SILU]: I8_WG_M
+// 128, I8_B_PF_ALL; the same int32 sums in the same order, so the 256-row form's bytes): `v` a pf_gemm_i8 binary.
+inline std::string pf_gemm_i8_m128_variant(const std::string& v) { return "pf_gemm_i8_M128" + v.substr(10); }
+// pf_gemm_i8's work-group rows (128: pf_gemm_i8_m128_variant, grid Mp / 128) for a linear of rotated K `Kq` and N
+// columns at `Mp` rows (a multiple of 256): 128 at the linears and row counts where tools/probe/probe_i8_tile timed it
+// at least 0.5 % under the 256-row form (card 0, 7 interleaved rounds, medians, the walk's slabs and the linear's own
+// epilogue, every multiple of 256 rows up to 16384; a shape two linears share: where both were faster), else 256.
+// Bit i of a mask is Mp = 256 (i + 1).
+inline unsigned pf_gemm_i8_wg_m(unsigned Kq, unsigned N, unsigned Mp) {
+  struct Row {
+    unsigned K, N;
+    unsigned long long rows;
+  };
+  static constexpr Row kM128[] = {
+      // q4 Qwen4-35B-A3B, fn Qwen3.8-Flash-Next, q38 Qwen3.8-27B, ink Inkling; tp: a tensor-parallel card's half
+      {2048, 12288, 0xfffffefdba48326full},   // q4.qkvz
+      {4096, 2048, 0xffffff3efcf80c0full},   // q4.gdn_out / q4.o
+      {2048, 9216, 0xfffffffff7dfbeefull},   // q4.qkvg
+      {2048, 6144, 0xfffffffa48fc7f6full},   // q4tp.qkvz
+      {2048, 2048, 0xfffffdbfe6fc7e0full},   // q4tp.gdn_out / q4tp.o
+      {2048, 4608, 0xffffffffffbbfdffull},   // q4tp.qkvg
+      {3072, 16384, 0xfffbfff7bffe7fafull},   // fn.qkvz
+      {6144, 2560, 0xffffffff7fff7cffull},   // fn.gdn_out / fn.o
+      {3072, 13312, 0xabfffffffffffdafull},   // fn.qkvg
+      {3072, 8192, 0xfffffffffdff7befull},   // fntp.qkvz
+      {3072, 2560, 0xfffffffdbfde76ffull},   // fntp.gdn_out / fntp.o
+      {3072, 6656, 0xfffffffffffffeffull},   // fntp.qkvg
+      {5120, 16384, 0xffffffffffb3ff5full},   // q38.qkvz
+      {6144, 5120, 0xfffffffff37b766full},   // q38.out / q38.o
+      {5120, 14336, 0xfffffffffdfeffc3ull},   // q38.qkv
+      {5120, 34816, 0xffffbf000004768bull},   // q38.gate_up
+      {17408, 5120, 0x001e00017200308full},   // q38.down
+      {5120, 8192, 0xffffeeefff7ffe6full},   // q38tp.qkvz
+      {3072, 5120, 0xffffffffffffff73ull},   // q38tp.out / q38tp.o
+      {5120, 7168, 0xfffffffffffff9efull},   // q38tp.qkv
+      {5120, 17408, 0x0101413bff9f736full},   // q38tp.gate_up
+      {9216, 5120, 0x7fff290f7f7ffb0full},   // q38tp.down
+      {2304, 3072, 0xfffffffffdfea481ull},   // ink.wq / ink.gate
+      {2304, 1024, 0xfffffbffa37fcf0full},   // ink.wk / ink.wv
+      {3072, 2304, 0xf7f7ef489d058409ull},   // ink.wo
+      {2304, 384, 0xbf3b91c7ffff80ffull},   // ink.wr
+      {2304, 1536, 0xffffffffcf888483ull},   // inktp.wq / inktp.gate
+      {2304, 512, 0xfc3f907fffff00ffull},   // inktp.wk / inktp.wv
+      {1536, 2304, 0xfffffffff1d7ac11ull},   // inktp.wo
+      {2304, 192, 0xf9ffffffc000ffffull},   // inktp.wr
+  };
+  if (Mp == 0 || Mp % 256 != 0 || Mp > 256u * 64u) return 256;
+  for (const Row& r : kM128)
+    if (r.K == Kq && r.N == N) return (r.rows >> (Mp / 256 - 1)) & 1u ? 128 : 256;
+  return 256;
+}
 
 // --- a mixture-of-experts model's prefill (Qwen4-35B-A3B, Flash-Next, Kolibri-1) ---
 // The router || shared-gate GEMV over the chunk: pf_gemv_bf16.cl (entry `pf_ab_proj`) at
@@ -308,11 +376,6 @@ inline std::string pf_moe_sort_mw_variant(unsigned experts, unsigned top_k) {
 inline std::string pf_moe_q4gemm_variant(unsigned K, unsigned N, bool silu, bool table = false) {
   return "pf_moe_q4gemm_K" + std::to_string(K) + "_N" + std::to_string(N) + (silu ? "_SILU" : "") +
          (table ? "_TBL" : "");
-}
-// pf_moe_w4a8.cl: l0-int8's W4A8 gate||up - pf_quant_g64, pf_moe_gather_i8g,
-// pf_moe_w4a8 - at hidden K and one block's gate||up N.
-inline std::string pf_moe_w4a8_variant(unsigned K, unsigned N) {
-  return "pf_moe_w4a8_K" + std::to_string(K) + "_N" + std::to_string(N);
 }
 // pf_moe_gemm.cl at one expert block's K x N: bf16 or int8 (h8), SiLU epilogue (gate||up)
 // or the plain bf16 one (down). Entry `pf_moe_gemm`.

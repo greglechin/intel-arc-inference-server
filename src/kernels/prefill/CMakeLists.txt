@@ -62,7 +62,15 @@ add_ocloc_kernel(pf_norm_finish_K5120_G20_W20 SOURCE ${PF_PREP_CL}
 foreach(SP 0 1)
   add_ocloc_kernel(pf_res_norm_K5120_SP${SP}_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
                    DEFINES K=5120 S_PREV=${SP} FOLD_G=20)
+  # the int8 prompt pass's post-attention norm with gate||up's rotation and quantisation inside, bitwise the norm
+  # above then pf_quant_had_K5120 (whose FWHT_FMA it shares)
+  add_ocloc_kernel(pf_res_norm_quant_K5120_SP${SP}_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
+                   DEFINES K=5120 S_PREV=${SP} FOLD_G=20 NORM_QUANT=1 FWHT_FMA=1)
 endforeach()
+# the tp unit's norm before gate||up on the int8 pass: pf_norm_finish over pf_tp_res_fold's sums, then the same
+# rotation and quantisation, bitwise pf_norm_finish_K5120_G20_W20 then pf_quant_had_K5120
+add_ocloc_kernel(pf_norm_finish_quant_K5120_G20 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_norm_fused.cl
+                 DEFINES K=5120 FOLD_G=20 NORM_QUANT=1 FWHT_FMA=1)
 add_ocloc_kernel(pf_silu_mul SOURCE ${PF_PREP_CL})
 add_ocloc_kernel(pf_embed_gather SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/pf_embed.cl
                  DEFINES HIDDEN=5120 VOCAB=248320)
@@ -181,6 +189,16 @@ if(B70_Q4EXP)
   add_ocloc_kernel(pf_gemm_T0_R_M128_T2 SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1 WG_M=128 TAIL_ATOM=2
                    OPTIONS -cl-intel-256-GRF-per-thread)
   add_ocloc_kernel(pf_gemm_T0_R_M128 SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1 WG_M=128
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+  # the same down at 64 rows a work-group, for a chunk whose 128-row blocks leave cores idle (kernels::pf_gemm_tail_m)
+  add_ocloc_kernel(pf_gemm_T0_R_M64_T2 SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1 WG_M=64 TAIL_ATOM=2
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+  # and its norm on load at q4m's hidden width (the kernels test's --bench-hc only: over xn the faster form there)
+  add_ocloc_kernel(pf_gemm_T0_R_M64_T2_NA2048 SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1 WG_M=64 TAIL_ATOM=2
+                   NORM_A=2048 OPTIONS -cl-intel-256-GRF-per-thread)
+  # the raster form at 64 rows a work-group over every column: Qwen3.8-Flash-Next's 512-column down slab below 4096
+  # rows (kernels::pf_gemm_m64_variant)
+  add_ocloc_kernel(pf_gemm_T0_R_M64 SOURCE ${PF_GEMM_CL} DEFINES TRANSB=0 RASTER=1 WG_M=64
                    OPTIONS -cl-intel-256-GRF-per-thread)
   # the hyper-connection's norm folded into the loads (NORM_A = the hidden width, _NA<hidden>): the down GEMM over H
   # and the up-mix fin over H, both normalising as they load (the combine's _RS writes the row stats in xn's place)
@@ -377,6 +395,23 @@ add_ocloc_kernel(pf_gemm_i8_GN SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 I8_GROU
 # The qkv||z rows past 1024 as bf16 (B16_EPI, pf_gemm_T0_B16's contract): Qwen3.8's and Qwen3.8-Flash-Next's.
 add_ocloc_kernel(pf_gemm_i8_B16 SOURCE ${PF_INT8_CL} DEFINES PF_GEMM_I8=1 B16_EPI=1 I8_WIDE=1 I8_RASTER=1
                  OPTIONS -cl-intel-256-GRF-per-thread)
+# Each of the four in 128-row work-groups with every weight column prefetched (I8_WG_M, I8_B_PF_ALL; the same sums in
+# the same order, so the 256-row form's bytes): kernels::pf_gemm_i8_wg_m binds them at the linears and row counts
+# where tools/probe/probe_i8_tile timed them faster (Qwen3.8-Flash-Next gdn out at 2048 rows 0.310 -> 0.268 ms, most
+# linears at 1024 rows or fewer 0.55-0.70x).
+foreach(epi "" _B16 _RES _SILU)
+  set(_epi_def "")
+  if(epi STREQUAL _B16)
+    set(_epi_def B16_EPI=1)
+  elseif(epi STREQUAL _RES)
+    set(_epi_def RESID_EPI=1)
+  elseif(epi STREQUAL _SILU)
+    set(_epi_def SILU_EPI=1 SILU_SIG=1)
+  endif()
+  add_ocloc_kernel(pf_gemm_i8_M128${epi} SOURCE ${PF_INT8_CL}
+                   DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 I8_WG_M=128 I8_B_PF_ALL=1 ${_epi_def}
+                   OPTIONS -cl-intel-256-GRF-per-thread)
+endforeach()
 
 # the fused flash attention, winner pfa_KT64_R16_H6_Q0;
 # RPW 8 (6 sub-groups per work-group) and EXP2=1 (exp2 with the scale folded):

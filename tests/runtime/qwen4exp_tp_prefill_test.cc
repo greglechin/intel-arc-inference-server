@@ -18,7 +18,8 @@
 //           truncated one (--layers N below the checkpoint's) the last logits within 2x the control's distance
 //   onedump  one card's prefill (on any backend), then its last logits, first id, the last chunk's route rows and its last
 //       QSA layer's block scores to <rows file> (no decode fill)
-//   tpdump  tp's (1) and (2) and its <rows file>.tp, then stops (no one-card rows, no decode fill)
+//   tpdump  tp's (1) and (2) and its <rows file>.tp, then stops (no one-card rows, no decode fill); n a comma list:
+//       each length in one load (reset between), <rows file>-<len>.tp each
 //   tphook  the prefix cache's walk, each length of n (a comma list; <rows file> unused): (a) the prompt without a
 //       block hook (the bench's walk) and with one that saves the state and the KV [0, end) at every snapshot point -
 //       the mid-prompt saves made beside the cards' next set (save_state from the walk's shadow, save_kv on the copy
@@ -146,6 +147,11 @@ int main(int argc, char** argv) {
   CHECK(mode == "one" || mode == "tp");
   const uint32_t V = d.vocab;
   const bool whole = layers == loader::qwen4exp_checkpoint_desc(snap).layers;
+  // as users load it: the n-gram table read from the snapshot on demand (--n-gram-location ssd, not 21-52 GB read into
+  // RAM), and the repacked layers from $B70_DATA/cache/weights when B70_DATA is set (--weights-cache: 42 s against 67 s
+  // a Flash-Next load)
+  const char* data = std::getenv("B70_DATA");
+  const std::string wcache = data ? std::string(data) + "/cache/weights" : "";
   const std::array<size_t, model::kTpSize> caps = {rig.c0->memory_bytes(), rig.c1->memory_bytes()};
   const size_t reserve = size_t(runtime::kDefaultReserveGb * 1e9);
   const std::vector<uint32_t> prof = whole ? loader::load_q4_profile(snap, d) : std::vector<uint32_t>{};
@@ -160,7 +166,7 @@ int main(int argc, char** argv) {
     one = std::make_unique<rq::Qwen4ExpEngine>(
         *rig.ctx[0],
         loader::load_qwen4exp(ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, t ? &*t : nullptr,
-                              nullptr, pf_rows, kv8, false, i8),
+                              nullptr, pf_rows, kv8, true, i8, wcache),
         max_len);
     one->prepare_prefill();
   } else {
@@ -175,7 +181,7 @@ int main(int argc, char** argv) {
     tp = std::make_unique<rq::Qwen4ExpTpEngine>(
         *rig.c0, *rig.c1,
         loader::load_qwen4exp(rig.ctx, snap, max_len, pl, loader::LmHeadForm::Int8, layers, false, t0 ? &*t0 : nullptr,
-                              t1 ? &*t1 : nullptr, pf_rows, kv8, false, i8),
+                              t1 ? &*t1 : nullptr, pf_rows, kv8, true, i8, wcache),
         max_len);
     tp->prepare_prefill();
   }
@@ -304,7 +310,7 @@ int main(int argc, char** argv) {
       for (uint32_t p = 0; p < n; p += w) {
         const uint32_t C = std::min(w, n - p);
         want += 2 * (rq::prefill_device_launches(c0, model::Q4Placement::one(c0), 0, p, C, false, false, false) +
-                     (rq::tp_pf_moe_w4a8(c0, C) ? 2 * c0.layers : 0));
+                     rq::tp_packed_launches(c0, p, C));
       }
       CHECK_EQ(tp->prefill_launches() - l0, want);
       const std::vector<float> lg = logits();
@@ -427,44 +433,54 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  // (1) the walk
-  const size_t l0 = tp->prefill_launches();
-  reset();
-  prefill(prompt);
-  size_t want = 2 * rq::kPrefillHeadLaunches;
-  const model::Qwen4ExpDesc c0 = model::q4_tp_card(d, 0);
-  const uint32_t cw = tp->prefill_chunk(n);
-  for (uint32_t p = 0; p < n; p += cw) {
-    const uint32_t C = std::min(cw, n - p);
-    want += 2 * (rq::prefill_device_launches(c0, model::Q4Placement::one(c0), 0, p, C, false, false, false) +
-                 (rq::tp_pf_moe_w4a8(c0, C) ? 2 * c0.layers : 0));
-  }
-  CHECK_EQ(tp->prefill_launches() - l0, want);
-  CHECK_EQ(tp->pos(), n);
-  const std::vector<float> a = logits();
-  const uint32_t a_first = pending();
-  const std::vector<uint16_t> h0 = tp->read_H(0);
-  CHECK(h0 == tp->read_H(1));
-  std::printf("tp-prefill: (1) walk: %zu launches for %u ids on both cards; pos %u; both cards' H bitwise\n", want, n,
-              tp->pos());
-  // (2) determinism
-  reset();
-  prefill(prompt);
-  const bool same = logits() == a && pending() == a_first && tp->read_H(0) == h0 && tp->read_H(1) == h0;
-  std::printf("tp-prefill: (2) two prefills: last logits, first id, H %s\n", same ? "bitwise" : "DIFFER");
-  CHECK(same);
-  const std::vector<uint32_t> tr = tp->read_prefill_routes();
-  {   // tp's own rows beside one card's file (<rows file>.tp), for a bitwise before / after of a prefill change
-    FILE* f = std::fopen((rows_path + ".tp").c_str(), "wb");
+  // (1) the walk and (2) determinism at `len` ids (the prompt's first `len`), tp's rows to `out`
+  const auto walk = [&](uint32_t len, const std::string& out, std::vector<float>& a, uint32_t& a_first,
+                        std::vector<uint32_t>& tr) {
+    const std::vector<uint32_t> ids(prompt.begin(), prompt.begin() + len);
+    const size_t l0 = tp->prefill_launches();
+    reset();
+    prefill(ids);
+    size_t want = 2 * rq::kPrefillHeadLaunches;
+    const model::Qwen4ExpDesc c0 = model::q4_tp_card(d, 0);
+    const uint32_t cw = tp->prefill_chunk(len);
+    for (uint32_t p = 0; p < len; p += cw) {
+      const uint32_t C = std::min(cw, len - p);
+      want += 2 * (rq::prefill_device_launches(c0, model::Q4Placement::one(c0), 0, p, C, false, false, false) +
+                   rq::tp_packed_launches(c0, p, C));
+    }
+    CHECK_EQ(tp->prefill_launches() - l0, want);
+    CHECK_EQ(tp->pos(), len);
+    a = logits();
+    a_first = pending();
+    const std::vector<uint16_t> h0 = tp->read_H(0);
+    CHECK(h0 == tp->read_H(1));
+    std::printf("tp-prefill: (1) walk: %zu launches for %u ids on both cards; pos %u; both cards' H bitwise\n", want, len,
+                tp->pos());
+    reset();
+    prefill(ids);
+    const bool same = logits() == a && pending() == a_first && tp->read_H(0) == h0 && tp->read_H(1) == h0;
+    std::printf("tp-prefill: (2) two prefills: last logits, first id, H %s\n", same ? "bitwise" : "DIFFER");
+    CHECK(same);
+    tr = tp->read_prefill_routes();
+    // tp's own rows beside one card's file, for a bitwise before / after of a prefill change
+    FILE* f = std::fopen(out.c_str(), "wb");
     CHECK(f && std::fwrite(a.data(), 4, a.size(), f) == a.size() && std::fwrite(&a_first, 4, 1, f) == 1 &&
           std::fwrite(tr.data(), 4, tr.size(), f) == tr.size() && std::fwrite(h0.data(), 2, h0.size(), f) == h0.size());
     std::fclose(f);
-  }
-  if (dump) {
-    std::printf("tp-prefill: tp's last logits, first id, routes and H -> %s.tp\n", rows_path.c_str());
+  };
+  std::vector<float> a;
+  uint32_t a_first = 0;
+  std::vector<uint32_t> tr;
+  if (dump) {   // each length of n in this load (reset between): <rows file>.tp, or <rows file>-<len>.tp for a list
+    for (uint32_t len : lens) {
+      const std::string out = rows_path + (lens.size() > 1 ? "-" + std::to_string(len) : "") + ".tp";
+      walk(len, out, a, a_first, tr);
+      std::printf("tp-prefill: tp's last logits, first id, routes and H at %u ids -> %s\n", len, out.c_str());
+    }
     std::printf("qwen4exp_tp_prefill_test OK\n");
     return 0;
   }
+  walk(n, rows_path + ".tp", a, a_first, tr);
   // (3) against one card's prefill
   std::vector<float> pl(V);
   uint32_t p_first = 0;

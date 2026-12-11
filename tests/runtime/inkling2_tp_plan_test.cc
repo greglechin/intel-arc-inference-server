@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(tp[r].draft.draft_ring_k * 2, solo.draft.draft_ring_k);
     CHECK_EQ(tp[r].draft.draft_tap, solo.draft.draft_tap);
     CHECK(tp[r].tp.tp_landing > 0 && tp[r].tp.tp_part == 8 * size_t(D::hidden) * 4);
-    CHECK(tp[r].prefill_b.tp_landing == 2 * size_t(rows) * D::hidden * 4);
+    CHECK(tp[r].prefill_b.tp_landing == 2 * size_t(rows) * D::hidden * 2);  // two bf16 halves, one a chunk in flight
     CHECK(tp[r].memory().model < solo.memory().model);
     std::printf("card %u: weights %.2f GB (one card %.2f), total at %u positions %.2f GB (one card %.2f)\n", r,
                 tp[r].memory().model / 1e9, solo.memory().model / 1e9, len, tp[r].memory().total() / 1e9,
@@ -178,7 +178,7 @@ int main(int argc, char** argv) {
   const auto tp8 = ink::tp_sizes(d, one, len, true, rows, true, true);
   for (uint32_t r = 0; r < 2; ++r) {
     CHECK_EQ(tp8[r].weights.prompt_experts, size_t(fp4) * D::experts * ink::s4_expert_bytes(ink::Tp{r, 2}));
-    CHECK(tp8[r].prefill.int8_sorted_scales > 0 && tp8[r].prefill_b.int8_sorted_scales > 0);
+    CHECK(tp8[r].prefill.int8_scales >= size_t(rows) * (D::hidden / 64) * sizeof(float));
     CHECK_EQ(tp[r].weights.prompt_experts, 0u);
     std::printf("card %u, l0-int8: the s4 expert copy %.2f GB (%u NVFP4 layers)\n", r,
                 tp8[r].weights.prompt_experts / 1e9, fp4);

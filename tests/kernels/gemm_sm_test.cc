@@ -135,7 +135,7 @@ Bound bind_gemm_sm(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
   b.mod = std::make_unique<l0::Module>(d.ctx, kernels::path(kernels::gemm_sm_variant(M, t)));
   b.k = std::make_unique<l0::Kernel>(*b.mod, kernels::gemm_sm_entry(M, t));   // gemm_sm_wide past 16
   b.k->group_size(kernels::gemm_sm_wg_size(M, t));
-  b.gx = t.N / kernels::gemm_sm_cols(t);
+  b.gx = t.N / kernels::gemm_sm_cols(M, t);
   b.gy = kernels::gemm_sm_grid_y(t);
   b.S = kernels::gemm_sm_out_s(t);
   b.M = M;

@@ -97,14 +97,14 @@
 // slot API on both cards - every single-sequence call above acts on the SELECTED slot, whose own lists (plain, MTP
 // verify and draft) are bound to its state on each card; verify_rows runs ONE row list a card over several slots'
 // rows (runtime::build_tp_rows: the crossings at the step's rows) and draft_rows one row draft list a card a draft
-// index (runtime::build_tp_draft_rows), each row's two winners merged as a step's. A slot's own lists keep the slot
-// build (every row's state written, commit moves gdn_live), so a slot alone runs exactly the one-sequence engine's
-// arithmetic over its own state. With the MTP head the row lists exist at 16 and 32 rows too (a step of 9..16 or
-// 17..32 rows runs the wider list, the rows past its n_active the table's padding; their crossings on their own
-// landing laid out for 32 rows), and every row list keeps a run's delta-net rows pending (gdn_step's DEFERRED row
-// build: the run's state read at its state 0 and its committed rows replayed first, commit records the rows in the
-// slot's Control::gdn_pend): one state read and write a run a step, and no state slot a row. A slot's own lists read
-// a flushed state (its flush list replays the pending rows into state 0 on both cards first).
+// index (runtime::build_tp_draft_rows), each row's two winners merged as a step's. With a proposer a slot's own verify
+// lists and every row list keep the delta-net rows pending, as one card's verify lists do (gdn_step's DEFERRED build:
+// the state read at its state 0 and the committed rows replayed first, commit records the rows in the slot's
+// Control::gdn_pend): one state read and write a sequence a step, and no state slot a row - so a slot alone runs
+// exactly the one-sequence engine's arithmetic over its own state. With the MTP head the row lists exist at 16 and 32
+// rows too (a step of 9..16 or 17..32 rows runs the wider list, the rows past its n_active the table's padding; their
+// crossings on their own landing laid out for 32 rows). A slot's plain list, a snapshot and a prompt pass read a
+// flushed state (its flush list replays the pending rows into state 0 on both cards first).
 //
 // Not here: prompt lookup's own proposer (lookup verifies through the MTP verify lists, so it needs the head loaded),
 // profiling.
@@ -178,6 +178,12 @@ class TpEngine {
   void set_prefill_backend(PrefillBackend backend);
   uint32_t prefill_chunk_cap() const { return pf_cap_; }
   void set_prefill_chunk_cap(uint32_t cap);
+  // The device memory each card's plan leaves free (set before prepare_prefill): prepare_prefill holds linears' prompt
+  // slabs there for the session, layer by layer while they fit - l0-int8 every linear's int8 slabs (no requant a
+  // chunk), l0 the mixer linears' bf16 slabs (no dequant a chunk). Bitwise either way. prefill_resident_bytes: a
+  // card's after prepare_prefill.
+  void set_prefill_resident_budget(const std::array<size_t, model::kTpSize>& bytes) { pf_resident_budget_ = bytes; }
+  size_t prefill_resident_bytes(uint32_t card) const { return pf_resident_bytes_[card]; }
   size_t prefill_launches() const;   // the prefill lists' launches so far, both cards'
   // Whether the crossings ran on the copy engines (the wavefront) or, on a device without a copy-only queue group,
   // in order on the compute lists. Valid after prepare_prefill().
@@ -485,6 +491,7 @@ class TpEngine {
   uint32_t pf_cap_;
   PrefillBackend pf_backend_ = PrefillBackend::L0;
   std::array<size_t, model::kTpSize> pf_bytes_{}, pf_int8_bytes_{};
+  std::array<size_t, model::kTpSize> pf_resident_budget_{}, pf_resident_bytes_{};
   std::unique_ptr<TpPrefill, void (*)(TpPrefill*)> pf_{nullptr, nullptr};
 };
 

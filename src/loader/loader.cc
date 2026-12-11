@@ -951,6 +951,7 @@ CheckpointConfig read_checkpoint_config(const std::string& snap) {
   // a described model the engine cannot run stops here, before a byte is read - and before the
   // quantisation config is parsed.
   model::require_loadable(one);
+  model::check_qwen38_config(one, config);
   const QuantConfig qc = QuantConfig::parse(config);
   // the trained context bounds max_len; whether it fits on the card is the
   // memory plan's question (runtime/memory_plan.h), asked by the CLI once the weights'

@@ -77,6 +77,14 @@
 #ifndef PAIR
 #define PAIR 0
 #endif
+// HEAVY_FIRST (the full layers' causal PAIR forms): the row blocks dispatched last first, so the work-groups with the
+// longest key walks start first and the short ones fill the tail; each block's arithmetic unchanged (bitwise).
+#ifndef HEAVY_FIRST
+#define HEAVY_FIRST 0
+#endif
+#if HEAVY_FIRST && (!PAIR || SLIDING || defined(BATCH_ROWS))
+#error "kol_pf_attn HEAVY_FIRST: the full layers' PAIR forms over one chunk's row blocks"
+#endif
 #if PAIR && (!INK_PREFILL || KT != 64 || RPW != 16)
 #error "kol_pf_attn PAIR: Inkling's default path (INK_PREFILL), KT 64, RPW 16"
 #endif
@@ -301,6 +309,9 @@ __kernel void kol_pf_flash_attn(__global const float* restrict Q, __global const
 #endif
 #ifdef BATCH_ROWS
   const uint r0 = 0u;
+#elif HEAVY_FIRST
+  const uint r0 = (get_num_groups(0) - 1u - get_group_id(0)) * 16u;     // the last row block (longest walk) first
+  if (r0 >= C) return;                                                  // uniform over the work-group
 #else
   const uint r0 = get_group_id(0) * 16u;                                // first of 16 rows
   if (r0 >= C) return;                                                  // uniform over the work-group

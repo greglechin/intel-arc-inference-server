@@ -49,7 +49,7 @@
 //                      lists of 100 launch pairs, 3 warm-up replays each, then 3 rounds of 20 replays with A and B
 //                      interleaved replay by replay; the median round, printed in us per launch pair
 //   --bench-qsa-i4 [deep]  the indexer's timing: score + select, bf16 / _I4H, decode at 4k / 32k / 128k positions and
-//                      the prefill form at 32k / 128k (bench_qsa_i4); deep: both at 128k / 512k / 1M, the key slots
+//                      the prefill form at 32k / 128k (bench_qsa_i4); deep: both at 16k / 32k / 128k / 512k / 1M, the key slots
 //                      sized to the depth, and the int4h score and select timed apart
 //   --bench-hc8        and timing at M = 1..4 (those built), each pair A / B: the down||inject
 //                      GEMV (gemv_bf16 vs the lists' q4_hc_down_i8, that vs its _A); then the int8 pair, the down and
@@ -72,6 +72,8 @@
 //   --bench-hc-dpas [flash-next]  q4m's (or Flash-Next's) HC down at 1 and 8 rows as the lists bind it (the DPAS)
 //                      against its scalar _SC build: timed, the largest difference printed (bench_hc_dpas)
 //   --bench-qsa-tgt    q4m's one-row sparse attention at 64 / 128 slices against the lists' 32 (bench_qsa_tgt)
+//   --bench-qsa-sync   q4m's sparse attention (bf16 at 1..4, 8 and 16 rows, int8 KV at 1) against its per-wave build (_SYNC):
+//                      bitwise and timed (bench_qsa_sync)
 //   --bench-hc-tail [flash-next]  the wide lists' MoE finish with the next combine and norm (_HCT) against finish +
 //                      combine _Y at 5, 8 and 16 rows (--shapes, default q4m): bitwise and timed (hc_tail_test)
 //   --bench-moe [flash-next]  q4m's (or Flash-Next's) one-row MoE block at the other in-work-group K splits built,
@@ -1060,9 +1062,10 @@ void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       report_bool(name + " q4_qsa_select and the deep form n 65536 " + (k ? "coarse ties" : "the device's scores") +
                       ", tails 0 and 3", ok, why);
     }
-    // the deep form at the trained 1M (n 262144) and at its threshold (n 2 x kSelG x 513): random scores, coarse ties,
+    // the deep form at its threshold (n 4 x 513, two slices), at 32k positions (n 8235, eight), from 16 slices (n 2 x
+    // kSelG x 513) and at the trained 1M (n 262144): random scores, coarse ties,
     // and a tie group straddling the 512 / 513 cut; a slice's own cut tied too (ranks 500..530 equal)
-    for (const uint32_t n : {2u * qk::kSelG * (qk::kTopBlocks + 1), 262144u}) {
+    for (const uint32_t n : {4u * (qk::kTopBlocks + 1), 4u * (qk::kTopBlocks + 1) + 1000, 8235u, 2u * qk::kSelG * (qk::kTopBlocks + 1), 262144u}) {
       std::mt19937 rng(507 + n);
       std::vector<std::pair<std::string, std::vector<float>>> deep;
       std::vector<float> r(n), c(n);
@@ -1655,7 +1658,7 @@ int bench_qsa_i4(Dev& d, bool deep) {
     return seconds_since(t0);
   };
   for (bool pf : {false, true})
-    for (uint32_t n : deep ? std::vector<uint32_t>{32768u, 131072u, 262144u}
+    for (uint32_t n : deep ? std::vector<uint32_t>{4096u, 8192u, 32768u, 131072u, 262144u}
                       : pf ? std::vector<uint32_t>{8192u, 32768u} : std::vector<uint32_t>{1024u, 8192u, 32768u}) {
       // deep: 128k / 512k / 1M positions, the key slots sized to the depth
       const uint32_t stride = deep ? n : 32768u;
@@ -1853,7 +1856,7 @@ int bench_hc8(Dev& d) {
     f.gy2 = gy;
     for (uint32_t i = 0; i < NC; ++i)
       f.k2.push_back(bind(*mods.back(), "q4_hc_up_mix",
-                          up.find("_A") != std::string::npos ? qk::kUpMixWg : qk::up_mix_wg(gy),
+                          up.find("_R") != std::string::npos ? qk::kUpMixWg : qk::up_mix_wg(gy),
                           {ctl.m, ob, uw8[i], xnb, xb, ijb}));
     return f;
   };
@@ -1875,6 +1878,20 @@ int bench_hc8(Dev& d) {
     pair("down||inject {10240, 336}", M, fb, fk);
     pair("down||inject {10240, 336}, lead 4 (the activations written)", M, fk, fa);
     Form pk = pair_form(vk, uk, M), pa = pair_form(va, ua, 1);
+    // the pair's outputs (x and the inject values) from the first weight copy, bitwise the lists' pair
+    const auto outputs = [&](Form& f) {
+      d.imm.fill(xb.ptr(), 0u, size_t(4) * D * 2);
+      d.imm.fill(ijb.ptr(), 0u, 64);
+      l0::CmdList l = l0::CmdList::regular(d.ctx);
+      l.launch(f.k[0], f.gx, f.gy, 1);
+      l.launch(f.k2[0], f.gx2, f.gy2, 1);
+      l.close();
+      replay(l);
+      std::vector<uint8_t> o = d.read<uint8_t>(xb, size_t(M) * D * 2), j = d.read<uint8_t>(ijb, size_t(M) * 16);
+      o.insert(o.end(), j.begin(), j.end());
+      return o;
+    };
+    std::printf("bench-hc8: M %u: lead 4's pair %s the lists'\n", M, outputs(pk) == outputs(pa) ? "bitwise" : "DIFFERS from");
     pair("down||inject + up-mix _I (the pair), lead 4", M, pk, pa);
   }
   return 0;
@@ -2754,6 +2771,143 @@ int bench_qsa_tgt(Dev& d) {
   return failures ? 1 : 0;
 }
 
+// --bench-qsa-sync: q4m's sparse attention (q4_qsa_attn + q4_qsa_reduce) as the lists bind it - every wave's reads at
+// once, then the dots, the waves' softmax and the values, two barriers a slice - against its per-wave build (_SYNC, two
+// barriers a wave), bf16 at 1..4, 8 and 16 rows, int8 KV at 1 row: the slices' partials and the output bitwise over random lists of 17..2052 positions
+// out of 8192, then 20 launch pairs a list (20 layers' caches in turn), 3 warm-up replays, 3 rounds of 5 replays
+// interleaved A / B, the median round in us a launch pair.
+int bench_qsa_sync(Dev& d) {
+  const qk::Q4Shapes& sh = qk::kQwen4Moe;
+  const uint32_t L = 20, NR = 5, ROUNDS = 3, QHN = sh.q_heads, KVHN = sh.kv_heads, HDN = sh.head_dim, P = 8192;
+  const uint32_t kvn = KVHN * HDN, qn = QHN * HDN;
+  std::mt19937 rng(1301);
+  const auto list_of = [&](uint32_t c) {   // c distinct positions of [0, P), ascending
+    std::vector<uint32_t> all(P);
+    for (uint32_t i = 0; i < P; ++i) all[i] = i;
+    std::shuffle(all.begin(), all.end(), rng);
+    std::vector<uint32_t> row(qk::kListRow, 0);
+    std::sort(all.begin(), all.begin() + c);
+    std::copy(all.begin(), all.begin() + c, row.begin());
+    row[qk::kCountWord] = c;
+    return row;
+  };
+  for (const bool kv8 : {false, true}) {
+    std::vector<l0::Mem> ks, vs, kss, vss;
+    for (uint32_t l = 0; l < L; ++l) {
+      if (kv8) {
+        std::vector<uint8_t> k(size_t(P) * kvn), v(size_t(P) * kvn);
+        for (uint8_t& e : k) e = uint8_t(rng());
+        for (uint8_t& e : v) e = uint8_t(rng());
+        std::uniform_real_distribution<float> sd(0.002f, 0.02f);
+        std::vector<uint16_t> ksc(size_t(P) * KVHN), vsc(size_t(P) * KVHN);
+        for (uint16_t& e : ksc) e = common::f32_to_f16(sd(rng));
+        for (uint16_t& e : vsc) e = common::f32_to_f16(sd(rng));
+        ks.push_back(d.upload(k));
+        vs.push_back(d.upload(v));
+        kss.push_back(d.upload(ksc));
+        vss.push_back(d.upload(vsc));
+      } else {
+        const Caches c(P, 1300 + 2 * l, kvn);
+        ks.push_back(d.upload(c.k));
+        vs.push_back(d.upload(c.v));
+      }
+    }
+    for (const uint32_t M : {1u, 2u, 3u, 4u, 8u, 16u}) {
+      if (kv8 && M > 1) continue;   // the int8 cache's several rows bind the per-wave form
+      const std::string a = kv8 ? qk::kv8_variant(qk::qsa_attn_variant(M, sh)) : qk::qsa_attn_variant(M, sh);
+      const std::string b = a + "_SYNC";
+      if (!built(a) || !built(b)) {
+        std::printf("bench-qsa-sync: %s or %s not built\n", a.c_str(), b.c_str());
+        ++failures;
+        continue;
+      }
+      l0::Module ma(d.ctx, kernels::path(a)), mb(d.ctx, kernels::path(b));
+      const std::vector<float> q = random_f32(size_t(M) * qn, -2.f, 2.f, 1310 + M), gate = random_f32(size_t(M) * qn, -4.f, 4.f, 1311 + M);
+      l0::Mem qb = d.upload(q), gb = d.upload(gate);
+      Ctl ctl(d.ctx);
+      ctl.at(P, M);
+      const size_t part_n = size_t(QHN) * qk::kAttnTgt * M * qk::kAttnPart;
+      const auto bind_arm = [&](l0::Module& m, uint32_t l, const l0::Mem& lb, const l0::Mem& part) {
+        return kv8 ? bind(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb, part, kss[l], vss[l]})
+                   : bind(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb, part});
+      };
+      // the bytes: rows of 2052, 17, 512, 1000, 80, 2051, 1, 1500 positions in turn (M of them)
+      {
+        const uint32_t counts[8] = {2052, 17, 512, 1000, 80, 2051, 1, 1500};
+        std::vector<uint32_t> lists;
+        for (uint32_t r = 0; r < M; ++r) {
+          const std::vector<uint32_t> row = list_of(M == 1 ? 1000 : counts[r % 8]);
+          lists.insert(lists.end(), row.begin(), row.end());
+        }
+        for (const uint32_t c1 : {17u, 2052u}) {
+          if (M == 1) {
+            const std::vector<uint32_t> row = list_of(c1);
+            std::copy(row.begin(), row.end(), lists.begin());
+          }
+          const l0::Mem lb = d.upload(lists);
+          std::vector<float> pa, pb;
+          std::vector<uint16_t> oa, ob;
+          for (int arm = 0; arm < 2; ++arm) {
+            l0::Module& m = arm ? mb : ma;
+            l0::Mem part = d.zeros(part_n * 4), out = d.zeros(size_t(M) * qn * 2);
+            l0::Kernel k = bind_arm(m, 3, lb, part);
+            d.run(k, KVHN, qk::kAttnTgt, M);
+            l0::Kernel kr = bind(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part, gb, lb, out});
+            d.run(kr, QHN, M, 1);
+            (arm ? pb : pa) = d.read<float>(part, part_n);
+            (arm ? ob : oa) = d.read<uint16_t>(out, size_t(M) * qn);
+          }
+          const bool same = std::memcmp(pa.data(), pb.data(), pa.size() * 4) == 0 && oa == ob;
+          std::printf("bench-qsa-sync: %-34s M %u%s partials and output %s the per-wave build's\n", a.c_str(), M,
+                      M == 1 ? (c1 == 17 ? " (17 positions)" : " (2052 positions)") : " (17..2052 positions)",
+                      same ? "bitwise" : "DIFFER from");
+          if (!same) ++failures;
+          if (M > 1) break;
+        }
+      }
+      // the timing: every row at the deepest list
+      std::vector<uint32_t> lists;
+      for (uint32_t r = 0; r < M; ++r) {
+        const std::vector<uint32_t> row = list_of(2052);
+        lists.insert(lists.end(), row.begin(), row.end());
+      }
+      l0::Mem lb = d.upload(lists), out = d.zeros(size_t(M) * qn * 2);
+      std::vector<l0::Mem> parts;
+      std::vector<l0::Kernel> keep;
+      l0::CmdList ca = l0::CmdList::regular(d.ctx), cb = l0::CmdList::regular(d.ctx);
+      for (int arm = 0; arm < 2; ++arm) {
+        l0::Module& m = arm ? mb : ma;
+        l0::CmdList& cl = arm ? cb : ca;
+        parts.push_back(d.zeros(part_n * 4));
+        for (uint32_t l = 0; l < L; ++l) {
+          keep.push_back(bind_arm(m, l, lb, parts.back()));
+          cl.launch(keep.back(), KVHN, qk::kAttnTgt, M);
+          keep.push_back(bind(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, parts.back(), gb, lb, out}));
+          cl.launch(keep.back(), QHN, M, 1);
+        }
+        cl.close();
+      }
+      const auto replay = [&](l0::CmdList& cl) {
+        const auto t0 = std::chrono::steady_clock::now();
+        d.q.execute(cl, &d.f);
+        d.f.wait();
+        return seconds_since(t0);
+      };
+      for (int w = 0; w < 3; ++w) replay(ca), replay(cb);
+      std::vector<double> ta, tb;
+      for (uint32_t r = 0; r < ROUNDS; ++r) {
+        double sa = 0, sb = 0;
+        for (uint32_t i = 0; i < NR; ++i) sa += replay(ca), sb += replay(cb);
+        ta.push_back(sa / (NR * L) * 1e6);
+        tb.push_back(sb / (NR * L) * 1e6);
+      }
+      std::printf("bench-qsa-sync: %-34s M %u, 2052 positions a row: per-wave %6.2f us, three phases %6.2f us a pair (%.2fx)\n",
+                  a.c_str(), M, median(tb), median(ta), median(tb) / median(ta));
+    }
+  }
+  return failures ? 1 : 0;
+}
+
 int ple_rate(double gb) {
   const model::Qwen4ExpDesc& md = model::qwen4exp();
   const uint32_t REPLAYS = 10000;
@@ -2926,7 +3080,7 @@ int hc_tail_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool bench = false, rate = false, bench8 = false, bench_hd = false, bench_hr = false, bench_gr = false, bench_gc = false, bench_bx = false, bench_i4 = false, bench_hn = false, bench_moe_ = false, bench_tgt = false, deep_i4 = false, bench_ht = false;
+  bool bench = false, rate = false, bench8 = false, bench_hd = false, bench_hr = false, bench_gr = false, bench_gc = false, bench_bx = false, bench_i4 = false, bench_hn = false, bench_moe_ = false, bench_tgt = false, bench_sync = false, deep_i4 = false, bench_ht = false;
   const qk::Q4Shapes* set = nullptr;   // --shapes q4d | q4m: that shape set's family kernels alone
   double gb = 16.0;
   for (int i = 1; i < argc; ++i) {
@@ -2956,6 +3110,8 @@ int main(int argc, char** argv) {
       if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
     } else if (a == "--bench-qsa-tgt") {
       bench_tgt = true;
+    } else if (a == "--bench-qsa-sync") {
+      bench_sync = true;
     } else if (a == "--bench-hc-tail") {
       bench_ht = true;
       if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
@@ -2974,7 +3130,7 @@ int main(int argc, char** argv) {
       rate = true;
       if (i + 1 < argc && argv[i + 1][0] != '-') gb = std::atof(argv[++i]);
     } else {
-      std::fprintf(stderr, "usage: qwen4exp_kernels_test [--bench-attn | --bench-hc8 | --bench-qsa-i4 | --bench-hc-norm | --bench-hc-rows | --bench-gdn-runs | --bench-gdn-cols | --bench-bf16-xreg | --bench-hc-dpas | --bench-moe | --bench-qsa-tgt | --bench-hc-tail [flash-next] | "
+      std::fprintf(stderr, "usage: qwen4exp_kernels_test [--bench-attn | --bench-hc8 | --bench-qsa-i4 | --bench-hc-norm | --bench-hc-rows | --bench-gdn-runs | --bench-gdn-cols | --bench-bf16-xreg | --bench-hc-dpas | --bench-moe | --bench-qsa-tgt | --bench-qsa-sync | --bench-hc-tail [flash-next] | "
                            "--ple-rate [GB] | --shapes q4d|q4m]\n");
       return 2;
     }
@@ -3001,6 +3157,7 @@ int main(int argc, char** argv) {
   if (bench_hd) return bench_hc_dpas(d, set ? *set : qk::kQwen4Moe);
   if (bench_moe_) return bench_moe(d, set ? *set : qk::kQwen4Moe);
   if (bench_tgt) return bench_qsa_tgt(d);
+  if (bench_sync) return bench_qsa_sync(d);
   if (bench_ht) return hc_tail_test(d, set ? *set : qk::kQwen4Moe, true);
   std::printf("qwen4exp_kernels_test on %s\n", d.ctx.name().c_str());
   if (set) {   // the set's family kernels: HC, PLE, the indexer (when not Flash-Next's), the route and MoE, the sigmoid gated

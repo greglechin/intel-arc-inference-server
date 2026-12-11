@@ -96,8 +96,9 @@ size_t host_ple_bytes(const model::Qwen4ExpDesc& d, loader::Q4PleScale s);
 
 // --- the decode list ----------------------------------------------------------------------------
 inline constexpr uint32_t kM = 1;   // decode builds M = 1 (verify adds M = 2..4)
-// The QSA selection row (kernels::qwen4exp: kListMax / kListRow / kCountWord), the route row, the slices.
-inline constexpr uint32_t kListMax = 2052, kListRow = 2064, kCountWord = 2052;
+// The QSA selection row (kernels::qwen4exp: kListMax / kListRow / kCountWord; a row's blocks alone, kListPacked: the
+// tp prompt pass's crossing of it), the route row, the slices.
+inline constexpr uint32_t kListMax = 2052, kListRow = 2064, kCountWord = 2052, kListPacked = 512;
 inline constexpr uint32_t kRouteWords = 32, kAttnTgt = 32, kAttnPart = 258, kPleConsts = 35;
 // One device's decode scratch, sized for kM rows and the whole descriptor (every device holds the whole set:
 // the lists are per device and scratch is per list; the per-layer rows - routes, selections, diagnostics - are
@@ -244,6 +245,16 @@ inline constexpr size_t kGdnChunkLaunches = 10;
 // MoE-model prefill phase 2: conv + l2norm in one launch (pf_gdn_front) - 9; the intra-chunk stages in one
 // (pf_gdn_intra) - 6.
 size_t gdn_chunk_q4_launches();
+// The prompt pass's GDN walk (qwen4exp_prefill.cc gdn_rows) calls gdn_chunk_q4 on at most this many rows at a time, each
+// call its rows' qkv||z, a||b and y at its position, the scratch reused (bitwise in any call size). By the card's v heads, the six launches against one call at C 2048 / 4096 / 8192
+// (qwen4exp_pf_gdn_bundle_test --slices): 48 (Flash-Next, one card) 256 rows, x0.941 / 0.959 / 0.980; 32 (Qwen4-35B-A3B,
+// one card) 512, x0.935 / 0.950 / 0.969; 16 (Qwen4-35B-A3B, a tp card) 1024, x0.956 / 0.953 / 0.957. 24 (Flash-Next, a
+// tp card): one call - 1024-row calls won the chain (x0.949 / 0.964 / 0.988) but lost the whole pass in two A / B pairs
+// (b70-decode --bench, l0-int8 int8 KV, 4096 ids 716.1 -> 722.3 and 712.1 -> 714.1 ms, 32768 ids 4,395.3 -> 4,429.4
+// and 4,394.9 -> 4,420.7 ms).
+uint32_t gdn_call_rows(uint32_t v_heads);
+// gdn_rows' launches over C rows: gdn_chunk_q4_launches() a call
+size_t gdn_rows_launches(uint32_t v_heads, uint32_t C);
 inline constexpr uint32_t kGdnChunk = 64;   // the WY sub-chunk (PrefillScratchDims::kGdnChunk)
 struct GdnScratchSizes {
   size_t xb = 0, seed = 0, g = 0, beta = 0, A = 0, A2 = 0, w = 0, u = 0, o = 0;
@@ -380,14 +391,15 @@ inline bool pf_fold_moe(const model::Qwen4ExpDesc& d, uint32_t l, uint32_t end) 
   return !d.dense() && l + 1 < end && l + 1 != d.ple_layer;
 }
 // The MoE block's gate||up reads its rows from x through row_tok (pf_moe_q4gemm _AIX), no gather: both prompt passes at
-// hidden 2048 (Qwen4-35B-A3B) and Flash-Next's 2560, from kQ4AixMinRows rows; a tensor-parallel card's halves are not
-// built.
+// hidden 2048 (Qwen4-35B-A3B) and Flash-Next's 2560, from kQ4AixMinRows rows; `d` one card's descriptor, or a
+// tensor-parallel card's (model::q4_tp_card) - Qwen4-35B-A3B's half (inter 256)
+// (qwen4exp_pf_glue_test --tp-aix, card 0, gather + _SHX against _AIX: 2048 rows 712 -> 576 us, 4096 1337 -> 1004, 8192
+// 2612 -> 1823). Flash-Next's half (inter 320, 640 columns) keeps the gather: its _AIX lost at 2048 and 4096 rows -
+// 128 columns a work-group (each row staged five times an item) 1527 -> 2070 us and 2714 -> 3641, all 640 columns
+// (WGN 20) 1529 -> 1682 and 2722 -> 2849 (8192 rows 5021 -> 4662, a chunk its walk does not take).
+// Under the int8 pass (pf_moe_i8: kernels::qwen4exp::pf_moe_i8_built's widths) the experts run on the int8 DPAS instead
+// and the _AIX gate||up does not.
 bool pf_moe_aix(const model::Qwen4ExpDesc& d, uint32_t C);
-// A tp card's int8 pass keeps the W4A8 gate||up (pf_moe_w4a8.cl) on chunks of up to kPfC rows: there the bf16 expert
-// GEMMs, faster alone (qwen4exp_pf_glue_test --q4m-w4a8, a tp card at 2048 rows 909 -> 682 us), lost in the walk
-// (Qwen4-35B-A3B tp, a 4096-id prompt in 2048-row chunks, two A/B pairs: 9928 -> 9752 and 10165 -> 9467 t/s), while
-// its 4096-row chunks won (32768 ids 12130 -> 12562 t/s). Two launches a MoE layer beside prefill_device_launches'.
-bool tp_pf_moe_w4a8(const model::Qwen4ExpDesc& card, uint32_t C);
 size_t prefill_chunk_launches(const model::Qwen4ExpDesc& d, const model::Q4Placement& p, uint32_t pos, uint32_t C,
                               bool injected = false, bool mtp = false, bool fold_moe = true);
 inline constexpr size_t kPrefillHeadLaunches = 6;
@@ -900,15 +912,18 @@ size_t tp_prefill_bytes(const model::Qwen4ExpDesc& one, uint32_t rows = kPfC);
 // a tp card's prefill allocations beside its scratch (qwen4exp_tp_prefill.cc's Q4TpPrefillState::Dev), one of
 // each name - in device memory both chunks' fold slots, the down GEMM's fp32 rows, the pair's second chunk's residual
 // rows, inject weights and selection rows (tp_prefill_bytes), and on the head's card its pass's R rows and own rows at
-// one card's widths (tp_plan's MTP prefill terms); in host memory (outside the plan) the chunks' Controls, row Controls
-// and the head's. Every one is written for a chunk before it is read.
+// one card's widths (tp_plan's MTP prefill terms); in host memory (outside the plan) the chunks' Controls, row Controls,
+// PLE Controls and the head's. Every one is written for a chunk before it is read.
 struct TpPfDevSizes {
   [[=gs::scratch]] size_t fold = 0;
   [[=gs::scratch]] size_t yf = 0;
   [[=gs::scratch]] size_t H1 = 0;
   [[=gs::scratch]] size_t inj1 = 0;
   [[=gs::scratch]] size_t lists1 = 0;
+  [[=gs::scratch]] size_t packed = 0;
   [[=gs::scratch]] size_t x1 = 0;
+  [[=gs::scratch]] size_t route_rows = 0;
+  [[=gs::scratch]] size_t ple_ring = 0;
   [[=gs::scratch]] size_t mtp_R = 0;
   [[=gs::scratch]] size_t mtp_part = 0;
   [[=gs::scratch]] size_t mtp_q16 = 0;
@@ -916,24 +931,42 @@ struct TpPfDevSizes {
 struct TpPfHostSizes {
   [[=gs::scratch]] size_t ctl = 0;
   [[=gs::scratch]] size_t rctl = 0;
+  [[=gs::scratch]] size_t pctl = 0;
   [[=gs::scratch]] size_t hctl = 0;
 };
 static_assert(gs::sizes_problem<TpPfDevSizes, SnapTensor>().empty(), gs::sizes_problem<TpPfDevSizes, SnapTensor>());
 static_assert(gs::sizes_problem<TpPfHostSizes, SnapTensor>().empty(), gs::sizes_problem<TpPfHostSizes, SnapTensor>());
 // `head`: the card that holds the MTP head.
 TpPfDevSizes tp_pf_dev_sizes(const model::Qwen4ExpDesc& one, uint32_t rows, bool head);
-// The indexer split by rows (qwen4exp_prefill.h, Q4TpPrefill::rctl): on a chunk from kTpSplitFrom positions on with
-// sparse rows and at least kTpSplitMin rows, card 0 scores and selects rows [0, tp_rows_cut(C)), card 1 the rest, and
-// each copies its selection rows to the peer - the same kernels on fewer rows, so the lists are bitwise the replicated
-// walk's. A row's selection costs with its depth, the crossing of the selection rows (on the copy engine behind the
-// host experts' copies) about the same at every depth: measured on tp (4096-row chunks), every chunk split against
-// none, 8k 4,053 against 3,813 t/s unsplit, 32k 5,012 against 4,932, 64k 4,818 against 4,884 - even near 33k
-// positions (a 32k pass: +185 ms of selection a card, ~380 ms of waits gone).
+// The indexer split by rows (qwen4exp_prefill.h, Q4TpPrefill::rctl): on a chunk with sparse rows and at least
+// kTpSplitMin rows, card 0 scores and selects rows [0, tp_rows_cut(C)), card 1 the rest, and each sends its selection
+// rows to the peer as their blocks alone (q4_qsa_pack / q4_qsa_unpack: 2 KB a row of the list's 8 KB; with no copy
+// engine the whole rows) - the same kernels on fewer rows, so the lists are bitwise the replicated walk's. On a chunk
+// from kTpSplitFrom positions on, or past kPfCWide rows (Qwen4-35B-A3B, 32768 ids in 8192-row chunks: the score and
+// select 135 ms a card whole, 61 ms split - the whole 8 KB rows crossing put 80 ms of waits back; b70-decode --parallel
+// tp ms, l0 2,416.1 -> 2,352.2, l0-int8 2,297.1 -> 2,254.1, Qwen3.8-Flash-Next l0-int8 int8 KV 4,470.7 -> 4,443.7).
+// Narrower chunks keep it from kTpSplitFrom: at 4096 ids (2048-row chunks) Qwen4-35B-A3B is level (332.3 -> 332.6 ms)
+// and Qwen3.8-Flash-Next, whose host experts' copies share the copy engine, loses (721.7 -> 732.0, 723.5 -> 728.8).
 inline constexpr uint32_t kTpSplitMin = 64, kTpSplitFrom = 32768;
 inline bool tp_split_rows(uint32_t pos, uint32_t C) {
-  return pos >= kTpSplitFrom && C >= kTpSplitMin && pf_dense_rows(pos, C) < C;
+  return C >= kTpSplitMin && pf_dense_rows(pos, C) < C && (pos >= kTpSplitFrom || C > kPfCWide);
 }
-inline uint32_t tp_rows_cut(uint32_t C) { return C / 2; }
+// a tp card's q4_qsa_pack and q4_qsa_unpack each QSA layer of a split chunk (the crossing on the copy engine)
+inline size_t tp_packed_launches(const model::Qwen4ExpDesc& d, uint32_t pos, uint32_t C) {
+  size_t n = 0;
+  for (uint32_t l = 0; tp_split_rows(pos, C) && l < d.layers; ++l) n += d.is_qsa(l) ? 2 : 0;
+  return n;
+}
+// The most rows a card selects of a chunk of at most `rows` (tp_rows_cut's either side): the packed rows' pitch a chunk
+inline uint32_t tp_packed_rows(uint32_t rows) { return rows / 2 + 128; }
+// Past 1024 rows the cut is the multiple of 256 nearest C / 2 (the gated residuals' row split, tp_rsplit_rows: card
+// 0's up-mix GEMM pads its M to whole 256-row tiles, so its rows must fill them; card 1's padding lands past C)
+inline uint32_t tp_rows_cut(uint32_t C) { return C < 1024 ? C / 2 : (C + 256) / 512 * 256; }
+// The PLE block under the row split (Q4TpPrefill::pctl): card 0 over its rows, card 1 over its rows and the
+// kTpPleHalo before them - its first rows' conv reads the gated rows 3, 6 and 9 back, whose gather reads the ids 1 and 2
+// back; the rows' H from card 0
+inline constexpr uint32_t kTpPleHalo = 11;
+inline uint32_t tp_ple_first(uint32_t C) { return tp_rows_cut(C) - kTpPleHalo; }
 // A card's plan under `p.tp` (one DevicePlan per card): plan() over model::q4_tp_card(one, rank) at one card's
 // placement - its halves of every layer, its halves of the KV (1 kv head) and of the GDN state (24 heads), the indexer
 // keys and the PLE state whole, the decode (and prefill) scratch at the card's shapes - the embedding in host RAM, the final mixer and lm_head's vocabulary half on both, and with `mtp` the verify rows and GDN pending
@@ -1010,7 +1043,9 @@ size_t pf_lend_bytes(const model::Qwen4ExpDesc& c, uint32_t max_len, uint32_t ro
                      size_t ring);
 // tp's long scratch: 8192 rows (a host-expert copy serves 4 x 8192 ids; the 16384-row walk's growth was not worth its
 // moved experts), taken when host memory holds the experts it moves off the cards, else kPfCWide. Measured on our
-// export (b70-decode, l0, against the 4096-row scratch): tp 32k 4,882 -> 5,247 t/s, 64k 4,932 -> 5,242.
+// export (b70-decode, l0, against the 4096-row scratch): tp 32k 4,882 -> 5,247 t/s, 64k 4,932 -> 5,242; Qwen4-35B-A3B
+// (every expert resident either way, max_len 65536) tp 32k 2,743.7 -> 2,414.8 ms. One card's 32k gains nothing from
+// it (Qwen4-35B-A3B --prefill-chunk 8192: 3,613.4 -> 3,601.7 ms), so one card keeps kPfCWide.
 inline constexpr uint32_t kPfCLong = 8192;
 // up to this context: at max_len 131072 the 8192-row scratch takes 5.50 GB a tp card from the experts (the score grid
 // grows with max_len; 5.10 at 65536), f 0.691 -> 0.576 at prefill, and tp 32k / 128k measured 5,062 -> 4,911 / 4,802

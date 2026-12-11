@@ -285,8 +285,11 @@ def prompt_work(name, n, chunk, tp, int8):
 
     def gdn(g, layers):   # a fused chunked delta rule (64-row sub-chunks): QK^T, A, the output's two terms and the state update
         gk, gv, dh = m["gk"] // t, m["gv"] // t, m["dh"]
-        add(g, n * layers * gv * (2 * 64 * dh * 3 + 6 * dh * dh), "bf16",
-            n * layers * ((2 * gk + gv) * dh * 2 + gv * dh * 2 * 2 + 2 * gv * 4))
+        # bytes a row and layer through its stages, each writing what the next reads back (K = a q or k row, V = a v,
+        # z or o row, bf16): front q k v in, conv'd out (4K + 2V); intra k v in, w / u / A2 out (K + 4V); scan q k and
+        # w / u / A2 in, o out (2K + 4V); gated head z and o in, y out (3V); the gates (a, b) f32
+        K, V = gk * dh * 2, gv * dh * 2
+        add(g, n * layers * gv * (2 * 64 * dh * 3 + 6 * dh * dh), "bf16", n * layers * (7 * K + 13 * V + 2 * gv * 4))
 
     def attention(g, layers, cap, kv_bytes, int8_scores):   # QK^T and PV over each row's positions, K and V once a chunk
         q, kv, hd = m["q"] // t, max(1, m["kv"] // t), m["hd"]
@@ -447,6 +450,9 @@ def prompt_blocks(path):
             b["cards"].append(each)
             continue
         i += 1
+    for ids, _, _, ch in pps:   # a profile block comes before its pass's pp line, which names the chunk rows it walked
+        if ids in out:
+            out[ids]["chunk"] = ch
     for each, (ids, wall, nl, ch) in zip(traces[len(traces) - len(pps):], pps):   # a warm-up's trace has no pp line
         out[ids] = dict(ids=ids, wall=wall, launches=nl, chunk=ch, cards=[each])
     return [out[k] for k in sorted(out)]

@@ -141,8 +141,9 @@ inline void tile_dot_nr(const __global uint* restrict tile, const __global ushor
     #pragma unroll
     for (uint j = 0; j < 8; ++j) {
       float f[8];
+      const uint u = wv[j] ^ 0x88888888u;   // q4_moe.cl's dot8 decode: signext4(q ^ 8) == q - 8
       #pragma unroll
-      for (uint k = 0; k < 8; ++k) f[k] = (float)((int)((wv[j] >> (4 * k)) & 0xFu) - 8);
+      for (uint k = 0; k < 8; ++k) f[k] = (float)(((int)(u << (28 - 4 * k))) >> 28);
       // dot8's a += f x x as one fma: f is an integer of -8..7 and x a bf16 (8 significant bits), so the product is
       // exact in fp32 and fma(f, x, a) rounds the same sum as dot8's product then add - bitwise, at half the
       // instructions
@@ -316,7 +317,11 @@ inline void tile_dot_dpas(const __global uint* restrict tile, const __global ush
                           uint n, uint g0, uint g1, uint lane, __local const uint* restrict lut,
                           __private float* acc) {
   float8 c0 = (float8)(0.f), c1 = (float8)(0.f);
-#if M <= 5 || (M > 8 && !PL_ROWS)
+// PL_HOLD 1: 6..8 rows take the hold-all form too (every row's A held over the k-group; bitwise the per-step form)
+#ifndef PL_HOLD
+#define PL_HOLD 0
+#endif
+#if M <= 5 || (M > 8 && !PL_ROWS) || PL_HOLD
   for (uint g = g0; g < g1; ++g, tile += TILE_U32) {
     uint wv[8];
     load_tile8(tile, lane, wv);

@@ -49,16 +49,24 @@ const PfSmallTile* pf_q4_tile(uint32_t M, bool silu);
 // them inside). Rows [M, pad(M, 8 NA)) are computed and never read - the caller's buffers hold
 // them. With SiLU and NB1, adjacent gate/up sub-groups exchange gate bf16 through SLM in one
 // launch (A8, S2/S4, layout 0), then up writes the same final bf16 x as the paired epilogue.
-// Throws on N % t.cols(), K % 64 and the 2D block-IO rules.
+// N % t.cols(), K % 64 and the 2D block-IO rules are its contract: callers pass shapes from the model's descriptor
+// and buffers from the scratch planner, so a violation is a bug, not an input.
 void gemm_q4(Context& cx, KernelCache& kc, const PfSmallTile& t, uint32_t layout, bool silu, uint32_t M,
              uint32_t K, uint32_t N, const uint16_t* A, uint32_t lda, const void* qw, const void* scales,
-             void* C, uint32_t ldc);
+             void* C, uint32_t ldc)
+  pre(M > 0 && N > 0)
+  pre(layout == 0 || layout == 1)
+  pre(layout == 1 || scales != nullptr)   // a layout-0 weight carries its scales
+  pre(K % 64 == 0)
+  pre(N % t.cols() == 0)
+  pre(lda >= K && ldc >= (silu ? N / 2 : N))
+  pre((lda * 2) % 16 == 0 && (size_t(ldc) * (silu ? 2 : 4)) % 16 == 0 && (N * 4) % 16 == 0);   // 16-byte pitches
 
 // Launch pf_gemm (src/kernels/prefill/pf_gemm.cl) on cx's list for the LOGICAL problem `b`.
 // M is padded to 256 here; so is N when transB (the untransposed shapes, a 1024-column slab
 // and P·V's N = 256, are already multiples). The padded rows and columns are computed and
 // never read -- the CALLER guarantees they lie inside its buffers.
-// Throws on any 2D block-IO rule the kernel header states: K % 32, 64-byte bases (per batch),
+// Its contract is every 2D block-IO rule the kernel header states: K % 32, 64-byte bases (per batch),
 // 16-byte pitches, leading dimensions that cover the matrix. An untransposed L = 1 problem whose
 // M has a pf_small_tile runs pf_gemm_small instead, over pad(M, 8 NA) rows only.
 // `raster` (untransposed only): pf_gemm_T0_R, the work-groups numbered N-fastest -
@@ -66,7 +74,13 @@ void gemm_q4(Context& cx, KernelCache& kc, const PfSmallTile& t, uint32_t layout
 // `bf16_c`: C holds bf16 (rne of each fp32 sum; `ldc` in bf16 elements) - pf_gemm_T0_B16, an untransposed
 // L = 1 problem of more than kPfSmallMaxRows rows only (Qwen3.8's qkv||z, linear_l0's `bf16_out`).
 void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
-             const uint16_t* B, float* C, bool transB, bool raster = false, bool bf16_c = false);
+             const uint16_t* B, float* C, bool transB, bool raster = false, bool bf16_c = false)
+  pre(b.M > 0 && b.N > 0 && b.L > 0)
+  pre(!bf16_c || (!transB && b.L == 1 && b.M > kPfSmallMaxRows))
+  pre(!(raster && transB))   // the N-fastest order is built untransposed only
+  pre(b.K >= 32 && b.K % 32 == 0)
+  pre(b.lda >= b.K)
+  pre((b.lda * 2) % 16 == 0 && (b.ldb * 2) % 16 == 0 && (b.ldc * (bf16_c ? 2 : 4)) % 16 == 0);   // 16-byte pitches
 
 // Parity program S2(a): the same GEMM with `pf_silu_mul`'s chain fused into the
 // epilogue. `b` describes ONE 1024-column slab of gate||up (L = 1, B is [K][N]),
@@ -76,7 +90,16 @@ void gemm_l0(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A
 // base must be a multiple of 32 or the gate/up parity the kernel assumes flips;
 // `linear_l0_silu` is the only caller and walks 1024-column slabs. `raster` as gemm_l0's.
 void gemm_l0_silu(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16_t* A,
-                  const uint16_t* B, uint16_t* X, uint32_t ldx, bool raster = false);
+                  const uint16_t* B, uint16_t* X, uint32_t ldx, bool raster = false)
+  pre(b.M > 0 && b.N > 0)
+  pre(b.L == 1)   // one gate||up slab
+  pre(b.K >= 32 && b.K % 32 == 0)
+  pre(b.N % kPfGemmTile == 0)
+  pre(b.lda >= b.K && b.ldb >= b.N)
+  // Two columns of C collapse into one of x, so the slab covers N/2 x columns
+  // and the row pitch must reach past them; the caller passes the WHOLE row.
+  pre(ldx >= b.N / 2)
+  pre((b.lda * 2) % 16 == 0 && (b.ldb * 2) % 16 == 0 && (size_t(ldx) * 2) % 16 == 0);   // 16-byte pitches
 
 // a bf16 GEMV weight in gemv_bf16's tiled layout, N rows of K (a MoE router, the
 // GDN a||b), as a dense GEMM. route_slab launches pf_route_slab: the weight re-laid into `slab`, bf16 [K][P],
@@ -85,7 +108,8 @@ void gemm_l0_silu(Context& cx, KernelCache& kc, const GemmBatch& b, const uint16
 // Engine::prepare_prefill makes every one before the first chunk). tiled_gemm runs C rows of A [C][K] against a
 // slab into out fp32 [rows][P] at pitch P - rows pad256(C), or the short-chunk tile's: the caller's buffers hold
 // them; rows >= C and columns >= N are computed and never read.
-void route_slab(Context& cx, KernelCache& kc, const void* w, uint32_t N, uint32_t K, uint16_t* slab);
+void route_slab(Context& cx, KernelCache& kc, const void* w, uint32_t N, uint32_t K, uint16_t* slab)
+  pre(K % 8 == 0);   // whole 8-k groups
 const uint16_t* tiled_slab(Context& cx, KernelCache& kc, PrefillScratch& s, const void* w, uint32_t N, uint32_t K);
 void tiled_gemm(Context& cx, KernelCache& kc, const uint16_t* slab, uint32_t N, uint32_t K, const uint16_t* A,
                 uint32_t C, float* out);

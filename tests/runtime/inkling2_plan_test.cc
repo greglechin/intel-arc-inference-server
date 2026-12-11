@@ -33,10 +33,10 @@ int main(int argc, char** argv) {
       std::printf("one card, drafter %s, %s cache: %u positions\n", draft ? "on" : "off", kv8 ? "int8" : "bf16", len);
     }
   }
-  CHECK_EQ(got[1][0], 243456u);
-  CHECK_EQ(got[1][1], 428544u);
-  CHECK_EQ(got[0][0], 303872u);
-  CHECK_EQ(got[0][1], 598528u);
+  CHECK_EQ(got[1][0], 238592u);
+  CHECK_EQ(got[1][1], 419584u);
+  CHECK_EQ(got[0][0], 298752u);
+  CHECK_EQ(got[0][1], 588288u);
   std::printf("b70-decode --plan (no prompt pass): %u bf16, %u int8\n",
               ink::max_len_that_fits(d, w, capacity, reserve, true, 0, false),
               ink::max_len_that_fits(d, w, capacity, reserve, true, 0, true));

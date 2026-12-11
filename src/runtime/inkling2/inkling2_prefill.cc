@@ -61,8 +61,8 @@ PrefillSizes prefill_sizes(uint32_t max_len, uint32_t rows, bool draft, const Tp
   // DFlash 2: the chunk's in-window rows through fc (fp32), hidden_norm (bf16) and a layer's k / v (fp32)
   if (draft) s.draft_projection = m * (D::hidden * (dflash ? f32 + bf16 : bf16) + 2 * D::kv_n * f32);
   if (tp.on()) {
-    s.tp_part = m * D::hidden * f32;
-    s.tp_landing = 2 * m * D::hidden * f32;
+    s.tp_part = m * D::hidden * (f32 + bf16);   // the fp32 rows, then their bf16 copy
+    s.tp_landing = 2 * m * D::hidden * bf16;
   }
   return s;
 }

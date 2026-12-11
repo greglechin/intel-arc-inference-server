@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <initializer_list>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -12,13 +14,17 @@
 #include "kernels/inkling2_kernels.h"
 #include "kernels/inkling2_ref.h"
 #include "l0/cmdlist.h"
+#include "l0/fence.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
+#include "l0/queue.h"
 #include "runtime/batch_rows.h"
 #include "runtime/control.h"
 
-int main() {
+int main(int argc, char** argv) {
+  // --bench-fused: after the checks, the controller's and the mixes' split chains against their fused kernels at 1 row
+  const bool bench_fused = argc > 1 && std::string(argv[1]) == "--bench-fused";
   namespace ink = kernels::inkling2;
   constexpr uint32_t H = ink::D::hidden;
   l0::Context ctx(0);
@@ -428,6 +434,10 @@ int main() {
     run(split_glue, "ink_split_norm", 16, split, rows, streams, mixed.ptr(), np, got.ptr(), rows, eps, g0.ptr(),
         g1.ptr(), g2.ptr());
     same(read(want, uint16_t{}), read(got, uint16_t{}));
+    constexpr uint32_t fw = 768;   // the fused chains (ink_glue.cl FUSED_WG), bitwise the split ones
+    run(split_glue, "ink_fused_mix_norm", fw, 1, rows, streams, st, la, qu, got.ptr(), count, rows, eps, g0.ptr(),
+        g1.ptr(), g2.ptr());
+    same(read(want, uint16_t{}), read(got, uint16_t{}));
     // ink_post_mix_norm, one stream, no attention residual
     run(ctrl_glue, "ink_post_mix_norm", 128, rows, 1, 1, st, la, qu, want.ptr(), g0.ptr(), count, rows, eps, nullptr,
         nullptr, nullptr, nullptr);
@@ -435,6 +445,9 @@ int main() {
     run(split_glue, "ink_split_mix", 128, H / 128, rows, 1, st, la, pa, mixed.ptr(), count, rows);
     run(split_glue, "ink_split_squares", 16, split, rows, 1, mixed.ptr(), np, rows);
     run(split_glue, "ink_split_norm", 16, split, rows, 1, mixed.ptr(), np, got.ptr(), rows, eps, g0.ptr(), nullptr,
+        nullptr);
+    same(read(want, uint16_t{}), read(got, uint16_t{}));
+    run(split_glue, "ink_fused_mix_norm", fw, 1, rows, 1, st, la, qu, got.ptr(), count, rows, eps, g0.ptr(), nullptr,
         nullptr);
     same(read(want, uint16_t{}), read(got, uint16_t{}));
     // ink_mix_cat (a shared and a per-stream query), then ink_controller_norm on its mixed rows
@@ -455,6 +468,85 @@ int main() {
       run(split_glue, "ink_split_norm", 16, split, rows, streams, mixed2.ptr(), np, got.ptr(), rows, eps, g0.ptr(),
           g1.ptr(), g2.ptr());
       same(read(want, uint16_t{}), read(got, uint16_t{}));
+      l0::Mem mixed3(ctx, l0::MemKind::Device, mixed.size()), cat3(ctx, l0::MemKind::Device, cat.size());
+      run(split_glue, "ink_fused_mix_cat", fw, 1, rows, streams, st, la, qu, me, mixed3.ptr(), cat3.ptr(), count, rows,
+          shared, eps);
+      same(read(mixed, uint32_t{}), read(mixed3, uint32_t{}));
+      same(read(cat, uint16_t{}), read(cat3, uint16_t{}));
+      run(split_glue, "ink_fused_blend_norm", fw, 1, rows, streams, mixed3.ptr(), me, fg_dev.ptr(), got.ptr(), rows,
+          streams, eps, g0.ptr(), g1.ptr(), g2.ptr());
+      same(read(want, uint16_t{}), read(got, uint16_t{}));
+    }
+    if (bench_fused) {
+      // 1 row: a list of 24 layers each arm, 3 warm-up replays, 3 rounds of 20 A / B interleaved, the median round
+      // in us a layer. Controller: the 7 split launches around its two GEMVs against the 2 fused ones (3 streams and
+      // 1); mix: the 4 split launches against ink_fused_mix_norm.
+      l0::Queue queue(ctx);
+      l0::Fence fence(queue);
+      constexpr uint32_t L = 24, NR = 20, ROUNDS = 3;
+      l0::Mem cat(ctx, l0::MemKind::Device, streams * rows * 2 * H * 2);
+      const auto bench = [&](const char* what, uint32_t ss, bool ctrl) {
+        std::vector<l0::Kernel> keep;
+        keep.reserve(16 * L);
+        const auto add = [&](l0::CmdList& l, const char* entry, uint32_t group, uint32_t gx, auto... args) {
+          keep.push_back(split_glue.kernel(entry));
+          l0::Kernel& k = keep.back();
+          k.group_size(group);
+          uint32_t i = 0;
+          const auto set = [&](auto a) {
+            if constexpr (std::is_pointer_v<decltype(a)> || std::is_null_pointer_v<decltype(a)>) k.arg_ptr(i++, a);
+            else k.arg(i++, a);
+          };
+          (set(args), ...);
+          l.launch(k, gx, 1, ss);
+        };
+        l0::CmdList la_ = l0::CmdList::regular(ctx), lb = l0::CmdList::regular(ctx);
+        void* g1p = ss > 1 ? g1.ptr() : nullptr, *g2p = ss > 1 ? g2.ptr() : nullptr;
+        for (uint32_t l = 0; l < L; ++l) {
+          if (ctrl) {
+            add(la_, "ink_split_sums", 16, split, st, la, qu, pa, count, 1u, 0u);
+            add(la_, "ink_split_mix_cat", 128, H / 128, st, la, pa, mixed2.ptr(), count, 1u);
+            add(la_, "ink_split_cat_squares", 16, split, mixed2.ptr(), me, np, 1u);
+            add(la_, "ink_split_cat", 16, split, mixed2.ptr(), me, np, cat.ptr(), 1u, eps);
+            add(la_, "ink_split_blend", 128, H / 128, mixed2.ptr(), me, fg_dev.ptr(), 1u, ss);
+            add(la_, "ink_split_squares", 16, split, mixed2.ptr(), np, 1u);
+            add(la_, "ink_split_norm", 16, split, mixed2.ptr(), np, got.ptr(), 1u, eps, g0.ptr(), g1p, g2p);
+            add(lb, "ink_fused_mix_cat", fw, 1, st, la, qu, me, mixed.ptr(), cat.ptr(), count, 1u, 0u, eps);
+            add(lb, "ink_fused_blend_norm", fw, 1, mixed.ptr(), me, fg_dev.ptr(), got.ptr(), 1u, ss, eps, g0.ptr(), g1p,
+                g2p);
+          } else {
+            add(la_, "ink_split_sums", 16, split, st, la, qu, pa, count, 1u, 0u);
+            add(la_, "ink_split_mix", 128, H / 128, st, la, pa, mixed2.ptr(), count, 1u);
+            add(la_, "ink_split_squares", 16, split, mixed2.ptr(), np, 1u);
+            add(la_, "ink_split_norm", 16, split, mixed2.ptr(), np, got.ptr(), 1u, eps, g0.ptr(), g1p, g2p);
+            add(lb, "ink_fused_mix_norm", fw, 1, st, la, qu, got.ptr(), count, 1u, eps, g0.ptr(), g1p, g2p);
+          }
+        }
+        la_.close();
+        lb.close();
+        const auto replay = [&](l0::CmdList& l) {
+          const auto t0 = std::chrono::steady_clock::now();
+          queue.execute(l, &fence);
+          fence.wait();
+          return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        };
+        for (int i = 0; i < 3; ++i) replay(la_), replay(lb);
+        std::vector<double> ta, tb;
+        for (uint32_t round = 0; round < ROUNDS; ++round) {
+          double sa = 0, sb = 0;
+          for (uint32_t i = 0; i < NR; ++i) sa += replay(la_), sb += replay(lb);
+          ta.push_back(sa / (NR * L) * 1e6);
+          tb.push_back(sb / (NR * L) * 1e6);
+        }
+        std::sort(ta.begin(), ta.end());
+        std::sort(tb.begin(), tb.end());
+        std::printf("bench-fused %s, %u stream%s, 1 row, %u states: split %.2f us, fused %.2f us a layer (%.2fx)\n",
+                    what, ss, ss > 1 ? "s" : "", count, ta[1], tb[1], ta[1] / tb[1]);
+      };
+      bench("controller", 3, true);
+      bench("controller", 1, true);
+      bench("mix", 3, false);
+      bench("mix", 1, false);
     }
     // The router: the fused one-work-group kernel against the per-tile logits and the unfused selection.
     std::vector<uint16_t> rw(128 * H), rx(rows * H);

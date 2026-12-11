@@ -174,6 +174,8 @@ void test_config_refusals(const std::string& path) {
   };
   const std::vector<Case> cases = {
       {"\"hidden_act\": \"silu\"", "\"hidden_act\": \"gelu\"", "hidden_act"},
+      {"\"intermediate_size\": 17408", "\"intermediate_size\": 17408.5",
+       "'intermediate_size' is missing or not a non-negative integer"},
       {"\"rope_type\": \"default\"", "\"rope_type\": \"yarn\"", "rope_type"},
       {"\"rope_type\": \"default\"", "\"rope_type\": \"default\", \"partial_rotary_factor\": 0.5",
        "partial_rotary_factor"},

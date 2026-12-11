@@ -906,6 +906,74 @@ __kernel void pf_attn_gate_kv8(__global const float* restrict o,
       bf16f(rne_bf16(qkv_partials[(size_t)m * QKV_N + (size_t)h * 2 * HD + HD + d]));
   out[(size_t)m * OUT_N + (size_t)h * HD + d] = rne_bf16(bf16f(rne_bf16(x)) * sigmoid_f32(g));
 }
+
+// pf_attn_gate_kv8_had - grid (1, C), work-group OUT_N / 64: the int8 prompt pass's gate (pf_attn.cl's pf_attn_gate_had)
+// on the un-rotated row - pf_attn_gate_kv8's words straight into pf_had.h's rotation and quantisation (xq / xs, the
+// int8 words and scale pf_quant_had makes of them). Sub-group b's lane l holds element 16 j + l of 1024-block b, so
+// head 4 b + j / 16's d = 16 (j % 16) + l: kv8_unrotate's flip, then its FWHT's stages h = 1..8 by lane shuffles and
+// 16..128 in registers (each element's additions kv8_fwht's, in its order), x 0.0625.
+#define NBLK (OUT_N / 1024)
+#include "prefill/pf_had.h"
+__attribute__((reqd_work_group_size(16 * NBLK, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void pf_attn_gate_kv8_had(__global const float* restrict o,
+                                   __global const float* restrict qkv_partials, __global const float* restrict sgn,
+                                   __global char* restrict xq, __global float* restrict xs, uint stride_h) {
+  const uint m = get_group_id(1);
+  const uint b = get_sub_group_id();
+  const uint l = get_sub_group_local_id();
+  __local float red[NBLK];
+  float v[64];
+#pragma unroll
+  for (uint q = 0; q < 4u; ++q) {   // head 4 b + q: v[16 q + j'], d = 16 j' + l
+    const uint h = 4u * b + q;
+    float x[16];
+#pragma unroll
+    for (uint r = 0; r < 2u; ++r) {
+      const float8 ov = as_float8(intel_sub_group_block_read8(
+          (__global const uint*)(o + (size_t)h * stride_h + (size_t)m * HD + r * 128u)));
+      x[8u * r + 0u] = ov.s0; x[8u * r + 1u] = ov.s1; x[8u * r + 2u] = ov.s2; x[8u * r + 3u] = ov.s3;
+      x[8u * r + 4u] = ov.s4; x[8u * r + 5u] = ov.s5; x[8u * r + 6u] = ov.s6; x[8u * r + 7u] = ov.s7;
+    }
+#pragma unroll
+    for (uint j = 0; j < 16u; ++j) x[j] = kv8_flip(x[j], 16u * j + l);
+#pragma unroll
+    for (uint hh = 1u; hh < 16u; hh <<= 1) {
+#pragma unroll
+      for (uint j = 0; j < 16u; ++j) {
+        const float ot = intel_sub_group_shuffle_xor(x[j], hh);
+        x[j] = (l & hh) ? (ot - x[j]) : (x[j] + ot);
+      }
+    }
+#pragma unroll
+    for (uint hj = 1u; hj < 16u; hj <<= 1) {
+#pragma unroll
+      for (uint j = 0; j < 16u; ++j) {
+        if ((j & hj) == 0u) {
+          const float a = x[j], c = x[j + hj];
+          x[j] = a + c;
+          x[j + hj] = a - c;
+        }
+      }
+    }
+#pragma unroll
+    for (uint r = 0; r < 2u; ++r) {
+      const float8 gv = as_float8(intel_sub_group_block_read8(
+          (__global const uint*)(qkv_partials + (size_t)m * QKV_N + (size_t)h * 2 * HD + HD + r * 128u)));
+      const float8 sg = as_float8(intel_sub_group_block_read8(
+          (__global const uint*)(sgn + b * 1024u + q * 256u + r * 128u)));
+      const float ga[8] = {gv.s0, gv.s1, gv.s2, gv.s3, gv.s4, gv.s5, gv.s6, gv.s7};
+      const float sa[8] = {sg.s0, sg.s1, sg.s2, sg.s3, sg.s4, sg.s5, sg.s6, sg.s7};
+#pragma unroll
+      for (uint i = 0; i < 8u; ++i) {
+        const float xu = x[8u * r + i] * 0.0625f;
+        const float g = bf16f(rne_bf16(ga[i]));
+        v[16u * q + 8u * r + i] = bf16f(rne_bf16(bf16f(rne_bf16(xu)) * sigmoid_f32(g))) * sa[i];
+      }
+    }
+  }
+  pf_had_quant(v, red, xq + (size_t)m * OUT_N, xs + m);
+}
 #endif  // KV8_GATE
 
 #if KV8_FLASH

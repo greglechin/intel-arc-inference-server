@@ -269,11 +269,13 @@ inline uint32_t planned_chunk_cap(uint32_t asked, const model::ModelDesc& d, con
 // settles each card on its own).
 // Returns `path` at the cap chosen: the engine is given it (set_prefill_chunk_cap).
 // `pool`: the KV page pool settle_pool gave (--max-num-seqs N) - every plan here is then plan_pool's at it.
+// `spare`: set to the device memory the plan at the cap chosen leaves free (Engine::set_prefill_resident_budget).
 inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::LoadedModel& m,
                                              uint32_t max_len, size_t reserve_bytes,
                                              const runtime::PrefillPath& path, runtime::KvCache kv,
                                              const runtime::DrafterPlan& drafter, uint32_t asked, uint32_t card = 0,
-                                             uint32_t cards = 1, const runtime::PoolShape* pool = nullptr) {
+                                             uint32_t cards = 1, const runtime::PoolShape* pool = nullptr,
+                                             size_t* spare = nullptr) {
   const size_t weights = m.report.total() - m.report.rope_bytes;
   const auto plan_at = [&](const runtime::PrefillPath& p) {
     return pool ? runtime::plan_pool(*m.desc, *pool, m.mtp != nullptr, weights, p, kv, drafter)
@@ -310,6 +312,8 @@ inline runtime::PrefillPath settle_chunk_cap(l0::Context& ctx, const loader::Loa
              runtime::vram_block({runtime::vram_parts(p, runtime::vram_state_name(p), "DFlash drafter"),
                                   reserve_bytes, ctx.memory_bytes()},
                                  card, cards, runtime::vram_utf8()));
+  if (spare)
+    *spare = p.total() + reserve_bytes < ctx.memory_bytes() ? ctx.memory_bytes() - p.total() - reserve_bytes : 0;
   return at;
 }
 

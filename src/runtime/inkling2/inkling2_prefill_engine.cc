@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <print>
+#include <utility>
 
 #include "kernels/dflash_kernels.h"
 #include "kernels/inkling2_kernels.h"
@@ -83,21 +84,41 @@ uint32_t Engine::prefill(std::span<const uint32_t> ids, uint32_t cap) {
   }
   {
     auto list = l0::CmdList::immediate_async(ctx_);
+    const auto store = [&](uint32_t at, bool image) {
+      committed_ = at;   // what the hook stores; a hook that throws leaves the chunks written
+      overlap_kv_ = true;
+      shadow_ = image;
+      try {
+        block_hook_(at, true);
+      } catch (...) {
+        overlap_kv_ = shadow_ = false;
+        list.host_synchronize();
+        if (kv_store_) kv_store_->host_synchronize();
+        throw;
+      }
+      overlap_kv_ = shadow_ = false;
+    };
+    // A store-only hook (set_block_hook's): a mid-prompt block end's state goes into the shadow image at its chunk's
+    // end, and the hook runs once the next chunk is recorded - the device keeps prefilling while the host stores it.
+    uint32_t hooked = 0;   // the block end whose hook waits for the next chunk (0: none)
     for (const auto& chunk : chunks) {
       const uint32_t chunk_end = chunk.position + chunk.rows;
       record_prefill_chunk(list, chunk, staging + (chunk.position - base), chunk_end == end);
+      if (hooked) {
+        shadowed_->host_wait(UINT64_MAX);
+        store(std::exchange(hooked, 0u), true);
+      }
       if (block_hook_ && chunk_end < end && chunk_end % kBlock == 0) {
-        list.host_synchronize();
-        committed_ = chunk_end;   // what the hook stores; a hook that throws leaves the chunks written
-        overlap_kv_ = true;
-        try {
-          block_hook_(chunk_end, true);
-        } catch (...) {
-          overlap_kv_ = false;
-          if (kv_store_) kv_store_->host_synchronize();
-          throw;
+        if (store_only_hook_) {
+          if (!shadowed_) shadowed_ = std::make_unique<l0::SyncEvent>(ctx_, std::vector<const l0::Context*>{&ctx_});
+          shadowed_->host_reset();
+          record_state_shadow(list, chunk_end);
+          list.barrier_signal(shadowed_->handle());
+          hooked = chunk_end;
+        } else {
+          list.host_synchronize();
+          store(chunk_end, false);
         }
-        overlap_kv_ = false;
       }
     }
     list.host_synchronize();
@@ -222,9 +243,12 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
       quantized_ = input;
     }
     auto* rotated = static_cast<std::byte*>(buffers_.weights.prompt_int8->ptr()) + offset;
-    launch(list, kernels::pf_gemm_i8_variant(false), "pf_gemm_i8", 512, (rows + 255) / 256,
-           columns / kernels::kPfGemmI8WgN, s.int8_rows->ptr(), s.int8_scales->ptr(), rotated, rotated + size_t(K) * columns,
-           output, rows, K, N, K / 2, columns, N);
+    // the work-group's rows; its 16-lane sub-groups wgm / 32 along m by 4 along n
+    const uint32_t wgm = kernels::pf_gemm_i8_wg_m(K, N, (rows + 255) / 256 * 256);
+    const std::string gemm = kernels::pf_gemm_i8_variant(false);
+    launch(list, wgm == 128 ? kernels::pf_gemm_i8_m128_variant(gemm) : gemm, "pf_gemm_i8", wgm / 32 * 4 * 16,
+           (rows + wgm - 1) / wgm, columns / kernels::kPfGemmI8WgN, s.int8_rows->ptr(), s.int8_scales->ptr(), rotated,
+           rotated + size_t(K) * columns, output, rows, K, N, K / 2, columns, N);
     profile_stage_ = stage;
     return;
   }
@@ -233,6 +257,8 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
   // The shared GEMMs address complete row tiles. Keep the padding separate
   // from the other live matrices packed immediately after each input/output.
   const bool large = rows > 1024 && w.N % 256 == 0;
+  const bool int4 = w.arena == loader::Inkling2WeightLayout::kDraft &&
+                    weights_.draft_format == loader::DraftFormat::Int4G64;
   const uint32_t tile = large ? 256 : 16;
   const uint32_t whole = rows / tile * tile, tail = rows - whole;
   auto* padded_input = static_cast<std::byte*>(s.linear_tail_input->ptr());
@@ -242,15 +268,20 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
     list.copy(padded_input, static_cast<const std::byte*>(input) + whole * input_row, tail * input_row);
     list.fill(padded_input + tail * input_row, 0, (tile - tail) * input_row);
   }
-  const bool int4 = w.arena == loader::Inkling2WeightLayout::kDraft &&
-                    weights_.draft_format == loader::DraftFormat::Int4G64;
   // The packed path fits two full-precision weight parts and two output planes in the same slab.
   static_assert(2 * (4 * D::hidden * bf16 + kPrefillRows * f32) * kDraftInt4Slab <=
                 4 * D::hidden * bf16 * kPrefillSlab);
   const size_t bytes_per_col = 2 * (size_t(w.K) * bf16 + size_t(rows) * f32);
+  // a linear's whole N in one slab where the slab holds it (one unpack and one GEMM, not one a 1,024 columns) and,
+  // with a tail, the tail's padded output holds a tile of its rows (256 x 1,024 fp32: past it a 3,924-row chunk's
+  // 84-row tail wrote past the buffer, DEVICE_LOST on a 12,116-id prompt under tp). On tp only on large chunks: its
+  // half-width linears lost with it at 256 / 1,000 ids (2.4-2.7 %) and won at 4,096 (1.5 %).
+  const bool whole_n = (!tp_.on() || large) && s.linear_slab->size() >= size_t(w.K) * w.N * bf16 &&
+                       (!tail || size_t(tile) * w.N * f32 <= s.linear_tail_output->size());
   const uint32_t slab_width = int4 ? std::min<size_t>(kPrefillSlab, s.linear_slab->size() / bytes_per_col /
                                                                      kDraftInt4Slab * kDraftInt4Slab)
-                                  : kPrefillSlab;
+                              : whole_n ? w.N
+                                        : kPrefillSlab;
   for (uint32_t n0 = 0; n0 < w.N; n0 += slab_width) {
     const uint32_t width = std::min(slab_width, w.N - n0);
     auto* dest = static_cast<float*>(output) + n0;
@@ -262,6 +293,11 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
       } else if (large) {
         launch(list, kernels::pf_gemm_variant(false), "pf_gemm", 512, height / tile, width / 256,
                a, b, c, height, w.K, width, w.K, width, pitch, uint64_t(0), uint64_t(0), uint64_t(0));
+      } else if (w.scales) {   // the channel scales in the epilogue
+        const uint32_t sn = width % 128 == 0 ? 4 : 2;
+        const auto gemm = kernels::pf_gemm_small_variant(2, 2, sn, false) + (sn == 2 ? "_INK_CS" : "_CS");
+        launch(list, gemm, "pf_gemm_small", 16 * sn, width / (32 * sn), height / tile,
+               a, b, c, height, w.K, width, w.K, width, pitch, static_cast<const float*>(at(mem, w.scales)) + n0);
       } else {
         const uint32_t sn = width % 128 == 0 ? 4 : 2;
         const auto gemm = kernels::pf_gemm_small_variant(2, 2, sn, false) + (sn == 2 ? "_INK" : "");
@@ -297,7 +333,6 @@ void Engine::prefill_linear(l0::CmdList& list, const std::string& name, uint32_t
       run(slab, dest, w.N, whole);
     }
   }
-  if (w.scales && !large) launch(list, unpack, "pf_ink_scale", 64, w.N / 64, rows, output, at(mem, w.scales), w.N);
   profile_stage_ = stage;
 }
 
@@ -679,17 +714,26 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
         launch(list, glue, "ink_post_mix_norm", 128, own, 1, bank(0), next, mlp_query, activ(0), mlp_norm,
                finished + 1, m, desc_.eps, raw_attn, hist_attn, post_taps, prior, row0);
       }
-      if (half) {   // the router's and the experts' input
+      if (half) {   // the router's and the experts' input; this card routes its own rows, their route rows cross too
         w.gathered = true;
-        return gather({0});
+        constexpr size_t route_row = kernels::kolibri::route::kWords * sizeof(uint32_t);
+        auto* logits = at(*s.route_logits, size_t(row0) * D::experts * f32);
+        auto* routes = at(*s.routes, size_t(row0) * route_row);
+        prefill_linear(list, layer + "mlp.gate.weight", own, at(*s.inputs, size_t(row0) * D::hidden * bf16), logits);
+        launch(list, k::route_select(), "kol_route", 128, 1, own, logits, weight(layer + "mlp.gate.bias"), routes);
+        auto x = gather({0});
+        x.gather[x.ranges++] = {routes, size_t(own) * route_row};
+        return x;
       }
     }
     if (w.phase == 1) {
       w.gathered = false;
 
-      prefill_linear(list, layer + "mlp.gate.weight", m, activ(0), s.route_logits->ptr());
-      launch(list, k::route_select(), "kol_route", 128, 1, m, s.route_logits->ptr(), weight(layer + "mlp.gate.bias"),
-             s.routes->ptr());
+      if (!half) {
+        prefill_linear(list, layer + "mlp.gate.weight", m, activ(0), s.route_logits->ptr());
+        launch(list, k::route_select(), "kol_route", 128, 1, m, s.route_logits->ptr(), weight(layer + "mlp.gate.bias"),
+               s.routes->ptr());
+      }
       const std::string sorter(k::kPrefillSort);
       const std::string moe(tp_.on() ? k::kTpPrefillMoe : k::kPrefillMoe);
       const uint32_t tiles = (m * D::top_k + D::experts * (kPrefillExpertTile - 1)) / kPrefillExpertTile;
@@ -705,16 +749,13 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       launch(list, sorter, "pf_moe_scan", 128, 1, 1, cnt, hdr, nullptr, row_tok, work, m, 0u, items);
       launch(list, sorter, "pf_moe_scatter", 128, groups, 1, s.routes->ptr(), cnt, row_tok, pair_row, m);
       const auto fmt = desc_.expert_format[l];
-      // Two cards' int8 pass on an NVFP4 layer: the rows rotated and quantised a row, gathered as int8 with their
-      // scales, and the gate||up on the layer's rotated s4 copy.
+      // Two cards' int8 pass on an NVFP4 layer: the rows rotated and quantised a 64-k group, read in place through
+      // the sort's row table by the gate||up on the layer's rotated s4 copy, its epilogue the SwiGLU into expert_hidden.
       const auto* s4 = s4_experts_[l];
-      const auto s4_gemm = k::prefill_expert_s4(2 * tp_.inter());
       if (s4) {
-        launch(list, "ink_int8_K" + std::to_string(D::hidden), "ink_quant_rot", 16 * D::hidden / 256, m, 1, activ(0),
-               s.int8_rows->ptr(), s.int8_scales->ptr());
+        launch(list, "ink_int8_K" + std::to_string(D::hidden), "ink_quant_rot_g64", 16 * D::hidden / 256, m, 1,
+               activ(0), s.int8_rows->ptr(), s.int8_scales->ptr());
         quantized_ = nullptr;   // int8_rows holds the experts' rows now
-        launch(list, s4_gemm, "pf_moe_gather_i8g", 64, tiles * kPrefillExpertTile, 1, s.int8_rows->ptr(),
-               s.int8_scales->ptr(), hdr, row_tok, s.expert_inputs->ptr(), s.int8_sorted_scales->ptr());
       } else {
         launch(list, moe, "kol_pf_gather", 64, tiles * kPrefillExpertTile, 1, activ(0), hdr, row_tok,
                s.expert_inputs->ptr());
@@ -724,14 +765,16 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
       };
       if (profile_pool_) profile_stage_ = std::string(fmt == desc_.expert_format[0] ? "fp4" : "fp8") + " w13";
       if (s4)
-        launch(list, s4_gemm, "pf_moe_w4a8", k::kPrefillExpertGroup, 2 * tp_.inter() / k::kPrefillExpertS4WgN, items,
-               work, s.expert_inputs->ptr(), s.int8_sorted_scales->ptr(), s4, nullptr, s.expert_output->ptr());
+        launch(list, std::string(k::kTpPrefillExpertI8), "pf_moe_i8_gu", 16 * k::kTpPrefillExpertI8WgN / 32,
+               2 * tp_.inter() / k::kTpPrefillExpertI8WgN, 4 * items, work, s.int8_rows->ptr(), s.int8_scales->ptr(), s4,
+               nullptr, s.expert_hidden->ptr(), nullptr, nullptr, row_tok, 2u);
       else
         launch(list, expert(true), "pf_moe_q4gemm", k::kPrefillExpertGroup, 2 * tp_.inter() / 128, items,
                work, s.expert_inputs->ptr(), weight(layer + "mlp.experts.w13_weight"), nullptr, s.expert_output->ptr());
       const uint32_t swiglu = tp_.on() ? k::kTpSwigluGroup : 96;
-      launch(list, moe, "ink_prefill_swiglu", swiglu, tp_.inter() / (4 * swiglu), tiles * kPrefillExpertTile,
-             s.expert_output->ptr(), hdr, s.expert_hidden->ptr());
+      if (!s4)
+        launch(list, moe, "ink_prefill_swiglu", swiglu, tp_.inter() / (4 * swiglu), tiles * kPrefillExpertTile,
+               s.expert_output->ptr(), hdr, s.expert_hidden->ptr());
       if (profile_pool_) profile_stage_.replace(profile_stage_.size() - 3, 3, "w2");
       launch(list, expert(false), "pf_moe_q4gemm", k::kPrefillExpertGroup, D::hidden / 128, items,
              work, s.expert_hidden->ptr(), weight(layer + "mlp.experts.w2_weight"), nullptr, s.expert_output->ptr());
@@ -780,16 +823,23 @@ std::optional<Engine::Crossing> Engine::record_prefill_part(l0::CmdList& list, P
   }
 
   const bool drafter = buffers_.weights.draft != nullptr;
+  // DFlash reads the taps of the rows its rings reach only (record_dflash_prompt_context): a chunk that ends before
+  // every run's reach needs neither the output mix-norm nor the tap
+  const auto reached = [&](const PassRun& r) {
+    const uint32_t first = r.end > kDraftRing ? std::max(r.position, r.end - kDraftRing) : r.position;
+    return first < r.position + r.rows;
+  };
+  const bool taps = drafter && (!dflash() || std::any_of(runs.begin(), runs.end(), reached));
   constexpr size_t tap_row = 4 * D::hidden * bf16;
   if (!w.gathered) {
-    if (w.head || drafter || multi)   // several requests: every ending run's head reads its row later (prefill_head)
+    if (w.head || taps || multi)   // several requests: every ending run's head reads its row later (prefill_head)
       mix_norm(current, weight(root + "attn_res.output_query"), 1, weight(root + "norm.weight"));
-    if (drafter)
+    if (taps)
       launch(list, glue, "ink_tap", 128, D::hidden / 128, own, nullptr, activ(0), s.draft_taps->ptr(), 3u, row0);
-    if (half && (w.head || drafter)) {   // the head's row and the drafter's taps
+    if (half && (w.head || taps)) {   // the head's row and the drafter's taps
       w.gathered = true;
       Crossing x = gather({0});
-      if (drafter) x.gather[x.ranges++] = {at(*s.draft_taps, size_t(row0) * tap_row), size_t(own) * tap_row};
+      if (taps) x.gather[x.ranges++] = {at(*s.draft_taps, size_t(row0) * tap_row), size_t(own) * tap_row};
       return x;
     }
   }

@@ -108,11 +108,13 @@ int run_tp_decode(const TpDecodeArgs& a) {
                                  " - --max-len auto gives the largest that fits");
     }
   }
+  std::array<size_t, 2> spare{};   // what the plan leaves free: the prompt pass's resident slabs
   for (uint32_t r = 0; r < 2; ++r) {
     const runtime::MemoryPlan p = runtime::tp_card_plan(card, a.crossing, len, weights[r], a.kv, path, a.mtp);
     std::print(stderr, "{}", runtime::vram_block({runtime::vram_parts(p, runtime::vram_state_name(p), "DFlash drafter"),
                                                   a.reserve, dev[r]},
                                                  r, 2, runtime::vram_utf8()));
+    spare[r] = p.total() + a.reserve < dev[r] ? dev[r] - p.total() - a.reserve : 0;
   }
   a.check_len(len);
 
@@ -126,10 +128,14 @@ int run_tp_decode(const TpDecodeArgs& a) {
   if (a.prefill) {   // outside the timed window, as one card's prepare_prefill
     eng.set_prefill_backend(a.backend);
     eng.set_prefill_chunk_cap(path.chunk_cap);
+    eng.set_prefill_resident_budget(spare);
     eng.prepare_prefill();
     std::print(stderr, "prefill backend: {}, chunk cap {:d}, crossings {}\n",
                runtime::prefill_backend_name(eng.prefill_backend()), eng.prefill_chunk_cap(),
                eng.prefill_overlaps() ? "on the copy engines (the wavefront)" : "on the compute lists (no overlap)");
+    std::print(stderr, "prefill: resident {} slabs {:.3f} / {:.3f} GB (card 0 / 1, the memory the plan leaves free)\n",
+               eng.prefill_backend() == runtime::PrefillBackend::L0Int8 ? "int8 linear" : "bf16 mixer",
+               eng.prefill_resident_bytes(0) / 1e9, eng.prefill_resident_bytes(1) / 1e9);
     notice_int8_prefill(eng.prefill_backend(), card);
   }
   for (uint32_t r = 0; r < 2; ++r) std::print(stderr, "{}\n", eng.memory_line(r).c_str());

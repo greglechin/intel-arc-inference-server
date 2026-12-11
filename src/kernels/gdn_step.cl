@@ -388,9 +388,14 @@ inline __global ushort* pend_at(__global uchar* p, uint par) { return (__global 
 // xor shuffle) and its decay and beta one lane's, shared through SLM - two barriers a step. The band-tree build at 8
 // rows spent a barrier, two SLM trees and every work-item's head scalars a row: qwen4exp_kernels_test --bench-gdn-cols,
 // Qwen4-35B-A3B's 16 / 32 heads, 8 rows 39.9 -> 17.4 us a layer, the tp card's 8 / 16 21.4 -> 11.1.
+// With BATCH_ROWS (the 2..8-row lists of several sequences): the first run's sequence is read and replayed before
+// section 1 as the one sequence's is, each later run's at its turn in section 3 (its state from `src`, its pending rows
+// from its slot's), and every run's rows go through the same column chain - no barrier between runs, the rows' SLM
+// being theirs alone. With WIDE_ROWS and GDN_PREP a work-group's chunk is its rows, their qf / kf, v, decay and beta
+// read from `prep` by the other work-items while the column ones replay.
 #ifdef GDN_COLS
-#if !defined(DEFERRED) || defined(BATCH_ROWS) || defined(ROW0)
-#error "gdn_step GDN_COLS: the one-sequence DEFERRED build"
+#if !defined(DEFERRED) || defined(ROW0) || (defined(WIDE_ROWS) && !defined(GDN_PREP))
+#error "gdn_step GDN_COLS: the DEFERRED build, one sequence or the row lists (the wide ones with GDN_PREP)"
 #endif
 #if GDN_COLS % SG != 0 || DIM % GDN_COLS != 0 || GDN_COLS > WG_GDN || M > WG_GDN
 #error "gdn_step GDN_COLS: whole sub-groups of columns dividing the head"
@@ -508,6 +513,62 @@ inline void col_pass(float* S, bool upd, const float* kd, float dl, bool want_o,
     }
   if (want_o) *o = r[0];
   if (want_kv) *kv = p[0];
+}
+// A column's state read from `st`, then its n_rep committed rows replayed from the pending rows `pr` - kf, v and the
+// scalars straight from there, the next row's read ahead - and the column stored back when there were any.
+inline void col_load_replay(float* S, __global float* restrict st, const __global ushort* restrict pr, uint n_rep,
+                            uint h, uint kh, uint col, uint lane) {
+  __attribute__((opencl_unroll_hint))
+  for (uint k = 0; k < DIM; ++k) S[k] = st[(size_t)h * DIM * DIM + (size_t)k * DIM + col];
+  if (n_rep) {
+    const __global float* restrict ps = (const __global float*)pr + PEND_S_OFF;
+    float kd[DIM / SG], kd1[DIM / SG], kv, o;
+    __attribute__((opencl_unroll_hint))
+    for (uint j = 0; j < DIM / SG; ++j) kd[j] = bf16f(pr[kh * DIM + j * SG + lane]);
+    float bet = ps[h * 2 + 1], v = bf16f(pr[PEND_V_OFF + h * DIM + col]);
+    col_pass(S, false, kd, 0.0f, false, kd, &o, true, ps[h * 2], kd, &kv);
+    for (uint r = 0; r < n_rep; ++r) {
+      const float dl = (v - kv) * bet;
+      if (r + 1 < n_rep) {   // row r's update with row r + 1's decay and kv
+        const uint rn = r + 1;
+        __attribute__((opencl_unroll_hint))
+        for (uint j = 0; j < DIM / SG; ++j) kd1[j] = bf16f(pr[(rn * KHEADS + kh) * DIM + j * SG + lane]);
+        bet = ps[(rn * HEADS + h) * 2 + 1];
+        v = bf16f(pr[PEND_V_OFF + (rn * HEADS + h) * DIM + col]);
+        col_pass(S, true, kd, dl, false, kd, &o, true, ps[(rn * HEADS + h) * 2], kd1, &kv);
+        __attribute__((opencl_unroll_hint))
+        for (uint j = 0; j < DIM / SG; ++j) kd[j] = kd1[j];
+      } else {
+        col_pass(S, true, kd, dl, false, kd, &o, false, 0.0f, kd, &kv);
+      }
+    }
+    __attribute__((opencl_unroll_hint))
+    for (uint k = 0; k < DIM; ++k) st[(size_t)h * DIM * DIM + (size_t)k * DIM + col] = S[k];
+  }
+}
+// Rows m0 .. m1 - 1 on a column: row m0's decay and kv, then each row's update and o with the next row's decay and kv.
+inline void col_rows(float* S, uint m0, uint m1, __local const float (*rk)[DIM], __local const float (*rq)[DIM],
+                     __local const ushort (*xv)[DIM], __local const float (*hs)[M], __global float* restrict gdn_o,
+                     uint h, uint col, uint lane) {
+  float kd[DIM / SG], qd[DIM / SG], kd1[DIM / SG], kv, o;
+  __attribute__((opencl_unroll_hint))
+  for (uint j = 0; j < DIM / SG; ++j) kd[j] = rk[m0][j * SG + lane];
+  col_pass(S, false, kd, 0.0f, false, kd, &o, true, hs[0][m0], kd, &kv);
+  for (uint m = m0; m < m1; ++m) {
+    __attribute__((opencl_unroll_hint))
+    for (uint j = 0; j < DIM / SG; ++j) qd[j] = rq[m][j * SG + lane];
+    const float dl = (bf16f(xv[m][col]) - kv) * hs[1][m];
+    if (m + 1 < m1) {
+      __attribute__((opencl_unroll_hint))
+      for (uint j = 0; j < DIM / SG; ++j) kd1[j] = rk[m + 1][j * SG + lane];
+      col_pass(S, true, kd, dl, true, qd, &o, true, hs[0][m + 1], kd1, &kv);
+      __attribute__((opencl_unroll_hint))
+      for (uint j = 0; j < DIM / SG; ++j) kd[j] = kd1[j];
+    } else {
+      col_pass(S, true, kd, dl, true, qd, &o, false, 0.0f, kd, &kv);
+    }
+    gdn_o[((size_t)m * HEADS + h) * DIM + col] = o;
+  }
 }
 #endif
 
@@ -665,40 +726,29 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   const bool own_col = lid < GDN_COLS;
   const uint col = c * GDN_COLS + lid;
   float S[DIM];
-  if (own_col) {
-    __attribute__((opencl_unroll_hint))
-    for (uint k = 0; k < DIM; ++k) S[k] = state[(size_t)h * DIM * DIM + (size_t)k * DIM + col];
-    if (n_rep) {
-      const __global ushort* restrict pr = pend_at(pend, par);
-      const __global float* restrict ps = (const __global float*)pr + PEND_S_OFF;
-      float kd[DIM / SG], kd1[DIM / SG], kv, o;
-      __attribute__((opencl_unroll_hint))
-      for (uint j = 0; j < DIM / SG; ++j) kd[j] = bf16f(pr[kh * DIM + j * SG + lane]);
-      float bet = ps[h * 2 + 1], v = bf16f(pr[PEND_V_OFF + h * DIM + col]);
-      col_pass(S, false, kd, 0.0f, false, kd, &o, true, ps[h * 2], kd, &kv);
-      for (uint r = 0; r < n_rep; ++r) {
-        const float dl = (v - kv) * bet;
-        if (r + 1 < n_rep) {   // row r's update with row r + 1's decay and kv
-          const uint rn = r + 1;
-          __attribute__((opencl_unroll_hint))
-          for (uint j = 0; j < DIM / SG; ++j) kd1[j] = bf16f(pr[(rn * KHEADS + kh) * DIM + j * SG + lane]);
-          bet = ps[(rn * HEADS + h) * 2 + 1];
-          v = bf16f(pr[PEND_V_OFF + (rn * HEADS + h) * DIM + col]);
-          col_pass(S, true, kd, dl, false, kd, &o, true, ps[(rn * HEADS + h) * 2], kd1, &kv);
-          __attribute__((opencl_unroll_hint))
-          for (uint j = 0; j < DIM / SG; ++j) kd[j] = kd1[j];
-        } else {
-          col_pass(S, true, kd, dl, false, kd, &o, false, 0.0f, kd, &kv);
-        }
-      }
-      __attribute__((opencl_unroll_hint))
-      for (uint k = 0; k < DIM; ++k) state[(size_t)h * DIM * DIM + (size_t)k * DIM + col] = S[k];
-    }
+#ifdef BATCH_ROWS
+  if (own_col && n_act) {   // the first run's sequence (header, GDN_COLS); the later runs' in section 3
+    const uint pend_word = rows[BROW_PEND];
+    col_load_replay(S, state_at(state, state_pool, rows[BROW_SRC]),
+                    pend_at(pend + (size_t)rows[BROW_SLOT] * PEND_SEQ, (pend_word >> 8) & 1u),
+                    min(pend_word & 0xFFu, (uint)PR), h, kh, col, lane);
   }
+#else
+  if (own_col) col_load_replay(S, state, pend_at(pend, par), n_rep, h, kh, col, lane);
+#endif
 #endif
 #ifdef GDN_PREP
   // section 1 and 3a ran in gdn_rows_prep (header, GDN_PREP): the rows' v of this head, their qf / kf
+#ifdef GDN_COLS
+  if (lid >= WG_GDN - SG && lid - (WG_GDN - SG) < n_act) {   // and their decay and beta (header, GDN_COLS)
+    const uint m = lid - (WG_GDN - SG);
+    hs[0][m] = prep[PREP_S + ((size_t)(row0 + m) * HEADS + h) * 2];
+    hs[1][m] = prep[PREP_S + ((size_t)(row0 + m) * HEADS + h) * 2 + 1];
+  }
+  for (uint i = lid - GDN_COLS; lid >= GDN_COLS && i < n_act * DIM; i += WG_GDN - GDN_COLS) {
+#else
   for (uint i = lid; i < n_act * DIM; i += WG_GDN) {
+#endif
     const uint m = i / DIM, d = i % DIM;
     xs[2][m][d] = ((const __global ushort*)prep)[PREP_V + ((size_t)(row0 + m) * HEADS + h) * DIM + d];
     rq[m][d] = prep[((size_t)(row0 + m) * (HEADS / V_PER_K) + kh) * DIM + d];
@@ -879,7 +929,7 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   __global ushort* restrict pw = pend_at(pend, par ^ 1u);   // this step's rows' inputs
 #endif
 
-#if defined(GDN_COLS)
+#if defined(GDN_COLS) && !defined(GDN_PREP)
   // 3a. Every row's two l2norms, a sub-group a (row, q or k) (header, GDN_COLS): element i's square at lane i % SG,
   // word i / SG; the tree's strides 64, 32 and 16 add words within the lane, 8 .. 1 lanes by xor (lane i < stride adds
   // i + stride, the others the commuted sum, unread) - section 3a's terms, tree and rounding with no SLM between. Then
@@ -954,7 +1004,34 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
   // -------------------------------------------------------------------------
   // 3. One token at a time: head scalars, l2norm, the recurrence.
   // -------------------------------------------------------------------------
-#if defined(DEFERRED) && defined(BATCH_ROWS)
+#if defined(GDN_COLS) && defined(BATCH_ROWS)
+  // A run a sequence, a work-item a column (header, GDN_COLS): a later run's state and replay, its rows' inputs to its
+  // sequence's other parity at the run's row index, then its rows.
+  for (uint m0 = 0; m0 < n_act;) {
+    uint m1 = m0 + 1;
+    while (m1 < n_act && !run_start(rows, m1)) ++m1;
+    const uint pend_word = rows[m0 * BROW_WORDS + BROW_PEND];
+    __global uchar* restrict sp = pend + (size_t)rows[m0 * BROW_WORDS + BROW_SLOT] * PEND_SEQ;
+    const uint par = (pend_word >> 8) & 1u;
+    if (own_col && m0 > 0)
+      col_load_replay(S, state_at(state, state_pool, rows[m0 * BROW_WORDS + BROW_SRC]), pend_at(sp, par),
+                      min(pend_word & 0xFFu, (uint)PR), h, kh, col, lane);
+    __global ushort* restrict pw = pend_at(sp, par ^ 1u);
+    if (c == 0)
+      for (uint m = m0; m < m1; ++m) {
+        const uint q = m - m0;
+        if (lid < DIM) pw[PEND_V_OFF + (q * HEADS + h) * DIM + lid] = xs[2][m][lid];
+        else if (h % V_PER_K == 0) pw[(q * KHEADS + kh) * DIM + lid - DIM] = (ushort)(as_uint(rk[m][lid - DIM]) >> 16);
+        if (lid == 0) {
+          __global float* restrict psw = (__global float*)pw + PEND_S_OFF + (q * HEADS + h) * 2;
+          psw[0] = hs[0][m];
+          psw[1] = hs[1][m];
+        }
+      }
+    if (own_col) col_rows(S, m0, m1, rk, rq, xs[2], hs, gdn_o, h, col, lane);
+    m0 = m1;
+  }
+#elif defined(DEFERRED) && defined(BATCH_ROWS)
   // A row step of several sequences, each run the one-sequence DEFERRED step on its own sequence (header, BATCH_ROWS
   // with DEFERRED): the head scalars of every row, then per run the replay of its committed rows, its rows' inputs
   // and the pipelined recurrence of the loop below. Runs are uniform across the work-group (the table), so are the
@@ -1189,27 +1266,7 @@ __kernel void gdn_step(__global const uint* restrict ctrl,
         psw[1] = hs[1][m];
       }
     }
-  if (own_col && n_act) {   // row 0's decay and kv; then each row's update and o with the next row's decay and kv
-    float kd[DIM / SG], qd[DIM / SG], kd1[DIM / SG], kv, o;
-    __attribute__((opencl_unroll_hint))
-    for (uint j = 0; j < DIM / SG; ++j) kd[j] = rk[0][j * SG + lane];
-    col_pass(S, false, kd, 0.0f, false, kd, &o, true, hs[0][0], kd, &kv);
-    for (uint m = 0; m < n_act; ++m) {
-      __attribute__((opencl_unroll_hint))
-      for (uint j = 0; j < DIM / SG; ++j) qd[j] = rq[m][j * SG + lane];
-      const float dl = (bf16f(xs[2][m][col]) - kv) * hs[1][m];
-      if (m + 1 < n_act) {
-        __attribute__((opencl_unroll_hint))
-        for (uint j = 0; j < DIM / SG; ++j) kd1[j] = rk[m + 1][j * SG + lane];
-        col_pass(S, true, kd, dl, true, qd, &o, true, hs[0][m + 1], kd1, &kv);
-        __attribute__((opencl_unroll_hint))
-        for (uint j = 0; j < DIM / SG; ++j) kd[j] = kd1[j];
-      } else {
-        col_pass(S, true, kd, dl, true, qd, &o, false, 0.0f, kd, &kv);
-      }
-      gdn_o[((size_t)m * HEADS + h) * DIM + col] = o;
-    }
-  }
+  if (own_col && n_act) col_rows(S, 0, n_act, rk, rq, xs[2], hs, gdn_o, h, col, lane);
 #elif defined(DEFERRED)
   // The DEFERRED builds (M = 1 too): the same operations on S in the same order, one barrier a row instead of two. Row m's
   // o partials (from S after its update) and row m + 1's kv partials (from S after row m + 1's decay - the next

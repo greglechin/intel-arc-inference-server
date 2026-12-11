@@ -70,11 +70,11 @@
 // of H's four streams after each tap layer - H is replicated, so card 0 alone taps every layer); draft_tap runs the
 // drafter's layers on card 0, then its head on card 1, and its drafts go into both Controls; commit projects the
 // committed rows into the drafter's ring on card 0 (deferred into the next draft's submit); the prefill taps the
-// prompt's last window() positions on card 1 (its rows of the gated residuals split by rows) into a staging there,
-// copies each chunk's rows into card 0's prefill scratch in one copy and projects them there; the snapshots carry the
-// ring. Several requests: a drafter session each (its ring, taps, control block and lists on both cards;
-// TapDrafter::add_turn_sessions), attached as a pair of Controls a request (request r selected, its control_block(0)
-// and (1)); every drafter call selects the calling request's session under run_mu_.
+// prompt's last window() positions on card 1 into a staging there (under the gated residuals split by rows card 1's
+// rows; card 0's into a staging on card 0), copies each chunk's rows into card 0's prefill scratch and projects them
+// there; the snapshots carry the ring. Several requests: a drafter session each (its ring, taps, control block and
+// lists on both cards; TapDrafter::add_turn_sessions), attached as a pair of Controls a request (request r selected,
+// its control_block(0) and (1)); every drafter call selects the calling request's session under run_mu_.
 //
 // The 16-row verify list (prompt lookup's long runs, Qwen4ExpEngine's contract): each card's list at 16 rows - its
 // halves at the card's shapes, the replicated rows as one card's 16-row list - over its own two crossings (landings laid
@@ -261,8 +261,9 @@ class Qwen4ExpTpEngine {
   // The head of slot `slot`'s ending run of the last prefill_runs: both cards' heads on its last row, merged into its
   // Controls (pos = the prompt's end, the first id pending), as after prefill().
   void prefill_head(uint32_t slot);
-  // The chunk rows a prompt of n ids takes: up to kTpPfChunks x kPfC ids (one group in flight) kPfC, whose walk leaves
-  // a wider scratch's lent tails in place; under kPfLongFrom ids kPfCWide (at most model().pf_rows), whose walk
+  // The chunk rows a prompt of n ids takes: kPfC up to kPfCWide + kPfSmallMaxRows ids with every routed expert on the
+  // cards, else up to kTpPfChunks x kPfC ids (one group in flight), whose walk leaves a wider scratch's lent tails in
+  // place; under kPfLongFrom ids kPfCWide (at most model().pf_rows), whose walk
   // leaves the far tails in place; longer prompts a quarter of n rounded up to whole kPfC, at least kPfCWide and at most
   // model().pf_rows - so a group of kTpPfChunks chunks still fills the pipeline and each host-expert copy serves up to
   // kTpPfChunks x pf_rows ids.
@@ -354,7 +355,7 @@ class Qwen4ExpTpEngine {
   bool tap_samples() const { return drafter_ && drafter_->samples(); }
   uint64_t drafter_key() const { return drafter_ ? drafter_->key() : 0; }
   const l0::Mem& control_block(uint32_t card) const;   // card 1's: the drafter's draft list binds it
-  size_t drafter_bytes() const;   // the drafter's weights and buffers (both cards) and its prompt tap staging (card 1)
+  size_t drafter_bytes() const;   // the drafter's weights and buffers (both cards) and its prompt tap stagings
   // Card `card`'s device bytes in tp_plan's terms: its model half, every request's KV and decode state (buffers,
   // crossings, the head's on card 1) and with several requests the card's KV page pool once. Not the prefill scratch
   // (prepare_prefill holds it to the plan itself) nor the drafter (drafter_bytes(), both cards).
@@ -504,6 +505,9 @@ class Qwen4ExpTpEngine {
   // (858 -> 981 ms of kernels).
   [[=gs::Outside("the drafter's prompt tap staging: the plan's drafter term counts it")]]
   std::unique_ptr<l0::Mem> df_staging_;
+  // card 0's: its own rows of the window under the gated residuals' row split (card 1 holds only its half's H and x)
+  [[=gs::Outside("the drafter's prompt tap staging: the plan's drafter term counts it")]]
+  std::unique_ptr<l0::Mem> df_staging0_;
   // One one-card snapshot run's pieces on the cards: (card, device pointer, host offset within the run, bytes).
   struct Piece {
     uint32_t card;

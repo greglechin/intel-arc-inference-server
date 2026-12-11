@@ -20,7 +20,8 @@ inline constexpr uint32_t kQ4Hidden = 2560, kQ4Inter = 640, kQ4TpInter = 320;
 // pool null: the calling thread alone. isa: the AVX2 or the AVX-512 kernel (the same bits). inter: kQ4Inter, or
 // kQ4TpInter for a tp card's half (out[r] is then that card's partial, before the two cards' sum).
 void q4_expert(const uint32_t* gu, const uint32_t* dn, const uint16_t* const* x, uint32_t n, float* const* out,
-               Pool* pool, Isa isa = best_isa(), uint32_t inter = kQ4Inter);
+               Pool* pool, Isa isa = best_isa(), uint32_t inter = kQ4Inter)
+  pre(n >= 1 && n <= kMaxRows);
 
 // Several experts in one pool run a phase (gate||up of all, then the down of all): the same bits as q4_expert each.
 // Under tp the host thread hands both cards' half experts of a layer here at once (fewer pool runs, every core busy).
@@ -31,6 +32,7 @@ struct Q4Job {
   float* out[kMaxRows] = {};
   uint32_t n = 0;
 };
-void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa = best_isa(), uint32_t inter = kQ4Inter);
+void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa = best_isa(), uint32_t inter = kQ4Inter)
+  pre(inter == kQ4Inter || inter == kQ4TpInter);
 
 }  // namespace cpu

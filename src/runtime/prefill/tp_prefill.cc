@@ -66,6 +66,7 @@
 #include "runtime/prefill/gemm_l0.h"
 #include "runtime/prefill/kernels.h"
 #include "runtime/prefill/int8.h"
+#include "runtime/prefill/linear_l0.h"
 #include "runtime/prefill/profile.h"
 #include "kernels/prefill/pf_kernels.h"
 #include "runtime/prefill/step.h"
@@ -141,7 +142,8 @@ struct TpPfCard {
   Control* control(uint32_t h, uint32_t j = 0) { return ctl.as<Control>() + size_t(h) * kMaxPassRuns + j; }
   uint32_t* ids_of(uint32_t h) { return ids.as<uint32_t>() + size_t(h) * s.chunk_cap(); }
   size_t device_bytes() const {
-    return s.bytes() + s.lazy_bytes() + gs::buffer_bytes<l0::Mem, TpPfDeviceSizes>(*this) + (int8 ? int8->bytes() : 0);
+    return s.bytes() + s.lazy_bytes() + s.resident_bytes() + gs::buffer_bytes<l0::Mem, TpPfDeviceSizes>(*this) +
+           (int8 ? int8->bytes() + int8->resident_bytes() : 0);
   }
 
   // The crossing's copy, on the copy engine after `ready`, or in order on the compute list.
@@ -284,7 +286,25 @@ void TpEngine::prepare_prefill() {
           tp_pf_device_sizes(d, pf_cap_, false, uint32_t(drafter_->card(r).tap_layers().size()),
                              slots() > 1 ? std::max(drafter_->card(r).window(), kPair * pf_cap_)
                                          : drafter_->card(r).window()).df_taps);
-    pf_int8_bytes_[r] = k.int8 ? k.int8->bytes() : 0;
+    // the linears' slabs held in the memory the plan leaves free, layer by layer while they fit (the planned context
+    // unchanged): l0-int8 every linear's int8 slabs, l0 the mixer linears' bf16 slabs
+    size_t left = pf_resident_budget_[r];
+    for (const auto& [key, w] : cd(r).model.linears) {
+      const model::LinearId id = key.second;
+      if (id == model::LinearId::LmHead || id == model::LinearId::AB) continue;
+      const bool i8 = pf_backend_ == PrefillBackend::L0Int8;
+      if (!i8 && (id == model::LinearId::GateUp || id == model::LinearId::Down)) continue;
+      const size_t b = i8 ? prefill::Int8State::resident_bytes(w.shape) : size_t(w.shape.K) * w.shape.N * 2;
+      if (b > left) break;
+      left -= b;
+      if (i8)
+        k.int8->make_resident(k.cx, k.kc, w);
+      else
+        prefill::make_resident_l0(k.cx, k.kc, k.s, w);
+    }
+    k.cx.wait();
+    pf_resident_bytes_[r] = pf_resident_budget_[r] - left;
+    pf_int8_bytes_[r] = k.int8 ? k.int8->bytes() + k.int8->resident_bytes() : 0;
     pf_bytes_[r] = k.device_bytes() - pf_int8_bytes_[r];
   }
 }

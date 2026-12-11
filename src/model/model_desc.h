@@ -5,6 +5,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "common/json.h"
 #include "loader/small_layout.h"
 #include "model/qwen35.h"
 
@@ -161,5 +162,10 @@ const ModelDesc& desc_for_architecture(const std::string& architecture);
 // Throws std::runtime_error when the engine cannot run this descriptor: tied
 // embeddings. The loader calls it right after desc_for_architecture.
 void require_loadable(const ModelDesc& desc);
+// config.json (`text_config`, or the top level of a text-only export) held to Qwen3.8's descriptor before a byte is
+// read: the widths, heads and head dims, the GDN dims and conv taps, the vocabulary, the layer pattern and the RoPE the
+// table and the kernels are built for. Throws std::runtime_error naming the key and both values. The loader calls it
+// after require_loadable.
+void check_qwen38_config(const ModelDesc& desc, const common::json::Value& config);
 
 }  // namespace model

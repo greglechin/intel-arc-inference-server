@@ -15,6 +15,7 @@
 #include "l0/kernel.h"
 #include "l0/module.h"
 #include "l0/queue.h"
+#include "l0/sync_event.h"
 #include "runtime/control.h"
 #include "runtime/dflash/dflash_control.h"
 #include "runtime/inkling2/inkling2_buffers.h"
@@ -204,9 +205,14 @@ class Engine {
   using BlockHook = std::function<void(uint32_t end_pos, bool is_block_end)>;
   // With a hook, prefill() cuts its chunks at the snapshot points (runtime::prefill_chunk_rows over kBlock, the
   // stride of a chunk wider than a block) and calls the hook on the host after each chunk that ends at a block end
-  // before the prompt's end (pos == end_pos, no step in flight), then once at the prompt's end (its first id chosen,
-  // head_id() readable). Empty: uniform chunks, no call. Several requests: the selected request's hook.
-  void set_block_hook(BlockHook hook) { block_hook_ = std::move(hook); }
+  // before the prompt's end (pos == end_pos; no step in flight unless store-only), then once at the prompt's end (its
+  // first id chosen, head_id() readable). Empty: uniform chunks, no call. Several requests: the selected request's hook.
+  // `store_only`: a mid-prompt call only stores (save_state, save_kv) and runs once the next chunk is in flight, the
+  // state from the block end's shadow image; otherwise it may read the chunk's scratch (--dump-taps' taps).
+  void set_block_hook(BlockHook hook, bool store_only = true) {
+    block_hook_ = std::move(hook);
+    store_only_hook_ = store_only;
+  }
   size_t state_bytes() const;
   size_t kv_bytes(uint32_t positions) const;
   void save_state(void* host) pre(pending_ == 0);
@@ -380,6 +386,9 @@ class Engine {
   // the state a snapshot stores, copied into `shadow` (the state buffers' images, Buffers::tp_shadow) - before the
   // chunk after it rewrites them. `visit` the walk's index.
   void record_visit_shadow(l0::CmdList& list, uint32_t visit, uint32_t shadow);
+  // One card: the state a snapshot at `pos` stores (state_runs'), copied into the shadow image in the host's layout at
+  // a mid-prompt block end's chunk end - the chunk after it runs while the hook stores the image.
+  void record_state_shadow(l0::CmdList& list, uint32_t pos);
   // The offset of tensor t's image in one tp shadow (the state tensors' buffers whole, in SnapTensor order).
   size_t shadow_image(SnapTensor t) const;
   // The prompt pass's linear, on the walk's scratch (pf_) and its cached int8 input (quantized_).
@@ -446,6 +455,10 @@ class Engine {
   // the next chunks (the positions they read are final) and are joined before prefill() returns.
   bool overlap_kv_ = false;
   std::unique_ptr<l0::CmdList> kv_store_;
+  // one card, inside a store-only mid-prompt hook: save_state reads the shadow image (record_state_shadow), which
+  // shadowed_ signals written.
+  bool store_only_hook_ = true, shadow_ = false;
+  std::unique_ptr<l0::SyncEvent> shadowed_;
   bool prefill_logits_ = false;
   uint32_t prefill_end_ = 0;   // the prompt being recorded ends here (the DFlash 2 drafter's in-window rows)
   // prefill_runs' ending runs, for prefill_head: each slot's prompt end and its head row of the pass (row UINT32_MAX:

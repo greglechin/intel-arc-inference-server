@@ -87,6 +87,7 @@ void walk(Names& out, const model::ModelDesc& d, uint32_t M, bool kv8, bool fold
   }
   const model::GemvShape& ab = d.shape(LinearId::AB);
   out.insert(bf16(M, ab.K, ab.N));
+  if (rows && wide(M)) out.insert(kernels::gdn_rows_prep_variant(d.gdn_layers, k, v));
   out.insert(rows && wide(M) ? kernels::gdn_step_rows_wide_variant(d.gdn_layers, k, v)
              : rows    ? kernels::gdn_step_rows_variant(M, d.gdn_layers, k, v)
              : slots ? kernels::gdn_step_slots_variant(M, d.gdn_layers, k, v, slots)
@@ -177,8 +178,10 @@ const std::set<std::string>& tp_decode_names() {
           if (M <= DecodeScratchDims::kM)
             out.insert(kernels::gdn_step_rows_defer_variant(M, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
         }
-        // a sequence's pending delta-net rows (the 16- and 32-row lists') flushed into its state
-        out.insert(kernels::gdn_step_defer_variant(1, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
+        // a sequence's own verify lists keep its committed delta-net rows pending (the tap verify lists' M = 1..8, the
+        // MTP lists' 1..4 among them); M = 1 also flushes a sequence's pending rows into its state
+        for (uint32_t M = 1; M <= TapVerifyDims::kSlots; ++M)
+          out.insert(kernels::gdn_step_defer_variant(M, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
         for (uint32_t M = 2; M <= kTpDraftRows; ++M) draft(out, folded, h, kv8, rank, M, true, true);
       }
     return out;
@@ -198,6 +201,7 @@ const std::set<std::string>& tp_prefill_names() {
     out.insert(kernels::pf_res_fold_variant(H, 0, G));
     out.insert(kernels::pf_norm_finish_variant(H, G, G));
     out.insert(kernels::pf_tp_res_fold_variant(H, G));
+    out.insert(kernels::pf_norm_finish_quant_variant(H, G));   // the int8 walk's MLP norm
     // The linears: the bf16 walk's dequantised slabs (both stores), the int8 walk's quantiser and requantiser.
     for (LinearId id : {LinearId::QkvZ, LinearId::OutProj, LinearId::Qkv, LinearId::OProj, LinearId::GateUp,
                         LinearId::Down}) {

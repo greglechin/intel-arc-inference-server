@@ -20,9 +20,10 @@ namespace runtime {
 // One card's half (Engine's members for one device) and its crossing buffers.
 struct TpEngine::Card {
   // `wide_seqs`: the sequences of an engine with the 16- and 32-row lists (0: none) - their landing and counters, the
-  // folded row and the decode scratch at their rows, every sequence's pending delta-net rows.
+  // folded row and the decode scratch at their rows; `pend_seqs`: with a proposer every sequence's pending delta-net
+  // rows (0: none).
   Card(l0::Context& c, loader::LoadedModel m, uint32_t max_len, KvCache kv, const tp::Layout& L, bool folded,
-       bool tap_on, uint32_t wide_seqs = 0)
+       bool tap_on, uint32_t wide_seqs = 0, uint32_t pend_seqs = 0)
       : ctx(c),
         model(std::move(m)),
         persist(c, max_len, *model.desc, kv, l0::MemKind::Device),
@@ -50,8 +51,8 @@ struct TpEngine::Card {
         fold_ctr_w(wide_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device,
                                                          sizes(L, folded, tap_on, wide_seqs).fold_ctr_w)
                              : nullptr),
-        gdn_pend(wide_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device,
-                                                       sizes(L, folded, tap_on, wide_seqs).gdn_pend)
+        gdn_pend(pend_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device,
+                                                       sizes(L, folded, tap_on, wide_seqs, pend_seqs).gdn_pend)
                            : nullptr),
         ctl_in(l0::CmdList::regular(c)),
         ctl_out(l0::CmdList::regular(c)) {
@@ -65,8 +66,8 @@ struct TpEngine::Card {
     ctl_out.close();
   }
   // the card's own allocations' sizes (TpCardSizes, runtime/tp_plan.h); df_slots is made by TpEngine.
-  TpCardSizes sizes(const tp::Layout& L, bool folded, bool tap_on, uint32_t wide_seqs = 0) const {
-    return tp_card_sizes(*model.desc, L, folded, tap_on, false, wide_seqs);
+  TpCardSizes sizes(const tp::Layout& L, bool folded, bool tap_on, uint32_t wide_seqs = 0, uint32_t pend_seqs = 0) const {
+    return tp_card_sizes(*model.desc, L, folded, tap_on, false, wide_seqs, pend_seqs);
   }
   l0::Context& ctx;
   loader::LoadedModel model;
@@ -88,8 +89,8 @@ struct TpEngine::Card {
   [[=gs::Outside("host memory: the crossing state words as the last list left them")]] l0::Mem state_host;
   std::unique_ptr<l0::Mem> own;    // folded: this card's folded row
   std::unique_ptr<l0::Mem> tap;    // debug_resid
-  // the 16- and 32-row lists' landing (the other card's tp_send writes it) and counters, every sequence's pending
-  // delta-net rows (sequence q at q x two parities); null without those lists.
+  // the 16- and 32-row lists' landing (the other card's tp_send writes it) and counters, null without those lists;
+  // every sequence's pending delta-net rows (sequence q at q x two parities), null without a proposer.
   std::unique_ptr<l0::Mem> land_w, send_ctr_w, fold_ctr_w, gdn_pend;
   l0::CmdList ctl_in, ctl_out;     // the two copies run() puts around a submission
   std::unique_ptr<TopLogits> top;  // read_top_logits_into's kernels (made at the first call)

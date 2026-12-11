@@ -11,7 +11,7 @@
 
 #if INK_PREFILL
 // The two decode tile layouts into a BF16 GEMM slab. Int8 values widen
-// exactly. Their channel scales are applied once after the FP32 dot.
+// exactly. Their channel scales are applied once after the FP32 dot (the GEMMs' COL_SCALE epilogues).
 __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void pf_ink_slab(__global const uchar* restrict raw, __global ushort* restrict slab,
                           uint K, uint n0, uint width, uint scaled) {
@@ -24,12 +24,6 @@ __kernel void pf_ink_slab(__global const uchar* restrict raw, __global ushort* r
                             : ((__global const ushort*)raw)[src];
     slab[(size_t)k * width + j] = v;
   }
-}
-
-__attribute__((reqd_work_group_size(64, 1, 1)))
-__kernel void pf_ink_scale(__global float* restrict y, __global const float* restrict scale, uint N) {
-  const uint n = get_global_id(0), row = get_group_id(1);
-  y[(size_t)row * N + n] *= scale[n];
 }
 
 __attribute__((reqd_work_group_size(64, 1, 1)))

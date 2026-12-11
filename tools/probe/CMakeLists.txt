@@ -1331,6 +1331,25 @@ add_test(NAME probe_fused_small_cli_test COMMAND python3
   ${CMAKE_CURRENT_SOURCE_DIR}/test_fused_small_cli.py $<TARGET_FILE:probe_fused_small>)
 set_tests_properties(probe_fused_small_cli_test PROPERTIES LABELS host TIMEOUT 30)
 
+# --- probe_i8_tile: pf_gemm_i8's tiles at the int8 pass's dense linear shapes, words compared, timed ------
+# The production pf_gemm_i8 against its 128-row work-groups (pf_gemm_i8_M128: kernels::pf_gemm_i8_wg_m's table).
+set(_pit_kernels "")
+# the hyper-connection up-mix's GEMM (HC8_FIN, 128-row work-groups) with every weight column prefetched
+if(B70_Q4EXP)
+  foreach(D 2048 2560)
+    add_ocloc_kernel(pf_gemm_i8_PF_HCFIN_D${D} SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/prefill/pf_int8.cl
+                     DEFINES PF_GEMM_I8=1 I8_WIDE=1 I8_RASTER=1 HC8_FIN=${D} I8_B_PF_ALL=1
+                     OPTIONS -cl-intel-256-GRF-per-thread)
+    list(APPEND _pit_kernels kernel_pf_gemm_i8_PF_HCFIN_D${D} kernel_pf_gemm_i8_HCFIN_D${D})
+  endforeach()
+endif()
+add_executable(probe_i8_tile probe_i8_tile.cc)
+target_include_directories(probe_i8_tile PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(probe_i8_tile PRIVATE b70_prefill_host b70_runtime b70_l0)
+b70_target_kernel_dir(probe_i8_tile)
+add_dependencies(probe_i8_tile kernel_pf_gemm_i8 kernel_pf_gemm_i8_B16 kernel_pf_gemm_i8_RES kernel_pf_gemm_i8_SILU
+  kernel_pf_gemm_i8_M128 kernel_pf_gemm_i8_M128_B16 kernel_pf_gemm_i8_M128_RES kernel_pf_gemm_i8_M128_SILU ${_pit_kernels})
+
 # --- probe_prefill_split: a full chunk's int4 linears on l0 and l0-int8, itemised ------
 # Production kernels only (pf_dequant_slab +
 # gemm_l0; pf_quant_had + pf_requant_rot + pf_gemm_i8) over the distinct-layer walk; no candidate.

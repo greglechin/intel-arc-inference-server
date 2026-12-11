@@ -84,10 +84,10 @@ MemoryComponents Engine::memory_use() const {
   c.decode_state += own_.bytes();
   // EnginePrefillSizes by name: the plan puts the head's hidden rows in decode state and the tap staging in prefill
   // scratch (MemoryPlan::mtp_hidden, drafter_taps).
-  c.prefill_scratch = (pf_ ? pf_->bytes() + pf_->lazy_bytes() : 0) + (pf_own_.df_taps ? pf_own_.df_taps->size() : 0) +
+  c.prefill_scratch = (pf_ ? pf_->bytes() + pf_->lazy_bytes() + pf_->resident_bytes() : 0) + (pf_own_.df_taps ? pf_own_.df_taps->size() : 0) +
                       (pf_own_.head_rows ? pf_own_.head_rows->size() : 0);
   c.drafter = drafter_ ? drafter_->bytes() : 0;
-  c.int8 = pfx_ && pfx_->int8 ? pfx_->int8->bytes() : 0;
+  c.int8 = pfx_ && pfx_->int8 ? pfx_->int8->bytes() + pfx_->int8->resident_bytes() : 0;
   return c;
 }
 
@@ -116,19 +116,40 @@ void Engine::prepare_prefill() {
   // the a||b B slabs (Qwen3.8 one card), once, outside any chunk (counted by the memory plan).
   prefill::make_route_slabs(pfx_->cx, pfx_->kc, *pf_, model_, 0, model_.desc->layers);
   pfx_->kc.silu_table(pfx_->cx);   // the gate||up epilogues' SiLU table, written once outside any chunk
-  if (prefill_backend() != PrefillBackend::L0Int8) return;
-  if (!pfx_->int8)   // the largest int4 K the h8 walk runs: down's
-    pfx_->int8 = std::make_unique<prefill::Int8State>(ctx_, prefill_int8_max_k(*model_.desc), pf_->chunk_cap());
-  // Every h8 linear's rotated column scales, outside any chunk and
-  // any recording: cached by weight, so after the first call this loop only
-  // looks them up, and no recorded list ever holds the host finish of
-  // pf_colmax_rot.
-  // Not a||b: prefill runs it in bf16 (the dense GEMM, or pf_ab_proj on a tensor-parallel card) on every backend,
-  // over the checkpoint's bf16 weight or an int4 a||b's bf16 copy - never through h8.
-  for (const auto& [key, w] : model_.linears)
-    if (key.second != model::LinearId::LmHead && key.second != model::LinearId::AB &&
-        w.kind == model::WeightKind::Int4)
-      pfx_->int8->scales(pfx_->cx, pfx_->kc, w);
+  const bool i8 = prefill_backend() == PrefillBackend::L0Int8;
+  if (i8) {
+    if (!pfx_->int8)   // the largest int4 K the h8 walk runs: down's
+      pfx_->int8 = std::make_unique<prefill::Int8State>(ctx_, prefill_int8_max_k(*model_.desc), pf_->chunk_cap());
+    // Every h8 linear's rotated column scales, outside any chunk and
+    // any recording: cached by weight, so after the first call this loop only
+    // looks them up, and no recorded list ever holds the host finish of
+    // pf_colmax_rot.
+    // Not a||b: prefill runs it in bf16 (the dense GEMM, or pf_ab_proj on a tensor-parallel card) on every backend,
+    // over the checkpoint's bf16 weight or an int4 a||b's bf16 copy - never through h8.
+    for (const auto& [key, w] : model_.linears)
+      if (key.second != model::LinearId::LmHead && key.second != model::LinearId::AB &&
+          w.kind == model::WeightKind::Int4)
+        pfx_->int8->scales(pfx_->cx, pfx_->kc, w);
+  }
+  // the linears' slabs held in the memory the plan leaves free, layer by layer while they fit (the planned context
+  // unchanged), once a session: l0-int8 every linear's int8 slabs, l0 the mixer linears' bf16 slabs
+  if (pf_resident_made_ || pf_resident_budget_ == 0) return;
+  pf_resident_made_ = true;
+  size_t left = pf_resident_budget_;
+  for (const auto& [key, w] : model_.linears) {
+    const model::LinearId id = key.second;
+    if (id == model::LinearId::LmHead || id == model::LinearId::AB || w.kind != model::WeightKind::Int4) continue;
+    if (!i8 && (id == model::LinearId::GateUp || id == model::LinearId::Down)) continue;
+    const size_t b = i8 ? prefill::Int8State::resident_bytes(w.shape) : size_t(w.shape.K) * w.shape.N * 2;
+    if (b > left) break;
+    left -= b;
+    if (i8)
+      pfx_->int8->make_resident(pfx_->cx, pfx_->kc, w);
+    else
+      prefill::make_resident_l0(pfx_->cx, pfx_->kc, *pf_, w);
+  }
+  pfx_->cx.wait();
+  pf_resident_bytes_ = pf_resident_budget_ - left;
 }
 
 void Engine::drafter_project_staged(uint32_t pos, uint32_t n, uint32_t row0) {

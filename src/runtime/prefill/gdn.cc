@@ -174,6 +174,13 @@ static bool intra_one_launch(const model::ModelDesc& d, bool one_card) { return 
 size_t gdn_chunk_launches(const model::ModelDesc& d, bool one_card) {
   return kGdnChunkLaunches - (dense_bundle(d) ? 1 : 0) - (intra_one_launch(d, one_card) ? 3 : 0);
 }
+uint32_t gdn_call_rows(const model::ModelDesc& d, bool one_card) {
+  return intra_one_launch(d, one_card) ? 256 : tp_scan_v16(d) ? 1024 : PrefillScratchDims::kCMax;
+}
+size_t gdn_rows_launches(const model::ModelDesc& d, bool one_card, uint32_t C) {
+  const uint32_t w = gdn_call_rows(d, one_card);
+  return gdn_chunk_launches(d, one_card) * ((C + w - 1) / w);
+}
 bool ab_on_gemm(const model::ModelDesc& d) { return runtime::prefill_ab_on_gemm(d); }
 void make_route_slabs(Context& cx, KernelCache& kc, PrefillScratch& s, const loader::LoadedModel& m, uint32_t first,
                       uint32_t last) {
@@ -198,9 +205,12 @@ const char* gdn_a2_entry_name() { return gdn_a2_entry(); }
 // entry stays compiled in the same binary (gdn_wy_test still grades it), unbound.
 static const char* gdn_solve_entry() { return "pf_gdn_solve"; }
 
+bool gdn_head_had(const model::ModelDesc& d) { return dense_bundle(d) || tp_scan_v16(d); }
+
 void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, uint32_t C,
                const void* qkvz_partials, const float* ab_out, float* gdn_state,
-               uint16_t* conv_ring, const void* small, uint16_t* y, bool partials_bf16, bool one_card) {
+               uint16_t* conv_ring, const void* small, uint16_t* y, bool partials_bf16, bool one_card,
+               const float* had_sgn, void* xq, float* xs) {
   require(!partials_bf16 || dense_bundle(s.desc()),
           "bf16 qkv||z partials are read by pf_gdn_front: Qwen3.8's 16 / 48 heads");
   require(C > 0, "C must be > 0");
@@ -315,10 +325,14 @@ void gdn_chunk(Context& cx, KernelCache& kc, PrefillScratch& s, uint32_t pos, ui
   profile_wait(cx, Phase::kGdnScan);
   // 10 - the gated head. It belongs to the mixer, not to the caller. Qwen3.8's one-card walk and its tp card run
   //      one sub-group a (position, head), 8 heads a work-group, on the bf16 o the scan wrote (pf_gated_head.cl).
-  if (dense || v16)
-    cx.launch(kc.get(kernels::pf_gated_head_variant(k_heads, heads) + (partials_bf16 ? "_PB" : "_OB"),
-                     "pf_gated_head_sg"),
-              heads / 8, C, 1,
+  //      The int8 pass: pf_gated_head_had, a position's heads a work-group, the row rotated and quantised into xq / xs.
+  require(!xq || ((dense || v16) && had_sgn && xs), "the int8 head is the sub-group form's, with its signs and scales");
+  const std::string head = kernels::pf_gated_head_variant(k_heads, heads) + (partials_bf16 ? "_PB" : "_OB");
+  if (xq)
+    cx.launch(kc.get(head, "pf_gated_head_had"), 1, C, 1,
+              {PtrArg(qkvz_partials), PtrArg(p_o), PtrArg(gated_w), PtrArg(had_sgn), PtrArg(xq), PtrArg(xs)});
+  else if (dense || v16)
+    cx.launch(kc.get(head, "pf_gated_head_sg"), heads / 8, C, 1,
               {PtrArg(qkvz_partials), PtrArg(p_o), PtrArg(gated_w), PtrArg(y), arg_val(C)});
   else
     cx.launch(kc.get(kernels::pf_gated_head_variant(k_heads, heads), "pf_gated_head"), heads, C, 1,

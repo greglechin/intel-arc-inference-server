@@ -61,7 +61,8 @@ bool parse_call(const std::string& block_name, const std::string& body, const js
 
 }  // namespace
 
-Inkling2OutputStream::Inkling2OutputStream(json tools) : tools_(std::move(tools)), seed_(new_call_seed()) {}
+Inkling2OutputStream::Inkling2OutputStream(json tools, bool in_text)
+    : state_(in_text ? State::Text : State::Between), tools_(std::move(tools)), seed_(new_call_seed()) {}
 
 void Inkling2OutputStream::emit(std::vector<Delta>& out, Delta::Kind kind, std::string text) {
   if (text.empty()) return;

@@ -851,7 +851,7 @@ std::unique_ptr<Launch> make_prod(l0::Context& ctx, const kernels::SmallMTuning&
   L->mod = std::make_unique<l0::Module>(ctx, kernels::path(L->name));
   L->k = std::make_unique<l0::Kernel>(*L->mod, kernels::gemm_sm_entry(M, t));   // gemm_sm_wide past 16
   L->k->group_size(kernels::gemm_sm_wg_size(M, t));
-  L->gx = t.N / kernels::gemm_sm_cols(t);
+  L->gx = t.N / kernels::gemm_sm_cols(M, t);
   L->gy = kernels::gemm_sm_grid_y(t);
   L->S = kernels::gemm_sm_out_s(t);
   return L;

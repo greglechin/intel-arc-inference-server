@@ -22,7 +22,7 @@ API built for long coding-agent sessions.
 
 - **Fast writing, on by default.** Every model drafts ahead with its MTP head or a DFlash 2 drafter. Qwen4-35B-A3B
   writes code at **359 t/s** on a single card.
-- **Fast prompts.** Qwen4-35B-A3B reads a 4k prompt at **10,250 t/s** on one card.
+- **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **17,211 t/s** on two cards, a 4k prompt at 11,112 t/s on one card.
 - **Long context on modest hardware.** Qwen3.8-27B's full 262k tokens on one 32 GB card, Qwen4-35B-A3B's 524k, and
   1M tokens on two cards.
 - **Several requests at once.** A coding agent and its subagents share the cards, up to 4 requests a card.
@@ -35,20 +35,20 @@ API built for long coding-agent sessions.
 
 Tokens per second, measured through the server with [BetterBench](https://github.com/GGZ14/BetterBench): sampled,
 its standard profile, thinking off. **Score** is BetterBench's weighted mix of its eight categories. **Prompt** is how
-fast a 4k prompt is read (32k for Flash-Next). Two Arc Pro B70 cards at stock power.
+fast a prompt is read: 4k / 32k.
 
 ### Qwen4-35B-A3B
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **One card** | **310** | **359** | 317 | 478 | 226 | 275 | 176 | 298 | 432 | 10,250 |
-| Two cards, `tp` | 358 | 414 | 374 | 555 | 265 | 331 | 184 | 351 | 471 | 11,472 |
+| **One card** | **309** | **357** | 306 | 474 | 234 | 265 | 178 | 317 | 408 | 10,956 |
+| Two cards, `tp` | 356 | 416 | 379 | 555 | 254 | 310 | 189 | 350 | 490 | 17,127 (32k) |
 
 ### Qwen3.8-Flash-Next
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Two cards, `tp`** | **159** | **214** | 190 | 173 | 113 | 112 | 105 | 128 | 196 | 7,048 |
+| **Two cards, `tp`** | **160** | **215** | 192 | 185 | 109 | 112 | 105 | 108 | 206 | 8,323 (32k) |
 
 <details>
 <summary><b>Several requests at once</b></summary>
@@ -58,8 +58,8 @@ Total tokens per second across all requests, Qwen4-35B-A3B. One request is the s
 
 | Setup | 1 request | 2 requests | 4 requests | 8 requests |
 |---|---:|---:|---:|---:|
-| One card | 272 | 327 | 399 | |
-| Two cards, `tp` | 308 | 359 | 433 | 433 |
+| One card | 271 | 332 | 404 | |
+| Two cards, `tp` | 307 | 355 | 436 | 433 |
 | Two cards, `replica` (a model copy per card) | | 489 | | 710 |
 
 </details>
@@ -68,13 +68,12 @@ Total tokens per second across all requests, Qwen4-35B-A3B. One request is the s
 
 | Model | Setup | Score | Code | Prose | Prompt |
 |---|---|---:|---:|---:|---:|
-| Inkling 2 Mini | one card | 123 | 129 | 101 | 5,367 |
-| Inkling 2 Mini | two cards, `tp` | 145 | 154 | 118 | 8,637 |
-| Qwen3.8-27B | one card | 122 | 148 | 66 | 3,077 |
-| Qwen3.8-27B | two cards, `tp` | 156 | 194 | 89 | 3,763 |
+| Inkling 2 Mini | one card | 194 | 225 | 127 | 5,349 |
+| Inkling 2 Mini | two cards, `tp` | 248 | 288 | 168 | 8,295 |
+| Qwen3.8-27B | one card | 136 | 169 | 71 | 3,276 |
+| Qwen3.8-27B | two cards, `tp` | 173 | 215 | 96 | 4,969 |
 
-Prompt speeds use the faster int8 prompt pass (`--prefill-backend l0-int8`). Longer contexts, first-token times and
-how to reproduce every number: [docs/benchmarks.md](docs/benchmarks.md).
+Prompt speeds use the faster int8 prompt pass (`--prefill-backend l0-int8`) at `--max-len 33280`. More numbers: [docs/benchmarks.md](docs/benchmarks.md).
 
 ---
 
@@ -101,7 +100,7 @@ and the cards' GuC firmware 70.83.0 or newer: older versions hang a card now and
 ([how to check and update](docs/guc-firmware.md)).
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.7.0
+docker pull urakozz/intel-arc-inference-server:1.8.0
 ```
 
 The engine never downloads models. Fetch the one you want into the Hugging Face cache once:
@@ -135,8 +134,8 @@ kernels. The host also needs Intel's compute runtime (`libze-intel-gpu1` 26.40.4
 newer.
 
 ```sh
-tar -xzf intel-inference-server-1.7.0-linux-x86_64.tar.gz
-./intel-inference-server-1.7.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
+tar -xzf intel-inference-server-1.8.0-linux-x86_64.tar.gz
+./intel-inference-server-1.8.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 ```
 
 </details>
@@ -162,7 +161,7 @@ ctest --test-dir build
 
 ```sh
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.7.0"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.8.0"
 
 $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --prefix-split-last
 ```

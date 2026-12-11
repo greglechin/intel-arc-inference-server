@@ -24,8 +24,8 @@ inline constexpr unsigned wfmt(common::ExpertFpFormat format) { return format ==
 inline constexpr unsigned kPartitions = 32;
 // tp's verify rows' attention: a (kv head, block)'s rows over this many work-groups (kol_attn.cl
 // ATTN_RSPLIT, the `_RS2` builds at 2..8 rows; grid z), so its half heads keep one card's work-group count. One card
-// keeps one (measured at 4k: 2 rows +0.08 ms, 4 / 8 rows -0.12 ms of a 14-23 ms step - not taken).
-inline constexpr unsigned kTpAttnRowSplit = 2;
+// splits from 4 rows (the attention at 4k: 4 / 8 rows 1.598 / 2.688 -> 1.478 / 2.566 ms; 2 rows 1.024 -> 1.108, kept).
+inline constexpr unsigned kTpAttnRowSplit = 2, kOneCardAttnRowSplitFrom = 4;
 inline constexpr unsigned kWindowRing = 4096, kDraftRing = 2048;
 inline constexpr std::array<std::pair<unsigned, unsigned>, 6> kInt8Linears{{
     {D::hidden, D::q_n}, {D::hidden, D::kv_n}, {D::hidden, D::q_heads * D::relative_dim}, {D::hidden, 64},
@@ -139,6 +139,10 @@ inline std::string tp_prefill_expert(common::ExpertFpFormat format, bool gate_up
   return prefill_name("tp_prefill_expert", {wfmt(format), gate_up});
 }
 inline constexpr std::string_view kTpPrefillMoe = variant(kPrefillVariants, "tp_prefill_moe");
+// `tp`'s int8 gate||up: the s4 copy against the rows read in place (ink_quant_rot_g64's int8 a 64-k group), the
+// softcapped SwiGLU in its epilogue; grid (1,152 / its columns a work-group, 4 x the sort's items).
+inline constexpr std::string_view kTpPrefillExpertI8 = variant(kPrefillVariants, "tp_prefill_expert_i8");
+inline constexpr unsigned kTpPrefillExpertI8WgN = 288;
 inline constexpr unsigned kTpSwigluGroup = 48;
 // The drafter's layers under tp: a card's 12 q / 4 kv heads and 4,608 MLP columns (bf16_linear at those widths, the
 // context k / v at 512), their prep and attention; the prompt pass's context store at 4 kv heads.

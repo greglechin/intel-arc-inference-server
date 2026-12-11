@@ -1959,8 +1959,10 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
       max_len = cli::settle(c, model, a.max_len_arg, a.mem_reserve, pf, a.kv_cache, drafter_plan);
       slot_lens = {max_len};
     }
+    size_t spare = 0;   // what the plan leaves free: the prompt pass's resident slabs
     const runtime::PrefillPath settled = cli::settle_chunk_cap(c, model, max_len, a.mem_reserve, pf, a.kv_cache,
-                                                               drafter_plan, 0, i, 2, pool.pages != 0 ? &pool : nullptr);
+                                                               drafter_plan, 0, i, 2, pool.pages != 0 ? &pool : nullptr,
+                                                               &spare);
     const uint32_t chunk_cap = settled.chunk_cap;
     const std::string layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
                                                      " KV pages, one up to " + std::to_string(pool.cap)
@@ -1977,6 +1979,7 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
     if (drafter) drafter->attach(*engine);
     if (a.have_pp_backend) engine->set_prefill_backend(a.pp_backend);
     engine->set_prefill_chunk_cap(chunk_cap);
+    engine->set_prefill_resident_budget(spare);
     engine->prepare_prefill();
     std::print(stderr, "card {:d}: max_len {:d}, prefill chunk {:d}, {}\n", i, max_len, chunk_cap,
                engine->memory_line().c_str());
@@ -2610,9 +2613,10 @@ int run(int argc, char** argv) {
     max_len = cli::settle(context, model, max_len_arg, mem_reserve, pp_path, kv_cache, drafter_plan);
     slot_lens = {max_len};
   }
+  size_t spare = 0;   // what the plan leaves free: the prompt pass's resident slabs
   const runtime::PrefillPath settled =
       cli::settle_chunk_cap(context, model, max_len, mem_reserve, pp_path, kv_cache, drafter_plan, 0, 0, 1,
-                            pool.pages != 0 ? &pool : nullptr);
+                            pool.pages != 0 ? &pool : nullptr, &spare);
   const std::string layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +
                                                    " KV pages, one up to " + std::to_string(pool.cap)
                                              : std::to_string(max_len);
@@ -2628,6 +2632,7 @@ int run(int argc, char** argv) {
   if (drafter) drafter->attach(engine);
   if (have_pp_backend) engine.set_prefill_backend(pp_backend);
   engine.set_prefill_chunk_cap(settled.chunk_cap);
+  engine.set_prefill_resident_budget(spare);
   // Prefill setup at load, not in the first request: on l0-int8 this is the
   // one-time rotated column-scale pass.
   engine.prepare_prefill();

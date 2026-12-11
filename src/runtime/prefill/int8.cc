@@ -18,6 +18,7 @@ constexpr uint32_t kRotBlock = 1024;
 void require(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("runtime::prefill::linear_i8: " + what);
 }
+uint8_t* at(const l0::Mem& m, size_t off) { return static_cast<uint8_t*>(m.ptr()) + off; }
 
 // What pf_colmax_rot / pf_requant_rot need of the weight: int4, either layout,
 // zero-extended 1024-k rotation blocks up to the largest K the scratch holds.
@@ -56,7 +57,7 @@ void check_walk(const loader::DeviceWeight& w, uint32_t M, uint32_t max_k, uint3
 template <class COut>
 void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight& w,
           const uint16_t* x, uint32_t M, bool silu, COut c_at, uint32_t ldc, bool resid = false,
-          bool bf16_out = false) {
+          bool bf16_out = false, bool quantised = false) {
   const model::GemvShape& sh = w.shape;
   const std::pair<l0::Mem, l0::Mem>& sc = q.scales(cx, kc, w);   // cached after the first call
   const uint32_t Mp = pad256(M);
@@ -66,33 +67,42 @@ void walk(Context& cx, KernelCache& kc, Int8State& q, const loader::DeviceWeight
   const l0::Mem& bits = q.sign_bits(Kq);
   l0::Kernel& quant = kc(kernels::pf_quant_had_variant(sh.K), "pf_quant_had");
   l0::Kernel& requant = kc(kernels::pf_requant_rot_variant(sh.layout, sh.K != int8_padded_k(sh.K)), "pf_requant_rot");
-  l0::Kernel& gemm =
-      kc(bf16_out ? std::string("pf_gemm_i8_B16") : kernels::pf_gemm_i8_variant(silu, resid), "pf_gemm_i8");
+  const std::string gv = bf16_out ? std::string("pf_gemm_i8_B16") : kernels::pf_gemm_i8_variant(silu, resid);
+  const uint32_t wgm = kernels::pf_gemm_i8_wg_m(Kq, sh.N, Mp);   // the work-group's rows
+  l0::Kernel& gemm = kc(wgm == 128 ? kernels::pf_gemm_i8_m128_variant(gv) : gv, "pf_gemm_i8");
   const uint16_t* sig = silu ? kc.silu_table(cx) : nullptr;   // the SiLU epilogue's table (SILU_SIG)
   const void* scales = sh.layout == 0 ? w.scales->ptr() : nullptr;
   const float* ws = sc.first.as<float>();
+  const l0::Mem* res = q.resident(w.mem.ptr());   // the int8 slabs held for the session: no requant
   l0::Mem& w8 = q.w8_slab();
   const uint32_t ns = slab_cols(sh, q.max_k());
 
-  // x [pad256(M)][K] at pitch K -> xq [pad256(M)][Kq] int8, xs [pad256(M)].
-  cx.launch(quant, Mp, 1, 1,
-            {PtrArg(x), PtrArg(sgn.ptr()), PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()),
-             arg_val(sh.K)});
-  profile_wait(cx, Phase::kI8Quant);
+  // x [pad256(M)][K] at pitch K -> xq [pad256(M)][Kq] int8, xs [pad256(M)] (`quantised`: the producer wrote them)
+  require(!quantised || sh.K == Kq, "a quantised linear's K is not whole rotation blocks");
+  if (!quantised) {
+    cx.launch(quant, Mp, 1, 1,
+              {PtrArg(x), PtrArg(sgn.ptr()), PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()),
+               arg_val(sh.K)});
+    profile_wait(cx, Phase::kI8Quant);
+  }
   for (uint32_t n0 = 0; n0 < sh.N; n0 += ns) {
     const uint32_t wn = std::min(ns, sh.N - n0);
-    cx.launch(requant, wn / 16, int8_padded_k(sh.K) / kRotBlock, 1,
-              {PtrArg(w.mem.ptr()), PtrArg(scales), PtrArg(bits.ptr()), PtrArg(sc.second.ptr()),
-               PtrArg(w8.ptr()), arg_val(n0), arg_val(sh.N), arg_val(sh.K), arg_val(wn)});
-    profile_wait(cx, Phase::kI8Requant);
+    // a resident weight's slab n0 sits at byte Kq x n0, laid out as the walk's w8 slab ([Kq / 4][wn] u32)
+    const void* const b8 = res ? static_cast<const void*>(at(*res, size_t(Kq) * n0)) : w8.ptr();
+    if (!res) {
+      cx.launch(requant, wn / 16, int8_padded_k(sh.K) / kRotBlock, 1,
+                {PtrArg(w.mem.ptr()), PtrArg(scales), PtrArg(bits.ptr()), PtrArg(sc.second.ptr()),
+                 PtrArg(w8.ptr()), arg_val(n0), arg_val(sh.N), arg_val(sh.K), arg_val(wn)});
+      profile_wait(cx, Phase::kI8Requant);
+    }
     if (silu)
-      cx.launch(gemm, Mp / 256, wn / kernels::kPfGemmI8WgN, 1,
-                {PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()), PtrArg(w8.ptr()), PtrArg(ws + n0),
+      cx.launch(gemm, Mp / wgm, wn / kernels::kPfGemmI8WgN, 1,
+                {PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()), PtrArg(b8), PtrArg(ws + n0),
                  PtrArg(c_at(n0)), arg_val(Mp), arg_val(Kq), arg_val(wn), arg_val(ldxq), arg_val(wn),
                  arg_val(ldc), PtrArg(sig)});
     else
-      cx.launch(gemm, Mp / 256, wn / kernels::kPfGemmI8WgN, 1,
-                {PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()), PtrArg(w8.ptr()), PtrArg(ws + n0),
+      cx.launch(gemm, Mp / wgm, wn / kernels::kPfGemmI8WgN, 1,
+                {PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()), PtrArg(b8), PtrArg(ws + n0),
                  PtrArg(c_at(n0)), arg_val(resid ? M : Mp), arg_val(Kq), arg_val(wn), arg_val(ldxq),
                  arg_val(wn), arg_val(ldc)});
     profile_wait(cx, Phase::kI8Gemm);
@@ -184,6 +194,33 @@ size_t Int8State::bytes() const {
   return b;
 }
 
+const l0::Mem* Int8State::resident(const void* w) const {
+  const auto it = resident_.find(w);
+  return it == resident_.end() ? nullptr : &it->second;
+}
+size_t Int8State::resident_bytes(const model::GemvShape& sh) { return size_t(int8_padded_k(sh.K)) * sh.N; }
+size_t Int8State::resident_bytes() const {
+  size_t b = 0;
+  for (const auto& [w, m] : resident_) b += m.size();
+  return b;
+}
+void Int8State::make_resident(Context& cx, KernelCache& kc, const loader::DeviceWeight& w) {
+  check_weight(w, max_k_);
+  const model::GemvShape& sh = w.shape;
+  require(sh.N % kNs == 0, "N = " + std::to_string(sh.N) + " is not a whole number of 1024-column slabs");
+  const std::pair<l0::Mem, l0::Mem>& sc = scales(cx, kc, w);
+  const uint32_t Kq = int8_padded_k(sh.K), ns = slab_cols(sh, max_k_);
+  l0::Mem& m = resident_.try_emplace(w.mem.ptr(), ctx_, l0::MemKind::Device, resident_bytes(sh)).first->second;
+  l0::Kernel& requant = kc(kernels::pf_requant_rot_variant(sh.layout, sh.K != Kq), "pf_requant_rot");
+  for (uint32_t n0 = 0; n0 < sh.N; n0 += ns) {   // the walk's slabs, each where the walk reads it
+    const uint32_t wn = std::min(ns, sh.N - n0);
+    cx.launch(requant, wn / 16, Kq / kRotBlock, 1,
+              {PtrArg(w.mem.ptr()), PtrArg(sh.layout == 0 ? w.scales->ptr() : nullptr),
+               PtrArg(sign_bits(Kq).ptr()), PtrArg(sc.second.ptr()), PtrArg(at(m, size_t(Kq) * n0)), arg_val(n0),
+               arg_val(sh.N), arg_val(sh.K), arg_val(wn)});
+  }
+}
+
 size_t linear_i8_launches(const model::GemvShape& sh, uint32_t max_k) {
   const uint32_t ns = slab_cols(sh, max_k);
   return 1 + 2 * size_t((sh.N + ns - 1) / ns);
@@ -191,12 +228,13 @@ size_t linear_i8_launches(const model::GemvShape& sh, uint32_t max_k) {
 
 void linear_i8(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
                const loader::DeviceWeight& w, const uint16_t* x, uint32_t M, float* out, uint16_t* resid,
-               bool bf16_out) {
+               bool bf16_out, bool quantised) {
   check_walk(w, M, q.max_k(), std::min(q.chunk_cap(), s.chunk_cap()));
   const model::GemvShape& sh = w.shape;
   if (resid) {   // the sums folded into the bf16 residual in the store, `partials` untouched
     require(!out && !bf16_out, "the residual fold replaces partials, not a tensor-parallel or bf16 output");
-    walk(cx, kc, q, w, x, M, /*silu=*/false, [resid](uint32_t n0) { return resid + n0; }, sh.N, /*resid=*/true);
+    walk(cx, kc, q, w, x, M, /*silu=*/false, [resid](uint32_t n0) { return resid + n0; }, sh.N, /*resid=*/true,
+         false, quantised);
     return;
   }
   require(out != nullptr || s.partials.size() >= size_t(pad256(M)) * sh.N * 4,
@@ -205,15 +243,15 @@ void linear_i8(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
   if (bf16_out) {   // the B16 epilogue's pitch is in bf16 elements
     uint16_t* ob = reinterpret_cast<uint16_t*>(out);
     walk(cx, kc, q, w, x, M, /*silu=*/false, [ob](uint32_t n0) { return reinterpret_cast<float*>(ob + n0); }, sh.N,
-         /*resid=*/false, /*bf16_out=*/true);
+         /*resid=*/false, /*bf16_out=*/true, quantised);
     return;
   }
-  walk(cx, kc, q, w, x, M, /*silu=*/false, [out](uint32_t n0) { return out + n0; }, sh.N);
+  walk(cx, kc, q, w, x, M, /*silu=*/false, [out](uint32_t n0) { return out + n0; }, sh.N, false, false, quantised);
 }
 
 void linear_i8_silu(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& q,
                     const loader::DeviceWeight& w, const uint16_t* x, uint32_t M,
-                    uint16_t* out, uint32_t ldx) {
+                    uint16_t* out, uint32_t ldx, bool quantised) {
   // partials untouched: the epilogue writes bf16 x straight into `out` (pad256(M) rows of
   // it, inside the scratch's x, which has chunk_cap rows)
   check_walk(w, M, q.max_k(), std::min(q.chunk_cap(), s.chunk_cap()));
@@ -223,7 +261,8 @@ void linear_i8_silu(Context& cx, KernelCache& kc, PrefillScratch& s, Int8State& 
   // Every slab base is a multiple of 1024 and hence of 32, which keeps the
   // kernel's "atom 0 is gate" true of the global column too.
   static_assert(kNs % 32 == 0, "the slab width must keep the gate||up 32-column phase");
-  walk(cx, kc, q, w, x, M, /*silu=*/true, [out](uint32_t n0) { return out + n0 / 2; }, ldx);
+  walk(cx, kc, q, w, x, M, /*silu=*/true, [out](uint32_t n0) { return out + n0 / 2; }, ldx, false, false,
+       quantised);
 }
 
 }  // namespace runtime::prefill

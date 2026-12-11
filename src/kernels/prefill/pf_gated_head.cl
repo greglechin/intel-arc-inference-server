@@ -134,27 +134,42 @@ __kernel void pf_gated_head(__global const float* restrict qkvz_partials,
 #define QKVZ_T float
 #define QKVZ_F(v) v
 #endif
-__attribute__((reqd_work_group_size(16 * HEAD_SG_N, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void pf_gated_head_sg(__global const QKVZ_T* restrict qkvz_partials,
-                               __global const float* restrict gdn_o,
-                               __global const ushort* restrict gated_w,
-                               __global ushort* restrict x_out, uint m_count) {
-  const uint h = get_group_id(0) * HEAD_SG_N + get_sub_group_id();
-  const uint m = get_group_id(1);
-  const uint l = get_sub_group_local_id();
-  const size_t ob = ((size_t)m * GATED_HEADS + h) * HEAD_DIM + l;
-  const size_t zb = (size_t)m * QKVZ_N + Z_OFF + h * HEAD_DIM + l;
+// Lane l's eight output words of position m, head h: channels l + 16 u in w[u].
+__attribute__((always_inline)) inline void gated_head_sg_words(__global const QKVZ_T* restrict qkvz_partials,
+                                                               __global const float* restrict gdn_o,
+                                                               __global const ushort* restrict gated_w, uint m,
+                                                               uint h, uint l, __private ushort* w) {
+  // sub-group block reads: lane l's value u is element l + 16 u of the head's 128
+  const size_t ob = ((size_t)m * GATED_HEADS + h) * HEAD_DIM;
+  const size_t zb = (size_t)m * QKVZ_N + Z_OFF + h * HEAD_DIM;
+#if HEAD_OBF16
+  const ushort8 o8 = intel_sub_group_block_read_us8((__global const ushort*)gdn_o + ob);   // the scan wrote o_b itself
+#else
+  const float8 o8 = as_float8(intel_sub_group_block_read8((__global const uint*)(gdn_o + ob)));
+#endif
+#if QKVZ_BF16
+  const ushort8 z8 = intel_sub_group_block_read_us8(qkvz_partials + zb);
+#else
+  const float8 z8 = as_float8(intel_sub_group_block_read8((__global const uint*)(qkvz_partials + zb)));
+#endif
+  const ushort8 g8 = intel_sub_group_block_read_us8(gated_w);
+  const ushort gw[8] = {g8.s0, g8.s1, g8.s2, g8.s3, g8.s4, g8.s5, g8.s6, g8.s7};
+#if HEAD_OBF16
+  const ushort ov[8] = {o8.s0, o8.s1, o8.s2, o8.s3, o8.s4, o8.s5, o8.s6, o8.s7};
+#else
+  const float ov[8] = {o8.s0, o8.s1, o8.s2, o8.s3, o8.s4, o8.s5, o8.s6, o8.s7};
+#endif
+  const QKVZ_T zv[8] = {z8.s0, z8.s1, z8.s2, z8.s3, z8.s4, z8.s5, z8.s6, z8.s7};
   float of[8], sq[8], zf[8];
 #pragma unroll
   for (uint u = 0; u < 8; ++u) {
 #if HEAD_OBF16
-    of[u] = bf16f(((__global const ushort*)gdn_o)[ob + 16 * u]);   // the scan wrote o_b itself
+    of[u] = bf16f(ov[u]);
 #else
-    of[u] = bf16f(rne_bf16(gdn_o[ob + 16 * u]));
+    of[u] = bf16f(rne_bf16(ov[u]));
 #endif
     float za = 0.f;
-    za += QKVZ_F(qkvz_partials[zb + 16 * u]);
+    za += QKVZ_F(zv[u]);
     zf[u] = bf16f(rne_bf16(za));
     sq[u] = of[u] * of[u];
   }
@@ -172,8 +187,54 @@ __kernel void pf_gated_head_sg(__global const QKVZ_T* restrict qkvz_partials,
 #pragma unroll
   for (uint u = 0; u < 8; ++u) {
     const ushort n_b = rne_bf16(of[u] * rstd);
-    const ushort t_b = rne_bf16(bf16f(gated_w[l + 16 * u]) * bf16f(n_b));
-    x_out[(size_t)m * GATED_OUT_N + h * HEAD_DIM + l + 16 * u] = rne_bf16(bf16f(t_b) * GATED_ACT(zf[u]));
+    const ushort t_b = rne_bf16(bf16f(gw[u]) * bf16f(n_b));
+    w[u] = rne_bf16(bf16f(t_b) * GATED_ACT(zf[u]));
   }
+}
+__attribute__((reqd_work_group_size(16 * HEAD_SG_N, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void pf_gated_head_sg(__global const QKVZ_T* restrict qkvz_partials,
+                               __global const float* restrict gdn_o,
+                               __global const ushort* restrict gated_w,
+                               __global ushort* restrict x_out, uint m_count) {
+  const uint h = get_group_id(0) * HEAD_SG_N + get_sub_group_id();
+  const uint m = get_group_id(1);
+  const uint l = get_sub_group_local_id();
+  ushort w[8];
+  gated_head_sg_words(qkvz_partials, gdn_o, gated_w, m, h, l, w);
+#pragma unroll
+  for (uint u = 0; u < 8; ++u) x_out[(size_t)m * GATED_OUT_N + h * HEAD_DIM + l + 16 * u] = w[u];
+}
+
+// pf_gated_head_had: the int8 prompt pass's head - each position's words go straight into pf_had.h's rotation and
+// quantisation (pf_int8.cl's pf_quant_had over the row pf_gated_head_sg writes, the same int8 words and scale), not
+// to x_out. Grid (1, M), work-group GATED_HEADS / 8 sub-groups: sub-group b holds 1024-block b, its heads 8 b .. 8 b + 7
+// one after another (head 8 b + i's channel 16 u + l is the block's element 16 (8 i + u) + l, pf_quant_had's v[8 i + u]).
+// xq [M][GATED_OUT_N] int8, xs [M] (the int8 linear's activations), sgn the rotation's signs over GATED_OUT_N.
+#define NBLK (GATED_HEADS / 8)
+#include "prefill/pf_had.h"
+__attribute__((reqd_work_group_size(16 * NBLK, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void pf_gated_head_had(__global const QKVZ_T* restrict qkvz_partials,
+                                __global const float* restrict gdn_o,
+                                __global const ushort* restrict gated_w,
+                                __global const float* restrict sgn, __global char* restrict xq,
+                                __global float* restrict xs) {
+  const uint m = get_group_id(1);
+  const uint b = get_sub_group_id();
+  const uint l = get_sub_group_local_id();
+  __local float red[NBLK];
+  float v[64];
+#pragma unroll
+  for (uint i = 0; i < 8u; ++i) {
+    ushort w[8];
+    gated_head_sg_words(qkvz_partials, gdn_o, gated_w, m, 8u * b + i, l, w);
+    const float8 sg = as_float8(intel_sub_group_block_read8((__global const uint*)(sgn + b * 1024u + i * 128u)));
+    v[8u * i + 0u] = bf16f(w[0]) * sg.s0; v[8u * i + 1u] = bf16f(w[1]) * sg.s1;
+    v[8u * i + 2u] = bf16f(w[2]) * sg.s2; v[8u * i + 3u] = bf16f(w[3]) * sg.s3;
+    v[8u * i + 4u] = bf16f(w[4]) * sg.s4; v[8u * i + 5u] = bf16f(w[5]) * sg.s5;
+    v[8u * i + 6u] = bf16f(w[6]) * sg.s6; v[8u * i + 7u] = bf16f(w[7]) * sg.s7;
+  }
+  pf_had_quant(v, red, xq + (size_t)m * GATED_OUT_N, xs + m);
 }
 #endif
