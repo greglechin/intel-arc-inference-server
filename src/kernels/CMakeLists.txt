@@ -2632,6 +2632,63 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
 endif()
 # ==== Qwen3.8-Flash-Next: the 8-row verify lists under tensor parallel ==== (end) ====
 
+# ==== Qwen3.8-Flash-Next's bf16 projections under tensor parallel ==== (begin) ====
+# Additive only: new names. A card's bf16 GDN and / or QSA projections (model::Q4Forms; kernels::qwen4exp::
+# tp_dense_bf16_variants) at model::q4_tp_card's shapes, at every list's rows (1, 2..4, 5..8 and the 16-row list's ROWG
+# groups): gemv_bf16 at qkv||z 2560 x 8192, q||gate||k||v 2560 x 6656 and out_proj / o_proj 3072 x 2560 (the card's K
+# rows), attn_prep _S1 at 12 / 1 heads (and its int8 KV build), and the bf16 crossing - tp_send over gemv_bf16's one
+# slice and tp_sum of the two cards' (card 0's first) in one binary, at the int4 crossing's landing layout so both
+# forms share the link's landing and counters (kernels::qwen4exp::tp_bf16_cross_variant): the narrow lists' TP_MROWS 32
+# x 40 chunks of 64 columns (_MR32; the int4 gemv sender's 4 slices x 8 rows x 40 chunks), the 16- and 8-row lists'
+# TP_MROWS 16 x 80 chunks of 32 (gemm_sm's _tp sender's). The bf16 slabs at the card's shapes for its prompt pass.
+if(B70_Q4EXP AND B70_TP)
+  set(_q4bt_rows 1)
+  if(B70_MTP)
+    list(APPEND _q4bt_rows 2 3 4)
+  endif()
+  if(B70_MTP AND B70_VERIFY_M8)
+    list(APPEND _q4bt_rows 5 6 7 8 16)
+  endif()
+  foreach(MM ${_q4bt_rows})
+    if(MM EQUAL 16)
+      foreach(_kn "2560 8192" "2560 6656" "3072 2560")   # the 16-row list's row groups (add_gemv_bf16_rowg)
+        separate_arguments(_kn)
+        list(GET _kn 0 _k)
+        list(GET _kn 1 _n)
+        add_gemv_bf16_rowg(${_k} ${_n} _rg)
+      endforeach()
+    else()
+      add_gemv_bf16_variant(${MM} 2560 8192 64 1)   # qkv||z, the card's half
+      add_gemv_bf16_variant(${MM} 2560 6656 64 1)   # q||gate||k||v, the card's half
+      add_gemv_bf16_variant(${MM} 3072 2560 64 1)   # out_proj / o_proj, the card's K rows
+    endif()
+    add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_S1 SOURCE ${ATTN_CL}
+                     DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 FA_Q_HEADS=12 FA_KV_HEADS=1)
+    if(B70_KV8)
+      add_ocloc_kernel(attn_prep_M${MM}_Q12KV1_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                       DEFINES ${CTRL_DEFINES} QNORM_OFF=0 KNORM_OFF=256 KV8_PREP=1 M=${MM} QKV_S=1 FA_Q_HEADS=12
+                               FA_KV_HEADS=1)
+    endif()
+    foreach(R 0 1)
+      if(MM LESS 5)
+        add_ocloc_kernel(tp_cross_M${MM}_K2560_G40_S1_X_R${R}_sum_MR32 SOURCE ${TP_CL}
+                         DEFINES TP_CROSS=1 M=${MM} K=2560 FOLD_G=40 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_MROWS=32)
+      else()
+        add_ocloc_kernel(tp_cross_M${MM}_K2560_G80_S1_X_R${R}_sum SOURCE ${TP_CL}
+                         DEFINES TP_CROSS=1 M=${MM} K=2560 FOLD_G=80 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_MROWS=16)
+      endif()
+    endforeach()
+  endforeach()
+  foreach(row "2560 8192" "2560 6656" "3072 2560")
+    separate_arguments(f UNIX_COMMAND "${row}")
+    list(GET f 0 K)
+    list(GET f 1 N)
+    add_ocloc_kernel(q4_pf_bf16_slab_K${K}_N${N} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/slab_bf16.cl
+                     DEFINES K=${K} N=${N})
+  endforeach()
+endif()
+# ==== Qwen3.8-Flash-Next's bf16 projections under tensor parallel ==== (end) ====
+
 # ==== Qwen3.8-Flash-Next's DFlash 2 drafter ==== (begin) ====
 # Additive only: new names. incoai/Qwen3.8-Flash-Next-DFlash2 (kernels::dflash::kFlashNext): hidden 2560, 32 / 8 heads x
 # 128, FF 7680, block 8, the 2048 window over a 2048-slot ring, conv group 16 x 2 taps, selector rank 256, the target's
@@ -2815,6 +2872,13 @@ if(B70_Q4EXP)
       _q4p_add(attn_prep_M${MM}_Q12KV1 SOURCE ${ATTN_CL} DEFINES ${ATTN_DEFINES} M=${MM} FA_Q_HEADS=12 FA_KV_HEADS=1)
       _q4p_add(q4_qsa_attn_M${MM}_T32_Q12KV1 SOURCE ${Q4_CL}/q4_qsa_attn.cl
                DEFINES ${_ac} M=${MM} TGT=32 ${Q4_LIST_DEFINES} Q4_Q_HEADS=12 Q4_KV_HEADS=1)
+      # a card's bf16 q||gate||k||v (the bf16 projections under tensor parallel)
+      _q4p_add(attn_prep_M${MM}_Q12KV1_S1 SOURCE ${ATTN_CL}
+               DEFINES ${ATTN_DEFINES} M=${MM} QKV_S=1 FA_Q_HEADS=12 FA_KV_HEADS=1)
+      if(B70_KV8)
+        _q4p_add(attn_prep_M${MM}_Q12KV1_S1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
+                 DEFINES ${_kv8d} M=${MM} QKV_S=1 FA_Q_HEADS=12 FA_KV_HEADS=1)
+      endif()
       if(B70_KV8)
         _q4p_add(attn_prep_M${MM}_Q12KV1_KV8 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/kv8.cl
                  DEFINES ${_kv8d} M=${MM} QKV_S=2 FA_Q_HEADS=12 FA_KV_HEADS=1)

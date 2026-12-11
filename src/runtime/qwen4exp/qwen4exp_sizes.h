@@ -1006,7 +1006,8 @@ ExpertTier tp_fill_tier(const model::Qwen4ExpDesc& one, const ExpertBudget& b, u
                         const std::vector<uint32_t>* counts, const std::string& forced = "");
 // A card's tp decode list (flash attention): one card's list (device_launches at Q4Placement::one) with tp_sum after
 // out_proj / o_proj and q4_moe_finish after the down (both crossings' sends are wired into the linear before them:
-// out_proj / o_proj's gemv, and the MoE's down): + 2 a layer. 875 at 48 layers (779 + 96).
+// out_proj / o_proj's gemv, and the MoE's down): + 2 a layer. 875 at 48 layers (779 + 96). A bf16 out_proj / o_proj
+// (model::Q4Forms) sends in a launch of its own: + 1 on each of its group's layers.
 size_t tp_device_launches(const model::Qwen4ExpDesc& one);
 // a card's verify list at M rows - the decode list's with the PLE layer's q4_pf_ple at M > 1 (+2) and,
 // on the head's card, the head's KV pass (10 + M), as one card's verify_device_launches adds them.

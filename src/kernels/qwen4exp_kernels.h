@@ -380,8 +380,10 @@ inline std::string tp_gdn_defer_variant(unsigned M, const Q4Shapes& sh = kFlashN
   return "gdn_step_defer_M" + std::to_string(M) + gdn_suffix(sh.gdn_k_heads / 2, sh.gdn_v_heads / 2) + "_G1";
 }
 static_assert(gdn_pend_layer_bytes(8, 24) == 536576, "src/kernels/CMakeLists.txt's tp PEND_PAR");
-inline std::string tp_attn_prep_variant(unsigned M = 1, const Q4Shapes& sh = kFlashNext) {
-  return attn_prep_variant(M, sh.q_heads / 2, sh.kv_heads / 2);
+// S: q||gate||k||v's slices (2 int4; 1 bf16: gemv_bf16 writes [M][N], the _S1 build)
+inline std::string tp_attn_prep_variant(unsigned M = 1, const Q4Shapes& sh = kFlashNext, unsigned S = 2) {
+  return S == 1 ? attn_prep_s1_variant(M, sh.q_heads / 2, sh.kv_heads / 2)
+                : attn_prep_variant(M, sh.q_heads / 2, sh.kv_heads / 2);
 }
 inline std::string tp_qsa_attn_variant(unsigned M = 1, const Q4Shapes& sh = kFlashNext) {
   return "q4_qsa_attn_M" + std::to_string(M) + "_T32_Q" + std::to_string(sh.q_heads / 2) + "KV" +
@@ -422,6 +424,35 @@ inline std::string tp_wide_sum_tail_variant(unsigned rank, unsigned M = 16, cons
 }
 inline constexpr unsigned tp_out_fold_g(const Q4Shapes& sh = kFlashNext) { return sh.hidden / 64 * kTpOutS; }
 inline constexpr unsigned kTpOutFoldG = tp_out_fold_g();   // 160
+// A bf16 out_proj / o_proj's crossing (model::Q4Forms' gdn / qsa Bf16): gemv_bf16 writes the card's one fp32 slice
+// [M][hidden], tp_send pushes it into the peer's landing (tp_send(mine, peer_land, send_ctr, mine), grid (G, M)) and
+// tp_sum sums the two, card 0's first (the cross()'s arguments and grid (G, M)) - both in one binary, built at the
+// int4 crossing's landing layout so both forms share the link's landing and counters: the narrow lists' at TP_MROWS 32
+// x G 40 chunks of 64 columns (the int4 sender's 4 slices x 8 rows x 40 chunks: the same data words and chunk count),
+// the 16- and 8-row lists' at TP_MROWS 16 x G 80 chunks of 32 (gemm_sm's _tp sender's). Not one card's bits: one card
+// sums the K rows in one chain, the cards each half and then the two halves - judged, not bitwise.
+inline constexpr unsigned tp_bf16_fold_g(bool wide, const Q4Shapes& sh = kFlashNext) {
+  return wide ? sh.hidden / 32 : sh.hidden / 64;
+}
+inline std::string tp_bf16_cross_variant(unsigned rank, unsigned M, bool wide, const Q4Shapes& sh = kFlashNext) {
+  return "tp_cross_M" + std::to_string(M) + "_K" + std::to_string(sh.hidden) + "_G" +
+         std::to_string(tp_bf16_fold_g(wide, sh)) + "_S1_X_R" + std::to_string(rank) + "_sum" + (wide ? "" : "_MR32");
+}
+// A tp card's bf16 projections at M rows beside its int4 arm (tp_decode_variants, tp_wide_variants): gemv_bf16 (the
+// 16-row list's ROWG groups) at the card's qkv||z and out_proj, q||gate||k||v and o_proj, the card's attn_prep _S1,
+// and the bf16 crossing.
+inline std::string bf16_m_variant(unsigned M, unsigned K, unsigned N);
+inline std::vector<std::string> tp_dense_bf16_variants(const model::Qwen4ExpDesc& card, unsigned rank, unsigned M,
+                                                       bool wide, const Q4Shapes& sh) {
+  const bool g = card.forms.gdn == model::Q4Form::Bf16, q = card.forms.qsa == model::Q4Form::Bf16;
+  std::vector<std::string> v;
+  if (g) v.push_back(bf16_m_variant(M, sh.hidden, card.qkvz_n()));
+  if (q) v.push_back(bf16_m_variant(M, sh.hidden, card.qkvg_n()));
+  if (q) v.push_back(tp_attn_prep_variant(M, sh, 1));
+  if (g || q) v.push_back(bf16_m_variant(M, card.q_n(), sh.hidden));
+  if (g || q) v.push_back(tp_bf16_cross_variant(rank, M, wide, sh));
+  return v;
+}
 
 // The reused kernels at this family's shapes.
 inline std::string embed_variant(unsigned M, const Q4Shapes& sh = kFlashNext) {   // embed_gather_M1_D2560
@@ -501,7 +532,6 @@ inline std::vector<std::string> kv8_variants(std::vector<std::string> v, bool kv
 // another set's): what a one-card list at M rows binds for them beside the int4 arm's names - gemv_bf16 (the 16-row
 // list's ROWG groups, bf16_m_variant) for qkv||z and out_proj, q||gate||k||v and o_proj, attn_prep _S1 (q||gate||k||v
 // as one slice), and the combine folding out_proj's / o_proj's one slice (_S1).
-inline std::string bf16_m_variant(unsigned M, unsigned K, unsigned N);
 inline std::vector<std::string> dense_bf16_variants(const model::Qwen4ExpDesc& d, unsigned M) {
   const Q4Shapes& sh = shapes(d);
   const bool g = d.forms.gdn == model::Q4Form::Bf16, q = d.forms.qsa == model::Q4Form::Bf16;
@@ -1052,11 +1082,14 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
     for (const std::string& n : {pf_ple_gather_variant(ple_bf16_scale, C, false, sh),
                                  pf_bf16_slab_variant(sh.ple_e(), sh.ple_kv_n()), pf_ple_variant(C, sh)})
       v.push_back(n);
-  for (const model::Q4LinearId id :
-       {model::Q4LinearId::GdnQkvz, model::Q4LinearId::QsaQkvg, model::Q4LinearId::GdnOut}) {
+  // (out_proj's int4 slab is o_proj's: the same K; o_proj's own where out_proj is bf16)
+  const bool o_alone = c.linear(model::Q4LinearId::GdnOut).kind == model::WeightKind::Bf16;
+  for (const model::Q4LinearId id : {model::Q4LinearId::GdnQkvz, model::Q4LinearId::QsaQkvg,
+                                     o_alone ? model::Q4LinearId::QsaO : model::Q4LinearId::GdnOut}) {
     const model::Q4Linear l = c.linear(id);
-    v.push_back(pf_int4_slab_variant(l.shape.K, l.shape.N, wide));
+    if (l.kind == model::WeightKind::Int4) v.push_back(pf_int4_slab_variant(l.shape.K, l.shape.N, wide));
   }
+  for (const std::string& n : pf_dense_bf16_variants(c)) v.push_back(n);   // the card's bf16 projections' slabs
   if (one.dense())   // the card's gate||up half; down is out_proj's half, its crossing the mixer's
     for (const std::string& n : pf_dense_variants(c, C, false, sh)) v.push_back(n);
   return v;
@@ -1345,6 +1378,7 @@ inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card
       kernels::tp_argmax_variant(M, card.vocab, card.vocab_used, rank * card.vocab),
   };
   if (card.gdn_z_n() != card.q_n()) v.push_back(tp_wide_out_variant(card.gdn_z_n(), M, sh));   // out_proj's K
+  for (const std::string& n : tp_dense_bf16_variants(card, rank, M, true, sh)) v.push_back(n);
   return v;
 }
 
@@ -1363,6 +1397,7 @@ inline std::vector<std::string> tp_decode_variants(const model::Qwen4ExpDesc& on
       kernels::gemv_variant(M, one.hidden, c.qkvg_n(), 2, 0), tp_out_gemv_variant(M, c.q_n(), sh),
       tp_head_variant(M, one.hidden, c.vocab), kernels::tp_argmax_variant(M, c.vocab, c.vocab_used, rank * c.vocab)};
   if (c.gdn_z_n() != c.q_n()) v.push_back(tp_out_gemv_variant(M, c.gdn_z_n(), sh));   // out_proj's K beside o_proj's
+  for (const std::string& n : tp_dense_bf16_variants(c, rank, M, false, sh)) v.push_back(n);
   if (verify && M > 1 && sh.ple_heads) v.push_back(pf_ple_verify_variant(sh));
   if (one.dense()) {   // the card's gate||up half and its SiLU, the PLE prologue's fold of tp_sum's row
     const model::GemvShape gu = c.linear(model::Q4LinearId::MlpGateUp).shape;
@@ -1469,6 +1504,10 @@ inline std::vector<std::string> pool_variants(bool kv8, bool tp, bool mtp, bool 
         add(n);
         if (kv8) add(kv8_variant(n));
       }
+    if (tp && &sh == &kFlashNext) {   // a card's bf16 q||gate||k||v (tp_dense_bf16_variants)
+      add(tp_attn_prep_variant(M, sh, 1));
+      if (kv8) add(kv8_variant(tp_attn_prep_variant(M, sh, 1)));
+    }
   }
   for (const unsigned C : {kPfC, kPfCWide, 8192u, kPfCMax})   // a set's walks: 2048, 4096 and 8192 rows
     if (&sh == &kFlashNext || C <= 8192u) add(pf_qsa_variant(C, false, sh));

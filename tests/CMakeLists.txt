@@ -2940,6 +2940,15 @@ if(B70_Q4EXP)
   add_test(NAME qwen4exp_pool_names_test COMMAND qwen4exp_pool_names_test
     --kv8 ${_sw_kv8} --tp ${_sw_tp} --mtp ${_sw_mtp} --m8 ${_sw_m8} ${_q4pool})
   set_tests_properties(qwen4exp_pool_names_test PROPERTIES LABELS qwen4exp)
+  # Host: every name the lists bind with the GDN and / or QSA projections bf16 (one card, tp, both KV forms, the prompt
+  # pass, the paged twins) is in the build's kernel manifest.
+  if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
+    add_executable(qwen4exp_bf16_names_test kernels/qwen4exp_bf16_names_test.cc)
+    target_include_directories(qwen4exp_bf16_names_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+    target_link_libraries(qwen4exp_bf16_names_test PRIVATE b70_qwen4exp_model)
+    add_test(NAME qwen4exp_bf16_names_test COMMAND qwen4exp_bf16_names_test ${CMAKE_BINARY_DIR}/kernel_manifest.txt)
+    set_tests_properties(qwen4exp_bf16_names_test PROPERTIES LABELS qwen4exp)
+  endif()
   # F2 on the card: every binary of the block at the real shapes against qwen4exp_ref.h (no checkpoint);
   # --bench-attn (evidence: attn_v2 at 24 / 2 against the sparse kernel) and --ple-rate opt-in.
   add_executable(qwen4exp_kernels_test kernels/qwen4exp_kernels_test.cc)

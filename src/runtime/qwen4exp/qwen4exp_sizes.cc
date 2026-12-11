@@ -1045,7 +1045,11 @@ ExpertTier tp_fill_tier(const model::Qwen4ExpDesc& one, const ExpertBudget& b, u
 }
 
 size_t tp_device_launches(const model::Qwen4ExpDesc& one) {
-  return device_launches(one, model::Q4Placement::one(one), 0) + size_t(2) * one.layers;
+  // a bf16 out_proj / o_proj's send is its own launch (gemv_bf16 has none folded in): + 1 on each such layer
+  const uint32_t qsa = one.qsa_before(one.layers);
+  const size_t bf16_sends = (one.forms.gdn == model::Q4Form::Bf16 ? one.layers - qsa : 0) +
+                            (one.forms.qsa == model::Q4Form::Bf16 ? qsa : 0);
+  return device_launches(one, model::Q4Placement::one(one), 0) + size_t(2) * one.layers + bf16_sends;
 }
 
 size_t tp_verify_launches(const model::Qwen4ExpDesc& one, uint32_t M, bool head) {

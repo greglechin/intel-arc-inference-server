@@ -331,8 +331,9 @@ class Walk {
     require(tp_->link && tp_->moe && tp_->card && tp_->embed && tp_->slots,
             "a tensor-parallel list without its crossings, card, embedding or slots");
     const model::Qwen4ExpDesc& c = *tp_->card;
-    require(model::q4_dense_name(d_.forms) == "int4" && d_.forms.shared == model::Q4Form::Int4 && !d_.dense(),
-            "tensor parallel runs a MoE int4 export (" + d_.name + "; a dense model's card down is split-K " +
+    require(d_.forms.shared == model::Q4Form::Int4 && !d_.dense(),
+            "tensor parallel runs a MoE export with int4 shared experts (" + d_.name +
+                "; a dense model's card down is split-K " +
                 std::to_string(c.dense_dn_s) + " where the crossing folds " + std::to_string(kq::kTpOutS) + ")");
     require((d_.dense() ? c.dense_inter * 2 == d_.dense_inter : c.moe_inter == kq::tp_inter(sh())) &&
                 c.q_heads * 2 == d_.q_heads && c.gdn_v_heads * 2 == d_.gdn_v_heads,
@@ -402,9 +403,22 @@ class Walk {
   // The wide lists at the shape set's hc_tail_rows hold it back for the next combine (combine(): with its norm weights the _HCT form, tp_sum(buf, land,
   // sum_ctr, state, spin_limit, ctrl, H, inj, norm_w, xn), grid (1, M), which folds the sum into H and writes xn as
   // q4_hc_combine_norm _S1 does instead of writing the sum).
+  // A bf16 linear's send (bf16_send) is summed by its own binary's tp_sum, at once (no HC tail).
   void cross(void* buf, const TpLink* via = nullptr) {
     const TpLink* t = via ? via : tp_->link;
     slices_ = 1;
+    if (bf16_sent_) {
+      bf16_sent_ = false;
+      l0::Kernel& k = kernel(kq::tp_bf16_cross_variant(t->rank, M_, wide(), sh()), "tp_sum", kq::kTpWg);
+      k.arg_ptr(0, buf);
+      k.arg_ptr(1, t->land);
+      k.arg_ptr(2, buf);
+      k.arg_ptr(3, t->fold_ctr);
+      k.arg_ptr(4, t->state);
+      k.arg<uint32_t>(5, t->spin_limit);
+      launch(k, kq::tp_bf16_fold_g(wide(), sh()), M_);
+      return;
+    }
     const auto sum = [this, buf, t](const float* w) {
       const bool hct = w != nullptr;
       l0::Kernel& k = kernel(hct ? kq::tp_wide_sum_tail_variant(t->rank, M_, sh())
@@ -652,8 +666,22 @@ class Walk {
       return t && !send ? kernels::gemm_sm_out_s(*t) : s.S;
     }
     require(w.kind == model::WeightKind::Bf16, "gemv_bf16 bound to a non-bf16 weight");
+    // a card's bf16 row-parallel linear (out_proj / o_proj: N hidden) never skips its crossing
+    require(!card() || s.N != d_.hidden || send, "a tensor-parallel bf16 out_proj / o_proj without its crossing");
     bf16_linear(w.mem.ptr(), s.K, s.N, x, out.ptr(), out.size());
+    if (send) bf16_send(out.ptr(), *send);
     return 1;
+  }
+  // A bf16 out_proj / o_proj's send under tp (gemv_bf16 has none folded in): tp_send(mine, peer_land, send_ctr, mine)
+  // over its one slice, grid (G, M) - kernels::qwen4exp::tp_bf16_cross_variant, whose tp_sum cross() binds next.
+  void bf16_send(void* mine, const TpLink& t) {
+    l0::Kernel& k = kernel(kq::tp_bf16_cross_variant(t.rank, M_, wide(), sh()), "tp_send", kq::kTpWg);
+    k.arg_ptr(0, mine);
+    k.arg_ptr(1, t.peer_land);
+    k.arg_ptr(2, t.send_ctr);
+    k.arg_ptr(3, mine);
+    launch(k, kq::tp_bf16_fold_g(wide(), sh()), M_);
+    bf16_sent_ = true;
   }
 
   void layer(uint32_t l) {
@@ -1010,7 +1038,7 @@ class Walk {
     {
       // attn_prep(ctrl, qkv_partials, fa_small, rope, attn_q, attn_gate, kv_k, kv_v), grid (24 + 2, M)
       // d.kv8: kv8.cl's attn_prep_kv8 (q rotated; K, V rotated int8 + their scales, two more arguments)
-      const std::string pv = card() ? kq::tp_attn_prep_variant(M_, sh()) : kq::attn_prep_q4_variant(M_, S, sh());
+      const std::string pv = card() ? kq::tp_attn_prep_variant(M_, sh(), S) : kq::attn_prep_q4_variant(M_, S, sh());
       l0::Kernel& k = d_.kv8 ? kernel(pg(t, kq::kv8_variant(pv)), "attn_prep_kv8", kWgAttnPrep)
                              : kernel(pg(t, pv), "attn_prep", kWgAttnPrep);
       k.arg_ptr(0, ctrl_);
@@ -1661,6 +1689,7 @@ class Walk {
   int tail_layer_ = -1;
   size_t folds_ = 0;           // the combines taken into a tail
   uint32_t slices_ = 1;        // the pending mixer GEMV's split-K (HcSrc::Slices)
+  bool bf16_sent_ = false;     // tp: a bf16 out_proj / o_proj sent its slice; cross() sums it (bf16_send)
   int layer_ = -1, pending_layer_ = -1;
   bool alone_ = false;         // inside a draft run: the request's own step (rows() false)
   bool run_wide_ = false;      // inside an 8-row run of a verify over several requests: its parts the wide forms
