@@ -374,7 +374,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
                       const runtime::qwen4exp::ExpertTier* tier, const runtime::qwen4exp::ExpertTier* tier1, bool mtp,
                       uint32_t pf_rows, std::chrono::steady_clock::time_point t0, double open_s, double checks_s,
                       bool ple_ssd, const std::string& weights_cache, const Q4LoadedModel* share,
-                      const Q4Sources& sources, const std::string& source_lines) {
+                      const Q4Sources& sources, const std::string& source_lines, bool draft_head) {
   namespace rq = runtime::qwen4exp;
   const bool int8 = lm_form == LmHeadForm::Int8;
   const model::Qwen4ExpDesc card[2] = {model::q4_tp_card(d, 0), model::q4_tp_card(d, 1)};
@@ -587,6 +587,11 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
     P.bytes += fm.size();
     P.lm_head = upload_lm_head(ctx, imm[r], lm + size_t(r) * card[r].vocab * d.hidden, d.hidden, card[r].vocab, int8,
                                m.lm_head_quant_seconds, P.bytes);
+    if (draft_head && !int8) {
+      size_t drafter_bytes = 0;
+      P.draft_head = upload_lm_head(ctx, imm[r], lm + size_t(r) * card[r].vocab * d.hidden, d.hidden, card[r].vocab,
+                                    true, m.lm_head_quant_seconds, drafter_bytes);
+    }
     const bool head = mtp && placement.holds_mtp(r);   // the MTP head whole, one card's layer
     if (head) {
       ck.repack_mtp(hosts[0]);
@@ -705,7 +710,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
                             uint32_t layers_limit, bool mtp, const runtime::qwen4exp::ExpertTier* tier,
                             const runtime::qwen4exp::ExpertTier* tier1, uint32_t pf_rows, bool kv8, bool ple_ssd,
                             bool pf_int8, const std::string& weights_cache, const Q4LoadedModel* host_share,
-                            const Q4Sources& sources) {
+                            const Q4Sources& sources, bool draft_head) {
   const auto t0 = std::chrono::steady_clock::now();
   const Opened o = open(snapshot_or_repo);
   const QuantConfig qc = check_qwen4exp_checkpoint_config(o.cfg);
@@ -768,7 +773,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
   const char* forced = std::getenv("B70_Q4_RESIDENT");
   if (placement.tp) {
     return load_tp(devices, o, ck, set, full, d, scan, max_len, placement, lm_form, caps, reserve, forced, tier, tier1, mtp,
-                   pf_rows, t0, open_s, checks_s, ple_ssd, weights_cache, host_share, sources, ov.lines);
+                   pf_rows, t0, open_s, checks_s, ple_ssd, weights_cache, host_share, sources, ov.lines, draft_head);
   }
   const runtime::qwen4exp::ExpertTier T =
       tier ? *tier
@@ -934,6 +939,11 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
       P.bytes += fm.size();
       // lm_head: int8 rows + fp32 scales for gemv_i8w, or bf16 tiles for gemv_bf16.
       P.lm_head = upload_lm_head(ctx, imm, ck.lm_head(), d.hidden, d.vocab, int8, m.lm_head_quant_seconds, P.bytes);
+      if (draft_head && !int8) {
+        size_t drafter_bytes = 0;
+        P.draft_head = upload_lm_head(ctx, imm, ck.lm_head(), d.hidden, d.vocab, true, m.lm_head_quant_seconds,
+                                      drafter_bytes);
+      }
       if (mtp) {
         ck.repack_mtp(hosts[0]);
         P.mtp = std::make_unique<Q4Layer>(upload_layer(up, hosts[0], P.bytes));

@@ -369,14 +369,15 @@ class Walk {
     require((&b_->desc == &c || in_run_) && b_->placement.devices == 1 && b_->device == 0,
             "the buffers are not the card's");
     require(part_.first == 0 && part_.end == d_.layers && part_.layers.size() == d_.layers && part_.final_mixer &&
-                part_.lm_head && part_.lm_head->kind == model::WeightKind::Int8 && part_.rope,
-            "the card's part is not every layer's half with the final mixer and the int8 head");
+                part_.lm_head && part_.rope,
+            "the card's part is not every layer's half with the final mixer and the head");
     require(part_.lm_head->shape.N == c.vocab, "lm_head is not the card's vocabulary half");
+    const bool int8 = part_.lm_head->kind == model::WeightKind::Int8;   // else bf16 (--lm-head bf16)
     const bool tbl = part_.layers[0].expert_row != nullptr;
     const unsigned rank = tp_->link->rank;
-    std::vector<std::string> need = wide() ? kq::tp_wide_variants(c, rank, tbl, M_, sh())
+    std::vector<std::string> need = wide() ? kq::tp_wide_variants(c, rank, tbl, M_, sh(), int8)
                                            : kq::tp_decode_variants(d_, rank, tbl, M_, spec_.kind == ListKind::Verify,
-                                                                    spec_.opt.force_per_row_moe);
+                                                                    spec_.opt.force_per_row_moe, int8);
     if (wide())   // the one-card wide-form binaries of the replicated rows (16 or 5..8 rows)
       for (const std::string& v : {kq::embed_variant(M_, sh()), kq::wide_qsa_variant(M_, sh()), kq::route_variant(M_, sh()),
                                    kq::hc_combine_norm_variant(M_, HcSrc::Slices, 1, true, sh())})
@@ -386,7 +387,7 @@ class Walk {
     if (df) need.push_back(kq::tap_mean_variant(sh(), kq::taps_at_read(sh()) ? 1 : 0));
     if (spec_.kind != ListKind::Decode && part_.mtp)
       for (const std::string& v : spec_.kind == ListKind::Draft
-                                      ? kq::draft_variants(true, sh())
+                                      ? kq::draft_variants(int8, sh())
                                       : std::vector<std::string>{kq::mtp_variant(M_, false, sh())})
         need.push_back(v);
     for (const std::string& v : kq::kv8_variants(need, d_.kv8))

@@ -52,6 +52,9 @@
 //       same, and with several requests on one card the shared 16 rows' stage (Qwen4ExpEngine::build_rows), on
 //       tp the row cards (Qwen4ExpTpEngine::build_rows); under tp the prompt pass's rows startup picks (the 8192-row
 //       scratch up to 98304) fit with every routed expert still on the cards.
+//   17. The bf16 output head (--lm-head bf16), Flash-Next and Qwen4-35B-A3B: every mode, pass, KV form and proposer at
+//       1, 2 and 4 requests, at 65536 and the longest auto: the head's bytes (and the drafter's int8 copy) on the
+//       devices holding it, nothing else moved, and with the tier it fits.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -1348,6 +1351,95 @@ int main(int argc, char** argv) {
     std::printf("Qwen4-35B-A3B with its DFlash 2 drafter: %zu configurations (one card, tp; l0 / l0-int8; kv bf16 / "
                 "int8; int8 and int4 drafters; 1, 2, 4 and 8 requests; 65536 and the longest auto) planned and fit\n",
                 df_cases);
+    // --- 17. The bf16 output head (b70-serve --lm-head bf16) - Flash-Next and Qwen4-35B-A3B, every mode, pass, KV
+    // form and proposer, 1 / 2 / 4 requests, at 65536 and the longest context that keeps every card an expert cache:
+    // the plan builds; each device holding the head (tp: both, the vocabulary halves) carries exactly the bf16 rows'
+    // bytes past the int8 ones, and beside the DFlash drafter also the int8 form it reads (Q4DevicePart::draft_head);
+    // with the tier it fits (Flash-Next on one card: the arithmetic only, it never fits one). Replica runs one card's
+    // plan a card, replica-tp tp's a pair. The second checkpoint's weights (--dense-from int4, --experts-from) change
+    // no size: they are re-rounded or regrouped into the export's int4 g64 layout.
+    size_t head_cases = 0;
+    for (const Qwen4ExpDesc* base : {&ours, &m})
+      for (const int mode : {0, 2})   // one card, tp
+        for (const bool pf_int8 : {false, true})
+          for (const bool kv8 : {false, true})
+            for (const int spec : {0, 1, 2})   // off, the MTP head, the DFlash drafter
+              for (const uint32_t n : {1u, 2u, 4u}) {
+                if (n > rq::max_seqs(mode == 0 ? 1 : 2)) continue;
+                Qwen4ExpDesc d = *base;
+                d.pf_int8 = pf_int8;
+                d.kv8 = kv8;
+                d.seqs = n;
+                const bool tp = mode == 2, mtp = spec == 1, flash_next = base == &ours;
+                const model::DFlashDesc df_desc = flash_next ? flash_next_drafter(ours) : qd;
+                const model::DFlashDesc* df = spec == 2 ? &df_desc : nullptr;
+                const loader::DraftFormat fmt = loader::DraftFormat::Int4G64;
+                const auto place = [&] {
+                  return tp ? Q4Placement::tp2(d, model::Q4TpEnds::Split) : Q4Placement::one(d);
+                };
+                const auto plan = [&](uint32_t L, bool int8) {
+                  return tp ? rq::tp_plan(d, place(), L, int8, mtp, false, true, rq::kPfC, df, fmt)
+                            : rq::plan(d, place(), L, int8, mtp, false, true, rq::kPfC, df, fmt);
+                };
+                const auto budget = [&](uint32_t L) {
+                  return tp ? rq::tp_expert_budget(d, place(), L, false, mtp, true, caps, kReserve, rq::kPfC, df, fmt)
+                            : rq::expert_budget(d, place(), L, false, mtp, true, caps, kReserve, rq::kPfC, df, fmt);
+                };
+                const bool fits_one = !flash_next || tp;
+                uint32_t longest = 65536;
+                for (uint32_t L = 131072; L <= d.trained_max_len && fits_one; L *= 2) {
+                  try {
+                    const rq::ExpertBudget b = budget(L);
+                    if (b.cache[0] == 0 || (b.devices == 2 && b.cache[1] == 0)) break;
+                  } catch (const std::exception&) {
+                    break;
+                  }
+                  longest = L;
+                }
+                for (const uint32_t L : {65536u, longest}) {
+                  const std::string what =
+                      std::format("bf16 head: {} {} request(s), {}, {}, kv {}, {} at {}", d.name, n,
+                                  tp ? "tp" : "one card", pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
+                                  spec == 0 ? "no proposer" : mtp ? "MTP" : "DFlash", L);
+                  try {
+                    const std::vector<rq::DevicePlan> pb = plan(L, false), pi = plan(L, true);
+                    CHECK_EQ(pb.size(), pi.size());
+                    for (uint32_t dev = 0; dev < pb.size(); ++dev) {
+                      const Qwen4ExpDesc c = tp ? model::q4_tp_card(d, dev) : d;
+                      const bool head = tp || dev + 1 == pb.size();
+                      const size_t more = loader::q4_lm_head_bytes(c, false) - loader::q4_lm_head_bytes(c, true);
+                      CHECK_EQ(pb[dev].weights - pi[dev].weights, head ? more : 0);
+                      CHECK_EQ(pb[dev].drafter - pi[dev].drafter, head && df ? loader::q4_lm_head_bytes(c, true) : 0);
+                      CHECK_EQ(pb[dev].kv, pi[dev].kv);
+                      CHECK_EQ(pb[dev].scratch, pi[dev].scratch);
+                    }
+                    if (fits_one) {
+                      const rq::ExpertBudget b = budget(L);
+                      CHECK(!b.int8_head);
+                      std::vector<rq::DevicePlan> fit;
+                      if (tp) {
+                        for (uint32_t r = 0; r < 2; ++r) {
+                          std::vector<rq::DevicePlan> c{pb[r]};
+                          rq::apply_tier(c, model::q4_tp_card(d, r), rq::tp_fill_tier(d, b, r, nullptr));
+                          fit.push_back(c[0]);
+                        }
+                      } else {
+                        fit = pb;
+                        rq::apply_tier(fit, d, rq::fill_tier(d, b, nullptr));
+                      }
+                      CHECK(rq::fits(fit, caps, kReserve));
+                      if (L == longest && n == 4 && kv8 == pf_int8)
+                        std::printf("%s: f %.4f\n", what.c_str(), b.f());
+                    }
+                    ++head_cases;
+                  } catch (const std::exception& e) {
+                    std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
+                    CHECK(false);
+                  }
+                }
+              }
+    std::printf("bf16 head: %zu configurations (Flash-Next, Qwen4-35B-A3B; one card, tp; l0 / l0-int8; kv bf16 / int8; "
+                "no proposer, MTP, DFlash; 1, 2 and 4 requests; 65536 and the longest auto) planned\n", head_cases);
   }
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",

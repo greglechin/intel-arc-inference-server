@@ -6,7 +6,8 @@
 // for the batched draft's rerank, and the drafter itself is built on card 0 (attach_split moves its selector to card 1;
 // a request's own draft splits the candidates by the cards' halves).
 // Several requests (desc.seqs > 1): the engine gives the drafter a session a request; attach() builds each request's
-// lists over its own Controls.
+// lists over its own Controls. Beside a bf16 output head (--lm-head bf16) the drafter reads the int8 form the loader
+// made for it (Q4DevicePart::draft_head, load_qwen4exp's draft_head): its own head stays int8.
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -59,18 +60,22 @@ inline std::unique_ptr<loader::DeviceWeight> whole_int8_head(l0::Context& ctx, c
 struct Q4Drafter {
   // the card the drafter's weights load on: the last (tp: card 0, beside its layers)
   static l0::Context& card(const std::vector<l0::Context*>& ctx, bool tp) { return tp ? *ctx.front() : *ctx.back(); }
+  // part `p`'s int8 head (tp: its vocabulary half): the head, or beside a bf16 one the drafter's int8 form
+  static const loader::DeviceWeight& int8_head(const loader::Q4DevicePart& p) {
+    return p.draft_head ? *p.draft_head : *p.lm_head;
+  }
   // `w`: the drafter's weights, loaded on card(ctx, tp)
   Q4Drafter(const std::vector<l0::Context*>& ctx, const loader::Q4LoadedModel& m, bool tp, loader::DFlashWeights w,
             uint32_t max_len, uint32_t max_k)
-      : head(tp ? whole_int8_head(*ctx.back(), *m.parts[0].lm_head, *m.parts[1].lm_head) : nullptr),
-        d(card(ctx, tp), with_candidates(card(ctx, tp), std::move(w), head ? *head : *m.parts.back().lm_head),
+      : head(tp ? whole_int8_head(*ctx.back(), int8_head(m.parts[0]), int8_head(m.parts[1])) : nullptr),
+        d(card(ctx, tp), with_candidates(card(ctx, tp), std::move(w), head ? *head : int8_head(m.parts.back())),
           m.desc.vocab, max_len, max_k) {}
 
   // its draft list over the target's embedding (tp: in host RAM) and the int8 head (tp: card 1's whole copy)
   runtime::dflash::DFlashTarget target(const loader::Q4LoadedModel& m) const {
     runtime::dflash::DFlashTarget t;
     t.embed = m.parts[0].embed.get();
-    t.head = head ? head.get() : m.parts.back().lm_head.get();
+    t.head = head ? head.get() : &int8_head(m.parts.back());
     t.vocab_rows = m.desc.vocab;
     t.vocab_used = m.desc.vocab_used;
     return t;
@@ -109,7 +114,7 @@ struct Q4Drafter {
     }
     e.select(0);
     d.attach_split(*ctx[0], *ctx[1], target(e.model()), layers, heads, max_len,
-                   {e.model().parts[0].lm_head.get(), e.model().parts[1].lm_head.get()});
+                   {&int8_head(e.model().parts[0]), &int8_head(e.model().parts[1])});
     // the batched draft: built for Qwen4-35B-A3B's drafter at a TP card's shapes (dflash_capture.cc's draft_seqs);
     // Qwen3.8-Flash-Next's requests each draft their own block
     if (e.seqs() > 1 && rows_drafter(e)) d.attach_split_rows(*ctx[0], *ctx[1], target(e.model()), layers, heads);

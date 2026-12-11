@@ -1182,7 +1182,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
                                    s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                    s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
                                    s.ple_ssd, da.pf_int8(), da.weights_cache, g ? &engines[0]->model() : nullptr,
-                                   da.sources);
+                                   da.sources, a.dflash.on);
     }();
     model.mixer_slab_bytes = s.mixer_slab_bytes;
     model.hc_slab_bytes = s.hc_slab_bytes;
@@ -1366,7 +1366,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     return loader::load_qwen4exp(ctx, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                  s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                  s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                 s.ple_ssd, da.pf_int8(), da.weights_cache, nullptr, da.sources);
+                                 s.ple_ssd, da.pf_int8(), da.weights_cache, nullptr, da.sources,
+                                 a.dflash.on);
   }();
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
@@ -1535,7 +1536,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       return loader::load_qwen4exp(ctx1, a.snapshot_dir, s.max_len, s.placement, da.lm_head,
                                    s.desc.layers == full.layers ? 0 : s.desc.layers, a.loads_head(),
                                    s.tier ? &*s.tier : nullptr, s.tier1 ? &*s.tier1 : nullptr, s.pf_rows, da.kv8,
-                                   s.ple_ssd, da.pf_int8(), da.weights_cache, nullptr, da.sources);
+                                   s.ple_ssd, da.pf_int8(), da.weights_cache, nullptr, da.sources,
+                                   a.dflash.on);
     }();
     model1.mixer_slab_bytes = s.mixer_slab_bytes;
     model1.hc_slab_bytes = s.hc_slab_bytes;

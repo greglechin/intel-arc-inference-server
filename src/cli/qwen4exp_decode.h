@@ -197,8 +197,6 @@ inline void check_args(const DecodeArgs& a) {
     throw std::runtime_error("--profile is not built for " + model_name(a.path) + " (--bench times it)");
   if (!a.dump_taps.empty() && (a.bench || a.pipe.tp() || a.n == 0))
     throw std::runtime_error("--dump-taps takes --ids and --n on one card");
-  if (a.pipe.tp() && !a.int8_head())
-    throw std::runtime_error("--parallel tp splits the int8 lm_head by vocabulary between the cards: add --lm-head int8");
 }
 
 inline model::Qwen4ExpDesc checkpoint_desc(const std::string& snapshot, bool kv8, bool pf_int8,
@@ -692,6 +690,10 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full, bool gat
 template <class Redirect>
 int run_decode(DecodeArgs a) {
   check_args(a);   // before any tensor is read
+  // b70-decode's tp runner (cli/tp_decode.h) is built on the int8 head; b70-serve's tp lists run either form
+  if (a.pipe.tp() && !a.int8_head())
+    throw std::runtime_error(
+        "--parallel tp splits the int8 lm_head by vocabulary between the cards: add --lm-head int8");
   const model::Qwen4ExpDesc full = checkpoint_desc(a.path, a.kv8, a.pf_int8());
   check_checkpoint_args(a, full);
   // --parallel auto: tp on two visible cards for the whole model (the int8 head split by vocabulary); the --layers

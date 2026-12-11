@@ -1878,10 +1878,9 @@ void prefill_head_tp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPre
                      const void* R_last) {
   const model::Qwen4ExpDesc& d = m.desc;
   if (last_row >= rows || rows > s.rows) throw std::runtime_error("runtime::qwen4exp::prefill_head_tp: last_row past the scratch's rows");
-  if (!part.final_mixer || !part.lm_head || part.lm_head->kind != model::WeightKind::Int8 ||
-      part.lm_head->shape.N != card.vocab)
+  if (!part.final_mixer || !part.lm_head || part.lm_head->shape.N != card.vocab)
     throw std::runtime_error("runtime::qwen4exp::prefill_head_tp: card " + std::to_string(rank) +
-                             " holds no final mixer or no int8 vocabulary half of lm_head");
+                             " holds no final mixer or no vocabulary half of lm_head");
   if (b.partials.size() < size_t(2) * d.hidden * 4)
     throw std::runtime_error("runtime::qwen4exp::prefill_head_tp: the card's partials do not hold two rows");
   const loader::Q4HcOffsets o = loader::q4_hc_offsets(d, false);
@@ -1907,8 +1906,14 @@ void prefill_head_tp(prefill::Context& cx, prefill::KernelCache& kc, Qwen4ExpPre
             {PtrArg(b.control.ptr()), PtrArg(b.down_f32.ptr()), PtrArg(at(*part.final_mixer, o.up)), PtrArg(b.xn.ptr()),
              PtrArg(b.x.ptr()), PtrArg(b.inj.ptr())});
   const loader::DeviceWeight& lm = *part.lm_head;
-  cx.launch(kc(kernels::gemv_i8w_variant(1, lm.shape.K, lm.shape.N), "gemv_i8w"), lm.shape.N / kernels::kGemvI8wCols, 1, 1,
-            {PtrArg(lm.mem.ptr()), PtrArg(lm.scales->ptr()), PtrArg(b.x.ptr()), PtrArg(b.logits.ptr())});
+  if (lm.kind == model::WeightKind::Int8) {
+    cx.launch(kc(kernels::gemv_i8w_variant(1, lm.shape.K, lm.shape.N), "gemv_i8w"), lm.shape.N / kernels::kGemvI8wCols,
+              1, 1, {PtrArg(lm.mem.ptr()), PtrArg(lm.scales->ptr()), PtrArg(b.x.ptr()), PtrArg(b.logits.ptr())});
+  } else {   // --lm-head bf16: the card's half of the bf16 rows
+    const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(lm.shape.N);
+    cx.launch(kc(kernels::gemv_bf16_variant(1, lm.shape.K, lm.shape.N, t), "gemv_bf16"), lm.shape.N / t.cols, 1, 1,
+              {PtrArg(lm.mem.ptr()), PtrArg(b.x.ptr()), PtrArg(b.logits.ptr())});
+  }
   // decode's tp head: the card's vocabulary half, its best global id and value into Control (the host merges)
   const std::string v = kernels::tp_argmax_variant(1, card.vocab, card.vocab_used, rank * card.vocab);
   cx.launch(kc(v, "tp_argmax_stage1"), (card.vocab + kq::kArgmaxChunk - 1) / kq::kArgmaxChunk, 1, 1,
