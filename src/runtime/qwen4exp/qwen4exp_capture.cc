@@ -331,7 +331,7 @@ class Walk {
     require(tp_->link && tp_->moe && tp_->card && tp_->embed && tp_->slots,
             "a tensor-parallel list without its crossings, card, embedding or slots");
     const model::Qwen4ExpDesc& c = *tp_->card;
-    require(d_.forms.dense == model::Q4Form::Int4 && d_.forms.shared == model::Q4Form::Int4 && !d_.dense(),
+    require(d_.forms.dense == model::Q4Form::Int4 && !d_.dense(),
             "tensor parallel runs a MoE int4 export (" + d_.name + "; a dense model's card down is split-K " +
                 std::to_string(c.dense_dn_s) + " where the crossing folds " + std::to_string(kq::kTpOutS) + ")");
     require((d_.dense() ? c.dense_inter * 2 == d_.dense_inter : c.moe_inter == kq::tp_inter(sh())) &&
@@ -687,7 +687,7 @@ class Walk {
     if (d_.dense())
       mlp(L);
     else
-      moe(L, at(b_->routes, b_->route_off(l)), false);   // the int4 shared expert (_SH4)
+      moe(L, at(b_->routes, b_->route_off(l)), false);   // the checkpoint's shared expert (_SH4, or bf16 _SHB)
     pending_layer_ = int(l);
   }
 
@@ -1153,7 +1153,10 @@ class Walk {
   }
 
   // The 11-slot MoE over route row `rt`: the router GEMV (+ the shared gate), q4_route, gate||up, down -> y.
-  void moe(const loader::Q4Layer& L, void* rt, bool shb) {
+  // `head_layer`: the MTP head's layer (its shared expert bf16, q4_moe.cl's rows at every M); a main layer's shared
+  // expert is the checkpoint's form (_SHB: bf16 gemv_bf16 tiles).
+  void moe(const loader::Q4Layer& L, void* rt, bool head_layer) {
+    const bool shb = head_layer || d_.forms.shared == model::Q4Form::Bf16;
     require(L.router->shape.N == d_.router_n() && L.router->shape.K == d_.hidden, "the router is not [528][2560]");
     linear(*L.router, b_->x.ptr(), b_->logits_r);
     if (tap_ && layer_ >= 0)   // the debug tap: this layer's router logits (the golden test's routing diagnostic)
@@ -1166,7 +1169,7 @@ class Walk {
     const bool tpm = card();   // the head's MoE (draft steps) is one card's, whole
     // a verify (M >= 2) reads each distinct expert once for every row that chose it (q4_moe_union.cl, bitwise the
     // per-row form); q4_moe_finish is the per-row binary's
-    const bool un = M_ > 1 && !shb && !spec_.opt.force_per_row_moe;   // the bf16 shared expert: q4_moe.cl's rows
+    const bool un = M_ > 1 && !head_layer && !spec_.opt.force_per_row_moe;   // the head's MoE: q4_moe.cl's rows
     // this layer's host-RAM experts to the CPU (qwen4exp_cpu_experts.h) - x and the route out (the route's _HO binary
     // writes both host copies), `ready`; gate||up without the CPU's experts; the wait on `done` before the down, which
     // reads the CPU's sums (tp: the card's half experts, the CPU's sums its partials, sent to the peer as its own)
@@ -1193,7 +1196,7 @@ class Walk {
     if (cpu) step_.list.barrier_signal(ch.ready);
     if (wide() || (rows() && spec_.kind != ListKind::Draft)) return moe_wide(L, rt, tbl, cpu, ch);
     const std::string mv =
-        tpm ? kq::tp_moe_mail_variant(tbl, M_, un, cpu, sh()) : kq::moe_variant(M_, shb, tbl, un, cpu, sh());
+        tpm ? kq::tp_moe_mail_variant(tbl, M_, un, cpu, sh(), shb) : kq::moe_variant(M_, shb, tbl, un, cpu, sh());
     {
       // q4_moe_gate_up(route, x, w_gu, w_sh_gu, h), grid (11 x 20, M) - tp: the card's half, 11 x 10
       l0::Kernel& k = kernel(mv, "q4_moe_gate_up", tpm ? kq::tp_moe_gate_up_wg() : kq::moe_gate_up_wg(sh()));
@@ -1261,9 +1264,10 @@ class Walk {
     require(b_->argmax_part.size() >= size_t(kq::wide_moe_plan_words(M_, d_.top_k)) * 4 &&
                 b_->logits.size() >= size_t(M_) * (d_.top_k + 1) * d_.hidden * 4,
             "the 16-row MoE's schedule / partial rows do not fit argmax_part / logits");
-    const std::string mv = tpm    ? kq::tp_wide_moe_variant(M_, tbl, cpu, sh())
-                           : rows() ? kq::rows_moe_variant(M_, tbl, sh())
-                                    : kq::wide_moe_variant(M_, tbl, cpu, sh());
+    const bool shb = d_.forms.shared == model::Q4Form::Bf16;   // the bf16 shared expert's _SHB builds
+    const std::string mv = tpm    ? kq::tp_wide_moe_variant(M_, tbl, cpu, sh(), shb)
+                           : rows() ? kq::rows_moe_variant(M_, tbl, sh(), shb)
+                                    : kq::wide_moe_variant(M_, tbl, cpu, sh(), shb);
     const uint32_t ch_y = rows() && !tpm ? kq::kRowsMoeChunks : 1;   // the rows form's pairs in chunks: its grids' y
     {
       // q4_moe_plan(route, plan [, w_gu, mlo, msz, dec]), grid (1)
@@ -1590,7 +1594,7 @@ class Walk {
     if (d_.dense())
       mlp(L);   // the head's bf16 dense MLP
     else
-      moe(L, b_->routes.ptr(), true);   // bf16 shared (q4_mtp_desc)
+      moe(L, b_->routes.ptr(), true);   // the head's: bf16 shared (q4_mtp_desc)
     mixer_and_head(*part_.mtp_mixer, nullptr, false);   // its combine folds the MoE into H
     each_run([&](Qwen4ExpBuffers& sh, uint32_t r) {   // each request's H after the layer: its next step's R
       step_.list.copy(b_->H.ptr(), at(sh.H, r * hb), hb);
@@ -1624,7 +1628,7 @@ class Walk {
     if (d_.dense())
       mlp(L);   // the head's bf16 dense MLP
     else
-      moe(L, at(mb.routes, size_t(spec_.draft) * kRouteWords * 4), true);   // bf16 shared (q4_mtp_desc)
+      moe(L, at(mb.routes, size_t(spec_.draft) * kRouteWords * 4), true);   // the head's: bf16 shared (q4_mtp_desc)
     mixer_and_head(*part_.mtp_mixer, at(mb.logits, size_t(spec_.draft) * d_.vocab * 4), lm);
   }
 

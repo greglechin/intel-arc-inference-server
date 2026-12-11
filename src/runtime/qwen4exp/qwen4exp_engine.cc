@@ -271,7 +271,8 @@ void Qwen4ExpEngine::build_rows() {
   // several requests with the head or the drafter, where the rows' union-read MoE is built at the 16 rows
   const bool df = drafter_ != nullptr;
   if (rs_.st || (!q().mtp && !df) || q().cpu || seqs < 2 ||
-      !std::ifstream(kernels::path(kernels::qwen4exp::rows_moe_variant(kWideRows, false, kernels::qwen4exp::shapes(d))))
+      !std::ifstream(kernels::path(kernels::qwen4exp::rows_moe_variant(kWideRows, false, kernels::qwen4exp::shapes(d),
+                                                                      d.forms.shared == model::Q4Form::Bf16)))
            .good())
     return;
   RowSet& G = rs_;

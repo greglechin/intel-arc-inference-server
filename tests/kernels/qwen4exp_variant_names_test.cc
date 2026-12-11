@@ -11,6 +11,8 @@
 // config (tools/quantize/qwen4exp/shapes/<name>.config.json). After `--tp-set <name>` (B70_Q4_SET_TP_<name>): every
 // name a tensor-parallel card's lists bind - decode, verify at M 1..4 each rank, the prompt pass at 2048, 4096 and 8192 rows,
 // the int8 walk - is the set's, the tp block's or the small-M block's, and every binary the tp block lists is bound.
+// After `--shb` (B70_Q4EXP_SHB_KERNELS) and `--shb-reused` (binaries other blocks build): every name Flash-Next's lists
+// bind for a checkpoint whose shared expert is bf16, beyond the int4 export's, is built, and the block's all bound.
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -60,7 +62,8 @@ std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
   add(kq::pf_int8_variants(d));
   if (!d.dense())   // the lists over several requests' verifies (Qwen4ExpEngine::verify_rows): 16 rows, and 8 for two
     for (unsigned M : {kq::kDfRows, kq::kWideRows})   // requests at 4 rows beside the drafter
-      for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
+      for (bool table : {false, true})
+        b.insert(kq::rows_moe_variant(M, table, sh, d.forms.shared == model::Q4Form::Bf16));
   if (!d.dense()) b.insert(kq::gdn_defer_runs_variant(sh));
   if (!d.dense())   // one draft step over several requests (Qwen4ExpEngine::draft_rows): the head layer at a row each
     for (bool int8 : {false, true})
@@ -97,7 +100,8 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
         add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, M, true), d.kv8));
     }
-  for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_mail_variant(true, M, M > 1, true, sh));
+  const bool shb = d.forms.shared == model::Q4Form::Bf16;
+  for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::tp_moe_mail_variant(true, M, M > 1, true, sh, shb));
   if (!d.dense()) {   // the 16-row list a card (B70_VERIFY_M8), q4m's 8-row ones, the CPU route's MoE beside
     std::vector<unsigned> rows{kq::kWideRows};
     if (&sh == &kq::kQwen4Moe)
@@ -106,7 +110,7 @@ std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
       for (unsigned M : rows) {
         for (bool table : {false, true})
           add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh), d.kv8));
-        b.insert(kq::tp_wide_moe_variant(M, true, true, sh));
+        b.insert(kq::tp_wide_moe_variant(M, true, true, sh, shb));
         b.insert(kq::hc_combine_norm_variant(M, kq::HcSrc::Slices, 1, true, sh));   // the replicated rows' fold
       }
     b.insert(kq::tp_gdn_defer_runs_variant(sh));   // the drafter's list over several requests' 4-row runs
@@ -142,6 +146,55 @@ int check_tp_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, co
   return bad;
 }
 
+// Every name Flash-Next's lists bind with the descriptor's shared form: one card's (set_bound), a tp card's (tp_bound,
+// and the 8-row lists Flash-Next's tp block builds), the CPU route's MoE forms, the per-row table MoE at 2..4 rows (the
+// union's reference under CaptureOptions::force_per_row_moe).
+std::set<std::string> flash_next_bound(const model::Qwen4ExpDesc& d) {
+  const kq::Q4Shapes& sh = kq::shapes(d);
+  const bool shb = d.forms.shared == model::Q4Form::Bf16;
+  std::set<std::string> b = set_bound(d);
+  for (const std::string& v : tp_bound(d)) b.insert(v);
+  for (unsigned rank : {0u, 1u})
+    for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) {
+      for (bool table : {false, true})
+        for (const std::string& v : kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh)) b.insert(v);
+      b.insert(kq::tp_wide_moe_variant(M, true, true, sh, shb));
+    }
+  for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) {
+    b.insert(kq::moe_variant(M, shb, true, M > 1, true, sh));
+    if (M > 1) b.insert(kq::moe_variant(M, shb, true, false, false, sh));
+  }
+  for (unsigned M : {5u, 6u, 7u, 8u, kq::kWideRows}) b.insert(kq::wide_moe_variant(M, true, true, sh, shb));
+  return b;
+}
+// A checkpoint whose shared expert is bf16 (model::Q4Forms::shared): every name its lists bind beyond the int4 export's
+// is the bf16 shared block's (B70_Q4EXP_SHB_KERNELS) or another block's (`reused`), and the block's every binary is
+// bound by one of them.
+int check_shb(const std::set<std::string>& listed, const std::set<std::string>& reused) {
+  model::Qwen4ExpDesc d = model::qwen4exp();
+  const std::set<std::string> int4 = flash_next_bound(d);
+  d.forms.shared = model::Q4Form::Bf16;
+  const std::set<std::string> bound = flash_next_bound(d);
+  int bad = 0;
+  size_t added = 0;
+  for (const std::string& v : bound)
+    if (!int4.count(v)) {
+      ++added;
+      if (!listed.count(v) && !reused.count(v)) {
+        std::fprintf(stderr, "the bf16 shared expert's lists bind %s, which B70_Q4EXP_SHB_KERNELS does not list\n",
+                     v.c_str());
+        ++bad;
+      }
+    }
+  for (const std::string& v : listed)
+    if (!bound.count(v)) {
+      std::fprintf(stderr, "B70_Q4EXP_SHB_KERNELS lists %s, which no bf16 shared expert's list binds\n", v.c_str());
+      ++bad;
+    }
+  std::printf("bf16 shared expert: %zu names beyond the int4 export's, %zu block binaries\n", added, listed.size());
+  return bad;
+}
+
 int check_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const std::set<std::string>& missing,
               const std::set<std::string>& gemm_sm) {
   const model::Qwen4ExpDesc d = set_desc(sh);
@@ -169,12 +222,22 @@ int check_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const
 
 int main(int argc, char** argv) {
   // Flash-Next's binaries, then each `--set <name>`'s, then `--gemm-sm` the small-M block's.
-  std::set<std::string> built, gemm_sm;
+  std::set<std::string> built, gemm_sm, shb, shb_reused;
   std::map<std::string, std::set<std::string>> listed, missing, tp_listed, tp_missing;
   std::string set;
   bool sm = false, tp = false;
+  std::set<std::string>* shb_to = nullptr;   // after `--shb` / `--shb-reused`: the bf16 shared expert's block's
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
+    if (a == "--shb" || a == "--shb-reused") {
+      shb_to = a == "--shb" ? &shb : &shb_reused;
+      continue;
+    }
+    if (shb_to) {
+      CHECK(a.rfind("kernel_", 0) == 0);
+      shb_to->insert(a.substr(7));
+      continue;
+    }
     if ((a == "--set" || a == "--tp-set") && i + 1 < argc) {
       tp = a == "--tp-set";
       set = argv[++i];
@@ -234,6 +297,7 @@ int main(int argc, char** argv) {
     CHECK(sh != nullptr);
     bad += check_tp_set(*sh, names, tp_missing[name], listed[name], gemm_sm);
   }
+  if (!shb.empty()) bad += check_shb(shb, shb_reused);
   if (bad) return 1;
   CHECK(kq::shapes_of(d) == &kq::kFlashNext && kq::qsa_variant(1) == "q4_qsa_M1_T512_W1024_I4H");
   // The shape sets' indexer names: the heads, and the dim off 128.

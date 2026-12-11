@@ -2903,8 +2903,15 @@ if(B70_Q4EXP)
       endif()
     endforeach()
   endforeach()
+  # a bf16 shared expert's binaries (src/kernels/CMakeLists.txt's block, every list form built), the generic prefill's
+  # raster SiLU GEMM its 4096-row chunks bind
+  set(_q4shb_args "")
+  if(B70_MTP AND B70_TP AND B70_VERIFY_M8)
+    get_property(_q4shb GLOBAL PROPERTY B70_Q4EXP_SHB_KERNELS)
+    set(_q4shb_args --shb ${_q4shb} --shb-reused kernel_pf_gemm_T0_SILU_R)
+  endif()
   add_test(NAME qwen4exp_variant_names_test COMMAND qwen4exp_variant_names_test ${B70_Q4EXP_DECODE_KERNELS}
-    ${_q4_set_args} --gemm-sm ${B70_GEMM_SM_KERNELS})
+    ${_q4_set_args} --gemm-sm ${B70_GEMM_SM_KERNELS} ${_q4shb_args})
   set_tests_properties(qwen4exp_variant_names_test PROPERTIES LABELS qwen4exp)
   # Host: the paged binaries the pool-form lists bind (kernels::qwen4exp::pool_variants) are exactly the pool block's.
   add_executable(qwen4exp_pool_names_test kernels/qwen4exp_pool_names_test.cc)

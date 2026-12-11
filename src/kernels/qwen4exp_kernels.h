@@ -326,7 +326,8 @@ inline std::string route_variant(unsigned M, const Q4Shapes& sh = kFlashNext, bo
          std::to_string(router_n(sh)) + "_L" + std::to_string(route_lanes(sh)) + (handoff ? "_HO" : "");
 }
 // The shared expert's form: int4 layout-1 blocks (_SH4: the model's layers) or bf16 gemv_bf16 tiles (_SHB: the MTP
-// head's layer, loader::q4_mtp_desc - built at M = 1, direct only: the draft step).
+// head's layer, loader::q4_mtp_desc - the draft step, direct only; and a checkpoint whose shared expert is bf16, every
+// form below: shared_bf16_variants).
 // `table` (the expert tier): w is the layer's u64 table row (_TBL). `union_read`
 // (q4_moe_union.cl: _U): each distinct expert read once for every row that chose it - the same entry points,
 // arguments, grids and bits as the per-row binary at M rows.
@@ -336,6 +337,24 @@ inline std::string moe_variant(unsigned M, bool shared_bf16, bool table = false,
   return "q4_moe" + m_(M) + "_E" + std::to_string(sh.experts) + "_T" + std::to_string(sh.top_k) + "_D" +
          std::to_string(sh.hidden) + "_I" + std::to_string(sh.inter) + (shared_bf16 ? "_SHB" : "_SH4") +
          (table ? "_TBL" : "") + (union_read ? "_U" : "") + (cpu ? "_CPU" : "");
+}
+// A checkpoint whose shared expert is bf16 (model::Q4Forms::shared Bf16): each MoE binary of the list `v` that reads
+// the shared expert's weights in its _SHB build's place - the per-row, union, schedule and rows forms, one card's and a
+// tp card's half, direct, through the expert table and with the CPU route. The finishes that read only the partials
+// stay the _SH4 builds': the _HCT builds, and a tp card's per-row binary, whose q4_moe_finish_mail every M binds (its
+// _SHB twin goes beside it).
+inline void shared_bf16_variants(std::vector<std::string>& v) {
+  const size_t n = v.size();
+  for (size_t i = 0; i < n; ++i) {
+    const size_t at = v[i].find("_SH4");
+    if (v[i].rfind("q4_moe_M", 0) != 0 || at == std::string::npos || v[i].ends_with("_HCT")) continue;
+    std::string b = v[i];
+    b.replace(at, 4, "_SHB");
+    if (v[i].find("_TP_L") != std::string::npos && v[i].find("_TP_L_U") == std::string::npos)
+      v.push_back(b);
+    else
+      v[i] = b;
+  }
 }
 // the GDN gated head at the set's gate: prep.cl's sigmoid build (_SIG), or Qwen3.8's silu one (+ _GK<k>V<v>
 // off 16 / 48)
@@ -354,11 +373,12 @@ inline constexpr unsigned kTpInter = tp_inter();
 // fp32 [slots][M][hidden]) and q4_moe_finish_mail (bound from the per-row binary) crosses each card's combine through
 // the mailbox (tp_mail.h), as the wide lists do - one binary for both cards (the rank is the mail kernel's argument).
 // cpu (under tp, _TBL only): the card's host-RAM half experts computed on the CPU (q4_moe.cl CPU_ROUTE).
+// shared_bf16: the bf16 shared expert's gate||up and down (_SHB); q4_moe_finish_mail stays the _SH4 binary's.
 inline std::string tp_moe_mail_variant(bool table, unsigned M = 1, bool union_read = false, bool cpu = false,
-                                       const Q4Shapes& sh = kFlashNext) {
+                                       const Q4Shapes& sh = kFlashNext, bool shared_bf16 = false) {
   return "q4_moe_M" + std::to_string(M) + "_E" + std::to_string(sh.experts) + "_T" + std::to_string(sh.top_k) + "_D" +
-         std::to_string(sh.hidden) + "_I" + std::to_string(tp_inter(sh)) + "_SH4" + (table ? "_TBL" : "") + "_TP_L" +
-         (union_read ? "_U" : "") + (cpu ? "_CPU" : "");
+         std::to_string(sh.hidden) + "_I" + std::to_string(tp_inter(sh)) + (shared_bf16 ? "_SHB" : "_SH4") +
+         (table ? "_TBL" : "") + "_TP_L" + (union_read ? "_U" : "") + (cpu ? "_CPU" : "");
 }
 // The MoE link's landing chunks (tp_moe_layout; its data words are the M-row lists' mailbox).
 inline constexpr unsigned tp_moe_fold_g(const Q4Shapes& sh = kFlashNext) { return sh.hidden / 16; }
@@ -573,6 +593,7 @@ inline std::vector<std::string> decode_variants(const model::Qwen4ExpDesc& d, bo
   std::vector<std::string> v = decode_variants(int8_head, ple_bf16_scale, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, 1, LinearKind::Gemv, shapes(d))) v.push_back(n);
+  if (d.forms.shared == model::Q4Form::Bf16) shared_bf16_variants(v);
   return kv8_variants(v, d.kv8);
 }
 
@@ -855,11 +876,23 @@ inline std::vector<std::string> pf_dense_variants(const model::Qwen4ExpDesc& c, 
   if (fold) v.push_back(pf_hc_combine_norm_variant(HcSrc::Slices, false, C, sh));
   return v;
 }
+// A bf16 shared expert's prompt pass (model::Q4Forms::shared Bf16): beside the grouped GEMMs (its items skipped by a
+// null W_sh), gate||up by its bf16 slab under pf_gemm_T0's SiLU epilogue, down by its bf16 slab into fp32 rows, then
+// q4_pf_sh_place (the _SHP build) writes them into the sorted rows the combines and the fold read. `c` the card's
+// descriptor under tp.
+inline std::string pf_moe_shp_variant(const Q4Shapes& sh = kFlashNext) { return pf_moe_variant(sh) + "_SHP"; }
+inline std::vector<std::string> pf_shared_bf16_variants(const model::Qwen4ExpDesc& c, unsigned C, const Q4Shapes& sh) {
+  return {pf_bf16_slab_variant(c.hidden, 2 * c.shared_inter), kernels::pf_gemm_silu_variant(),
+          kernels::pf_gemm_silu_variant(C > kPfC), pf_bf16_slab_variant(c.shared_inter, c.hidden),
+          pf_moe_shp_variant(sh)};
+}
 inline std::vector<std::string> prefill_variants(const model::Qwen4ExpDesc& d, bool ple_bf16_scale = true,
                                                 unsigned C = kPfC) {
   std::vector<std::string> v = prefill_variants(ple_bf16_scale, C, shapes(d));
   if (d.dense())
     for (const std::string& n : pf_dense_variants(d, C, true, shapes(d))) v.push_back(n);
+  if (d.forms.shared == model::Q4Form::Bf16)
+    for (const std::string& n : pf_shared_bf16_variants(d, C, shapes(d))) v.push_back(n);
   return v;
 }
 
@@ -1026,6 +1059,8 @@ inline std::vector<std::string> tp_prefill_variants(const model::Qwen4ExpDesc& o
   }
   if (one.dense())   // the card's gate||up half; down is out_proj's half, its crossing the mixer's
     for (const std::string& n : pf_dense_variants(c, C, false, sh)) v.push_back(n);
+  if (one.forms.shared == model::Q4Form::Bf16)
+    for (const std::string& n : pf_shared_bf16_variants(c, C, sh)) v.push_back(n);
   return v;
 }
 
@@ -1160,6 +1195,7 @@ inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, un
   std::vector<std::string> v = verify_variants(M, int8_head, ple_bf16_scale, k, shapes(d));
   if (d.dense())
     for (const std::string& n : dense_variants(d, M, k, shapes(d))) v.push_back(n);
+  if (d.forms.shared == model::Q4Form::Bf16) shared_bf16_variants(v);
   return kv8_variants(v, d.kv8);
 }
 inline std::vector<std::string> verify_variants(const model::Qwen4ExpDesc& d, unsigned M, bool int8_head,
@@ -1188,19 +1224,20 @@ inline std::string wide_ple_variant(unsigned M = kWideRows, const Q4Shapes& sh =
 // The MoE at 16 (or 5..8) rows: the union read with its schedule written once a layer (q4_moe_union.cl UNION_PLAN:
 // q4_moe_plan, gate||up, the down over its sets into fp32 [M][11][2560] partials, q4_moe_finish); _CPU with the CPU
 // route.
-inline std::string wide_moe_variant(unsigned M, bool table, bool cpu = false, const Q4Shapes& sh = kFlashNext) {
-  return moe_variant(M, false, table, true, false, sh) + "_PL" + (cpu ? "_CPU" : "");
+inline std::string wide_moe_variant(unsigned M, bool table, bool cpu = false, const Q4Shapes& sh = kFlashNext,
+                                    bool shared_bf16 = false) {
+  return moe_variant(M, shared_bf16, table, true, false, sh) + "_PL" + (cpu ? "_CPU" : "");
 }
 // The list over several requests' 4-row verifies: the same schedule, each pair's gate||up the 4-row _U's scalar chain
 // (q4_moe_union.cl PL_ROWS), so each row is its own verify's bitwise.
 // Each set's pairs in chunks (q4_moe_union.cl PL_UNITS): its gate||up and down grids' y x kRowsMoeChunks.
-inline std::string rows_moe_variant(unsigned M, bool table, const Q4Shapes& sh = kFlashNext) {
-  return moe_variant(M, false, table, true, false, sh) + "_PLR";
+inline std::string rows_moe_variant(unsigned M, bool table, const Q4Shapes& sh = kFlashNext, bool shared_bf16 = false) {
+  return moe_variant(M, shared_bf16, table, true, false, sh) + "_PLR";
 }
 inline constexpr unsigned kRowsMoeChunks = 4;
 // The wide lists' MoE finish with the next gated residual's combine and norm (q4_moe_union.cl HC_TAIL,
 // qwen4exp/q4_hc_tail.h): q4_moe_finish(route, part, ctrl, H, inj, norm_w, xn), one work-group of kHcTailWg a row,
-// grid (1, M) - bitwise q4_moe_finish + q4_hc_combine_norm _Y. Its build holds the finish alone.
+// grid (1, M) - bitwise q4_moe_finish + q4_hc_combine_norm _Y. Its build holds the finish alone (either shared form's).
 inline constexpr unsigned kHcTailWg = 1024;
 inline std::string wide_moe_tail_variant(unsigned M, const Q4Shapes& sh = kFlashNext) {
   return wide_moe_variant(M, false, false, sh) + "_HCT";
@@ -1255,6 +1292,7 @@ inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool
     for (const std::string& h : {mtp_variant(M, false, sh), fc_variant(M, sh), fc_variant(kMtpVerifyRows, sh),
                                  qkvg_m_variant(M, false, LinearKind::Gemv, sh), attn_prep_q4_variant(M, 1u, sh)})
       v.push_back(h);
+  if (d.forms.shared == model::Q4Form::Bf16) shared_bf16_variants(v);
   return kv8_variants(v, d.kv8);
 }
 
@@ -1266,10 +1304,11 @@ inline std::vector<std::string> wide_variants(const model::Qwen4ExpDesc& d, bool
 // cpu (_TBL only): the card's host-RAM half experts computed on the CPU.
 // The 8-row lists under tp (the DFlash drafter's up to 7 drafts; the tp 8-row block) are the same form at M = 5..8
 // rows, over the same 16-row landings (TP_MROWS 16: lists of fewer rows advance the counters of the rows they skip).
-inline std::string tp_wide_moe_variant(unsigned M, bool table, bool cpu = false, const Q4Shapes& sh = kFlashNext) {
+inline std::string tp_wide_moe_variant(unsigned M, bool table, bool cpu = false, const Q4Shapes& sh = kFlashNext,
+                                       bool shared_bf16 = false) {
   return "q4_moe_M" + std::to_string(M) + "_E" + std::to_string(sh.experts) + "_T" + std::to_string(sh.top_k) + "_D" +
-         std::to_string(sh.hidden) + "_I" + std::to_string(tp_inter(sh)) + "_SH4" + std::string(table ? "_TBL" : "") +
-         "_U_PL" + (cpu ? "_CPU" : "");
+         std::to_string(sh.hidden) + "_I" + std::to_string(tp_inter(sh)) + (shared_bf16 ? "_SHB" : "_SH4") +
+         std::string(table ? "_TBL" : "") + "_U_PL" + (cpu ? "_CPU" : "");
 }
 // q4_moe_finish_mail with the next combine and norm (HC_TAIL): (route, part, peer_box, box, state, spin_limit, rank,
 // ctrl, H, inj, norm_w, xn), grid (1, M), WG kHcTailWg
@@ -1310,6 +1349,7 @@ inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card
       kernels::tp_argmax_variant(M, card.vocab, card.vocab_used, rank * card.vocab),
   };
   if (card.gdn_z_n() != card.q_n()) v.push_back(tp_wide_out_variant(card.gdn_z_n(), M, sh));   // out_proj's K
+  if (card.forms.shared == model::Q4Form::Bf16) shared_bf16_variants(v);
   return v;
 }
 
@@ -1339,6 +1379,7 @@ inline std::vector<std::string> tp_decode_variants(const model::Qwen4ExpDesc& on
     v.push_back(tp_moe_mail_variant(table, M, M > 1 && !per_row, false, sh));
     v.push_back(route_variant(M, sh));
   }
+  if (one.forms.shared == model::Q4Form::Bf16) shared_bf16_variants(v);
   return v;
 }
 

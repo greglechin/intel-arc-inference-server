@@ -394,3 +394,18 @@ __kernel void q4_pf_moe_combine_tp(__global const uint* restrict route, __global
 }
 #endif
 #endif
+
+#ifdef PF_SH_PLACE
+// PF_SH_PLACE (the _SHP build: a checkpoint whose shared expert is bf16, kernels::qwen4exp::pf_moe_shp_variant): the
+// shared expert ran beside the grouped GEMMs on its bf16 slabs (its items skipped by a null W_sh), its down rows fp32
+// in ysh [C][ld]. q4_pf_sh_place writes rne(ysh) into the sorted rows from hdr[H_SHARED_ROW] - the word the grouped
+// down's plain epilogue stores there - so every reader of the block's rows (the combines, the next layer's fold) takes
+// the shared expert's as it takes the int4 one's.
+//   q4_pf_sh_place(hdr, ysh, ld, y)      grid (PF_D / 256, C), WG 256
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void q4_pf_sh_place(__global const uint* restrict hdr, __global const float* restrict ysh, uint ld,
+                             __global ushort* restrict y) {
+  const uint t = get_group_id(1), n = get_global_id(0);
+  y[(size_t)(hdr[H_SHARED_ROW] + t) * PF_D + n] = rne_bf16(ysh[(size_t)t * ld + n]);
+}
+#endif

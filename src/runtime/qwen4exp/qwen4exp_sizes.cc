@@ -298,8 +298,13 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   // launch more than the GEMV)
   // A dense model: gate||up's slabs (pf_gemm with the SiLU epilogue) and down's (the int8 pass is not built for it).
   // (one card's int8 experts: the shared expert's bf16 down beside the int8 one)
+  // A bf16 shared expert: its gate||up slabs (pf_gemm with the SiLU epilogue), down's slabs and q4_pf_sh_place beside
+  // the grouped GEMMs, which run no shared down of their own.
+  const bool shb = d.forms.shared == model::Q4Form::Bf16 && !d.dense();
   const size_t moe = d.dense() ? lin(2 * d.dense_inter) + lin(d.hidden)
-                               : 10 - (pf_moe_aix(d, C) ? 1 : 0) + (kernels::qwen4exp::pf_moe_i8_shared_bf16(d) ? 1 : 0);
+                               : 10 - (pf_moe_aix(d, C) ? 1 : 0) +
+                                     (kernels::qwen4exp::pf_moe_i8_shared_bf16(d) && !shb ? 1 : 0) +
+                                     (shb ? lin(2 * d.shared_inter) + lin(d.hidden) + 1 : 0);
   // out_proj without a quantiser: under l0-int8 the GDN head writes its int8 rows (pf_gated_head_had)
   const size_t gdn =
       2 * hc + dense_lin(d.qkvz_n()) + 2 + gdn_rows_launches(d.gdn_v_heads, C) + lin(d.linear(model::Q4LinearId::GdnOut).shape.N) + moe;

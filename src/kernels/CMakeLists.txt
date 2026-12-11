@@ -2595,6 +2595,100 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
 endif()
 # ==== Qwen3.8-Flash-Next: the 8-row verify lists under tensor parallel ==== (end) ====
 
+# ==== Qwen3.8-Flash-Next: a bf16 shared expert (model::Q4Forms::shared Bf16) ==== (begin) ====
+# Additive only: new names, bound only when the checkpoint's shared expert is bf16 .weight in every layer
+# (kernels::qwen4exp's list arms by the shared form). The MoE block with the shared slot in gemv_bf16 tiles
+# (SHARED_BF16 1, _SHB) wherever the int4 export binds the _SH4 one: q4_moe.cl at M = 1 (direct, the expert tier's
+# table form, the CPU route's), the union read (q4_moe_union.cl) at the verify's 2..4 rows, its schedule form at the
+# 8-row (5..8) and 16-row lists and the rows lists (_PLR) - each one card's and a tensor-parallel card's (INTER 320,
+# DN_KS 1, MOE_TP_PART / MOE_TP_FIN). The finishes that read only the partials (_HCT, q4_moe_finish_mail of the
+# per-row binary) stay the int4 builds'. The prompt pass: the shared expert's bf16 slabs (gate||up, down) one card's
+# and a tp card's (its gate||up 2560 x 640 is the indexer's slab), and q4_pf_moe's _SHP build (q4_pf_sh_place: its
+# down rows into the sorted rows).
+# B70_Q4EXP_SHB_KERNELS lists them (tests/kernels/qwen4exp_variant_names_test.cc --shb).
+if(B70_Q4EXP)
+  set(_q4shb "")
+  macro(_q4shb_add NAME)
+    add_ocloc_kernel(${NAME} ${ARGN})
+    list(APPEND _q4shb kernel_${NAME})
+  endmacro()
+  set(_sb MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=640 UP_KS=4 DN_KS=2 SHARED_BF16=1)
+  set(_sbt MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=1)
+  # M = 1 (q4_moe_M1_..._SHB itself is the MTP head's, add_q4_decode_rows)
+  _q4shb_add(q4_moe_M1_E512_T10_D2560_I640_SHB_TBL SOURCE ${Q4_CL}/q4_moe.cl DEFINES M=1 ${_sb} Q4_EXPERT_TABLE=1)
+  _q4shb_add(q4_moe_M1_E512_T10_D2560_I640_SHB_TBL_CPU SOURCE ${Q4_CL}/q4_moe.cl
+             DEFINES M=1 ${_sb} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
+  # the prompt pass: gate||up 2560 x 1280 and down 640 x 2560 slabs, the shared rows' placement
+  foreach(row "2560 1280" "640 2560")
+    separate_arguments(f UNIX_COMMAND "${row}")
+    list(GET f 0 K)
+    list(GET f 1 N)
+    _q4shb_add(q4_pf_bf16_slab_K${K}_N${N} SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/slab_bf16.cl
+               DEFINES K=${K} N=${N})
+  endforeach()
+  _q4shb_add(q4_pf_moe_E512_T10_D2560_I640_L256_SHP SOURCE ${Q4_CL}/q4_pf_moe.cl
+             DEFINES PF_E=512 PF_K=10 PF_WG=256 PF_EPL=2 PF_D=2560 PF_INTER=640 TM=32 KC=2048 PF_SH_PLACE=1)
+  if(B70_TP)   # a card's half: M = 1, the prompt pass's down 320 x 2560 slab (gate||up's 2560 x 640: the indexer's)
+    set(_tl M=1 ${_sbt} MOE_TP_PART=1)
+    _q4shb_add(q4_moe_M1_E512_T10_D2560_I320_SHB_TP_L SOURCE ${Q4_CL}/q4_moe.cl DEFINES ${_tl})
+    _q4shb_add(q4_moe_M1_E512_T10_D2560_I320_SHB_TBL_TP_L SOURCE ${Q4_CL}/q4_moe.cl DEFINES ${_tl} Q4_EXPERT_TABLE=1)
+    _q4shb_add(q4_moe_M1_E512_T10_D2560_I320_SHB_TBL_TP_L_CPU SOURCE ${Q4_CL}/q4_moe.cl
+               DEFINES ${_tl} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
+    _q4shb_add(q4_pf_bf16_slab_K320_N2560 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/prefill/slab_bf16.cl DEFINES K=320 N=2560)
+  endif()
+  if(B70_MTP)   # the verify lists at 2..4 rows: the union read, and the per-row table form (its reference)
+    foreach(MM 2 3 4)
+      _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I640_SHB_TBL SOURCE ${Q4_CL}/q4_moe.cl
+                 DEFINES M=${MM} ${_sb} Q4_EXPERT_TABLE=1)
+      _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I640_SHB_U SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES M=${MM} ${_sb})
+      _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I640_SHB_TBL_U SOURCE ${Q4_CL}/q4_moe_union.cl
+                 DEFINES M=${MM} ${_sb} Q4_EXPERT_TABLE=1)
+      _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I640_SHB_TBL_U_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                 DEFINES M=${MM} ${_sb} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
+      if(B70_TP)
+        set(_tl M=${MM} ${_sbt} MOE_TP_PART=1)
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I320_SHB_TP_L SOURCE ${Q4_CL}/q4_moe.cl DEFINES ${_tl})
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I320_SHB_TBL_TP_L SOURCE ${Q4_CL}/q4_moe.cl
+                   DEFINES ${_tl} Q4_EXPERT_TABLE=1)
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I320_SHB_TP_L_U SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_tl})
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I320_SHB_TBL_TP_L_U SOURCE ${Q4_CL}/q4_moe_union.cl
+                   DEFINES ${_tl} Q4_EXPERT_TABLE=1)
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I320_SHB_TBL_TP_L_U_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                   DEFINES ${_tl} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
+      endif()
+    endforeach()
+  endif()
+  if(B70_MTP AND B70_VERIFY_M8)   # the 8-row (5..8) and 16-row lists' schedule form, the rows lists at 8 and 16
+    foreach(MM 5 6 7 8 16)
+      set(_ud M=${MM} ${_sb} UNION_PLAN=1)
+      if(MM EQUAL 6)   # the int4 build's PL_HOLD row (the 8-row block)
+        list(APPEND _ud PL_HOLD=1)
+      endif()
+      _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I640_SHB_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud})
+      _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I640_SHB_TBL_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
+                 DEFINES ${_ud} Q4_EXPERT_TABLE=1)
+      _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I640_SHB_TBL_U_PL_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                 DEFINES ${_ud} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
+      if(MM EQUAL 8 OR MM EQUAL 16)
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I640_SHB_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl
+                   DEFINES M=${MM} ${_sb} UNION_PLAN=1 PL_ROWS=1)
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I640_SHB_TBL_U_PLR SOURCE ${Q4_CL}/q4_moe_union.cl
+                   DEFINES M=${MM} ${_sb} Q4_EXPERT_TABLE=1 UNION_PLAN=1 PL_ROWS=1)
+      endif()
+      if(B70_TP)
+        set(_ud M=${MM} ${_sbt} UNION_PLAN=1 MOE_TP_FIN=1)
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I320_SHB_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud})
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I320_SHB_TBL_U_PL SOURCE ${Q4_CL}/q4_moe_union.cl
+                   DEFINES ${_ud} Q4_EXPERT_TABLE=1)
+        _q4shb_add(q4_moe_M${MM}_E512_T10_D2560_I320_SHB_TBL_U_PL_CPU SOURCE ${Q4_CL}/q4_moe_union.cl
+                   DEFINES ${_ud} Q4_EXPERT_TABLE=1 CPU_ROUTE=1)
+      endif()
+    endforeach()
+  endif()
+  set_property(GLOBAL PROPERTY B70_Q4EXP_SHB_KERNELS ${_q4shb})
+endif()
+# ==== Qwen3.8-Flash-Next: a bf16 shared expert ==== (end) ====
+
 # ==== Qwen3.8-Flash-Next's DFlash 2 drafter ==== (begin) ====
 # Additive only: new names. incoai/Qwen3.8-Flash-Next-DFlash2 (kernels::dflash::kFlashNext): hidden 2560, 32 / 8 heads x
 # 128, FF 7680, block 8, the 2048 window over a 2048-slot ring, conv group 16 x 2 taps, selector rank 256, the target's
