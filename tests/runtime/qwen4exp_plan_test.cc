@@ -68,6 +68,9 @@
 //   21. The bf16 output head (--lm-head bf16), Flash-Next and Qwen4-35B-A3B: every mode, pass, KV form and proposer at
 //       1, 2 and 4 requests, at 65536 and the longest auto: the head's bytes (and the drafter's int8 copy) on the
 //       devices holding it, nothing else moved, and with the tier it fits.
+//   22. The served configuration (Flash-Next, tp, 262144, 4 requests, DFlash, the vision tower at 2097152 pixels,
+//       kv bf16, l0) with --lm-head bf16 and --dense-from's groups bf16 one at a time and all at once: each plans at
+//       262144 (or the longest context it does is printed); the expert-cache fraction and bytes a token per arm.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -1952,23 +1955,37 @@ int main(int argc, char** argv) {
         }
       }
     }
-    size_t cases = 0, int4_refused = 0;
-    for (const Qwen4ExpDesc* f : {&gdn, &both})
-      for (const char* mode : {"one card", "tp"})
+    // every group bf16 (the shared expert too: the forms composed), also with the vision tower's bytes off device 0
+    // (section 18's tower at --vision-max-pixels' default); replica: each card one card's engine at half the requests
+    Qwen4ExpDesc all3 = both;
+    all3.forms.shared = model::Q4Form::Bf16;
+    runtime::vision::VisionDesc vd;
+    vd.out_hidden = ours.hidden;
+    const size_t kTower =
+        runtime::vision::weight_bytes(vd) + runtime::vision::scratch_bytes(vd, 4194304 / (vd.patch * vd.patch));
+    struct Form {
+      const Qwen4ExpDesc* f;
+      size_t tower;
+    };
+    size_t cases = 0, int4_refused = 0, all3_cases = 0;
+    for (const auto& [f, tower] : {Form{&gdn, 0}, Form{&both, 0}, Form{&all3, 0}, Form{&all3, kTower}})
+      for (const char* mode : {"one card", "tp", "replica"})
         for (const bool pf_int8 : {false, true})
           for (const bool kv8 : {false, true})
             for (const char* prop : {"none", "MTP", "DFlash"})
               for (const uint32_t n : {1u, 2u, 4u}) {
                 const bool tp = std::strcmp(mode, "tp") == 0, mtp = std::strcmp(prop, "MTP") == 0;
+                const bool replica = std::strcmp(mode, "replica") == 0;
                 const model::DFlashDesc* df = std::strcmp(prop, "DFlash") == 0 ? &dd : nullptr;
+                const std::array<size_t, model::kQ4TpCards> vcaps = rq::less_vision(caps, tower);
                 Qwen4ExpDesc d = *f, d4 = ours;
                 d.pf_int8 = d4.pf_int8 = pf_int8;
                 d.kv8 = d4.kv8 = kv8;
-                d.seqs = d4.seqs = n;
+                d.seqs = d4.seqs = replica ? (n + 1) / 2 : n;
                 const Q4Placement pl = tp ? Q4Placement::tp2(d, model::Q4TpEnds::Split) : Q4Placement::one(d);
                 const auto at = [&](const Qwen4ExpDesc& x, uint32_t L, uint32_t rows) {
-                  return tp ? rq::tp_expert_budget(x, pl, L, true, mtp, true, caps, kReserve, rows, df, i4)
-                            : rq::expert_budget(x, pl, L, true, mtp, true, caps, kReserve, rows, df, i4);
+                  return tp ? rq::tp_expert_budget(x, pl, L, true, mtp, true, vcaps, kReserve, rows, df, i4)
+                            : rq::expert_budget(x, pl, L, true, mtp, true, vcaps, kReserve, rows, df, i4);
                 };
                 uint32_t longest = 65536;   // the longest of 65536 / 131072 / 262144 keeping every card a cache
                 for (uint32_t L = 131072; L <= d.trained_max_len; L *= 2) {
@@ -1977,9 +1994,10 @@ int main(int argc, char** argv) {
                   longest = L;
                 }
                 for (const uint32_t L : {65536u, longest}) {
-                  const std::string what = std::format("{}, {}, {}, kv {}, {}, {} requests at {}",
-                                                       model::q4_dense_name(d.forms), mode, pf_int8 ? "l0-int8" : "l0",
-                                                       kv8 ? "int8" : "bf16", prop, n, L);
+                  const std::string what =
+                      std::format("{}, shared {}, {}, {}, kv {}, {}, {} requests, tower {} B at {}",
+                                  model::q4_dense_name(d.forms), model::q4_form_name(d.forms.shared), mode,
+                                  pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", prop, n, tower, L);
                   try {
                     // startup's prompt-pass rows (one request; several plan the 2048-row scratch, as section 14)
                     const auto rows_of = [&](const Qwen4ExpDesc& x) {
@@ -2003,7 +2021,7 @@ int main(int argc, char** argv) {
                           rq::apply_tier(c, x, rq::fill_tier(x, b, nullptr));
                         out.push_back(c[0]);
                       }
-                      return rq::fits(out, caps, kReserve);
+                      return rq::fits(out, vcaps, kReserve);
                     };
                     bool fits4 = false;   // the export's own configuration (a refusal there is not the form's)
                     try {
@@ -2017,15 +2035,17 @@ int main(int argc, char** argv) {
                                                        what.c_str());
                     CHECK(fits16 || !fits4);
                     ++cases;
+                    all3_cases += f == &all3;
                   } catch (const std::exception& e) {
                     std::fprintf(stderr, "bf16 projections: planning refused (%s): %s\n", what.c_str(), e.what());
                     CHECK(false);
                   }
                 }
               }
-    std::printf("bf16 projections: %zu configurations (GDN, GDN + QSA; one card, tp; l0 / l0-int8; kv bf16 / int8; "
-                "none / MTP / DFlash; 1, 2, 4 requests; 65536 and the longest auto) planned, fit where int4 does; %zu "
-                "the export refuses as well\n", cases, int4_refused);
+    std::printf("bf16 projections: %zu configurations (GDN, GDN + QSA, GDN + QSA + shared expert; one card, tp, "
+                "replica; l0 / l0-int8; kv bf16 / int8; none / MTP / DFlash; 1, 2, 4 requests; 65536 and the longest "
+                "auto; every group bf16 also with the vision tower) planned, fit where int4 does (%zu with every "
+                "group bf16); %zu the export refuses as well\n", cases, all3_cases, int4_refused);
   }
   // --- A checkpoint whose shared expert is bf16 (model::Q4Forms::shared) ------------------------------------------
   // one card, tp and replica (each card one card's engine at half the requests), l0 / l0-int8, kv bf16 / int8, the
@@ -2103,6 +2123,90 @@ int main(int argc, char** argv) {
     std::printf("bf16 shared expert: %zu configurations (one card, tp, replica; l0 / l0-int8; kv bf16 / int8; MTP / "
                 "DFlash / none; 1, 2 and 4 requests; 65536 and the longest auto) planned and fit\n",
                 cases);
+  }
+  // --- 22. The served configuration with each switch - Flash-Next, --parallel tp --max-len 262144 --max-num-seqs 4
+  // --spec dflash (the DFlash 2 drafter, int4 g64), --vision on --vision-max-pixels 2097152 (the tower's weights and
+  // scratch off card 0), --prefix-split-last --prefix-cache-gb 8 (host memory, not planned here), kv bf16, l0 - with
+  // --lm-head bf16 and --dense-from's groups bf16 one at a time and all at once. --dense-form int4 and --experts-from
+  // change no size (re-rounded / regrouped into the export's int4 g64): they plan as the export does. Each plans at
+  // 262144 with every card an expert cache, or the longest context (steps of 4096) it does is printed; the expert-cache
+  // fraction a card (f, cli::qwen4exp::settle's) and the bytes a token reads are printed.
+  {
+    runtime::vision::VisionDesc vd;
+    vd.out_hidden = ours.hidden;
+    const size_t tower =
+        runtime::vision::weight_bytes(vd) + runtime::vision::scratch_bytes(vd, 2097152 / (vd.patch * vd.patch));
+    const std::array<size_t, model::kQ4TpCards> vcaps = rq::less_vision(caps, tower);
+    const model::DFlashDesc dd = flash_next_drafter(ours);
+    const loader::DraftFormat i4 = loader::DraftFormat::Int4G64;
+    const model::Q4Form I4 = model::Q4Form::Int4, B = model::Q4Form::Bf16;
+    struct Arm {
+      const char* name;
+      bool int8_head;
+      model::Q4Form gdn, qsa, shared;
+    };
+    const Arm arms[] = {
+        {"the export (and --dense-form int4, --experts-from)", true, I4, I4, I4},
+        {"--lm-head bf16", false, I4, I4, I4},
+        {"--dense-groups gdn --dense-form bf16", true, B, I4, I4},
+        {"--dense-groups qsa,shared --dense-form bf16", true, I4, B, B},
+        {"--dense-groups gdn,qsa,shared --dense-form bf16", true, B, B, B},
+        {"all of them: gdn,qsa,shared bf16, --experts-from, --lm-head bf16", false, B, B, B},
+    };
+    const auto reads = [](const Qwen4ExpDesc& d, bool int8_head) {
+      size_t r = loader::q4_final_mixer_bytes(d) + loader::q4_lm_head_bytes(d, int8_head);
+      for (uint32_t l = 0; l < d.layers; ++l) r += loader::q4_layer_read_per_token(d, l);
+      return r;
+    };
+    std::printf("served configuration (tp, 4 requests, DFlash, the vision tower %.3f GB on card 0, kv bf16, l0):\n",
+                tower / 1e9);
+    for (const Arm& a : arms) {
+      Qwen4ExpDesc d = ours;
+      d.forms.gdn = a.gdn;
+      d.forms.qsa = a.qsa;
+      d.forms.shared = a.shared;
+      d.seqs = 4;
+      const Q4Placement pl = Q4Placement::tp2(d, model::Q4TpEnds::Split);
+      const auto budget = [&](uint32_t L, uint32_t rows) {
+        return rq::tp_expert_budget(d, pl, L, a.int8_head, false, true, vcaps, kReserve, rows, &dd, i4);
+      };
+      // the plan at L as startup makes it: the prompt pass's rows, each card's tier, every card an expert cache
+      rq::ExpertBudget b;
+      const auto plans = [&](uint32_t L) {
+        try {
+          const auto any = [](const rq::ExpertBudget&) { return true; };
+          const uint32_t rows =
+              rq::tp_chunk_choice(d, L, [&](uint32_t r) { return budget(L, r); }, any, nullptr, rq::kPfCLong).rows;
+          b = budget(L, rows);
+          if (b.cache[0] == 0 || b.cache[1] == 0) return false;
+          const std::vector<rq::DevicePlan> pd = rq::tp_plan(d, pl, L, a.int8_head, false, false, true, rows, &dd, i4);
+          std::vector<rq::DevicePlan> fit;
+          for (uint32_t r = 0; r < 2; ++r) {
+            std::vector<rq::DevicePlan> c{pd[r]};
+            rq::apply_tier(c, model::q4_tp_card(d, r), rq::tp_fill_tier(d, b, r, nullptr));
+            fit.push_back(c[0]);
+          }
+          return rq::fits(fit, vcaps, kReserve);
+        } catch (const std::exception&) {
+          return false;
+        }
+      };
+      uint32_t at = d.trained_max_len;
+      if (!plans(at)) {
+        uint32_t lo = 0, hi = d.trained_max_len / 4096;   // plans(lo * 4096) (or nothing at all), not hi
+        while (hi - lo > 1) {
+          const uint32_t mid = (lo + hi) / 2;
+          (plans(mid * 4096) ? lo : hi) = mid;
+        }
+        at = lo * 4096;
+        CHECK(at >= 65536);
+        CHECK(plans(at));
+      }
+      std::printf("  %-66s %s %u: f %.4f / %.4f (cache %.3f / %.3f GB), a token reads %.3f GB\n", a.name,
+                  at == d.trained_max_len ? "plans at" : "plans up to", at, rq::tp_card_f(b, 0), rq::tp_card_f(b, 1),
+                  b.cache[0] / 1e9, b.cache[1] / 1e9, reads(d, a.int8_head) / 1e9);
+      if (a.int8_head && a.gdn == I4 && a.qsa == I4) CHECK_EQ(at, d.trained_max_len);   // the served export does
+    }
   }
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",
