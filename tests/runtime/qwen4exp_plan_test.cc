@@ -1928,6 +1928,15 @@ int main(int argc, char** argv) {
       // one send launch more a bf16 out_proj / o_proj under tp
       const size_t sends = 36 + (d.forms.qsa == model::Q4Form::Bf16 ? 12 : 0);
       CHECK_EQ(rq::tp_device_launches(d), rq::tp_device_launches(ours) + sends);
+      // the prompt pass under l0-int8: pf_quant_had for the int4 qkv||z / q||gate||k||v only (a bf16 one's slabs as l0)
+      for (const bool tp : {false, true}) {
+        const auto n = [&](const Qwen4ExpDesc& y, bool int8) {
+          Qwen4ExpDesc z = tp ? model::q4_tp_card(y, 1) : y;
+          z.pf_int8 = int8;
+          return rq::prefill_device_launches(z, Q4Placement::one(z), 0, 0, rq::kPfC, false, false, false);
+        };
+        CHECK_EQ(n(d, true) - n(d, false), n(ours, true) - n(ours, false) - sends);
+      }
       // the budget's non-routed bytes (no prompt scratch: the int4 linears' resident slabs aside) grow by the layers'
       for (const bool tp : {false, true}) {
         const Q4Placement pl = tp ? Q4Placement::tp2(d, model::Q4TpEnds::Split) : Q4Placement::one(d);

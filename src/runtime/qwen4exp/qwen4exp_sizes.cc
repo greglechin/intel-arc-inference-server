@@ -289,8 +289,11 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
   if (C == 0 || C > kPfCMax) throw std::invalid_argument("qwen4exp::prefill_device_launches: C = " + std::to_string(C));
   const uint32_t dense = pf_dense_rows(pos, C), sparse = C - dense;
   const auto lin = [&](uint32_t N) { return size_t(2) * pf_slabs(N); };   // a slab kernel + pf_gemm per slab
-  // the int4 dense linears in (qkv||z, q||gate||k||v): under l0-int8 one quantiser more (requant + pf_gemm_i8 a slab)
-  const auto dense_lin = [&](uint32_t N) { return lin(N) + (d.pf_int8 ? 1 : 0); };
+  // the int4 dense linears in (qkv||z, q||gate||k||v): under l0-int8 one quantiser more (requant + pf_gemm_i8 a slab);
+  // a bf16 one runs its bf16 slabs under either pass
+  const auto dense_lin = [&](model::Q4LinearId id, uint32_t N) {
+    return lin(N) + (d.pf_int8 && d.linear(id).kind == model::WeightKind::Int4 ? 1 : 0);
+  };
   // combine, the down slabs + pf_gemm, q4_hc_up_act, the up linear's hi||lo slabs + pf_gemm, q4_hc_up_fin (past
   // kPfSmallMaxRows rows one slab and the fin in the GEMM's epilogue)
   const size_t hc = 1 + lin(d.hc_down_rows()) + 1 + (C > prefill::kPfSmallMaxRows ? 2 : lin(d.hc_n()) + 1);
@@ -308,10 +311,12 @@ size_t prefill_device_launches(const model::Qwen4ExpDesc& d, const model::Q4Plac
                                      (shb ? lin(2 * d.shared_inter) + lin(d.hidden) + 1 : 0);
   // out_proj without a quantiser: under l0-int8 the GDN head writes its int8 rows (pf_gated_head_had)
   const size_t gdn =
-      2 * hc + dense_lin(d.qkvz_n()) + 2 + gdn_rows_launches(d.gdn_v_heads, C) + lin(d.linear(model::Q4LinearId::GdnOut).shape.N) + moe;
+      2 * hc + dense_lin(model::Q4LinearId::GdnQkvz, d.qkvz_n()) + 2 + gdn_rows_launches(d.gdn_v_heads, C) +
+      lin(d.linear(model::Q4LinearId::GdnOut).shape.N) + moe;
   // o_proj likewise: under l0-int8 the gate writes its int8 rows (pf_attn_gate_had)
   size_t qsa =
-      2 * hc + dense_lin(d.qkvg_n()) + lin(d.idx_n()) + 3 + 1 + lin(d.linear(model::Q4LinearId::QsaO).shape.N) + moe;
+      2 * hc + dense_lin(model::Q4LinearId::QsaQkvg, d.qkvg_n()) + lin(d.idx_n()) + 3 + 1 +
+      lin(d.linear(model::Q4LinearId::QsaO).shape.N) + moe;
   if (sparse > 0 && !injected) qsa += pf_select_deep(pos, C) ? 3 : 2;   // q4_qsa_score, the select's one or two
   if (dense > 0) qsa += 1;                        // pf_flash_attn
   if (sparse > 0) qsa += 1;                       // q4_pf_sparse_attn
