@@ -381,6 +381,7 @@ inline size_t pf_injected_bytes(const model::Qwen4ExpDesc& d, uint32_t rows = kP
 //                + q4_qsa_score / _select when the chunk has sparse rows (not injected)                       + 2
 //                + pf_flash_attn when it has dense rows, + q4_pf_sparse_attn when it has sparse ones        + 1 / + 1
 //   the MoE      router (slab + GEMM), q4_route, sort, gather, gate||up 7 batches x 2, down 4 x 2, combine            27
+//                + a bf16 shared expert (Q4Forms::shared): gate||up's and down's slabs x 2, q4_pf_sh_place
 //   the PLE layer + combine_norm _Y_NN, the gather, key||value 13 slabs x 2, q4_pf_ple_gate / _conv / _ring       31
 // The last chunk's head on the last device: kPrefillHeadLaunches (decode's final mixer, lm_head, argmax x 2).
 // C in (0, kPfCMax]. Pass fold_moe=false for TP.

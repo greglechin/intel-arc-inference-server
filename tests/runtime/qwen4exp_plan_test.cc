@@ -1349,6 +1349,83 @@ int main(int argc, char** argv) {
                 "int8; int8 and int4 drafters; 1, 2, 4 and 8 requests; 65536 and the longest auto) planned and fit\n",
                 df_cases);
   }
+  // --- A checkpoint whose shared expert is bf16 (model::Q4Forms::shared) ------------------------------------------
+  // one card, tp and replica (each card one card's engine at half the requests), l0 / l0-int8, kv bf16 / int8, the
+  // MTP head / the DFlash drafter / no proposer, 1, 2 and 4 requests, at 65536 and the longest context that keeps
+  // every card an expert cache: each plans and fits with its tier. Its layers hold the bf16 blocks (q4_layer_bytes),
+  // and the prompt pass counts the shared expert's slabs and q4_pf_sh_place beside the grouped GEMMs.
+  {
+    Qwen4ExpDesc shb = ours;
+    shb.forms.shared = model::Q4Form::Bf16;
+    const loader::Q4LayerBytes l4 = loader::q4_layer_bytes(ours, 0), lb = loader::q4_layer_bytes(shb, 0);
+    CHECK_EQ(lb.shared(), size_t(3) * shb.hidden * shb.shared_inter * 2);
+    CHECK_EQ(lb.total() - lb.shared(), l4.total() - l4.shared());
+    const auto pf_lin = [](uint32_t N) { return size_t(2) * rq::pf_slabs(N); };
+    CHECK_EQ(rq::prefill_device_launches(shb, Q4Placement::one(shb), 0, 0, rq::kPfC),
+             rq::prefill_device_launches(ours, Q4Placement::one(ours), 0, 0, rq::kPfC) +
+                 shb.layers * (pf_lin(2 * shb.shared_inter) + pf_lin(shb.hidden) + 1));
+    const model::DFlashDesc dd = flash_next_drafter(shb);
+    const loader::DraftFormat i4 = loader::DraftFormat::Int4G64;
+    size_t cases = 0;
+    for (const char* mode : {"one card", "tp", "replica"})
+      for (const bool pf_int8 : {false, true})
+        for (const bool kv8 : {false, true})
+          for (const char* spec : {"MTP", "DFlash", "none"})
+            for (const uint32_t n : {1u, 2u, 4u}) {
+              const bool tp = std::strcmp(mode, "tp") == 0, replica = std::strcmp(mode, "replica") == 0;
+              Qwen4ExpDesc d = shb;
+              d.pf_int8 = pf_int8;
+              d.kv8 = kv8;
+              d.seqs = replica ? (n + 1) / 2 : n;
+              const bool mtp = std::strcmp(spec, "MTP") == 0;
+              const model::DFlashDesc* df = std::strcmp(spec, "DFlash") == 0 ? &dd : nullptr;
+              const Q4Placement pl = tp ? Q4Placement::tp2(d, model::Q4TpEnds::Split) : Q4Placement::one(d);
+              const auto at = [&](uint32_t L) {
+                return tp ? rq::tp_expert_budget(d, pl, L, true, mtp, true, caps, kReserve, rq::kPfC, df, i4)
+                          : rq::expert_budget(d, pl, L, true, mtp, true, caps, kReserve, rq::kPfC, df, i4);
+              };
+              uint32_t longest = 65536;
+              for (uint32_t L = 131072; L <= d.trained_max_len; L *= 2) {
+                try {
+                  const rq::ExpertBudget b = at(L);
+                  if (b.cache[0] == 0 || (b.devices == 2 && b.cache[1] == 0)) break;
+                } catch (const std::exception&) {
+                  break;
+                }
+                longest = L;
+              }
+              for (const uint32_t L : {65536u, longest}) {
+                const std::string what = std::format("bf16 shared expert, {} request(s), {}, {}, kv {}, {} at {}", n,
+                                                     mode, pf_int8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16", spec, L);
+                try {
+                  const std::vector<rq::DevicePlan> pd =
+                      tp ? rq::tp_plan(d, pl, L, true, mtp, false, true, rq::kPfC, df, i4)
+                         : rq::plan(d, pl, L, true, mtp, false, true, rq::kPfC, df, i4);
+                  const rq::ExpertBudget b = at(L);
+                  std::vector<rq::DevicePlan> fit;
+                  if (tp) {
+                    for (uint32_t r = 0; r < 2; ++r) {
+                      std::vector<rq::DevicePlan> c{pd[r]};
+                      rq::apply_tier(c, model::q4_tp_card(d, r), rq::tp_fill_tier(d, b, r, nullptr));
+                      fit.push_back(c[0]);
+                    }
+                  } else {
+                    fit = pd;
+                    rq::apply_tier(fit, d, rq::fill_tier(d, b, nullptr));
+                  }
+                  CHECK(rq::fits(fit, caps, kReserve));
+                  if (tp) std::printf("%s: chunk %u\n", what.c_str(), tp_rows_fit(d, L, mtp, df, i4));
+                  ++cases;
+                } catch (const std::exception& e) {
+                  std::fprintf(stderr, "planning refused (%s): %s\n", what.c_str(), e.what());
+                  CHECK(false);
+                }
+              }
+            }
+    std::printf("bf16 shared expert: %zu configurations (one card, tp, replica; l0 / l0-int8; kv bf16 / int8; MTP / "
+                "DFlash / none; 1, 2 and 4 requests; 65536 and the longest auto) planned and fit\n",
+                cases);
+  }
   std::printf("qwen4exp_plan_test OK: N at 32768 = %u on one card; the host PLE table "
               "%zu B (%.2f GB, bf16 scales) / %zu B (%.2f GB, f32); the full model refused without the expert tier\n",
               n_ours_1, b16, b16 / 1e9, f32, f32 / 1e9);
