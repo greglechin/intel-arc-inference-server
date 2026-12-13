@@ -19,8 +19,8 @@
 //   7. A draft tree of deterministic nodes (accept_point_mass_tree): three children at the anchor, two under the first,
 //      one under that - over 10^6 seeded walks the first emitted token chi-square against the filtered p_0, the second
 //      given the first child taken against p of its row, the third given the path anchor -> child -> grandchild against
-//      p of the grandchild's row; at top-k 12 / top-p 0.8 / T 0.7, and with a repetition penalty (each row filtered
-//      over the pending id and its path's ids).
+//      p of the grandchild's row; at top-k 12 / top-p 0.8 / T 0.7, with a repetition penalty (each row filtered
+//      over the pending id and its path's ids), and with vLLM's logit_bias, presence / frequency penalties and min_p.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -322,7 +322,7 @@ void dspine_case() {
   std::printf("DSpine rows: q over the raw scores refuses the walk's draws\n");
 }
 
-void tree_case(float penalty) {
+void tree_case(float penalty, bool vllm_fields = false) {
   constexpr uint32_t V = 50, kRows = 7;
   constexpr int kDraws = 1000000;
   constexpr uint32_t x = 3;   // the pending id
@@ -332,6 +332,12 @@ void tree_case(float penalty) {
   s.top_p = 0.8f;
   s.temperature = 0.7f;
   s.repetition_penalty = penalty;
+  if (vllm_fields) {   // vLLM's fields: a bias, presence / frequency penalties over the tail, min_p
+    s.logit_bias = {{7, 1.5f}};
+    s.presence_penalty = 0.4f;
+    s.frequency_penalty = 0.3f;
+    s.min_p = 0.05f;
+  }
   const std::vector<float> p = random_rows(kRows, V, 31, 0.6f);   // flat enough that the filter keeps several ids a row
   // rows 1..3 under the anchor, 4..5 under row 1, 6 under row 4; the nodes are their row's likeliest ids and one
   // the filter drops (row 3)
@@ -346,8 +352,8 @@ void tree_case(float penalty) {
   const std::vector<uint32_t> o0 = order(0), o1 = order(1), o4 = order(4);
   id[1] = o0[0], id[2] = o0[1], id[3] = o0[V - 1], id[4] = o1[1], id[5] = o1[0], id[6] = o4[0];
   const auto filtered = [&](uint32_t r, std::vector<uint32_t> tail) {
-    return server::filter_probs(p.data() + r * V, V, s, penalty != 1.0f ? std::span<const uint32_t>(tail)
-                                                                         : std::span<const uint32_t>{});
+    return server::filter_probs(p.data() + r * V, V, s, s.penalised() ? std::span<const uint32_t>(tail)
+                                                                       : std::span<const uint32_t>{});
   };
   std::mt19937_64 rng(4242);
   std::vector<uint64_t> first(V, 0), second(V, 0), third(V, 0);
@@ -362,7 +368,9 @@ void tree_case(float penalty) {
     if (r.path.size() >= 3 && r.path[1] == 1 && r.path[2] == 4) ++third[out[2]];
     deep += r.path.size() - 1;
   }
-  const std::string tag = penalty != 1.0f ? " (repetition penalty)" : "";
+  const std::string tag = vllm_fields         ? " (logit_bias, penalties, min_p)"
+                          : penalty != 1.0f ? " (repetition penalty)"
+                                            : "";
   std::printf("draft tree of %u nodes%s: %.4f nodes accepted a walk\n", kRows - 1, tag.c_str(), double(deep) / kDraws);
   CHECK(chi2_pvalue(first, filtered(0, {x}), "tree first token vs p_0" + tag) >= 0.01);
   CHECK(chi2_pvalue(second, filtered(1, {x, id[1]}), "tree second | row 1 taken vs p_1" + tag) >= 0.01);
@@ -374,6 +382,7 @@ int main() {
   dspine_case();
   tree_case(1.0f);
   tree_case(1.3f);
+  tree_case(1.0f, true);
   Sampling s;
   s.greedy = false;
   s.top_k = 0;
