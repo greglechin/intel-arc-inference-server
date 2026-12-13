@@ -1138,7 +1138,8 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
   `-1` on the state), and the rows wanted back: `slot_rows`, `head_rows`, `state_rows`. It answers `slot_hidden`,
   `logits` and `state_hidden` as base64 little-endian bf16 (`[rows][2048]`, `[head rows][vocab]`), and `ms`, the
   pass on the card. d1's own host code (prompts, packing, pointer reads, calibration) stays in the client.
-  `GET /health` answers 503 while the model loads and 200 after; the chat routes are not served.
+  `GET /health` answers 503 while the model loads and 200 after; the chat routes are not served, and their `--vision`
+  and `--prefix-cache-disk` are refused.
 - `head_ids` (one list of token ids a head row) asks for those ids' logits alone: `logits` then holds each head
   row's ids in order, the same values as the whole vocabulary's at those ids, and the head reads only their
   embedding rows. That is all d1's answers read (an option's probability is a softmax over its options' ids); a

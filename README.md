@@ -111,7 +111,7 @@ d1-Omni-2B its own release or our W8A8 export for the faster pass.
 | [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) | dense, answers in one pass, no generation | 1 | 64k | none |
 
 Qwen3.8-Flash-Next needs 64 GB of RAM and a fast NVMe for its n-gram table (128 GB of RAM to hold it in memory with
-`--n-gram-location ram`). Every model reads images in chat requests with `--vision on` (its vision tower on card 0:
+`--n-gram-location ram`). Every chat model reads images in chat requests with `--vision on` (its vision tower on card 0:
 [images](docs/17-running-models.md#images), Inkling 2 Mini's
 [own tower](docs/17-running-models.md#images-inkling-2-mini)).
 

@@ -2321,6 +2321,14 @@ int run(int argc, char** argv) {
   // system RAM, not VRAM; auto by default (cli/prefix_cache_size.h).
   const bool prefix_auto = f.prefix_cache_gb == "auto";
   const uint32_t prefix_cache_gb = prefix_auto ? 0 : cli::flags::parse_u32("--prefix-cache-gb", f.prefix_cache_gb);
+  // d1-Omni-2B's route (cli/d1_serve.h) reads text ids in one pass and keeps no prefix cache: the image and disk-tier
+  // flags would do nothing there, so they are refused before the disk tier takes its directory.
+  const bool d1 = cli::d1::is_d1(path);
+  if (d1 && (f.vision != "off" || f.vision_max_pixels.given || f.vision_min_pixels.given))
+    throw std::runtime_error("--vision: d1-Omni-2B answers on text ids and reads no images; drop the --vision flags");
+  if (d1 && (!f.prefix_cache_disk.empty() || f.prefix_cache_disk_gb != "auto"))
+    throw std::runtime_error(
+        "--prefix-cache-disk: d1-Omni-2B runs one pass a request and keeps no prefix cache; drop it");
   // --prefix-cache-disk: the directory and its cap are checked before the model loads.
   if (f.prefix_cache_disk.empty() && f.prefix_cache_disk_gb != "auto")
     throw std::runtime_error("--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk; "
@@ -2418,7 +2426,7 @@ int run(int argc, char** argv) {
     }
   }
   // d1-Omni-2B answers at slot rows in one pass: its own route, none of the chat server's.
-  if (cli::d1::is_d1(path)) {
+  if (d1) {
     std::signal(SIGTERM, stop_server);
     std::signal(SIGINT, stop_server);
     return cli::d1::serve(path, cli::d1::w8a8(f.prefill_backend.given, f.prefill_backend.value), options.host,

@@ -2310,6 +2310,11 @@ fi
     --prefix-cache-disk-gb 0 EXPECT "--prefix-cache-disk-gb 0 would store nothing")
   b70_serve_reject(cli_reject_serve_flag_disk_gb_alone ${B70_NO_MODEL} --prefix-cache-disk-gb x
     EXPECT "--prefix-cache-disk-gb caps the disk tier, which is off without --prefix-cache-disk")
+  # d1-Omni-2B's one-pass route reads neither images nor a prefix cache (tests/model/d1: its model_type stub)
+  b70_serve_reject(cli_reject_serve_d1_vision ${CMAKE_CURRENT_SOURCE_DIR}/model/d1 --vision on
+    EXPECT "--vision: d1-Omni-2B answers on text ids and reads no images")
+  b70_serve_reject(cli_reject_serve_d1_prefix_cache_disk ${CMAKE_CURRENT_SOURCE_DIR}/model/d1
+    --prefix-cache-disk ${CMAKE_CURRENT_BINARY_DIR} EXPECT "--prefix-cache-disk: d1-Omni-2B runs one pass a request")
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
@@ -5863,7 +5868,8 @@ set(B70_HOST_TESTS
   cli_reject_prefill_backend_with_ids cli_reject_prefill_chunk_without_length cli_reject_prefill_length_and_depth
   cli_reject_prefill_length_without_bench cli_reject_prefill_length_zero cli_reject_prefill_without_ids
   cli_reject_profile_and_bench cli_reject_profile_and_ids cli_reject_qwen4exp_mtp cli_reject_repeats_with_bench
-  cli_reject_repeats_zero cli_reject_serve_dflash_model_alone cli_reject_serve_dflash_no_draft_model
+  cli_reject_repeats_zero cli_reject_serve_d1_prefix_cache_disk cli_reject_serve_d1_vision
+  cli_reject_serve_dflash_model_alone cli_reject_serve_dflash_no_draft_model
   cli_reject_serve_dflash_no_draft_model_hint cli_reject_serve_dflash_spec_max cli_reject_serve_dropped_architecture
   cli_reject_serve_dropped_name cli_reject_serve_flag_cache_gb cli_reject_serve_flag_disk_gb
   cli_reject_serve_flag_disk_gb_alone cli_reject_serve_flag_disk_gb_zero cli_reject_serve_flag_disk_missing
