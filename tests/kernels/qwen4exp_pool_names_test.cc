@@ -67,10 +67,12 @@ int main(int argc, char** argv) {
                  bound.count("pf_attn_prep_q16_Q24KV2_KVO_PG2048")));   // the MTP head keeps index positions
   CHECK(!tp || (bound.count("attn_prep_M1_Q12KV1_MR_PG2048") && bound.count("pf_attn_prep_q16_Q12KV1_MR_PG2048")));
   // a main layer's bf16 q||gate||k||v (the bf16 QSA projections): the target's twin at one slice, which the export's
-  // forms do not check for at startup
-  CHECK(kq::pool_variants(kv8, tp, mtp, m8).size() + (1 + tp) * (kv8 ? 2 : 1) * (mtp ? (m8 ? 9 : 4) : 1) ==
+  // forms do not check for at startup, and one card's 16-row list over several requests (its RUNS twin)
+  CHECK(kq::pool_variants(kv8, tp, mtp, m8).size() + (1 + tp) * (kv8 ? 2 : 1) * (mtp ? (m8 ? 9 : 4) : 1) +
+            (mtp && m8 ? (kv8 ? 2 : 1) : 0) ==
         kq::pool_variants(kv8, tp, mtp, m8, kq::kFlashNext, true).size());
   CHECK(bound.count("attn_prep_M1_Q24KV2_MR_S1_PG2048") && (!tp || bound.count("attn_prep_M1_Q12KV1_MR_S1_PG2048")));
+  CHECK(!(mtp && m8) || bound.count("attn_prep_M16_Q24KV2_MR_S1_RUNS4_PG2048"));
   for (const auto& [name, own] : sets) {
     const kq::Q4Shapes* sh = nullptr;
     for (const kq::Q4Shapes* s : kq::kShapeSets)
@@ -81,7 +83,7 @@ int main(int argc, char** argv) {
       sb.insert(v);
     if (kq::qsa_tag(*sh).empty())   // the 4 x 128 indexer's set (q4m): the bf16 indexer's twins (B70_QSA_BF16=1)
       for (const std::string& v : kq::idx_bf16_variants(kq::pool_variants(kv8, false, mtp, m8, *sh), true))
-        sb.insert(v);
+        if (v.find("_RUNS4") == std::string::npos) sb.insert(v);   // its RUNS indexer is the int4 one's: runs alone
     int bad = 0;
     for (const std::string& v : sb)
       if (!own.count(v) && !built.count(v)) {

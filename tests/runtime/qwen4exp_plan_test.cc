@@ -1951,11 +1951,14 @@ int main(int argc, char** argv) {
           for (uint32_t l = 0; l < d.layers; ++l)
             grow += loader::q4_layer_bytes(x, l).total() - loader::q4_layer_bytes(x4, l).total();
           // the weights by exactly the layers' growth; the budget by it less the slice scratch a one-slice bf16
-          // q||gate||k||v frees (GDN + QSA bf16: 16 rows x (2 x 13312 - 16384) fp32, 655360 B on one card)
+          // q||gate||k||v frees (GDN + QSA bf16: 16 x 2 x 13312 - 20 x 16384 fp32, 393216 B on one card - the
+          // 16-row buffer still holds gdn_step's 8 rows of qkv||z from row 12, runs 8, 4, 4 beside the drafter)
           const auto weights = [&](const Qwen4ExpDesc& x) {
             return (tp ? rq::tp_plan(x, pl, 65536, true, true) : rq::plan(x, pl, 65536, true, true))[dev].weights;
           };
           CHECK_EQ(weights(d) - weights(ours), grow);
+          CHECK(rq::scratch_sizes(x, 65536, rq::kWideRows).partials >=
+                size_t(rq::kWideRows - rq::kVerifyRows + rq::kDfRows) * x.qkvz_n() * 4);
           CHECK(b16.non_routed[dev] - b4.non_routed[dev] <= grow &&
                 b16.non_routed[dev] - b4.non_routed[dev] + (size_t(1) << 20) > grow);
           std::printf("bf16 projections (%s), %s device %u at 65536: +%.3f GB non-routed, "

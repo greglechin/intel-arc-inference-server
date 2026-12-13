@@ -99,6 +99,10 @@ size_t partials_floats(const model::Qwen4ExpDesc& d, uint32_t rows) {
       const model::Q4Linear l = d.linear(id);
       m = std::max(m, size_t(l.shape.S) * l.shape.N);
     }
+  // a verify over several requests beside the drafter: gdn_step's RUNS build reads kDfRows rows of qkv||z from the
+  // last run's first (runs 8, 4, 4: rows 12..19), past the 16 rows where every projection is one slice (GDN + QSA bf16)
+  if (rows == kWideRows && !d.dense())
+    return std::max(m * rows, size_t(d.qkvz_n()) * (kWideRows - kVerifyRows + kDfRows));
   return m * rows;
 }
 
