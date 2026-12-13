@@ -1062,12 +1062,12 @@ and with no media, both through the `_MR` builds, and requires the same logits r
 index positions: its three positions are the token's index and its shift is 0, so the `_MR` build reads the rotary
 table row the plain build reads. `runtime::Control` grew from 768 to 832 bytes for the shift word (`rope_shift`, word
 192). A start without `--vision` therefore plans the same memory and context as before, loads no tower, and its
-attention preps read the same table rows; it does not run release 1.8.0's binaries unchanged. Compared with 1.8.0 (both
-trees configured, their `build.ninja` read): 6,739 kernel binaries before, 6,965 after. 341 are added: 326 `_MR` builds
-of `attn.cl`, `kv8.cl`, `prefill/pf_attn_prep.cl` and `qwen4exp/q4_qsa.cl`, and 15 `vis_*`. 115 plain builds are no
-longer built, because their `_MR` build takes their place in the kernel tables (the paged `attn_prep` forms, forms of
-`pf_attn_prep_kv8` and `pf_attn_prep_q16`, forms of `q4_qsa`). Every binary built under an unchanged name has the same
-command line, and the same preprocessed source token for token except one redundant pair of parentheses,
+attention preps read the same table rows; it does not run release 1.9.1's binaries unchanged. Compared with 1.9.1 (both
+trees configured, their `build.ninja` read): 7,338 kernel binaries before, 7,566 after. 355 are added: 340 `_MR` builds
+of `attn.cl`, `kv8.cl`, `prefill/pf_attn_prep.cl` and `qwen4exp/q4_qsa.cl`, and 15 `vis_*`. 127 plain builds are no
+longer built, because their `_MR` build takes their place in the kernel tables (101 `attn_prep` forms, 74 of them
+paged; 11 of `pf_attn_prep_kv8`, 4 of `pf_attn_prep_q16`, 11 of `q4_qsa`). Every binary built under an unchanged name
+has the same command line, and the same preprocessed source token for token except one redundant pair of parentheses,
 `(size_t)(pm)`, in 86 `_ROWS` builds.
 
 ### What the tests assert

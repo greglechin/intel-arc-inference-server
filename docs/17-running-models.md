@@ -696,7 +696,7 @@ The prefill scratch is about 1.5 GB per card (the 512 MiB expert weight batch an
 `--max-len`). It is planned into `--layers auto` and `--max-len auto` when a run prefills. With `--vision on` the vision
 tower's 1.21 GB comes off card 0 before either is sized: `--layers auto` at the smallest context takes the same N in
 half of the combinations and one layer fewer in the rest, and `--max-len auto` for those layers falls (`l0`, bf16 KV,
-MTP: 109,568 -> 13,824 positions).
+MTP: 109,056 -> 13,568 positions).
 
 Launch counts (computed): 779 per decode token at 48 layers, 75 at `--layers 4`. Prefill runs the prompt in chunks of
 up to 2048 (`--prefill-chunk C`) on the `l0` backend: flash attention for positions that see at most 2051 others,
