@@ -55,6 +55,9 @@ struct Options {
   std::string host = "0.0.0.0";
   int port = 8000;
   std::string served_model = "b70";
+  // more names the model answers to (b70-serve --alias): GET /v1/models lists them after served_model, and
+  // GET /v1/models/<alias> returns that name's entry. A request may name any model; its response echoes the name.
+  std::vector<std::string> aliases;
   size_t queue_depth = 4;
   bool tcp_nodelay = true;
   std::vector<uint32_t> eos_ids;

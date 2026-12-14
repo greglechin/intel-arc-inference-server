@@ -133,6 +133,42 @@ void case_models() {
   CHECK_EQ(body.at("data").at(0).at("id"), std::string("mock-model"));
 }
 
+// --alias: the extra names are listed after the folder's, each answers GET /v1/models/<name>, another name is a 404,
+// and a request naming an alias has it echoed in its response.
+void case_model_aliases() {
+  server::Options options = Fixture::make_options(4);
+  options.aliases = {"agent", "org/other"};
+  MockTok tok;
+  MockTemplate tmpl;
+  MockEngine engine;
+  server::Server server({tok, tmpl, engine}, options);
+  CHECK(server.start());
+  httplib::Client client("127.0.0.1", server.bound_port());
+  const auto models = client.Get("/v1/models");
+  CHECK(models);
+  const json data = json::parse(models->body).at("data");
+  CHECK_EQ(data.size(), size_t(3));
+  CHECK_EQ(data.at(0).at("id"), std::string("mock-model"));
+  CHECK_EQ(data.at(1).at("id"), std::string("agent"));
+  CHECK_EQ(data.at(2).at("id"), std::string("org/other"));
+  for (const char* name : {"mock-model", "agent", "org/other"}) {
+    const auto one = client.Get(std::string("/v1/models/") + name);
+    CHECK(one);
+    CHECK_EQ(one->status, 200);
+    CHECK_EQ(json::parse(one->body).at("id"), std::string(name));
+  }
+  const auto other = client.Get("/v1/models/nobody");
+  CHECK(other);
+  CHECK_EQ(other->status, 404);
+  json body = chat_body();
+  body["model"] = "agent";
+  const auto chat = client.Post("/v1/chat/completions", body.dump(), "application/json");
+  CHECK(chat);
+  CHECK_EQ(chat->status, 200);
+  CHECK_EQ(json::parse(chat->body).at("model"), std::string("agent"));
+  server.stop();
+}
+
 // Issue 4: GET /health is 503 {"status":"loading"} from the LoadingListener b70-serve runs during the load (and every
 // model route 503 there), 200 with the model once the Server has the port; GET /version the same from both.
 void case_health_and_version() {
@@ -726,6 +762,7 @@ void case_request_log() {
 
 int main() {
   case_models();
+  case_model_aliases();
   case_health_and_version();
   case_tokenize();
   case_non_stream_chat();

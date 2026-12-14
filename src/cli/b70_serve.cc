@@ -269,6 +269,9 @@ struct Flags {
   std::string parallel = "auto";
   [[=Help("H", "the address to listen on.")]] std::string host = "0.0.0.0";
   [[=Help("P", "the port to listen on.")]] uint32_t port = 8000;
+  [[=Help("NAMES", "more names for the model beside its folder's, a comma list: GET /v1/models lists them\n"
+                   "and GET /v1/models/NAME answers (a request may name any model; its response echoes it).")]]
+  std::string alias;
   [[=Help("DIR", "write DIR/NNNNNN.json per request (timings, ids, text).")]] std::string log_requests;
   [[=Help("", "record each request's token ids under ~/.cache/b70/session-lookup (at most 256 MiB per\n"
               "vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a\n"
@@ -2388,6 +2391,12 @@ int run(int argc, char** argv) {
   if (have_q4_layers && !q4_layers_auto && q4_layers == 0) throw std::runtime_error("--layers 0 would load no layer");
   if (options.host.empty()) throw std::runtime_error("--host must not be empty");
   options.served_model = cli::served_name(path);
+  for (size_t b = 0; !f.alias.empty() && b <= f.alias.size();) {
+    const size_t e = std::min(f.alias.find(',', b), f.alias.size());
+    if (e == b) throw std::runtime_error("--alias expects names separated by commas, got '" + f.alias + "'");
+    options.aliases.push_back(f.alias.substr(b, e - b));
+    b = e + 1;
+  }
   // GET /health answers 503 from here until the model is loaded and the server takes the port over (port 0, a test's
   // any port, has nothing to hand over).
   server::LoadingListener loading(options);

@@ -258,10 +258,13 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
                   });
   impl_->svr.Get(kModelsRoute, [this](const httplib::Request&, httplib::Response& response) {
     const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
-    response.set_content(models_body(opts_.served_model, impl_->created, max_len), "application/json");
+    std::vector<std::string> names = {opts_.served_model};
+    names.insert(names.end(), opts_.aliases.begin(), opts_.aliases.end());
+    response.set_content(models_body(names, impl_->created, max_len), "application/json");
   });
   impl_->svr.Get(kModelRoute, [this](const httplib::Request& request, httplib::Response& response) {
-    if (request.matches[1] != opts_.served_model) {
+    const std::string name = request.matches[1];
+    if (name != opts_.served_model && std::ranges::find(opts_.aliases, name) == opts_.aliases.end()) {
       response.status = 404;
       response.set_content(error_body("The model '" + std::string(request.matches[1]) + "' does not exist",
                                       "invalid_request_error"),
@@ -269,7 +272,7 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
       return;
     }
     const uint32_t max_len = impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len();
-    response.set_content(model_body(opts_.served_model, impl_->created, max_len), "application/json");
+    response.set_content(model_body(name, impl_->created, max_len), "application/json");
   });
   impl_->svr.Post(kTokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
     you_make_me_wanna_meow(request, response);   // /tokenize
@@ -435,9 +438,12 @@ bool Server::listen() {
                              : std::string(impl_->batch ? "per card, one host store" : "off");
     if (disk_of(opts_))
       prefix += std::format(" + {:.0f} GB on disk ({})", opts_.prefix_disk.cap_bytes / 1e9, opts_.prefix_disk.dir);
+    std::string model = opts_.served_model;
+    for (size_t i = 0; i < opts_.aliases.size(); ++i) model += (i ? ", " : " (also ") + opts_.aliases[i];
+    if (!opts_.aliases.empty()) model += ")";
     std::print(stderr, "b70-serve: ready on http://{}:{:d} - model {}{}{}; speculative decoding {}; context {};"
                        " prefix cache {}\n",
-               opts_.host.c_str(), impl_->port, opts_.served_model.c_str(),
+               opts_.host.c_str(), impl_->port, model.c_str(),
                opts_.parallel_desc.empty() ? "" : "; parallel ", opts_.parallel_desc.c_str(), spec.c_str(),
                ctx.c_str(), prefix.c_str());
     std::fflush(stderr);

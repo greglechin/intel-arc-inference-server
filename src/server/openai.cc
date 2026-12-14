@@ -539,12 +539,14 @@ struct ModelEntry {
   uint32_t max_model_len;
 };
 
-std::string models_body(const std::string& served_name, uint64_t created, uint32_t max_model_len) {
+std::string models_body(const std::vector<std::string>& names, uint64_t created, uint32_t max_model_len) {
   struct Models {
     std::string object;
     std::vector<ModelEntry> data;
   };
-  return json_struct::write(Models{"list", {{served_name, "model", created, "b70", max_model_len}}}).dump();
+  Models m{"list", {}};
+  for (const std::string& name : names) m.data.push_back({name, "model", created, "b70", max_model_len});
+  return json_struct::write(m).dump();
 }
 
 std::string model_body(const std::string& served_name, uint64_t created, uint32_t max_model_len) {

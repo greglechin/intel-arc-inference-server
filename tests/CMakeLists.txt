@@ -2316,6 +2316,8 @@ fi
   b70_serve_reject(cli_reject_serve_d1_prefix_cache_disk ${CMAKE_CURRENT_SOURCE_DIR}/model/d1
     --prefix-cache-disk ${CMAKE_CURRENT_BINARY_DIR} EXPECT "--prefix-cache-disk: d1-Omni-2B runs one pass a request")
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
+  b70_serve_reject(cli_reject_serve_flag_alias_empty ${B70_NO_MODEL} --alias agent,,x
+    EXPECT "--alias expects names separated by commas, got 'agent,,x'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
   b70_serve_reject(cli_reject_serve_missing_snapshot ${B70_NO_MODEL} --port 0
@@ -5877,9 +5879,9 @@ set(B70_HOST_TESTS
   cli_reject_repeats_zero cli_reject_serve_d1_prefix_cache_disk cli_reject_serve_d1_vision
   cli_reject_serve_dflash_model_alone cli_reject_serve_dflash_no_draft_model
   cli_reject_serve_dflash_no_draft_model_hint cli_reject_serve_dflash_spec_max cli_reject_serve_dropped_architecture
-  cli_reject_serve_dropped_name cli_reject_serve_flag_cache_gb cli_reject_serve_flag_disk_gb
-  cli_reject_serve_flag_disk_gb_alone cli_reject_serve_flag_disk_gb_zero cli_reject_serve_flag_disk_missing
-  cli_reject_serve_flag_disk_without_ram cli_reject_serve_flag_extra
+  cli_reject_serve_dropped_name cli_reject_serve_flag_alias_empty cli_reject_serve_flag_cache_gb
+  cli_reject_serve_flag_disk_gb cli_reject_serve_flag_disk_gb_alone cli_reject_serve_flag_disk_gb_zero
+  cli_reject_serve_flag_disk_missing cli_reject_serve_flag_disk_without_ram cli_reject_serve_flag_extra
   cli_reject_serve_flag_layers_zero cli_reject_serve_flag_needs_value cli_reject_serve_flag_no_model
   cli_reject_serve_flag_port cli_reject_serve_flag_seqs_zero cli_reject_serve_flag_u32 cli_reject_serve_flag_unknown
   cli_reject_serve_kolibri cli_reject_serve_layers_other cli_reject_serve_missing_snapshot
