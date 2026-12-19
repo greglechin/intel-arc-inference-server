@@ -123,10 +123,10 @@ which legitimately repeats its keys and names; a penalty the request sends appli
 line `loop default:` prints the value and where it came from.
 
 Keep `top_k` at 64 or below for speed. Then the card sends back only each token's 64 best candidates, not the whole
-vocabulary's scores, and the output is exactly the same. A larger `top_k`, `top_k: 0` (off), or any repetition,
-presence or frequency penalty (the loop default too) makes the server read the whole row for every sampled token. The
-short read is a few percent faster on most models, up to 16 % on Qwen4-35B-A3B under `tp`, and up to 1.5 times as fast
-on Inkling 2 Mini. Every model's default top-k qualifies.
+vocabulary's scores, and the output is exactly the same. A larger `top_k`, `top_k: 0` (off), a `logit_bias` or any
+repetition, presence or frequency penalty (the loop default too) makes the server read the whole row for every sampled
+token. The short read is a few percent faster on most models, up to 16 % on Qwen4-35B-A3B under `tp`, and up to 1.5
+times as fast on Inkling 2 Mini. Every model's default top-k qualifies.
 
 The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model loads and 200
 `{"status":"ok","model":"<id>"}` once requests are served (the default readiness check of llama-swap and similar);

@@ -6,6 +6,7 @@
 #include <format>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <utility>
 
 #include "server/json_struct.h"
@@ -18,6 +19,32 @@ using ojson = nlohmann::ordered_json;   // messages and tools: the body's key or
 
 [[noreturn]] void invalid(const std::string& message) {
   throw BadRequest(message);
+}
+
+// vLLM's logit_bias: an object of token ids (decimal strings) and biases, each clamped to [-100, 100]; null is absent.
+// Biases of 0 change nothing and are dropped, so a request that sends only those stays on the plain path. The ids
+// come out ascending; of two keys naming one id ("7" and "07") the one sorting last wins.
+std::vector<std::pair<uint32_t, float>> read_logit_bias(const json& value) {
+  if (value.is_null()) return {};
+  if (!value.is_object()) invalid("logit_bias must be an object of token ids and numbers");
+  std::map<uint32_t, float> by_id;
+  std::string bad_keys;
+  for (const auto& [key, bias] : value.items()) {
+    const bool digits =
+        !key.empty() && key.size() <= 10 && std::ranges::all_of(key, [](char c) { return c >= '0' && c <= '9'; });
+    if (!digits || std::stoull(key) > UINT32_MAX) {
+      bad_keys += (bad_keys.empty() ? "'" : ", '") + key + "'";
+      continue;
+    }
+    if (!bias.is_number()) invalid("logit_bias values must be numbers: the value for '" + key + "' is not");
+    by_id[static_cast<uint32_t>(std::stoull(key))] = static_cast<float>(std::clamp(bias.get<double>(), -100.0, 100.0));
+  }
+  if (!bad_keys.empty())
+    invalid("logit_bias keys must be token ids (non-negative integers); these are not: [" + bad_keys + "]");
+  std::vector<std::pair<uint32_t, float>> out;
+  for (const auto& [id, bias] : by_id)
+    if (bias != 0.0f) out.emplace_back(id, bias);
+  return out;
 }
 
 bool is_uint(const json& value) {
@@ -79,6 +106,8 @@ struct Tail {
   std::optional<double> frequency_penalty;
   [[=json_struct::null_is_absent, =Says("must be a number in [0, 1]"), =Holds<double>(in_closed_unit)]]
   std::optional<double> min_p;
+  // OpenAI's logit_bias, read below: token ids (decimal strings) to biases.
+  json logit_bias;
   std::optional<uint64_t> seed;
 };
 
@@ -450,6 +479,7 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
   if (tail.presence_penalty) out.sampling.presence_penalty = static_cast<float>(*tail.presence_penalty);
   if (tail.frequency_penalty) out.sampling.frequency_penalty = static_cast<float>(*tail.frequency_penalty);
   if (tail.min_p) out.sampling.min_p = static_cast<float>(*tail.min_p);
+  out.sampling.logit_bias = read_logit_bias(tail.logit_bias);
   if (tail.seed) {
     out.sampling.seed = *tail.seed;
     out.sampling.has_seed = true;

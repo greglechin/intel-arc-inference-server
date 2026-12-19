@@ -446,18 +446,21 @@ greedy sampling. The parser also accepts the extension fields `min_tokens`, `ign
 `{"type": "enabled", "budget_tokens": N}`) turns thinking off or on and sets the budget, where
 `chat_template_kwargs.enable_thinking` and the budget fields do not say.
 
-The sampling fields are `temperature`, `top_k`, `top_p`, `seed` and the penalties and filters below, all applied on the
-host to the logits row in vLLM's order: `repetition_penalty` (Hugging Face's, over the prompt and the output, 1.0 is
-none; finite, above 0), then `presence_penalty` and `frequency_penalty` (OpenAI's, each in [-2, 2], 0 is none; over the
-ids generated so far in the request only, never the prompt: `logit[t] -= presence_penalty * (count[t] > 0) +
-frequency_penalty * count[t]`), then temperature, then `min_p` (in [0, 1], 0 is off: drop the candidates whose
-probability is below `min_p` times the top candidate's), then top-k and top-p on what is left. Out-of-range values
-get a 400; null is the same as absent. A greedy request with a penalty is decoded as top-k 1 on the host, since the
-device argmax knows nothing of the penalty; `min_p` never drops the top candidate, so it leaves a greedy request
-alone. The request keeps one count per generated id (`SeenIds::add_output`), updated as each id is consumed; in a
-speculative iteration row i is filtered with the counts of the ids consumed before it, exactly as a plain step at that
-position, so every acceptance path stays exact. The DFlash drafter's walk samples at the request's temperature
-without the penalties or `min_p`: the accept rule corrects it to the filtered target row.
+The sampling fields are `temperature`, `top_k`, `top_p`, `seed` and the bias, penalties and filters below, all applied
+on the host to the logits row in vLLM's order: `logit_bias` (an object of token ids, as decimal strings, and numbers,
+each clamped to [-100, 100] and added to the raw logit of its id; an id past the vocabulary is a 400), then
+`repetition_penalty` (Hugging Face's, over the prompt and the output, 1.0 is none; finite, above 0), then
+`presence_penalty` and `frequency_penalty` (OpenAI's, each in [-2, 2], 0 is none; over the ids generated so far in the
+request only, never the prompt: `logit[t] -= presence_penalty * (count[t] > 0) + frequency_penalty * count[t]`), then
+temperature, then `min_p` (in [0, 1], 0 is off: drop the candidates whose probability is below `min_p` times the top
+candidate's), then top-k and top-p on what is left. Out-of-range values get a 400; null is the same as absent. A greedy
+request with a bias or a penalty is decoded as top-k 1 on the host, since the device argmax knows nothing of them;
+`min_p` never drops the top candidate, so it leaves a greedy request alone. A request with none of them, or only neutral
+values (an empty `logit_bias`, biases of 0), takes the path it always did. The request keeps one count per generated id
+(`SeenIds::add_output`), updated as each id is consumed; in a speculative iteration row i is filtered with the counts of
+the ids consumed before it, exactly as a plain step at that position, so every acceptance path stays exact. The DFlash
+drafter's walk samples at the request's temperature without the bias, the penalties or `min_p`: the accept rule corrects
+it to the filtered target row.
 
 The server's penalties are layered field by field: the model's `generation_config.json`, then the built-in loop
 default (a presence penalty from the model cards, by whether the prompt opens the reasoning:

@@ -901,7 +901,70 @@ int main() {
   // 15. The candidate count: top-k <= C routes to the candidates; Kolibri's 128 at its default sampling.
   kolibri_candidate_rows_case();
   ++cases;
-  // 16. The tool-call exemption of the server's penalties (SeenIds::exempt_calls, presence_exempt / frequency_exempt):
+  // 16. logit_bias against vLLM's order of operations (logit_bias, then the repetition penalty, then frequency x count
+  // and presence over the OUTPUT ids, then temperature, min_p, top-k, top-p), computed by a few lines of Python over
+  // the same row: the bias is added once to the raw logit, before the penalties; a bias of -100 takes a greedy
+  // request's leader off; an id past the vocabulary is ignored.
+  {
+    const std::vector<float> row = {2.0f, 1.5f, 1.0f, 0.5f, 0.0f, -0.5f, -1.0f, -1.5f};
+    const auto expect = [&](const Sampling& s, const std::vector<double>& want) {
+      const server::FilteredProbs f = server::filter_probs(row.data(), 8, s);
+      for (uint32_t id = 0; id < 8; ++id) CHECK_NEAR(f.prob(id), want[id], 1e-6);
+    };
+    const auto request = [] {
+      Sampling s;
+      s.greedy = false;
+      s.top_k = 0;
+      s.top_p = 1.0f;
+      s.temperature = 1.0f;
+      return s;
+    };
+    // -100 on id 0 drops it to nothing, +3 on id 5 makes it the leader
+    Sampling b = request();
+    b.logit_bias = {{0, -100.0f}, {5, 3.0f}};
+    expect(b, {0.0, 0.19811026, 0.120159946, 0.072880692, 0.044204374, 0.538519519, 0.01626188, 0.009863329});
+    // a greedy request: penalise() takes it to the host as top-k 1, and the bias then moves the leader off id 0
+    Sampling g;
+    CHECK(g.greedy);
+    g.logit_bias = {{0, -100.0f}};
+    CHECK(g.penalised());
+    server::SeenIds none;
+    g.penalise(none);
+    CHECK(!g.greedy && g.top_k == 1u);
+    CHECK_EQ(server::filter_probs(row.data(), 8, g).ids[0], 1u);
+    g.logit_bias.clear();
+    CHECK_EQ(server::filter_probs(row.data(), 8, g).ids[0], 0u);
+    // bias +1 on id 2 then repetition 2 over the prompt id 2: (1 + 1) / 2, not 1 / 2 + 1; id 9 is past the row
+    server::SeenIds prompt2;
+    prompt2.add(2);
+    Sampling e = request();
+    e.logit_bias = {{2, 1.0f}, {9, 50.0f}};
+    e.repetition_penalty = 2.0f;
+    e.penalise(prompt2);
+    expect(e, {0.40081044, 0.24310382, 0.147449921, 0.089432898, 0.054243794, 0.032900524, 0.019955177, 0.012103427});
+    // everything at once
+    server::SeenIds all;
+    for (uint32_t id : {0u, 4u}) all.add(id);
+    for (uint32_t id : {0u, 2u, 2u}) all.add_output(id);
+    Sampling a;
+    a.greedy = false;
+    a.temperature = 0.7f;
+    a.top_k = 5;
+    a.top_p = 0.95f;
+    a.min_p = 0.1f;
+    a.repetition_penalty = 1.5f;
+    a.presence_penalty = 0.5f;
+    a.frequency_penalty = 0.2f;
+    a.logit_bias = {{1, -1.0f}};
+    a.penalise(all);
+    expect(a, {0.298712099, 0.246905097, 0.086607377, 0.246905097, 0.120870331, 0.0, 0.0, 0.0});
+    // a bias without seen ids or a tail (a row filtered before penalise) is still applied
+    Sampling c = request();
+    c.logit_bias = {{0, -100.0f}};
+    CHECK(server::filter_probs(row.data(), 8, c).prob(0) == 0.0);
+    ++cases;
+  }
+  // 17. The tool-call exemption of the server's penalties (SeenIds::exempt_calls, presence_exempt / frequency_exempt):
   // the ids inside a block, its two markers included, are not counted for them, and a row whose history (the counted
   // ids, then the tail) ends inside a block gets none - the same rule for a plain step's row and a speculative row. A
   // penalty the request sends (not exempt) counts every generated id and applies inside a block too.
@@ -966,6 +1029,6 @@ int main() {
     CHECK(server::filter_probs(row.data(), 8, s, more).prob(0) < unpenalised.prob(0));
     ++cases;
   }
-  std::printf("spec_accept_test: %d/16 cases passed\n", cases);
-  return cases == 16 ? 0 : 1;
+  std::printf("spec_accept_test: %d/17 cases passed\n", cases);
+  return cases == 17 ? 0 : 1;
 }

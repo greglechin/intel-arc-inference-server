@@ -983,8 +983,9 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
                            const std::shared_ptr<SessionStore>& store, Outcome& outcome, const std::function<void(const Delta&)>& emit,
                            std::function_ref<bool()> gone) {
   PrefixSession& session = *impl_->prefix;
-  // A request with a repetition, presence or frequency penalty carries the distinct ids of its prompt and of every id
-  // consumed so far (and the counts of the generated ones), for the host sampler (before temperature / top-k / top-p).
+  // A request with a logit_bias or a repetition, presence or frequency penalty is sampled on the host (a greedy one as
+  // top-k 1) and carries the distinct ids of its prompt and of every id consumed so far (and the counts of the
+  // generated ones), for the host sampler (before temperature / top-k / top-p).
   SeenIds seen;
   Sampling sampling = request_sampling(r, prompt, seen);
   const bool penalised = sampling.penalised();
@@ -1903,6 +1904,15 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
   Request parsed;
   try {
     parsed = parse_request(request.body, chat, opts_.sampling_defaults.value_or(Sampling{}));
+    // logit_bias names ids of the model's vocabulary (vLLM's refusal, with its text); the ids are ascending
+    const uint32_t vocab = deps_.tok.vocab_used();
+    if (!parsed.sampling.logit_bias.empty() && parsed.sampling.logit_bias.back().first >= vocab) {
+      std::string outside;
+      for (const auto& entry : parsed.sampling.logit_bias)
+        if (entry.first >= vocab) outside += (outside.empty() ? "" : ", ") + std::to_string(entry.first);
+      throw BadRequest("token_id(s) [" + outside + "] in logit_bias contain out-of-vocab token ids. Vocabulary size: " +
+                       std::to_string(vocab));
+    }
   } catch (const BadRequest& error) {
     response.status = 400;
     response.set_content(error_body(error.what(), "invalid_request_error"), "application/json");

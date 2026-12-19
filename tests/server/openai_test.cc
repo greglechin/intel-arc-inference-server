@@ -341,6 +341,13 @@ int main() {
            {R"({"prompt":"p","frequency_penalty":-2.01})", false, "frequency_penalty must be a number in [-2, 2]"},
            {R"({"prompt":"p","min_p":-0.1})", false, "min_p must be a number in [0, 1]"},
            {R"({"prompt":"p","min_p":1.5})", false, "min_p must be a number in [0, 1]"},
+           {R"({"prompt":"p","logit_bias":[1]})", false, "logit_bias must be an object of token ids and numbers"},
+           {R"({"prompt":"p","logit_bias":5})", false, "logit_bias must be an object of token ids and numbers"},
+           {R"({"prompt":"p","logit_bias":{"12":"1"}})", false,
+            "logit_bias values must be numbers: the value for '12' is not"},
+           {R"({"prompt":"p","logit_bias":{"12":-100,"abc":1,"-5":1,"1.5":1,"":1,"4294967296":1}})", false,
+            "logit_bias keys must be token ids (non-negative integers); these are not: ['', '-5', '1.5', '4294967296', "
+            "'abc']"},
            {R"({"prompt":"p","seed":-1})", false, "seed must be a non-negative integer"},
            {R"({"prompt":"p","seed":1.5})", false, "seed must be a non-negative integer"},
            // Two faults: the first in the order the fields are checked.
@@ -408,6 +415,21 @@ int main() {
     const std::string got = dump(server::parse_request(body, chat));
     if (got != want) std::fprintf(stderr, "body %s:\n got  %s\n want %s\n", body.c_str(), got.c_str(), want.c_str());
     CHECK(got == want);
+  }
+  // logit_bias: null as absent, the bias clamped to [-100, 100] with its zeros dropped and its ids ascending; a request
+  // that sends none of it, the penalties (or only neutral values) changes no row.
+  {
+    const auto parse = [](const std::string& fields) {
+      return server::parse_request(R"({"prompt":"p",)" + fields + "}", false).sampling;
+    };
+    CHECK(parse(R"("presence_penalty":2,"logit_bias":null)").logit_bias.empty());
+    const server::Sampling q = parse(R"("logit_bias":{"248058":-100,"7":250,"3":-1000,"05":0.5,"9":0})");
+    const std::vector<std::pair<uint32_t, float>> want = {{3, -100.0f}, {5, 0.5f}, {7, 100.0f}, {248058, -100.0f}};
+    CHECK(q.logit_bias == want);
+    CHECK(q.penalised() && q.greedy);   // the route to the host is penalise()'s, at the server
+    for (const char* neutral : {R"("logit_bias":{})", R"("logit_bias":{"5":0})", R"("presence_penalty":0)",
+                                R"("frequency_penalty":0.0)", R"("min_p":0)", R"("repetition_penalty":1)"})
+      CHECK(!parse(neutral).penalised());
   }
   {
     // presence_penalty, frequency_penalty and min_p: absent and null are off, the bounds are allowed.

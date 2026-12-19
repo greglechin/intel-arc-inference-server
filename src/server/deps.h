@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -142,8 +143,9 @@ struct Sampling {
   float logit_mult = 1.0f;
   float softcap = 0.0f;
   // HF's repetition penalty (1.0: none), applied to the host logits row before temperature, top-k and top-p over `seen` -
-  // the distinct ids of the request's prompt and of every id the server has consumed so far (null when the penalty is 1) -
-  // and, in a step or a speculative iteration, the pending id and drafts not yet consumed (server::filter_probs' `tail`).
+  // the distinct ids of the request's prompt and of every id the server has consumed so far (null when the request has
+  // no penalty or bias) - and, in a step or a speculative iteration, the pending id and drafts not yet consumed
+  // (server::filter_probs' `tail`).
   float repetition_penalty = 1.0f;
   // OpenAI's presence and frequency penalties (0: none), applied to the same host row after the repetition penalty and
   // before temperature: logit[t] -= presence_penalty * (count[t] > 0) + frequency_penalty * count[t], count over the ids
@@ -153,14 +155,20 @@ struct Sampling {
   // vLLM's min_p (0: off): after temperature, a candidate whose probability is below min_p x the top candidate's is
   // dropped, before top-p. It never drops the top candidate, so it does not make a greedy request sampled.
   float min_p = 0.0f;
+  // vLLM's logit_bias: (token id, bias) added to the raw logits before any penalty, ids ascending, each bias clamped
+  // to [-100, 100], none zero.
+  std::vector<std::pair<uint32_t, float>> logit_bias;
   // The presence / frequency penalty is the server's (the built-in loop default or --override-generation-config, the
   // request naming none: server::with_loop_default): ids inside a tool-call block are exempt from it
   // (SeenIds::exempt_calls). A penalty the request sends is applied everywhere, as vLLM does.
   bool presence_exempt = false, frequency_exempt = false;
   const SeenIds* seen = nullptr;
-  bool penalised() const { return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f; }
-  // A request with a penalty: `ids` are its seen ids, and a greedy one becomes the same choice taken on the host - top-k
-  // 1 over the penalised row - since the device argmax knows nothing of the penalty.
+  // A penalty or a logit_bias: the row is changed on the host (server::filter_probs).
+  bool penalised() const {
+    return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f || !logit_bias.empty();
+  }
+  // A request with a penalty or a bias: `ids` are its seen ids, and a greedy one becomes the same choice taken on the
+  // host - top-k 1 over the changed row - since the device argmax knows nothing of the penalty or the bias.
   void penalise(const SeenIds& ids) {
     seen = &ids;
     if (greedy) {

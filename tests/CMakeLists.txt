@@ -178,6 +178,12 @@ target_include_directories(prefix_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${
 target_link_libraries(prefix_server_test PRIVATE b70_server)
 add_test(NAME prefix_server_test COMMAND prefix_server_test)
 
+# logit_bias through the server over mock engines (serial, speculative, batched), host only.
+add_executable(logit_bias_server_test server/logit_bias_server_test.cc)
+target_include_directories(logit_bias_server_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(logit_bias_server_test PRIVATE b70_server)
+add_test(NAME logit_bias_server_test COMMAND logit_bias_server_test)
+
 # the speculative acceptance rule, host only.
 add_executable(spec_accept_test server/spec_accept_test.cc)
 target_include_directories(spec_accept_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -6200,7 +6206,8 @@ set(B70_HOST_TESTS
   kernel_dir_test kolibri1_repack_test kolibri1_rope_test kolibri1_test kolibri_pf_ref_test
   kolibri_pf_variant_names_test kolibri_plan_test kolibri_ref_test kolibri_server_test kolibri_session_test
   kolibri_spec_plan_test kolibri_variant_names_test kv8_sim_test kv8_test kv_pool_test lm_head_int8_test
-  lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test minja_ext_test model_desc_test
+  logit_bias_server_test lookup_in_dflash_test lookup_server_test loop_guard_test memory_plan_test metrics_test
+  minja_ext_test model_desc_test
   moe_ref_test mtp_lookup_server_test mtp_server_test no_truncation_test openai_test pcie_link_test pf_moe_ref_test
   pipeline_args_test pool_plan_test prefix_cache_size_test prefix_cache_test prefix_disk_test prefix_server_test
   probe_offload_kernel_drift_test prompt_lookup_test protocol_test quant_test qwen35_test qwen38_dspine_desc_test

@@ -76,9 +76,12 @@ void weigh(FilteredProbs& f, const std::vector<float>& z_raw, const Sampling& s)
 
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail) {
+  // vLLM's order on the row: logit_bias, then the repetition penalty, then the presence and frequency penalties.
   std::vector<float> penalised;
-  if (s.penalised() && (s.seen || !tail.empty())) {
+  if (s.penalised() && (!s.logit_bias.empty() || s.seen || !tail.empty())) {
     penalised.assign(logits, logits + vocab_used);
+    for (const auto& [id, bias] : s.logit_bias)
+      if (id < vocab_used) penalised[id] += bias;
     if (s.repetition_penalty != 1.0f) {
       std::vector<uint32_t> ids;
       if (s.seen) ids = s.seen->distinct();

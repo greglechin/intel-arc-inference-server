@@ -35,11 +35,11 @@ struct FilteredProbs {
   double prob(uint32_t id) const;
 };
 //
-// With Sampling::repetition_penalty != 1, presence_penalty or frequency_penalty != 0 the penalties (apply_repetition_penalty,
-// then apply_additive_penalties below) go onto a copy of the row first, over `s.seen` and `tail` - the ids consumed
-// after the ones `s.seen` holds, i.e. the pending id and the drafts before this row in a speculative iteration. No
-// penalty: the row as given, nothing copied. Sampling::min_p then drops the candidates under min_p x the top
-// probability, after temperature and before top-p (vLLM's order).
+// With a logit_bias, Sampling::repetition_penalty != 1, presence_penalty or frequency_penalty != 0 the row is changed
+// on a copy first: the bias added, then the penalties (apply_repetition_penalty, then apply_additive_penalties below)
+// over `s.seen` and `tail` - the ids consumed after the ones `s.seen` holds, i.e. the pending id and the drafts before
+// this row in a speculative iteration. None of them: the row as given, nothing copied. Sampling::min_p then drops the
+// candidates under min_p x the top probability, after temperature and before top-p (vLLM's order).
 FilteredProbs filter_probs(const float* logits, uint32_t vocab_used, const Sampling& s,
                            std::span<const uint32_t> tail = {});
 
