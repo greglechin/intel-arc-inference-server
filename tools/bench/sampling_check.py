@@ -8,7 +8,7 @@ The check is the request that showed these fields being dropped: one that bans t
 must not open a tool call. It takes one conversation of tests/golden/toolcall (its tools and messages; the model
 answers it with a tool call) and sends it as:
   plain           as it is, greedy, thinking off: must answer with a tool call, else the case proves nothing here
-  banned          greedy, logit_bias -100 on the opener (its id from /tokenize), reasoning_effort "none": must answer
+  banned          greedy, logit_bias -100 on the opener (its id from /tokenize), thinking off as plain: must answer
                   in text - finish_reason stop or length, no tool call, the opener nowhere in the content
   banned sampled  as banned, at temperature 0.7, top-p 0.8, top-k 20, min_p 0.05, presence_penalty 1.5 and
                   frequency_penalty 0.5 (Qwen's no-thinking sampling, with both penalties on)
@@ -45,11 +45,10 @@ def load_case(root, name):
 def request_body(model, case, kind, ban_id, max_tokens, seed):
     """kind: plain, banned or sampled (banned and sampled)"""
     b = {"model": model, "max_tokens": max_tokens, "temperature": 0.0, **case}
+    b["chat_template_kwargs"] = {"enable_thinking": False}
     if kind == "plain":
-        b["chat_template_kwargs"] = {"enable_thinking": False}
         return b
     b["logit_bias"] = {str(ban_id): -100}
-    b["reasoning_effort"] = "none"
     if kind == "sampled":
         b.update(SAMPLED)
         b["seed"] = seed
