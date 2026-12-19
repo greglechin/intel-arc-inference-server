@@ -5,9 +5,9 @@
 // kinds), the 8-row and 16-row lists, the prompt pass at 2048, 4096 and 8192 rows and its int8 walk; a tensor-parallel
 // card's decode, verify, 8- and 16-row lists at both ranks and its prompt pass - each with bf16 and int8 KV, either
 // output head form (--lm-head), and the paged twins the several-request lists bind. Then the arms themselves: the
-// export's forms bind none of them; a main layer's bf16 q||gate||k||v binds the target's M-RoPE writer (_MR_S1, the
-// images' positions), the MTP head's keeps its index-position _S1; a bf16 out_proj under tp crosses through the bf16
-// binary; and with every group bf16 each list holds every arm's names at once.
+// export's forms bind none of them; a main layer's bf16 q||gate||k||v binds the target's writer at one slice (_S1;
+// with the vision tower its M-RoPE twin _MR_S1, the images' positions); a bf16 out_proj under tp crosses through the
+// bf16 binary; and with every group bf16 each list holds every arm's names at once. Each with and without the tower.
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
@@ -21,6 +21,12 @@
 
 namespace {
 namespace kq = kernels::qwen4exp;
+
+// d loaded with its vision tower: the set's kMropeSets form
+model::Qwen4ExpDesc with_tower(model::Qwen4ExpDesc d) {
+  d.mrope = true;
+  return d;
+}
 
 // Every name the lists of `d` (its forms, its KV form) bind, one card and tensor parallel.
 std::set<std::string> bound(const model::Qwen4ExpDesc& d) {
@@ -68,34 +74,38 @@ int main(int argc, char** argv) {
   const model::Qwen4ExpDesc& d = model::qwen4exp();
   std::set<std::string> arm;   // what the bf16 forms bind that the export's does not
   const std::set<std::string> base = [&] {
-    std::set<std::string> s = bound(d);
-    model::Qwen4ExpDesc k = d;
-    k.kv8 = true;
-    for (const std::string& v : bound(k)) s.insert(v);
+    std::set<std::string> s;
+    for (const model::Qwen4ExpDesc& t : {d, with_tower(d)})
+      for (bool kv8 : {false, true}) {
+        model::Qwen4ExpDesc k = t;
+        k.kv8 = kv8;
+        for (const std::string& v : bound(k)) s.insert(v);
+      }
     return s;
   }();
   int bad = 0;
   constexpr model::Q4Form I4 = model::Q4Form::Int4, B16 = model::Q4Form::Bf16;
-  for (const model::Q4Form g : {I4, B16})
-    for (const model::Q4Form q : {I4, B16})
-      for (const model::Q4Form sx : {I4, B16})
-        for (bool kv8 : {false, true}) {
-          if (g == I4 && q == I4 && sx == I4) continue;
-          model::Qwen4ExpDesc f = d;
-          f.forms.gdn = g;
-          f.forms.qsa = q;
-          f.forms.shared = sx;
-          f.kv8 = kv8;
-          for (const std::string& v : bound(f)) {
-            if (!base.count(v)) arm.insert(v);
-            if (!built.count(v)) {
-              std::fprintf(stderr, "GDN %s / QSA %s / shared %s (%s KV): the lists bind %s, which no CMake line "
-                           "builds\n", model::q4_form_name(g), model::q4_form_name(q), model::q4_form_name(sx),
-                           kv8 ? "int8" : "bf16", v.c_str());
-              ++bad;
+  for (const bool tower : {false, true})
+    for (const model::Q4Form g : {I4, B16})
+      for (const model::Q4Form q : {I4, B16})
+        for (const model::Q4Form sx : {I4, B16})
+          for (bool kv8 : {false, true}) {
+            if (g == I4 && q == I4 && sx == I4) continue;
+            model::Qwen4ExpDesc f = tower ? with_tower(d) : d;
+            f.forms.gdn = g;
+            f.forms.qsa = q;
+            f.forms.shared = sx;
+            f.kv8 = kv8;
+            for (const std::string& v : bound(f)) {
+              if (!base.count(v)) arm.insert(v);
+              if (!built.count(v)) {
+                std::fprintf(stderr, "GDN %s / QSA %s / shared %s (%s KV%s): the lists bind %s, which no CMake line "
+                             "builds\n", model::q4_form_name(g), model::q4_form_name(q), model::q4_form_name(sx),
+                             kv8 ? "int8" : "bf16", tower ? ", the tower" : "", v.c_str());
+                ++bad;
+              }
             }
           }
-        }
   if (bad) return 1;
   // the arm's names: the bf16 GEMVs, the _S1 writers and combines, the bf16 slabs, the bf16 crossing, the shared
   // expert's _SHB MoE and its prompt pass (_SHP, the SiLU GEMM) - nothing else
@@ -105,13 +115,17 @@ int main(int argc, char** argv) {
           v.find("_SHP") != std::string::npos || v.rfind("pf_gemm_", 0) == 0);
   CHECK(arm.count("gemv_bf16_M1_K2560_N16384") && arm.count("gemv_bf16_M8_K2560_N16384_RGS") &&
         arm.count("q4_pf_bf16_slab_K2560_N16384") && arm.count("gemv_bf16_M1_K2560_N8192") &&
-        arm.count("attn_prep_M4_Q12KV1_MR_S1_KV8") && arm.count("tp_cross_M1_K2560_G40_S1_X_R1_sum_MR32") &&
-        arm.count("tp_cross_M16_K2560_G80_S1_X_R0_sum") && arm.count("q4_pf_bf16_slab_K3072_N2560") &&
-        arm.count("attn_prep_M1_Q24KV2_MR_S1") && arm.count("attn_prep_M16_Q24KV2_MR_S1_KV8"));
-  // a main layer's bf16 q||gate||k||v: the target's twin (M-RoPE); the head's bf16 one keeps index positions
-  CHECK_EQ(kq::attn_prep_q4_variant(1, 1, kq::kFlashNext, true), std::string("attn_prep_M1_Q24KV2_MR_S1"));
-  CHECK_EQ(kq::attn_prep_q4_variant(1, 1), std::string("attn_prep_M1_Q24KV2_S1"));
-  CHECK_EQ(kq::tp_attn_prep_variant(2, kq::kFlashNext, 1), std::string("attn_prep_M2_Q12KV1_MR_S1"));
+        arm.count("attn_prep_M4_Q12KV1_S1_KV8") && arm.count("attn_prep_M4_Q12KV1_MR_S1_KV8") &&
+        arm.count("tp_cross_M1_K2560_G80_S1_X_R1_sum") && arm.count("tp_cross_M16_K2560_G80_S1_X_R0_sum") &&
+        arm.count("q4_pf_bf16_slab_K3072_N2560") && arm.count("attn_prep_M1_Q24KV2_MR_S1") &&
+        arm.count("attn_prep_M16_Q24KV2_MR_S1_KV8"));
+  // a main layer's bf16 q||gate||k||v: the target's writer at one slice, with the tower its M-RoPE twin; the head's
+  // bf16 one keeps index positions
+  CHECK_EQ(kq::attn_prep_q4_variant(1, 1, kq::kFlashNextMr, true), std::string("attn_prep_M1_Q24KV2_MR_S1"));
+  CHECK_EQ(kq::attn_prep_q4_variant(1, 1, kq::kFlashNext, true), std::string("attn_prep_M1_Q24KV2_S1"));
+  CHECK_EQ(kq::attn_prep_q4_variant(1, 1, kq::kFlashNextMr), std::string("attn_prep_M1_Q24KV2_S1"));
+  CHECK_EQ(kq::tp_attn_prep_variant(2, kq::kFlashNextMr, 1), std::string("attn_prep_M2_Q12KV1_MR_S1"));
+  CHECK_EQ(kq::tp_attn_prep_variant(2, kq::kFlashNext, 1), std::string("attn_prep_M2_Q12KV1_S1"));
   // every group bf16: each list holds the GDN / QSA arm's names and the shared expert's swaps together
   {
     model::Qwen4ExpDesc a = d;
@@ -130,24 +144,26 @@ int main(int argc, char** argv) {
     };
     const std::vector<std::string> one = kq::decode_variants(a, true, true);
     const std::vector<std::string> ver = kq::verify_variants(a, 3, true, true);
-    CHECK(has(one, "gemv_bf16_M1_K2560_N16384") && has(one, "attn_prep_M1_Q24KV2_MR_S1") && none_sh4(one));
-    CHECK(has(ver, "attn_prep_M3_Q24KV2_MR_S1") && none_sh4(ver));
+    CHECK(has(one, "gemv_bf16_M1_K2560_N16384") && has(one, "attn_prep_M1_Q24KV2_S1") && none_sh4(one));
+    CHECK(has(ver, "attn_prep_M3_Q24KV2_S1") && none_sh4(ver));
+    CHECK(has(kq::decode_variants(with_tower(a), true, true), "attn_prep_M1_Q24KV2_MR_S1"));
     CHECK(any_shb(one) && any_shb(ver));
     // a tp card's: its per-row binary's finish (q4_moe_finish_mail) stays the int4 build's, the _SHB twin beside it
     const std::vector<std::string> tp = kq::tp_decode_variants(a, 1, true, 1, false, false, false);
-    CHECK(has(tp, "attn_prep_M1_Q12KV1_MR_S1") && has(tp, kq::tp_bf16_cross_variant(1, 1, false)) && any_shb(tp) &&
+    CHECK(has(tp, "attn_prep_M1_Q12KV1_S1") && has(tp, kq::tp_bf16_cross_variant(1, 1)) && any_shb(tp) &&
           has(tp, "gemv_bf16_M1_K2560_N124160"));   // and the head's bf16 half (--lm-head bf16)
     const std::vector<std::string> pf = kq::prefill_variants(a, true, kq::kPfC);
     CHECK(has(pf, "q4_pf_bf16_slab_K2560_N16384") && has(pf, kq::pf_moe_shp_variant()));
   }
-  // a bf16 out_proj under tp: the card's list binds the bf16 crossing beside the int4 one o_proj still uses
+  // a bf16 out_proj under tp: the card's list binds the bf16 crossing beside the int4 one o_proj still uses, both at
+  // the link's one layout (the wide lists', at every row count)
   {
     model::Qwen4ExpDesc g = d;
     g.forms.gdn = model::Q4Form::Bf16;
     const std::vector<std::string> v = kq::tp_decode_variants(g, 0, true, 1, false);
     const std::set<std::string> s(v.begin(), v.end());
-    CHECK(s.count(kq::tp_bf16_cross_variant(0, 1, false)) && s.count(kq::tp_sum_variant(0, 1, true)));
-    CHECK_EQ(kq::tp_bf16_cross_variant(0, 1, false), std::string("tp_cross_M1_K2560_G40_S1_X_R0_sum_MR32"));
+    CHECK(s.count(kq::tp_bf16_cross_variant(0, 1)) && s.count(kq::tp_wide_sum_variant(0, 1)));
+    CHECK_EQ(kq::tp_bf16_cross_variant(0, 1), std::string("tp_cross_M1_K2560_G80_S1_X_R0_sum"));
   }
   std::printf("qwen4exp_bf16_names_test OK: %zu names the bf16 forms add, every bound name built\n", arm.size());
   return 0;

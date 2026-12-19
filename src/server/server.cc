@@ -8,7 +8,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <format>
+#include <fstream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <print>
@@ -25,9 +28,12 @@
 #include "server/json_struct.h"
 #include "server/loop_guard.h"
 #include "server/lookup_in_dflash.h"
+#include "server/metrics.h"
 #include "server/prompt_lookup.h"
 #include "server/scheduler.h"
+#include "server/sha256.h"
 #include "server/step_k.h"
+#include "server/trace.h"
 
 namespace server {
 namespace {
@@ -68,15 +74,28 @@ std::string request_id(bool chat, uint64_t sequence) {
   return std::string(chat ? "chatcmpl-" : "cmpl-") + std::to_string(sequence);
 }
 
-// the scheduler's queue is full (the serial server's 503).
+// a 503: the queue is full, every image place is taken (ImagePlace), or an image's host memory cannot be allocated now.
 struct Busy : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// The client hung up before its request's prefill (the serial server's queue): nothing ran, nobody reads the reply.
+// The request was cancelled (its client hung up, or the server is stopping) before its prefill (the serial server's
+// queue): nothing ran, nobody reads the reply.
 struct ClientGone : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+
+// The 400 of a request's image `k` (from 0) of `n` that the vision side refused: what is wrong with it (VisionIface's
+// std::invalid_argument).
+BadRequest image_refusal(size_t k, size_t n, const std::string& why) {
+  return BadRequest("image " + std::to_string(k + 1) + " of " + std::to_string(n) + ": " + why);
+}
+// The 503 of an image whose host memory cannot be allocated now (std::bad_alloc): the server's state, not the image's
+// fault - its peak was charged from its header within the size limits.
+Busy no_image_memory(size_t k, size_t n) {
+  return Busy("image " + std::to_string(k + 1) + " of " + std::to_string(n) +
+              ": the host memory it needs cannot be allocated now: retry later");
+}
 
 // A request the engine failed: the reply's error body, and the same reason on the server's log (the client may not
 // print the body; the log would otherwise show nothing for it).
@@ -101,6 +120,7 @@ constexpr const char* kHealthRoute = "/health";
 constexpr const char* kVersionRoute = "/version";
 constexpr const char* kReconfigureRoute = "/v1/control/reconfigure";
 constexpr const char* kResetRoute = "/v1/control/reset";
+constexpr const char* kMetricsRoute = "/metrics";   // --metrics only
 
 // GET /version: the project's version (CMake's project(VERSION)), the same before and after the load.
 void version_route(httplib::Server& svr) {
@@ -177,6 +197,7 @@ struct Server::Impl {
   uint64_t next_ticket = 0;
   uint64_t serving = 0;
   size_t waiting = 0;
+  size_t imaging = 0;   // the requests reading their images (ImagePlace)
   int port = 0;
   std::thread thread;
   std::atomic<uint64_t> next_id{0};
@@ -209,10 +230,23 @@ struct Server::Impl {
   // GuardTags::close_text tokenised (under prompt_mutex, on first use).
   std::string guard_close_text;
   std::vector<uint32_t> guard_close;
+  // The tool-call block's open and close marker ids (GuardSection::Call), tokenised once (under prompt_mutex) on the
+  // first request with an exempt server-side penalty; nullopt: either marker is not one id.
+  bool call_marks_read = false;
+  std::optional<std::pair<uint32_t, uint32_t>> call_marks;
+  // stop() sets it first: every request's cancel signal (beside its own client's hang-up) from then on.
+  std::atomic<bool> stopping{false};
+  std::unique_ptr<Metrics> metrics;   // --metrics (null: off)
+  std::unique_ptr<Tracer> tracer;     // --metrics --otlp-traces-endpoint (null: off)
+  std::string fingerprint;            // system_fingerprint(opts_.fingerprint_setup); empty: none
+  // The setup as started, and each reconfigured key's value as the first change named it (its `from`).
+  std::map<std::string, std::string> started_setup, started_from;
 };
 
 Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
     : deps_(deps), opts_(std::move(opts)), impl_(std::make_unique<Impl>()) {
+  if (const std::string why = otlp_refusal(opts_.metrics, opts_.otlp_traces_endpoint); !why.empty())
+    throw std::invalid_argument(why);
   impl_->eos.insert(opts_.eos_ids.begin(), opts_.eos_ids.end());
   if (batch != nullptr && batch->slots() > 1) {
     impl_->batch = batch;
@@ -222,6 +256,15 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
       throw std::invalid_argument("prompt lookup inside MTP needs the MTP head on every card's engine");
   }
   configure_spec();
+  if (opts_.recompute_answers) opts_.parallel_desc += ", deterministic";
+  if (!opts_.fingerprint_setup.empty()) {
+    opts_.fingerprint_setup["parallel-desc"] = opts_.parallel_desc;
+    impl_->started_setup = opts_.fingerprint_setup;
+    impl_->fingerprint = system_fingerprint(opts_.fingerprint_setup);
+  }
+  if (opts_.sampling_defaults)
+    std::print(stderr, "{}\n",
+               loop_default_line(opts_.chat_format, opts_.override_presence, opts_.sampling_defaults->presence_penalty));
   if (opts_.session_lookup) {
     const auto& lookup = *opts_.session_lookup;
     const auto& recorder = opts_.session_recorder;
@@ -236,18 +279,18 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   }
   // under the scheduler the cache is per slot (PrefixSlots) and deps_.engine is never hooked or driven.
   impl_->prefix = std::make_unique<PrefixSession>(deps_.engine, impl_->batch ? 0 : opts_.prefix_cache_bytes,
-                                                  opts_.prefix_alloc, disk_of(opts_));
+                                                  opts_.prefix_alloc, disk_of(opts_), opts_.recompute_answers);
   impl_->prefix_bytes_started = opts_.prefix_cache_bytes;
   if (disk_of(opts_)) impl_->disk_cap_started = opts_.prefix_disk.cap_bytes;
-  if (opts_.prefill_chunk != 0) {
-    if (!impl_->batch)
-      throw std::invalid_argument("--prefill-chunk sets the prompt rows of a server of several requests "
-                                  "(--max-num-seqs above 1, --parallel replica); this one serves one at a time");
+  if (opts_.prefill_chunk != 0 && impl_->batch) {   // one request at a time: the engine's plan took the width
     const std::string why = prefill_chunk_refusal(opts_.prefill_chunk, *impl_->batch);
     if (!why.empty()) throw std::invalid_argument(why);
   }
   if (impl_->batch) start_scheduler(false);
   impl_->svr.set_tcp_nodelay(opts_.tcp_nodelay);
+  // With images a request body holds them as base64: 64 screenshots of 1,920 x 1,080 as PNG are up to 8.3 MB each
+  // (6.2 MB of pixels that do not compress), 530 MB together - past httplib's 100 MB.
+  if (opts_.vision) impl_->svr.set_payload_max_length(size_t(640) << 20);
   impl_->svr.Post(kChatRoute,
                   [this](const httplib::Request& request, httplib::Response& response) {
                     handle(request, response, true);
@@ -291,6 +334,34 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
     reset_to_load(request, response);
   });
   version_route(impl_->svr);
+  if (opts_.metrics) {
+    impl_->metrics = std::make_unique<Metrics>(opts_.served_model,
+                                               impl_->batch ? impl_->batch->max_len() : deps_.engine.max_len(),
+                                               opts_.parallel_desc);
+    if (!opts_.otlp_traces_endpoint.empty())
+      impl_->tracer = std::make_unique<Tracer>(opts_.otlp_traces_endpoint, opts_.otlp_queue_spans);
+    impl_->svr.Get(kMetricsRoute, [this](const httplib::Request&, httplib::Response& response) {
+      Metrics::State state;
+      {
+        std::lock_guard<std::mutex> lock(impl_->state_mutex);
+        if (impl_->batch) {
+          // a control route's turn may be swapping the scheduler: no request runs then
+          if (!impl_->turn) {
+            state.running = double(impl_->sched->active());
+            state.waiting = double(impl_->sched->waiting());
+            state.kv_usage = impl_->sched->kv_usage();
+          }
+        } else {   // the serial server: the ticket being served, the ones queued behind it
+          state.running = impl_->next_ticket != impl_->serving ? 1 : 0;
+          state.waiting = double(impl_->waiting);
+          state.kv_usage = impl_->metrics->kv_usage();
+        }
+      }
+      std::optional<uint64_t> dropped;
+      if (impl_->tracer) dropped = impl_->tracer->dropped();
+      response.set_content(impl_->metrics->text(state, dropped), "text/plain; version=0.0.4; charset=utf-8");
+    });
+  }
 }
 
 void Server::configure_spec() {
@@ -352,10 +423,13 @@ void Server::start_scheduler(bool restart) {
   so.mtp_lookup = opts_.spec_mtp_lookup;   // per request on its card
   so.dflash_lookup_window = opts_.spec_dflash_lookup ? b.dflash_window() : 0;   // the same in a drafter
   so.step_k = impl_->step_k;
+  so.kv_usage = opts_.metrics;
+  so.media_held = restart && opts_.vision != nullptr;
   if (opts_.prefix_cache_bytes != 0) {
     if (opts_.prefix_alloc == nullptr) throw std::invalid_argument("Server: a prefix cache budget needs an allocator");
     impl_->slot_cache = over_disk(disk_of(opts_), restart, impl_->disk_off, [&](const DiskConfig* disk) {
-      return std::make_unique<PrefixSlots>(b, opts_.prefix_cache_bytes, *opts_.prefix_alloc, disk);
+      return std::make_unique<PrefixSlots>(b, opts_.prefix_cache_bytes, *opts_.prefix_alloc, disk,
+                                           opts_.recompute_answers);
     });
   }
   impl_->sched = std::make_unique<Scheduler>(b, so, impl_->slot_cache.get());
@@ -411,6 +485,7 @@ bool Server::bind() {
 
 bool Server::listen() {
   if (!bind()) return false;
+  if (stopping()) return true;   // stop() came before the port was bound: it had nothing to close
   // One line when the server is up: where, which model, how it uses the cards, the speculative decoding the engine
   // resolved (not the flags asked), the context each card holds, the prefix cache.
   {
@@ -446,6 +521,12 @@ bool Server::listen() {
                opts_.host.c_str(), impl_->port, model.c_str(),
                opts_.parallel_desc.empty() ? "" : "; parallel ", opts_.parallel_desc.c_str(), spec.c_str(),
                ctx.c_str(), prefix.c_str());
+    if (impl_->metrics)
+      std::print(stderr, "metrics: http://{}:{:d}{} (vLLM metric names; vLLM's Grafana dashboard works as is: {})\n",
+                 opts_.host, impl_->port, kMetricsRoute, kVllmDashboard);
+    if (impl_->tracer)
+      std::print(stderr, "traces: OTLP/HTTP JSON to {} - one trace a request, a traceparent header its parent\n",
+                 impl_->tracer->url());
     std::fflush(stderr);
   }
   return impl_->svr.listen_after_bind();
@@ -463,9 +544,20 @@ bool Server::start() {
 
 void Server::stop() {
   if (!impl_) return;
+  // Every request stops at its next decode step or prompt chunk (stopping() is part of each one's cancel signal), so
+  // the listener's join below waits for that, not for the requests' last ids.
+  impl_->stopping = true;
+  {
+    // a control route's turn may be swapping the scheduler (with no request running): its requests are then cancelled
+    // by their own HTTP threads, which poll stopping()
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    if (impl_->sched && !impl_->turn) impl_->sched->cancel_all();
+  }
   impl_->svr.stop();
   if (impl_->thread.joinable()) impl_->thread.join();
 }
+
+bool Server::stopping() const { return impl_->stopping.load(std::memory_order_relaxed); }
 
 int Server::bound_port() const {
   std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -489,6 +581,12 @@ bool Server::acquire(uint64_t& ticket, bool queue) {
 
 void Server::wait_stored() { std::lock_guard<std::mutex> stored(impl_->store_mutex); }
 
+void Server::drop_media() {
+  if (!impl_->media) return;
+  deps_.engine.set_media(nullptr);
+  impl_->media = false;
+}
+
 void Server::release() {
   {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -497,17 +595,43 @@ void Server::release() {
   impl_->queue_changed.notify_all();
 }
 
-std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images) {
-  std::string prompt;
-  pieces.clear();
-  images.clear();
-  // parse_request brought every image part to this form; only the Qwen4 format writes its pads
-  const bool has_images = r.chat && std::ranges::any_of(r.messages, [](const nlohmann::ordered_json& m) {
+namespace {
+// The request holds an image part (parse_request brought every one to this form).
+bool has_image_parts(const Request& r) {
+  return r.chat && std::ranges::any_of(r.messages, [](const nlohmann::ordered_json& m) {
     const nlohmann::ordered_json& c = m.at("content");
     return c.is_array() && std::ranges::any_of(c, [](const nlohmann::ordered_json& p) {
       return p.is_object() && p.contains("type") && p.at("type") == "image_url";
     });
   });
+}
+}  // namespace
+
+// A place among the requests reading their images: as many as the queue holds requests (the slots, or the serial
+// server's one, and --queue-depth more). Taken before a request's first image is decoded and given back once its
+// images are encoded; a request that finds none is refused (Busy) before any image work.
+struct Server::ImagePlace {
+  explicit ImagePlace(Server& s) : impl(*s.impl_) {
+    const size_t places = (impl.batch ? impl.batch->slots() : 1) + s.opts_.queue_depth;
+    const std::lock_guard<std::mutex> lock(impl.state_mutex);
+    if (impl.imaging >= places)
+      throw Busy("server busy: " + std::to_string(impl.imaging) + " requests are reading their images");
+    ++impl.imaging;
+  }
+  ImagePlace(const ImagePlace&) = delete;
+  ~ImagePlace() {
+    const std::lock_guard<std::mutex> lock(impl.state_mutex);
+    --impl.imaging;
+  }
+  Impl& impl;
+};
+
+std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images) {
+  std::string prompt;
+  pieces.clear();
+  images.clear();
+  // only the Qwen4 format writes its pads
+  const bool has_images = has_image_parts(r);
   if (has_images && !opts_.vision)
     throw BadRequest("image parts are refused: this server loads no vision tower (start b70-serve with --vision on)");
   try {
@@ -548,37 +672,84 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
   return prompt;
 }
 
-ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images, uint32_t max_len) {
-  if (images.empty()) return {std::move(ids), {}, nullptr};
-  const auto t0 = std::chrono::steady_clock::now();
-  std::vector<VisionIface::Image> encoded;
-  size_t len = ids.size();   // the prompt with the images encoded so far expanded (one pad an image before)
-  for (const std::string& url : images) {
+std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, const std::vector<std::string>& images,
+                                           uint32_t max_len, std::vector<VisionIface::Probe>& probes) {
+  probes.clear();
+  if (images.empty()) return ids;
+  if (images.size() > opts_.image_limit)
+    throw BadRequest(std::to_string(images.size()) + " images in one request; this server takes at most " +
+                     std::to_string(opts_.image_limit) + " (--limit-mm-per-prompt)");
+  std::vector<uint32_t> tokens;
+  uint64_t len = ids.size();   // the prompt with every image's pad expanded
+  uint64_t pixels = 0;
+  for (size_t k = 0; k < images.size(); ++k) {
     try {
-      encoded.push_back(opts_.vision->encode(url));
+      probes.push_back(opts_.vision->probe(images[k]));
     } catch (const std::invalid_argument& error) {
-      throw BadRequest("image " + std::to_string(encoded.size() + 1) + " of " + std::to_string(images.size()) + ": " +
-                       error.what());
+      throw image_refusal(k, images.size(), error.what());
+    } catch (const std::bad_alloc&) {
+      throw no_image_memory(k, images.size());
     }
-    const VisionIface::Image& im = encoded.back();
-    const uint32_t merge = opts_.vision->merge();
-    len += size_t(im.grid_t) * (im.grid_h / merge) * (im.grid_w / merge) - 1;
-    // each image's features are copied into the prompt's media: a request of more images than the context holds is
-    // refused at the first one past it, not after encoding them all
-    if (len + 1 > max_len)
-      throw BadRequest("prompt is " + std::to_string(len) + " tokens with " + std::to_string(encoded.size()) +
-                       " of its " + std::to_string(images.size()) + " images; max_model_len is " +
-                       std::to_string(max_len));
+    tokens.push_back(probes.back().tokens);
+    len += uint64_t(tokens.back()) - 1;
+    pixels += probes.back().pixels;
   }
-  ImagePrompt p;
+  if (pixels > VisionIface::kRequestPixels)
+    throw BadRequest("the request's " + std::to_string(images.size()) + " images hold " +
+                     std::to_string(pixels / 1'000'000) + " MP; one request takes at most " +
+                     std::to_string(VisionIface::kRequestPixels / 1'000'000) + " MP: send fewer or smaller images");
+  if (len + 1 > max_len)
+    throw BadRequest("prompt is " + std::to_string(len) + " tokens with its " + std::to_string(images.size()) +
+                     " images; max_model_len is " + std::to_string(max_len));
+  const size_t pads = size_t(std::ranges::count(ids, opts_.vision->pad_id()));
+  if (pads < images.size())   // the template left image parts out: of a role it writes no images for
+    throw BadRequest("the chat template wrote " + std::to_string(pads) + " of the request's " +
+                     std::to_string(images.size()) + " image parts: it writes no image in a message of some role "
+                     "(an image in a system, assistant or tool message); send the images in user messages");
   try {
-    if (opts_.chat_format.kind == ChatFormat::Kind::Inkling)   // image tokens in the ordinary 1D positions
-      p = expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
-    else
-      p = expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
+    return expand_pads(ids, tokens, opts_.vision->pad_id());
   } catch (const std::invalid_argument& error) {   // the text holds the image token itself
     throw BadRequest(std::string(error.what()) + ": the image token is written by image parts only");
   }
+}
+
+ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images,
+                                const std::vector<VisionIface::Probe>& probes, std::function_ref<bool()> gone,
+                                Outcome::Images& times) {
+  if (images.empty()) return {std::move(ids), {}, nullptr};
+  times.t_start = steady_seconds();
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<VisionIface::Image> encoded;
+  double decode_s = 0;
+  for (size_t k = 0; k < images.size(); ++k) {
+    if (decode_s > opts_.image_decode_s)
+      throw image_refusal(k, images.size(),
+                          std::format("the request's images before it took {:.1f} s to decode, over the limit of {:g} "
+                                      "s: send fewer or smaller images", decode_s, opts_.image_decode_s));
+    if (gone())
+      throw ClientGone("the request was cancelled (the client hung up or the server is stopping) before its image " +
+                       std::to_string(k + 1) + " of " + std::to_string(images.size()));
+    try {
+      encoded.push_back(opts_.vision->encode(images[k], probes[k], gone));
+    } catch (const VisionIface::Cancelled&) {
+      throw ClientGone("the request was cancelled (the client hung up or the server is stopping) in its image " +
+                       std::to_string(k + 1) + " of " + std::to_string(images.size()));
+    } catch (const std::invalid_argument& error) {
+      throw image_refusal(k, images.size(), error.what());
+    } catch (const std::bad_alloc&) {
+      throw no_image_memory(k, images.size());
+    }
+    decode_s += encoded.back().decode_s;
+    times.tower_s += encoded.back().tower_s;
+    times.encoded += encoded.back().decode_s > 0;
+  }
+  times.t_end = steady_seconds();
+  times.decode_s = decode_s;
+  times.count = uint32_t(images.size());
+  // the pads were checked against the images with their headers (probe_images)
+  ImagePrompt p = opts_.chat_format.kind == ChatFormat::Kind::Inkling   // image tokens in the ordinary 1D positions
+                      ? expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge())
+                      : expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
   std::print(stderr, "images: {:d} ({:d} tokens) in {:.1f} ms\n", images.size(), p.ids.size() - ids.size() + images.size(),
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   return p;
@@ -586,17 +757,25 @@ ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std
 
 Server::Outcome Server::generate(const Request& r, const std::shared_ptr<SessionStore>& store,
                                  const std::function<void(const Delta&)>& emit,
-                                 const std::function<bool()>& gone) {
+                                 const std::function<bool()>& gone, Prepared* images) {
   Outcome outcome;
   outcome.t_generate = steady_seconds();
-  std::vector<PromptPiece> pieces;
-  std::vector<std::string> images;
-  const std::string prompt = render_prompt(r, pieces, images);
-  outcome.t_rendered = steady_seconds();
   const uint32_t max_len = deps_.engine.max_len();
-  ImagePrompt ip = with_images(
-      pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true), images,
-      max_len);
+  std::string prompt;
+  ImagePrompt ip;
+  if (images != nullptr) {
+    prompt = std::move(images->prompt);
+    ip = std::move(images->ip);
+    outcome.images = images->times;
+    outcome.t_rendered = outcome.t_generate;
+  } else {   // a request with no image part (prepare_images took those)
+    std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // beside another request's prepare_images or /tokenize
+    std::vector<PromptPiece> pieces;
+    std::vector<std::string> parts;
+    prompt = render_prompt(r, pieces, parts);
+    outcome.t_rendered = steady_seconds();
+    ip.ids = pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true);
+  }
   outcome.prompt_ids = std::move(ip.ids);
   outcome.t_encoded = steady_seconds();
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
@@ -607,7 +786,8 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   const uint32_t budget = static_cast<uint32_t>(max_len - outcome.prompt_ids.size());
   const uint32_t max_tokens = std::min(r.max_tokens.value_or(budget), budget);
   outcome.usage.prompt_tokens = static_cast<uint32_t>(outcome.prompt_ids.size());
-  if (gone()) throw ClientGone("the client hung up before its request started");
+  if (gone())
+    throw ClientGone("the request was cancelled (the client hung up or the server is stopping) before it started");
 
   // restart from the resident session or the deepest host snapshot, prefill
   // the tail (the block hook writes it through); with the cache off, reset() + prefill.
@@ -617,11 +797,25 @@ Server::Outcome Server::generate(const Request& r, const std::shared_ptr<Session
   // the engine's positions and image rows for this request - and plain positions again after a request with images
   if (ip.media || impl_->media) deps_.engine.set_media(ip.media);
   impl_->media = ip.media != nullptr;
-  // The prompt-end snapshot's state and KV are stored after the first id is out (generate_tail).
-  outcome.prefix = session.begin(outcome.prompt_ids, r.chat && opts_.prefix_split_last, /*defer_prompt_end=*/true,
-                                 ip.media ? &ip.keys : nullptr);
+  // The prompt-end snapshot's state and KV are stored after the first id is out (generate_tail). A cancel stops the
+  // prompt pass at its next snapshot point (with the prefix cache on): the ids before it stay stored, the request ends
+  // as one cancelled in decode does.
+  try {
+    outcome.prefix = session.begin(outcome.prompt_ids, r.chat && opts_.prefix_split_last, /*defer_prompt_end=*/true,
+                                   gone, ip.media ? &ip.keys : nullptr);
+  } catch (const PrefixSession::Cancelled& c) {
+    outcome.cancelled = true;
+    outcome.finish_reason = "length";
+    outcome.usage.cached_tokens = c.restart;
+    outcome.t_begun = steady_seconds();
+    std::print(stderr, "request: cancelled (the client hung up or the server is stopping) in its prompt at {:d} of {:d}"
+                       " ids\n", c.at, outcome.prompt_ids.size());
+    std::fflush(stderr);
+    return outcome;
+  }
   outcome.usage.cached_tokens = outcome.prefix.restart;
   outcome.t_begun = steady_seconds();
+  if (impl_->metrics) impl_->metrics->set_kv_usage(double(outcome.prompt_ids.size()) / max_len);
   try {
     generate_tail(r, prompt, max_tokens, store, outcome, emit, gone);
   } catch (...) {
@@ -663,6 +857,29 @@ const std::vector<uint32_t>& Server::guard_close_ids(const std::string& close_te
     impl_->guard_close_text = close_text;
   }
   return impl_->guard_close;
+}
+
+Sampling Server::request_sampling(const Request& r, const std::string& prompt, SeenIds& seen) {
+  const GuardTags tags = guard_tags(opts_.chat_format, prompt);
+  Sampling s = with_loop_default(r, default_presence_penalty(opts_.chat_format, tags.starts_thinking),
+                                 opts_.override_presence);
+  if (s.presence_exempt || s.frequency_exempt) {
+    std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
+    if (!impl_->call_marks_read) {
+      impl_->call_marks_read = true;
+      for (const GuardSection& section : tags.sections) {
+        if (section.kind != GuardSection::Call) continue;
+        const std::vector<uint32_t> open = deps_.tok.encode(section.open), close = deps_.tok.encode(section.close);
+        if (open.size() == 1 && close.size() == 1) impl_->call_marks.emplace(open[0], close[0]);
+      }
+    }
+    if (!impl_->call_marks) {   // either marker is not one id: the server's penalties apply everywhere
+      s.presence_exempt = s.frequency_exempt = false;
+      return s;
+    }
+    seen.exempt_calls(impl_->call_marks->first, impl_->call_marks->second);
+  }
+  return s;
 }
 
 void Server::log_guard(const std::string& id, const Outcome& outcome) {
@@ -772,13 +989,13 @@ struct Server::TextRouter {
 
 void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t max_tokens,
                            const std::shared_ptr<SessionStore>& store, Outcome& outcome, const std::function<void(const Delta&)>& emit,
-                           const std::function<bool()>& gone) {
+                           std::function_ref<bool()> gone) {
   PrefixSession& session = *impl_->prefix;
   // A request with a logit_bias or a repetition, presence or frequency penalty is sampled on the host (a greedy one as
   // top-k 1) and carries the distinct ids of its prompt and of every id consumed so far (and the counts of the
   // generated ones), for the host sampler (before temperature / top-k / top-p).
   SeenIds seen;
-  Sampling sampling = r.sampling;
+  Sampling sampling = request_sampling(r, prompt, seen);
   const bool penalised = sampling.penalised();
   if (penalised) {
     for (uint32_t id : outcome.prompt_ids) seen.add(id);
@@ -790,8 +1007,14 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
                   r.chat ? make_output_parser(opts_.chat_format, prompt, r.template_kwargs, r.tools) : nullptr, r.stop,
                   emit);
   text.guard = make_guard(r, prompt);
-  // A speculative step's drafts verified and kept, for the loop guard (looping text is accepted almost whole).
+  // A speculative step's drafts verified and kept, for the loop guard (looping text is accepted almost whole) and
+  // --metrics.
+  Metrics* const metrics = impl_->metrics.get();
   const auto guard_step = [&](uint32_t drafted, uint32_t kept) {
+    if (metrics) {
+      metrics->spec_step(drafted, kept);
+      outcome.spec_step(drafted, kept);
+    }
     if (text.guard) text.guard->step(drafted, kept);
   };
 
@@ -937,6 +1160,9 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
         policy->observe(made, std::min(made, kept));
         if (mtp_lookup) lid.observe_head(made, kept);
         guard_step(made, kept);
+      } else if (metrics) {   // a fixed K: no policy learns, the drafts are still counted
+        metrics->spec_step(deps_.engine.drafted(k), kept);
+        outcome.spec_step(deps_.engine.drafted(k), kept);
       }
     }
     const uint32_t id = burst[burst_at];
@@ -1022,6 +1248,9 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
   // Thinking budget 0 on a model whose output opens in its reasoning: the close comes before the first id.
   bool done = false;
   if (text.guard && text.guard->close_due_at_start() && max_tokens > 0 && !gone()) {
+    // the deferred prompt-end snapshot is the state at the prompt's end: stored before the close moves the engine on
+    // (stored after it, a later prompt restored there would read the close's ids twice)
+    outcome.prefix.deferred_store_ms = session.store_deferred();
     text.verdict.kind = GuardVerdict::EndThinking;
     text.verdict.budget = true;
     done = force_close();
@@ -1041,7 +1270,11 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       first_ends = take(*first);
     }
   }
-  outcome.prefix.deferred_store_ms = session.store_deferred();
+  // --metrics: the inter-token latency is per engine call that returns new ids (a speculative run's ids share one),
+  // as vLLM's per engine step; t_step is the last such call's return (or the first id's).
+  const bool bursts = speculative || lookup || dflash_lookup || mtp_lookup;
+  double t_step = outcome.t_first_token;
+  outcome.prefix.deferred_store_ms += session.store_deferred();
   outcome.prefix.store_ms += outcome.prefix.deferred_store_ms;
   uint32_t generated = 0;
   for (; !done && generated + forced_total < max_tokens; ++generated) {
@@ -1050,6 +1283,13 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
       break;
     }
     const uint32_t id = next_id();
+    // a new call, unless it only returned the peeked first id again
+    if (metrics && (!bursts || burst_at == 1) && !(generated == 0 && first && burst.size() <= 1)) {
+      const double now = steady_seconds();
+      if (t_step != 0) metrics->inter_token(now - t_step);
+      t_step = now;
+      metrics->set_kv_usage(double(deps_.engine.pos()) / deps_.engine.max_len());
+    }
     session.fed(id);
     if (penalised) seen.add_output(id);
     bool taken = false;   // the peeked first id went through the text rules before the loop
@@ -1071,7 +1311,8 @@ void Server::generate_tail(const Request& r, const std::string& prompt, uint32_t
     deps_.engine.truncate_to(deps_.engine.pos() - static_cast<uint32_t>(burst.size() - burst_at));
   if (outcome.cancelled) {   // as the scheduler's cancel: no end-of-text rules, no lookup history
     outcome.usage.completion_tokens = static_cast<uint32_t>(outcome.out_ids.size());
-    std::print(stderr, "request: the client hung up; stopped after {:d} generated ids\n", outcome.out_ids.size());
+    std::print(stderr, "request: cancelled (the client hung up or the server is stopping) after {:d} generated ids\n",
+               outcome.out_ids.size());
     std::fflush(stderr);
     return;
   }
@@ -1186,12 +1427,30 @@ void Server::log_request(bool chat, const std::string& body, double t_start,
     std::fflush(stderr);
   }
   if (opts_.log_requests_dir.empty()) return;
+  // An image part's URL is logged as its sha256 and its size, not the image: a request of screenshots would write
+  // tens of MB a record, and the log would hold the pictures themselves.
+  nlohmann::json request = nlohmann::json::parse(body, nullptr, false);
+  if (request.is_object() && request.contains("messages") && request["messages"].is_array())
+    for (nlohmann::json& m : request["messages"])
+      if (m.is_object() && m.contains("content") && m["content"].is_array())
+        for (nlohmann::json& part : m["content"]) {
+          if (!part.is_object() || !part.contains("type") || !part["type"].is_string()) continue;
+          const std::string type = part["type"];
+          if (type != "image_url" && type != "input_image" && type != "image") continue;
+          for (const char* key : {"image_url", "image", "url", "base64"}) {
+            if (!part.contains(key)) continue;
+            nlohmann::json& v = part[key].is_object() && part[key].contains("url") ? part[key]["url"] : part[key];
+            if (!v.is_string()) continue;
+            const std::string& url = v.get_ref<const std::string&>();
+            v = {{"sha256", sha256_hex(url.data(), url.size())}, {"bytes", url.size()}};
+          }
+        }
   nlohmann::json record = {
       {"t_start", t_start},
       {"t_first_token", t_first},
       {"t_end", t_end},
       {"endpoint", chat ? "/v1/chat/completions" : "/v1/completions"},
-      {"request", nlohmann::json::parse(body, nullptr, false)},
+      {"request", std::move(request)},
       {"prompt_ids", outcome.prompt_ids},
       {"out_ids", outcome.out_ids},
       {"response_text", outcome.raw_text},
@@ -1215,6 +1474,99 @@ void Server::log_request(bool chat, const std::string& body, double t_start,
   const std::string text = record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   std::fwrite(text.data(), 1, text.size(), f);
   std::fclose(f);
+}
+
+void Server::meter(const Request& r, double t_start, const Outcome& outcome) {
+  Metrics* const m = impl_->metrics.get();
+  if (m == nullptr) return;
+  Metrics::Request q;
+  // vLLM's reasons: a cancel is an abort, the loop guard's stop in the answer a repetition, tool calls a stop
+  const bool loop = std::any_of(outcome.guard_notes.begin(), outcome.guard_notes.end(),
+                                [](const GuardVerdict& v) { return v.kind == GuardVerdict::StopLoop; });
+  q.reason = outcome.cancelled ? "abort" : loop ? "repetition" : outcome.finish_reason == "length" ? "length" : "stop";
+  q.prompt_tokens = outcome.usage.prompt_tokens;
+  q.cached_tokens = outcome.usage.cached_tokens;
+  q.generation_tokens = outcome.usage.completion_tokens;
+  q.max_tokens = r.max_tokens;
+  q.arrived = t_start;
+  q.first_token = outcome.t_first_token;
+  q.finished = steady_seconds();
+  // it left the queue: the serial server's turn, the scheduler's grant (never granted: it waited to its end)
+  q.scheduled = outcome.t_generate != 0 ? outcome.t_generate : outcome.t_granted != 0 ? outcome.t_granted : q.finished;
+  q.prefix_cache = opts_.prefix_cache_bytes != 0;
+  m->finished(q);
+  if (!impl_->batch) m->set_kv_usage(0);
+  if (impl_->tracer) trace(r, q, &outcome, nullptr);
+}
+
+void Server::meter_failed(const Request& r, double t_start, bool gone, const char* error) {
+  if (!impl_->metrics) return;
+  impl_->metrics->failed(gone ? "abort" : "error");
+  if (!impl_->batch) impl_->metrics->set_kv_usage(0);
+  if (impl_->tracer) {
+    Metrics::Request q;
+    q.reason = gone ? "abort" : "error";
+    q.arrived = t_start;
+    q.finished = q.scheduled = steady_seconds();
+    trace(r, q, nullptr, error);
+  }
+}
+
+void Server::trace(const Request& r, const Metrics::Request& q, const Outcome* o, const char* error) {
+  // steady seconds to Unix nanoseconds: one pair of clock reads a request, here on its HTTP thread
+  const double steady_now = steady_seconds();
+  const int64_t unix_now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::system_clock::now().time_since_epoch()).count();
+  const auto ns = [&](double t) { return uint64_t(unix_now - int64_t((steady_now - t) * 1e9)); };
+  const std::optional<TraceParent> parent = parse_traceparent(r.traceparent);
+  const std::string trace_id = parent ? parent->trace_id : random_hex(16), root = random_hex(8);
+  const std::string model = r.model.empty() ? opts_.served_model : r.model;
+  // the OpenTelemetry GenAI conventions' names; b70.* for the engine's own
+  nlohmann::json attrs = nlohmann::json::array({str_attr("gen_ai.operation.name", r.chat ? "chat" : "text_completion"),
+                                                str_attr("gen_ai.request.model", model),
+                                                str_attr("gen_ai.response.model", opts_.served_model),
+                                                str_attr("b70.mode", mode_of(opts_.parallel_desc))});
+  if (r.max_tokens) attrs.push_back(int_attr("gen_ai.request.max_tokens", *r.max_tokens));
+  attrs.push_back(double_attr("gen_ai.request.temperature", r.sampling.greedy ? 0.0 : r.sampling.temperature));
+  if (!r.sampling.greedy) attrs.push_back(double_attr("gen_ai.request.top_p", r.sampling.top_p));
+  std::vector<nlohmann::json> spans;
+  if (o != nullptr) {
+    const int slot = std::max(o->slot, 0);
+    const double first = q.first_token != 0 ? q.first_token : q.finished;
+    const uint32_t cached = std::min(q.cached_tokens, q.prompt_tokens);
+    attrs.push_back(int_attr("gen_ai.usage.input_tokens", q.prompt_tokens));
+    attrs.push_back(int_attr("gen_ai.usage.output_tokens", q.generation_tokens));
+    attrs.push_back(strs_attr("gen_ai.response.finish_reasons", {o->cancelled ? "abort" : o->finish_reason}));
+    attrs.push_back(int_attr("b70.slot", slot));
+    spans.push_back(otlp_span(trace_id, random_hex(8), root, "queue", 1, ns(q.arrived), ns(q.scheduled),
+                              nlohmann::json::array({int_attr("b70.slot", slot)})));
+    spans.push_back(otlp_span(trace_id, random_hex(8), root, "prompt", 1, ns(q.scheduled), ns(first),
+                              nlohmann::json::array({int_attr("b70.prompt.ids", q.prompt_tokens),
+                                                     int_attr("b70.prompt.computed_ids", q.prompt_tokens - cached),
+                                                     bool_attr("b70.prefix_cache.on", q.prefix_cache),
+                                                     bool_attr("b70.prefix_cache.hit", cached > 0),
+                                                     int_attr("b70.prefix_cache.reused_ids", cached)})));
+    nlohmann::json decode = nlohmann::json::array(
+        {int_attr("b70.decode.ids", q.generation_tokens), str_attr("b70.finish_reason", q.reason)});
+    if (o->spec_rounds != 0) {   // a drafter ran
+      decode.push_back(int_attr("b70.spec.rounds", o->spec_rounds));
+      decode.push_back(int_attr("b70.spec.drafted_ids", o->spec_drafted));
+      decode.push_back(int_attr("b70.spec.accepted_ids", o->spec_accepted));
+    }
+    spans.push_back(otlp_span(trace_id, random_hex(8), root, "decode", 1, ns(first), ns(q.finished), std::move(decode)));
+    if (o->images.count != 0)   // the images' decodes and tower runs, inside the queue span
+      spans.push_back(otlp_span(trace_id, random_hex(8), root, "images", 1, ns(o->images.t_start), ns(o->images.t_end),
+                                nlohmann::json::array({int_attr("b70.images.count", o->images.count),
+                                                       int_attr("b70.images.encoded", o->images.encoded),
+                                                       double_attr("b70.images.decode_ms", 1e3 * o->images.decode_s),
+                                                       double_attr("b70.images.tower_ms", 1e3 * o->images.tower_s)})));
+  } else {
+    attrs.push_back(strs_attr("gen_ai.response.finish_reasons", {q.reason}));
+  }
+  spans.insert(spans.begin(), otlp_span(trace_id, root, parent ? parent->span_id : std::string(),
+                                        (r.chat ? "chat " : "text_completion ") + model, 2, ns(q.arrived),
+                                        ns(q.finished), std::move(attrs), error ? 2 : 0, error ? error : ""));
+  impl_->tracer->push(std::move(spans));
 }
 
 // vLLM's /tokenize: {"prompt": text} as /v1/completions reads it, or {"messages": [...]} rendered as
@@ -1241,8 +1593,9 @@ void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Re
       const std::string prompt = render_prompt(parsed, pieces, images);
       ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
     }
-    // the images encode outside the prompt lock, as submit_batched's do
-    ids = with_images(std::move(ids), images, max_len).ids;
+    // each image's tokens from its header: nothing is decoded, no tower runs
+    std::vector<VisionIface::Probe> probes;
+    ids = probe_images(ids, images, max_len, probes);
     response.set_content(nlohmann::json{{"count", ids.size()}, {"max_model_len", max_len}, {"tokens", ids}}.dump(),
                          "application/json");
   } catch (const BadRequest& error) {
@@ -1280,6 +1633,42 @@ void Server::you_make_me_wanna_hiss(const httplib::Request& request, httplib::Re
 bool is_loopback(const std::string& address) {
   const std::string v4 = address.starts_with("::ffff:") ? address.substr(7) : address;
   return address == "::1" || v4.starts_with("127.");
+}
+
+namespace {
+std::string hex(const std::array<uint8_t, 32>& d, size_t n) {
+  std::string out;
+  for (size_t i = 0; i < n; ++i) out += std::format("{:02x}", d[i]);
+  return out;
+}
+}  // namespace
+
+std::string export_digest(const std::string& snapshot) {
+  namespace fs = std::filesystem;
+  const auto read = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const fs::path dir(snapshot);
+  if (!fs::is_regular_file(dir / "config.json")) return "";
+  std::string bytes = "config.json\n" + read(dir / "config.json");
+  if (fs::is_regular_file(dir / "model.safetensors.index.json")) {
+    bytes += "model.safetensors.index.json\n" + read(dir / "model.safetensors.index.json");
+  } else {
+    std::vector<std::string> files;
+    for (const auto& e : fs::directory_iterator(dir))
+      if (e.path().extension() == ".safetensors")
+        files.push_back(std::format("{} {:d}", e.path().filename().string(), fs::file_size(e.path())));
+    std::ranges::sort(files);
+    for (const std::string& f : files) bytes += f + "\n";
+  }
+  return hex(sha256(bytes.data(), bytes.size()), 32);
+}
+
+std::string system_fingerprint(const std::map<std::string, std::string>& setup) {
+  std::string bytes;
+  for (const auto& [key, value] : setup) bytes += key + "=" + value + "\n";
+  return std::string("b70-") + B70_VERSION + "-" + hex(sha256(bytes.data(), bytes.size()), 8);
 }
 
 // The settings of the server's own options (Reconfigure's comment): applied to opts_ or refused into `done`, and taken
@@ -1414,12 +1803,26 @@ void Server::reconfigure(const httplib::Request& request, httplib::Response& res
         configure_spec();
         impl_->prefix.reset();
         impl_->prefix = over_disk(disk_of(opts_), true, impl_->disk_off, [&](const DiskConfig* disk) {
-          return std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc, disk);
+          return std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc, disk,
+                                                 opts_.recompute_answers);
         });
       }
       std::string what;
       for (const Change& c : done.applied)
         what += (what.empty() ? "" : ", ") + std::format("--{} {} -> {}", c.setting, c.from, c.to);
+      // A setting of the fingerprint's setup (spec, spec-max ...) changes the fingerprint; switched back to the value it
+      // started with (a change names it resolved: --spec auto as mtp), the fingerprint is the started one again.
+      bool setup_changed = false;
+      for (const Change& c : done.applied)
+        if (auto it = opts_.fingerprint_setup.find(c.setting); it != opts_.fingerprint_setup.end()) {
+          const std::string& started = impl_->started_from.try_emplace(c.setting, c.from).first->second;
+          it->second = c.to == started ? impl_->started_setup.at(c.setting) : c.to;
+          setup_changed = true;
+        }
+      if (setup_changed) {
+        std::lock_guard<std::mutex> lock(impl_->state_mutex);   // handle() reads it as requests arrive
+        impl_->fingerprint = system_fingerprint(opts_.fingerprint_setup);
+      }
       const char* after = impl_->batch ? (opts_.prefix_cache_bytes ? " (every slot as loaded, the prefix cache empty)"
                                                                    : " (every slot as loaded)")
                                        : (opts_.prefix_cache_bytes ? " (the prefix cache starts empty)" : "");
@@ -1470,7 +1873,8 @@ void Server::reset_to_load(const httplib::Request& request, httplib::Response& r
       if (disk && impl_->prefix->cache()) impl_->prefix->cache()->forget_disk();
       impl_->prefix.reset();
       impl_->prefix = over_disk(disk_of(opts_), true, impl_->disk_off, [&](const DiskConfig* disk) {
-        return std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc, disk);
+        return std::make_unique<PrefixSession>(deps_.engine, opts_.prefix_cache_bytes, opts_.prefix_alloc, disk,
+                                               opts_.recompute_answers);
       });
     }
     std::print(stderr, "b70-serve: reset to the loaded state (the prefix cache starts empty{})\n",
@@ -1484,6 +1888,23 @@ void Server::reset_to_load(const httplib::Request& request, httplib::Response& r
   }
   if (impl_->batch) end_turn();
   else release();
+}
+
+Server::Prepared Server::prepare_images(const Request& r, std::function_ref<bool()> gone) {
+  Prepared p;
+  std::vector<std::string> images;
+  std::vector<uint32_t> ids;
+  {
+    std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
+    std::vector<PromptPiece> pieces;
+    p.prompt = render_prompt(r, pieces, images);
+    ids = pieces.empty() ? deps_.tok.encode_prompt(p.prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
+  }
+  std::vector<VisionIface::Probe> probes;
+  (void)probe_images(ids, images, deps_.engine.max_len(), probes);
+  const ImagePlace place(*this);
+  p.ip = with_images(std::move(ids), images, probes, gone, p.times);
+  return p;
 }
 
 void Server::handle(const httplib::Request& request, httplib::Response& response, bool chat) {
@@ -1500,17 +1921,56 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
       throw BadRequest("token_id(s) [" + outside + "] in logit_bias contain out-of-vocab token ids. Vocabulary size: " +
                        std::to_string(vocab));
     }
-    // generation_config.json's stop_strings beside the request's own stop.
-    for (const std::string& s : opts_.stop_strings)
-      if (!s.empty() && std::find(parsed.stop.begin(), parsed.stop.end(), s) == parsed.stop.end()) parsed.stop.push_back(s);
   } catch (const BadRequest& error) {
     response.status = 400;
     response.set_content(error_body(error.what(), "invalid_request_error"), "application/json");
     return;
   }
+  if (impl_->tracer) parsed.traceparent = request.get_header_value("traceparent");
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    parsed.system_fingerprint = impl_->fingerprint;
+  }
   if (impl_->batch) {   // up to slots() requests at once
     handle_batched(request, response, parsed, t_start);
     return;
+  }
+
+  // A request's images are read, decoded and encoded before it takes its turn: the requests behind it in the queue wait
+  // for its prompt pass, not for its decodes and tower runs. A refusal then is a 400 (in the stream for a streaming
+  // request, as generate's are), a full set of image places a 503.
+  std::shared_ptr<Prepared> images;
+  if (has_image_parts(parsed)) {
+    std::string refused;
+    try {
+      images = std::make_shared<Prepared>(
+          prepare_images(parsed, [&] { return stopping() || request.is_connection_closed(); }));
+    } catch (const Busy& error) {
+      response.status = 503;
+      response.set_content(error_body(error.what(), "server_overloaded"), "application/json");
+      return;
+    } catch (const BadRequest& error) {
+      refused = error.what();
+    } catch (const std::exception& error) {   // gone while its images were encoded, or the tower failed
+      meter_failed(parsed, t_start, dynamic_cast<const ClientGone*>(&error) != nullptr, error.what());
+      response.status = 500;
+      response.set_content(server_error(error), "application/json");
+      return;
+    }
+    if (!refused.empty() && !parsed.stream) {
+      response.status = 400;
+      response.set_content(error_body(refused, "invalid_request_error"), "application/json");
+      return;
+    }
+    if (!refused.empty()) {
+      response.set_chunked_content_provider("text/event-stream", [refused](size_t, httplib::DataSink& sink) {
+        const std::string frame = "data: " + error_body(refused, "invalid_request_error") + "\n\n" + kDone;
+        sink.write(frame.data(), frame.size());
+        sink.done();
+        return true;
+      });
+      return;
+    }
   }
 
   uint64_t ticket = 0;
@@ -1525,7 +1985,9 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
   if (!parsed.stream) {
     try {
       SessionLookup::Request store_request(opts_.session_lookup.get());
-      const Outcome outcome = generate(parsed, store_request.store(), [](const Delta&) {}, request.is_connection_closed);
+      const Outcome outcome = generate(parsed, store_request.store(), [](const Delta&) {},
+                                       [&] { return stopping() || request.is_connection_closed(); }, images.get());
+      meter(parsed, t_start, outcome);
       log_request(parsed.chat, request.body, t_start, outcome);
       record_session(outcome);
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
@@ -1542,9 +2004,11 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
       response.status = 400;
       response.set_content(error_body(error.what(), "invalid_request_error"), "application/json");
     } catch (const std::exception& error) {
+      meter_failed(parsed, t_start, dynamic_cast<const ClientGone*>(&error) != nullptr, error.what());
       response.status = 500;
       response.set_content(server_error(error), "application/json");
     }
+    drop_media();
     release();
     return;
   }
@@ -1553,7 +2017,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
   response.set_header("X-Accel-Buffering", "no");
   response.set_chunked_content_provider(
       "text/event-stream",
-      [this, parsed, body = request.body, t_start, closed = request.is_connection_closed](
+      [this, parsed, images, body = request.body, t_start, closed = request.is_connection_closed](
           size_t, httplib::DataSink& sink) mutable {
         const std::string id = request_id(parsed.chat, ++impl_->next_id);
         const uint64_t created = unix_time();
@@ -1586,7 +2050,8 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
             } else {
               (void)write(stream_frame_text(parsed, id, created, d.text));
             }
-          }, [&] { return !alive || closed(); });
+          }, [&] { return !alive || stopping() || closed(); }, images.get());
+          meter(parsed, t_start, outcome);
           send_role();
           (void)write(with_timings(stream_frame_finish(parsed, id, created, outcome.finish_reason), timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())));
           if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
@@ -1598,6 +2063,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
           (void)write(std::string("data: ") +
                       error_body(error.what(), "invalid_request_error") + "\n\n");
         } catch (const std::exception& error) {
+          meter_failed(parsed, t_start, dynamic_cast<const ClientGone*>(&error) != nullptr, error.what());
           (void)write(std::string("data: ") + server_error(error) + "\n\n");
         }
         (void)write(kDone);
@@ -1607,6 +2073,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
         std::unique_lock<std::mutex> storing(impl_->store_mutex);
         release();
         if (ok) finish_request();
+        drop_media();
         return true;
       });
 }
@@ -1634,19 +2101,56 @@ struct Server::BatchedRun {
     uint32_t forced_left = 0;   // the close of the reasoning the scheduler is feeding: its ids still to come back
     std::string error;      // the end-of-request text rules threw (on_done): the request fails with it
     const char* kind = "none";   // the slot's prefix plan, read on the tick thread (PrefixSlots::last_kind)
+    // --metrics: the last step that returned its ids (the inter-token latency); a speculative engine's steps come through
+    // on_step, a plain one's are its ids
+    double t_step = 0;
+    bool stepped = false;
     // The scheduler's Job holds the callbacks, which hold this run: a weak reference back, no cycle.
     std::weak_ptr<Job> job;
     // One of Impl::runs from the submit until the run is gone (the scheduler and the HTTP thread both done with it).
     std::shared_ptr<void> counted;
 };
 
-std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
+std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std::function_ref<bool()> gone) {
   using Run = BatchedRun;
   std::shared_ptr<SessionLookup::Request> store_request;
   if (opts_.session_lookup)
     store_request = std::make_shared<SessionLookup::Request>(opts_.session_lookup.get());
   auto run = std::make_shared<Run>();
   Outcome& outcome = run->out;
+  // A control route's turn: wait for it, then count the run (the route resets the scheduler only with none counted)
+  // and read the scheduler under the same lock - before anything uses it. A text request does so on receipt and
+  // counts as incoming while its prompt is rendered (an idle pass engine holds a request submitted meanwhile for this
+  // one); an image request once its images are encoded, so neither a control route nor the pass engine waits on its
+  // decodes and tower runs.
+  Scheduler* sched = nullptr;
+  const auto enter = [&] {
+    {
+      std::unique_lock<std::mutex> lock(impl_->state_mutex);
+      impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
+      ++impl_->runs;
+      sched = impl_->sched.get();
+    }
+    run->counted = std::shared_ptr<void>(nullptr, [impl = impl_.get()](void*) {
+      {
+        std::lock_guard<std::mutex> lock(impl->state_mutex);
+        --impl->runs;
+      }
+      impl->queue_changed.notify_all();
+    });
+  };
+  struct Incoming {
+    Scheduler* s = nullptr;
+    ~Incoming() {
+      if (s != nullptr) s->incoming(-1);
+    }
+  } incoming;
+  const bool with_parts = has_image_parts(r);
+  if (!with_parts) {
+    enter();
+    sched->incoming(1);
+    incoming.s = sched;
+  }
   std::string prompt;
   std::vector<std::string> images;
   std::vector<uint32_t> ids;
@@ -1656,9 +2160,17 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
     prompt = render_prompt(r, pieces, images);
     ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
   }
-  // the images encode outside the prompt lock: another request's prompt is not held behind them
+  // the images' headers are read outside the prompt lock: another request's prompt is not held behind them
   const uint32_t max_len = impl_->batch->max_len();
-  ImagePrompt ip = with_images(std::move(ids), images, max_len);
+  std::vector<VisionIface::Probe> probes;
+  (void)probe_images(ids, images, max_len, probes);
+  // An image request decodes and encodes its images before it takes a place in the queue, holding one of the image
+  // places instead: text requests keep the queue's places while images are read.
+  std::optional<ImagePlace> image_place;
+  if (!images.empty()) image_place.emplace(*this);
+  ImagePrompt ip = with_images(std::move(ids), images, probes, gone, outcome.images);
+  image_place.reset();
+  if (with_parts) enter();
   outcome.prompt_ids = std::move(ip.ids);
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
   if (outcome.prompt_ids.size() + 1 > max_len) {
@@ -1686,7 +2198,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   sr.min_tokens = r.min_tokens;
   sr.ignore_eos = r.ignore_eos;
   sr.split_last = r.chat && opts_.prefix_split_last;
-  sr.sampling = r.sampling;
+  sr.sampling = request_sampling(r, prompt, run->seen);
   if (store_request) sr.session_store = store_request->store();
   const bool penalised = sr.sampling.penalised();
   if (penalised) {
@@ -1695,10 +2207,16 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   }
   const std::shared_ptr<Run> rp = run;   // the callbacks keep the run alive until the scheduler drops them
   const std::set<uint32_t>* eos = &impl_->eos;
-  sr.on_token = [rp, eos, penalised](uint32_t id) {
+  Metrics* const metrics = impl_->metrics.get();
+  sr.on_token = [rp, eos, penalised, metrics](uint32_t id) {
     Outcome& o = rp->out;
     if (penalised) rp->seen.add_output(id);
     if (o.out_ids.empty() && o.t_first_token == 0) o.t_first_token = steady_seconds();
+    if (metrics && rp->forced_left == 0 && (!rp->stepped || rp->t_step == 0)) {   // not the close's replayed ids
+      const double now = steady_seconds();
+      if (rp->t_step != 0) metrics->inter_token(now - rp->t_step);
+      rp->t_step = now;
+    }
     const bool is_eos = eos->count(id) != 0;
     o.out_ids.push_back(id);
     const bool forced = rp->forced_left > 0;
@@ -1710,8 +2228,17 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
     }
     return !rp->stopped;
   };
-  // A speculative iteration's drafts verified and kept, for the loop guard (looping text is accepted almost whole).
-  sr.on_step = [rp](uint32_t drafted, uint32_t kept) {
+  // A speculative iteration's drafts verified and kept, for the loop guard (looping text is accepted almost whole) and
+  // --metrics.
+  sr.on_step = [rp, metrics](uint32_t drafted, uint32_t kept) {
+    if (metrics) {
+      metrics->spec_step(drafted, kept);
+      rp->out.spec_step(drafted, kept);
+      rp->stepped = true;
+      const double now = steady_seconds();
+      if (rp->t_step != 0) metrics->inter_token(now - rp->t_step);
+      rp->t_step = now;
+    }
     if (rp->text->guard) rp->text->guard->step(drafted, kept);
   };
   // The reasoning is to end (a loop, or the thinking budget; before the first id with budget 0): the scheduler asks
@@ -1741,6 +2268,8 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   sr.on_done = [rp, slot_cache, store_request = std::move(store_request)](const Finish& fin) mutable {
     Outcome& o = rp->out;
     rp->fin = fin;
+    o.cancelled = fin.reason == Finish::Cancelled;
+    o.t_granted = fin.granted;
     // done is set whatever the text rules below throw - the HTTP thread waits for it.
     try {
       if (slot_cache && fin.slot >= 0) rp->kind = plan_kind_name(slot_cache->last_kind(uint32_t(fin.slot)));
@@ -1767,24 +2296,12 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r) {
   };
 
   std::shared_ptr<Job> job;   // the scheduler holds the run's callbacks until on_done
-  {   // a control route's turn: wait for it before the submit
-    std::unique_lock<std::mutex> lock(impl_->state_mutex);
-    impl_->queue_changed.wait(lock, [this] { return !impl_->turn; });
-    ++impl_->runs;
-  }
-  run->counted = std::shared_ptr<void>(nullptr, [impl = impl_.get()](void*) {
-    {
-      std::lock_guard<std::mutex> lock(impl->state_mutex);
-      --impl->runs;
-    }
-    impl->queue_changed.notify_all();
-  });
   try {
-    job = impl_->sched->submit(std::move(sr));
+    job = sched->submit(std::move(sr));
   } catch (const std::invalid_argument& error) {
     throw BadRequest(error.what());
   }
-  if (!job) throw Busy("server busy: " + std::to_string(impl_->sched->waiting()) + " requests queued");
+  if (!job) throw Busy("server busy: " + std::to_string(sched->waiting()) + " requests queued");
   run->job = job;
   return run;
 }
@@ -1793,8 +2310,8 @@ void Server::cancel_batched(BatchedRun& run) {
   if (std::shared_ptr<Job> job = run.job.lock()) impl_->sched->cancel(job);
 }
 
-Server::Outcome Server::wait_batched(BatchedRun& r, const std::function<bool(const Delta&)>& emit,
-                                     const std::function<bool()>& gone) {
+Server::Outcome Server::wait_batched(BatchedRun& r, std::function_ref<bool(const Delta&)> emit,
+                                     std::function_ref<bool()> gone) {
   BatchedRun* const run = &r;
   const Outcome& outcome = run->out;
   bool alive = true;
@@ -1838,19 +2355,8 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
   // serial server reports it.
   std::shared_ptr<BatchedRun> run;
   std::string refused;
-  // received, not yet submitted: an idle pass engine holds a request submitted meanwhile for this one (prompts are
-  // rendered and tokenized one at a time)
-  const auto submit = [&] {
-    Scheduler* const sched = impl_->sched.get();
-    sched->incoming(1);
-    const struct Submitted {
-      Scheduler* s;
-      ~Submitted() { s->incoming(-1); }
-    } submitted{sched};
-    return submit_batched(parsed);
-  };
   try {
-    run = submit();
+    run = submit_batched(parsed, [&] { return stopping() || request.is_connection_closed(); });
   } catch (const Busy& error) {
     response.status = 503;
     response.set_content(error_body(error.what(), "server_overloaded"), "application/json");
@@ -1862,10 +2368,17 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
       return;
     }
     refused = error.what();
+  } catch (const std::exception& error) {   // gone while its images were encoded, or the tower failed (a device fault)
+    meter_failed(parsed, t_start, dynamic_cast<const ClientGone*>(&error) != nullptr, error.what());
+    response.status = 500;
+    response.set_content(server_error(error), "application/json");
+    return;
   }
   if (!parsed.stream) {
     try {
-      const Outcome outcome = wait_batched(*run, [](const Delta&) { return true; }, request.is_connection_closed);
+      const Outcome outcome = wait_batched(*run, [](const Delta&) { return true; },
+                                           [&] { return stopping() || request.is_connection_closed(); });
+      meter(parsed, t_start, outcome);
       log_request(parsed.chat, request.body, t_start, outcome);
       record_session(outcome);
       const auto* prompt_ids = parsed.return_token_ids ? &outcome.prompt_ids : nullptr;
@@ -1879,6 +2392,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
                                                    outcome.usage.cached_tokens, outcome.out_ids.size())),
                            "application/json");
     } catch (const std::exception& error) {
+      meter_failed(parsed, t_start, false, error.what());
       response.status = 500;
       response.set_content(server_error(error), "application/json");
     }
@@ -1915,7 +2429,8 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
                 ok = write(stream_frame_text(parsed, id, created, d.text)) && ok;
               }
               return ok;
-            }, closed);
+            }, [&] { return stopping() || closed(); });
+            meter(parsed, t_start, outcome);
             (void)send_role();
             (void)write(with_timings(stream_frame_finish(parsed, id, created, outcome.finish_reason), timings_of(t_start, outcome.t_first_token, outcome.prompt_ids.size(), outcome.usage.cached_tokens, outcome.out_ids.size())));
             if (parsed.include_usage) (void)write(stream_frame_usage(parsed, id, created, outcome.usage));
@@ -1923,6 +2438,7 @@ void Server::handle_batched(const httplib::Request& request, httplib::Response& 
             log_request(parsed.chat, body, t_start, outcome);
             record_session(outcome);
           } catch (const std::exception& error) {
+            meter_failed(parsed, t_start, false, error.what());
             (void)write(std::string("data: ") + server_error(error) + "\n\n");
           }
         }

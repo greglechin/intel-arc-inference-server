@@ -16,12 +16,7 @@ inline bool is_inkling2(const std::string& path) {
   }
 }
 
-// What a refusal adds when the vision tower takes `vision_bytes` of card 0: where some of the context went.
-inline std::string tower_note(size_t vision_bytes) {
-  if (vision_bytes == 0) return "";
-  return " The vision tower holds " + std::format("{:.2f}", double(vision_bytes) / 1e9) +
-         " GB of card 0; --vision off gives it back.";
-}
+using cli::tower_note;   // (cli/max_len.h: the Qwen family's refusals say it too)
 
 // The refusal for a --max-len one card cannot hold: what fits, and with the bf16 cache whether the int8 one would.
 inline std::string no_fit(const model::Inkling2Desc& d, const loader::Inkling2WeightLayout& w, size_t capacity,
@@ -63,6 +58,11 @@ inline uint32_t served_max_len(const model::Inkling2Desc& d, const loader::Inkli
 inline void check_seqs(const std::string& parallel, uint32_t seqs, const std::string& spec) {
   namespace ri = runtime::inkling2;
   const std::string n = "--max-num-seqs " + std::to_string(seqs) + ": ";
+  // a pair's requests share its KV page pool (served_tp_pool: two or more), so one a pair is not a replica-tp plan
+  if (parallel == "replica-tp" && seqs < 3)
+    throw std::runtime_error(n + "--parallel replica-tp serves each pair's requests on its KV page pool, two or more a "
+                             "pair, so 3 to " + std::to_string(2 * ri::kMaxTpSeqs) + " requests; for " +
+                             std::to_string(seqs) + ", --parallel tp or replica");
   if (seqs <= 1) return;
   if (parallel == "tp" && seqs > ri::kMaxTpSeqs)
     throw std::runtime_error(n + "--parallel tp serves at most " + std::to_string(ri::kMaxTpSeqs) + " requests at once");

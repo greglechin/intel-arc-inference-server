@@ -94,6 +94,8 @@ inline std::string pf_attn_prep_variant(unsigned q = kRefFaQHeads, unsigned kv =
 // Every prompt-pass writer (pf_attn_prep.cl, kv8.cl PF = 1) runs one sub-group a (head, row): its work-group size,
 // grid (q-heads + kv-heads, C) unchanged.
 constexpr unsigned kPfPrepWg = 16;
+// The kv8 gate (kv8.cl KV8_GATE) likewise: one sub-group a (head, row), grid (q-heads, C) unchanged.
+constexpr unsigned kPfGateWg = 16;
 // The bf16-`attn_q` build of the SAME source, bound by the composed
 // attention path. It writes no `attn_gate`: `pf_attn_gate` reads
 // the gate columns straight out of `qkv_partials`.
@@ -174,6 +176,18 @@ inline std::string pf_flash_attn_kv8_raw_split_variant(unsigned q = kRefFaQHeads
 }
 inline std::string pf_flash_merge_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
   return "pf_flash_merge" + fa_suffix(q, kv);
+}
+// The span-fold build (prefill/pf_flash_fold.h, -DFOLD=1) of a flash variant above - the r8, pair, split and merge
+// forms, paged or not: fixed absolute key spans and one fold, so a row's output is the same in every chunk. Its name
+// after every other suffix (kv_paged's too). The walks take `span` after `rows`, the merge `pos, span` after `nsp`.
+inline std::string span_fold(const std::string& variant) { return variant + "_FOLD"; }
+// The split forms scoring by int8 DPAS as the int8-score pair does (kv8.cl KV8_I8S with KV8_SPLIT; span-fold builds
+// only): the short chunk of an int8 prompt pass, in place and over kv8_widen's rows (K kept int8).
+inline std::string pf_flash_attn_kv8_split_i8s_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
+  return "pf_flash_attn_kv8_split_I8S" + fa_suffix(q, kv);
+}
+inline std::string pf_flash_attn_kv8_raw_split_i8s_variant(unsigned q = kRefFaQHeads, unsigned kv = kRefFaKvHeads) {
+  return "pf_flash_attn_kv8_raw_split_I8S" + fa_suffix(q, kv);
 }
 // The a||b projection, mirroring gemv_bf16's {COLS_PER_WG 16, KSPLIT 16}
 // tiling so that at M = 1 it is BIT-IDENTICAL to the binary capture.cc binds.
@@ -304,6 +318,14 @@ inline std::string pf_requant_rot_variant(unsigned layout, bool padded = false) 
 inline std::string pf_gemm_i8_variant(bool silu, bool resid = false) {
   return silu ? "pf_gemm_i8_SILU" : resid ? "pf_gemm_i8_RES" : "pf_gemm_i8";
 }
+// The int8 prompt pass's operands from fp32 (runtime/prefill/fp32_operands.h): a producer's or quantiser's binary
+// `v` in its fp32 form, `v`_F32 - pf_rotq.h's rotation and quantisation of the producer's fp32 value (pf_res_norm_quant,
+// pf_norm_finish_quant, pf_gated_head's and pf_attn's had entries, pf_attn_gate_kv8_had), the SiLU epilogue's fp32 rows
+// (pf_gemm_i8[_M128]_SILU_F32) and the quantiser reading them (pf_quant_had_K<K>_F32). The entries keep their names.
+inline std::string fp32_form(const std::string& v, bool fp32) { return fp32 ? v + "_F32" : v; }
+// pf_res_norm_quant / pf_norm_finish_quant's fp32 form that also writes the bf16 rows x (NORM_X: GDN's a||b reads
+// them) - the input norm before qkv||z.
+inline std::string fp32_x_form(const std::string& v) { return v + "_F32_X"; }
 // pf_gemm_i8's work-group columns (its I8_WIDE tile, 256 x 256): grid (M / 256, N / kPfGemmI8WgN).
 inline constexpr unsigned kPfGemmI8WgN = 256;
 // The same GEMM in 128-row work-groups with every weight column prefetched (pf_gemm_i8_M128[_B16|_RES|_SILU]: I8_WG_M

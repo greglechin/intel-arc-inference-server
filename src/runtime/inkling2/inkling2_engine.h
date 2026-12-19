@@ -34,7 +34,7 @@ class Engine {
   // it runs on the int8 cache.
   Engine(l0::Context& context, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len, bool draft,
          uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false)
-      pre(prefill_rows <= kPrefillRows)
+      pre(prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8);
   // Several requests on one KV page pool (`--max-num-seqs N`, pool_sizes): pool.seqs requests share the full visits'
   // pool.pages pages, each up to pool.cap positions, each with its own rings, convolution histories, Control and
@@ -45,7 +45,7 @@ class Engine {
   // cannot cover them; reset gives the request's pages back. verify_rows steps several requests at once (below).
   Engine(l0::Context& context, const loader::Inkling2Checkpoint& checkpoint, const PoolShape& pool, bool draft,
          uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false)
-      pre(pool.seqs >= 2 && pool.seqs <= kMaxSeqs && prefill_rows <= kPrefillRows)
+      pre(pool.seqs >= 2 && pool.seqs <= kMaxSeqs && prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8);
   uint32_t slots() const { return seqs_.empty() ? 1 : uint32_t(seqs_.size()); }
   void select(uint32_t slot) pre(slot < slots());
@@ -89,7 +89,7 @@ class Engine {
   void draft_rows(std::span<const DraftRun> runs);
   // draft_rows' row table for `runs` written and its list returned (recorded on first use, closed by `close`) - tp
   // submits both cards' lists together (TpEngine::draft_rows).
-  l0::CmdList& draft_rows_list(std::span<const DraftRun> runs, const std::function<void(l0::CmdList&)>& close);
+  l0::CmdList& draft_rows_list(std::span<const DraftRun> runs, std::function_ref<void(l0::CmdList&)> close);
   // The selected request's drafts of its last draft (propose or draft_rows).
   std::span<const uint32_t> draft_ids(uint32_t count) const { return {ctrl_->cur_token + 1, count}; }
   // The batched engine's calls (cli::SlotsEngineT): a request's rows (kMaxRows) and a step's (max_rows: a row step of
@@ -184,14 +184,12 @@ class Engine {
   // whose cost grows with the rows (one fma chain a (head, row) pair). Measured, 4 full visits, int8 cache: the split
   // form 0.95 / 5.4 / 20.5 ms at 16k / 128k / 512k keys for 2 to 8 rows; kol_attn 2 rows 0.76 / 4.5 / 18.2, 3 rows
   // 0.98 / 5.9 / 24.0, 8 rows 2.3 / 15.1 / 61.1. Not bitwise the plain step's attention (q rounded to bf16 for the
-  // DPAS, the spans merged): the f32 judge.
+  // DPAS, the spans merged): the f32 judge. `b70-serve --deterministic` turns them off (set_deep_lists): a request's
+  // rows beside other requests take kol_attn's rows, so alone its verify keeps them too and holds the plain step's bits.
   static constexpr uint32_t kVerifySpans = 32, kDeepVerify = 16384;
-  // A row step's attention on DPAS (the verify form over the row table) splits each run's keys into kRowSpans spans:
-  // at 4,096 positions, 8 / 16 / 32 spans, 20 window visits 4 requests x 4 rows 1.33 / 1.40 / 1.74 ms and one
-  // request's 8 rows 0.74 / 0.65 / 0.78; 4 full visits 0.73 / 0.69 / 0.81 and 0.38 / 0.27 / 0.32 (16,384 positions:
-  // 2.12 / 2.32 / 2.29 and 1.06 / 0.80 / 0.82).
-  static constexpr uint32_t kRowSpans = 16;
-  static bool deep_verify(uint32_t rows, uint32_t pos) { return rows >= 3 && pos >= kDeepVerify; }
+  static void set_deep_lists(bool on) { deep_lists_ = on; }
+  static inline bool deep_lists_ = true;
+  static bool deep_verify(uint32_t rows, uint32_t pos) { return deep_lists_ && rows >= 3 && pos >= kDeepVerify; }
   uint32_t max_len() const { return max_len_; }
   bool drafter() const { return buffers_.weights.draft != nullptr; }
   // The drafter is the DFlash 2 one (loader::Inkling2Checkpoint's `dflash` folder), not the DSpark head.
@@ -241,7 +239,7 @@ class Engine {
   Engine(l0::Context& context, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len, bool draft,
          uint32_t prefill_rows, bool kv8, bool int8_pass, const loader::Inkling2WeightLayout& layout,
          const Tp& tp = {}, const PoolShape& pool = {})
-      pre(prefill_rows <= kPrefillRows)
+      pre(prefill_rows <= kPrefillRowsMax)
       pre(!int8_pass || kv8)
       pre(pool.seqs <= 1 || pool.cap == max_len);
   void loaded();   // after the upload: the int8 pass's rotated linears, then reset()
@@ -280,8 +278,10 @@ class Engine {
   void record_target(l0::CmdList& list, uint32_t rows, bool candidates = false, bool deep = false);
   // `--parallel tp`: the all-reduce of `rows` fp32 hidden rows in one launch (tp.cl tp_mail) - this card's `part` into
   // the other card's landing, then both cards' parts summed in one order (card 0's first) into `sum`; bounded waits. A
-  // 16-row step's crossings use their own landing and counters (TpBuffers' wide ones, laid out for 16 rows).
-  void record_all_reduce(l0::CmdList& list, uint32_t rows, const void* part, void* sum);
+  // 16-row step's crossings use their own landing and counters (TpBuffers' wide ones, laid out for 16 rows). The wire
+  // is fp32 at every row count, so a row's sum is the one-row crossing's whatever the list; `bf16_wire` (the DSpark
+  // drafter's crossings, which only propose) halves the bytes past one row.
+  void record_all_reduce(l0::CmdList& list, uint32_t rows, const void* part, void* sum, bool bf16_wire = false);
   void record_candidate_head(l0::CmdList& list, uint32_t rows);
   StepIo* step_io() const;
   void record_step_inputs(l0::CmdList& list);
@@ -301,11 +301,16 @@ class Engine {
   void record_rows_commit(l0::CmdList& list, uint32_t rows);
   // The batched draft's pass over kDraftSeqsRows rows (record_dflash_draft's walk in the SEQS forms).
   void record_dflash_draft_seqs(l0::CmdList& list);
+  // The 2-bit head's `scales` argument at `rows` rows of x: past 8 rows its rows' sums by the binary's gemm_sm_rowsum
+  // into `table` ([hidden / 64][rows rounded up to 8] fp32, spent before the head's candidates write it), otherwise
+  // `head` (layout 3 reads no scales).
+  const void* head_scales(l0::CmdList& list, uint32_t rows, const kernels::SmallMTuning& t, const void* head,
+                          const void* x, void* table);
   // The last row step's commit, every run's count set (or its request reset): before anything else reads or writes.
   void flush_rows();
   // A row step's checks, pages, row table and pending runs, and its list (recorded once a row count, ended by
   // `close`): verify_rows submits it; TpEngine both cards' together.
-  l0::CmdList& rows_step(std::span<const RowRun> runs, const std::function<void(l0::CmdList&)>& close);
+  l0::CmdList& rows_step(std::span<const RowRun> runs, std::function_ref<void(l0::CmdList&)> close);
   // The selected request's rows of the last row step dropped: a commit of none (reset, load_state); every request's
   // (drop_all_runs: after a failed tp crossing, nothing of the step is committed).
   void drop_row_run();
@@ -360,6 +365,15 @@ class Engine {
     View view;
     const PromptMedia* media = nullptr;   // the request's images, or null
   };
+  // ink_mix / ink_ctrl (runtime/prefill/fp32_operands.h): a glue stream's bf16 rows (activ 0..2) whose int8 rows and
+  // scales the glue wrote itself from the fp32 value (its `_Q` build); the linears reading that stream take them, no
+  // quantiser.
+  struct GlueRows {
+    const void* input = nullptr;
+    const void* xq = nullptr;
+    const void* xs = nullptr;
+    uint32_t per = 1;   // scales a row: 1, or a 64-k group's (the experts' rows, `_Q64`)
+  };
   struct PrefillWalk {
     PrefillChunk chunk;
     const uint32_t* ids;
@@ -372,6 +386,7 @@ class Engine {
     void *current = nullptr, *next = nullptr, *midpoint = nullptr, *prev_midpoint = nullptr;
     uint32_t finished = 0;
     const void* quantized = nullptr;
+    std::array<GlueRows, 3> glue_q{};
     bool done = false;
   };
   // tp: an all-reduce (`part` set) or, on a chunk whose glue rows the cards split (tp_split_rows), the gather of the
@@ -384,15 +399,20 @@ class Engine {
     // the rows from half - 3 (its first rows' convolutions read the three before). 0: every row on both.
     uint32_t half = 0;
     int32_t mlp_visit = -1;   // the experts' all-reduce of this walk visit
-    std::array<std::pair<const void*, size_t>, 4> gather{};   // (this card's rows, bytes)
+    // (this card's rows, bytes): the glue's bf16 streams (and their int8 rows and scales under the `_Q` glue), the
+    // route rows
+    std::array<std::pair<const void*, size_t>, 10> gather{};
     uint32_t ranges = 0;
   };
   // tp: the first row of a prompt chunk's glue that card 1 runs (card 0 the rows before it), 0 when the chunk is
   // too short to split: whole 8-row groups (ink_prefill_controller's), at least 64 rows.
   static uint32_t tp_split_rows(uint32_t rows) { return rows >= 64 ? rows / 2 / 8 * 8 : 0; }
   // The rows of `run`'s images over the chunk's embedding rows at `x` (fp32 [rows][hidden]): each block of image
-  // tokens staged as fp32 in host memory (media_stage_) and copied on `list`, after the embedding's launch.
+  // tokens staged as fp32 in media_stage_, after the rows the pass staged before it, and copied on `list` after the
+  // embedding's launch.
   void inject_media(l0::CmdList& list, void* x, const PassRun& run);
+  // A prompt pass starts: media_stage_ holds `rows` image rows (media_rows of its runs), staged from its start.
+  void begin_media_stage(uint64_t rows);
   PrefillWalk prefill_walk(const PrefillChunk& chunk, const uint32_t* ids, bool head, PrefillBuffers& s);
   // The walk up to its next all-reduce (returned; the next part starts after its sum is in place) or to its end.
   std::optional<Crossing> record_prefill_part(l0::CmdList& list, PrefillWalk& walk);
@@ -412,7 +432,7 @@ class Engine {
   void copy_logits(uint32_t row, std::span<float> out);
   std::unique_ptr<TopLogits> top_;   // read_top_logits' kernels (made at the first call)
   void report_profile(const std::string& what, double wall);
-  void profile_list(const std::string& what, const std::function<void(l0::CmdList&)>& record);
+  void profile_list(const std::string& what, std::function_ref<void(l0::CmdList&)> record);
   void linear(l0::CmdList& list, const std::string& name, uint32_t rows, const void* input, void* output);
   const void* weight(const std::string& name) const;
   // One contiguous range of a buffer in a snapshot's host order; `zero`: positions before 0 (state only).
@@ -467,8 +487,10 @@ class Engine {
   uint32_t written_ = UINT32_MAX;
   BlockHook block_hook_;
   std::shared_ptr<const PromptMedia> media_;   // the selected request's images (set_media), or null
-  // the prompt pass's staged image rows, alive until its lists are waited for: dropped at the start and end of a pass
-  std::vector<std::unique_ptr<l0::Mem>> media_stage_;
+  // The prompt pass's image rows, fp32 back to back in host memory: a pass records all its chunks before it waits, so
+  // each chunk's rows stay until the pass ends. One allocation, grown to the largest pass's image rows and kept.
+  std::unique_ptr<l0::Mem> media_stage_;
+  uint64_t media_staged_ = 0;   // the rows the pass has staged
   // inside a mid-prompt hook save_kv appends its copies here (the copy engine) and returns; they run beside
   // the next chunks (the positions they read are final) and are joined before prefill() returns.
   bool overlap_kv_ = false;
@@ -503,6 +525,9 @@ class Engine {
   // null.
   std::array<const void*, model::Inkling2Desc::layers> s4_experts_{};
   const void* quantized_ = nullptr;
+  // ink_mix / ink_ctrl: the streams whose int8 rows the glue wrote (GlueRows); cleared with quantized_ and wherever
+  // int8_rows is rewritten.
+  std::array<GlueRows, 3> glue_q_{};
   PrefillBuffers* pf_ = nullptr;   // the scratch of the walk being recorded
   // `--parallel tp`: the other card's landing (its TpBuffers::tp_landing, written by this card's tp_mail) and the
   // waits' bound in flag loads; TpEngine sets both before any list is recorded.

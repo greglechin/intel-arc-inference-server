@@ -326,6 +326,35 @@ void test_disconnect() {
               "threaded cancel ends after %u ids\n", e_fin.completion_tokens);
 }
 
+// cancel_all (the server stopping): every request - decoding, prefilling a long prompt in chunks, or queued - ends
+// Cancelled at the next tick, the prefilling one after the chunk it was given.
+void test_cancel_all() {
+  MockBatchEngine eng(2);
+  configure(eng);
+  Scheduler s(eng, opts(/*chunk=*/8));
+  Out a, b, c;
+  auto ja = s.submit(make({P(31, 5), 500, {}}, a, eng));
+  CHECK(ja);
+  while (a.ids.size() < 3) s.tick();
+  auto jb = s.submit(make({P(32, 600), 30, {}}, b, eng));   // a chunk of 8 ids a tick beside A's row
+  auto jc = s.submit(make({P(33, 5), 30, {}}, c, eng));     // no free slot: queued
+  CHECK(jb && jc);
+  for (int i = 0; i < 3; ++i) s.tick();
+  CHECK(b.ids.empty());
+  CHECK_EQ(s.waiting(), size_t(1));
+  const size_t a_ids = a.ids.size();
+  s.cancel_all();
+  s.tick();
+  for (const Out* o : {&a, &b, &c}) {
+    CHECK_EQ(o->done_calls, 1);
+    CHECK_EQ(o->fin.reason, Finish::Cancelled);
+  }
+  CHECK_EQ(a.ids.size(), a_ids);   // no step after the cancel
+  CHECK(b.ids.empty());
+  CHECK(s.waiting() == 0 && s.active() == 0);
+  std::printf("cancel_all: a decoding, a prefilling and a queued request all end Cancelled at the next tick\n");
+}
+
 // the bounded queue, and the prefix plan taken at the slot grant.
 void test_queue_and_plan_at_grant() {
   {
@@ -385,6 +414,32 @@ void test_queue_and_plan_at_grant() {
     std::printf("queue full refused at slots + depth; plan at grant: B cached %u (Continue), "
                 "D cached %u (Restore)\n", ob.fin.cached_tokens, od.fin.cached_tokens);
   }
+}
+
+// recompute_answers: B continues A's conversation (A's prompt and output, then a new turn) on A's slot. The slot's
+// session ends in A's answer, which decode wrote, so it is not continued: B restores A's prompt-end snapshot and the
+// prompt pass computes A's answer again.
+void test_recompute_answers() {
+  const Spec a{P(38, 9), 6, {}};
+  const Out a_alone = alone(a);
+  Spec b{a.prompt, 10, {}};
+  b.prompt.insert(b.prompt.end(), a_alone.ids.begin(), a_alone.ids.end());
+  for (uint32_t i = 0; i < 5; ++i) b.prompt.push_back(7200 + i);
+  MockBatchEngine eng(1);
+  MallocAlloc alloc;
+  server::PrefixSlots cache(eng, 1 << 20, alloc, nullptr, /*recompute_answers=*/true);
+  Scheduler s(eng, opts(), &cache);
+  Out oa, ob;
+  CHECK(s.submit(make(a, oa, eng)) != nullptr);
+  drain(s);
+  CHECK(s.submit(make(b, ob, eng)) != nullptr);
+  drain(s);
+  same_as_alone("recompute answers, A", a, oa);
+  same_as_alone("recompute answers, B", b, ob);
+  CHECK_EQ(cache.last_kind(0), server::PrefixCache::Plan::Restore);
+  CHECK_EQ(ob.fin.cached_tokens, uint32_t(a.prompt.size()));
+  std::printf("recompute answers: B over A's answer restores A's prompt end (%u cached, not %zu)\n",
+              ob.fin.cached_tokens, a.prompt.size() + a_alone.ids.size());
 }
 
 // batched admission holds a burst, then prefills it in one call. The same with the slots' lengths
@@ -1804,6 +1859,49 @@ void test_pass_burst_hold() {
               "running requests, granted at once\n");
 }
 
+// A pass engine that copies the state at a point inside a chunk (Chunk::snap): a prompt cut at its grid point (192
+// of 200 ids) goes on to its end in the same call, the grid point's snapshot taken from the call's copy - one prefill
+// call where the engine without it takes two (the tail its own call). A follow-up that keeps 195 of the ids restores
+// at 192 either way and is served as alone.
+void test_pass_snap() {
+  for (const bool snaps : {false, true}) {
+    MockBatchEngine eng(4, 8192);
+    configure(eng);
+    eng.pass = 2048;
+    eng.grid = 64;
+    eng.snaps = snaps;
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, 1 << 20, alloc);
+    Scheduler s(eng, opts(), &cache);
+    const std::vector<uint32_t> pa = P(221, 200);
+    std::vector<uint32_t> pb(pa.begin(), pa.begin() + 195);
+    for (uint32_t i = 0; i < 40; ++i) pb.push_back(7000 + i);
+    Out a, b;
+    CHECK(s.submit(make({pa, 8, {}}, a, eng)) != nullptr);
+    drain(s);
+    size_t calls = 0;
+    bool snapped = false, saved = false;
+    for (const std::string& e : eng.events) {
+      if (e.rfind("prefill ", 0) == 0) ++calls;
+      snapped = snapped || e.find("@192") != std::string::npos;
+      saved = saved || (e.rfind("save_state ", 0) == 0 && e.ends_with(" @192"));
+    }
+    CHECK_EQ(calls, size_t(snaps ? 1 : 2));
+    CHECK(snapped);
+    CHECK(saved);
+    eng.events.clear();
+    CHECK(s.submit(make({pb, 8, {}}, b, eng)) != nullptr);
+    drain(s);
+    bool restored = false;
+    for (const std::string& e : eng.events) restored = restored || (e.rfind("load_state ", 0) == 0 && e.ends_with(" @192"));
+    CHECK(restored);
+    same_as_alone("pass snap, A", {pa, 8, {}}, a, 8192);
+    same_as_alone("pass snap, B", {pb, 8, {}}, b, 8192);
+  }
+  std::printf("pass snapshot point: the grid tail in the call before it (one call, two without), the point restored "
+              "by a follow-up, both served as alone\n");
+}
+
 void test_pass_packing() {
   // one prefilling request: the same chunks as the engine without a pass
   for (const uint32_t pass : {0u, 2048u}) {
@@ -2002,10 +2100,12 @@ void test_replica_pass() {
 }
 
 int main() {
+  test_recompute_answers();
   test_batch_independence();
   test_per_row_stops();
   test_ends_after_every_truncate();
   test_disconnect();
+  test_cancel_all();
   test_queue_and_plan_at_grant();
   test_batched_admission();
   test_fairness();
@@ -2041,6 +2141,7 @@ int main() {
   test_replica_stepping_cards();
   test_pass_packing();
   test_pass_burst_hold();
+  test_pass_snap();
   test_replica_busy_card(true);
   test_replica_pass();
   std::printf("scheduler_test: all cases passed\n");

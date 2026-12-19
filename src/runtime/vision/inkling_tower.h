@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "kernels/vision/vision_kernels.h"
 #include "l0/context.h"
 
 // Inkling 2 Mini's vision tower on one card: the 23-block ViT (width 1024, 16 heads of 64, layer-scaled, LayerNorm
@@ -14,10 +15,12 @@
 // vision::preprocess_inkling (src/vision/inkling_image.h), which also says how many tokens an image becomes.
 namespace runtime::vision {
 
-// config.json's vision_config, held to what the kernels are built for.
+// config.json's vision_config, held to what the kernels are built for (heads and merge: kernels::vision's). text_hidden
+// (the projector's output, the text model's width) is not built in: transformers' default is 4,608 (Inkling-2-Small's),
+// and Inkling 2 Mini's config gives 2,304.
 struct InklingDesc {
-  uint32_t depth = 23, hidden = 1024, heads = 16, head_dim = 64, mlp = 4096, patch = 20, merge = 2, in_channels = 3,
-           proj_hidden = 4096, text_hidden = 2304, pos_side = 32;
+  uint32_t depth = 23, hidden = 1024, heads = kernels::vision::kHeads, head_dim = 64, mlp = 4096, patch = 20,
+           merge = kernels::vision::kMerge, in_channels = 3, proj_hidden = 4096, text_hidden = 4608, pos_side = 32;
   float rope_theta = 10000.f, eps = 1e-5f;
   uint32_t patch_dim() const { return in_channels * patch * patch; }   // 1,200
   uint32_t tile() const { return patch * merge; }                      // 40: the pixels along an image token
@@ -50,7 +53,7 @@ class InklingTower {
   // Blocks until the device is done. The tower's work goes on its own immediate lists (the compute list, which the
   // host waits for before each copy on its synchronous copy list) over its own allocations, so other lists may run on
   // the card meanwhile: b70-serve encodes on the request's thread beside other requests' decode, one encode at a time
-  // (cli::InklingVisionSide's mutex). Throws when grid_t is not 1, a grid side is 0, or the image has more than
+  // (server::VisionIface's tower lock). Throws when grid_t is not 1, a grid side is 0, or the image has more than
   // max_patches / merge^2 tokens.
   void encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, uint16_t* out);
   uint32_t max_patches() const { return max_patches_; }

@@ -4,27 +4,30 @@
 #include <memory>
 #include <string>
 
+#include "kernels/vision/vision_kernels.h"
 #include "l0/context.h"
 
 // The Qwen family's vision tower on one card: the 27-block ViT and its patch merger (model.visual.*), the image
 // features the prompt's <|image_pad|> positions are filled with. Qwen3.8-27B, Qwen3.8-Flash-Next
 // and Qwen4-35B-A3B ship the same tower; only the merger's output width differs (their text hidden size: 5120,
 // 2560, 2048). Layouts and rounding: docs/12-kernels.md ("Vision
-// tower kernels") and docs/13-loader.md ("The vision tower's weights"); the reference is transformers'
-// Qwen4MoeVisionModel (tools/oracle/qwen4_vision_ref.py).
+// tower kernels") and docs/13-loader.md ("The vision tower's weights"); the reference is the transformers class each
+// checkpoint builds (Qwen3_5VisionModel, Qwen4ExpVisionModel, Qwen4MoeVisionModel: tools/oracle/qwen4_vision_ref.py).
 namespace runtime::vision {
 
-// config.json's vision_config, held to what the kernels are built for (out_hidden: the model's own).
+// config.json's vision_config, held to what the kernels are built for (out_hidden: the model's own; heads and merge:
+// kernels::vision's).
 struct VisionDesc {
-  uint32_t depth = 27, hidden = 1152, heads = 16, head_dim = 72, mlp = 4304, patch = 16, temporal = 2, merge = 2,
-           in_channels = 3, out_hidden = 2048, pos_side = 48;
+  uint32_t depth = 27, hidden = 1152, heads = kernels::vision::kHeads, head_dim = 72, mlp = 4304, patch = 16,
+           temporal = 2, merge = kernels::vision::kMerge, in_channels = 3, out_hidden = 2048, pos_side = 48;
   float rope_theta = 10000.f, eps = 1e-6f;
   uint32_t patch_dim() const { return in_channels * temporal * patch * patch; }
   bool operator==(const VisionDesc&) const = default;
 };
 
 // `snapshot_dir`'s vision_config; throws naming the field (and the value it holds) that is not the one the
-// kernels are built for, or when the config has no vision_config.
+// kernels are built for, or when the config has no vision_config. Its text_config.rope_parameters (or the top level's)
+// mrope_section and mrope_interleaved, when given, must be the M-RoPE builds' (kernels::vision::kMropeSection).
 VisionDesc vision_desc(const std::string& snapshot_dir);
 // vision_config is present and the checkpoint's index (or its one file) holds model.visual.* tensors.
 bool has_vision(const std::string& snapshot_dir);
@@ -46,7 +49,7 @@ class VisionTower {
   // [t*h*w / merge^2][out_hidden] (host memory). Blocks until the device is done. The tower's work goes on its own
   // immediate lists (the compute list, which the host waits for before each copy on its synchronous copy list) over
   // its own allocations, so other lists may run on the card meanwhile: b70-serve encodes on the request's thread
-  // beside other requests' decode, one encode at a time (cli::VisionSide's mutex). Throws when h or w is not a
+  // beside other requests' decode, one encode at a time (server::VisionIface's tower lock). Throws when h or w is not a
   // multiple of merge, a grid side is 0, or t*h*w > max_patches. Each of the t frames is attended on its own.
   void encode(const uint16_t* patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, uint16_t* out);
   uint32_t max_patches() const { return max_patches_; }

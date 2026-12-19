@@ -46,13 +46,26 @@ enum class Q4Form { Int4, Bf16 };
 const char* q4_form_name(Q4Form f);
 // A descriptor's forms: (a) the GDN projections (in_proj_qkv / in_proj_z / out_proj), (b) the QSA projections
 // (q / k / v / o_proj), (c) the shared experts - a dense model's MLP (gate / up / down_proj) is this group: the
-// layer's always-on MLP -, (d) the MTP head's routed experts. The main model's routed experts are always int4 g64.
+// layer's always-on MLP -, (d) the MTP head's routed experts. The main model's routed experts are int4 g64, or a
+// layer at a time int3 g64 (routed_bits).
 //   the model (ours)      {Int4, Int4, Int4, per-expert .weight}
 //   bf16 projections      {Bf16 and / or Bf16, Int4, -} - each group on its own (Qwen3.8-Flash-Next's shapes only);
 //                         loader::q4_forms refuses a bf16 shared group
 //   the MTP head's layer  {Bf16, Bf16, Bf16, -}     - loader::q4_mtp_desc
 struct Q4Forms {
   Q4Form gdn = Q4Form::Int4, qsa = Q4Form::Int4, shared = Q4Form::Int4, mtp_experts = Q4Form::Int4;
+  // The main model's routed experts a layer, from each layer's qweight shape (loader::q4_forms): 4 - int4 g64 - or 3 -
+  // int3 g64, GPTQ, each matrix's input rotated by a block-diagonal orthonormal Hadamard-128 (the export's
+  // quantization_config.expert_rotation; the card rotates the inputs, loader/qwen4exp_layout.h's int3 tiles). Empty:
+  // every layer int4. An int3 export still being quantised holds both (the layers done int3, the rest int4). The MTP
+  // head's experts are int4 always.
+  std::vector<uint8_t> routed_bits;
+  bool int3(uint32_t layer) const { return layer < routed_bits.size() && routed_bits[layer] == 3; }
+  bool any_int3() const {
+    for (uint8_t b : routed_bits)
+      if (b == 3) return true;
+    return false;
+  }
 };
 // The GDN and QSA projections' forms as one name: q4_form_name when both groups agree ("int4", the export's), else
 // "gdn <form>, qsa <form>" - what the weights cache's layout text, the disk prefix cache's namespace and the load line
@@ -160,6 +173,10 @@ struct Qwen4ExpDesc {
   // Hadamard (q4_qsa.cl QSA_I4H, a 72 B key slot); true = bf16 queries and keys (the source's form without QSA_I4H,
   // a 256 B key slot). One card only (validate refuses two devices).
   bool idx_bf16 = false;
+  // Not the checkpoint's either: a vision tower is loaded (`--vision`), so the target's attention and indexer preps
+  // bind their M-RoPE twins (kernels::qwen4exp::shapes_of gives the set's kMropeSets form) and every prompt chunk
+  // stages its rotary positions; false binds the plain binaries at index positions.
+  bool mrope = false;
   // int4 split-K (gemv.cl S, layout 0), PROVISIONAL until sweep - copied from Qwen3.8's measured map
   // at the nearest shapes (q||k||v S2); out_proj / o_proj S8 (a tp card's half at S4 launches 640 sub-groups
   // instead of 320, and a tp slice stays one card's). qkv||z is S 1, fixed: gdn_step and prep_gated_head read S 1

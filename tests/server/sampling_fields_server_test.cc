@@ -80,7 +80,8 @@ struct RowEngine : MockEngine {
     std::fill(row.begin(), row.end(), -1000.0f);
     row[target(at)] = 10.0f;
     if (rival != 0) row[rival] = rival_logit;
-    return server::draw(server::filter_probs(row.data(), uint32_t(row.size()), s, tail), rng);
+    return server::draw(server::filter_probs(row.data(), uint32_t(row.size()), s, tail),
+                        server::Noise{rng(), uint32_t(at)});
   }
   void note(const server::Sampling& s) {
     samplings.push_back(s);
@@ -164,7 +165,8 @@ void case_bias_and_penalties() {
   CHECK(out_ids(post(s, body(prompt, {{"min_p", 0.9}}))) == scripted);
   for (const server::Sampling& sampling : engine.samplings) CHECK(sampling.greedy);
   // a sampled one: min_p 0.9 keeps only ids within 0.9 of alpha's probability - xray at -0.5 is out - whatever the draw
-  const json sampled = {{"temperature", 1.0}, {"top_k", 0}, {"top_p", 1.0}};
+  // (presence_penalty 0: a sampled request that names none takes the loop default, server::with_loop_default)
+  const json sampled = {{"temperature", 1.0}, {"top_k", 0}, {"top_p", 1.0}, {"presence_penalty", 0}};
   json with_min_p = sampled;
   with_min_p["min_p"] = 0.9;
   for (int i = 0; i < 6; ++i) CHECK(out_ids(post(s, body(prompt, with_min_p))) == scripted);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <format>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -153,13 +154,16 @@ struct Body {
   std::string id, object;
   uint64_t created;
   std::string model;
+  std::optional<std::string> system_fingerprint{};
   std::vector<Choice> choices{};
   std::optional<UsageOut> usage{};
   std::optional<std::vector<uint32_t>> prompt_token_ids{};
 };
 
 Body base(const Request& r, const std::string& id, uint64_t created, const char* object) {
-  return {.id = id, .object = object, .created = created, .model = r.model};
+  Body body{.id = id, .object = object, .created = created, .model = r.model};
+  if (!r.system_fingerprint.empty()) body.system_fingerprint = r.system_fingerprint;
+  return body;
 }
 
 UsageOut usage_out(const Request& r, Usage u) {
@@ -321,6 +325,50 @@ Sampling generation_sampling(const json& g) {
   return s;
 }
 
+Sampling override_generation(Sampling s, const json& o) {
+  if (!o.is_object()) throw std::invalid_argument("--override-generation-config is not a JSON object");
+  const auto number = [&](const std::string& key, double lo, double hi, bool open_lo) {
+    const json& v = o.at(key);
+    const bool ok = v.is_number() && std::isfinite(v.get<double>()) &&
+                    (open_lo ? v.get<double>() > lo : v.get<double>() >= lo) && v.get<double>() <= hi;
+    if (!ok)
+      throw std::invalid_argument("--override-generation-config " + key + " is not a number in " + (open_lo ? "(" : "[") +
+                                  std::format("{:g}, {:g}]", lo, hi));
+    return static_cast<float>(v.get<double>());
+  };
+  for (const auto& [key, value] : o.items()) {
+    if (key == "temperature") {
+      s.temperature = number(key, 0.0, 1e6, false);
+      s.greedy = s.temperature == 0.0f;
+    } else if (key == "top_p") {
+      s.top_p = number(key, 0.0, 1.0, true);
+    } else if (key == "top_k") {
+      if (!is_uint(value)) throw std::invalid_argument("--override-generation-config top_k is not a non-negative integer");
+      s.top_k = value.get<uint32_t>();
+    } else if (key == "min_p") {
+      s.min_p = number(key, 0.0, 1.0, false);
+    } else if (key == "repetition_penalty") {
+      s.repetition_penalty = number(key, 0.0, FLT_MAX, true);
+    } else if (key == "presence_penalty" || key == "frequency_penalty") {
+      (key == "presence_penalty" ? s.presence_penalty : s.frequency_penalty) = number(key, -2.0, 2.0, false);
+    } else {
+      throw std::invalid_argument("--override-generation-config " + key + ": not a sampling field (temperature, top_p, "
+                                  "top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty)");
+    }
+  }
+  return s;
+}
+
+Sampling with_loop_default(const Request& r, float loop_presence, bool override_presence) {
+  Sampling s = r.sampling;
+  if (!r.names_presence) {
+    if (!override_presence && !s.greedy) s.presence_penalty = loop_presence;
+    s.presence_exempt = s.presence_penalty != 0.0f;
+  }
+  if (!r.names_frequency) s.frequency_exempt = s.frequency_penalty != 0.0f;
+  return s;
+}
+
 std::vector<uint32_t> generation_eos_ids(const json& g) {
   if (!g.is_object() || !g.contains("eos_token_id"))
     throw std::invalid_argument("generation_config.json has no eos_token_id");
@@ -341,24 +389,6 @@ std::vector<uint32_t> generation_eos_ids(const json& g) {
   }
   if (ids.empty()) throw std::invalid_argument("generation_config.json eos_token_id is empty");
   return ids;
-}
-
-std::vector<std::string> generation_stop_strings(const json& g) {
-  std::vector<std::string> out;
-  if (!g.is_object() || !g.contains("stop_strings") || g.at("stop_strings").is_null()) return out;
-  const json& v = g.at("stop_strings");
-  if (v.is_string()) {
-    out.push_back(v.get<std::string>());
-    return out;
-  }
-  if (!v.is_array())
-    throw std::invalid_argument("generation_config.json stop_strings is neither a string nor a list of strings");
-  for (const json& s : v) {
-    if (!s.is_string())
-      throw std::invalid_argument("generation_config.json stop_strings holds a non-string entry: " + s.dump());
-    out.push_back(s.get<std::string>());
-  }
-  return out;
 }
 
 Request parse_request(const std::string& body, bool chat, const Sampling& defaults) {
@@ -402,6 +432,22 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
       out.template_kwargs = request.at("chat_template_kwargs");
     }
     out.reasoning_effort = std::move(fields.reasoning_effort);
+    // The `thinking` object other OpenAI-shaped APIs take ({"type": "enabled" | "disabled"}, Anthropic's
+    // "budget_tokens" with it): an agent harness configured for one of them sends it to us as well. Its switch where
+    // chat_template_kwargs.enable_thinking does not say, its budget where none of the budget fields below does.
+    std::optional<int64_t> thinking_budget;
+    if (const auto t = request.find("thinking"); t != request.end() && t->is_object()) {
+      const auto type = t->find("type");
+      const bool given = fields.chat_template_kwargs && fields.chat_template_kwargs->enable_thinking;
+      if (type != t->end() && type->is_string() && !given) {
+        if (*type == "disabled") out.enable_thinking = false;
+        if (*type == "enabled") out.enable_thinking = true;
+      }
+      if (const auto b = t->find("budget_tokens"); b != t->end() && !b->is_null()) {
+        if (!b->is_number_integer() || b->get<int64_t>() < 0) invalid("thinking.budget_tokens must be an integer, 0 or more");
+        thinking_budget = b->get<int64_t>();
+      }
+    }
     // The first of the names clients use that the body carries (null is absent; -1 leaves it to the server's flag).
     for (const char* key : {"reasoning_budget_tokens", "thinking_budget_tokens", "thinking_token_budget"}) {
       if (!request.contains(key) || request.at(key).is_null()) continue;
@@ -410,6 +456,7 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
       if (v.get<int64_t>() >= 0) out.reasoning_budget = v.get<int64_t>();
       break;
     }
+    if (!out.reasoning_budget && thinking_budget) out.reasoning_budget = thinking_budget;
   } else {
     if (!request.contains("prompt")) invalid("missing prompt");
     if (!request.at("prompt").is_string()) invalid("prompt must be a string");
@@ -432,6 +479,8 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
   out.sampling.top_k = tail.top_k.value_or(out.sampling.top_k);
   if (tail.top_p) out.sampling.top_p = static_cast<float>(*tail.top_p);
   if (tail.repetition_penalty) out.sampling.repetition_penalty = static_cast<float>(*tail.repetition_penalty);
+  out.names_presence = tail.presence_penalty.has_value();
+  out.names_frequency = tail.frequency_penalty.has_value();
   if (tail.presence_penalty) out.sampling.presence_penalty = static_cast<float>(*tail.presence_penalty);
   if (tail.frequency_penalty) out.sampling.frequency_penalty = static_cast<float>(*tail.frequency_penalty);
   if (tail.min_p) out.sampling.min_p = static_cast<float>(*tail.min_p);

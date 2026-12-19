@@ -45,7 +45,7 @@ config parser and `LinearSrc::classify`, all described below.
 | `load_kolibri1` | Kolibri-1 | `kolibri1_*` |
 | `load_qwen4exp` | Qwen3.8-Flash-Next and Qwen4-35B-A3B (see the section near the end) | `qwen4exp_*` |
 | `load_drafter` | the DFlash 2 and DSpine draft models: the bf16 original, quantised to int8 at load, or our packed int4 export, loaded as shipped | `dflash_*`, `nvfp4.h` |
-| `Lfm3Checkpoint`, `Lfm3W8a8` | d1-Omni-2B: its text model's bf16 tensors, and our W8A8 export (`d1-w8a8.safetensors`, its format, version, checkpoint revision and layer types checked) | `lfm3_loader.*` |
+| `Lfm3Checkpoint`, `Lfm3W8a8` | d1-Omni-2B and d1-2B: the text model's bf16 tensors, and our W8A8 export of each (`d1-w8a8.safetensors`, its format, version, layer types and source checkpoint - repo and revision - checked, so one model's export is refused for the other) | `lfm3_loader.*` |
 
 ### Three forms of Qwen3.8's output head
 
@@ -735,7 +735,7 @@ checkpoint's 128 bf16 shards for it are skipped by design. The engine reads `<sn
 by `tools/quantize/qwen4exp/ple_int8.py`: per n-gram head, an int8 row table with per-row scales, plus three I64
 constants. [17-running-models.md](17-running-models.md) has the command. A checkpoint without the file is refused with
 the converter's command line, and the I64 tensors are held to the hash formula in `qwen4exp_ple_hash.h`.
-`load_q4_ple` refuses a table larger than MemAvailable minus 16 GiB. It then pins the table as 16 + 16 ranges of host
+`q4_ple_alloc` refuses a table larger than MemAvailable minus 16 GiB. It then pins the table as 16 + 16 ranges of host
 USM (memory the card can read directly over PCIe), one per head and about 3.2 GB each, never as one 51.8 GB
 allocation. Before copying the data it writes and reads back a tag on every 2 MiB page of every range, to catch two
 ranges that alias the same memory. It then copies the rows, compares sampled rows, and uploads the device pointer

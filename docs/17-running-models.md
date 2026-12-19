@@ -16,7 +16,7 @@ Every `b70-serve` flag is listed below, `b70-decode`'s in [18-development.md](18
   are measured on the golden code, prose and tool-call prompts, 256 generated tokens each, and given as
   `code / prose / tool calls`
 - With several requests at once, the figure is their total.
-- Context lengths are what the memory planner gives per card with the MTP head loaded, at the default 1.5 GB reserve
+- Context lengths are what the memory planner gives per card with the MTP head loaded, at the default 1 GB reserve
   on the 32.53 GB card.
 
 The headline numbers are the same as in the [README](../README.md#performance).
@@ -28,9 +28,9 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | flag | default | what it does |
 |---|---|---|
 | `<snapshot-or-repo>` | required | a Hugging Face repo id in the local cache, or a snapshot directory; never downloads |
-| `--max-num-seqs N` | `1` | how many requests run at once. They share the card's KV cache, and any one may use all of it; two cards run a model copy each, with its own cache. Up to 4 per card. `--parallel tp`: up to 8 (4 with `--spec dflash`) on one model copy and one KV cache split over both cards. Qwen3.8-Flash-Next: 2 to 4, on `tp`. Qwen4-35B-A3B: up to 4 on one card, 8 on two cards (`tp` or `replica`), 16 on four (`replica-tp`). Inkling 2 Mini: up to 4 a card; `tp` 8 (4 with its DFlash 2 drafter); with that drafter or none |
+| `--max-num-seqs N` | `1` | how many requests run at once. They share the card's KV cache, and any one may use all of it; two cards run a model copy each, with its own cache. Up to 4 per card. `--parallel tp`: up to 8 (4 with `--spec dflash`) on one model copy and one KV cache split over both cards. Qwen3.8-Flash-Next: 2 to 4, on `tp`. Qwen4-35B-A3B: up to 4 on one card, 8 on two cards (`tp` or `replica`), 16 on four (`replica-tp`). Inkling 2 Mini: up to 4 a card; `tp` 8 (4 with its DFlash 2 drafter); `replica-tp` 3 to 16; with that drafter or none |
 | `--max-len auto\|L` | `auto` | context length (the most one request may use with `--max-num-seqs`). `auto`: the largest that fits, up to the model's trained context |
-| `--parallel auto\|1\|tp\|replica\|replica-tp` | `auto` | `tp`: every layer split over both cards (one request; needs peer-to-peer between them). `replica`: a model copy per card. `replica-tp` (four cards): two pairs of cards behind one server, each pair `tp`. `1`: one card. `auto`: Qwen3.8 on two cards runs `tp` at one request and `replica` above one; Qwen3.8-Flash-Next and Qwen4-35B-A3B on two cards run `tp` (on four cards `replica-tp` above one request); otherwise a model that fits one card with the asked context runs on one, else `tp` |
+| `--parallel auto\|1\|tp\|replica\|replica-tp` | `auto` | `tp`: every layer split over both cards (one request; needs peer-to-peer between them). `replica`: a model copy per card. `replica-tp` (four cards): two pairs of cards behind one server, each pair `tp`. `1`: one card. `auto`: Qwen3.8 on two cards runs `tp` at one request and `replica` above one; Qwen3.8-Flash-Next and Qwen4-35B-A3B on two cards run `tp` (on four cards `replica-tp` above one request); Qwen3.8-Flash-Next runs on two cards only (`tp`, or `replica-tp` on four): one card, `1` and `replica` are refused at start; otherwise a model that fits one card with the asked context runs on one, else `tp` |
 | `--spec auto\|off\|mtp\|dflash` | `auto` | speculative decoding: a proposer guesses tokens, the model checks them all in one pass; the output never changes. `auto` is the model's MTP head (no extra memory); for Qwen3.8-27B and Inkling 2 Mini it is their DFlash 2 drafter when it is downloaded (taken from the Hugging Face cache; Qwen3.8-27B keeps MTP above 4 requests a card), for Qwen3.8-Flash-Next its DFlash 2 drafter on `--parallel tp`, for Qwen4-35B-A3B its DFlash 2 drafter in every mode, also with several requests (up to 4 a card, 8 on two cards) - the startup line says which. `dflash` (with `--draft-model`) names the draft model: faster, but its weights take ~1.2 GB of the context's memory; it also copies repeats of earlier text |
 | `--spec-max K` | the most | the proposer's cap on guesses per step: 1 to 3 with `mtp`; with `dflash` up to the drafter's block less one (7 for DFlash 2, 15 for a block of 16) |
 | `--draft-model PATH` | none; required with `--spec dflash` for Qwen3.8 (`--spec auto` finds it) | the draft model: `urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound` (our packed int4 drafter, 1.21 GB of the context's memory), or `urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound` ([DSpine](#the-dspine-draft-model), up to 15 drafts a step). Qwen3.8-Flash-Next and Qwen4-35B-A3B take their drafter from the Hugging Face cache when it is not named: `urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound`, `urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound` (our int4 exports), else the bf16 release each was made from (int8 at load) |
@@ -41,25 +41,38 @@ The headline numbers are the same as in the [README](../README.md#performance).
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers (llama.cpp's flag). `-1`: no cap, `0`: no reasoning at all. A request's own `reasoning_budget_tokens` (llama.cpp), `thinking_budget_tokens` (its alias) or `thinking_token_budget` (vLLM) wins; `-1` there means the flag's value |
+| `--override-generation-config JSON` | none | vLLM's flag: sampling defaults over the model's `generation_config.json`, e.g. `'{"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}'`; also `min_p`, `repetition_penalty`, `frequency_penalty`, each checked as a request's field. A temperature above 0 samples, `0` is greedy. A request's own fields win. Any penalty, or a `top_k` above 64, reads each token's whole vocabulary row back (slower decode, below). Its `presence_penalty` replaces the built-in loop default (below; `0` turns it off) |
 | `--host H`, `--port P` | `0.0.0.0`, `8000` | where it listens |
-| `--alias NAMES` | none | more names for the model beside its folder's (the served name), a comma list: `GET /v1/models` lists them after it and `GET /v1/models/NAME` answers, so a client set to `agent` finds the model and its `max_model_len`. A request may name any model; its response echoes the name |
+| `--served-model-name NAME` | none | the name `/v1/models` lists the model under (vLLM's flag); without it the model's own - the repo id, or the snapshot directory's name |
+| `--alias NAMES` | none | more names for the model beside its served name, a comma list: `GET /v1/models` lists them after it and `GET /v1/models/NAME` answers, so a client set to `agent` finds the model and its `max_model_len`. A request may name any model; its response echoes the name |
 | `--log-requests DIR` | off | one JSON file per request: timings, body, ids, text (with reasoning: its ids and the time its last id came) |
+| `--metrics` | off | `GET /metrics`: Prometheus text under vLLM's metric names, so vLLM's Grafana dashboard reads it as is; see [Metrics](#metrics) |
+| `--otlp-traces-endpoint URL` | off | with `--metrics`: one OpenTelemetry trace a request, sent as OTLP/HTTP JSON to `URL` (vLLM's flag); refused without `--metrics`; see [Traces](#traces) |
 | `--session-record` | off | record each request's token ids under `~/.cache/b70/session-lookup` (at most 256 MiB per vocabulary, oldest first); nothing leaves the machine. For a server one person uses: on a shared server one user's speed can reveal whether a text was in another's sessions |
 | `--session-lookup` | off | draft repeats from earlier recordings and tracked files named with `b70-lookup add-tree`, wherever the drafter supports prompt lookup. Works independently of `--session-record`. The server builds and refreshes the store while idle. |
-| `--layers N\|auto` | - | Qwen3.8-Flash-Next only: serve its first N layers |
+| `--layers N` | - | Qwen3.8-Flash-Next only: serve its first N layers (on `tp`) |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
-| `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (67.6 GB for `--parallel tp`, 66.7 GB for one card), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive). The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). A new engine version whose repacking changed, or another checkpoint, writes a new entry in place of the old one. Other models load in 10-20 s and ignore it |
+| `--weights-cache DIR` | off | Qwen3.8-Flash-Next: keep its repacked weights in `DIR` (67.6 GB for `--parallel tp`), so a later load of the same checkpoint and layout reads them instead of repacking every layer. On a PCIe 3.0 NVMe a tp load takes 42 s instead of 70 s (67 s instead of 78 s with `--n-gram-location ram`, which reads its table from the same drive). The first load writes the entry and takes longer (about 5 minutes on a drive that writes ~400 MB/s). A new engine version whose repacking changed, or another checkpoint, writes a new entry in place of the old one. Other models load in 10-20 s and ignore it |
 | `--vision off\|on\|P` | `off` | image input: the model's vision tower on card 0 (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B share one design; Inkling 2 Mini has its own). `off` refuses image parts and holds no VRAM for them; `on` loads the checkpoint's own tower (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`). The tower's VRAM comes out of the context. See [images](#images) |
 | `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). The tower's scratch on card 0 grows with it |
 | `--vision-min-pixels N` | checkpoint's own | the smallest image; a smaller one is scaled up to it as the image processor does (the checkpoint's own is 65,536 pixels; vLLM's `--mm-processor-kwargs '{"min_pixels": 524288}'`: a 512 x 208 picture is 96 image tokens at 65,536 and 540 at 524,288). At most `--vision-max-pixels`, so the tower's scratch and the plan do not change. Inkling 2 Mini's processor never rescales, so it refuses the flag |
+| `--limit-mm-per-prompt JSON` | `{"image": 64}` | vLLM's flag: the most images one request may hold, `'{"image": N}'` (images are the only kind this server reads; another kind is taken at 0, e.g. `'{"image": 4, "video": 0}'`, and refused above it). A request of more is refused (400) before any of its images is read. 64: about the 60 screenshots of 1,920 x 1,080 whose features the server keeps (an agent sends every earlier screenshot each turn) and the 71 a one-card Qwen3.8-27B context holds with the tower; a request's images are also limited to 400 MP together and 30 s of decoding. See [images](#images) |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe prompts run within about 1 % of `ram`, decode past 32k about 5 % slower, and 51 GB less host memory is pinned). `ram` pins it in host memory. `auto` takes `ram` when host memory holds the table, the experts and a 16 GiB margin, else `ssd`. Same output either way. A rotational disk is refused under `ssd` |
 | `--lm-head int8\|bf16` | `int8` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: the output head's form. `bf16` serves the checkpoint's rows unquantised (Flash-Next: 1.27 GB in place of 0.64 GB, read every token; under `--parallel tp` each card holds half), and beside `--spec dflash` the drafter keeps reading an int8 copy (0.64 GB more) - a switch to measure what the int8 head costs. Other models refuse `bf16` |
 | `--dense-from DIR` | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B: serve the linears `--dense-groups` names from `DIR`, another checkpoint of the same model whose linears are bf16 `.weight` (e.g. albucino/Qwen3.8-Flash-Next-W4A16-FP8PLE), in place of the export's int4. Only the main layers (the MTP head stays the export's); only `DIR`'s files holding them are opened; a missing or differently shaped tensor is refused by name. A measurement switch: one startup line says what was taken from where |
 | `--dense-groups LIST` | `gdn` | `--dense-from`'s groups, a comma list: `gdn` (the GDN projections in_proj_qkv, in_proj_z, out_proj), `qsa` (attention q, k, v, o), `shared` (the shared expert) |
 | `--dense-form int4\|bf16` | `bf16` | `--dense-from`'s form: `int4` re-rounds each linear at load to int4 g64 by round to nearest (the export's layout and kernels, the same speed), `bf16` serves it bf16 (Qwen3.8-Flash-Next only, in every mode: one card, `--parallel tp`, `--parallel replica`; a token reads 4.40 GB with the export's int4, 7.45 GB with `gdn` bf16, 5.62 GB with `qsa,shared`, 8.67 GB with all three; Qwen4-35B-A3B takes `int4`) |
-| `--experts-from DIR` | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B: the main layers' routed experts from `DIR`'s GPTQ int4 (group 64 or 128 from the scales, zero point 8, no act-order), a g128 scale serving both of its g64 groups so the weights are exactly `DIR`'s; the MTP head's experts stay the export's. `--dense-from` and `--experts-from` change the `--weights-cache` entry, and these four switches change the disk tier's namespace, so a restart with another switch never reads the other's cached weights or KV |
+| `--experts-from DIR` | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B: the main layers' routed experts from `DIR`'s GPTQ int4 (group 64 or 128 from the scales, zero point 8, no act-order), a g128 scale serving both of its g64 groups so the weights are exactly `DIR`'s; the MTP head's experts stay the export's. `--dense-from` and `--experts-from` change the `--weights-cache` entry, and these four switches change the disk tier's namespace and the `system_fingerprint`, so a restart with another switch never reads the other's cached weights or KV |
+| `--deterministic` | off | a request's ids are a cold run's on every prefix cache hit: a follow-up turn over an earlier answer restores the prompt pass's snapshot before the answer and computes the answer again (Qwen4-35B-A3B one card: a 377-id answer adds 48 ms to the next turn's first id). See [Reproducible output](#reproducible-output) |
 | `--spec-fixed-k` | off | developer: draft `--spec-max` ids every round and verify them all, instead of the count the measured round costs pick; for A/B ratios only ([18-development.md](18-development.md)) |
-| `--prefill-chunk N` | the planned width | developer, several requests: the most prompt ids one request gets in a prefill call ([18-development.md](18-development.md)) |
+| `--prefill-chunk auto\|4k\|8k\|16k` | `auto` | the prompt pass's chunk width, on every model that takes a prompt pass (below the table) |
+
+`--prefill-chunk` trades memory for prompt speed: a wider chunk reads every weight slab fewer times (the int8 pass
+requantises its weights once a chunk), and its scratch takes the memory of the expert cache, the resident slabs or the
+context. `auto` is the planner's choice for the model, the pass and the context and never shrinks the context
+`--max-len auto` gives; a width (`4k`, `8k`, `16k`, or a number of rows) plans that scratch and is refused at startup, with
+one line saying why, when the model's binaries are not built that wide or the plan does not fit. With several requests
+(`--max-num-seqs` above 1, `--parallel replica`) it is also the most prompt ids one request gets in a prefill call.
 
 `b70-decode` (benchmarks, profiles, decoding from token ids) and the environment variables: [docs/18-development.md](18-development.md).
 
@@ -100,12 +113,24 @@ in host memory, so a conversation's next turn does not reprocess its whole histo
 ### Connecting a client
 
 Point opencode, or any other OpenAI-compatible client, at `http://<host>:8000/v1`. The server lists the model under its
-repo id (or the snapshot directory's name) and answers to any model name in a request.
+repo id (or the snapshot directory's name; `--served-model-name` gives it another) and answers to any model name in a request.
 A request without `temperature`, `top_p` or `top_k` samples with the model's `generation_config.json` defaults
 (printed at startup); a request's own fields win, and `"temperature": 0` is greedy. A field the file does not name
 takes Hugging Face's default: temperature 1.0, top-k 50, top-p 1.0. `min_p`, `presence_penalty`,
-`frequency_penalty` and `repetition_penalty` come from the same file as vLLM takes them; `logit_bias` is the request's
-alone. A request that sets a bias or a penalty (see docs/04-architecture.md) is sampled on the host.
+`frequency_penalty` and `repetition_penalty` come from the same file as vLLM takes them (the loop default below
+replaces the file's presence penalty); `logit_bias` is the request's alone. A request that sets a bias or a penalty
+(see docs/04-architecture.md) is sampled on the host. `--override-generation-config` (vLLM's flag) puts its fields
+over the file's; a request's own field still wins.
+
+Between the file and the flag sits a built-in loop default, a presence penalty from the model cards' recommended
+settings: 1.5 on Qwen3.8, Qwen3.8-Flash-Next and Qwen4 with thinking off and 0 with it on, and 0.5 on Kolibri-1 and
+Inkling 2 Mini, whose cards name none. It applies to sampled requests only; a greedy request (`"temperature": 0`)
+never gets it, so its ids stay the same. Each field is layered on its own: the flag's or the request's
+`presence_penalty` (an explicit 0 too) replaces it, and a `repetition_penalty` or `frequency_penalty` does not cancel
+it. The server's presence and frequency penalties (the built-in one and the flag's) skip the ids inside a tool call,
+which legitimately repeats its keys and names; a penalty the request sends applies everywhere, as in vLLM. The startup
+line `loop default:` prints the value and where it came from.
+
 `tools/bench/sampling_check.py --url http://localhost:8000 [--requests N]` checks that on a running server: a
 conversation the model answers with a tool call must not open one once `logit_bias` bans the tool-call opener, greedy
 and sampled with both penalties and `min_p`, with N requests at once. `tools/bench/mode_matrix.py` starts the server in
@@ -118,12 +143,11 @@ the answers that loop in each: a loop that stays with every switch but goes with
 run's answer is kept as JSON under `~/loop-check/<date>-<time>` (`--save DIR`) to read afterwards; `--first-seed N`
 starts a second replay beside a running one on other seeds.
 
-
 Keep `top_k` at 64 or below for speed. Then the card sends back only each token's 64 best candidates, not the whole
-vocabulary's scores, and the output is exactly the same. A larger `top_k`, `top_k: 0` (off), a `logit_bias` or any
-repetition, presence or frequency penalty makes the server read the whole row for every sampled token. The short read is a few
-percent faster on most models, up to 16 % on Qwen4-35B-A3B under `tp`, and up to 1.5 times as fast on Inkling 2 Mini.
-Every model's default top-k qualifies.
+vocabulary's scores, and the output is exactly the same. A larger `top_k`, `top_k: 0` (off), a `logit_bias` or
+any repetition, presence or frequency penalty (the loop default too) makes the server read the whole row for every
+sampled token. The short read is a few percent faster on most models, up to 16 % on Qwen4-35B-A3B under `tp`, and up
+to 1.5 times as fast on Inkling 2 Mini. Every model's default top-k qualifies.
 
 The port is open from startup: `GET /health` answers 503 `{"status":"loading"}` while the model loads and 200
 `{"status":"ok","model":"<id>"}` once requests are served (the default readiness check of llama-swap and similar);
@@ -131,6 +155,67 @@ until then every other route but `GET /version` answers 503. Once the server lis
 release in the background and prints one line when a newer one is out; offline, or on any failure, it prints nothing
 (there is no flag). `POST /tokenize` (a `prompt`, or chat `messages`
 rendered as a chat request's) and `POST /detokenize` (`tokens`) follow vLLM's.
+
+A request stops when its client hangs up, and every request stops when the server is stopped (Ctrl-C or `SIGTERM`):
+at its next decode step, or in the prompt pass at its next chunk end once that chunk is stored in the prefix cache,
+so a retry of the same prompt resumes there. The work already sent to the card finishes first. With the prefix cache
+off (`--prefix-cache-gb 0`) and one request at a time, the prompt pass has no such stop and runs to its end. A second
+Ctrl-C ends the server at once.
+
+### Metrics
+
+`--metrics` serves `GET /metrics` in the Prometheus text format, under vLLM's metric names, labels and histogram
+buckets, so a Prometheus that scrapes vLLM scrapes this server unchanged, and vLLM's Grafana dashboard works as is:
+[grafana.json](https://github.com/vllm-project/vllm/blob/main/examples/observability/prometheus_grafana/grafana.json),
+with the Prometheus config `prometheus.yaml` in the same folder (point its target at this server's port). The startup
+log says where the route is. Every series carries `model_name` (the name `/v1/models` lists, which the dashboard's
+model picker reads) and `engine="0"`. Without the flag there is no route and nothing is recorded.
+
+- Gauges: `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:kv_cache_usage_perc` - with several
+  requests (`--max-num-seqs` above 1, `--parallel replica`) the share of the KV page pools the running requests hold
+  (an idle session's pages count as free, as vLLM's cached blocks do), or without a pool their positions of their
+  slots; one request at a time, its positions of the context.
+- Counters: `vllm:prompt_tokens_total` (cached ids included, as vLLM's), `vllm:generation_tokens_total`,
+  `vllm:request_success_total{finished_reason}` (`stop`, `length`, `abort` for a client that hung up or a server
+  stopping, `error` for an engine failure, `repetition` for an answer the loop guard stopped), `vllm:prefix_cache_queries_total`
+  and `vllm:prefix_cache_hits_total` (prompt ids asked and restored, while the prefix cache is on),
+  `vllm:spec_decode_num_drafts_total`, `vllm:spec_decode_num_draft_tokens_total`,
+  `vllm:spec_decode_num_accepted_tokens_total` and `vllm:spec_decode_num_accepted_tokens_per_pos_total{position}`
+  (every proposer: the MTP head, DFlash, DSpine, prompt lookup).
+- Histograms: `vllm:time_to_first_token_seconds`, `vllm:inter_token_latency_seconds` (one a decode step: the ids of
+  a speculative step come together), `vllm:request_time_per_output_token_seconds`, `vllm:e2e_request_latency_seconds`,
+  `vllm:request_queue_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds`,
+  `vllm:request_inference_time_seconds`, `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`,
+  `vllm:request_max_num_generation_tokens`, `vllm:request_params_max_tokens`, `vllm:request_params_n`.
+- `b70:info{mode, parallel, version} 1`: the mode as resolved (`1 card`, `tp`, `replica`, `replica-tp`) and the
+  engine's version.
+
+A request refused before it runs (a 400, or a 503 for a full queue) is not counted, as vLLM counts only the requests
+its engine took. d1-Omni-2B and d1-2B serve `/metrics` too: see [d1-Omni-2B](#d1-omni-2b).
+
+### Traces
+
+`--otlp-traces-endpoint URL`, beside `--metrics`, sends one OpenTelemetry trace a chat or completions request to an
+OTLP/HTTP collector, JSON-encoded: `http://localhost:4318/v1/traces` for a local OpenTelemetry Collector, Jaeger or
+Tempo (a URL without a path gets `/v1/traces`). Without `--metrics` the flag is refused at startup, and so it is for d1-Omni-2B and d1-2B,
+whose own routes export no traces; without the flag nothing is traced and no exporter runs. A request that carries a W3C `traceparent` header joins that trace, its span
+the header's child; otherwise it starts a new trace.
+
+- The request span (`chat <model>` or `text_completion <model>`, kind server) carries the GenAI conventions' names:
+  `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.request.max_tokens`,
+  `gen_ai.request.temperature` (`0` greedy) and `gen_ai.request.top_p`, `gen_ai.usage.input_tokens`,
+  `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons`; and `b70.mode` (`1 card`, `tp`, `replica`,
+  `replica-tp`) and `b70.slot`. An engine failure is the request span alone, its status an error with the reason.
+- `queue`: from arrival to the turn or slot it got.
+- `prompt`: to the first id - `b70.prompt.ids`, `b70.prompt.computed_ids` (the ids the pass ran),
+  `b70.prefix_cache.on`, `b70.prefix_cache.hit`, `b70.prefix_cache.reused_ids`.
+- `decode`: from the first id to the last - `b70.decode.ids`, `b70.finish_reason` (the `/metrics` reason: `stop`,
+  `length`, `abort`, `repetition`), and where a drafter ran `b70.spec.rounds`, `b70.spec.drafted_ids` and
+  `b70.spec.accepted_ids`.
+
+The spans reuse the times `/metrics` takes; a request's spans are queued when it finishes, and one background thread
+sends them. A collector that falls behind fills the queue (4096 spans): further requests' spans are dropped and counted
+in `b70:trace_spans_dropped_total`; an export that fails is said once on the log, and again when the collector answers.
 
 ### Switching settings without a reload
 
@@ -253,7 +338,10 @@ the forms OpenAI-style clients use:
 
 (`input_image`, and transformers' `{"type": "image", "image": ...}`, are taken the same way.) The URL is a `data:`
 URL or bare base64; an `http(s)` URL is refused, since the server fetches nothing. PNG, JPEG, WebP, GIF (its first
-frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video and audio parts are refused.
+frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video and audio parts are refused. WebP
+decodes through libwebp 7 (`libwebp.so.7`), which b70-serve opens at run time: without it the server starts, says
+`libwebp7 not found: WebP images will fail, install libwebp7` once the tower is loaded, and answers a WebP image with
+a 400 that says so (the Docker image carries it; the tarball names it among the host's libraries).
 
 - **What the model sees.** The image is decoded and preprocessed on the host as transformers' image processor does
   (`src/vision`): PNG, WebP (through libwebp, the library PIL decodes it with), GIF and BMP bit for bit, JPEG within 3
@@ -265,12 +353,23 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   `--mm-processor-kwargs '{"min_pixels": N}'` does (524288 for a 512 x 208 picture of digits: 540 image tokens, 96 at
   the checkpoint's own 65,536, which is the default). Rounding up to the 32-pixel grid can put a picture a little over
   `--vision-max-pixels` when the two are close; that picture is refused (400).
-- **Limits.** A request's images count against the context as they are encoded: the request is refused (400) at the
-  image that takes the prompt past the context, before the rest are encoded. A JPEG of more than 100 scans is refused:
-  stb_image and libjpeg-turbo put no limit on a progressive file's scans and each one walks every block (a 485 KB file
-  of 2,000 scans at 10,000 x 10,000 decoded for 112 s), where an encoder's progressive file has about 10.
-- **Other requests.** An image is decoded and encoded on its request's own thread, one image at a time across the
-  server: a large image delays other requests' images, not their text.
+- **Limits.** A request is refused (400) before any of its images is decoded when it holds more than
+  `--limit-mm-per-prompt` images (64 by default), when an image's header is refused (its format, size, a JPEG of more
+  than 100 scans, more tiles than Inkling's limit), when its images hold more than 400 MP together (4 of the largest,
+  100 MP; 64 screenshots of 1,920 x 1,080 are 133 MP), or when the images' tokens, counted from their headers, take the
+  prompt past the context; once its images have spent 30 s decoding, the next one is refused (400) undecoded; `/tokenize` counts them from the headers alone, with nothing decoded and no tower run. A JPEG
+  of more than 100 scans is refused because stb_image and libjpeg-turbo put no limit on a progressive file's scans and
+  each one walks every block (a 485 KB file of 2,000 scans at 10,000 x 10,000 decoded for 112 s), where an encoder's
+  progressive file has about 10. An image's own fault is a 400 that names the image; a host allocation that fails is a
+  503 (the host's state: the image's peak was charged within the limits; retry), a tower failure a 500.
+- **Other requests.** A request's images are decoded and preprocessed on its own thread before it takes a place in the
+  queue (or the serial server's turn), holding one of as many image places as the queue has (the slots, or one, and
+  `--queue-depth` more; with every one taken it is a 503 before any image is decoded), so text requests are not held
+  behind images, and only the tower run itself is one at a time across the server: a large image delays other
+  requests' tower runs by its own run, not by its decode. The decodes in flight
+  hold at most 2.4 GB of host memory, each charged its decode's and preprocess's peak from its header (up to 18 bytes
+  a pixel: a 1,920 x 1,080 screenshot 37 MB, the largest, 100 MP, 1.8 GB); the ones waiting for room go first come,
+  first served, and a request whose client has gone stops before its next image and before each tower run.
 - **Memory.** The tower takes 0.94 GB of card 0 for its weights and 11.5 KB a patch of scratch at the default 4,194,304
   pixels: 1.248 GB on Qwen3.8-27B (merger width 5120), 1.21 GB on Qwen3.8-Flash-Next (2560) and 1.2 GB on Qwen4-35B-A3B
   (2048); 1.77 GB at the processor's 16,777,216. With `--vision on` the plan keeps it off card 0 before the context and
@@ -280,32 +379,37 @@ frame) and BMP decode; animated WebP, TIFF and AVIF are refused by name. Video a
   text alone, a context of its own, while Qwen4-35B-A3B's and Qwen3.8-Flash-Next's card 1 loads card 0's plan, made with
   the tower's bytes kept off card 0, and leaves those bytes free. Under `replica-tp` Qwen3.8-27B's second pair plans the
   text alone; Qwen4-35B-A3B's and Qwen3.8-Flash-Next's two pairs load one plan, made with the tower's bytes kept off
-  each pair's first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test, the planner's 32.53 GB
-  card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 155,904 positions become 137,984; the full 262,144
-  fits today only with `--kv-cache int8`, and still does with it and no proposer (with MTP: 253,440 positions with the
-  tower, 250,368 on `l0-int8`). Four requests on one card's pool lose about 10 % of the pool (190,464 to 172,032
-  positions, bf16 KV, no proposer). `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps its context on one card
-  (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to the host tier instead;
-  see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where Qwen3.8-27B's prompt
-  pass keeps its linears' slabs for the session, is counted after the tower on card 0: with `--vision on` it may keep
-  fewer of them there and make the rest again each chunk, with the same bytes out.
+  each pair's first card. What it costs `--max-len auto` on Qwen3.8-27B (qwen_vision_plan_test, through b70-serve's own
+  planners on the planner's 32.53 GB card, 4,096-row chunks): on one card at the defaults (bf16 KV, MTP) 163,072
+  positions become 145,152 (`replica`'s card 1 keeps 163,072); the full 262,144 fits only with `--kv-cache int8`,
+  and still does with it and no proposer or MTP (with the DFlash 2 drafter's int4 export: 250,624 positions with the
+  tower, 247,552 on `l0-int8`; DSpine 227,840 and 224,768). Four requests on one card's pool lose about 10 % of the pool
+  (186,368 to 167,936 positions, bf16 KV, no proposer). An explicit `--max-len 262144` that starts without the tower is
+  refused with it on one card (and `replica`'s card 0) beside a drafter, or four requests with MTP, on the int8 cache;
+  the refusal names the tower's share and `--vision off`. `tp` keeps 262,144 in every combination. Qwen4-35B-A3B keeps
+  its context on one card (qwen4exp_plan_test). Qwen3.8-Flash-Next keeps `--max-len auto` on `tp` and moves experts to
+  the host tier instead; see [Memory: the expert tier](#memory-the-expert-tier). The memory a plan leaves free, where
+  Qwen3.8-27B's prompt pass keeps its linears' slabs for the session, is counted after the tower on card 0: with
+  `--vision on` it may keep fewer of them there and make the rest again each chunk, with the same bytes out.
 - **Without `--vision`.** No tower is loaded and no VRAM is held for images, so the planned context is what it is
-  without image input. The attention preps of the three Qwen models (and the indexer preps of Qwen4-35B-A3B and
-  Qwen3.8-Flash-Next) are the M-RoPE builds either way: a text request's three positions are its index, so they read
-  the rotary table rows the single-position builds read, bit for bit on the CPU (`tools/probe/mrope_pocl.py`).
+  without image input, and the three Qwen models bind their plain text kernels: the attention preps (and the indexer
+  preps of Qwen4-35B-A3B and Qwen3.8-Flash-Next). Only a start with the tower binds their M-RoPE builds (`_MR`), where
+  a text request's three positions are its index and the `_MR` builds give the plain builds' bits.
   [12-kernels.md](12-kernels.md#m-rope-the-_mr-twins) lists the binaries and what was compared.
 - **Repeats.** A chat client sends the whole history every turn. The last 512 MB of image features are kept by the
   sha256 of the image's URL, so an image already seen is not decoded or encoded again; the prefix cache keys an image's
-  tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one,
-  in RAM and on the disk tier. Each token's key is a 31-bit word of that digest: an image of 8 tokens or more carries
-  248 bits of it, a smaller one 31 bits a token.
+  tokens by the digest of what the tower saw, so a prompt restores past an image only when the image is the same one.
+  Each token's key is a 31-bit word of that digest, and the 8 keys before the image take 31 bits each of a sha256 of
+  it: a restore past an image's first token compares 248 bits of it whatever its token count (a one-token image too),
+  in RAM, on disk and in a slot's own session. Another image in its place restores no further than 8 tokens before it.
 - **Checking a server.** `tools/bench/vision_check.py --url http://localhost:8000` draws its own images (digits, a
   colour grid, a 1,920 x 1,080 page, two images in one request), sends them and checks the answers and each request's
   image token count.
 
 The tower, its kernels and the engines' image paths have been checked on the CPU against transformers
-(docs/12-kernels.md, "Vision tower kernels", "M-RoPE: the `_MR` twins"); the timings on a card are not measured yet, and
-the card tests (`qwen_media_test`, `qwen4exp_media_test`) have not been run on the Qwen3.8 engine.
+(docs/12-kernels.md, "Vision tower kernels", "M-RoPE: the `_MR` twins"), and on a B70: `qwen4_vision_test` holds
+Qwen4-35B-A3B's tower to the same oracle (an encode takes 140 ms for a 5,040-patch screenshot and 309 ms for a 1,920 x
+1,080 page), and `qwen_media_test` and `qwen4exp_media_test` pass on Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next.
 
 ## Qwen3.8-27B
 
@@ -518,7 +622,7 @@ picks the proposer:
 |---|---|---|
 | `auto` (the default) | the model's own MTP head where it has one (Qwen3.8, Flash-Next); Inkling 2 Mini's drafter; off for Kolibri-1 | every run mode |
 | `mtp` | the MTP head, up to 3 tokens a step | every run mode |
-| `dflash` | DFlash, a small draft model, up to 7 tokens a step (Qwen3.8, or up to 15 with DSpine; Kolibri-1 with its DSpark drafter); Qwen3.8-Flash-Next's and Qwen4-35B-A3B's DFlash 2 drafters, up to 7 | one card, `replica`, `tp`; needs `--draft-model` for Qwen3.8 (Qwen3.8-Flash-Next: one card and `tp`; Qwen4-35B-A3B: one card, `replica` and `tp`; both take the drafter from the HF cache) |
+| `dflash` | DFlash, a small draft model, up to 7 tokens a step (Qwen3.8, or up to 15 with DSpine; Kolibri-1 with its DSpark drafter); Qwen3.8-Flash-Next's and Qwen4-35B-A3B's DFlash 2 drafters, up to 7 | one card, `replica`, `tp`; needs `--draft-model` for Qwen3.8 (Qwen3.8-Flash-Next: `tp`; Qwen4-35B-A3B: one card, `replica` and `tp`; both take the drafter from the HF cache) |
 | `off` | nothing | |
 
 MTP (multi-token prediction) is a small head built into the model that predicts the following tokens. `auto` uses it
@@ -556,6 +660,61 @@ speculative stream passes when it is no further from a float32 reference than pl
 when every miss is a near-miss, within 10 bf16 ulps of the reference's top choice. Plain code paths are still checked
 bitwise.
 
+## Reproducible output
+
+On one card a request's output ids depend on the request and the server's setup, not on what else the server is
+doing. The same prompt with the same sampling fields gives the same ids:
+
+- alone, or with other requests in the same step (`--max-num-seqs`), in whatever slot it lands;
+- with the speculative proposer or with `--spec off`. Greedy, the verify rows run the plain step's kernels. Sampled,
+  each id is the model's own draw at its position, `argmax(log p + g)` with Gumbel noise `g` keyed by the request's
+  `seed`, the position and the token id. A drafted id is kept only where that draw picks it, so the drafts change
+  the speed and never the ids;
+- cold, or after a prefix cache hit on an earlier prompt. The linear-attention layers compute the prompt in
+  64-position sub-chunks counted from where a prompt pass starts, so the prompt pass stores a snapshot at the last
+  multiple of 64 inside each prompt (beside the block ends), and a hit on a prompt-pass snapshot restores only at a
+  multiple of 64: the rest of the prompt is then computed as a cold run computes it, at the price of up to 63
+  positions computed again. The same prompt again restores its whole prompt end and computes nothing. Qwen3.8-27B's
+  attention adds a row's keys in fixed spans of 2,048 keys whatever the chunk, so a short chunk deep in the cache,
+  which splits those spans over the card, gives each row the bits it has inside a longer chunk, and its hits restore
+  on the 64-grid by default on `--prefill-backend l0`. On `--prefill-backend l0-int8` a short chunk's linears run in
+  bf16 for speed, so there its hits stay at the block ends and prompt ends unless `--deterministic` keeps the int8
+  linears at every chunk size; then they restore on the 64-grid as above.
+
+Sampled output repeats only with a `seed` in the request. Without one the server picks a random key for each request.
+
+What can change the ids:
+
+- **`tp` against one card.** The two modes add their partial sums in different orders, so their outputs part after
+  a few dozen ids.
+- **Qwen3.8-27B under `tp`.** Its lists take one form at every row count, always: the cards' sums cross in bf16 at
+  every step (the plain step too), gate||up keeps its split at 32 rows, and one request's lists take the
+  several-request attention form. Every verify row is then the plain step's bits at every list width, so the guarantee
+  above holds under `tp` with the proposer on or off, as on one card. It costs about 2 % of decode speed (one request
+  with the DFlash 2 drafter, 36 tool-call requests on the same text: x0.984), kept for the guarantee. Qwen4-35B-A3B's
+  `tp` lists take one form at every row count as well.
+- **A prefix cache hit inside an earlier answer, without `--deterministic`.** A follow-up turn that resends an answer
+  continues from the state decode wrote at the end of that answer, its rows computed by decode, not by the prompt
+  pass. That keeps an agentic session's turns fast, and its ids can part from a cold run's within the first few
+  dozen. `--prefix-split-last` puts the last prompt id through decode too, so its hits are outside the guarantee as
+  well. With `--deterministic` no hit resumes from state decode wrote: the turn restores the prompt pass's snapshot
+  before the answer (the earlier prompt's grid point) and the prompt pass computes the answer's ids again, so the
+  follow-up gives a cold run's ids. That costs the answer's ids in the prompt pass, about 0.17 ms an id on
+  Qwen4-35B-A3B one card: a 377-id answer adds 48 ms to the next turn's first id, about 3 % of a turn that writes 320
+  ids. A server reset (`POST /v1/control/reset`) or `--prefix-cache-gb 0` makes every request cold.
+- **Another export, version or setting that changes the numbers.** Every chat and completions response carries a
+  `system_fingerprint`, `b70-<version>-<digest>`. The digest covers the export's `config.json` and weight index, the run
+  mode, and the flags that change the numbers (`--parallel`, `--max-num-seqs`, `--max-len`, `--kv-cache`,
+  `--prefill-backend`, `--prefill-chunk`, `--spec` and its limits, `--deterministic`, `--draft-model`, `--layers`,
+  `--prefix-split-last`, `--reasoning-budget`, `--override-generation-config`). A restart with the same setup keeps it,
+  and a switch through `POST /v1/control/reconfigure` updates it. Two answers can be compared only when their
+  fingerprints match.
+
+`tools/serve/determinism.py <b70-serve> <model> --out DIR [--parallel 1|tp|replica]` checks this on a model. It
+sends greedy and seeded requests alone, again, after a prefix cache hit, and 2, 4 and 8 at once, both with the
+default proposer and with `--spec off`. It prints, for each cell, whether every request holds and, if not, the id
+where each one first parts.
+
 ## Which models, and what each supports
 
 - Qwen3.8-27B is the model in focus, with every feature and every measured row: prefill, decode, depth, prefix
@@ -567,7 +726,8 @@ bitwise.
 - Inkling 2 Mini is served on one card, as `replica` and as `tp` (two cards, one faster session), from the release's own expert codes, with its own drafter.
 - Kolibri-1 is not served: it ran only with its layers split over two cards, a mode this engine does not have;
   it returns with a tensor-parallel engine. Its kernels stay, and it had no speed rows.
-- d1-Omni-2B is served on one card, one prompt pass a request with no decode, through its own route (below).
+- d1-Omni-2B and d1-2B are served on one card, one prompt pass a sequence with no decode, through their own decision
+  routes (below).
 - Muse-Glimmer and Agnes 3.0 Flash are not supported. A `config.json` naming `AgnesForConditionalGeneration` is
   refused by name.
 
@@ -646,8 +806,9 @@ Our export, two cards, at about 1-4k context:
 | decode, MTP (code / prose / tool calls) | 109 / 76 / 98-121 t/s |
 | decode, DFlash 2 (code / prose / tool calls) | 180 / 89 / 109-207 t/s |
 
-`--max-len auto` gives 65,536. Passkey retrieval is 3 of 3 at 61,955 ids, and a prefix cache hit's output is identical
-to the cold run.
+`--max-len auto` gives 65,536. Passkey retrieval is 3 of 3 at 61,955 ids. A prefix cache hit on a prompt the prompt pass
+read gives the cold run's output; a hit inside an earlier reply reuses the state decode wrote, so its answer can be
+worded differently from a cold run's (same content).
 
 ### Memory: the expert tier
 
@@ -672,7 +833,7 @@ whole (no `--layers`):
   first, so card 0 keeps fewer experts (and, on one card with `--layers`, fewer layers or less context). Planned
   (qwen4exp_plan_test, over `l0` / `l0-int8`, both KV caches, 1 to 4 requests, MTP and DFlash, at 65,536 and the longest
   context): under `tp` card 0 keeps 21 experts a layer fewer and card 1 none. For `l0`, bf16 KV, one request and MTP at
-  65,536 that is 413 -> 393 experts a layer resident on card 0 (projected decode 16.40 -> 18.53 ms a token).
+  65,536 that is 422 -> 401 experts a layer resident on card 0 (projected decode 15.44 -> 17.68 ms a token).
   `--max-len auto` picks the same context with the tower as without in all 24 combinations. Without `--vision on` none
   of this is held.
 - `--host-experts auto` (the default) computes the experts in host memory on the CPU wherever a startup measurement
@@ -695,9 +856,9 @@ takes the planner's N for the cards and `--max-len`.
 
 The prefill scratch is about 1.5 GB per card (the 512 MiB expert weight batch and score rows that grow with
 `--max-len`). It is planned into `--layers auto` and `--max-len auto` when a run prefills. With `--vision on` the vision
-tower's 1.21 GB comes off card 0 before either is sized: `--layers auto` at the smallest context takes the same N in
-half of the combinations and one layer fewer in the rest, and `--max-len auto` for those layers falls (`l0`, bf16 KV,
-MTP: 109,056 -> 13,568 positions).
+tower's 1.21 GB comes off card 0 before either is sized: `--layers auto` at the smallest context takes one layer fewer
+in every combination, and `--max-len auto` for those layers does not fall (`l0`, bf16 KV, MTP: 32,512 positions at 20
+layers without it, 52,992 at 19 with it).
 
 Launch counts (computed): 779 per decode token at 48 layers, 75 at `--layers 4`. Prefill runs the prompt in chunks of
 up to 2048 (`--prefill-chunk C`) on the `l0` backend: flash attention for positions that see at most 2051 others,
@@ -920,7 +1081,8 @@ Q4=urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 | `replica` | 2 to 8: a model copy a card, each with its own pool and engine | as one card |
 
 With `--max-num-seqs` above 1 on one card, name `--parallel 1`. The prefix cache works in every mode, to the full
-1,048,576 positions; a `tp` prefix-cache hit answers as the cold run does.
+1,048,576 positions. A hit on a prompt the prompt pass read answers as the cold run does; a hit inside an earlier
+reply reuses the state decode wrote and can word its answer differently.
 
 ### Speculative decoding
 
@@ -1004,7 +1166,7 @@ What it supports:
   it is where no verify width flips a near-tie.
 - The reasoning effort is the request's `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`): `none`,
   `minimal`, `low`, `medium`, `high` (the default, 0.9), `xhigh`, `max`, or a number from 0 to 0.99. `none` (or
-  `enable_thinking: false`) is thinking off: the template writes effort 0, at which the model still opens its answers
+  `enable_thinking: false`, or `"thinking": {"type": "disabled"}`) is thinking off: the template writes effort 0, at which the model still opens its answers
   with a reasoning block, so the server also ends the prompt in an open text block and the reply is the answer (a tool
   call may follow it). Its reasoning comes back as `reasoning_content` and its ids are counted in
   `usage.completion_tokens_details.reasoning_tokens`; its tool calls come back as OpenAI tool calls (several a turn).
@@ -1102,24 +1264,25 @@ not scaled down. The edge tiles are padded, so a picture within the pixel count 
   only the anchor (a generated token). transformers has no drafter or MTP head for Inkling, so there is nothing else to
   match. A step (verify, append, the `--prefix-split-last` ingest) takes the table's row: only a prompt pass reads
   image rows, and a chat prompt ends in text.
-- **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's), so a turn restores past an
-  unchanged image and no further than the start of another.
-- **Limits and other requests** are as for the Qwen models ([above](#images)): a request's images count against the
-  context as they are encoded, a JPEG of more than 100 scans is refused, and images are decoded and encoded on their
-  requests' threads one at a time across the server.
+- **The prefix cache** keys an image's tokens by its digest (the same rule as Qwen4's, the 8 keys before it included),
+  so a turn restores past an unchanged image and no further than 8 tokens before another.
+- **Limits and other requests** are as for the Qwen models ([above](#images)): a request's images are counted against
+  the context and `--limit-mm-per-prompt` from their headers before any is decoded (an image of more tiles than the
+  limit is refused from its header too), a JPEG of more than 100 scans is refused, and images are decoded on their
+  requests' threads after admission, with only the tower run one at a time across the server.
 - **The tower's attention** is `vis_flash_attn_hd64`, the matrix-engine kernel the Qwen tower runs at head size 72 built
   for Inkling's 16 heads of 64 (`vis_attn_hd64`, the plain kernel, is built as its reference). It has no spill, and on
   the CPU through an emulation of the Intel extensions it is within 3 bf16 ulps of the fp32 attention (mean 0.03) on 33
-  to 321 rows ([12-kernels.md](12-kernels.md#vis_flash_attn_hd64)). It has not run on a card yet: no encode time is
-  measured.
+  to 321 rows ([12-kernels.md](12-kernels.md#vis_flash_attn_hd64)). On a B70 the whole tower is within
+  `inkling_vision_test`'s bars of transformers, and an encode takes 4.0 ms at 8 tokens and 5.0-8.4 ms at 78.
 - **Memory.** The plan keeps the tower's bytes off card 0 in every mode (0.81 GB at the default `--vision-max-pixels`:
   636.5 MB of weights and the scratch for 2,621 tiles; `b70-serve` prints a refusal that names it). Under `replica` card
   1 plans the text alone; under `replica-tp` the two pairs take one pool shape, made with the tower's bytes kept off
   each pair's first card. Context lost at `--max-len auto`, the largest over every prompt pass, KV form and drafter
-  (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions, tp 96,256; the tower stops 1,048,576
-  under `tp` only for 5 or 6 requests with the int8 prompt pass and the DFlash 2 drafter, whose pool holds one request
-  up to 1,042,432 / 995,328 with it (7 and 8 requests stop there without the tower too; without `--vision on` none of
-  it is held).
+  (inkling2_pool_plan_test): one card (and replica's card 0) 49,152 positions, tp 83,968; the tower stops 1,048,576
+  under `tp` only with the int8 prompt pass: for 7 or 8 requests with the DFlash 2 drafter, whose pool holds one
+  request up to 1,009,664 / 964,608 with it, and for one request with the DSpark drafter, up to 1,005,824 (without
+  `--vision on` none of it is held).
 
 ```sh
 ./build/src/cli/b70-serve $I --vision on           # the tower on card 0
@@ -1145,8 +1308,9 @@ it returns with a tensor-parallel engine. `b70-serve` and `b70-decode` refuse it
 
 ## d1-Omni-2B
 
-LiquidAI's d1-Omni-2B (`model_type lfm3_omni`) answers questions about a text at slot rows in one pass, with no
-decode. The engine runs its LFM3 text model: 24 layers of short convolutions, full attention and sliding-window
+LiquidAI's d1-Omni-2B (`model_type lfm3_omni`) and d1-2B (`lfm3_vl`) answer questions about a text at slot rows in
+one pass, with no decode. Both carry the same LFM3 text model (other trained weights; d1-2B adds a vision tower where
+d1-Omni-2B has audio), and the engine runs only that: 24 layers of short convolutions, full attention and sliding-window
 attention (256 keys), hidden size 2048, the embedding tied to the head. The vision, audio and decoder parts are not
 read.
 
@@ -1157,19 +1321,71 @@ hf download urakozz/d1-Omni-2B-W8A8-AutoRound          # only for --prefill-back
 ./build/src/cli/b70-serve LiquidAI/d1-Omni-2B                                  # bf16, 3.54 GB of weights
 ./build/src/cli/b70-serve LiquidAI/d1-Omni-2B --prefill-backend l0-int8        # W8A8, 2.11 GB
 ./build/src/cli/b70-decode LiquidAI/d1-Omni-2B --bench --prefill-length 200,1024,4096
+./build/src/cli/b70-serve LiquidAI/d1-2B                                       # bf16
 ```
 
-- One card, one pass a request (requests queue for it), up to 65,536 tokens a sequence.
+- One card, one pass a sequence (sequences queue for it), up to 65,536 tokens a sequence.
+- `POST /v1/decisions` (also at `POST /v1/systemone`) answers d1's own requests: the engine writes the prompts,
+  packs the questions, reads the answers at their slots and parses the values, as d1's code at the checkpoint's
+  pinned revision does.
+
+  ```sh
+  curl http://localhost:8000/v1/decisions -H 'Content-Type: application/json' -d '{
+    "model": "LiquidAI/d1-Omni-2B",
+    "state": "Order A-58213 arrived broken. I paid 12,50 EUR on 03/04/2026 and want my money back.",
+    "questions": {
+      "refund":  {"type": "noul", "instructions": "Is this a refund request?"},
+      "team":    {"type": "choice", "instructions": "Which team handles it?",
+                  "criteria": {"billing": "Charges and refunds", "shipping": "Delivery and damage"}},
+      "topics":  {"type": "choice", "multiple": true, "instructions": "Which topics come up?",
+                  "criteria": {"damage": null, "payment": null, "login": null}},
+      "urgency": {"type": "score", "instructions": "How urgent is it?", "criteria": ["Can wait", "Today", "Now"]},
+      "items":   {"type": "number", "instructions": "How many items are affected?", "range": [0, 10], "step": 1},
+      "order":   {"type": "text", "instructions": "The order number"},
+      "paid":    {"type": "number", "instructions": "The amount paid"},
+      "date":    {"type": "date", "instructions": "When was it paid?"}
+    }
+  }'
+  ```
+
+  It answers `{"model", "answers": {name: answer}, "usage": {"input_tokens", "output_tokens": 0}}`. The state is a
+  string, any JSON value (written as indented JSON; a text read from it then also names its `path`) or `null`. The
+  types: `noul` (P(yes)), `choice` (one option, its confidence and every option's probability; with `"multiple":
+  true` each option a yes or no of its own), `score` (2 to 10 levels, lowest first: the median level, or
+  `read_kwargs.score_readout` `mean` / `argmax`), `number` with a `range` (and `step`) a distribution on its grid
+  (the median and the central 80 % interval), and `text`, `number` and `date` without one a read from the state
+  (its text, span and found probability; a number parsed with its unit, a date in ISO form). `read_kwargs` takes
+  `set_size` (questions in one sequence after the state, the checkpoint's `d1_set_size`, 16, by default),
+  `score_readout` and `abstain_below` (a choice falls back to its "I don't know" option below that share). A JSON
+  array of requests is answered by an array in the same order.
+- Refused with a 400 naming why: `box` and `boxes` questions and `media` (the engine runs no vision or audio
+  tower), spoken instructions, more than 512 questions a request or 256 options a choice, a sequence past 65,536
+  tokens (a shorter state or a smaller `set_size`), an unknown `read_kwargs` key, and every question d1 itself
+  refuses (a choice without `criteria`, a `step` without a `range`, a range its step does not divide, ...). In a
+  batch the first refused request names its index and none is run.
 - `POST /v1/d1/slots` takes `ids`, `state_len` (the state's tokens come first), `question` (each token's question,
   `-1` on the state), and the rows wanted back: `slot_rows`, `head_rows`, `state_rows`. It answers `slot_hidden`,
   `logits` and `state_hidden` as base64 little-endian bf16 (`[rows][2048]`, `[head rows][vocab]`), and `ms`, the
-  pass on the card. d1's own host code (prompts, packing, pointer reads, calibration) stays in the client.
+  pass on the card, for a client that runs d1's own host code (prompts, packing, pointer reads, calibration).
   `GET /health` answers 503 while the model loads and 200 after; the chat routes are not served, and their `--vision`
   and `--prefix-cache-disk` are refused.
 - `head_ids` (one list of token ids a head row) asks for those ids' logits alone: `logits` then holds each head
   row's ids in order, the same values as the whole vocabulary's at those ids, and the head reads only their
   embedding rows. That is all d1's answers read (an option's probability is a softmax over its options' ids); a
   log-probability needs the vocabulary's logsumexp, so leave `head_ids` out for those.
-- `--prefill-backend l0-int8` loads our W8A8 export (`d1-w8a8.safetensors`, AutoRound INT8 over the rotated model)
-  beside the bf16 checkpoint: every layer linear int8 x int8, the attention, norms, convolution taps and head bf16.
+- `--prefill-backend l0-int8` loads the model's own W8A8 export (`d1-w8a8.safetensors`, AutoRound INT8 over the
+  rotated model) beside the bf16 checkpoint: every layer linear int8 x int8, the attention, norms, convolution taps
+  and head bf16. d1-Omni-2B's is `urakozz/d1-Omni-2B-W8A8-AutoRound`; d1-2B's is `urakozz/d1-2B-W8A8-AutoRound`,
+  not published yet, so d1-2B with `l0-int8` stops with the `hf download` line of its repo. The export's header
+  names the checkpoint and revision it was quantised from, and an export of the other model is refused.
+- `tools/quantize/quantize_d1.sh` makes the export (`MODEL=LiquidAI/d1-2B` for d1-2B), and the reference tools
+  (`tools/oracle/d1_ref.py`, `d1_golden.py`, `d1_serve_check.py`) take either model: each reads the model from the
+  snapshot's `model_type` and runs that checkpoint's own d1 code at its pinned revision.
+  `d1_serve_check.py decide` holds `/v1/decisions` to d1's runner over the same server on the golden set, and
+  `tools/oracle/d1_decide_fixture.py` writes the host test's fixture (`d1_decide_test`: every question type's
+  sequences and answers against d1's code, no card).
+- `--metrics` serves `GET /metrics` as the chat server does ([Metrics](#metrics)): the decision requests'
+  `vllm:e2e_request_latency_seconds`, `vllm:prompt_tokens_total` (the tokens read) and
+  `vllm:request_success_total` (`stop` when answered, `error` when the card failed), `b70:d1_questions_total`, and
+  `b70:d1_requests_total{route, status}` for each of the three routes (a refused request is counted there only).
 - `b70-decode` runs only `--bench`: each length with 1 and 16 questions, the median of five passes.

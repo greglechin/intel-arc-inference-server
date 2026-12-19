@@ -416,7 +416,7 @@ void check_dense_bf16(const loader::Q4HostWeight& w, const Tensors& ts, const st
 
 // Names-only checkpoints for q4_forms' refusals: every tensor 8 bytes, the experts' shapes real.
 void check_forms_refusals() {
-  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16});
+  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, {}});
   const auto names_ckpt = [&](const std::string& tag, const std::vector<std::string>& names,
                               const std::map<std::string, std::vector<uint64_t>>& shapes) {
     Tensors ts;
@@ -448,8 +448,8 @@ void check_forms_refusals() {
     fs::remove_all(dir);
   }
   {   // each projection group bf16 on its own: read per group
-    const Q4Forms want[] = {{Q4Form::Bf16, Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16},
-                            {Q4Form::Int4, Q4Form::Bf16, Q4Form::Int4, Q4Form::Bf16}};
+    const Q4Forms want[] = {{Q4Form::Bf16, Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, {}},
+                            {Q4Form::Int4, Q4Form::Bf16, Q4Form::Int4, Q4Form::Bf16, {}}};
     for (const Q4Forms& w : want) {
       const fs::path dir = names_ckpt("group", loader::q4_expected_names(d, w, false), shapes);
       loader::SafetensorsSet set(dir.string() + "/");
@@ -780,7 +780,7 @@ void check_rtn_golden(const std::string& golden) {
 // in place of the triplets (the forms read them). The refusals each name their tensor.
 void check_overlay() {
   using loader::Q4Sources;
-  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16});
+  const Qwen4ExpDesc d = test_desc({Q4Form::Int4, Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, {}});
   const uint32_t H = d.hidden, I = d.moe_inter, SI = d.shared_inter;
   const Tensors ts = fixture(d, true);
   const fs::path exp_dir = tmpdir("overlay_export"), dense_dir = tmpdir("overlay_dense"), ex_dir = tmpdir("overlay_ex");
@@ -873,14 +873,14 @@ void check_overlay() {
     };
     const Q4Form I4 = Q4Form::Int4, B = Q4Form::Bf16;
     const std::vector<Arm> arms = {
-        {"default", false, {}, {I4, I4, I4, B}},
-        {"lm-head bf16", true, {}, {I4, I4, I4, B}},
-        {"dense int4 gdn", false, src(true, false, false, I4, false), {I4, I4, I4, B}},
-        {"dense bf16 gdn", false, src(true, false, false, B, false), {B, I4, I4, B}},
-        {"dense bf16 qsa,shared", false, src(false, true, true, B, false), {I4, B, B, B}},
-        {"dense bf16 gdn,qsa,shared", false, src(true, true, true, B, false), {B, B, B, B}},
-        {"experts-from", false, src(false, false, false, B, true), {I4, I4, I4, B}},
-        {"everything", true, src(true, true, true, B, true), {B, B, B, B}},
+        {"default", false, {}, {I4, I4, I4, B, {}}},
+        {"lm-head bf16", true, {}, {I4, I4, I4, B, {}}},
+        {"dense int4 gdn", false, src(true, false, false, I4, false), {I4, I4, I4, B, {}}},
+        {"dense bf16 gdn", false, src(true, false, false, B, false), {B, I4, I4, B, {}}},
+        {"dense bf16 qsa,shared", false, src(false, true, true, B, false), {I4, B, B, B, {}}},
+        {"dense bf16 gdn,qsa,shared", false, src(true, true, true, B, false), {B, B, B, B, {}}},
+        {"experts-from", false, src(false, false, false, B, true), {I4, I4, I4, B, {}}},
+        {"everything", true, src(true, true, true, B, true), {B, B, B, B, {}}},
     };
     std::set<std::string> layouts, spaces;
     for (const Arm& a : arms) {
@@ -1061,9 +1061,9 @@ int main(int argc, char** argv) {
   check_rtn_golden(argv[1]);
   check_overlay();
   check_forms_refusals();
-  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16}, true);   // ours, with the MTP head
-  check_form({Q4Form::Bf16, Q4Form::Bf16, Q4Form::Int4, Q4Form::Bf16}, true);   // the GDN and QSA projections bf16
-  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, Q4Form::Bf16}, true);   // the shared expert bf16
+  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, {}}, true);   // ours, with the MTP head
+  check_form({Q4Form::Bf16, Q4Form::Bf16, Q4Form::Int4, Q4Form::Bf16, {}}, true);   // the GDN and QSA projections bf16
+  check_form({Q4Form::Int4, Q4Form::Int4, Q4Form::Bf16, Q4Form::Bf16, {}}, true);   // the shared expert bf16
 
   // 10. the real descriptor's derived bytes (the formulas the planner and the loader share).
   const Qwen4ExpDesc& d = model::qwen4exp();

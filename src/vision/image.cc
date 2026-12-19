@@ -1,6 +1,7 @@
 #include "vision/image.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -26,12 +27,48 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
 
-#include <webp/decode.h>
+#include <dlfcn.h>
 
 namespace vision {
 namespace {
 
 [[noreturn]] void refuse(const std::string& what) { throw std::invalid_argument(what); }
+
+// ---------------------------------------------------------------- libwebp, opened at run time
+
+// libwebp 1.x's decoder ABI (webp/decode.h, WEBP_DECODER_ABI_VERSION 0x0209), declared here so the build needs no
+// libwebp headers: the calls decode_image makes, looked up in libwebp.so.7 at their first use.
+struct WebPFeatures {
+  int width, height, has_alpha, has_animation, format;   // format: 0 mixed, 1 lossy, 2 lossless
+  uint32_t pad[5];
+};
+struct WebP {
+  int (*get_features)(const uint8_t*, size_t, WebPFeatures*, int) = nullptr;   // WebPGetFeaturesInternal; 0: OK
+  uint8_t* (*decode_rgb_into)(const uint8_t*, size_t, uint8_t*, size_t, int) = nullptr;   // WebPDecodeRGBInto
+  uint8_t* (*decode_rgba_into)(const uint8_t*, size_t, uint8_t*, size_t, int) = nullptr;   // WebPDecodeRGBAInto
+};
+constexpr int kWebPDecoderAbi = 0x0209;
+
+const WebP& webp() {
+  static const WebP lib = [] {
+    WebP w;
+    void* h = dlopen("libwebp.so.7", RTLD_NOW | RTLD_LOCAL);
+    if (h == nullptr) return w;
+    w.get_features = reinterpret_cast<decltype(w.get_features)>(dlsym(h, "WebPGetFeaturesInternal"));
+    w.decode_rgb_into = reinterpret_cast<decltype(w.decode_rgb_into)>(dlsym(h, "WebPDecodeRGBInto"));
+    w.decode_rgba_into = reinterpret_cast<decltype(w.decode_rgba_into)>(dlsym(h, "WebPDecodeRGBAInto"));
+    if (w.get_features == nullptr || w.decode_rgb_into == nullptr || w.decode_rgba_into == nullptr) w = WebP{};
+    return w;
+  }();
+  return lib;
+}
+
+const WebP& webp_or_refuse() {
+  if (webp().get_features == nullptr)
+    refuse("WebP image cannot be decoded: libwebp7 (libwebp.so.7) is not installed on the server; send the image as "
+           "PNG or JPEG, or install libwebp7 there");
+  return webp();
+}
 
 // ---------------------------------------------------------------- preprocessor_config.json
 
@@ -79,7 +116,8 @@ Format sniff(std::span<const uint8_t> b) {
   else if (starts_with(b, "%PDF")) name = "PDF";
   else if (starts_with(b, std::string_view("\0\0\1\0", 4))) name = "ICO";
   else if (starts_with(b, "<svg") || starts_with(b, "<?xml")) name = "SVG";
-  refuse(std::string("image format is ") + name + ", which this server cannot decode: send the image as PNG or JPEG");
+  refuse(std::string("image format is ") + name +
+         ", which this server cannot decode: send the image as PNG, JPEG, WebP, GIF or BMP");
 }
 
 // A file cannot hold more pixels per byte than its format's densest coding: deflate's 1032:1 on a 1-bit pixel for PNG,
@@ -217,6 +255,21 @@ std::optional<std::array<uint8_t, 3>> transparency_key(Format f, std::span<const
   return std::array<uint8_t, 3>{table[3 * transparent], table[3 * transparent + 1], table[3 * transparent + 2]};
 }
 
+// Whether a GIF's first image is whole: its data sub-blocks end with their terminator inside the file. stb's GIF decoder
+// leaves the rows a cut-off file lacks as they were and succeeds; PIL refuses such a file.
+bool gif_first_frame_whole(std::span<const uint8_t> b) {
+  if (b.size() < 13) return false;
+  size_t o = 13 + (b[10] & 0x80 ? 3u << ((b[10] & 7) + 1) : 0);
+  while (o < b.size() && b[o] == 0x21) {   // extensions before the image: label, then sub-blocks
+    for (o += 2; o < b.size() && b[o] != 0; o += 1 + b[o]) {}
+    ++o;
+  }
+  if (o + 10 > b.size() || b[o] != 0x2c) return false;
+  o += 10 + (b[o + 9] & 0x80 ? 3u << ((b[o + 9] & 7) + 1) : 0) + 1;   // descriptor, local table, LZW code size
+  for (; o < b.size() && b[o] != 0; o += 1 + b[o]) {}
+  return o < b.size();
+}
+
 // ImageOps.exif_transpose for the orientations 2..8 (PIL's Transpose methods).
 void apply_orientation(Image& im, int orientation) {
   if (orientation < 2 || orientation > 8) return;
@@ -243,6 +296,161 @@ void apply_orientation(Image& im, int orientation) {
 struct StbiFree {
   void operator()(void* p) const { stbi_image_free(p); }
 };
+
+const char* const format_names[] = {"PNG", "JPEG", "GIF", "BMP", "WebP"};
+
+// What the file's header says: its format, the picture's size as stored (before the orientation) and its EXIF
+// orientation, with every refusal that needs no decode.
+struct Header {
+  Format format;
+  uint32_t width, height;
+  int orientation;
+  bool rgba;       // PIL opens it as RGBA: a PNG of colour and alpha, or 16-bit gray and alpha; a WebP with alpha
+  uint64_t peak;   // ImageInfo::peak_bytes
+};
+
+// The host bytes decode_picture holds at its peak, from what the header says: the largest set of buffers alive at once
+// in each step of the decoder (stb_image's PNG, JPEG, GIF and BMP paths, libwebp's), then the picture copied out of the
+// decoder's buffer and the EXIF orientation's copy. In bytes a pixel of the stored picture (w x h):
+//   PNG   the inflated stream (channels x bytes a sample, plus a filter byte a row) beside the unfiltered picture (one
+//         channel more with a tRNS chunk; interlaced: and the largest pass, half the picture) and a palette's
+//         expansion to 3 bytes, then the conversion to 3 channels and a 16-bit picture's to 8 bits
+//   JPEG  every component's plane at its sampling (MCU-padded), a progressive file's coefficients (2 bytes a sample)
+//         beside them, and the 3-byte output
+//   GIF   the 4-byte frame and its conversion to 3 bytes
+//   RGBA  (Header::rgba) the 4-byte picture, not 3, beside the 3-byte one it is composited into
+//   BMP   the 3-byte output
+//   WebP  the output, decoded in place, and libwebp's rows; a lossless stream's 4-byte ARGB picture or a lossy one's
+//         alpha plane (decoded as a lossless stream) beside it
+// The input bytes and their base64 are the caller's, but stb's copy of the compressed data is counted.
+uint64_t decode_peak(Format format, std::span<const uint8_t> b, uint32_t w, uint32_t h, int orientation, bool rgba,
+                     const WebPFeatures& webp_features) {
+  const uint64_t px = uint64_t(w) * h;
+  // stb's 3-byte picture beside its copy into Image (libwebp decodes into Image itself), or an RGBA picture's 4 bytes
+  // beside the 3 it is composited into, and apply_orientation's copy beside the picture; the compressed data stb copies
+  // out of the file, and its tables
+  const uint64_t req = rgba ? 4 : 3;
+  uint64_t peak = rgba ? 7 * px : format == Format::Webp ? 3 * px : 6 * px;
+  const auto step = [&](uint64_t bytes) { peak = std::max(peak, bytes); };
+  if (orientation >= 2 && orientation <= 8) step(6 * px);
+  switch (format) {
+    case Format::Png: {
+      const uint32_t depth = b[24], color = b[25];
+      const uint32_t n = color == 2 ? 3 : color == 4 ? 2 : color == 6 ? 4 : 1;   // gray and palette: 1
+      const uint64_t sample = depth == 16 ? 2 : 1;
+      bool trns = false;
+      each_png_chunk(b, [&](std::string_view type, const uint8_t*, size_t) {
+        trns = trns || type == "tRNS";
+        return type != "IDAT";
+      });
+      const uint64_t raw = (uint64_t(w) * n * depth + 7) / 8 * h + h;
+      const uint64_t out_n = color == 3 ? 1 : n + (trns ? 1 : 0);
+      const uint64_t out = out_n * sample * px;
+      step(raw + out + (b[28] ? out / 2 : 0));
+      if (color == 3) {   // the indices expanded straight to 3 channels, the inflated stream still held
+        step(raw + out + 3 * px);
+        break;
+      }
+      if (out_n != req) step(out + req * sample * px);   // the conversion to 3 (4) channels, at its sample size
+      if (sample == 2) step(req * sample * px + req * px);   // 16 bits to 8
+      break;
+    }
+    case Format::Jpeg: {
+      // the frame header (SOF0..SOF2): each component's sampling factors; SOF2 is progressive
+      uint32_t hmax = 1, vmax = 1;
+      bool progressive = false;
+      std::vector<std::pair<uint32_t, uint32_t>> comps;
+      for (size_t o = 2; o + 4 <= b.size() && b[o] == 0xff;) {
+        const uint8_t marker = b[o + 1];
+        if (marker == 0xff) { ++o; continue; }
+        if (marker == 0xda || marker == 0xd9) break;
+        const size_t len = be16(&b[o + 2]);
+        if (len < 2 || o + 2 + len > b.size()) break;
+        if (marker >= 0xc0 && marker <= 0xc2 && len >= 8) {
+          progressive = marker == 0xc2;
+          for (size_t c = 0; c < b[o + 9] && o + 12 + 3 * c <= o + 2 + len; ++c) {
+            const uint32_t hs = b[o + 11 + 3 * c] >> 4, vs = b[o + 11 + 3 * c] & 15;
+            comps.emplace_back(hs, vs);
+            hmax = std::max(hmax, hs);
+            vmax = std::max(vmax, vs);
+          }
+          break;
+        }
+        o += 2 + len;
+      }
+      // stb's planes: each component's MCU-padded size (w2 x h2 of its samples)
+      const uint64_t mcus_x = (w + 8 * hmax - 1) / (8 * hmax), mcus_y = (h + 8 * vmax - 1) / (8 * vmax);
+      uint64_t planes = 0;
+      for (const auto& [hs, vs] : comps) planes += (mcus_x * hs * 8) * (mcus_y * vs * 8);
+      step(planes * (progressive ? 3 : 1) + 3 * px);
+      break;
+    }
+    case Format::Gif:
+      step(7 * px);
+      break;
+    case Format::Bmp:
+      break;
+    case Format::Webp:
+      // the output and libwebp's rows; a lossless stream's 4-byte ARGB picture, or a lossy one's alpha plane, beside it
+      step(req * px + (webp_features.format != 1 ? 4 * px : webp_features.has_alpha ? 3 * px : 0) + px / 4);
+      break;
+  }
+  return peak + b.size() + (64 << 10);
+}
+
+Header read_header(std::span<const uint8_t> bytes) {
+  const Format format = sniff(bytes);
+  const std::string name = format_names[int(format)];
+  if (bytes.size() > size_t(std::numeric_limits<int>::max()))
+    refuse(name + " image is larger than 2 GiB");
+
+  const auto too_big = [&](uint64_t width, uint64_t height) {
+    refuse(name + " image is " + std::to_string(width) + "x" + std::to_string(height) + ", over the limit of " +
+           std::to_string(max_decoded_pixels / 1'000'000) + " megapixels: send a smaller image");
+  };
+  int w = 0, h = 0, comp = 0;
+  WebPFeatures features{};
+  if (format == Format::Webp) {
+    if (webp_or_refuse().get_features(bytes.data(), bytes.size(), &features, kWebPDecoderAbi) != 0)
+      refuse("WebP image cannot be decoded: its header is truncated or corrupt");
+    if (features.has_animation) refuse("WebP image is animated, which this server cannot decode: send a still image");
+    w = features.width;
+    h = features.height;
+  } else if (!stbi_info_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp)) {
+    // stb refuses a PNG whose decoded buffer would pass 1 GiB without saying that it is the size
+    if (format == Format::Png && bytes.size() >= 24 && uint64_t(be32(&bytes[16])) * be32(&bytes[20]) > max_decoded_pixels)
+      too_big(be32(&bytes[16]), be32(&bytes[20]));
+    refuse(name + " image cannot be decoded: " + stbi_failure_reason());
+  }
+  if (w <= 0 || h <= 0) refuse(name + " image has no pixels");
+  const uint64_t pixels = uint64_t(w) * uint64_t(h);
+  if (pixels > max_decoded_pixels) too_big(uint64_t(w), uint64_t(h));
+  if (pixels > max_pixels_per_byte(format) * bytes.size())
+    refuse(name + " image claims " + std::to_string(w) + "x" + std::to_string(h) + " pixels but the file is only " +
+           std::to_string(bytes.size()) + " bytes: it is truncated or corrupt");
+  if (format == Format::Gif && !gif_first_frame_whole(bytes))
+    refuse("GIF image is truncated: its first frame's data ends before the file does");
+  // stb's JPEG decoder fills what is missing from a cut-off file with gray and succeeds; PIL refuses such a file.
+  if (format == Format::Jpeg) {
+    // Every ff da pair: a scan's start-of-scan marker, or bytes inside another segment's payload (the entropy-coded
+    // data stuffs each ff with 00), so the count is never under the file's scans.
+    size_t scans = 0;
+    for (size_t i = 0; i + 1 < bytes.size(); ++i) scans += bytes[i] == 0xff && bytes[i + 1] == 0xda;
+    if (scans > max_jpeg_scans)
+      refuse("JPEG image has " + std::to_string(scans) + " scans, over the limit of " + std::to_string(max_jpeg_scans) +
+             ": send a baseline JPEG or a progressive one of an encoder's usual 10 or so scans");
+    size_t sos = 0;
+    while (sos + 1 < bytes.size() && !(bytes[sos] == 0xff && bytes[sos + 1] == 0xda)) ++sos;
+    bool eoi = false;
+    for (size_t i = sos; i + 1 < bytes.size() && !eoi; ++i) eoi = bytes[i] == 0xff && bytes[i + 1] == 0xd9;
+    if (!eoi) refuse("JPEG image is truncated: its data ends before the end-of-image marker");
+  }
+  const int orientation = exif_orientation(format, bytes);
+  const bool rgba = format == Format::Png ? bytes[25] == 6 || (bytes[25] == 4 && bytes[24] == 16)
+                    : format == Format::Webp && features.has_alpha;
+  return {format, uint32_t(w), uint32_t(h), orientation, rgba,
+          decode_peak(format, bytes, uint32_t(w), uint32_t(h), orientation, rgba, features)};
+}
 
 }  // namespace
 
@@ -293,7 +501,12 @@ ProcessorConfig processor_config(const std::string& snapshot_dir) {
 
 std::vector<uint8_t> decode_data_url(std::string_view url) {
   std::string_view payload = url;
-  if (url.starts_with("http://") || url.starts_with("https://"))
+  // a URL's scheme is case-insensitive (RFC 3986): HTTP://... is a URL as well
+  const auto scheme = [&](std::string_view s) {
+    return url.size() >= s.size() &&
+           std::equal(s.begin(), s.end(), url.begin(), [](char a, char b) { return a == std::tolower(uint8_t(b)); });
+  };
+  if (scheme("http://") || scheme("https://"))
     refuse("image URLs are not fetched: send the image as a base64 data URL (\"data:image/png;base64,...\")");
   if (url.starts_with("data:")) {
     if (!url.starts_with("data:image/")) {
@@ -312,10 +525,13 @@ std::vector<uint8_t> decode_data_url(std::string_view url) {
   std::vector<uint8_t> out;
   out.reserve(payload.size() / 4 * 3 + 3);
   uint32_t acc = 0;
-  int sextets = 0;
+  int sextets = 0, pads = 0;
   for (char c : payload) {
+    // a pad that completes a group ends the payload: base64.decodebytes (binascii.a2b_base64) reads no further
+    if (c == '=' && sextets >= 2 && sextets + ++pads >= 4) break;
     const int v = base64_value(c);
     if (v < 0) continue;  // padding, white space and anything else outside the alphabet
+    pads = 0;
     acc = acc << 6 | uint32_t(v);
     if (++sextets == 4) {
       out.push_back(uint8_t(acc >> 16));
@@ -335,78 +551,77 @@ std::vector<uint8_t> decode_data_url(std::string_view url) {
 }
 
 Picture decode_picture(std::span<const uint8_t> bytes) {
-  const Format format = sniff(bytes);
-  static const char* const names[] = {"PNG", "JPEG", "GIF", "BMP", "WebP"};
-  const std::string name = names[int(format)];
-  if (bytes.size() > size_t(std::numeric_limits<int>::max()))
-    refuse(name + " image is larger than 2 GiB");
-
-  const auto too_big = [&](uint64_t width, uint64_t height) {
-    refuse(name + " image is " + std::to_string(width) + "x" + std::to_string(height) + ", over the limit of " +
-           std::to_string(max_decoded_pixels / 1'000'000) + " megapixels: send a smaller image");
-  };
+  const Header header = read_header(bytes);
+  const Format format = header.format;
+  const std::string name = format_names[int(format)];
+  const uint64_t pixels = uint64_t(header.width) * header.height;
   int w = 0, h = 0, comp = 0;
-  if (format == Format::Webp) {
-    WebPBitstreamFeatures features;
-    if (WebPGetFeatures(bytes.data(), bytes.size(), &features) != VP8_STATUS_OK)
-      refuse("WebP image cannot be decoded: its header is truncated or corrupt");
-    if (features.has_animation) refuse("WebP image is animated, which this server cannot decode: send a still image");
-    w = features.width;
-    h = features.height;
-  } else if (!stbi_info_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp)) {
-    // stb refuses a PNG whose decoded buffer would pass 1 GiB without saying that it is the size
-    if (format == Format::Png && bytes.size() >= 24 && uint64_t(be32(&bytes[16])) * be32(&bytes[20]) > max_decoded_pixels)
-      too_big(be32(&bytes[16]), be32(&bytes[20]));
-    refuse(name + " image cannot be decoded: " + stbi_failure_reason());
-  }
-  if (w <= 0 || h <= 0) refuse(name + " image has no pixels");
-  const uint64_t pixels = uint64_t(w) * uint64_t(h);
-  if (pixels > max_decoded_pixels) too_big(uint64_t(w), uint64_t(h));
-  if (pixels > max_pixels_per_byte(format) * bytes.size())
-    refuse(name + " image claims " + std::to_string(w) + "x" + std::to_string(h) + " pixels but the file is only " +
-           std::to_string(bytes.size()) + " bytes: it is truncated or corrupt");
-  // stb's JPEG decoder fills what is missing from a cut-off file with gray and succeeds; PIL refuses such a file.
-  if (format == Format::Jpeg) {
-    // Every ff da pair: a scan's start-of-scan marker, or bytes inside another segment's payload (the entropy-coded
-    // data stuffs each ff with 00), so the count is never under the file's scans.
-    size_t scans = 0;
-    for (size_t i = 0; i + 1 < bytes.size(); ++i) scans += bytes[i] == 0xff && bytes[i + 1] == 0xda;
-    if (scans > max_jpeg_scans)
-      refuse("JPEG image has " + std::to_string(scans) + " scans, over the limit of " + std::to_string(max_jpeg_scans) +
-             ": send a baseline JPEG or a progressive one of an encoder's usual 10 or so scans");
-    size_t sos = 0;
-    while (sos + 1 < bytes.size() && !(bytes[sos] == 0xff && bytes[sos + 1] == 0xda)) ++sos;
-    bool eoi = false;
-    for (size_t i = sos; i + 1 < bytes.size() && !eoi; ++i) eoi = bytes[i] == 0xff && bytes[i + 1] == 0xd9;
-    if (!eoi) refuse("JPEG image is truncated: its data ends before the end-of-image marker");
-  }
+  const auto key = transparency_key(format, bytes);
 
   Image im;
-  im.width = uint32_t(w);
-  im.height = uint32_t(h);
-  im.rgb.resize(pixels * 3);
-  // libwebp is the decoder PIL uses, with the same defaults; RGB output drops alpha as convert("RGB") does.
-  if (format == Format::Webp) {
-    if (!WebPDecodeRGBInto(bytes.data(), bytes.size(), im.rgb.data(), im.rgb.size(), 3 * w))
+  im.width = header.width;
+  im.height = header.height;
+  // A picture PIL opens as RGBA is composited onto white, as vLLM's loader does before the processor (Image.new("RGB",
+  // size, white).paste(picture, mask=alpha): PIL's blend, 255 x (255 - a) + c x a over 255 rounded as its DIV255);
+  // every other one is convert("RGB")'s - its alpha (gray and alpha, a palette's or a colour's tRNS) dropped.
+  const auto composite = [&](const uint8_t* rgba) {
+    im.rgb.resize(pixels * 3);
+    for (uint64_t i = 0; i < pixels; ++i, rgba += 4)
+      for (int c = 0; c < 3; ++c) {
+        const uint32_t t = 255u * (255u - rgba[3]) + uint32_t(rgba[c]) * rgba[3] + 128u;
+        im.rgb[3 * i + c] = uint8_t(((t >> 8) + t) >> 8);
+      }
+  };
+  // libwebp is the decoder PIL uses, with the same defaults.
+  if (format == Format::Webp && header.rgba) {
+    std::vector<uint8_t> rgba(pixels * 4);
+    if (!webp().decode_rgba_into(bytes.data(), bytes.size(), rgba.data(), rgba.size(), 4 * int(im.width)))
+      refuse("WebP image cannot be decoded: it is truncated or corrupt");
+    composite(rgba.data());
+  } else if (format == Format::Webp) {
+    im.rgb.resize(pixels * 3);
+    if (!webp().decode_rgb_into(bytes.data(), bytes.size(), im.rgb.data(), im.rgb.size(), 3 * int(im.width)))
       refuse("WebP image cannot be decoded: it is truncated or corrupt");
   } else {
     // Every 16-bit PNG keeps its high byte, as stb's 8-bit load does. PIL does the same for colour, but opens 16-bit
     // gray as I;16, whose conversion to RGB clips at 255: a picture of any brightness would reach the model white.
-    std::unique_ptr<stbi_uc, StbiFree> px(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, 3));
-    if (!px) refuse(name + " image cannot be decoded: " + stbi_failure_reason());
+    // A GIF is read with its alpha: stb leaves a transparent pixel black, PIL gives it the palette colour of the
+    // transparent index, i.e. the key. The picture is copied out of stb's buffer once that buffer is whole.
+    const int channels = format == Format::Gif || header.rgba ? 4 : 3;
+    std::unique_ptr<stbi_uc, StbiFree> px(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, channels));
+    if (!px) {
+      if (std::strcmp(stbi_failure_reason(), "outofmem") == 0) throw std::bad_alloc();
+      refuse(name + " image cannot be decoded: " + stbi_failure_reason());
+    }
     if (uint32_t(w) != im.width || uint32_t(h) != im.height) refuse(name + " image changed size while decoding");
-    std::memcpy(im.rgb.data(), px.get(), im.rgb.size());
+    if (header.rgba) {
+      composite(px.get());
+    } else if (channels == 3) {
+      im.rgb.resize(pixels * 3);
+      std::memcpy(im.rgb.data(), px.get(), im.rgb.size());
+    } else {
+      im.rgb.resize(pixels * 3);
+      const uint8_t* src = px.get();
+      for (uint64_t i = 0; i < pixels; ++i, src += 4)
+        std::memcpy(&im.rgb[3 * i], key && src[3] < 128 ? key->data() : src, 3);
+    }
   }
-  const auto key = transparency_key(format, bytes);
-  // stb leaves a GIF's transparent pixels black; PIL gives them the palette colour of the transparent index, i.e. the key.
-  if (key && format == Format::Gif) {
-    std::unique_ptr<stbi_uc, StbiFree> rgba(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &comp, 4));
-    if (!rgba) refuse("GIF image cannot be decoded: " + std::string(stbi_failure_reason()));
-    for (uint64_t i = 0; i < pixels; ++i)
-      if (rgba.get()[4 * i + 3] < 128) std::memcpy(&im.rgb[3 * i], key->data(), 3);
-  }
-  apply_orientation(im, exif_orientation(format, bytes));
+  apply_orientation(im, header.orientation);
   return {std::move(im), key};
+}
+
+bool webp_available() { return webp().get_features != nullptr; }
+
+common::ThreadBudget& image_threads() {
+  static common::ThreadBudget budget(image_helper_threads);
+  return budget;
+}
+
+ImageInfo probe_image(std::span<const uint8_t> bytes) {
+  const Header header = read_header(bytes);
+  const bool swap = header.orientation >= 5 && header.orientation <= 8;   // apply_orientation's transposes
+  return {format_names[int(header.format)], swap ? header.height : header.width, swap ? header.width : header.height,
+          header.peak};
 }
 
 Image decode_image(std::span<const uint8_t> bytes) {
@@ -437,6 +652,11 @@ std::pair<uint32_t, uint32_t> smart_resize(uint32_t height, uint32_t width, uint
   }
   if (h_bar > UINT32_MAX || w_bar > UINT32_MAX) refuse("resized image is too large");
   return {uint32_t(h_bar), uint32_t(w_bar)};
+}
+
+PatchGrid patch_grid(uint32_t height, uint32_t width, const ProcessorConfig& cfg) {
+  const auto [h, w] = smart_resize(height, width, cfg.patch * cfg.merge, cfg.min_pixels, cfg.max_pixels);
+  return {1, h / cfg.patch, w / cfg.patch};
 }
 
 namespace {
@@ -528,7 +748,7 @@ std::vector<uint8_t> resize_bicubic_u8(const Image& im, uint32_t out_h, uint32_t
           for (int c = 0; c < 3; ++c) dst[3 * x + c] = uint8_t(std::clamp(acc[c] >> ax.precision, 0, 255));
         }
       }
-    });
+    }, &image_threads());
     src = mid.data();
   }
   if (in_h == out_h) return mid;
@@ -549,7 +769,7 @@ std::vector<uint8_t> resize_bicubic_u8(const Image& im, uint32_t out_h, uint32_t
       uint8_t* dst = &out[size_t(y) * row_bytes];
       for (size_t i = 0; i < row_bytes; ++i) dst[i] = uint8_t(std::clamp(acc[i] >> ay.precision, 0, 255));
     }
-  });
+  }, &image_threads());
   return out;
 }
 
@@ -557,7 +777,8 @@ std::vector<uint8_t> resize_bicubic_u8(const Image& im, uint32_t out_h, uint32_t
 
 Patches preprocess(const Image& image, const ProcessorConfig& cfg) {
   const uint32_t p = cfg.patch, m = cfg.merge, t = cfg.temporal_patch;
-  const auto [rh, rw] = smart_resize(image.height, image.width, p * m, cfg.min_pixels, cfg.max_pixels);
+  const PatchGrid grid = patch_grid(image.height, image.width, cfg);
+  const uint32_t rh = grid.h * p, rw = grid.w * p;
   const std::vector<uint8_t> px = resize_bicubic_u8(image, rh, rw);
 
   // The processor folds the 1/255 rescale into mean and std in float32, then computes (x - mean) / std on the float32
@@ -570,9 +791,9 @@ Patches preprocess(const Image& image, const ProcessorConfig& cfg) {
   }
 
   Patches out;
-  out.grid_t = 1;
-  out.grid_h = rh / p;
-  out.grid_w = rw / p;
+  out.grid_t = grid.t;
+  out.grid_h = grid.h;
+  out.grid_w = grid.w;
   const size_t dim = size_t(3) * t * p * p;
   out.bf16.resize(size_t(out.grid_h) * out.grid_w * dim);
   // Patch order: merge block row, merge block column, row inside the block, column inside the block.
@@ -591,10 +812,20 @@ Patches preprocess(const Image& image, const ProcessorConfig& cfg) {
             for (uint32_t tt = 1; tt < t; ++tt) std::memcpy(first + size_t(tt) * p * p, first, p * sizeof(uint16_t));
           }
       }
-  });
+  }, &image_threads());
 
   out.digest = patches_digest(out.grid_t, out.grid_h, out.grid_w, out.bf16);
   return out;
+}
+
+uint64_t preprocess_peak_bytes(uint32_t height, uint32_t width, const ProcessorConfig& cfg) {
+  const PatchGrid g = patch_grid(height, width, cfg);
+  const uint64_t in = uint64_t(height) * width, out_h = uint64_t(g.h) * cfg.patch, out_w = uint64_t(g.w) * cfg.patch;
+  const uint64_t out = out_h * out_w;
+  const uint64_t mid = out_w != width ? uint64_t(height) * out_w : 0;   // resize_bicubic_u8's horizontal pass
+  const uint64_t patches = 2 * 3 * uint64_t(cfg.temporal_patch) * out;   // bf16 [patches][3 * t * p * p]
+  // and the vertical pass's accumulator rows, the axis weights and the digest's chunk hashes: under 1 MiB
+  return 3 * in + std::max(3 * (mid + out), 3 * out + patches) + (1 << 20);
 }
 
 // The patches are hashed in chunks of a fixed size, so the digest does not depend on how many threads hash them.
@@ -609,7 +840,7 @@ std::array<uint8_t, 32> patches_digest(uint32_t grid_t, uint32_t grid_h, uint32_
     const auto h = server::sha256(reinterpret_cast<const uint8_t*>(bf16.data()) + k * hash_chunk,
                                   std::min(hash_chunk, bytes - k * hash_chunk));
     std::memcpy(&key[12 + 32 * k], h.data(), 32);
-  });
+  }, &image_threads());
   return server::sha256(key.data(), key.size());
 }
 
