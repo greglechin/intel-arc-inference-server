@@ -11,8 +11,8 @@ enum class MemKind { Device, Host, Shared, HostLocked, Reserved };
 // HostLocked is Host memory that cannot be swapped out, when RLIMIT_MEMLOCK covers it:
 // mlock() on a zeMemAllocHost range does nothing (the driver's mapping is VM_PFNMAP|VM_IO,
 // which mlock skips) and the xe/TTM shrinker backs such pages up to swap under memory
-// pressure. So it is our own anonymous memory, mlock()ed, mapped for the devices with
-// zeMemAllocHost's external-system-memory extension (ze_external_memmap_sysmem_ext_desc_t).
+// pressure. So it is our own anonymous memory, mlock()ed, which zeMemAllocHost maps for every
+// card of the context (the driver's use-host-pointer flag).
 // When the limit does not cover it (lock_host_memory) it is a plain Host allocation, as before.
 // Reserved is an address range with nothing mapped (zeVirtualMemReserve, the size rounded up to the device's page for
 // it): runtime::ElasticKv maps the card's physical memory into it and out of it, and unmaps it all before the range

@@ -573,7 +573,7 @@ int main(int argc, char** argv) {
       e.prefill(p);
       e.set_block_hook({});
       CHECK_EQ(logits_at_end.size(), size_t(1));
-      // in the driver's host memory, as b70-serve's prefix cache holds them on two cards (PinnedAlloc, plain Host)
+      // in the driver's host memory, as b70-serve's prefix cache holds them when the memlock limit does not cover it
       l0::Mem st2(*rig.c0, l0::MemKind::Host, e.state_bytes(), size_t(64) << 10),
           kv2(*rig.c0, l0::MemKind::Host, e.kv_bytes(uint32_t(p.size())), size_t(64) << 10);
       const uint32_t at2 = e.pos(), pend2 = e.pending();

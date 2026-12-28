@@ -556,6 +556,10 @@ The prefix cache, Flash-Next's n-gram table and the experts kept in host memory 
 the machine runs short of memory, the graphics driver may move such buffers to swap, and it stops the server's work on a
 card until they are back. The server keeps clear of that:
 
+- **Locked.** When the memlock limit (`ulimit -l`) covers these buffers they are locked and never go to swap, on one
+  card and on two. In Docker that is `--ulimit memlock=-1` (compose: `ulimits: memlock: -1`), in a systemd unit
+  `LimitMEMLOCK=infinity`. The log says `host memory: 35.0 GB locked against swap`, or how much can be swapped out and
+  why. Locked memory counts in full towards a container's memory limit.
 - **At the start** it counts what is really free: `MemAvailable`, which includes the file cache, and under a memory
   limit (a container, a systemd unit) what the limit leaves. `--prefix-cache-gb auto` takes less when less is free, and
   the `prefix cache:` line says so. A size you give that leaves under 8 GiB free is kept, with a warning that names the

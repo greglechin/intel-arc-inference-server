@@ -169,9 +169,7 @@ void upload_experts(Uploader& up, const Q4HostLayer& h, uint32_t experts, const 
   } else if (nh != 0) {
     const auto h0 = std::chrono::steady_clock::now();
     // One pinned range a layer, at most experts x 2.6 MB (1.34 GB): under the 4 GiB a range both cards may map.
-    // Plain Host, not HostLocked: a locked mirror failed tp's startup copies (OUT_OF_DEVICE_MEMORY); it waits for the
-    // two-card startup fix.
-    L.mirror = std::make_unique<l0::Mem>(up.ctx(), l0::MemKind::Host, size_t(nh) * (gu + dn), size_t(2) << 20);
+    L.mirror = std::make_unique<l0::Mem>(up.ctx(), l0::MemKind::HostLocked, size_t(nh) * (gu + dn), size_t(2) << 20);
     uint8_t* m = L.mirror->as<uint8_t>();
     for (uint32_t e = 0, s = 0; e < experts; ++e)
       if (!res[e]) {
@@ -477,7 +475,7 @@ Q4LoadedModel load_tp(const std::vector<l0::Context*>& devices, const Opened& o,
       P.embed = share->parts[0].embed;
       ck.embed();   // read as consumed: the first load's table is the one in use
     } else if (r == 0) {   // the table in host RAM, card 0's part owning it: both cards gather a token's row there
-      P.embed = std::make_shared<l0::Mem>(*devices[0], l0::MemKind::Host, q4_embed_bytes(d));
+      P.embed = std::make_shared<l0::Mem>(*devices[0], l0::MemKind::HostLocked, q4_embed_bytes(d));
       std::memcpy(P.embed->ptr(), ck.embed(), q4_embed_bytes(d));
     }
     P.rope = upload_u(*devices[r], imm[r], rope.data(), rope.size() * 4);
@@ -880,7 +878,7 @@ Q4LoadedModel load_qwen4exp(const std::vector<l0::Context*>& devices, const std:
       P.embed = host_share->parts[0].embed;
       ck.embed();   // read as consumed: the first load's table is the one in use
     } else if (dev == 0) {   // the table in host RAM, device 0's part owning it
-      P.embed = std::make_shared<l0::Mem>(ctx, l0::MemKind::Host, q4_embed_bytes(d));
+      P.embed = std::make_shared<l0::Mem>(ctx, l0::MemKind::HostLocked, q4_embed_bytes(d));
       std::memcpy(P.embed->ptr(), ck.embed(), q4_embed_bytes(d));
     }
     P.hc_sig = upload_u(ctx, imm, sig.data(), sig.size() * 2);
