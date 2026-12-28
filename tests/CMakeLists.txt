@@ -2810,6 +2810,14 @@ fi
     EXPECT "--vision: d1-Omni-2B and d1-2B answer on text ids and read no images")
   b70_serve_reject(cli_reject_serve_d1_request_timeout ${CMAKE_CURRENT_SOURCE_DIR}/model/d1 --request-timeout 30
     EXPECT "--request-timeout: d1-Omni-2B and d1-2B answer each request in one pass")
+  # --kv-pool: the Qwen4 family's pool alone grows into memory that has a host copy
+  b70_serve_reject(cli_reject_serve_kv_pool_model ${B70_NO_MODEL} --kv-pool fixed
+    EXPECT "--kv-pool fixed is for Qwen3.8-Flash-Next and Qwen4-35B-A3B")
+  b70_serve_reject(cli_reject_serve_kv_pool_value ${B70_NO_MODEL} --kv-pool off EXPECT "--kv-pool off: use grow (")
+  foreach(m muse15 inkling2)
+    b70_serve_reject(cli_reject_serve_kv_pool_${m} ${CMAKE_CURRENT_SOURCE_DIR}/model/${m} --kv-pool fixed
+      EXPECT "--kv-pool fixed is for Qwen3.8-Flash-Next and Qwen4-35B-A3B")
+  endforeach()
   b70_serve_reject(cli_reject_serve_flag_unknown ${B70_NO_MODEL} --bogus EXPECT "unknown option '--bogus'")
   b70_serve_reject(cli_reject_serve_flag_extra ${B70_NO_MODEL} extra EXPECT "unexpected extra argument 'extra'")
   b70_serve_reject(cli_reject_serve_flag_no_model --port 1 EXPECT "a snapshot directory or HF repo id is required")
@@ -2832,7 +2840,7 @@ out=$("$bin" --help 2>&1) || { echo "cli_serve_help: --help did not exit 0" >&2;
 for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_help: --help does not name $f" >&2; exit 1; }; done
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
     --host --port --log-requests --metrics --otlp-traces-endpoint --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
-    --layers --kv-cache
+    --layers --kv-cache --kv-pool
     --prefill-backend --vision --vision-max-pixels --vision-min-pixels --vision-sidecar --vision-device --limit-mm-per-prompt)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
   # the same flags, the same defaults.
@@ -7259,6 +7267,8 @@ set(B70_HOST_TESTS
   cli_reject_serve_flag_disk_gb_alone cli_reject_serve_flag_disk_gb_zero cli_reject_serve_flag_disk_missing
   cli_reject_serve_flag_disk_without_ram cli_reject_serve_flag_extra
   cli_reject_serve_flag_layers_zero cli_reject_serve_flag_needs_value cli_reject_serve_flag_no_model
+  cli_reject_serve_kv_pool_inkling2 cli_reject_serve_kv_pool_model cli_reject_serve_kv_pool_muse15
+  cli_reject_serve_kv_pool_value
   cli_reject_serve_flag_port cli_reject_serve_otlp_without_metrics cli_reject_serve_otlp_d1 cli_reject_serve_flag_seqs_zero cli_reject_serve_flag_u32 cli_reject_serve_flag_unknown
   cli_reject_serve_kolibri cli_reject_serve_layers_other cli_reject_serve_missing_snapshot
   cli_reject_serve_pipeline_split_removed cli_reject_serve_pp_removed cli_reject_serve_pp_value

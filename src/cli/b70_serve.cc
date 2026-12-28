@@ -234,6 +234,11 @@ struct Flags {
               "startup measurement (default), gpu reads them over PCIe into the card, cpu\n"
               "computes them on the CPU.")]]
   runtime::qwen4exp::CpuExperts::Mode host_experts = runtime::qwen4exp::CpuExperts::Mode::Adaptive;
+  [[=Help("", "Qwen3.8-Flash-Next and Qwen4-35B-A3B with --max-num-seqs above 1: what a full KV\n"
+              "page pool does. grow (default) takes memory from the experts on the cards, which\n"
+              "keeps a copy of those experts in host memory from the start; fixed keeps the pool\n"
+              "at one --max-len and that host memory free, and the newest request pauses.")]]
+  cli::qwen4exp::DecodeArgs::KvPool kv_pool = cli::qwen4exp::DecodeArgs::KvPool::Grow;
   [[=Help("off|on|P", "image input: the model's vision tower on card 0 (1.2 GB of VRAM at the default\n"
                       "--vision-max-pixels, taken from the context). off: image parts are refused. on: the\n"
                       "checkpoint's own tower; P: another checkpoint's tower and image processor, a directory\n"
@@ -530,6 +535,8 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
                              "stays in this process - drop --vision-sidecar");
   if (f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive)
     throw std::runtime_error("--host-experts: Muse Glimmer 1.5 is a dense model kept on the card; drop the flag");
+  if (f.kv_pool != cli::qwen4exp::DecodeArgs::KvPool::Grow)
+    throw std::runtime_error(cli::qwen4exp::kv_pool_refusal(common::enum_name(f.kv_pool)));
   if (f.parallel != cli::Parallel::Auto && f.parallel != cli::Parallel::One && f.parallel != cli::Parallel::Tp)
     throw std::runtime_error("--parallel " + std::string(common::enum_name(f.parallel)) +
                              ": Muse Glimmer 1.5 serves on one card (--parallel 1) or two cards (--parallel tp or auto)");
@@ -741,6 +748,8 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                              "stays in this process - drop --vision-sidecar");
   if (f.host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive)
     throw std::runtime_error("--host-experts: Inkling 2 Mini keeps every expert on the card; drop the flag");
+  if (f.kv_pool != cli::qwen4exp::DecodeArgs::KvPool::Grow)
+    throw std::runtime_error(cli::qwen4exp::kv_pool_refusal(common::enum_name(f.kv_pool)));
   const runtime::PrefillBackend backend = f.prefill_backend.value;
   // The int8 prompt pass (opt-in) runs on the int8 cache, as b70-decode's.
   const bool int8_pass = backend == runtime::PrefillBackend::L0Int8;
@@ -2784,6 +2793,8 @@ int run(int argc, char** argv) {
   const auto host_experts = f.host_experts;
   if (host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive && !is_q4)
     throw std::runtime_error(cli::qwen4exp::host_experts_refusal(common::enum_name(host_experts)));
+  if (f.kv_pool != cli::qwen4exp::DecodeArgs::KvPool::Grow && !is_q4)
+    throw std::runtime_error(cli::qwen4exp::kv_pool_refusal(common::enum_name(f.kv_pool)));
   const auto& n_gram = cli::qwen4exp::n_gram_location(f.n_gram_location, f.ple_table);
   const auto ple_table = n_gram.value;
   if (n_gram.given && !is_q4) throw std::runtime_error(cli::qwen4exp::ple_table_refusal(common::enum_name(ple_table)));
@@ -2986,6 +2997,7 @@ int run(int argc, char** argv) {
     qa.host_experts = host_experts;
     qa.host_experts_given = host_experts != runtime::qwen4exp::CpuExperts::Mode::Adaptive;
     qa.ple_table = ple_table;
+    qa.kv_pool = f.kv_pool;
     qa.weights_cache = f.weights_cache;
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;

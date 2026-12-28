@@ -123,6 +123,7 @@ Requests do not affect each other's output ([19-reproducibility.md](19-reproduci
 
 On Qwen4-35B-A3B and Qwen3.8-Flash-Next the pool grows into the memory of the expert cache when requests need more
 context, and gives it back when they end. Experts that leave the card are served from host memory with the same results.
+Their copies there are pinned at load; `--kv-pool fixed` keeps the pool at its first size and does without them.
 On Muse Glimmer 1.5 with `--prefill-backend l0` it grows into the memory of the bf16 weight copies the prompt pass keeps;
 a weight without its copy is unpacked again for every chunk of a prompt, with the same results.
 

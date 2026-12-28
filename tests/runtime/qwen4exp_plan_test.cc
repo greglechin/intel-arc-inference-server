@@ -86,6 +86,10 @@
 //       Qwen4-35B-A3B one card and tp, Flash-Next tp, l0 / l0-int8 x kv bf16 / int8 x 1 to 16 requests at --max-len auto
 //       and 65536: one request keeps a fixed pool; several get whole segments of 16 pages, borrowable down to each
 //       card's floor and never past every request at the cap, and the plan with the segments fits.
+//       --kv-pool fixed (fixed_pool_case) over the same configurations at --max-len auto and the trained context: it
+//       starts wherever the growing pool does, at the same context and prompt chunk, with a pool of one --max-len that
+//       borrows nothing, no more host memory for the experts - less wherever the other may borrow experts' memory -
+//       and a plan that fits.
 //   21. Flash-Next with int3 experts and its DFlash 2 drafter under tp, l0 / l0-int8 x kv bf16 / int8, one request:
 //       --max-len auto keeps every routed expert on the cards, 65536 with the bf16 KV cache.
 #include <fcntl.h>
@@ -521,6 +525,68 @@ void elastic_case(ElasticStat& st, const Qwen4ExpDesc& d0, bool tp, bool i8, boo
   std::printf("%s: max_len %u, the pool %u pages, up to %u segments of %u (%.3f GB a segment on card 0) to %u; the "
               "cache keeps %.3f GB\n", what.c_str(), s.max_len, base, s.desc.pool_borrow, seg.pages,
               seg.bytes[0] / 1e9, ceiling, ep.floor[0] / 1e9);
+}
+
+// --kv-pool fixed against the growing pool on the same serve: refused only where that is, else the same context and
+// prompt chunk, one --max-len of pages and none borrowed, no more experts in host memory, and the plan fits the cards.
+struct FixedStat {
+  size_t cases = 0, refused = 0, less = 0;   // `less`: plans with fewer bytes of experts in host memory
+};
+void fixed_pool_case(FixedStat& st, const Qwen4ExpDesc& d0, bool tp, bool i8, bool kv8, uint32_t n, cli::MaxLenArg len,
+                     const std::string& snapshot) {
+  Qwen4ExpDesc d = d0;
+  d.kv8 = kv8;
+  d.pf_int8 = i8;
+  d.seqs = n;
+  cli::qwen4exp::DecodeArgs a = serve_args(d, tp, false, len, true, nullptr);
+  const auto settled = [&](cli::qwen4exp::DecodeArgs::KvPool pool) -> std::optional<cli::qwen4exp::Settled> {
+    a.kv_pool = pool;
+    try {
+      return settle_quiet(d, a, snapshot);
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  };
+  const auto grow = settled(cli::qwen4exp::DecodeArgs::KvPool::Grow);
+  const auto fixed = settled(cli::qwen4exp::DecodeArgs::KvPool::Fixed);
+  if (!grow) {
+    ++st.refused;
+    return;
+  }
+  CHECK(fixed.has_value());
+  CHECK_EQ(fixed->max_len, grow->max_len);
+  CHECK_EQ(fixed->pf_rows, grow->pf_rows);
+  CHECK_EQ(fixed->desc.pool_seg, 0u);
+  CHECK_EQ(fixed->desc.pool_borrow, 0u);
+  const uint32_t pages = n > 1 ? runtime::kv_pages(fixed->max_len) : 0;
+  CHECK_EQ(rq::pool_pages(fixed->desc, fixed->max_len), pages);
+  CHECK_EQ(rq::pool_ceiling(fixed->desc, fixed->max_len), pages);
+  const auto host = [&](const cli::qwen4exp::Settled& s) {
+    return tp ? s.tier->host_bytes(model::q4_tp_card(s.desc, 0)) + s.tier1->host_bytes(model::q4_tp_card(s.desc, 1))
+              : s.tier->host_bytes(s.desc);
+  };
+  const size_t hg = host(*grow), hf = host(*fixed);
+  CHECK(hf <= hg);
+  if (grow->desc.pool_borrow == 0) CHECK_EQ(hf, hg);
+  if (grow->desc.pool_borrow != 0 && hg != 0) CHECK(hf < hg);   // else the segments take only what the experts leave
+  std::vector<rq::DevicePlan> pl =
+      tp ? rq::tp_plan(fixed->desc, fixed->placement, fixed->max_len, true, true, false, true, fixed->pf_rows)
+         : rq::plan(fixed->desc, fixed->placement, fixed->max_len, true, true, false, true, fixed->pf_rows);
+  if (tp)
+    for (uint32_t r = 0; r < 2; ++r) {
+      std::vector<rq::DevicePlan> c{pl[r]};
+      rq::apply_tier(c, model::q4_tp_card(fixed->desc, r), r == 0 ? *fixed->tier : *fixed->tier1);
+      pl[r] = c[0];
+    }
+  else
+    rq::apply_tier(pl, fixed->desc, *fixed->tier);
+  CHECK(rq::fits(pl, {kCard - fixed->slabs_held[0], kCard - fixed->slabs_held[1]}, kReserve));
+  ++st.cases;
+  st.less += hf < hg;
+  if (hf < hg)
+    std::printf("%s %s, %s, kv %s, %u request(s), max_len %u: --kv-pool fixed keeps %.3f GB of experts in host memory, "
+                "grow %.3f GB\n", d.name.c_str(), tp ? "tp" : "one card", i8 ? "l0-int8" : "l0", kv8 ? "int8" : "bf16",
+                n, fixed->max_len, hf / 1e9, hg / 1e9);
 }
 
 // The prompt pass's resident slabs as b70-serve settles them (cli::qwen4exp::settle, the MTP head or the drafter `df`)
@@ -2186,6 +2252,17 @@ int main(int argc, char** argv) {
     std::printf("Qwen4-35B-A3B's KV pool growing into the expert cache: %zu plans (one card, tp; l0 / l0-int8; kv bf16 "
                 "/ int8; 1, 4, 8 and 16 requests; --max-len auto and 65536), %zu of them may borrow, up to %u segments\n",
                 es.cases, es.growing, es.most);
+    FixedStat fs;   // and without it (--kv-pool fixed), at the default and the largest context
+    for (const bool tp : {false, true})
+      for (const bool i8 : {false, true})
+        for (const bool kv8 : {false, true})
+          for (const uint32_t n : {1u, 4u, 8u, 16u}) {
+            if (n > rq::max_seqs(tp ? 2 : 1)) continue;
+            for (const cli::MaxLenArg len : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, m.trained_max_len}})
+              fixed_pool_case(fs, m, tp, i8, kv8, n, len, snapshot);
+          }
+    std::printf("Qwen4-35B-A3B with --kv-pool fixed: %zu plans fit, %zu with fewer experts in host memory; %zu refused "
+                "with either pool\n", fs.cases, fs.less, fs.refused);
     // the prompt pass's resident slabs (slab_case): every mode, pass and KV form, 1 and the most requests (and tp's 8,
     // the most with the drafter's row cards), the MTP head and the DFlash 2 drafter, at --max-len auto (the default)
     // and the trained 1M (the largest): on two 32.53 GB cards auto keeps them resident everywhere; at 1M they stay
@@ -2856,6 +2933,15 @@ int main(int argc, char** argv) {
           for (const cli::MaxLenArg len : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, 65536}})
             elastic_case(es, ours, true, i8, kv8, n, len, snapshot);
     CHECK(es.growing > 0);   // the tier's cache leaves room past its floor
+    FixedStat fs;
+    for (const bool i8 : {false, true})
+      for (const bool kv8 : {false, true})
+        for (const uint32_t n : {1u, 2u, 4u, 8u, 16u})
+          for (const cli::MaxLenArg len : {cli::MaxLenArg{true, 0}, cli::MaxLenArg{false, ours.trained_max_len}})
+            fixed_pool_case(fs, ours, true, i8, kv8, n, len, snapshot);
+    CHECK(fs.less > 0);
+    std::printf("Flash-Next with --kv-pool fixed under tp: %zu plans fit, %zu with fewer experts in host memory; %zu "
+                "refused with either pool\n", fs.cases, fs.less, fs.refused);
     std::printf("Flash-Next's KV pool growing into the expert cache under tp: %zu plans, %zu of them may borrow, up to "
                 "%u segments\n", es.cases, es.growing, es.most);
   }

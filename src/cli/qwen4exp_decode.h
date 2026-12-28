@@ -158,6 +158,11 @@ struct DecodeArgs {
     Ram [[=common::Name("ram", "pinned in host memory")]],
     Auto [[=common::Name("auto", "ram when host memory holds the table, else ssd")]],
   } ple_table = PleTable::Ssd;
+  // --kv-pool: what several requests' KV page pool does when it is full with no idle session (one request has none).
+  enum class KvPool {
+    Grow [[=common::Name("grow", "the pool grows into the expert cache, whose experts have a copy in host memory")]],
+    Fixed [[=common::Name("fixed", "the pool stays one --max-len and the newest request pauses")]],
+  } kv_pool = KvPool::Grow;
   std::string weights_cache;    // --weights-cache DIR (empty: off; loader/weights_cache.h)
   // b70-serve --max-num-seqs: the requests whose state each card holds (Qwen4ExpDesc::seqs) - settle plans each one's
   // state and scratch and, above 1, the KV page pool of every request's pages at max_len, so the experts kept resident
@@ -201,6 +206,11 @@ inline std::string ple_table_refusal(const std::string& v) {
 inline std::string host_experts_refusal(const std::string& v) {
   return "--host-experts " + v + " is for Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose experts that do not fit "
          "the cards sit in host memory; this model keeps every weight on the cards - drop --host-experts";
+}
+// --kv-pool fixed on any other model: refused before the device (grow is silent there).
+inline std::string kv_pool_refusal(const std::string& v) {
+  return "--kv-pool " + v + " is for Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose KV page pool grows into the memory of "
+         "the experts; this model's pool takes no host memory - drop --kv-pool";
 }
 inline void check_args(const DecodeArgs& a) {
   if (is_flash_next(a.path)) {
@@ -436,6 +446,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
                    dp.device, bytes > bf16 ? "bf16 and int8" : "bf16", bytes / 1e9, s.max_len);
       }
   };
+  const bool grows = a.kv_pool == DecodeArgs::KvPool::Grow;   // else no segments: the pool keeps its first pages
   // Several requests beside an expert cache: the segments the KV page pool may borrow from it (rq::elastic_plan: down
   // to the cache's floor, no more than every request at the cap needs), fewer while host memory would not hold the
   // experts the smaller tier leaves there (`host(b)`: the pinned bytes at budget b); returns the budget less them.
@@ -468,7 +479,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     s.placement = model::Q4Placement::tp2(d, model::Q4TpEnds::Split);
     const char* forced = std::getenv("B70_Q4_RESIDENT");
     // several requests beside the expert cache: the pool's pages in whole segments, so it can grow into the cache
-    const rq::PoolSeg seg = whole && !forced && rq::pooled(d) ? rq::pool_seg(d, true, hd) : rq::PoolSeg{};
+    const rq::PoolSeg seg = whole && !forced && grows && rq::pooled(d) ? rq::pool_seg(d, true, hd) : rq::PoolSeg{};
     s.desc.pool_seg = seg.pages;
     const model::Qwen4ExpDesc card = model::q4_tp_card(d, 0);
     std::string prof_path;
@@ -603,7 +614,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
     s.desc = full;
     const model::Qwen4ExpDesc& d = s.desc;
     // several requests beside the expert cache: the pool's pages in whole segments, so it can grow into the cache
-    const rq::PoolSeg seg = !forced && rq::pooled(d) ? rq::pool_seg(d, false, hd) : rq::PoolSeg{};
+    const rq::PoolSeg seg = !forced && grows && rq::pooled(d) ? rq::pool_seg(d, false, hd) : rq::PoolSeg{};
     s.desc.pool_seg = seg.pages;
     std::string prof_path;
     const std::vector<uint32_t> prof = loader::load_q4_profile(snapshot, full, &prof_path);
