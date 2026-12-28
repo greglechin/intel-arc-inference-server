@@ -2615,15 +2615,24 @@ void Scheduler::calls_failed(const std::vector<std::shared_ptr<Job>>& jobs, cons
 
 bool Scheduler::pause(uint32_t slot) {
   if (!cache_) return false;
-  std::shared_ptr<Job> newest;
+  std::shared_ptr<Job> newest, reading;
   uint32_t decoding = 0;
   for (const auto& j : impl_->slots) {
-    if (!j || j->state != Job::State::Decoding || !same_pool(static_cast<uint32_t>(j->slot), slot))
-      continue;
-    ++decoding;
-    if (!newest || j->order > newest->order) newest = j;
+    if (!j || !same_pool(static_cast<uint32_t>(j->slot), slot)) continue;
+    std::shared_ptr<Job>& last = j->state == Job::State::Decoding ? newest : reading;
+    decoding += j->state == Job::State::Decoding;
+    if (!last || j->order > last->order) last = j;
   }
-  if (decoding < 2) return false;   // alone on the card it would wait for its own pages
+  if (decoding < 2 && !reading) return false;   // alone on the card it would wait for its own pages
+  if (decoding < 2 && reading->order > newest->order) {
+    cache_->settle();   // copies of its snapshots may still read the pages it gives back
+    const uint32_t s = static_cast<uint32_t>(reading->slot), pages = engine_.pages_held(s), at = reading->prefilled;
+    requeue(reading);
+    std::print(stderr, "scheduler: kv pool full with no idle session - slot {:d}'s request (the newest, {:d} of its "
+                       "{:d} prompt positions read) waits: {:d} KV pages back to the pool; it reads on from its last "
+                       "snapshot in the prefix cache\n", s, at, reading->req.prompt.size(), pages);
+    return true;
+  }
   // The id its next step takes, through the rules now where the round before left it for that step (peek_next): the
   // resume feeds it to the decode step, so nothing the prompt pass rounds its own way stands between the two.
   if (!newest->peeked) {

@@ -1544,6 +1544,72 @@ void test_pool_pauses_newest() {
               "without a store the asker ends with length\n", replays[1], replays[0]);
 }
 
+// A full pool with one request decoding beside a prompt still being read: the newer of the two leaves the card, the
+// prompt back to the queue or the answer paused, and both get the ids they get alone.
+void test_pool_full_beside_a_prompt() {
+  MockBatchEngine::pass_rounds = true;
+  size_t back = 0, reads = 0;
+  for (const uint32_t spec : {0u, 2u})
+    for (uint32_t n = 1; n <= 140; ++n) {   // Y arrives after X's n-th id
+      const Spec x{P(84, 60), 150, {}}, y{P(85, 60), 60, {}};
+      MockBatchEngine eng(2, 256);
+      eng.spec = spec;
+      eng.blk = 16;
+      eng.pool = 16;   // one max_len: both prompts, not both answers
+      eng.peek = true;
+      configure(eng);
+      MallocAlloc alloc;
+      server::PrefixSlots cache(eng, size_t(1) << 26, alloc);
+      Scheduler s(eng, opts(4), &cache);
+      Out ox, oy;
+      CHECK(s.submit(make(x, ox, eng)) != nullptr);
+      while (ox.ids.size() < n) s.tick();
+      const auto jy = s.submit(make(y, oy, eng));
+      CHECK(jy != nullptr);
+      bool in = false;
+      while (oy.ids.empty()) {
+        s.tick();
+        back += in && s.waiting() != 0;   // it had a slot and waits again
+        in = s.waiting() == 0;
+      }
+      drain(s);
+      for (const std::string& e : eng.events) reads += e.starts_with("prefill 1:");
+      same_as_alone("a full pool beside a prompt, X", x, ox, 256);
+      same_as_alone("a full pool beside a prompt, Y", y, oy, 256);
+    }
+  CHECK(back > 0);
+  // the older one's prompt is the longer: the newer answer, begun beside an earlier one, pauses for it
+  size_t paused = 0;
+  {
+    const Spec w{P(83, 20), 10, {}}, x{P(84, 24000), 40, {}}, y{P(85, 100), 200, {}};
+    MockBatchEngine eng(3, 1513 * 16);
+    eng.blk = 16;
+    eng.pool = 1513;   // X's 1502 pages, W's 3 and Y's first 8: W's go to Y once it has ended
+    eng.pass = 256;
+    eng.peek = true;
+    configure(eng);
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, size_t(1) << 28, alloc);
+    Scheduler s(eng, opts(), &cache);
+    Out ow, ox, oy;
+    CHECK(s.submit(make(w, ow, eng)) != nullptr);
+    while (ow.ids.empty()) s.tick();
+    CHECK(s.submit(make(x, ox, eng)) != nullptr);
+    CHECK(s.submit(make(y, oy, eng)) != nullptr);
+    while (ox.ids.empty()) {
+      s.tick();
+      paused += !oy.ids.empty() && s.waiting() != 0;
+    }
+    drain(s);
+    same_as_alone("a full pool beside an older prompt, X", x, ox, 1513 * 16);
+    same_as_alone("a full pool beside an older prompt, Y", y, oy, 1513 * 16);
+  }
+  CHECK(paused > 0);
+  MockBatchEngine::pass_rounds = false;
+  std::printf("pool: full while a prompt is read: the prompt went back to the queue %zu times (%zu prompt calls), an "
+              "answer paused for an older prompt; every request's ids those it gets alone\n", back, reads);
+}
+
 // A call whose second card came too late, at every point of three requests' lives: each request the call lost is computed
 // again once, every id it sent kept and none sent twice, and gets the ids it gets alone - on an engine whose prompt pass
 // rounds its own way; one that kept its state goes on. A second time the error says what to do, and the requests after it
@@ -4031,6 +4097,7 @@ void run_all() {
   test_pool_shared_first_id();
   test_pool_given_up_session_holds_nothing();
   test_pool_pauses_newest();
+  test_pool_full_beside_a_prompt();
   test_pause_counts_ids_once();
   test_late_partner();
   test_pool_borrows();

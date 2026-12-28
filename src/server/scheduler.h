@@ -586,8 +586,9 @@ class Scheduler {
   // into host memory as the card holds them (SlotCacheIface::park), its pages back, itself at the head of the queue; its
   // grant puts them back and feeds its pending id to the decode step, so its text is the one it writes without a pause.
   // Where the host memory has no room, its prompt is read as at its first grant and every id it kept is replayed
-  // through the decode step. False (nothing done) without a prefix store or with
-  // no other decoding request on the card.
+  // through the decode step. With one request decoding beside prompts still being read, the newest of them all leaves
+  // it: a prompt goes back to the queue and reads on from its last snapshot. False (nothing done) without a prefix
+  // store or with no other request on the card.
   bool pause(uint32_t slot);
   bool consume_peeked(const std::shared_ptr<Job>& job);
   void requeue(const std::shared_ptr<Job>& job)
