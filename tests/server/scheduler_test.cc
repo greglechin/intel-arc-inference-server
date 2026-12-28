@@ -1714,6 +1714,48 @@ void test_pool_full_newest_of_all() {
               "request's ids those it gets alone\n", back, again);
 }
 
+// A prompt put back to the queue keeps what the prefix cache has of it. In a store too small for that and the older
+// request's end, the end stored while the prompt waits does not push its snapshots out: no position is read twice.
+void test_pool_full_holds_the_prompt_read() {
+  MockBatchEngine::pass_rounds = true;
+  size_t used = 0;   // the store's bytes as the prompt goes back
+  for (const bool tight : {false, true}) {
+    const Spec x{P(84, 60), 150, {}}, y{P(85, 160), 20, {}};
+    MockBatchEngine eng(2, 512);
+    eng.blk = 16;
+    eng.cut = 16;    // every prompt call ends on a snapshot point
+    eng.pool = 17;   // X's prompt with a page of answer, and Y's
+    eng.peek = true;
+    configure(eng);
+    MallocAlloc alloc;
+    server::PrefixSlots cache(eng, tight ? used + 256 : size_t(1) << 26, alloc);
+    Scheduler s(eng, opts(16), &cache);
+    Out ox, oy;
+    CHECK(s.submit(make(x, ox, eng)) != nullptr);
+    while (ox.ids.size() < 15) s.tick();
+    CHECK(s.submit(make(y, oy, eng)) != nullptr);
+    const size_t from = eng.events.size();
+    size_t back = 0;
+    bool in = false;
+    while (oy.ids.empty()) {
+      s.tick();
+      if (in && s.waiting() != 0 && back++ == 0 && !tight) used = cache.cache().bytes_used();
+      in = s.waiting() == 0;
+    }
+    drain(s);
+    CHECK_EQ(back, size_t(1));
+    size_t rows = 0;   // X's prompt was in before Y came: every prompt call from there on is Y's
+    for (size_t i = from; i < eng.events.size(); ++i)
+      if (const std::string& e = eng.events[i]; e.starts_with("prefill")) rows += std::stoul(e.substr(e.find(':') + 1));
+    CHECK_EQ(rows, y.prompt.size());
+    same_as_alone("a prompt put back, X", x, ox, 512);
+    same_as_alone("a prompt put back, Y", y, oy, 512);
+  }
+  MockBatchEngine::pass_rounds = false;
+  std::printf("pool: a prompt put back to the queue read on from where it stopped, also where the store had no room "
+              "for it and the older request's end: no position read twice\n");
+}
+
 // A full pool where each request steps on its own (tp: a request a "card", one pool): the newest one's step or prompt
 // chunk may still run when another finds no page. What ran counts before the request leaves the card: no id twice, none
 // lost.
@@ -4272,6 +4314,7 @@ void run_all() {
   test_pool_pauses_newest();
   test_pool_full_beside_a_prompt();
   test_pool_full_newest_of_all();
+  test_pool_full_holds_the_prompt_read();
   test_pool_full_beside_a_running_step();
   test_pause_counts_ids_once();
   test_late_partner();

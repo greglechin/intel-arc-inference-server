@@ -2649,7 +2649,6 @@ bool Scheduler::pause(uint32_t slot) {
     return true;
   }
   if (prompt) {
-    cache_->settle();   // copies of its snapshots may still read the pages it gives back
     const uint32_t s = static_cast<uint32_t>(reading->slot), pages = engine_.pages_held(s), at = reading->prefilled;
     // A resumed request whose pending id is not yet replayed: the card holds what was parked, and it is parked again
     // (as the grant that finds no page does) - put back as a prompt, its whole answer would be replayed.
@@ -2658,12 +2657,18 @@ bool Scheduler::pause(uint32_t slot) {
     } catch (const std::exception& e) {
       std::print(stderr, "scheduler: a paused request's session on slot {:d} was not saved: {}\n", s, e.what());
     }
+    // Any other prompt: what the prefix cache has of it is held until its next grant, as an evicted idle session's
+    // entries are - else the entries stored while it waits push them out and it starts again. The copies of its
+    // snapshots end first (they may still read the pages it gives back).
+    const uint32_t held = reading->parked != 0 ? 0 : cache_->evict(s, UINT32_MAX);
     requeue(reading);
     std::print(stderr, "scheduler: kv pool full with no idle session - slot {:d}'s request (the newest, {:d} of its "
                        "{:d} prompt positions read) waits: {:d} KV pages back to the pool; {}\n", s, at,
                reading->req.prompt.size(), pages,
                reading->parked != 0 ? "its positions are in host memory until it resumes"
-                                    : "it reads on from its last snapshot in the prefix cache");
+               : held != 0 ? std::format("the prefix cache holds its first {:d} until it is back", held)
+                           : "the prefix cache has no snapshot where it stopped, so it reads on from an earlier one "
+                             "or from the start");
     return true;
   }
   // The id its next step takes, through the rules now where the round before left it for that step (peek_next): the
