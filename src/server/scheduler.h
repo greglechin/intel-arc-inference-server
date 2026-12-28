@@ -538,6 +538,7 @@ class Scheduler {
   // consumed, or before the first id (budget 0).
   void force(const std::shared_ptr<Job>& job);
   bool overlapped_prefills(bool after_step);   // join the finished chunks, start the next ones
+  void join_chunk(uint32_t slot);
   bool card_busy(uint32_t card) const;         // replica x slots: a chunk still runs on the card
   std::vector<bool> chunk_on_card() const;     // replica x slots: a chunk not yet joined on the card
   bool decode_round();
@@ -548,6 +549,7 @@ class Scheduler {
   void spec_results(const std::vector<std::shared_ptr<Job>>& jobs, const std::vector<BatchEngineIface::SpecRow>& rows,
                     std::function_ref<std::vector<std::vector<uint32_t>>()> step);
   bool spec_cards();
+  void join_step(uint32_t card);
   void finish(const std::shared_ptr<Job>& job, Finish::Reason reason, std::string error = {});
   void publish_kv_usage();     // tick thread: kv_usage()'s value
   void publish_pool_status();  // tick thread: pool_status()'s value
@@ -587,8 +589,9 @@ class Scheduler {
   // grant puts them back and feeds its pending id to the decode step, so its text is the one it writes without a pause.
   // Where the host memory has no room, its prompt is read as at its first grant and every id it kept is replayed
   // through the decode step. With one request decoding beside prompts still being read, the newest of them all leaves
-  // it: a prompt goes back to the queue and reads on from its last snapshot. False (nothing done) without a prefix
-  // store or with no other request on the card.
+  // it: a prompt goes back to the queue and reads on from its last snapshot. Where its step or chunk still runs, that
+  // is joined instead (true: the asker looks for a page again). False (nothing done) without a prefix store or with no
+  // other request on the card.
   bool pause(uint32_t slot);
   bool consume_peeked(const std::shared_ptr<Job>& job);
   void requeue(const std::shared_ptr<Job>& job)

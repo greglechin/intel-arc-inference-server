@@ -2010,6 +2010,22 @@ bool Scheduler::spec_round() {
   return true;
 }
 
+// A card's step joined, waited for where it still runs: its rows' ids go through the requests' rules.
+void Scheduler::join_step(uint32_t c) {
+  Impl::CardStep& st = impl_->steps[c];
+  st.on = false;
+  --impl_->steps_inflight;
+  if (impl_->step_log)   // the card's step, from its start to this join
+    std::print(stderr, "step log: {:.3f} decode {:.1f} ms {:d} requests\n", impl_->step_t0[c],
+               (now() - impl_->step_t0[c]) * 1e3, st.jobs.size());
+  const common::RoundTimed timed(impl_->round(c));
+  spec_results(st.jobs, st.rows, [&] { return engine_.step_spec_end(c); });
+  if (common::round_parts)
+    std::print(stderr, "step log: card {:d} {}\n", c, common::round_parts->end(st.jobs.size()));
+  st.jobs.clear();
+  st.rows.clear();
+}
+
 // Per-card stepping (BatchEngineIface::steps_per_card, --parallel replica): each card's step starts as soon as that card
 // is free and is joined when it is done, so a card never waits for the other's step (a 1-row step beside an 8-row
 // verify). Each card's rows and calls are the ones the joined step gave them: the same policy calls, in the same order.
@@ -2019,18 +2035,8 @@ bool Scheduler::spec_cards() {
   for (uint32_t c = 0; c < impl_->n_cards; ++c) {
     Impl::CardStep& st = impl_->steps[c];
     if (!st.on || !engine_.step_ready(c)) continue;
-    st.on = false;
     joined[c] = true;
-    --impl_->steps_inflight;
-    if (impl_->step_log)   // the card's step, from its start to this join
-      std::print(stderr, "step log: {:.3f} decode {:.1f} ms {:d} requests\n", impl_->step_t0[c],
-                 (now() - impl_->step_t0[c]) * 1e3, st.jobs.size());
-    const common::RoundTimed timed(impl_->round(c));
-    spec_results(st.jobs, st.rows, [&] { return engine_.step_spec_end(c); });
-    if (common::round_parts)
-      std::print(stderr, "step log: card {:d} {}\n", c, common::round_parts->end(st.jobs.size()));
-    st.jobs.clear();
-    st.rows.clear();
+    join_step(c);
     did = true;
   }
   // A card with a request waiting to prefill runs that chunk first (overlapped_prefills after the step): chunk, step,
@@ -2182,6 +2188,29 @@ std::vector<bool> Scheduler::chunk_on_card() const {
   return on;
 }
 
+// A slot's prompt chunk joined, waited for where it still runs.
+void Scheduler::join_chunk(uint32_t s) {
+  const std::shared_ptr<Job> j = impl_->slots[s];
+  std::exception_ptr error;
+  try {
+    engine_.prefill_end(s);
+  } catch (...) {
+    error = std::current_exception();
+  }
+  j->inflight = false;
+  --impl_->inflight;
+  PrefillCall call;
+  call.jobs.push_back(j);
+  call.chunks.push_back(j->chunk);
+  j->fin.prefill_ms += (now() - impl_->call_t0[impl_->slot_card[s]]) * 1e3;
+  if (const uint32_t c = impl_->slot_card[s]; impl_->call_rows[c] != 0) {   // the card's call, joined first here
+    prefill_timed(c, impl_->call_rows[c], impl_->call_reqs[c], (now() - impl_->call_t0[c]) * 1e3);
+    impl_->call_rows[c] = 0;
+    impl_->call_reqs[c] = 0;
+  }
+  prefill_done(call, error);
+}
+
 // the overlapping engine's prefills. Joins every slot whose chunk is done (its
 // prefill_done: the cache hooks, Decoding when the prompt is in), then starts the next chunk of
 // every prefilling slot with none in flight - all of them in one prefill_begin, so two prompts
@@ -2194,26 +2223,9 @@ std::vector<bool> Scheduler::chunk_on_card() const {
 bool Scheduler::overlapped_prefills(bool after_step) {
   bool did = false;
   for (uint32_t s = 0; s < impl_->n_slots && !after_step; ++s) {
-    const std::shared_ptr<Job> j = impl_->slots[s];
+    const std::shared_ptr<Job>& j = impl_->slots[s];
     if (!j || !j->inflight || !engine_.prefill_ready(s)) continue;
-    std::exception_ptr error;
-    try {
-      engine_.prefill_end(s);
-    } catch (...) {
-      error = std::current_exception();
-    }
-    j->inflight = false;
-    --impl_->inflight;
-    PrefillCall call;
-    call.jobs.push_back(j);
-    call.chunks.push_back(j->chunk);
-    j->fin.prefill_ms += (now() - impl_->call_t0[impl_->slot_card[s]]) * 1e3;
-    if (const uint32_t c = impl_->slot_card[s]; impl_->call_rows[c] != 0) {   // the card's call, joined first here
-      prefill_timed(c, impl_->call_rows[c], impl_->call_reqs[c], (now() - impl_->call_t0[c]) * 1e3);
-      impl_->call_rows[c] = 0;
-      impl_->call_reqs[c] = 0;
-    }
-    prefill_done(call, error);
+    join_chunk(s);
     did = true;
   }
   std::vector<bool> taken(impl_->n_cards, false), decoding(impl_->n_cards, false);
@@ -2624,7 +2636,19 @@ bool Scheduler::pause(uint32_t slot) {
     if (!last || j->order > last->order) last = j;
   }
   if (decoding < 2 && !reading) return false;   // alone on the card it would wait for its own pages
-  if (decoding < 2 && reading->order > newest->order) {
+  // Its step or prompt chunk may still run (tp: each request steps on its own): joined first, the step's ids sent and
+  // counted before it leaves - and the asker looks again, as they may have ended it.
+  const bool prompt = decoding < 2 && reading->order > newest->order;
+  const uint32_t at_slot = static_cast<uint32_t>((prompt ? reading : newest)->slot), card = impl_->slot_card[at_slot];
+  if (impl_->slots[at_slot]->inflight) {
+    join_chunk(at_slot);
+    return true;
+  }
+  if (impl_->per_card && impl_->steps[card].on) {
+    join_step(card);
+    return true;
+  }
+  if (prompt) {
     cache_->settle();   // copies of its snapshots may still read the pages it gives back
     const uint32_t s = static_cast<uint32_t>(reading->slot), pages = engine_.pages_held(s), at = reading->prefilled;
     requeue(reading);

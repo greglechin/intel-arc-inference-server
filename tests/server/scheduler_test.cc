@@ -1610,6 +1610,75 @@ void test_pool_full_beside_a_prompt() {
               "answer paused for an older prompt; every request's ids those it gets alone\n", back, reads);
 }
 
+// A full pool where each request steps on its own (tp: a request a "card", one pool): the newest one's step or prompt
+// chunk may still run when another finds no page. What ran counts before the request leaves the card: no id twice, none
+// lost.
+void test_pool_full_beside_a_running_step() {
+  struct OnePool : MockBatchEngine {
+    using MockBatchEngine::MockBatchEngine;
+    uint32_t step_polls = 0;
+    std::map<uint32_t, std::vector<std::vector<uint32_t>>> result;
+    std::map<uint32_t, uint32_t> left;   // per request with a step in flight: polls until it is done
+    size_t under_step = 0, under_chunk = 0;
+    uint32_t card_of(uint32_t s) override { return s; }
+    uint32_t pool_group(uint32_t) override { return 0; }
+    uint32_t card_pool_pages(uint32_t) override { return pool; }
+    uint32_t card_pages_free(uint32_t) override { return pages_free(); }
+    void reset(uint32_t s) override {
+      under_step += left.contains(s);
+      under_chunk += busy.contains(s);
+      MockBatchEngine::reset(s);
+    }
+    bool steps_per_card() override { return true; }
+    void step_spec_begin(const std::vector<SpecRow>& rows) override {
+      const uint32_t c = rows.at(0).slot;
+      result[c] = step_spec(rows);
+      left[c] = step_polls;
+    }
+    bool step_ready(uint32_t c) override {
+      const auto it = left.find(c);
+      return it == left.end() || it->second == 0 || --it->second == 0;
+    }
+    std::vector<std::vector<uint32_t>> step_spec_end(uint32_t c) override {
+      left.erase(c);
+      return std::move(result.at(c));
+    }
+  };
+  MockBatchEngine::pass_rounds = true;
+  size_t replays = 0, under_step = 0, under_chunk = 0;
+  for (const uint32_t polls : {0u, 1u, 3u})
+    for (uint32_t n = 1; n <= 140; ++n) {   // Y arrives after X's n-th id: read or writing when the pool is full
+      const Spec x{P(84, 60), 150, {}}, y{P(85, 60), 120, {}};
+      OnePool eng(2, 256);
+      eng.spec = 2;
+      eng.overlap = true;
+      eng.step_polls = eng.prefill_polls = polls;
+      eng.blk = 16;
+      eng.pool = 16;   // one max_len: both prompts, not both answers
+      eng.peek = true;
+      configure(eng);
+      MallocAlloc alloc;
+      server::PrefixSlots cache(eng, size_t(1) << 26, alloc);
+      Scheduler s(eng, opts(4), &cache);
+      Out ox, oy;
+      CHECK(s.submit(make(x, ox, eng)) != nullptr);
+      while (ox.ids.size() < n) s.tick();
+      CHECK(s.submit(make(y, oy, eng)) != nullptr);
+      drain(s);
+      for (const std::string& e : eng.events) replays += e.starts_with("replay");
+      under_step += eng.under_step;
+      under_chunk += eng.under_chunk;
+      same_as_alone("a full pool beside a running step, X", x, ox, 256);
+      same_as_alone("a full pool beside a running step, Y", y, oy, 256);
+    }
+  CHECK(replays > 0);
+  CHECK_EQ(under_step, size_t(0));
+  CHECK_EQ(under_chunk, size_t(0));
+  MockBatchEngine::pass_rounds = false;
+  std::printf("pool: full while the newest request's step or prompt chunk runs: joined first, %zu replays, every "
+              "request's ids those it gets alone\n", replays);
+}
+
 // A call whose second card came too late, at every point of three requests' lives: each request the call lost is computed
 // again once, every id it sent kept and none sent twice, and gets the ids it gets alone - on an engine whose prompt pass
 // rounds its own way; one that kept its state goes on. A second time the error says what to do, and the requests after it
@@ -4098,6 +4167,7 @@ void run_all() {
   test_pool_given_up_session_holds_nothing();
   test_pool_pauses_newest();
   test_pool_full_beside_a_prompt();
+  test_pool_full_beside_a_running_step();
   test_pause_counts_ids_once();
   test_late_partner();
   test_pool_borrows();
