@@ -9,6 +9,11 @@
 
 namespace l0 {
 namespace {
+// ZEX_HOST_MEM_ALLOC_FLAG_USE_HOST_PTR of compute-runtime's zex_memory.h: zeMemAllocHost takes the memory at *pptr and
+// maps it for every card of the context. The external system memory extension (ze_external_memmap_sysmem_ext_desc_t)
+// maps it for the first card alone: a copy on the second one then fails with ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY.
+constexpr ze_host_mem_alloc_flags_t kUseHostPtr = ZE_BIT(30);
+
 std::atomic<size_t> g_locked{0}, g_unlocked{0};
 std::atomic<bool> g_lock{false};
 
@@ -107,19 +112,15 @@ Mem::Mem(Context& ctx, MemKind kind, size_t bytes, size_t align)
       size_t mapped = 0;
       sys_ = g_lock ? locked_pages(bytes, align, mapped) : nullptr;
       if (sys_) {
-        ze_external_memmap_sysmem_ext_desc_t ext{};
-        ext.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC;
-        ext.pNext = hd.pNext;
-        ext.pSystemMemory = sys_;
-        ext.size = mapped;
-        hd.pNext = &ext;
+        hd.flags = kUseHostPtr;
+        ptr_ = sys_;
         if (zeMemAllocHost(ctx.handle(), &hd, mapped, align, &ptr_) == ZE_RESULT_SUCCESS) {
           sys_bytes_ = mapped;
           g_locked += bytes_;
           break;
         }
         // The runtime would not map it: plain Host memory, as when the limit refuses the lock.
-        hd.pNext = ext.pNext;
+        hd.flags = 0;
         munmap(sys_, mapped);
         sys_ = nullptr;
       }

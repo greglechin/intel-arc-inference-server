@@ -390,11 +390,9 @@ void print_eos(const std::vector<uint32_t>& ids) {
 // the prefix cache's pinned system RAM, sized after the model is loaded (so
 // "available" already excludes the process's own load) - shared by the Qwen-family and the
 // other families' paths. Returns null when the cache is off; sets options.prefix_cache_bytes / prefix_alloc.
-// `two_cards`: the context spans both cards. Locked host memory is one card's only: the second card's first
-// copy out of it fails with ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, so two-card modes keep plain pinned Host memory.
 // `off_note`: a warning for the start where the cache is off (what the caller's flags then do without it).
 std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix_auto,
-                                               uint32_t prefix_cache_gb, server::Options& options, bool two_cards,
+                                               uint32_t prefix_cache_gb, server::Options& options,
                                                const std::string& off_note = {}) {
   std::unique_ptr<PinnedAlloc> prefix_alloc;
   const cli::HostMemory host = cli::host_memory();
@@ -412,7 +410,7 @@ std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix
                                          "--prefix-cache-disk", prefix_why));
   if (prefix_cache_gb > 0) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (!two_cards) l0::lock_host_memory(size_t(prefix_cache_gb) << 30);   // locked when RLIMIT_MEMLOCK covers it
+    l0::lock_host_memory(size_t(prefix_cache_gb) << 30);   // locked when RLIMIT_MEMLOCK covers it
     prefix_alloc = std::make_unique<PinnedAlloc>(context, size_t(prefix_cache_gb) << 30);
     options.prefix_cache_bytes = prefix_alloc->size();
     options.prefix_alloc = prefix_alloc.get();
@@ -425,14 +423,13 @@ std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix
     std::print(stderr, "prefix cache: off ({})\n", prefix_why.c_str());
     if (!off_note.empty()) std::print(stderr, "warning: {}\n", off_note);
   }
-  // The prefix cache is every model's HostLocked allocation (Flash-Next's PLE table and expert mirrors stay plain Host).
+  // The big host allocations (the prefix cache; Flash-Next's n-gram table, embedding and experts) are loaded by now.
   const size_t locked = l0::host_locked_bytes(), swappable = l0::host_unlocked_bytes();
   if (locked > 0)
     std::print(stderr, "host memory: {:.1f} GB locked against swap\n", locked / 1e9);
-  if (swappable > 0 && two_cards) {
-    std::print(stderr, "host memory: {:.1f} GB can be swapped out under memory pressure (not locked: with two cards the "
-                       "second card cannot copy from locked host memory; a machine without swap keeps it in place)\n",
-               swappable / 1e9);
+  if (swappable > 0 && l0::memlock_limit() == SIZE_MAX) {
+    std::print(stderr, "host memory: {:.1f} GB can be swapped out under memory pressure (not locked: the system or the "
+                       "graphics driver refused it; a machine without swap keeps it in place)\n", swappable / 1e9);
   } else if (swappable > 0) {
     const size_t limit = l0::memlock_limit();
     std::print(stderr,
@@ -649,7 +646,7 @@ int serve_muse(const std::string& path, const Flags& f, server::Options options)
                  dt_s, double(engine.drafter()->device_bytes()) / 1e9, is_tp ? "each card" : "card 0", spec_max);
     }
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/is_tp);
+        make_prefix_alloc(d0, prefix_auto, prefix_gb, options);
     std::shared_ptr<cli::MuseVisionSide> vision;
     if (!vision_dir.empty()) {
       vision = std::make_shared<cli::MuseVisionSide>(d0, vision_dir, image_token_id, vision_wrap,
@@ -949,7 +946,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
                                ci::tower_note(vision_bytes));
     }
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/true);
+        make_prefix_alloc(d0, prefix_auto, prefix_gb, options);
     const bool hooked = options.prefix_cache_bytes != 0;
     const auto t_load = std::chrono::steady_clock::now();
     if (draft)
@@ -1017,7 +1014,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     const auto pool = ci::served_tp_pool(desc, checkpoint.layout(), capacity, reserve, length, pair_seqs, draft,
                                          chunk, kv8, int8_pass, vision_bytes);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(d0, prefix_auto, prefix_gb, options, /*two_cards=*/true);
+        make_prefix_alloc(d0, prefix_auto, prefix_gb, options);
     const bool hooked = options.prefix_cache_bytes != 0;
     if (draft) {
       options.mtp_adaptive.cost =
@@ -1075,7 +1072,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
   // the requests a card serves: one card all of them; replica card 0 the odd one (one request a card at N = 2)
   std::vector<uint32_t> per_card{seqs};
   if (replica) per_card = {std::max(1u, (seqs + 1) / 2), std::max(1u, seqs / 2)};
-  const std::unique_ptr<PinnedAlloc> prefix_alloc = make_prefix_alloc(d0, prefix_auto, prefix_gb, options, replica);
+  const std::unique_ptr<PinnedAlloc> prefix_alloc = make_prefix_alloc(d0, prefix_auto, prefix_gb, options);
   const bool hooked = options.prefix_cache_bytes != 0;
   std::vector<std::unique_ptr<ri::Engine>> engines;
   std::vector<uint32_t> lens;
@@ -1491,7 +1488,7 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
                (a.snapshot_dir + "tokenizer.json").c_str(), tokenizer.vocab_used(), e0.model().desc.vocab_used,
                tokenizer.vocab_used());
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
-      make_prefix_alloc(root, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true,
+      make_prefix_alloc(root, a.prefix_auto, a.prefix_cache_gb, options,
                         cq::kv_pool_fixed_note(da));
   // the batched draft and its row lists beside the drafter (the pair rule of --parallel tp)
   const bool want_rows = a.dflash.on && runtime::qwen4exp::rows_drafter(e0.model().desc);
@@ -1674,7 +1671,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       // several one batched draft and one verify a card over every request's rows
       cq::chat_options(options, eos, files->model_type);
       const std::unique_ptr<PinnedAlloc> prefix_alloc =
-          make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true,
+          make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options,
                             cq::kv_pool_fixed_note(da));
       using Q4TpSlots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpTpEngine>;
       Q4TpSlots slots(engine, tokenizer.vocab_used(), a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k,
@@ -1755,7 +1752,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     q4_dflash_lookup(options, adapters[0]->dflash_window(), adapters[0]->mtp_k());
     cq::chat_options(options, eos, files->model_type);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true,
+        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options,
                           cq::kv_pool_fixed_note(da));
     // the requests take turns on the cards a step at a time (Qwen4ExpTpEngine: one request's lists at a time); a
     // prompt is cut a group of chunks at a time (the cards' kTpPfChunks in flight kept), so another request's step
@@ -1830,7 +1827,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     const std::array<runtime::qwen4exp::Qwen4ExpEngine*, 2> engines = {&engine, &engine1};
     const uint32_t per = engine.seqs();   // each card's requests: one, or several on its KV page pool
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true,
+        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options,
                           cq::kv_pool_fixed_note(da));
     // several requests a card with the rows lists (MTP or the drafter): each card its one-card scheduler
     // (cli::SlotsEngineT) - a step of the card's requests one draft and one verify over all their rows, their prompt
@@ -1914,7 +1911,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     // requests' prompt pieces in one pass
     cq::chat_options(options, eos, files->model_type);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/false,
+        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options,
                           cq::kv_pool_fixed_note(da));
     using Q4Slots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpEngine>;
     Q4Slots slots(engine, tokenizer.vocab_used(), a.dflash.on ? a.dflash.max_k : a.mtp_k, /*lookup=*/a.dflash.on,
@@ -1996,7 +1993,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   q4_dflash_lookup(options, adapters[0]->dflash_window(), adapters[0]->mtp_k());
   cq::chat_options(options, eos, files->model_type);
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
-      make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/c1 != nullptr,
+      make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options,
                         cq::kv_pool_fixed_note(da));
   // a prompt is cut a chunk at a time, so the other request's step waits at most that; with the prefix cache the cuts stop at the snapshot points, wide to the
   // prompt's end (no tail rule: the call that holds the end cuts at its last block end, Qwen4ExpEngine::prefill)
@@ -2095,7 +2092,7 @@ int serve_tp(const TpServe& a, server::Options options, TokAdapter& tokenizer,
   options.eos_ids = a.eos;
   // Pinned host memory of the one context both cards share: either card's copies reach it.
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
-      make_prefix_alloc(d0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+      make_prefix_alloc(d0, a.prefix_auto, a.prefix_cache_gb, options);
   options.parallel_desc = "tp - every layer split over 2 cards";   // the server adds ", deterministic"
   options.spec_dflash_lookup = a.dflash_lookup && engine.slots() == 1;   // inside the drafter, one request
   options.spec_dflash_first_match = server::LookupInDFlash::kFirstMatch;
@@ -2173,7 +2170,7 @@ int serve_tp_pairs(const TpServe& a, const std::vector<cli::CardPair>& pairs, se
   }
   options.eos_ids = a.eos;
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
-      make_prefix_alloc(root, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+      make_prefix_alloc(root, a.prefix_auto, a.prefix_cache_gb, options);
   options.parallel_desc = "replica-tp - " + std::to_string(pairs.size()) + " pairs of cards, each tp, " +
                           std::to_string(requests) + " requests at once (" + built[0]->layout + " a pair)";
   {
@@ -2314,7 +2311,7 @@ int serve_replica(const ReplicaServe& a, server::Options options, TokAdapter& to
   options.eos_ids = a.eos;
   // The prefix store: one pinned allocation in the shared context, sized after both loads.
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
-      make_prefix_alloc(d0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+      make_prefix_alloc(d0, a.prefix_auto, a.prefix_cache_gb, options);
   // The prompt's cut is one card's: hooked (every chunk ends at a stride end) when the cache is on.
   const bool hooked = options.prefix_cache_bytes != 0;
   // lookup inside DFlash needs one request a card (no slots), as on one card.
@@ -3191,7 +3188,7 @@ int run(int argc, char** argv) {
   options.eos_ids = eos;
   // Sized after the model is loaded, so "available" already excludes the process's own load.
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
-      make_prefix_alloc(context, prefix_auto, prefix_cache_gb, options, /*two_cards=*/false);
+      make_prefix_alloc(context, prefix_auto, prefix_cache_gb, options);
   // the scheduler over cli::SlotsEngine: an EngineAdapter per slot, the row lists for a step of several requests
   cli::SlotsEngine slots_engine(engine, tokenizer.vocab_used(), dflash.on ? dflash.max_k : mtp_k, lookup_inside,
                                 /*hooked=*/options.prefix_cache_bytes != 0, runtime::Engine::kMaxRows, dflash.on);

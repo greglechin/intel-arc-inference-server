@@ -57,6 +57,7 @@
 #include "common/bf16.h"
 #include "kernels/kernels.h"
 #include "l0/context.h"
+#include "l0/memory.h"
 #include "loader/lm_head_int8.h"
 #include "loader/qwen4exp_layout.h"
 #include "loader/qwen4exp_loader.h"
@@ -424,6 +425,7 @@ inline Settled settle(const model::Qwen4ExpDesc& checkpoint, const DecodeArgs& a
       s.ple_ssd = a.ple_table == DecodeArgs::PleTable::Ssd;
     }
     loader::check_q4_host_fit(ple, mirror + embed, a.prefix_bytes, avail);
+    l0::lock_host_memory(ple + mirror + embed + a.prefix_bytes);   // locked when RLIMIT_MEMLOCK covers it
     std::print(stderr, "host: pinned {:.3f} GB (the n-gram table {:.3f}{} + experts {:.3f}{}{} + the prefix cache {:.3f}) of "
                "MemAvailable {:.3f} GB, {} GiB kept{}\n", (ple + mirror + embed + a.prefix_bytes) / 1e9, ple / 1e9,
                s.ple_ssd ? ": its scales and the row cache, the rows on the drive" : "", mirror / 1e9, note,

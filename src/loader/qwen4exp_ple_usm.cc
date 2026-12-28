@@ -50,10 +50,9 @@ Q4PleTable q4_ple_alloc(l0::Context& ctx, const model::Qwen4ExpDesc& d, const Q4
   t.mem_before = q4_mem_available();
   check_q4_ple_host_fit(t.bytes, t.mem_before);
   const uint32_t H = h.heads();
-  // Plain Host, not HostLocked, as the expert mirrors: locking waits for the two-card startup fix.
   for (uint32_t i = 0; i < H; ++i) {
-    if (!ssd) t.q.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, h.q_bytes(i), kQ4PlePage));
-    t.s.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, h.s_bytes(i), kQ4PlePage));
+    if (!ssd) t.q.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::HostLocked, h.q_bytes(i), kQ4PlePage));
+    t.s.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::HostLocked, h.s_bytes(i), kQ4PlePage));
   }
   // The device pointer table: q[0..H), s[0..H) as u64 - what q4_ple_gather indexes by head.
   std::vector<uint64_t> ptrs(2 * H);
