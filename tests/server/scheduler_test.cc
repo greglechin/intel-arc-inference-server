@@ -1610,6 +1610,110 @@ void test_pool_full_beside_a_prompt() {
               "answer paused for an older prompt; every request's ids those it gets alone\n", back, reads);
 }
 
+// A full pool beside two answers and a newer request still reading its prompt: the prompt, the newest of the three,
+// goes back to the queue, and no answer is paused while it holds a slot. A resumed request put back before its pending
+// id was replayed is parked again as the card holds it: no session put back on a card leaves it unsaved.
+void test_pool_full_newest_of_all() {
+  struct Seen : server::PrefixSlots {
+    using server::PrefixSlots::PrefixSlots;
+    std::function<void()> parking;
+    std::vector<bool> fresh = std::vector<bool>(3);   // per slot: a session put back (unpark), no id fed since
+    size_t again = 0, lost = 0;   // such a session parked again as it stood, or given up unsaved
+    uint64_t park(uint32_t slot) override {
+      if (parking) parking();
+      again += fresh[slot];
+      fresh[slot] = false;
+      return server::PrefixSlots::park(slot);
+    }
+    void unpark(uint32_t slot, uint64_t handle) override {
+      server::PrefixSlots::unpark(slot, handle);
+      fresh[slot] = true;
+    }
+    void fed(uint32_t slot, uint32_t id) override {
+      fresh[slot] = false;
+      server::PrefixSlots::fed(slot, id);
+    }
+    void fail(uint32_t slot) override {
+      lost += fresh[slot];
+      fresh[slot] = false;
+      server::PrefixSlots::fail(slot);
+    }
+  };
+  struct OneCard : MockBatchEngine {   // several requests a card: a prompt chunk starts after the card's step
+    using MockBatchEngine::MockBatchEngine;
+    uint32_t card_of(uint32_t) override { return 0; }
+  };
+  MockBatchEngine::pass_rounds = true;
+  size_t back = 0, early = 0;
+  for (const uint32_t spec : {0u, 2u})
+    for (uint32_t n = 1; n <= 60; ++n) {   // Z arrives after X's n-th id, Y writing behind X
+      const Spec x{P(84, 60), 150, {}}, y{P(85, 60), 150, {}}, z{P(86, 60), 40, {}};
+      MockBatchEngine eng(3, 512);
+      eng.spec = spec;
+      eng.blk = 16;
+      eng.pool = 16;   // the three prompts with a page of answer each, and one page
+      eng.peek = true;
+      configure(eng);
+      MallocAlloc alloc;
+      Seen cache(eng, size_t(1) << 26, alloc);
+      Scheduler s(eng, opts(4), &cache);
+      Out ox, oy, oz;
+      bool z_in = false;
+      // an answer parked while all three hold a slot and Z has written nothing: Z, the newest, should have left
+      cache.parking = [&] { early += z_in && oz.ids.empty() && s.waiting() == 0; };
+      CHECK(s.submit(make(x, ox, eng)) != nullptr);
+      CHECK(s.submit(make(y, oy, eng)) != nullptr);
+      while (ox.ids.size() < n) s.tick();
+      CHECK(s.submit(make(z, oz, eng)) != nullptr);
+      z_in = true;
+      bool in = false;
+      while (oz.ids.empty()) {
+        s.tick();
+        back += in && s.waiting() != 0;   // every request had a slot and one waits again
+        in = s.waiting() == 0;
+      }
+      drain(s);
+      CHECK_EQ(cache.lost, size_t(0));
+      same_as_alone("a full pool beside two answers and a prompt, X", x, ox, 512);
+      same_as_alone("a full pool beside two answers and a prompt, Y", y, oy, 512);
+      same_as_alone("a full pool beside two answers and a prompt, Z", z, oz, 512);
+    }
+  CHECK(back > 0);
+  CHECK_EQ(early, size_t(0));
+  // X writes beside Y and Z on one card and the pool fills twice: Z pauses, then Y. Z is back on the card in the pages
+  // Y gave up, its pending id not yet replayed (the card's prompt chunks start after its step), when X finds no page
+  size_t again = 0;
+  for (const uint32_t spec : {0u, 2u})
+    for (uint32_t n = 60; n <= 100; ++n) {
+      const Spec x{P(84, 60), n, {}}, y{P(85, 22), 105, {}}, z{P(86, 38), 69, {}};
+      OneCard eng(3, 512);
+      eng.overlap = true;
+      eng.spec = spec;
+      eng.blk = 16;
+      eng.pool = 13;
+      eng.peek = true;
+      configure(eng);
+      MallocAlloc alloc;
+      Seen cache(eng, size_t(1) << 26, alloc);
+      Scheduler s(eng, opts(16), &cache);
+      Out ox, oy, oz;
+      CHECK(s.submit(make(x, ox, eng)) != nullptr);
+      CHECK(s.submit(make(y, oy, eng)) != nullptr);
+      CHECK(s.submit(make(z, oz, eng)) != nullptr);
+      drain(s);
+      again += cache.again;
+      CHECK_EQ(cache.lost, size_t(0));
+      same_as_alone("a resumed request put back, X", x, ox, 512);
+      same_as_alone("a resumed request put back, Y", y, oy, 512);
+      same_as_alone("a resumed request put back, Z", z, oz, 512);
+    }
+  CHECK(again > 0);
+  MockBatchEngine::pass_rounds = false;
+  std::printf("pool: full beside two answers and a newer prompt: the prompt went back to the queue (%zu times), no "
+              "answer paused for it; a resumed request put back before its replay was parked again (%zu times); every "
+              "request's ids those it gets alone\n", back, again);
+}
+
 // A full pool where each request steps on its own (tp: a request a "card", one pool): the newest one's step or prompt
 // chunk may still run when another finds no page. What ran counts before the request leaves the card: no id twice, none
 // lost.
@@ -4167,6 +4271,7 @@ void run_all() {
   test_pool_given_up_session_holds_nothing();
   test_pool_pauses_newest();
   test_pool_full_beside_a_prompt();
+  test_pool_full_newest_of_all();
   test_pool_full_beside_a_running_step();
   test_pause_counts_ids_once();
   test_late_partner();

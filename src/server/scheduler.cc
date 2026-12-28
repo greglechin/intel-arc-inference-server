@@ -950,7 +950,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     };
   }
   bool taken = true;       // the request's pages, where its card has a pool
-  bool unparked = false;   // a paused request's rows are on the card again
+  job->unparked = false;
   try {
     // the prefix plan is taken here, at the grant, against what the slot
     // and the host store hold now - not when the request arrived.
@@ -967,7 +967,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     const double t1 = now();
     if (job->parked != 0) {   // paused: every id it wrote but the last is on the card again, as it was
       cache_->unpark(slot, std::exchange(job->parked, 0));
-      unparked = true;
+      job->unparked = true;
       restart = static_cast<uint32_t>(job->req.prompt.size()) - 1;
       job->system_at = 0;
     } else if (cache_) {
@@ -1021,7 +1021,7 @@ void Scheduler::grant(const std::shared_ptr<Job>& job, uint32_t slot) {
     }
     const uint32_t pages = engine_.pages_held(slot);
     try {
-      if (unparked) job->parked = cache_->park(slot);
+      if (job->unparked) job->parked = cache_->park(slot);
     } catch (const std::exception& e) {
       std::print(stderr, "scheduler: a paused request's session on slot {:d} was not saved: {}\n", slot, e.what());
     }
@@ -2638,7 +2638,7 @@ bool Scheduler::pause(uint32_t slot) {
   if (decoding < 2 && !reading) return false;   // alone on the card it would wait for its own pages
   // Its step or prompt chunk may still run (tp: each request steps on its own): joined first, the step's ids sent and
   // counted before it leaves - and the asker looks again, as they may have ended it.
-  const bool prompt = decoding < 2 && reading->order > newest->order;
+  const bool prompt = reading && reading->order > newest->order;
   const uint32_t at_slot = static_cast<uint32_t>((prompt ? reading : newest)->slot), card = impl_->slot_card[at_slot];
   if (impl_->slots[at_slot]->inflight) {
     join_chunk(at_slot);
@@ -2651,10 +2651,19 @@ bool Scheduler::pause(uint32_t slot) {
   if (prompt) {
     cache_->settle();   // copies of its snapshots may still read the pages it gives back
     const uint32_t s = static_cast<uint32_t>(reading->slot), pages = engine_.pages_held(s), at = reading->prefilled;
+    // A resumed request whose pending id is not yet replayed: the card holds what was parked, and it is parked again
+    // (as the grant that finds no page does) - put back as a prompt, its whole answer would be replayed.
+    try {
+      if (reading->unparked) reading->parked = cache_->park(s);
+    } catch (const std::exception& e) {
+      std::print(stderr, "scheduler: a paused request's session on slot {:d} was not saved: {}\n", s, e.what());
+    }
     requeue(reading);
     std::print(stderr, "scheduler: kv pool full with no idle session - slot {:d}'s request (the newest, {:d} of its "
-                       "{:d} prompt positions read) waits: {:d} KV pages back to the pool; it reads on from its last "
-                       "snapshot in the prefix cache\n", s, at, reading->req.prompt.size(), pages);
+                       "{:d} prompt positions read) waits: {:d} KV pages back to the pool; {}\n", s, at,
+               reading->req.prompt.size(), pages,
+               reading->parked != 0 ? "its positions are in host memory until it resumes"
+                                    : "it reads on from its last snapshot in the prefix cache");
     return true;
   }
   // The id its next step takes, through the rules now where the round before left it for that step (peek_next): the

@@ -109,8 +109,8 @@ its own recurrent state, control block and drafter state. Any request may grow t
 - **A full pool.** A running request that needs a page takes it from an idle conversation first. With none idle, the
   newest running request pauses: its state and KV rows are copied to the prefix cache's host memory as they are, and put
   back when pages free. Its next id goes through the decode step, so the pause does not change its answer. If the newest
-  is still reading its prompt beside one running request, it goes back to the queue and reads on from there. Without the
-  prefix cache, or when it is the only request, it ends with `finish_reason` `length`.
+  is still reading its prompt, it goes back to the queue instead and reads on from there. Without the prefix cache, or
+  when it is the only request, it ends with `finish_reason` `length`.
 - **Shared starts.** On Qwen3.8-27B, Inkling 2 Mini and Muse Glimmer 1.5, requests that begin with the same text share
   those pages, read-only. On Qwen4-35B-A3B and Qwen3.8-Flash-Next each request has its own pages, filled from the prefix
   cache.
