@@ -554,6 +554,10 @@ void fixed_pool_case(FixedStat& st, const Qwen4ExpDesc& d0, bool tp, bool i8, bo
     return;
   }
   CHECK(fixed.has_value());
+  // the startup warning beside a prefix cache that is off: only where fixed changes what a full pool does
+  CHECK_EQ(cli::qwen4exp::kv_pool_fixed_note(a).empty(), n < 2);
+  a.kv_pool = cli::qwen4exp::DecodeArgs::KvPool::Grow;
+  CHECK(cli::qwen4exp::kv_pool_fixed_note(a).empty());
   CHECK_EQ(fixed->max_len, grow->max_len);
   CHECK_EQ(fixed->pf_rows, grow->pf_rows);
   CHECK_EQ(fixed->desc.pool_seg, 0u);

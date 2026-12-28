@@ -237,7 +237,8 @@ struct Flags {
   [[=Help("", "Qwen3.8-Flash-Next and Qwen4-35B-A3B with --max-num-seqs above 1: what a full KV\n"
               "page pool does. grow (default) takes memory from the experts on the cards, which\n"
               "keeps a copy of those experts in host memory from the start; fixed keeps the pool\n"
-              "at one --max-len and that host memory free, and the newest request pauses.")]]
+              "at one --max-len and makes no such copy: the newest request pauses in the prefix\n"
+              "cache instead (with --prefix-cache-gb 0 an answer ends with length).")]]
   cli::qwen4exp::DecodeArgs::KvPool kv_pool = cli::qwen4exp::DecodeArgs::KvPool::Grow;
   [[=Help("off|on|P", "image input: the model's vision tower on card 0 (1.2 GB of VRAM at the default\n"
                       "--vision-max-pixels, taken from the context). off: image parts are refused. on: the\n"
@@ -391,8 +392,10 @@ void print_eos(const std::vector<uint32_t>& ids) {
 // other families' paths. Returns null when the cache is off; sets options.prefix_cache_bytes / prefix_alloc.
 // `two_cards`: the context spans both cards. Locked host memory is one card's only: the second card's first
 // copy out of it fails with ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, so two-card modes keep plain pinned Host memory.
+// `off_note`: a warning for the start where the cache is off (what the caller's flags then do without it).
 std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix_auto,
-                                               uint32_t prefix_cache_gb, server::Options& options, bool two_cards) {
+                                               uint32_t prefix_cache_gb, server::Options& options, bool two_cards,
+                                               const std::string& off_note = {}) {
   std::unique_ptr<PinnedAlloc> prefix_alloc;
   const cli::HostMemory host = cli::host_memory();
   std::string prefix_why = "explicit";
@@ -420,6 +423,7 @@ std::unique_ptr<PinnedAlloc> make_prefix_alloc(l0::Context& context, bool prefix
     std::print(stderr, "{}", runtime::vram_host_line({{"prefix cache", prefix_alloc->size()}}));
   } else {
     std::print(stderr, "prefix cache: off ({})\n", prefix_why.c_str());
+    if (!off_note.empty()) std::print(stderr, "warning: {}\n", off_note);
   }
   // The prefix cache is every model's HostLocked allocation (Flash-Next's PLE table and expert mirrors stay plain Host).
   const size_t locked = l0::host_locked_bytes(), swappable = l0::host_unlocked_bytes();
@@ -1487,7 +1491,8 @@ int serve_q4_pairs(const cli::qwen4exp::ServeArgs& a, cli::qwen4exp::DecodeArgs 
                (a.snapshot_dir + "tokenizer.json").c_str(), tokenizer.vocab_used(), e0.model().desc.vocab_used,
                tokenizer.vocab_used());
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
-      make_prefix_alloc(root, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+      make_prefix_alloc(root, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true,
+                        cq::kv_pool_fixed_note(da));
   // the batched draft and its row lists beside the drafter (the pair rule of --parallel tp)
   const bool want_rows = a.dflash.on && runtime::qwen4exp::rows_drafter(e0.model().desc);
   if (want_rows)
@@ -1669,7 +1674,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       // several one batched draft and one verify a card over every request's rows
       cq::chat_options(options, eos, files->model_type);
       const std::unique_ptr<PinnedAlloc> prefix_alloc =
-          make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+          make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true,
+                            cq::kv_pool_fixed_note(da));
       using Q4TpSlots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpTpEngine>;
       Q4TpSlots slots(engine, tokenizer.vocab_used(), a.dflash.on ? std::min(a.dflash.max_k, engine.max_draft()) : a.mtp_k,
                       /*lookup=*/a.dflash.on, options.prefix_cache_bytes != 0,
@@ -1749,7 +1755,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     q4_dflash_lookup(options, adapters[0]->dflash_window(), adapters[0]->mtp_k());
     cq::chat_options(options, eos, files->model_type);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true,
+                          cq::kv_pool_fixed_note(da));
     // the requests take turns on the cards a step at a time (Qwen4ExpTpEngine: one request's lists at a time); a
     // prompt is cut a group of chunks at a time (the cards' kTpPfChunks in flight kept), so another request's step
     // waits at most a group
@@ -1823,7 +1830,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     const std::array<runtime::qwen4exp::Qwen4ExpEngine*, 2> engines = {&engine, &engine1};
     const uint32_t per = engine.seqs();   // each card's requests: one, or several on its KV page pool
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true);
+        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/true,
+                          cq::kv_pool_fixed_note(da));
     // several requests a card with the rows lists (MTP or the drafter): each card its one-card scheduler
     // (cli::SlotsEngineT) - a step of the card's requests one draft and one verify over all their rows, their prompt
     // pieces one pass - else a request a thread (the requests taking turns on their card)
@@ -1906,7 +1914,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     // requests' prompt pieces in one pass
     cq::chat_options(options, eos, files->model_type);
     const std::unique_ptr<PinnedAlloc> prefix_alloc =
-        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/false);
+        make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/false,
+                          cq::kv_pool_fixed_note(da));
     using Q4Slots = cli::SlotsEngineT<runtime::qwen4exp::Qwen4ExpEngine>;
     Q4Slots slots(engine, tokenizer.vocab_used(), a.dflash.on ? a.dflash.max_k : a.mtp_k, /*lookup=*/a.dflash.on,
                   options.prefix_cache_bytes != 0, runtime::qwen4exp::Qwen4ExpEngine::kMaxRows, a.dflash.on);
@@ -1987,7 +1996,8 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   q4_dflash_lookup(options, adapters[0]->dflash_window(), adapters[0]->mtp_k());
   cq::chat_options(options, eos, files->model_type);
   const std::unique_ptr<PinnedAlloc> prefix_alloc =
-      make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/c1 != nullptr);
+      make_prefix_alloc(*c0, a.prefix_auto, a.prefix_cache_gb, options, /*two_cards=*/c1 != nullptr,
+                        cq::kv_pool_fixed_note(da));
   // a prompt is cut a chunk at a time, so the other request's step waits at most that; with the prefix cache the cuts stop at the snapshot points, wide to the
   // prompt's end (no tail rule: the call that holds the end cuts at its last block end, Qwen4ExpEngine::prefill)
   std::vector<cli::ReplicaEngine::Card> cards;

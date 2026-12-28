@@ -50,7 +50,7 @@ variables in [environment-variables.md](environment-variables.md).
 | `--session-lookup` | off | draft repeats from earlier recordings (`--session-record`) and from tracked files, wherever the drafter supports prompt lookup. The server builds and refreshes the store while idle. `b70-lookup <model> add-tree DIR` names a directory of files and `drop-tree DIR` drops it, `status` (the default) shows the store, `rebuild` builds it at once and `forget` deletes the recordings, the named directories and the store (with the server stopped); the tool is built from source with the engine |
 | `--layers N` | - | development mode, Qwen3.8-Flash-Next on `tp`: load its first N layers only |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way |
-| `--kv-pool grow\|fixed` | `grow` | Qwen3.8-Flash-Next and Qwen4-35B-A3B with `--max-num-seqs` above 1: what a full KV page pool does. `grow` takes memory from the experts on the cards, and keeps a copy of those experts in host memory from the start. `fixed` keeps the pool at one `--max-len` and needs no such copy; the newest request pauses until pages free. See [several requests](#several-requests-at-once) |
+| `--kv-pool grow\|fixed` | `grow` | Qwen3.8-Flash-Next and Qwen4-35B-A3B with `--max-num-seqs` above 1: what a full KV page pool does. `grow` takes memory from the experts on the cards, and keeps a copy of those experts in host memory from the start. `fixed` keeps the pool at one `--max-len` and needs no such copy; the newest request waits in the prefix cache until pages free, and with the prefix cache off an answer ends with `length` instead. See [several requests](#several-requests-at-once) |
 | `--weights-cache DIR` | off | Qwen3.8-Flash-Next and Qwen4-35B-A3B: keep the repacked weights in `DIR`, so a later load of the same checkpoint and layout reads them instead of repacking every layer. Qwen3.8-Flash-Next takes 52.5 GB there, and its load on a PCIe 3.0 NVMe 42 s instead of 70 s. The first load writes the entry and takes longer (about 5 minutes on a drive that writes 400 MB/s). Each checkpoint has its own entry, and an engine version with another layout replaces it |
 | `--vision off\|on\|P` | `off` | image input: the model's vision tower on card 0 (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B share one design; Inkling 2 Mini has its own). `off` refuses image parts and holds no VRAM for them; `on` loads the checkpoint's own tower (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`). The tower's VRAM comes out of the context. See [images](#images) |
 | `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). Muse Glimmer 1.5 scales to at most 4,096 tokens of 28 x 28 pixels, fewer under a smaller value (N / 784). The tower's scratch on card 0 grows with it |
@@ -161,8 +161,9 @@ runs on the first pair. `--parallel tp` over four cards is refused.
   When the pool is at its most, the newest request pauses: its state and KV rows wait in the prefix cache's host memory
   and it goes on when pages free (the log says `kv pool full with no idle session - ... paused`). Its answer is the one it
   gives without a pause. Where `--prefix-cache-gb` has no room for it, the prompt is read again and the answer so far
-  goes through the decode step, an id at a time, which takes as long as writing it did. Without the prefix cache a request
-  that needs one more page finishes with `length`.
+  goes through the decode step, an id at a time, which takes as long as writing it did. A newest request that is still
+  reading its prompt goes back to the queue instead (`... waits`) and reads on from what the prefix cache holds of it.
+  Without the prefix cache a request that needs one more page finishes with `length`.
 - **Prompts beside decoding.** A long prompt is read in short calls between the decode steps of the running requests, so
   it slows them and does not stop them: a running answer waits about 200 ms for a call on Qwen4-35B-A3B and
   Qwen3.8-27B, 200 to 270 ms on Muse Glimmer 1.5, and up to 700 ms on Inkling 2 Mini and Qwen3.8-Flash-Next, whose
@@ -780,15 +781,18 @@ routing profile. `--host-experts` picks how the experts in host memory are serve
   startup and during serving shows to be faster;
 - `gpu` always reads them over PCIe; `cpu` always computes them on the CPU.
 
-With `--max-num-seqs` above 1 the host memory also holds a copy of every expert whose place on the cards the KV page
-pool may take. It is pinned at load, whether or not the pool ever grows. `--kv-pool fixed` keeps the pool at one
-`--max-len` and pins only the experts that do not fit beside it; when the requests together need more context than that,
-the newest waits. Where every routed expert fits on the cards the pool grows only into memory they leave over, and
-`fixed` saves nothing. The startup line `host: pinned` shows the experts' share.
-
 The output is the same either way. A CPU busy with other work slows this path. A start that would leave less than 16 GiB
 of host memory free is refused with the numbers. With `--vision on` the vision tower's 1.2 GB comes off card 0, which
 then holds fewer experts; the context `--max-len auto` picks stays the same.
+
+With `--max-num-seqs` above 1 the host memory also holds a copy of every expert whose place on the cards the KV page
+pool may take. It is pinned at load, whether or not the pool ever grows. `--kv-pool fixed` keeps the pool at one
+`--max-len` and pins only the experts that do not fit beside it; when the requests together need more context than that,
+the newest waits in the prefix cache's host memory. With the prefix cache off (`--prefix-cache-gb 0`, or `auto` on a
+host with under 4 GiB to spare) an answer ends with `length` instead, and the start says so. `--prefix-cache-gb auto`
+sizes the prefix cache from the host memory that is free after the load, so it grows into what `fixed` leaves: give it a
+size to keep that memory for other programs. Where every routed expert fits on the cards the pool grows only into memory
+they leave over, and `fixed` saves nothing. The startup line `host: pinned` shows the experts' share.
 
 ## Qwen3.8-27B
 

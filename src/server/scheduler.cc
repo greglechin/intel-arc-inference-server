@@ -2536,10 +2536,12 @@ bool Scheduler::grow(const std::shared_ptr<Job>& job, uint32_t upto, bool end) {
       }
       uint32_t running = 0;
       for (const auto& j : impl_->slots) running += j != nullptr;
-      std::print(stderr, "kv pool full: {:d} pages{}, {:d} requests running; --kv-cache int8 or a smaller "
-                         "--max-num-seqs gives a request more\n", engine_.kv_pool_pages(),
+      std::print(stderr, "kv pool full: {:d} pages{}, {:d} requests running; {}\n", engine_.kv_pool_pages(),
                  engine_.pages_borrowed(impl_->slot_card[slot]) != 0 ? std::format(" ({} at its floor)", engine_.pool_lender()) : "",
-                 running);
+                 running,
+                 cache_ ? "--kv-cache int8 or a smaller --max-num-seqs gives a request more"
+                        : "without the prefix cache no request can pause for another, so this one ends with length - "
+                          "--prefix-cache-gb gives the newest a place to wait");
       finish(job, Finish::Length);
       return false;
     }

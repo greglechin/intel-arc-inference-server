@@ -212,6 +212,14 @@ inline std::string kv_pool_refusal(const std::string& v) {
   return "--kv-pool " + v + " is for Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose KV page pool grows into the memory of "
          "the experts; this model's pool takes no host memory - drop --kv-pool";
 }
+// --kv-pool fixed where the prefix cache is off (--prefix-cache-gb 0, or auto on a host with nothing to spare): said at
+// startup. Empty where the flag changes nothing - grow, or one request an engine.
+inline std::string kv_pool_fixed_note(const DecodeArgs& a) {
+  if (a.kv_pool != DecodeArgs::KvPool::Fixed || a.seqs < 2) return {};
+  return "--kv-pool fixed pauses the newest request in the prefix cache's host memory, and that cache is off: a "
+         "request that needs a KV page while the pool is full ends early with finish_reason length. Give "
+         "--prefix-cache-gb N, or use --kv-pool grow";
+}
 inline void check_args(const DecodeArgs& a) {
   if (is_flash_next(a.path)) {
     if (a.pipe.mode == Parallel::One || a.pipe.replica())
