@@ -181,9 +181,10 @@ class PrefixCache {
   // Unpins everything plan() and reserve() pinned; drops reserved entries never committed.
   void release();
   // an evicted session's entries - the blocks of ids[0:end) and the snapshot at `end`, as far as the store
-  // has them - held until unkeep(handle), never evicted meanwhile, so its next turn restores them. release() leaves
-  // them held. Returns the handle (0: nothing held); `restore_at` gets the position a later plan() can restore it to
-  // from what is held - the snapshot's end, 0 when the store has none for it (its blocks alone restore nothing).
+  // has them - held until unkeep(handle), so its next turn restores them: meanwhile an entry leaves RAM only when its
+  // file is complete, and plan() reads it back. release() leaves them held. Returns the handle (0: nothing held);
+  // `restore_at` gets the position a later plan() can restore it to from what is held - the snapshot's end, 0 when the
+  // store has none for it (its blocks alone restore nothing).
   uint64_t keep(const std::vector<uint32_t>& ids, uint32_t end, uint32_t* restore_at = nullptr)
     pre(end <= ids.size());
   // What the store holds of ids[0:end): its blocks from the start (how many) and whether the snapshot at `end`.

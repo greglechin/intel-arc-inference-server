@@ -34,6 +34,7 @@ struct PrefixCache::Entry {
   std::vector<Entry*> children;
   uint64_t lru = 0;
   int pins = 0;
+  int held = 0;                          // keep()'s: it may become a stub, never leave the tree
   bool ready = false;
   // The disk tier. A stub (resident false) is an entry only its file holds: its ids, sizes and place in the tree stay
   // (`bytes` and `state_alloc` are what a promotion allocates), its memory is gone.
@@ -178,7 +179,7 @@ void PrefixCache::but_a_rooms_too_small_cant_fit_that_mass(Entry* e) {
 
 bool PrefixCache::evictable(const Entry& e) const {
   return e.pins == 0 && e.ready && !e.writing &&
-         (!e.in_plan || (e.on_disk && !e.dead));   // else it would leave the tree under plan()
+         ((!e.in_plan && e.held == 0) || (e.on_disk && !e.dead));   // else it would leave the tree under plan(), keep()
 }
 
 // Which snapshots go first when room is needed: one with two or more restore points behind it on its line, whose chat
@@ -505,7 +506,7 @@ uint64_t PrefixCache::keep(const std::vector<uint32_t>& ids, uint32_t end, uint3
       if (restore_at) *restore_at = end;
     }
   if (held.empty()) return 0;
-  for (Entry* e : held) ++e->pins;
+  for (Entry* e : held) ++e->held;
   kept_[++next_keep_] = std::move(held);
   return next_keep_;
 }
@@ -527,7 +528,7 @@ uint32_t PrefixCache::holds(const std::vector<uint32_t>& ids, uint32_t end, bool
 void PrefixCache::unkeep(uint64_t handle) {
   const auto it = kept_.find(handle);
   if (it == kept_.end()) return;
-  for (Entry* e : it->second) --e->pins;
+  for (Entry* e : it->second) --e->held;
   kept_.erase(it);
 }
 
@@ -945,7 +946,7 @@ void PrefixCache::reap_dead() {
     again = false;
     for (auto& u : all_) {
       Entry* e = u.get();
-      if (e->dead && e->children.empty() && e->pins == 0 && !e->writing && !e->in_plan) {
+      if (e->dead && e->children.empty() && e->pins == 0 && e->held == 0 && !e->writing && !e->in_plan) {
         but_a_rooms_too_small_cant_fit_that_mass(e);
         again = true;
         break;

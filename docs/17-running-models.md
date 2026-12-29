@@ -152,7 +152,8 @@ runs on the first pair. `--parallel tp` over four cards is refused.
   to the card that holds its conversation, else to the one with the most free pages. On Qwen3.8-27B, Inkling 2 Mini and
   Muse Glimmer 1.5, requests that start with the same tokens share the pages of that start.
 - **Idle conversations.** A finished conversation keeps its pages until another request needs them. The one idle longest
-  gives them back first, and its next turn comes back from the prefix cache in host memory.
+  gives them back first, and its next turn comes back from the prefix cache in host memory, or from
+  `--prefix-cache-disk` when newer conversations needed that memory.
 - **A full pool.** On Qwen3.8-Flash-Next and Qwen4-35B-A3B the pool first grows into the memory that holds routed
   experts, which are then read from host memory until the pages go back. On Muse Glimmer 1.5 with `--prefill-backend l0` it
   grows into the memory that holds bf16 copies of weights, and prompts are read a little slower until the pages go back.
