@@ -41,12 +41,14 @@
 //       own K as far as the lists go, at prices that would deal none; the ids unchanged.
 //   S16 S12 on every card of --parallel replica.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -122,9 +124,11 @@ SchedulerOptions opts(uint32_t fixed_k = 0) {
   return o;
 }
 
+// A tick that did nothing waits for a card's step on another thread (cli::ReplicaEngine): the sleep leaves it the CPU.
 void drain(Scheduler& s) {
   long n = 0;
-  while ((s.waiting() != 0 || s.active() != 0) && n++ < 1000000) s.tick();
+  while ((s.waiting() != 0 || s.active() != 0) && n++ < 1000000)
+    if (!s.tick()) std::this_thread::sleep_for(std::chrono::microseconds(100));
   CHECK(s.waiting() == 0 && s.active() == 0);
 }
 
