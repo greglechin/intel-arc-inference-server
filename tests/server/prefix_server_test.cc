@@ -255,7 +255,7 @@ void test_hang_up_mid_prompt() {
   t.on.engine.on_prefill_id = [&](uint32_t pos) {
     if (pos != 10 || hung_up) return;
     while (!hung_up) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the client's close reaches the server's socket
+    std::this_thread::sleep_for(std::chrono::seconds(1));   // the server looks for a client's close every 200 ms
   };
   {
     httplib::Client client("127.0.0.1", t.on.server->bound_port());
