@@ -271,11 +271,11 @@ void test_hang_up_mid_prompt() {
   t.on.engine.on_prefill_id = [&](uint32_t pos) {
     if (pos != 10 || hung_up) return;
     while (!hung_up) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the client's close reaches the server's socket
+    std::this_thread::sleep_for(std::chrono::seconds(1));   // the server looks for a client's close every 200 ms
   };
   {
     httplib::Client client("127.0.0.1", t.on.server->bound_port());
-    client.set_read_timeout(0, 200 * 1000);
+    client.set_read_timeout(1);   // the pass is at id 10 by then
     const json body = {{"model", "mock-model"}, {"messages", conv}, {"max_tokens", 5},
                        {"chat_template_kwargs", {{"enable_thinking", false}}}};
     CHECK(!client.Post("/v1/chat/completions", body.dump(), "application/json"));
@@ -746,9 +746,10 @@ void test_waiting_prompt() {
   next.push_back(msg("assistant", "zzz"));
   next.push_back(msg("user", "second"));
   t.engine.step_us = 3000;
-  const size_t before = count();
+  size_t before = count();
   std::thread ahead([&] { CHECK_EQ(t.chat(json::array({msg("user", "goes first")}), 200).status, 200); });
-  until([&] { return count() == before + 1; });   // it is granted
+  until([&] { return count() > before && t.slots.copy().expected().back().held.expired(); });   // its prompt is read
+  before = count() - 1;   // told of twice where it came between a tick's grants and its look at the queue
   std::thread behind([&] { CHECK_EQ(t.chat(next, 4).status, 200); });
   until([&] { return count() == before + 2; });
   const MockCopy::Expected waits = t.slots.copy().expected().back();
