@@ -297,6 +297,7 @@ int serve(Start& s) {
   // ---- what the start chose by itself
   const uint64_t host_free = common::host_memory().available;
   // ---- the load
+  if (f.lock_host_memory) l0::lock_host_memory();   // before the first big buffer in host memory
   std::vector<std::unique_ptr<MqbServed>> served;
   std::vector<ServedCopy*> each;
   std::vector<MqbServed::Drafter> drafters;
@@ -358,6 +359,10 @@ int serve(Start& s) {
   // sized once the model and the tower are loaded: "available" then excludes the process's own load
   std::unique_ptr<PinnedAlloc> prefix;
   if (info.writes) prefix = cli::serve::prefix_cache(*cards.all[0], s.prefix_auto, s.prefix_cache_gb, later, options);
+  if (f.lock_host_memory) {
+    const l0::HostLock lock = l0::host_lock();
+    std::print(stderr, "{}\n", cli::serve::host_lock_line(lock.locked, lock.plain, lock.limit));
+  }
   if (info.writes)
     for (const auto& m : served) m->settle_memory();
 

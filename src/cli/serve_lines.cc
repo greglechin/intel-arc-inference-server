@@ -74,6 +74,19 @@ std::string host_line(size_t weights, uint64_t available) {
                      double(available) / 1e9);
 }
 
+std::string host_lock_line(size_t locked, size_t plain, size_t limit) {
+  if (locked + plain == 0)
+    return "host memory: nothing to lock (no weights are kept there and the prefix cache is off)";
+  const std::string line = std::format("host memory: {:.1f} GB locked against swap", locked / 1e9);
+  if (plain == 0) return line;
+  return line + std::format(", {:.1f} GB not and may be swapped out: ", plain / 1e9) +
+         (locked + plain > limit
+              ? std::format("the memlock limit (ulimit -l) is {:d} KiB. Raise it to unlimited: --ulimit memlock=-1 in "
+                            "Docker, LimitMEMLOCK=infinity in a systemd unit, memlock in /etc/security/limits.conf for "
+                            "a login", limit >> 10)
+              : std::string("the system or the graphics driver refused to lock it"));
+}
+
 std::string mode_text(const Started& st) {
   std::string mode = "1 card";
   if (st.mode == cli::Parallel::Tp) mode = "tp - every layer split over 2 cards";

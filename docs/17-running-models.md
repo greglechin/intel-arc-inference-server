@@ -34,6 +34,7 @@ variables in [environment-variables.md](environment-variables.md).
 | `--prefix-cache-gb auto\|N` | `auto` | the prefix cache in pinned system RAM; `auto` = the smallest of 32 GiB, half the RAM and what is free minus 8 GiB, off below 4 GiB; `0` = off. See [host memory](#host-memory) |
 | `--prefix-cache-disk DIR` | off | also keep the prefix cache's entries in `DIR`: they outlive their eviction from RAM and a restart, and a long session pushed out of RAM comes back from the disk instead of being read again. Needs the RAM cache (not `--prefix-cache-gb 0`); see [the disk tier](#the-disk-tier) |
 | `--prefix-cache-disk-gb auto\|N` | `auto` | the most `DIR` may hold, GiB, counting every model's files in it (the oldest used go first); `auto` = half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB |
+| `--lock-host-memory` | off | lock the prefix cache, and the experts, the embedding and the n-gram table where they are kept in host memory, against swap, as far as the memlock limit (`ulimit -l`) has room. The start says how much is locked. See [host memory](#host-memory) |
 | `--thinking-key-file F` | off | sign `/v1/messages` thinking blocks with the key in `F` (32 bytes or more), shared by several servers behind one load balancer so a block one signed verifies on another; refused at start when `F` cannot be read. Off, each server makes and keeps its own key; see [Claude Code and other Anthropic API clients](#claude-code-and-other-anthropic-api-clients) |
 | `--prefix-split-last` | off | for chat clients that drop the reasoning (opencode): the next turn is a prefix cache hit exactly where it diverges. On for agentic sessions, off for benchmarks |
 | `--reasoning-budget N` | `-1` | chat requests: the most tokens of reasoning before the server writes the close of the reasoning and the model answers. `-1`: no cap, `0`: no reasoning. A request's own `reasoning_budget_tokens`, `thinking_budget_tokens` or `thinking_token_budget` (vLLM's field) wins; `-1` there means the flag's value |
@@ -586,6 +587,14 @@ card until they are back. The server keeps clear of that:
 - **On two cards**, a card that is stopped for up to about a second is waited for. After that the step fails, and the
   server computes the requests in it again, once: it keeps the ids already sent and the answers go on where they stood.
   The log says `is computed again`. A request this happens to twice ends with an error that names what to change.
+- **Locked, on request.** A machine may also swap with plenty of memory free, and the experts and the n-gram table are
+  never given back. `--lock-host-memory` locks these buffers against swap, on one card and on two, as far as the memlock
+  limit has room: `ulimit -l unlimited`, in Docker `--ulimit memlock=-1` (compose: `ulimits: memlock: -1`), in a systemd
+  unit `LimitMEMLOCK=infinity`. The start says `host memory: 35.0 GB locked against swap`, or how much is not and why.
+  Locked memory counts in full towards a container's memory limit, and the prefix cache still gives memory back as above.
+  It is off by default because locked memory is the server's own and not the driver's: the kernel may still move its pages
+  while it makes room for large ones, and a card then waits until the buffer is mapped again.
+  `sysctl vm.compact_unevictable_allowed=0` keeps it from doing that.
 
 If the log shows these lines often, give the server a smaller `--prefix-cache-gb` or run fewer programs beside it. A
 machine that only serves models can also run without swap: the driver moves buffers only while there is swap to move them

@@ -117,6 +117,11 @@ inline HostMemory host_memory(uint64_t ours = 0, const std::string& proc = "/pro
   return m;
 }
 
+// Memory nobody uses, the page cache not counted, in bytes; 0: not known.
+inline uint64_t host_free(const std::string& proc = "/proc") {
+  return detail::value_of(detail::text_of(proc + "/meminfo"), "MemFree:").value_or(0) * 1024;
+}
+
 inline HostSwap host_swap(const std::string& proc = "/proc") {
   const std::string text = detail::text_of(proc + "/vmstat");
   const uint64_t pages = detail::value_of(text, "pswpin").value_or(0) + detail::value_of(text, "pswpout").value_or(0);

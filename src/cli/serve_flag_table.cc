@@ -69,6 +69,8 @@ const std::array kTable{
             "it keeps nothing of a request and has no prefix cache"},
     FlagRow{"--prefix-cache-disk-gb", [](const Flags& f) { return text(f.prefix_cache_disk_gb, "auto"); }, W,
             "it keeps nothing of a request and has no prefix cache"},
+    FlagRow{"--lock-host-memory", [](const Flags& f) { return flag(f.lock_host_memory); }, W,
+            "it keeps no weights and no prefix cache in host memory"},
     FlagRow{"--prefix-split-last", [](const Flags& f) { return flag(f.prefix_split_last); }, W,
             "it keeps nothing of a request and has no prefix cache"},
     FlagRow{"--session-record", [](const Flags& f) { return flag(f.session_record); }, W,

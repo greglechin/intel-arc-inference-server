@@ -83,6 +83,7 @@ int main() {
                            one([](Flags& f) { f.draft_model.given = true; }), one([](Flags& f) { f.prefix_cache_gb = "4"; }),
                            one([](Flags& f) { f.prefix_cache_disk = "/tmp"; }),
                            one([](Flags& f) { f.prefix_cache_disk_gb = "4"; }),
+                           one([](Flags& f) { f.lock_host_memory = true; }),
                            one([](Flags& f) { f.prefix_split_last = true; }), one([](Flags& f) { f.session_record = true; }),
                            one([](Flags& f) { f.session_lookup = true; }), one([](Flags& f) { f.thinking_key_file = "k"; }),
                            one([](Flags& f) { f.log_requests = "/tmp"; })};
