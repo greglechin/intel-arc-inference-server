@@ -281,6 +281,39 @@ void test_old_snapshots() {
   std::printf("earlier snapshots: they leave RAM first and come back from disk OK\n");
 }
 
+// Sessions held for their next turn (keep) leave RAM once their files are complete, so a new session is stored to its
+// end beside them, and each still restores whole. One whose file is gone stays in the tree until unkeep().
+void test_held_leave_ram() {
+  TempDir dir;
+  MallocAlloc m;
+  const std::vector<Ids> s = {seq(10, 100), seq(10, 5000), seq(10, 9000)};
+  PrefixCache c(300, kState, kKv, kB, m);   // one session of ten ids fits, not two
+  c.enable_disk(dir.config());
+  std::vector<uint64_t> held;
+  for (const Ids& ids : s) {
+    prefill(c, ids);
+    bool snap = false;
+    CHECK_EQ(c.holds(ids, 10, &snap), 2u);
+    CHECK(snap);
+    wait_for("the writes", [&] { return c.disk_entries() == (held.size() + 1) * kEntries10; });
+    held.push_back(c.keep(ids, 10));
+  }
+  for (const Ids& ids : s) {
+    const Ids next = cat(ids, seq(3, 700));
+    const PrefixCache::Plan p = c.plan(next, {}, false);
+    CHECK_EQ(p.restart, 10u);
+    check_plan(p, next);
+    CHECK(c.bytes_used() <= c.budget());
+    c.release();
+  }
+  const Ids next = cat(s[0], seq(3, 700));   // out of RAM again, for the last session's restore
+  for (const auto& f : dir.files()) fs::remove(f);
+  CHECK(c.plan(next, {}, false).restart < 10);
+  c.release();
+  for (const uint64_t h : held) c.unkeep(h);
+  std::printf("held sessions: they leave RAM for a new one and restore from disk OK\n");
+}
+
 // A promotion larger than the RAM tier: the plan restores from an earlier point that fits, or runs cold - and returns.
 void test_too_big_for_ram() {
   TempDir dir;
@@ -844,6 +877,7 @@ int main() {
   test_restart();
   test_evict_and_promote();
   test_old_snapshots();
+  test_held_leave_ram();
   test_too_big_for_ram();
   test_damaged_files();
   test_namespaces();
