@@ -46,7 +46,7 @@ struct Result {
 };
 
 std::string variant_name(uint32_t K, uint32_t N, uint32_t layout, uint32_t transposed) {
-  return "pf_dequant_tile_K" + std::to_string(K) + "_N" + std::to_string(N) +
+  return "linear_unpack_int4_tile_K" + std::to_string(K) + "_N" + std::to_string(N) +
          "_L" + std::to_string(layout) + "_T" + std::to_string(transposed);
 }
 
@@ -78,7 +78,7 @@ bool sample_exact(const common::Int4Gptq& weights, const std::vector<uint16_t>& 
     const uint32_t word = weights.qweight[size_t(k / 8) * N + n];
     const uint16_t scale = weights.scales[size_t(k / 64) * N + n];
     std::fprintf(stderr,
-                 "pf_dequant_tile L%u T%u mismatch at k=%u n=%u: "
+                 "linear_unpack_int4_tile L%u T%u mismatch at k=%u n=%u: "
                  "got=0x%04X ref=0x%04X (word=0x%08X nibble q=%u "
                  "scale=0x%04X=%.9g)\n",
                  layout, transposed, k, n, got[index], expected, word,
@@ -131,7 +131,7 @@ Result run_case(l0::Context& ctx, l0::Queue& queue, l0::Fence& fence,
   }
 
   l0::Module module(ctx, kernels::path(variant_name(shape.K, shape.N, layout, transposed)));
-  l0::Kernel kernel = module.kernel("pf_dequant_tile");
+  l0::Kernel kernel = module.kernel("linear_unpack_int4_tile");
   kernel.group_size(16);
   auto bind = [&](int copy) {
     kernel.arg_ptr(0, weight_copies[copy].ptr());
@@ -175,7 +175,7 @@ int main() {
   bool all_exact = true;
   double first_gbps = 0;
 
-  std::printf("# P3 pf_dequant_tile (iterate-grade; 8 replays, discard 3, median)\n");
+  std::printf("# P3 linear_unpack_int4_tile (iterate-grade; 8 replays, discard 3, median)\n");
   std::printf("# L0 device: %s; reusable prefill scratch: %zu bytes\n", ctx.name().c_str(),
               kScratchBytes);
   std::printf("# NB = max(2, floor(72 MiB / source_bytes) + 1); %d launches/list.\n",

@@ -38,7 +38,7 @@ endif()
 # add_ocloc_kernel(<name> SOURCE <file.cl> [DEFINES A=1 B=2 ...] [DEPENDS <files>]
 #                  [OPTIONS -cl-... ...] [INTERNAL_OPTIONS -cl-intel-... ...])
 # Produces ${B70_KERNEL_DIR}/<name>.bin (ZE_MODULE_FORMAT_NATIVE). <name> is the
-# variant name the runtime asks for, e.g. gemv_M1_K5120_N5120_S1_L0.
+# variant name the runtime asks for, e.g. linear_step_int4_M1_K5120_N5120_S1_L0.
 #
 # **Every kernel is built with `-cl-fp32-correctly-rounded-divide-sqrt`.** It is
 # not opt-in: OpenCL's default allows 2.5 ulp on `/` and `sqrt`, and this
@@ -47,8 +47,8 @@ endif()
 # sits 1-2 ulp under the host's, enough to move a value over a round-to-nearest tie
 # (docs/12-kernels.md, "Rounding discipline"). Making it the default rather than
 # a per-kernel OPTION removes the failure mode where a new kernel grows a divide
-# and nobody remembers the flag; kernels with no divide and no sqrt (gemv,
-# gemv_bf16, embed_gather, argmax) are unaffected, which the full suite proves
+# and nobody remembers the flag; kernels with no divide and no sqrt (linear_step_int4,
+# linear_step_bf16, embedding_step, argmax) are unaffected, which the full suite proves
 # every time it stays green.
 #
 # OPTIONS appends further `-cl-` build options for one kernel; INTERNAL_OPTIONS goes to ocloc's -internal_options,
@@ -69,9 +69,9 @@ function(add_ocloc_kernel NAME)
   endif()
   # The project-wide options: the language version, the correctly rounded
   # divide/sqrt every host-comparable kernel needs (see above) and src/kernels
-  # on the include path (bf16.h, tp_wire.h).
+  # on the include path (bf16.h, cards/wire.h).
   set(opts "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -I${B70_KERNEL_SRC_REL}")
-  if(B70_OCLOC_DEVICE STREQUAL "cri")   # i8_i4.h
+  if(B70_OCLOC_DEVICE STREQUAL "cri")   # linear/i8_i4.h
     string(APPEND opts " -DI8_I4_DPAS=0")
   endif()
   foreach(d IN LISTS K_DEFINES)
@@ -87,38 +87,38 @@ function(add_ocloc_kernel NAME)
   string(REPLACE "${B70_TREE_ROOT}/" "" opts "${opts}")
   get_filename_component(src "${K_SOURCE}" ABSOLUTE)
   file(RELATIVE_PATH src "${B70_TREE_ROOT}" "${src}")
-  if(src MATCHES "(^|/)(moe|kol_moe|pf_moe_q4gemm)[.]cl$")
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/expert_fp.h")
+  if(src MATCHES "(^|/)experts/(step|step_fp4|prompt_int4)[.]cl$")
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/experts/fp4.h")
   endif()
-  if(src MATCHES "(^|/)(moe|kol_moe)[.]cl$")
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/expert_fp_gemv.h")
+  if(src MATCHES "(^|/)experts/(step|step_fp4)[.]cl$")
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/experts/fp4_step.h")
   endif()
-  if(src MATCHES "(^|/)(q4_moe|q4_moe_union|pf_moe_q4gemm|pf_moe_i8)[.]cl$")   # the int3 tiles (EXP_BITS 3)
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/q4_exp3.h")
+  if(src MATCHES "(^|/)experts/(step_table|rows_once|prompt_int4|prompt_int8)[.]cl$")   # the int3 tiles (EXP_BITS 3)
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/experts/int3.h")
   endif()
-  if(src MATCHES "(^|/)(pf_moe_i8|pf_moe_w4a8)[.]cl$")
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/i8_i4.h")
+  if(src MATCHES "(^|/)experts/(prompt_int8|prompt_int8_shared)[.]cl$")
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/linear/i8_i4.h")
   endif()
-  if(src MATCHES "(^|/)q4_exp_rot[.]cl$")
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/tp_mail.h")
+  if(src MATCHES "(^|/)experts/rotate_int3[.]cl$")
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/cards/mail.h")
   endif()
-  if(src MATCHES "(^|/)(kv8|kol_attn|kol_pf_attn|ink_prep|q4_qsa_attn|q4_pf_attn)[.]cl$")
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/kv8_scheme.h")
+  if(src MATCHES "(^|/)(attention/(cache_int8|step_window|prompt_window|prep_relative)|sparse_attention/(step|prompt))[.]cl$")
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/attention/cache_int8.h")
   endif()
-  if(src MATCHES "(^|/)(pf_int8|pf_gated_head|pf_attn|kv8|pf_norm_fused|lfm3_conv)[.]cl$")
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/prefill/pf_had.h" "${B70_KERNEL_SRC_DIR}/prefill/pf_rotq.h")
+  if(src MATCHES "(^|/)(linear/prompt_int8|delta/prompt_head|attention/(prompt_composed|cache_int8)|residual/(prompt_fused|short_conv))[.]cl$")
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/linear/rotate.h" "${B70_KERNEL_SRC_DIR}/linear/rotate_quantise.h")
   endif()
-  if(src MATCHES "(^|/)(pf_flash_attn|kv8)[.]cl$")
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/prefill/pf_flash_fold.h")
+  if(src MATCHES "(^|/)attention/(prompt|cache_int8)[.]cl$")
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/attention/prompt_fold.h")
   endif()
-  if(src MATCHES "(^|/)(attn|kv8|q4_qsa|q4_qsa_attn|gdn_step)[.]cl$")
+  if(src MATCHES "(^|/)(attention/(step|cache_int8)|sparse_attention/(select|step)|delta/step)[.]cl$")
     list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/runs_table.h")
   endif()
-  if(src MATCHES "(^|/)kol_pf_attn[.]cl$")
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/kolibri/kol_pf_pair_tile.h")
+  if(src MATCHES "(^|/)attention/prompt_window[.]cl$")
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/attention/prompt_window_pair.h")
   endif()
-  if("MROPE=1" IN_LIST K_DEFINES)   # every M-RoPE build, whichever block adds it (kernels/mrope.h's axes)
-    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/mrope.h")
+  if("MROPE=1" IN_LIST K_DEFINES)   # every M-RoPE build, whichever block adds it (kernels/attention/mrope.h's axes)
+    list(APPEND K_DEPENDS "${B70_KERNEL_SRC_DIR}/attention/mrope.h")
   endif()
   set(internal "")
   if(K_INTERNAL_OPTIONS)
@@ -133,7 +133,7 @@ function(add_ocloc_kernel NAME)
             -output "${NAME}" -output_no_suffix -out_dir "${B70_KERNEL_DIR}"
             -options "${opts}" ${internal}
     WORKING_DIRECTORY "${B70_TREE_ROOT}"
-    DEPENDS "${K_SOURCE}" ${K_DEPENDS} "${B70_KERNEL_SRC_DIR}/bf16.h" "${B70_KERNEL_SRC_DIR}/tp_wire.h"
+    DEPENDS "${K_SOURCE}" ${K_DEPENDS} "${B70_KERNEL_SRC_DIR}/bf16.h" "${B70_KERNEL_SRC_DIR}/cards/wire.h"
             "${B70_OCLOC_STAMP}"
     COMMENT "ocloc ${NAME}"
     VERBATIM)

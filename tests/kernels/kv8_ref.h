@@ -1,14 +1,14 @@
 #pragma once
-// CPU references for src/kernels/kv8.cl (the int8 KV cache, rotkv).
+// CPU references for src/kernels/attention/cache_int8.cl (the int8 KV cache, rotkv).
 //
-//   prep    attn_prep_kv8: tests/kernels/attn_ref.h's attn_prep chain (bit for bit - the
+//   prep    attention_step_prep_kv8: tests/kernels/attn_ref.h's attention_step_prep chain (bit for bit - the
 //           kernel transcribes it), then src/common/kv8.h on its outputs: q rotated (fp32,
 //           or rne_bf16 at PF = 1), K = rne_bf16(roped k) and V = rne_bf16(v) rotated and
 //           quantised. Bitwise: every op of the chain is a single fp32 rounding in a fixed
 //           order (the FWHT stages, the 1/16, the correctly rounded divide, rint).
 //   attend  the attention a reader computes from that cache, in fp64: scores q_rot . deq(K)
 //           / 16 over keys [0, n), softmax, o_rot = sum p deq(V), o = unrotate(o_rot) (fp64
-//           R^T), then attn.cl's gated chain rne(f32(rne(o)) sigmoid(gate)). The readers
+//           R^T), then attention/step.cl's gated chain rne(f32(rne(o)) sigmoid(gate)). The readers
 //           (decode v2, flash) are held to it by cosine, as their bf16 twins are held to
 //           theirs: their `exp` and summation orders are not the host's.
 #include <cmath>
@@ -44,9 +44,9 @@ struct Cache {
   }
 };
 
-// attn_prep_kv8 at (pos, n_act) over S-slice partials ([S][M][14336], attn_ref's layout; the
+// attention_step_prep_kv8 at (pos, n_act) over S-slice partials ([S][M][14336], attn_ref's layout; the
 // S1 / PF builds are driven with slice 1 = +0.0f, which is exact - pf_harness's trick).
-// attn_q: fp32 [M][24][256] rotated; attn_q16: the PF build's bf16 of it; gate as attn_prep.
+// attn_q: fp32 [M][24][256] rotated; attn_q16: the PF build's bf16 of it; gate as attention_step_prep.
 inline void prep(uint32_t pos, uint32_t n_act, uint32_t M, const float* partials,
                  const float* fa_small, const float* rope, uint32_t max_len, float* attn_q,
                  uint16_t* attn_q16, float* attn_gate, Cache& c) {
@@ -84,7 +84,7 @@ inline void unrotate64(const double* y, double* x) {
 
 // One (q head, query) of a reader: q_rot [256] (the values the kernel reads), keys [0, n)
 // of kv head j. Writes the un-rotated fp64 output (pre-gate) to `o`, and the rotated one
-// (what pf_flash_attn_kv8 leaves in pf_o) to `o_rot` when non-null.
+// (what attention_prompt_kv8 leaves in pf_o) to `o_rot` when non-null.
 inline void attend(const float* q_rot, const Cache& c, uint32_t j, uint32_t n, double* o,
                    double* o_rot = nullptr) {
   std::vector<double> sc(n);
@@ -109,7 +109,7 @@ inline void attend(const float* q_rot, const Cache& c, uint32_t j, uint32_t n, d
   unrotate64(orot, o);
 }
 
-// attn.cl's gated chain on an fp64 output: rne(f32(rne(o)) sigmoid_f32(gate)).
+// attention/step.cl's gated chain on an fp64 output: rne(f32(rne(o)) sigmoid_f32(gate)).
 inline uint16_t gated(double o, float gate) {
   return attn_ref::rne(attn_ref::f32(attn_ref::rne(float(o))) * attn_ref::sigmoid_f32(gate));
 }

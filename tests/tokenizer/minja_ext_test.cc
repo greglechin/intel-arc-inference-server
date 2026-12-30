@@ -195,7 +195,7 @@ void case_tool_call_probe_pythonic() {
 }  // namespace
 
 // Integers as Python prints them: an unsigned value above 2^63 - 1, and one of more than 64 bits, which the server
-// hands over as a binary value holding its digits (server/json_exact.h). Jinja2 renders the same context, with Python
+// hands over as a binary value holding its digits (mqb/chat/json_exact.h). Jinja2 renders the same context, with Python
 // ints, to the same text.
 void case_long_integers() {
   nlohmann::ordered_json context = nlohmann::ordered_json::parse(R"({"u": 18446744073709551615})");

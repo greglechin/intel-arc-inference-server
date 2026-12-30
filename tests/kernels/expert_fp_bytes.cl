@@ -1,6 +1,6 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #include "bf16.h"
-#include "expert_fp.h"
+#include "experts/fp4.h"
 
 __kernel void expert_fp_bytes(const __global uint* words, __global uint* out) {
   const uint lane = get_local_id(0);

@@ -1,23 +1,23 @@
 // gemm_sm_test - for the production small-M GEMM (one card).
 //
-// For every row of kernels::kSmallMTuning (src/kernels/kernels.h) at every M src/kernels/CMakeLists.txt builds
+// For every row of kernels::linear::kSmallMTuning (src/kernels/kernels.h) at every M src/kernels/CMakeLists.txt builds
 // for it (M = 2..8, 16, 32 and 64), on random weights
 // of the shape and random bf16 rows:
 //
 //   N2  the output (the S slices summed in s order, as the consumers fold them) against the fp64 reference
 //       (tests/kernels/gemm_sm_ref.h): |err| <= 2^-16 x sum_k |w_k x_k| per output, cosine >= 0.9999999 per
-//       row; and against gemv / gemv_i8w at the same M (M <= 8, where that binary is built), the same bound.
+//       row; and at one row against linear_step_int4 / linear_step_int8 where that binary is built, the same bound.
 //       Columns: all of them up to N = 65536; above, one column of every 64-column work-group (a different
 //       lane each) plus the first and last 512 - every work-group is checked, not three windows.
 // a row with the 2D block read is bitwise its plain-read twin at every M, where that twin is built; a row with another
 //       thread shape or load path (cols_sg, nt, wpf, xa2d) bitwise its plain form, where tools/probe builds that.
-// an int8 row at an output head's width reads the loader's k-major tiles (loader::int8_tiled_index):
+// an int8 row at an output head's width reads the loader's k-major tiles (mqb::loader::int8_tiled_index):
 //       bitwise the n-major order at every M the probe builds that order for (tools/probe/CMakeLists.txt
 //       PI8H_CELLS, pi8h_gemm_sm_i8w_*_NM) over the same weights tiled n-major.
 //   N3  property R: every row of every M bitwise equal (every slice) to the same row at the largest built M;
-// where the row binds gemm_sm_wide past 16 rows, rows G..M-1 also bitwise gemm_sm at G rows over
+// where the row binds linear_rows_wide past 16 rows, rows G..M-1 also bitwise linear_rows at G rows over
 //       the same inputs placed in its rows 0..G-1 (G the largest built M up to 16: 16, or 8 for the drafter's batched
-//       rows), and every gemm_sm_wide binary has no spill and no private memory;
+//       rows), and every linear_rows_wide binary has no spill and no private memory;
 //       then `trials` trials (default 1000 a row) of a probe row at a random index among fresh random rows,
 //       at a random built M - row bitwise equal to its reference. The output buffer is filled with a NaN
 //       pattern before EVERY run (a stale result can never pass as a fresh one).
@@ -50,7 +50,7 @@
 #include "gemm_sm_ref.h"
 #include "gemv_ref.h"
 #include "kernels/kernels.h"
-#include "kernels/inkling2_kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -58,7 +58,7 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "loader/lm_head_int8.h"
+#include "mqb/loader/forms/int8_rows.h"
 
 namespace {
 
@@ -67,7 +67,7 @@ constexpr uint32_t kNaN = 0x7fc00bad;   // the fill: a quiet NaN no kernel write
 bool exists(const std::string& v) { return bool(std::ifstream(kernels::path(v), std::ios::binary)); }
 
 struct Weights {
-  kernels::SmallMTuning t{};
+  kernels::linear::SmallMTuning t{};
   common::Int4Gptq i4;
   std::vector<uint32_t> words;   // L0 qweight / L1 tiles
   std::vector<int8_t> q8;        // tiled
@@ -88,7 +88,7 @@ struct Weights {
   }
 };
 
-Weights make_weights(const kernels::SmallMTuning& t, uint32_t seed) {
+Weights make_weights(const kernels::linear::SmallMTuning& t, uint32_t seed) {
   Weights w;
   w.t = t;
   if (t.layout == 2) {
@@ -140,43 +140,43 @@ struct Bound {
   std::unique_ptr<l0::Module> mod;
   std::unique_ptr<l0::Kernel> k;
   uint32_t gx = 1, gy = 1, S = 1, M = 1;
-  // the 2-bit head past 8 rows: its row sums first (gemm_sm_rowsum, grid (K / 64, row blocks)) into `sums`, which the
+  // the 2-bit head past 8 rows: its row sums first (linear_rows_rowsum, grid (K / 64, row blocks)) into `sums`, which the
   // head reads as its scales
   std::unique_ptr<l0::Kernel> rs;
   std::unique_ptr<l0::Mem> sums;
   uint32_t rs_gx = 0;
 };
-Bound bind_module(Dev& d, const std::string& variant, const kernels::SmallMTuning& t, uint32_t M) {
+Bound bind_module(Dev& d, const std::string& variant, const kernels::linear::SmallMTuning& t, uint32_t M) {
   Bound b;
   b.mod = std::make_unique<l0::Module>(d.ctx, kernels::path(variant));
-  b.k = std::make_unique<l0::Kernel>(*b.mod, kernels::gemm_sm_entry(M, t));   // gemm_sm_wide past 16
-  b.k->group_size(kernels::gemm_sm_wg_size(M, t));
-  b.gx = t.N / kernels::gemm_sm_cols(M, t);
-  b.gy = kernels::gemm_sm_grid_y(t);
-  b.S = kernels::gemm_sm_out_s(t);
+  b.k = std::make_unique<l0::Kernel>(*b.mod, kernels::linear::gemm_sm_entry(M, t));   // linear_rows_wide past 16
+  b.k->group_size(kernels::linear::gemm_sm_wg_size(M, t));
+  b.gx = t.N / kernels::linear::gemm_sm_cols(M, t);
+  b.gy = kernels::linear::gemm_sm_grid_y(t);
+  b.S = kernels::linear::gemm_sm_out_s(t);
   b.M = M;
   return b;
 }
-Bound bind_gemm_sm(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
-  Bound b = bind_module(d, kernels::gemm_sm_variant(M, t), t, M);
-  if (kernels::gemm_sm_rowsum(M, t)) {
-    b.rs = std::make_unique<l0::Kernel>(*b.mod, "gemm_sm_rowsum");
+Bound bind_gemm_sm(Dev& d, const kernels::linear::SmallMTuning& t, uint32_t M) {
+  Bound b = bind_module(d, kernels::linear::gemm_sm_variant(M, t), t, M);
+  if (kernels::linear::gemm_sm_rowsum(M, t)) {
+    b.rs = std::make_unique<l0::Kernel>(*b.mod, "linear_rows_rowsum");
     b.rs->group_size(16);
     b.rs_gx = t.K / 64;
     b.sums = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, size_t(t.K / 64) * ((M + 7) / 8 * 8) * 4);
   }
   return b;
 }
-Bound bind_gemv(Dev& d, const kernels::SmallMTuning& t, uint32_t M) {
+Bound bind_gemv(Dev& d, const kernels::linear::SmallMTuning& t, uint32_t M) {
   Bound b;
-  const std::string v = t.layout == 2 ? kernels::gemv_i8w_variant(M, t.K, t.N)
-                                      : kernels::gemv_variant(M, t.K, t.N, t.S, t.layout);
+  const std::string v = t.layout == 2 ? kernels::linear::gemv_i8w_variant(M, t.K, t.N)
+                                      : kernels::linear::gemv_variant(M, t.K, t.N, t.S, t.layout);
   b.mod = std::make_unique<l0::Module>(d.ctx, kernels::path(v));
-  b.k = std::make_unique<l0::Kernel>(*b.mod, t.layout == 2 ? "gemv_i8w" : "gemv");
+  b.k = std::make_unique<l0::Kernel>(*b.mod, t.layout == 2 ? "linear_step_int8" : "linear_step_int4");
   // Inkling's tap projections (K 2304, N 64) split K over the work-group: 64 columns x kTapKSplit lanes; an int4
   // shape's in-work-group K split, gemv_wg_size's
-  b.k->group_size(t.layout == 2 ? (t.K == 2304 && t.N == 64 ? 64 * kernels::inkling2::kTapKSplit : 64)
-                                : kernels::gemv_wg_size(t.K, t.N, t.S, t.layout, M));
+  b.k->group_size(t.layout == 2 ? (t.K == 2304 && t.N == 64 ? 64 * kernels::linear::kTapKSplit : 64)
+                                : kernels::linear::gemv_wg_size(t.K, t.N, t.S, t.layout, M));
   b.gx = t.N / 64;
   b.gy = t.layout == 2 ? 1 : t.S;
   b.S = t.layout == 2 ? 1 : t.S;
@@ -266,15 +266,15 @@ gemm_sm::N2 n2_cols(const std::vector<float>& got, const std::vector<double>& re
 
 // An alternate is built at 2..8 and 16 (tools/probe/CMakeLists.txt); the 32 / 64 binaries exist only for the
 // deep rows, so an alternate is held to the M it is built at.
-int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t seed, bool lever) {
-  std::vector<unsigned> ms = kernels::gemm_sm_built_m(t);
+int test_row(Dev& d, const kernels::linear::SmallMTuning& t, uint32_t trials, uint32_t seed, bool lever) {
+  std::vector<unsigned> ms = kernels::linear::gemm_sm_built_m(t);
   if (lever)
-    std::erase_if(ms, [&](unsigned M) { return M > 16 && !exists(kernels::gemm_sm_variant(M, t)); });
+    std::erase_if(ms, [&](unsigned M) { return M > 16 && !exists(kernels::linear::gemm_sm_variant(M, t)); });
   const uint32_t Mmax = ms.back();
-  const std::string name0 = kernels::gemm_sm_variant(Mmax, t);
+  const std::string name0 = kernels::linear::gemm_sm_variant(Mmax, t);
   for (uint32_t M : ms)
-    if (!exists(kernels::gemm_sm_variant(M, t))) {
-      std::printf("FAIL %s: %s is not built\n", name0.c_str(), kernels::gemm_sm_variant(M, t).c_str());
+    if (!exists(kernels::linear::gemm_sm_variant(M, t))) {
+      std::printf("FAIL %s: %s is not built\n", name0.c_str(), kernels::linear::gemm_sm_variant(M, t).c_str());
       return 1;
     }
   const Weights w = make_weights(t, seed);
@@ -332,9 +332,9 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
                   e.max_ratio, e.over, e.min_cos);
       ++fails;
     }
-    const std::string gv = t.layout == 2 ? kernels::gemv_i8w_variant(M, t.K, t.N)
-                                         : kernels::gemv_variant(M, t.K, t.N, t.S, t.layout);
-    if (M <= 8 && exists(gv)) {
+    const std::string gv = t.layout == 2 ? kernels::linear::gemv_i8w_variant(M, t.K, t.N)
+                                         : kernels::linear::gemv_variant(M, t.K, t.N, t.S, t.layout);
+    if (M == 1 && exists(gv)) {
       Bound g = bind_gemv(d, t, M);
       const std::vector<float> og = fold(run(d, bf, g, xm, t.N), g.S, M, t.N);
       const std::vector<double> ogd(og.begin(), og.end());
@@ -347,28 +347,28 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
       }
     }
     // the 2D block read is a load path only - bitwise its plain-read twin where that is built
-    kernels::SmallMTuning plain = t;
+    kernels::linear::SmallMTuning plain = t;
     plain.blk2d = false;
-    if (t.blk2d && exists(kernels::gemm_sm_variant(M, plain))) {
+    if (t.blk2d && exists(kernels::linear::gemm_sm_variant(M, plain))) {
       Bound b2 = bind_gemm_sm(d, plain, M);
       if (!bitwise(p, run(d, bf, b2, xm, t.N))) {
-        std::printf("FAIL %s M=%u: not bitwise %s\n", name0.c_str(), M, kernels::gemm_sm_variant(M, plain).c_str());
+        std::printf("FAIL %s M=%u: not bitwise %s\n", name0.c_str(), M, kernels::linear::gemm_sm_variant(M, plain).c_str());
         ++fails;
       } else if (M == Mmax) {
-        std::printf("  %s: bitwise %s at every M\n", name0.c_str(), kernels::gemm_sm_variant(M, plain).c_str());
+        std::printf("  %s: bitwise %s at every M\n", name0.c_str(), kernels::linear::gemm_sm_variant(M, plain).c_str());
       }
     }
     // the thread shape and load path (cols_sg, nt, wpf, xa2d) - bitwise the row's plain form where tools/probe builds it
-    // (the drafters' arms, gemm_sm::drafter_plain)
-    const kernels::SmallMTuning pl = gemm_sm::drafter_plain(t);
-    if ((t.cols_sg || t.nt != 1 || t.wpf || t.xa2d) && !kernels::gemm_sm_wide_arm(M, t) &&
-        exists(kernels::gemm_sm_variant(M, pl))) {
+    // (the drafters' arms, linear_rows::drafter_plain)
+    const kernels::linear::SmallMTuning pl = gemm_sm::drafter_plain(t);
+    if ((t.cols_sg || t.nt != 1 || t.wpf || t.xa2d) && !kernels::linear::gemm_sm_wide_arm(M, t) &&
+        exists(kernels::linear::gemm_sm_variant(M, pl))) {
       Bound b3 = bind_gemm_sm(d, pl, M);
       if (!bitwise(p, run(d, bf, b3, xm, t.N))) {
-        std::printf("FAIL %s M=%u: not bitwise %s\n", name0.c_str(), M, kernels::gemm_sm_variant(M, pl).c_str());
+        std::printf("FAIL %s M=%u: not bitwise %s\n", name0.c_str(), M, kernels::linear::gemm_sm_variant(M, pl).c_str());
         ++fails;
       } else {
-        std::printf("  %s M=%u: bitwise %s\n", name0.c_str(), M, kernels::gemm_sm_variant(M, pl).c_str());
+        std::printf("  %s M=%u: bitwise %s\n", name0.c_str(), M, kernels::linear::gemm_sm_variant(M, pl).c_str());
       }
     }
     // the 2-bit head: bitwise its plain form (no 2D row reads, the row sums beside each column tile) where
@@ -387,20 +387,20 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
     // the n-major order, bitwise, where the probe builds it at this M
     const std::string nmv = "pi8h_gemm_sm_i8w_M" + std::to_string(M) + "_K" + std::to_string(t.K) + "_N" +
                             std::to_string(t.N) + (t.wg ? "_wg" : "") + "_NM";
-    if (t.layout == 2 && loader::int8_k_major(t.N) && exists(nmv)) {
+    if (t.layout == 2 && mqb::loader::int8_k_major(t.N) && exists(nmv)) {
       if (!bf.w_nmajor) {   // the loader's k-major tiles back to [n_tile][k16], one 256 B tile at a time
         std::vector<int8_t> nm(w.q8.size());
         for (uint32_t nt = 0; nt < t.N / 16; ++nt)
           for (uint32_t k16 = 0; k16 < t.K / 16; ++k16)
             std::memcpy(&nm[(size_t(nt) * (t.K / 16) + k16) * 256],
-                        &w.q8[loader::int8_tiled_index(t.K, t.N, k16 * 16, nt * 16)], 256);
+                        &w.q8[mqb::loader::int8_tiled_index(t.K, t.N, k16 * 16, nt * 16)], 256);
         bf.w_nmajor = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, nm.size());
         imm.copy(bf.w_nmajor->ptr(), nm.data(), nm.size());
       }
       Bound bn;
       bn.mod = std::make_unique<l0::Module>(d.ctx, kernels::path(nmv));
-      bn.k = std::make_unique<l0::Kernel>(*bn.mod, "gemm_sm_i8w");
-      bn.k->group_size(kernels::gemm_sm_wg_size(M, t));
+      bn.k = std::make_unique<l0::Kernel>(*bn.mod, "linear_rows_int8");
+      bn.k->group_size(kernels::linear::gemm_sm_wg_size(M, t));
       bn.gx = b.gx;
       bn.gy = b.gy;
       bn.S = b.S;
@@ -421,27 +421,27 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
       if (!bitwise(row_slices(p, b.S, M, t.N, m), row_slices(pmax, bmax.S, Mmax, t.N, m))) ++r_diff;
     }
   }
-  // R: gemm_sm_wide's rows past G against gemm_sm at G rows over the same G rows (rows 0..G-1 are part 1),
+  // R: linear_rows_wide's rows past G against linear_rows at G rows over the same G rows (rows 0..G-1 are part 1),
   // and its binaries keep every value in registers (no spill, no private memory: zeKernelGetProperties).
   size_t v2_diff = 0, v2_rows = 0;
   for (uint32_t M : ms) {
-    if (!kernels::gemm_sm_wide_arm(M, t)) continue;
+    if (!kernels::linear::gemm_sm_wide_arm(M, t)) continue;
     Bound b = bind_gemm_sm(d, t, M);
     ze_kernel_properties_t kp{};
     kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
     ZE_CHECK(zeKernelGetProperties(b.k->handle(), &kp));
     if (kp.spillMemSize || kp.privateMemSize) {
-      std::printf("FAIL %s: spill %u B, private memory %u B (gemm_sm_wide must keep every value in registers)\n",
-                  kernels::gemm_sm_variant(M, t).c_str(), kp.spillMemSize, kp.privateMemSize);
+      std::printf("FAIL %s: spill %u B, private memory %u B (linear_rows_wide must keep every value in registers)\n",
+                  kernels::linear::gemm_sm_variant(M, t).c_str(), kp.spillMemSize, kp.privateMemSize);
       ++fails;
     }
   }
-  // gemm_sm at G rows, the largest built M up to 16: 16, or 8 for the drafter's batched rows (built at 8 and 32);
-  // none for a row built at 32 rows only (kSmTpWide32), which has no gemm_sm twin to compare with
+  // linear_rows at G rows, the largest built M up to 16: 16, or 8 for the drafter's batched rows (built at 8 and 32);
+  // none for a row built at 32 rows only (kSmTpWide32), which has no linear_rows twin to compare with
   uint32_t G = 0;
   for (uint32_t M : ms)
     if (M <= 16) G = std::max(G, M);
-  if (G && kernels::gemm_sm_wide_arm(Mmax, t)) {
+  if (G && kernels::linear::gemm_sm_wide_arm(Mmax, t)) {
     Bound bg = bind_gemm_sm(d, t, G);
     for (uint32_t c = 1; c < Mmax / G; ++c) {
       const std::vector<uint16_t> xc(x.begin() + size_t(G) * c * t.K, x.begin() + size_t(G) * (c + 1) * t.K);
@@ -451,7 +451,7 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
     }
   }
   if (v2_diff) {
-    std::printf("FAIL %s: %zu of %zu rows past %u differ from gemm_sm at %u rows over the same inputs\n",
+    std::printf("FAIL %s: %zu of %zu rows past %u differ from linear_rows at %u rows over the same inputs\n",
                 name0.c_str(), v2_diff, v2_rows, G, G);
     ++fails;
   }
@@ -479,16 +479,16 @@ int test_row(Dev& d, const kernels::SmallMTuning& t, uint32_t trials, uint32_t s
   }
   std::printf("%s %s (M", fails ? "FAIL" : "PASS", name0.c_str());
   for (uint32_t M : ms) std::printf(" %u", M);
-  std::printf("): N2 vs fp64 max %.4f of the bound (%zu columns), min cos %.9f; vs gemv max %.4f; R %zu rows, %u "
+  std::printf("): N2 vs fp64 max %.4f of the bound (%zu columns), min cos %.9f; vs linear_step_int4 max %.4f; R %zu rows, %u "
               "trials, 0 must differ: %zu / %zu\n",
               worst_ref, cols.size(), min_cos, worst_gemv, r_rows, trials, r_diff, t_diff);
   return fails;
 }
 
 // --bench-own M: the row's variant at M, its own binary against the loaded one (the usage above).
-int bench_own(Dev& d, const kernels::SmallMTuning& t, uint32_t M, uint32_t seed) {
-  const std::string v = kernels::gemm_sm_variant(M, t), own = kernels::kernel_dir() + "/" + v + ".bin";
-  if (!std::ifstream(own, std::ios::binary) || t.layout == 2 || kernels::gemm_sm_rowsum(M, t)) return 0;
+int bench_own(Dev& d, const kernels::linear::SmallMTuning& t, uint32_t M, uint32_t seed) {
+  const std::string v = kernels::linear::gemm_sm_variant(M, t), own = kernels::kernel_dir() + "/" + v + ".bin";
+  if (!std::ifstream(own, std::ios::binary) || t.layout == 2 || kernels::linear::gemm_sm_rowsum(M, t)) return 0;
   const Weights w = make_weights(t, seed);
   const size_t wb = w.words.size() * 4, sb = t.layout == 1 ? 64 : w.i4.scales.size() * 2;
   const uint32_t NC = uint32_t(std::max<size_t>(2, (size_t(96) << 20) / wb + 1)), R = 40, P = 15;
@@ -510,8 +510,8 @@ int bench_own(Dev& d, const kernels::SmallMTuning& t, uint32_t M, uint32_t seed)
   bf.out = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Device, bf.out_bytes);
   Bound a = bind_module(d, v, t, M), b = bind_module(d, v, t, M);
   a.mod = std::make_unique<l0::Module>(d.ctx, own);
-  a.k = std::make_unique<l0::Kernel>(*a.mod, kernels::gemm_sm_entry(M, t));
-  a.k->group_size(kernels::gemm_sm_wg_size(M, t));
+  a.k = std::make_unique<l0::Kernel>(*a.mod, kernels::linear::gemm_sm_entry(M, t));
+  a.k->group_size(kernels::linear::gemm_sm_wg_size(M, t));
   const std::vector<uint16_t> x = random_bf16(size_t(M) * t.K, seed * 7 + 1);
   const bool same = bitwise(run(d, bf, a, x, t.N), run(d, bf, b, x, t.N));
   const auto list = [&](Bound& k) {
@@ -568,16 +568,18 @@ int main(int argc, char** argv) {
   l0::Queue q(ctx);
   l0::Fence f(q);
   Dev d{ctx, q, f};
-  std::vector<kernels::SmallMTuning> rows(std::begin(kernels::kSmallMTuning), std::end(kernels::kSmallMTuning));
+  std::vector<kernels::linear::SmallMTuning> rows(std::begin(kernels::linear::kSmallMTuning),
+      std::end(kernels::linear::kSmallMTuning));
   const size_t production = rows.size();
   if (levers)
     for (const auto& r : gemm_sm::lever_rows()) rows.push_back(r);
   int fails = 0, ran = 0;
   uint32_t seed = 1;
   for (size_t i = 0; i < rows.size(); ++i) {
-    const kernels::SmallMTuning& t = rows[i];
+    const kernels::linear::SmallMTuning& t = rows[i];
     ++seed;
-    if (!only.empty() && kernels::gemm_sm_variant(bench_m ? bench_m : 8, t).find(only) == std::string::npos) continue;
+    if (!only.empty() && kernels::linear::gemm_sm_variant(bench_m ? bench_m : 8, t).find(only) ==
+        std::string::npos) continue;
     ++ran;
     fails += bench_m ? bench_own(d, t, bench_m, seed) : test_row(d, t, trials, seed, i >= production);
   }

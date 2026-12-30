@@ -6266,7 +6266,7 @@ static void *stbi__psd_load(stbi__context *s, int *x, int *y, int *comp, int req
       //     Read the next source byte into n.
       //     If n is between 0 and 127 inclusive, copy the next n+1 bytes literally.
       //     Else if n is between -127 and -1 inclusive, copy the next byte -n+1 times.
-      //     Else if n is 128, noop.
+      //     Else if n is 128, support_noop.
       // Endloop
 
       // The RLE-compressed data is preceded by a 2-byte data count for each row in the data,

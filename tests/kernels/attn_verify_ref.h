@@ -1,9 +1,9 @@
 #pragma once
 // attn_verify_ref.h - host reference for the verify step's attention at M rows
-//: what `attn_verify_dpas` + `attn_reduce_v2` (or `_kv8`) must compute, in fp64,
+//: what `attention_rows` + `attention_step_walk_reduce` (or `_kv8`) must compute, in fp64,
 // from the inputs the v2 pair reads:
 //
-//   q     fp32 [M][24][256]   attn_q as attn_prep leaves it (bf16 KV), or rotated as attn_prep_kv8
+//   q     fp32 [M][24][256]   attn_q as attention_step_prep leaves it (bf16 KV), or rotated as attention_step_prep_kv8
 //                             leaves it (int8 KV) - the values the kernel reads, used as is
 //   gate  fp32 [M][24][256]   attn_gate
 //   K, V  bf16 [keys][4][256] the cache rows, or int8 + fp16 scales (kv8_ref::Cache, the writer's
@@ -11,16 +11,16 @@
 //
 // Row m of a launch at `pos` attends to keys [0, pos + m] with scale 1/16 (q head h reads kv head
 // h / 6). The output is the pre-gate attention in fp64 (`Result::o`; under int8 un-rotated by
-// kv8_ref's fp64 R^T first) and the gated bf16 row exactly as attn_reduce_v2 forms it from an fp32
+// kv8_ref's fp64 R^T first) and the gated bf16 row exactly as attention_step_walk_reduce forms it from an fp32
 // o: rne(f32(rne(o)) sigmoid_f32(g)) (`Result::out`, [M][6144]).
 //
-// The block view (`row_blocks`) is v2's blocking, which attn_verify_dpas writes its partials in:
+// The block view (`row_blocks`) is v2's blocking, which attention_rows writes its partials in:
 // row m's key count L = pos + m + 1 walks blocks of ppw(L) = max(64, roundup64(ceil(L / 32))) keys,
-// block b = [b ppw, min((b + 1) ppw, L)), nb = (pos + m) / ppw(L) + 1 <= 32 of them (attn_v2.cl's
-// v2_ppw and attn_reduce_v2's nb, TGT = 32). A block's partial means what v2's does: mx = the max of
+// block b = [b ppw, min((b + 1) ppw, L)), nb = (pos + m) / ppw(L) + 1 <= 32 of them (attention/step_walk.cl's
+// v2_ppw and attention_step_walk_reduce's nb, TGT = 32). A block's partial means what v2's does: mx = the max of
 // its scaled scores (natural log domain), sm = sum exp(s - mx), acc = sum exp(s - mx) v - V in the
 // cache's basis (rotated under int8: the reduce un-rotates). `merge` folds blocks in ascending order
-// with attn_reduce_v2's formulas (in fp64), giving the cache-basis output back.
+// with attention_step_walk_reduce's formulas (in fp64), giving the cache-basis output back.
 //
 // Grades: this is the N1 bar's reference (cosine >= 0.99999 per (q head, row)); the
 // kernels' `exp` and summation orders are not the host's, so they are held to it by cosine.
@@ -36,20 +36,20 @@
 namespace attn_verify_ref {
 
 constexpr uint32_t kQH = 24, kKvH = 4, kGqa = 6, kHD = 256;
-constexpr uint32_t kTgt = 32;      // runtime::DecodeScratch::kAttnV2Blocks, attn_v2.cl's TGT
+constexpr uint32_t kTgt = 32;      // model::q38::DecodeScratch::kAttnV2Blocks, attention/step_walk.cl's TGT
 constexpr uint32_t kPart = 258;    // {mx, sm, acc[256]} per (q head, block, row)
 constexpr uint32_t kOutN = kQH * kHD;
 constexpr double kScale = 1.0 / 16.0;
 
 struct Range { uint32_t lo, hi; };
 
-// attn_v2.cl's v2_ppw: positions per work-group for a row attending to `len` keys.
+// attention/step_walk.cl's v2_ppw: positions per work-group for a row attending to `len` keys.
 inline uint32_t ppw(uint32_t len) {
   uint32_t p = (len + kTgt - 1) / kTgt;
   p = (p + 63u) & ~63u;
   return std::max(64u, p);
 }
-// attn_reduce_v2's block count for row m of a launch at pos.
+// attention_step_walk_reduce's block count for row m of a launch at pos.
 inline uint32_t nblocks(uint32_t pos, uint32_t m) { return (pos + m) / ppw(pos + m + 1) + 1; }
 // Row m's v2 blocks: [b s, min((b + 1) s, L)), b < nb.
 inline std::vector<Range> blocks(uint32_t pos, uint32_t m) {
@@ -104,14 +104,14 @@ inline Block block(const float* q, const Kv& kv, uint32_t j, uint32_t lo, uint32
   return b;
 }
 
-// Row m's v2 blocks (the partials attn_verify_dpas writes for (q head, block, m)).
+// Row m's v2 blocks (the partials attention_rows writes for (q head, block, m)).
 inline std::vector<Block> row_blocks(const float* q, const Kv& kv, uint32_t j, uint32_t pos, uint32_t m) {
   std::vector<Block> r;
   for (const Range& g : blocks(pos, m)) r.push_back(block(q, kv, j, g.lo, g.hi));
   return r;
 }
 
-// attn_reduce_v2's merge (ascending blocks), fp64: the cache-basis output acc / sm.
+// attention_step_walk_reduce's merge (ascending blocks), fp64: the cache-basis output acc / sm.
 inline void merge(const std::vector<Block>& bl, double* o) {
   double mx = -std::numeric_limits<double>::infinity(), sm = 0, acc[kHD] = {};
   for (const Block& b : bl) {

@@ -4,13 +4,13 @@
 taps, and what tools/oracle/dflash_ref.py drafts from them - so tests/kernels/dflash_ref_test.cc can hold the C++
 host twin (tests/kernels/dflash_ref.h) to the reference the engine's reference gate is measured against.
 
-    dflash_fixture.py [--out tests/loader/dflash_ref_fixture.safetensors]
+    dflash_fixture.py [--out tests/kernels/dflash_ref_fixture.safetensors]
 
 Run in the oracle container (tools/oracle/run_in_container.sh). Deterministic (torch.manual_seed): re-running writes
 the same bytes.
 
 The shapes are tiny but keep every GEMV width a multiple of 64 (the engine's GEMV tiles): hidden 64, 2 layers, 4 / 2 heads x 16, intermediate 96,
-vocab 512 of which 508 are "defined" (rows 508..511 of the head are made large: the engine masks them as argmax.cl
+vocab 512 of which 508 are "defined" (rows 508..511 of the head are made large: the engine masks them as head/argmax.cl
 masks Qwen3.8's padded rows, and the expected outputs here apply the same mask), mask id 500, block 8, taps {1, 3} of a
 target of hidden 64, window 16 (so a 40-position context crosses it), conv group 4 (kernel projection 64 rows),
 selector rank 64 / top 16, output_multiplier 1.5, softcap 30, input_embedding_scale 0.9.
@@ -110,7 +110,7 @@ CASES = [
 
 
 def masked_draft(d, anchor, p, K, ctx, T, seed):
-    """draft_block with the head's rows >= USED at -inf (argmax.cl's VOCAB_USED; the engine's top-16 masks them)."""
+    """draft_block with the head's rows >= USED at -inf (head/argmax.cl's VOCAB_USED; the engine's top-16 masks them)."""
     orig = d.head_logits
 
     def head(h):
@@ -127,7 +127,7 @@ def masked_draft(d, anchor, p, K, ctx, T, seed):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="tests/loader/dflash_ref_fixture.safetensors")
+    ap.add_argument("--out", default="tests/kernels/dflash_ref_fixture.safetensors")
     a = ap.parse_args()
     torch.manual_seed(20261016)
     w = weights()

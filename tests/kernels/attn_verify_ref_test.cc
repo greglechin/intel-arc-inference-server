@@ -6,7 +6,7 @@
 //      (q head, row) on the pre-gate output, its bf16 rounding equal or 1 ulp apart (counted), the
 //      gated rows within 2 ulp (the sigmoid can take a 1-ulp pre-gate step a binade down; counted);
 //   3. int8 KV: the reference against kv8_ref.h's attend (fp64, the same cache) - the same values;
-//   4. the block view merged in attn_reduce_v2's order (fp64) gives the full attention back;
+//   4. the block view merged in attention_step_walk_reduce's order (fp64) gives the full attention back;
 //   5. cos_q: 1 on equal rows, < 1 on different ones, 1 on two zero rows.
 #include <algorithm>
 #include <cmath>
@@ -54,7 +54,7 @@ int main() {
     CHECK_EQ(avr::ppw(w.L), w.ppw);
     const uint32_t pos = w.L - 1;                        // row 0 of a launch at pos has L keys
     const std::vector<avr::Range> b = avr::blocks(pos, 0);
-    CHECK_EQ(uint32_t(b.size()), (w.L - 1) / w.ppw + 1);   // attn_reduce_v2's nb
+    CHECK_EQ(uint32_t(b.size()), (w.L - 1) / w.ppw + 1);   // attention_step_walk_reduce's nb
     CHECK(b.size() <= avr::kTgt);
     CHECK_EQ(avr::nblocks(pos, 0), uint32_t(b.size()));
     uint32_t next = 0;
@@ -151,7 +151,7 @@ int main() {
         const double* ro = &r.o[(size_t(m) * avr::kQH + h) * avr::kHD];
         w8 = std::fmin(w8, avr::cos_q(o, ro));
         for (uint32_t d = 0; d < avr::kHD; ++d) CHECK_NEAR(o[d], ro[d], 1e-9);
-        // 4. the v2 blocks of this row, merged as attn_reduce_v2 does, give the rotated output
+        // 4. the v2 blocks of this row, merged as attention_step_walk_reduce does, give the rotated output
         std::vector<avr::Block> bl = avr::row_blocks(q, kv, h / avr::kGqa, pos, m);
         CHECK_EQ(uint32_t(bl.size()), avr::nblocks(pos, m));
         double rot[avr::kHD], full[avr::kHD];

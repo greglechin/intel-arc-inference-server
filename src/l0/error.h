@@ -57,8 +57,24 @@ ze_result_t wait_in_pieces(uint64_t timeout_ns, F wait) {
   }
 }
 
+inline void check(ze_result_t r, const char* call) {
+  if (r == ZE_RESULT_SUCCESS) return;
+  if (r == ZE_RESULT_ERROR_DEVICE_LOST) device_lost(call);
+  throw Error(call, r);
+}
+
+// The one bound of a wait that names none of its own, a prompt call's too: nothing a card is given takes this long.
+constexpr uint64_t kStuck = 120'000'000'000;
+// `wait` in pieces for at most kStuck; work that has not ended then will not (work_stuck).
+template <class F>
+void wait_to_end(const char* call, F wait) {
+  const ze_result_t r = wait_in_pieces(kStuck, wait);
+  if (r == ZE_RESULT_NOT_READY) work_stuck(call, r);
+  check(r, call);
+}
+
 // Work that outlasted two long waits in a row will not end: the engines bound a step at 30 s and a prompt pass at
-// 120 s, a step takes milliseconds and the longest prompt chunk 17 s.
+// kStuck, a step takes milliseconds and the longest prompt chunk 17 s.
 struct Overdue {
   static constexpr uint64_t kLong = 20'000'000'000;
   bool once = false;
@@ -67,11 +83,6 @@ struct Overdue {
     else if (timeout_ns >= kLong && std::exchange(once, true)) work_stuck(call, r);
   }
 };
-inline void check(ze_result_t r, const char* call) {
-  if (r == ZE_RESULT_SUCCESS) return;
-  if (r == ZE_RESULT_ERROR_DEVICE_LOST) device_lost(call);
-  throw Error(call, r);
-}
 }  // namespace l0
 
 // Every Level Zero call goes through this.

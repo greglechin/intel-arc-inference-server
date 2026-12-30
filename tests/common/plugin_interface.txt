@@ -1,0 +1,134 @@
+# Every function a plug-in answers, and in half a line which fact of the model or drafter it asks for, or what it is told.
+# None asks in which order, when or beside what something runs: that is the platform's (docs/21-adding-a-model.md). A new
+# function fails plugin_interface_lint until it stands here.
+#
+PromptUnits::room            the rows, requests and snapshot images its prompt scratch holds at a pass
+PromptUnits::crossings       how many places its rows cross at, and how many kinds of rows
+PromptUnits::buffer          where a buffer of a lane that crosses lies on the card
+PromptUnits::begin           told of a call before its first walk: the host's ids, positions and pictures are staged
+PromptUnits::expect          told of a waiting prompt: what it would read from the drive may start
+PromptUnits::units           what is true of each unit of a chunk: work, bytes that cross, state, scratch, experts read ahead
+PromptUnits::unit            the launches of one unit of a chunk
+PromptUnits::tails           whether chunks have commands that read rows later chunks' units write over; orders nothing between chunks
+PromptUnits::tail            the launches of a chunk that stand behind every chunk's units; orders nothing between chunks
+PromptUnits::recorded        told that a chunk is recorded: the host's work behind it
+PromptUnits::staged          where a part's staged rows for a drafter lie, and scratch nothing reads any more
+PromptUnits::image           the bytes a chunk writes that a save may still read
+PromptUnits::landed          told that a chunk has ended on every card: the host's work behind it
+PromptUnits::walked          told that a walk has ended: the host's work the next one needs
+PromptUnits::end             told how far each request was read
+PromptUnits::dropped         told that the call failed: what was staged is let go
+PromptUnits::head            the launches of the output head of a request whose prompt ended
+PromptUnits::read            where the rows lie that a caller asked to have read back
+
+FamilyCard::lists            the step lists it has launches for
+FamilyCard::words            the words a list reads and writes
+FamilyCard::record           the launches of a list
+FamilyCard::page_table       where the table of the requests' pages lies
+FamilyCard::set_step         told the runs of a step: writes the words its list reads
+FamilyCard::step_rows        where a list's answers lie
+FamilyCard::fed              told that a step is submitted: rows a running list waits for are read from the drive
+FamilyCard::stepped          told that a step has ended or failed
+FamilyCard::shape_logits     what it does to a row of logits behind the head
+FamilyCard::keep             the words and lists that keep or drop rows of its state
+FamilyCard::path_lists       the lists that put any kept path of a step of draft trees in order
+FamilyCard::no_path          told that a step has ended: the words of those lists say that no row moves
+FamilyCard::settled          whether the state on the card is the request's
+FamilyCard::state_pieces     where a request's state lies on the card and in its image
+FamilyCard::kv_pieces        where a request's K/V rows lie on the card and in host memory
+FamilyCard::page_pieces      where a page's rows lie on the card
+FamilyCard::saved            told that a state is in host memory: words no card has are written into it
+FamilyCard::restored         told that a state is back on the card: what the host keeps beside it is rebuilt
+FamilyCard::kv_behind        how many rows before its position a step writes K/V of
+FamilyCard::state_bytes      the bytes of a state's image
+FamilyCard::kv_row_bytes     the bytes of a position's K/V rows
+FamilyCard::kv_key           the form of its K/V rows, which a stored chat has to share
+FamilyCard::placed           told where a request stands now
+FamilyCard::media            told a request's picture or sound rows
+FamilyCard::lends            how many pages of its own memory it can do without, and what holds them
+FamilyCard::lend_pages       told how many pages the K/V pool wants of that memory; how many it gives
+FamilyCard::take_back        told that it has the memory of so many pages again
+FamilyCard::wants_idle       whether it has host work that no running list allows
+FamilyCard::idle             told that no list runs: does that work
+FamilyCard::prompt_units     its prompt units
+FamilyCard::prompt_grouped   whether they mark launches that run side by side
+FamilyCard::taps             what a drafter may read of it
+FamilyCard::memory           the card memory it holds
+
+ModelFamily::info            its name, sizes, passes and settings
+ModelFamily::takes           whether a checkpoint is this model's
+ModelFamily::crossings       the landings and events its step lists cross between cards through
+ModelFamily::plan            the card memory a card's share needs
+ModelFamily::beside          the taps a share will have, for a drafter's memory plan
+ModelFamily::at_width        what a start holds at a width of the prompt scratch
+ModelFamily::host_table      the table of rows it may have in host memory or on the drive
+ModelFamily::pool_growth     how its K/V pool can grow
+ModelFamily::cards           its shares on the cards of a copy
+ModelFamily::media           its tower and processor for pictures or sound
+ModelFamily::routes          the server routes it has for itself
+
+StepHead::depth              the steps the drafting layer is trained to chain
+StepHead::rows               the row counts it has lists for
+StepHead::bound              whether its lists are recorded for a set of requests
+StepHead::kept_sets          how many such recordings it keeps
+StepHead::record             the launches of a list of the layer
+StepHead::grouped            whether its launches are marked that run side by side
+StepHead::words              the words that list reads and writes
+StepHead::set                told the rows of a step: writes the words its list reads
+StepHead::found              where a step's best ids and values lie
+StepHead::stat               where a row's largest logit and normaliser lie
+StepHead::logits             where a drafted row's logits lie on the card
+StepHead::layer_here         whether this card computes the layer
+
+BlockHead::shape             the drafter's depth, width and rows
+BlockHead::memory            where a request's memory of it lies
+BlockHead::draft             the launches that draft a block
+BlockHead::follow            the launches that take a step's tapped rows into the memory
+BlockHead::prompt            the launches that take a prompt's rows into the memory
+
+Taps::rows                   the rows it gives a block drafter
+Taps::here                   whether this card's lists write them
+Taps::step_taps              where a step's tapped rows lie
+Taps::most_step_rows         the most tapped rows of a step
+Taps::embedding              its embedding, for a drafter that shares it
+Taps::head                   its output head, for a drafter that shares it
+Taps::step_ids               where a step list reads its ids on the card
+Taps::landing                the landing between the cards for so many rows
+Taps::event                  an event between two cards' lists
+Taps::step_head              its own drafting layer
+Taps::block_head             its own block drafter
+Taps::drafted                told the ids a request's next step verifies first
+Taps::max_len                the positions a request may reach
+Taps::first_len              the positions the K/V pool holds from the start
+Taps::requests               the requests the copy holds
+
+Part::bytes                  the card memory a drafter's part holds
+Part::reset                  the commands that empty a request's memory
+Part::state_pieces           where a request's memory lies on the card and in the image
+Part::kv_pieces              where its rows by position lie on the card and in host memory
+Part::list                   its list of a stage of a pass
+Part::found                  where a stage's candidates lie
+Part::follow                 its lists that take the rows a step kept
+Part::behind                 its lists that take every row of a step
+Part::record_keep            its launches inside the model's list that keeps rows
+Part::record_prompt          its launches that take a prompt's rows
+Part::overwrites             the bytes those write that a save may still read
+Part::points_over            told that no snapshot point waits for its save any more
+
+Drafter::facts               its depth, width and how it follows a step
+Drafter::part                its part on a card
+Drafter::fill                told a pass: writes the tables its lists copy in
+Drafter::joined              whether the drafts are made behind a stage
+Drafter::readback            what a request's last draft left: ids, candidates, scores
+Drafter::scores_after        the scores of a draft row behind an id
+Drafter::stepped             the id a step drafter drafted at a stage, and its probability
+Drafter::follow              told the rows a step kept: writes their tables
+
+Kind::name                   its name
+Kind::number                 its number
+Kind::wants                  what it reads of the model
+Kind::check                  whether the checkpoint is the drafter the settings describe
+Kind::fits                   whether it can draft for the model
+Kind::plan                   the card memory it needs on each card
+Kind::crossings              the landings and events it needs between the cards
+Kind::make                   the drafter on the copy's cards

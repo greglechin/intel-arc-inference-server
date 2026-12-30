@@ -1,8 +1,8 @@
-// probe_attn.cl - ONE kernel, `probe_attn`, which is `attn_decode` with one
-// term removed at a time, so what `attn_decode`'s 224.046 µs/launch spends is a
+// probe_attn.cl - ONE kernel, `probe_attn`, which is `attention_step` with one
+// term removed at a time, so what `attention_step`'s 224.046 µs/launch spends is a
 // subtraction between two builds.
 //
-// **It is a copy, not an include**: this file duplicates `attn_decode`'s body so
+// **It is a copy, not an include**: this file duplicates `attention_step`'s body so
 // that a probe can gut it. `PB_MODE_BASE` (every switch at its default) is the
 // faithful replica and must reproduce the in-situ 224.046 µs;
 // if it does not, no ablation below means anything and the report says so.
@@ -125,7 +125,7 @@
 #define PB_B2D 0
 #endif
 
-// The model's dimensions - attn.cl's, verbatim, because a probe that measures a
+// The model's dimensions - attention/step.cl's, verbatim, because a probe that measures a
 // different shape measures nothing.
 #define KV_HEADS 4
 #define HD 256
@@ -233,7 +233,7 @@ inline float bf16f(ushort h) { return as_float(((uint)h) << 16); }
 
 // ---------------------------------------------------------------------------
 // probe_attn - grid (KV_HEADS, NBLOCKS), work-group 256, SIMD16.
-// The argument list is attn_decode's exactly, so the host can bind the same
+// The argument list is attention_step's exactly, so the host can bind the same
 // buffers to any variant.
 // ---------------------------------------------------------------------------
 __attribute__((reqd_work_group_size(WG_DEC, 1, 1)))

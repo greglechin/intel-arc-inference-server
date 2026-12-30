@@ -1,24 +1,24 @@
 #pragma once
-// CPU references for Qwen3.8-Flash-Next kernels (src/kernels/qwen4exp/*.cl, prep.cl's
-// prep_gated_head _SIG) - the same op chains in the same orders, every line with a twin in a kernel; edit
+// CPU references for Qwen3.8-Flash-Next kernels (src/kernels/, the q4_ entries, and residual/step.cl's
+// residual_step_gated_head _SIG) - the same op chains in the same orders, every line with a twin in a kernel; edit
 // the two together. The chains are tools/oracle/qwen4exp_ref.py's restated ops (transformers
 // 5.19.0's qwen4_exp), op for op, at every rounding
 // point; tests/kernels/qwen4exp_ref_test.cc holds them to that reference's own outputs
 // (tests/kernels/qwen4exp_fixture.h) and to the semantics' properties.
 //
-//   hc_combine_norm()  q4_hc_combine_norm: the pending H = H0 + rne(y x inj) of the block before (product
+//   hc_combine_norm()  residual_hyper_combine_norm: the pending H = H0 + rne(y x inj) of the block before (product
 //                      rounded, then the add), or the embedding repeated (layer 0), then the grouped (1 + w)
 //                      norm per stream (sum of squares: 256 lanes, k = i + 256 j ascending with fma, the
 //                      pairwise tree; 1 / sqrt, never rsqrt) -> xn
-//   hc_up_mix()        q4_hc_up_mix: down's bf16 rows, / 4, silu -> a [320]; the up linear (fma chain over k
+//   hc_up_mix()        residual_hyper_up_mix: down's bf16 rows, / 4, silu -> a [320]; the up linear (fma chain over k
 //                      ascending), sigmoid -> g; mean over the 4 streams of rne(g x xn) ((s0 + s1) + s2) + s3,
 //                      / 4, one rounding -> the block input x; inj = 2 rne(sigmoid(rne(inject / 4)))
-//   ple_ids() / ple_row() / ple_block()   q4_ple_gather / q4_ple_block
-//   qsa_q() / qsa_block_key() / qsa_score() / qsa_select()   q4_qsa_prep / _score / _select
+//   ple_ids() / ple_row() / ple_block()   embedding_ngram_step_gather / embedding_ngram_step_block
+//   qsa_q() / qsa_block_key() / qsa_score() / qsa_select()   sparse_attention_select_prep / _score / _select
 //   qsa_attn_eager()   q4_qsa_attn_eager: the reference's bf16 chain over the list
 //   qsa_attn_fp64()    decode attention over the list in fp64 (flash's tolerance reference)
-//   route() / gate_up() / down() / combine()   q4_route / q4_moe_gate_up / q4_moe_down (grouped_mm)
-//   gated_head_sig()   prep_gated_head _SIG: Qwen4ExpTextRMSNormGated with the sigmoid gate
+//   route() / gate_up() / down() / combine()   experts_step_table_route / experts_step_table_gate_up / experts_step_table_down (grouped_mm)
+//   gated_head_sig()   residual_step_gated_head _SIG: Qwen4ExpTextRMSNormGated with the sigmoid gate
 //
 // **exp:** every sigmoid / SiLU is 1 / (1 + exp_torch(-x)) / x / (1 + exp_torch(-x)) on both sides
 // (eager_attn_ref::exp_torch = Sleef's expf u10, torch's Vectorized<float>::exp), so the kernels and this file agree
@@ -38,7 +38,7 @@
 #include "common/bf16.h"
 #include "kernels/eager_attn_ref.h"   // exp_torch, eager_softmax (torch's fp32 softmax), lowbias32
 #include "kernels/moe_ref.h"   // f32 / rne / rf, the layout-1 tile_dot / split_dot, gate_col / up_col
-#include "loader/qwen4exp_ple_hash.h"
+#include "model/flash_next/ngram/hash.h"
 
 namespace q4ref {
 
@@ -54,12 +54,12 @@ constexpr uint32_t kListMax = 2052, kTailSlots = 8;
 constexpr uint32_t kExperts = 512, kTopK = 10, kInter = 640, kRouterN = 528, kSlots = 11;
 constexpr uint32_t kPleHeads = 16, kPleDim = 160, kPleRing = 16, kPleEos = 248044;
 constexpr uint32_t kGdnHd = 128, kGdnHeads = 48, kQkvzN = 16384, kZOff = 10240;
-// The route row (q4_moe.cl R_*, kernels::qwen4exp::route).
+// The route row (experts/step_table.cl R_*, kernels::qwen4exp::route).
 constexpr uint32_t kWords = 32, kIds = 0, kWeights = 16, kSharedGate = 26, kP10 = 27, kP11 = 28;
 // fp32 constants torch divides by: (float) math.sqrt(2560) (the PLE gate), (float) math.sqrt(128) (the indexer).
 constexpr float kSqrtHidden = 50.596442562694070f, kSqrtIdx = 11.313708498984761f;
 constexpr float kAttnScale = 0.0625f;   // 256 ** -0.5
-// A shape set's widths (kernels::qwen4exp::Q4Shapes', Flash-Next's by default) for the twins that depend on them.
+// A shape set's widths (kernels::ShapeSet', Flash-Next's by default) for the twins that depend on them.
 struct Shape {
   uint32_t hidden = kHidden, low = kHcLow, q_heads = kQHeads, kv_heads = kKvHeads;
   uint32_t top_k = kTopK, inter = kInter, ple_dim = kPleDim, gdn_k = 16, gdn_v = kGdnHeads;
@@ -145,14 +145,14 @@ inline void grouped_norm(const uint16_t* in, const float* w, uint16_t* out, uint
 }
 
 // --- hyper-connections -------------------------------------------------------------------
-enum class HcSrc { Embed, Y, None };   // kernels::qwen4exp::HcSrc (Slices: the caller forms y, y_of_slices)
+enum class HcSrc { Embed, Y, None };   // kernels::residual::HcSrc (Slices: the caller forms y, y_of_slices)
 // y = rne(sum_s slices[s][m][k]) ascending s: a GEMV's split-K slices -> its bf16 output.
 inline uint16_t y_of_slices(const float* slices, uint32_t S, uint32_t M, uint32_t m, uint32_t N, uint32_t k) {
   float v = 0.0f;
   for (uint32_t s = 0; s < S; ++s) v += slices[(size_t(s) * M + m) * N + k];
   return rne(v);
 }
-// q4_hc_combine_norm for one row. H [10240] bf16 in / out. Embed: H[s][k] = src[k]; Y: H[s][k] =
+// residual_hyper_combine_norm for one row. H [10240] bf16 in / out. Embed: H[s][k] = src[k]; Y: H[s][k] =
 // rne(f32(H) + rf(f32(src[k]) · inj[s])); None: H unchanged. Then (xn non-null) xn = grouped norm(H).
 inline void hc_combine_norm(uint16_t* H, HcSrc src, const uint16_t* y, const float* inj, const float* w, uint16_t* xn,
                             const Shape& z = Shape{}) {
@@ -164,7 +164,7 @@ inline void hc_combine_norm(uint16_t* H, HcSrc src, const uint16_t* y, const flo
     }
   if (xn) grouped_norm(H, w, xn, z.hidden);
 }
-// gemv_bf16 tiles [n_tile][k_octet][8 k][16 n]: element (k, n) of a {K, N} weight.
+// linear_step_bf16 tiles [n_tile][k_octet][8 k][16 n]: element (k, n) of a {K, N} weight.
 inline size_t tile_index(uint32_t K, uint32_t k, uint32_t n) {
   return ((size_t(n / 16) * (K / 8) + k / 8) * 8 + k % 8) * 16 + n % 16;
 }
@@ -172,7 +172,7 @@ inline size_t tile_index(uint32_t K, uint32_t k, uint32_t n) {
 inline float hc_act(float down_f32) { return rf(silu_t(rf(rf(down_f32) / 4.0f))); }
 // inj_s = rne(2 · rne(sigmoid(f32(rne(f32(rne(d_{320+s})) / 4))))).
 inline float hc_inj(float down_f32) { return rf(2.0f * rf(sigmoid_t(rf(rf(down_f32) / 4.0f)))); }
-// q4_hc_up_mix for one row: down_f32 [324] (inject) or [320], up tiles {K 320, N 10240}, xn [10240];
+// residual_hyper_up_mix for one row: down_f32 [324] (inject) or [320], up tiles {K 320, N 10240}, xn [10240];
 // x [2560] out; inj [4] out (inject only).
 inline void hc_up_mix(const float* down_f32, bool inject, const uint16_t* up, const uint16_t* xn, uint16_t* x, float* inj,
                       const Shape& z = Shape{}) {
@@ -193,7 +193,7 @@ inline void hc_up_mix(const float* down_f32, bool inject, const uint16_t* up, co
   }
 }
 
-// --- the int8 form (q4_hc.cl's _Q8 / q4_hc_down_i8 / q4_hc_slab_i8) ---------------------------------------
+// --- the int8 form (residual/hyper.cl's _Q8 / residual_hyper_down_i8 / residual_hyper_slab_i8) ---------------------------------------
 // int8 tiles [N/16][K/16][16 k][16 n] (n-major always, quantise_int8_g32_tiled); scales fp16 [K/32][N] right after them.
 inline size_t i8_index(uint32_t K, uint32_t k, uint32_t n) { return (size_t(n / 16) * K + k) * 16 + n % 16; }
 // One column's group chain: t_g = fma over the group's 32 k ascending of f32(q) x v(k), acc = fma(t_g, f32(s_g), acc).
@@ -208,7 +208,7 @@ inline float i8_group_dot(const int8_t* q, const uint16_t* sc, uint32_t K, uint3
   }
   return acc;
 }
-// q4_hc_down_i8 for one row: K = 10240, the DN_KS slices (each its own chain), then gemv_bf16's pairwise tree.
+// residual_hyper_down_i8 for one row: K = 10240, the DN_KS slices (each its own chain), then linear_step_bf16's pairwise tree.
 inline void hc_down_i8(const int8_t* q, const uint16_t* sc, uint32_t N, uint32_t ks, const uint16_t* xn, float* out,
                        const Shape& z = Shape{}) {
   const uint32_t K = z.hc_n(), G = K / 32 / ks;
@@ -221,12 +221,12 @@ inline void hc_down_i8(const int8_t* q, const uint16_t* sc, uint32_t N, uint32_t
     out[n] = red[0];
   }
 }
-// q4_hc_down_i8 _A: one row's raw sums [N] in place -> what the up-mix _A reads: a_j for n < 320, the
+// residual_hyper_down_i8 _A: one row's raw sums [N] in place -> what the up-mix _A reads: a_j for n < 320, the
 // inject values for 320 <= n < 324 (N 336), the padding left raw.
 inline void hc_down_act(float* row, uint32_t N, const Shape& z = Shape{}) {
   for (uint32_t n = 0; n < N; ++n) row[n] = n < z.low ? hc_act(row[n]) : n < z.low + kInj ? hc_inj(row[n]) : row[n];
 }
-// q4_hc_up_mix _Q8 for one row: hc_up_mix with the up linear over int8 tiles {K 320, N 10240} and their scales.
+// residual_hyper_up_mix _Q8 for one row: hc_up_mix with the up linear over int8 tiles {K 320, N 10240} and their scales.
 inline void hc_up_mix_q8(const float* down_f32, bool inject, const int8_t* up, const uint16_t* sc, const uint16_t* xn,
                          uint16_t* x, float* inj, const Shape& z = Shape{}) {
   std::vector<float> a(z.low);
@@ -249,8 +249,8 @@ inline void hc_up_mix_q8(const float* down_f32, bool inject, const int8_t* up, c
 // The id-ring rule (reading of M:1107-1121): t1 = id[p - 1] (EOS if p < 1); t2 = t1 == EOS ? EOS :
 // id[p - 2] (EOS if p < 2). `id(q)` is the token at position q <= p.
 template <class Id>
-inline loader::Q4PleHistory ple_history(uint32_t p, Id id, uint32_t eos = kPleEos) {
-  loader::Q4PleHistory h;
+inline model::qwen4::Q4PleHistory ple_history(uint32_t p, Id id, uint32_t eos = kPleEos) {
+  model::qwen4::Q4PleHistory h;
   h.t0 = id(p);
   h.t1 = p >= 1 ? id(p - 1) : eos;
   h.t2 = (h.t1 == eos || p < 2) ? eos : id(p - 2);
@@ -260,7 +260,7 @@ inline loader::Q4PleHistory ple_history(uint32_t p, Id id, uint32_t eos = kPleEo
 inline void ple_row(const int8_t* q, float scale, uint16_t* e, uint32_t dim = kPleDim) {
   for (uint32_t i = 0; i < dim; ++i) e[i] = rne(float(q[i]) * scale);
 }
-// q4_ple_block for one row. H [10240] in / out; kv [12800] the key||value GEMV's fp32 row; wk / wq / wc
+// embedding_ngram_step_block for one row. H [10240] in / out; kv [12800] the key||value GEMV's fp32 row; wk / wq / wc
 // [10240] fp32 (1 + w) (norm_key, norm_query, norm_conv); taps [10240][4] fp32 (the dilated conv's weights);
 // hist[3] the conv ring's rows of positions p - 9, p - 6, p - 3 (bf16 [10240], zero before position 0);
 // ring_out [10240] gets this row's normed gated value (the ring's slot p).
@@ -326,10 +326,10 @@ inline void rope64_bf16(const uint16_t* n, const float* cs, uint32_t dim, uint16
     out[i] = rne(rf(f32(n[i]) * c) + rf(rot * s));
   }
 }
-// The indexer's head width: Flash-Next's 128, or a shape set's (q4_qsa.cl IDX_DIM: 128 or 256). Every function below
+// The indexer's head width: Flash-Next's 128, or a shape set's (sparse_attention/select.cl IDX_DIM: 128 or 256). Every function below
 // takes it as `dim` (default 128) and keeps Flash-Next's arithmetic at 128.
 constexpr uint32_t kIdxDimMax = 256;
-// The head norm of q4_qsa_prep: `dim` lanes each x_i^2 (a plain multiply), the tree dim / 2 .. 1.
+// The head norm of sparse_attention_select_prep: `dim` lanes each x_i^2 (a plain multiply), the tree dim / 2 .. 1.
 inline float rstd_idx(const float* x, uint32_t dim = kIdxDim) {
   float red[kIdxDimMax] = {};
   for (uint32_t i = 0; i < dim; ++i) red[i] = x[i] * x[i];
@@ -339,7 +339,7 @@ inline float rstd_idx(const float* x, uint32_t dim = kIdxDim) {
 }
 // (float) math.sqrt(dim): torch's divisor of the score
 inline float sqrt_idx(uint32_t dim) { return dim == kIdxDim ? kSqrtIdx : float(std::sqrt(double(dim))); }
-// The indexer's query heads at the row's position: q [heads][dim] bf16 values (q4_qsa_prep's query work-groups).
+// The indexer's query heads at the row's position: q [heads][dim] bf16 values (sparse_attention_select_prep's query work-groups).
 inline void qsa_q(const float* idx_f32, const float* wq, const float* cs, float* q, uint32_t heads = kIdxHeads,
                   uint32_t dim = kIdxDim) {
   for (uint32_t h = 0; h < heads; ++h) {
@@ -381,7 +381,7 @@ inline float qsa_score(const float* q, const uint16_t* key, uint32_t heads = kId
   }
   return s / sqrt_idx(dim);
 }
-// q4_qsa.cl's QSA_I4H form (the plain dim-point Hadamard first). One vector of bf16 values ->
+// sparse_attention/select.cl's QSA_I4H form (the plain dim-point Hadamard first). One vector of bf16 values ->
 // dim / 2 nibble bytes (element 2j the low nibble of byte j) and dim / 64 group scales: amax / 7, codes clamp(rint(y / s)).
 constexpr uint32_t kI4Group = 64, kI4Nib = kIdxDim / 2;
 inline void qsa_fwht(float* x, uint32_t dim = kIdxDim) {   // stages h = 1 .. dim / 2 ascending, (i, i + h) -> (a + c, a - c)
@@ -393,7 +393,7 @@ inline void qsa_fwht(float* x, uint32_t dim = kIdxDim) {   // stages h = 1 .. di
         x[i | h] = a - c;
       }
 }
-// q4_exp_rot.cl's rotation of one 128-value block (an int3 routed expert's input): qsa_fwht's butterfly in fp32, one
+// experts/rotate_int3.cl's rotation of one 128-value block (an int3 routed expert's input): qsa_fwht's butterfly in fp32, one
 // multiply by 1 / sqrt(128) rounded once (0x1.6a09e6p-4), rne - in place allowed.
 inline void hadamard128(const uint16_t* in, uint16_t* out) {
   float v[128];
@@ -499,7 +499,7 @@ inline uint32_t qsa_count(uint32_t p) {
 }
 
 // q4_qsa_attn_eager, one q head h of one row over the list (kv caches [rows][2][256] bf16, rows by position):
-//   q_b = rne(attn_q) (attn_prep keeps the RoPE'd q in fp32; the reference's q is bf16);
+//   q_b = rne(attn_q) (attention_step_prep keeps the RoPE'd q in fp32; the reference's q is bf16);
 //   s_i = rne(rne(sum_d q_b k_i) / 16) (one fma chain, d ascending; the /16 exact);
 //   p = torch's fp32 softmax over the list (eager_attn_ref::eager_softmax: exp_torch, 8 lane sums, the tree), bf16;
 //   o_d = rne(sum_i p_i v_i[d]) (one fma chain, i ascending); out = rne(f32(o) x rne(sigmoid(gate))).
@@ -560,7 +560,7 @@ struct Route {
   float p10 = 0, p11 = 0;     // p of rank k - 1 and rank k (the first not taken)
   float sg = 0;               // rne(sigmoid(rne(logit[E])))
 };
-// q4_route over one row of the router GEMV's fp32 output [528]: l = rf(logits) (the linear's bf16 output);
+// experts_step_table_route over one row of the router GEMV's fp32 output [528]: l = rf(logits) (the linear's bf16 output);
 // mx exact; ex = exp_torch(l - mx); the sum a pairwise tree over 512 (stride 256 .. 1); p = ex / sum; rank by
 // (p desc, id asc); s10 = sum_{k < 10} p_k ascending k; w_k = rf(p_k / s10); the shared gate. E experts, top K
 // (a shape set's: 256 / 8 at q4m - the same chain, the tree over E).
@@ -598,7 +598,7 @@ inline Route route(const float* logits, uint32_t E = kExperts, uint32_t K = kTop
   r.sg = rf(sigmoid_t(rf(logits[E])));
   return r;
 }
-// The route row q4_route writes.
+// The route row experts_step_table_route writes.
 inline std::vector<uint32_t> route_row(const Route& r) {
   std::vector<uint32_t> w(kWords, 0u);
   for (uint32_t k = 0; k < r.k; ++k) {
@@ -611,7 +611,7 @@ inline std::vector<uint32_t> route_row(const Route& r) {
   return w;
 }
 
-// One layout-1 block's column n over k-groups [g0, g1): q4_moe.cl's tile_dot (moe_ref::tile_dot's order, with the
+// One layout-1 block's column n over k-groups [g0, g1): experts/step_table.cl's tile_dot (moe_ref::tile_dot's order, with the
 // group sum's scale product a statement of its own - no host compiler contracts it into an fma, the kernel's
 // FP_CONTRACT OFF does not either; every other product here is exact).
 inline float tile_dot(const uint32_t* blk, uint32_t K, uint32_t n, const uint16_t* x, uint32_t g0, uint32_t g1) {
@@ -642,10 +642,10 @@ inline float split_dot(const uint32_t* blk, uint32_t K, uint32_t n, const uint16
   return r[0];
 }
 
-// u32 words of one expert's layout-1 blocks (loader/qwen4exp_layout.h: 1,740,800 B and 870,400 B).
+// u32 words of one expert's layout-1 blocks (model/qwen4/layout.h: 1,740,800 B and 870,400 B).
 inline size_t gate_up_block_words(const Shape& z = Shape{}) { return size_t(2 * z.inter / 16) * (z.hidden / 64) * 136; }
 inline size_t down_block_words(const Shape& z = Shape{}) { return size_t(z.hidden / 16) * (z.inter / 64) * 136; }
-// One bf16-tiled column n ({K, N} gemv_bf16 tiles) over `ks` K slices, each ascending, the pairwise tree.
+// One bf16-tiled column n ({K, N} linear_step_bf16 tiles) over `ks` K slices, each ascending, the pairwise tree.
 inline float bf16_split_dot(const uint16_t* tiles, uint32_t K, uint32_t n, const uint16_t* x, uint32_t ks) {
   const uint32_t K8 = K / 8, per = K8 / ks;
   std::vector<float> r(ks);
@@ -685,7 +685,7 @@ inline std::vector<uint16_t> gate_up(const uint32_t* ids, const uint16_t* x, con
     }
   return h;
 }
-// q4_moe_down's epilogue for one hidden column: down[11] the fp32 down sums (slot order, the shared last):
+// experts_step_table_down's epilogue for one hidden column: down[11] the fp32 down sums (slot order, the shared last):
 //   r = sum_k f32(rne(f32(rne(down_k)) · w_k)) in fp32, k ascending (the rank order), r_b = rne(r);
 //   sh_b = rne(f32(rne(down_10)) · sg); y = rne(f32(r_b) + f32(sh_b))       NOT folded into H
 inline uint16_t combine(const float* down, const float* w, float sg, uint32_t top_k = kTopK) {
@@ -720,8 +720,8 @@ inline std::vector<uint16_t> down(const uint32_t* ids, const float* w, float sg,
   return out;
 }
 
-// --- the MTP head's fusion (q4_mtp.cl) ------------------------------------------------------------------------
-// q4_mtp_norm for one row: xe = rne(e x rstd_e x w_e) over the embedding row e [hidden]; xh = rne(R x rstd x w_h)
+// --- the MTP head's fusion (drafter/mtp_fuse.cl) ------------------------------------------------------------------------
+// drafter_mtp_fuse_norm for one row: xe = rne(e x rstd_e x w_e) over the embedding row e [hidden]; xh = rne(R x rstd x w_h)
 // over the row's whole 4-stream R [4 x hidden] (one rstd: vLLM's one norm over hc x H); every rstd q4_hc's (256
 // lanes, fma, the tree).
 inline void mtp_norm(const uint16_t* R, const uint16_t* e, const float* w_e, const float* w_h, uint16_t* xe, uint16_t* xh,
@@ -734,13 +734,13 @@ inline void mtp_norm(const uint16_t* R, const uint16_t* e, const float* w_e, con
   const float rh = rstd_tree(v.data(), z.hc_n(), 256);
   for (uint32_t c = 0; c < z.hc_n(); ++c) xh[c] = norm_elem(v[c], rh, w_h[c]);
 }
-// q4_mtp_fuse for one row: H[s x hidden + k] = rne(rf(fh[s][k]) + rf(fe[k])).
+// drafter_mtp_fuse for one row: H[s x hidden + k] = rne(rf(fh[s][k]) + rf(fe[k])).
 inline void mtp_fuse(const float* fe, const float* fh, uint16_t* H, const Shape& z = Shape{}) {
   for (uint32_t s = 0; s < kHc; ++s)
     for (uint32_t k = 0; k < z.hidden; ++k) H[s * z.hidden + k] = rne(rf(fh[size_t(s) * z.hidden + k]) + rf(fe[k]));
 }
 
-// --- the GDN gated head with the sigmoid gate (prep_gated_head _SIG) ----------------------------------
+// --- the GDN gated head with the sigmoid gate (residual_step_gated_head _SIG) ----------------------------------
 // prep_ref::gated_head's chain with the last factor sigmoid(z) = 1 / (1 + exp_torch(-z)):
 //   o_b = rne(gdn_o); z_b = rne(qkvz[Z_OFF + h·128 + i]) (S 1); var: 128 lanes o_f^2 (plain), the tree;
 //   n_b = rne(o_f · (1 / sqrt(var + eps))); t_b = rne(f32(w) · f32(n_b)); out = rne(f32(t_b) · sigmoid(f32(z_b)))

@@ -281,65 +281,6 @@ def test_tiny_model_traces():
     print(f"  tiny 16 x top-4, {T} rows over 2 sources: every subcommand ran; counts = T x L x k; profile round-trips")
 
 
-# --- P0.7: the projection ------------------------------------------------------------------------------
-def test_project_spec_table():
-    """P = 12 GB/s, BW = 590 GB/s, D = 3.712 GB, R = 1.253 GB and h reproduce its serial and overlapped
-    t/s columns to 0.1; mix at alpha 0 / 1 is overlapped / serial."""
-    table = {1.00: (118.8, 118.8), 0.99: (106.0, 119.1), 0.95: (73.9, 86.9), 0.90: (53.6, 59.8), 0.80: (34.6, 36.8),
-             0.50: (16.8, 17.1)}
-    for h, (ser, ovl) in table.items():
-        ts = 1e3 / OC.decode_ms(3.712e9, 1.253e9, 590.0, 12.0, h, "serial")
-        to = 1e3 / OC.decode_ms(3.712e9, 1.253e9, 590.0, 12.0, h, "overlapped")
-        assert round(ts, 1) == ser and round(to, 1) == ovl, (h, ts, to)
-        assert OC.decode_ms(3.712e9, 1.253e9, 590, 12, h, "mix", 1.0) == OC.decode_ms(3.712e9, 1.253e9, 590, 12, h, "serial")
-        assert OC.decode_ms(3.712e9, 1.253e9, 590, 12, h, "mix", 0.0) == OC.decode_ms(3.712e9, 1.253e9, 590, 12, h, "overlapped")
-    print("  the offload model's table reproduced to 0.1 t/s (serial and overlapped, h 1.00 .. 0.50)")
-
-
-def _project_inputs(d, h):
-    os.makedirs(d, exist_ok=True)
-    rr = 48 * 10 * 2611200
-    lines = []
-    for dense in ("int4", "bf16"):
-        for devices in (1, 2):
-            for L in (4096, 32768, 131072):
-                first, end = ([0], [48]) if devices == 1 else ([0, 24], [24, 48])
-                cache = [26e9] if devices == 1 else [25.9e9, 24.9e9]
-                lines.append({"max_len": L, "devices": devices, "mtp": True, "prefill": True, "int8_head": True,
-                              "dense": dense, "layers": 48, "experts": 512, "top_k": 10, "expert_bytes": 2611200,
-                              "read_routed": rr, "read_non_routed": 3.712e9 if dense == "int4" else 8.0e9,
-                              "read_mtp_step": 0.845e9, "first": first, "end": end, "cache": cache,
-                              "cache_total": sum(cache), "routed_total": 48 * 512 * 2611200,
-                              "f": sum(cache) / (48 * 512 * 2611200)})
-    open(os.path.join(d, "budget.json"), "w").write("".join("budget-json " + json.dumps(x) + "\n" for x in lines))
-    rows = [{"f": f, "uniform_held": h, "perlayer_held": h - 0.01, "uniform_in": h, "perlayer_in": h}
-            for f in OC.frange("0.30:1.00:0.05")]
-    json.dump({"split": "hash", "rows": rows}, open(os.path.join(d, "curve.json"), "w"))
-    po = ["po info mode=zc dev=0 pairs=4", "po zc dev=0 card=0 P=26 law_summary law=sum alpha=1.000 tA_us=1 tC_us=2 "
-          "P_gbps=12.000 P_marginal_gbps=13.0", "po zc dev=1 card=1 P=26 law_summary law=sum alpha=1.000 tA_us=1 tC_us=2 "
-          "P_gbps=12.000 P_marginal_gbps=13.0", "po zc dev=0 card=0 P=7 law_summary law=max alpha=0.000 tA_us=1 tC_us=2 "
-          "P_gbps=99.000 P_marginal_gbps=99", "po copy dev=both card=all list=regular ordinal=copy shape=256_experts_one "
-          "bytes=1336934400 us=60000.0 aggregate_gbps=22.000"]
-    open(os.path.join(d, "p0.txt"), "w").write("\n".join(po) + "\n")
-    json.dump({"K": [{"K": K, "M": K + 1, "distinct_per_layer": 10.0 * (K + 1) * 0.8} for K in (1, 2, 3, 4)]},
-              open(os.path.join(d, "mtp.json"), "w"))
-    json.dump({"rows": [{"C": C, "f": f, "streamed_gb_per_chunk": (1 - f) * 64.17} for C in (2048, 4096)
-                        for f in OC.frange("0.60:0.90:0.05")]}, open(os.path.join(d, "prefill.json"), "w"))
-
-
-def test_tp_spec_table():
-    """table (BW 457.8, P 12): (b) tp at D 2.38 / R 0.627 a card + 0.34 ms, and (a) pp at the D the
-    table was built with (3.46 GB: non-routed 3.04 + the 0.42 fixed; the text's 3.76 gives ~4 t/s less), to 1 t/s;
-    tp_card_bytes halves all but the hyper-connections."""
-    table = {1.00: (97, 145), 0.97: (75, 118), 0.95: (65, 106), 0.90: (49, 83), 0.85: (39, 69)}
-    for h, (pp, tp) in table.items():
-        assert abs(1e3 / OC.decode_ms(3.46e9, 1.253e9, 457.8, 12.0, h) - pp) <= 1.0, (h, pp)
-        assert abs(1e3 / OC.tp_ms(2.38e9, 0.627e9, 457.8, 12.0, h) - tp) <= 1.0, (h, tp)
-    Dc, Rc = OC.tp_card_bytes(3.47e9, 1.254e9)
-    assert abs(Dc - 2.38e9) < 1e6 and Rc == 0.627e9, (Dc, Rc)
-    print("  the tp model's (a) and (b) columns reproduced to 1 t/s (h 1.00 .. 0.85)")
-
-
 def test_swap_policies():
     """the adaptive and second-chance placements: a copy that never lands is the static fill (h and 0 copies); second chance promotes an
     expert on its second miss within 8 steps (a layer alternating between two cold experts gains), and reads through
@@ -373,102 +314,6 @@ def test_swap_policies():
     print(f"  never landing = static; second chance on 8 / 9, read-through; adaptive gains ({h}/{n}, {c} copies)")
 
 
-def test_project_stop_flips():
-    """The last line is STOP only when (a) pp < 30 and (b) tp < 50 t/s (two cards, 32k, ours, the best fill, the
-    measured law - the largest P's - and P per card): h 0.60 projects pp ~20 / tp ~38 (STOP), h 0.75 pp ~29 / tp ~54
-    (GO: tp passes) (serial, P 12, BW 590)."""
-    py = [sys.executable, os.path.join(_HERE, "offload_curve.py"), "project"]
-    for h, want in ((0.60, "STOP"), (0.75, "GO-CANDIDATE")):
-        d = os.path.join(TMP, f"project-{h}")
-        _project_inputs(d, h)
-        js = os.path.join(d, "project.json")
-        r = subprocess.run(py + ["--budget", os.path.join(d, "budget.json"), "--p0", os.path.join(d, "p0.txt"), "--curve",
-                                 os.path.join(d, "curve.json"), "--mtp", os.path.join(d, "mtp.json"), "--prefill",
-                                 os.path.join(d, "prefill.json"), "--bw", "590", "--json", js],
-                           capture_output=True, text=True)
-        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
-        last = r.stdout.strip().splitlines()[-1]
-        assert last.startswith(want + ":"), last
-        j = json.load(open(js))
-        assert j["verdict"] == want and j["law"] == "serial" and j["P"] == {"0": 12.0, "1": 12.0}, (j["law"], j["P"])
-        D = 3.712e9 + OC.attn_bytes(32768)
-        tps = 1e3 / OC.decode_ms(D, 48 * 10 * 2611200, 590.0, 12.0, h, "serial")
-        assert abs(j["stop_inputs"]["tps"] - tps) < 1e-9, (j["stop_inputs"], tps)
-        Dc, Rc = OC.tp_card_bytes(D, 48 * 10 * 2611200)
-        assert abs(j["stop_inputs"]["tp_tps"] - 1e3 / OC.tp_ms(Dc, Rc, 590.0, 12.0, h)) < 1e-9, j["stop_inputs"]
-        assert ((tps < 30) and (j["stop_inputs"]["tp_tps"] < 50)) == (want == "STOP"), j["stop_inputs"]
-        assert j["stop_inputs"]["policy"] == "uniform (pooled curve)"      # the better fill; no per-device curve here
-        assert {m["K"] for m in j["mtp"]} == {1, 2, 3} and all("PROPOSED" in m["accept_source"] for m in j["mtp"])
-        assert [p["C"] for p in j["prefill"]] == [2048, 4096] and j["prefill"][1]["derived"]
-        print(f"  h {h}: {last[:90]}...")
-
-
-def test_project_per_device_and_swaps():
-    """Each card's h is scored on its own layers at its own f (curve --budget writes per_device); the swap simulation's
-    gain applies only where its f matches the card's, with its copy traffic charged to the link."""
-    d = os.path.join(TMP, "project-pd")
-    tr = os.path.join(d, "traces")
-    L, k, E, T = 4, 2, 64, 200
-    rng = np.random.default_rng(9)
-    for i in range(8):                       # sources in both halves: layers 0-1 always experts 0-1, layers 2-3 uniform
-        ids = np.zeros((T, L, k), np.int64)
-        ids[:, :2, :] = [0, 1]
-        for t in range(T):
-            for l in (2, 3):
-                ids[t, l] = rng.choice(E, k, replace=False)
-        write_trace(tr, f"src{i}", ids, experts=E)
-    eb, P = 2611200, 12.0
-    routed_dev = 2 * E * eb                  # two layers a card
-    lines = []
-    for L_ctx, f_card in ((4096, 0.9), (32768, 0.5)):
-        cache = [f_card * routed_dev, f_card * routed_dev]
-        lines.append({"max_len": L_ctx, "devices": 2, "mtp": True, "prefill": True, "int8_head": True, "dense": "int4",
-                      "layers": L, "experts": E, "top_k": k, "expert_bytes": eb, "read_routed": L * k * eb,
-                      "read_non_routed": 1.0e9, "read_mtp_step": 0.2e9, "first": [0, 2], "end": [2, 4], "cache": cache,
-                      "cache_total": sum(cache), "routed_total": L * E * eb, "f": f_card})
-    budget = os.path.join(d, "budget.json")
-    open(budget, "w").write("".join("budget-json " + json.dumps(x) + "\n" for x in lines))
-    py = [sys.executable, os.path.join(_HERE, "offload_curve.py")]
-    cj = os.path.join(d, "curve.json")
-    r = subprocess.run(py + ["curve", "--traces", tr, "--f", "0.1:1.0:0.1", "--budget", budget, "--json", cj],
-                       capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
-    c = json.load(open(cj))
-    b32 = next(x for x in c["budget"] if x["max_len"] == 32768)
-    pd = b32["per_device"]
-    assert len(pd) == 2 and pd[0]["h_uniform"] == 1.0 and pd[1]["h_uniform"] < 0.75, pd
-    sw = os.path.join(d, "swap.json")
-    json.dump({"f": 0.5, "fill": "uniform", "copy_ms": 0.2, "step_ms": 25, "static": 0.6,
-               "rows": [{"S": 4, "B_mb": 2.6112, "W": 64, "h": 0.7, "gain": 0.1, "moved_per_step": 0.25}]},
-              open(sw, "w"))
-    p0 = os.path.join(d, "p0.txt")
-    open(p0, "w").write("po zc dev=0 card=0 P=26 law_summary law=sum alpha=1.000 tA_us=1 tC_us=2 P_gbps=12.000 "
-                        "P_marginal_gbps=1\npo zc dev=1 card=1 P=26 law_summary law=sum alpha=1.000 tA_us=1 tC_us=2 "
-                        "P_gbps=12.000 P_marginal_gbps=1\n")
-    js = os.path.join(d, "project.json")
-    r = subprocess.run(py + ["project", "--budget", budget, "--p0", p0, "--curve", cj, "--swap", sw, "--bw", "590",
-                             "--json", js], capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
-    j = json.load(open(js))
-    rows = {x["max_len"]: x for x in j["rows"]}
-    assert "swaps" not in rows[4096]["policy"], rows[4096]           # f 0.9: not where the swaps were simulated
-    assert "swaps" in rows[32768]["policy"], rows[32768]
-    assert rows[32768]["h"][0] == 1.0                                 # card 0's own layers, not the pooled curve
-    # the time: per card, the static (or swapped) h on its own layers, + the swap copies on the link
-    want = 0.0
-    for i in range(2):
-        hs = pd[i]
-        h_static = max(hs["h_uniform"], hs["h_perlayer"])
-        h_sw = min(1.0, hs["h_uniform"] + 0.1)
-        Ri = 2 * k * eb
-        Di = (1.0e9 + OC.attn_bytes(32768)) * 0.5
-        t_static = OC.decode_ms(Di, Ri, 590.0, P, h_static, "serial")
-        t_swap = OC.decode_ms(Di, Ri, 590.0, P, h_sw, "serial") + 0.25 * 0.5 * eb / P / 1e6
-        want += min(t_static, t_swap)
-    assert abs(rows[32768]["ms"] - want) < 1e-9, (rows[32768]["ms"], want)
-    print(f"  per card h {rows[32768]['h']} on its own layers; swaps applied at f 0.5 only, their copies charged")
-
-
 def test_mtp_unions_to_8():
     d = os.path.join(TMP, "mtp8")
     L, k, E, T = 3, 10, 256, 64
@@ -491,8 +336,8 @@ def test_mtp_unions_to_8():
 
 TESTS = [test_curve_analytic, test_holdout_disjoint, test_swap_never_lands_is_static, test_mtp_unions,
          test_prefill_repeated_row, test_counts_and_profile_roundtrip, test_cli_synthetic, test_tiny_model_traces,
-         test_project_spec_table, test_tp_spec_table, test_swap_policies, test_project_stop_flips,
-         test_project_per_device_and_swaps, test_mtp_unions_to_8]
+         test_swap_policies,
+         test_mtp_unions_to_8]
 
 
 def main() -> None:

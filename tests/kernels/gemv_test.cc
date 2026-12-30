@@ -1,4 +1,4 @@
-// gemv correctness vs the CPU reference, a few representative variants.
+// linear_step_int4 correctness vs the CPU reference, a few representative variants.
 // probe_gemv runs the full matrix; this keeps ctest fast.
 #include <cstdio>
 #include <cstring>
@@ -17,7 +17,7 @@ static void run_case(l0::Context& ctx, l0::Queue& q, l0::Fence& f, GemvCase c) {
   gemv_ref(w, x, c.M, ref);
   GemvResult r = run_gemv(ctx, q, f, w, x, c, /*timed_launches=*/0);
   double err = max_abs_err(r.out, ref), tol = tol_for(ref);
-  std::printf("gemv M=%u K=%u N=%u S=%u L=%u  max_abs_err=%.3g tol=%.3g\n", c.M, c.K, c.N, c.S, c.L, err, tol);
+  std::printf("linear_step_int4 M=%u K=%u N=%u S=%u L=%u  max_abs_err=%.3g tol=%.3g\n", c.M, c.K, c.N, c.S, c.L, err, tol);
   CHECK(err <= tol);
 }
 
@@ -38,7 +38,7 @@ static void run_tuned_identity(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   GemvResult tuned = run_gemv(ctx, q, f, w, x, {1, w.K, w.N, 4, 0}, 0);
   GemvResult control = run_gemv(
       ctx, q, f, w, x,
-      {1, w.K, w.N, 4, 0, "gemv_control_M1_K6144_N5120_S4_L0"}, 0);
+      {1, w.K, w.N, 4, 0, "linear_step_int4_control_M1_K6144_N5120_S4_L0"}, 0);
   CHECK_EQ(tuned.out.size(), control.out.size());
   CHECK(std::memcmp(tuned.out.data(), control.out.data(), tuned.out.size() * sizeof(float)) == 0);
 }
@@ -53,7 +53,6 @@ int main() {
   run_case(ctx, q, f, {1, 5120, 16384, 1, 1});
   run_case(ctx, q, f, {1, 5120, 34816, 8, 0});
   run_case(ctx, q, f, {1, 17408, 5120, 4, 0});
-  run_case(ctx, q, f, {2, 6144, 5120, 1, 0});
   run_case(ctx, q, f, {1, 5120, 8192, 1, 1});   // a tp card's qkv||z, the K split in the work-group (_KS4)
   run_case(ctx, q, f, {1, 2560, 8192, 1, 0});
   std::puts("gemv_test OK");

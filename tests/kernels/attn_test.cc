@@ -1,12 +1,12 @@
-// attn.cl vs the CPU reference in attn_ref.h - the decode-attention trio that
-// serves the model's 16 full-attention layers: `attn_prep` (norm + RoPE + the
-// KV write), `attn_decode` (one flash-decode block per work-group, with the
+// attention/step.cl vs the CPU reference in attn_ref.h - the decode-attention trio that
+// serves the model's 16 full-attention layers: `attention_step_prep` (norm + RoPE + the
+// KV write), `attention_step` (one flash-decode block per work-group, with the
 // device-side early-out that makes a `max_len`-sized grid affordable) and
-// `attn_reduce` (merge the blocks, divide, gate).
+// `attention_step_reduce` (merge the blocks, divide, gate).
 //
 // The reference is the *same op chain in the same order* as the kernels - the
 // norm tree, the score dot's lane tree, the online-softmax wave, the ascending
-// block merge (attn_ref.h's header states all four, and attn.cl repeats them
+// block merge (attn_ref.h's header states all four, and attention/step.cl repeats them
 // verbatim). What is left between host and device is therefore exactly the one
 // libm function OpenCL does not require to be correctly rounded and this trio
 // uses: **`exp`, 3 ulp** - in the softmax, in the block merge and in the final
@@ -17,7 +17,7 @@
 //
 //   * `kv_k` / `kv_v` - bit-exact over **all** of each cache (4.19 M words at
 //     `max_len = 4096`, 16.8 M at 16384), not just the slots this step writes.
-//     The untouched slots prove that the only positions `attn_prep` writes are
+//     The untouched slots prove that the only positions `attention_step_prep` writes are
 //     `pos … pos+n_active−1`.
 //   * `attn_q` - bit-exact on the pass-through dims 64..255; the ruled bar on
 //     the roped dims 0..63 is 2 ulp bf16 (the rotation is a rounded product
@@ -71,7 +71,7 @@
 //                   and a two-step merge.
 //   * `pos = 129` - three live blocks, the third holding
 //                   exactly TWO valid positions (wave 0, subgroups 0 and 1) and
-//                   3 empty waves - the ragged tail `attn_reduce` merges.
+//                   3 empty waves - the ragged tail `attention_step_reduce` merges.
 //   * `pos = 254` - block 3 partially valid, the 255th position masked.
 //   * `pos = 255` - block 3 exactly full and block 4 early-outs (256 = 4·64).
 //   * `pos = 256` - the first five-block case, block 4 holding exactly ONE
@@ -88,14 +88,14 @@
 //     that block must produce two different partials for the same (q-head,
 //     block).
 //   * `pos = 255, n_active = 2` - **across the block edge**: block 4 is entirely
-//     beyond `m = 0`'s bound (it writes `−INF, 0, 0` and `attn_reduce` must not
+//     beyond `m = 0`'s bound (it writes `−INF, 0, 0` and `attention_step_reduce` must not
 //     read it, since `nb(0) = 4`) while for `m = 1` it holds the one valid
 //     position 256.
 //
 // The early-out is asserted directly rather than inferred: `attn_part` is
 // canary-filled (1e30 in every word) *inside the replayed list*, so any block
 // whose `kBlock·b ≥ pos + n_active` must come back still holding the canary - and
-// `attn_out` matching the reference is what proves `attn_reduce` never read one
+// `attn_out` matching the reference is what proves `attention_step_reduce` never read one
 // of those blocks, since merging a 1e30 header would drive the output to 1.
 //
 // Every case replays its launch from freshly re-uploaded inputs and requires
@@ -112,6 +112,7 @@
 #include "attn_ref.h"
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -120,7 +121,7 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/control.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 
@@ -138,7 +139,7 @@ constexpr uint32_t kWG = 256;
 // block edges for the price of one. No engine binds this decode attention (v1): it is the
 // reference attn_v2_test grades v2 against, and this test checks it.
 constexpr uint32_t kMaxLen = 4096;
-constexpr uint32_t kFaSmallFloats = 2048 / 4;       // loader::kFaBlockBytes / 4
+constexpr uint32_t kFaSmallFloats = 2048 / 4;       // model::kFaBlockBytes / 4
 constexpr float kCanary = 1.0e30f;
 
 constexpr uint32_t blocks_of(uint32_t max_len) { return max_len / kBlock; }
@@ -177,7 +178,7 @@ std::vector<uint16_t> random_bf16(size_t n, uint32_t seed, float lo, float hi) {
   return v;
 }
 
-// The loader's RoPE table (src/loader/loader.cc, `rope_table`), recomputed here
+// The loader's RoPE table (src/mqb/loader/makings/rope.h), recomputed here
 // so the test does not need a checkpoint: cos/sin[p][0..1][i] for the 64 rotary
 // dims of head_dim 256, theta 1e7, angles in double and stored float.
 std::vector<float> rope_table(uint32_t max_len) {
@@ -401,7 +402,7 @@ Inputs make_inputs(uint32_t M, uint32_t seed, uint32_t max_len) {
   // vectors at a realistic scale; the norm removes it anyway.
   in.partials = random_f32(size_t(attn_ref::kQkvS) * M * kQkvN, seed + 1, 0.f, 1.f);
   // The layer's FA small block: q_norm fp32 (1+w)[256] at float 0, k_norm at
-  // float 256 (loader/small_layout.h). The loader bakes 1 + w, so centre on 1.
+  // float 256 (mqb/blocks/delta_block.h). The loader bakes 1 + w, so centre on 1.
   in.fa_small = uniform_f32(kFaSmallFloats, seed + 2, 0.75f, 1.25f);
   in.rope = rope_table(max_len);
   // The whole KV cache is seeded, not just the prefix: a read past the causal
@@ -419,8 +420,8 @@ struct Run {
 
 // The device side of one case: buffers, the three kernels, and a closed list
 // bound once - canary fill, prep, decode, reduce. The list is IN_ORDER
-// (l0::CmdList::regular), so `attn_decode` sees `attn_prep`'s KV writes and
-// `attn_reduce` sees `attn_decode`'s partials without any explicit barrier.
+// (l0::CmdList::regular), so `attention_step` sees `attention_step_prep`'s KV writes and
+// `attention_step_reduce` sees `attention_step`'s partials without any explicit barrier.
 // `go()` re-uploads the read-modify-write buffers (the two KV caches) and
 // replays, so two calls are a determinism test rather than two decode steps.
 struct Bound {
@@ -441,7 +442,7 @@ struct Bound {
         part_elems(size_t(kQHeads) * n_blocks * in.M * kPartStride),
         qg_elems(size_t(in.M) * kQHeads * kHeadDim),
         out_elems(size_t(in.M) * kOutN),
-        ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control)),
+        ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)),
         pbuf(d.ctx, l0::MemKind::Device, in.partials.size() * 4),
         sbuf(d.ctx, l0::MemKind::Device, in.fa_small.size() * 4),
         ropebuf(d.ctx, l0::MemKind::Device, in.rope.size() * 4),
@@ -451,15 +452,15 @@ struct Bound {
         vbuf(d.ctx, l0::MemKind::Device, kv_elems * 2),
         partbuf(d.ctx, l0::MemKind::Device, part_elems * 4),
         obuf(d.ctx, l0::MemKind::Device, out_elems * 2),
-        mod_prep(d.ctx, kernels::path(kernels::attn_prep_variant(in.M))),
-        mod_dec(d.ctx, kernels::path(kernels::attn_decode_variant(in.M, in.max_len, kBlock))),
-        mod_red(d.ctx, kernels::path(kernels::attn_reduce_variant(in.M, in.max_len, kBlock))),
-        k_prep(mod_prep, "attn_prep"),
-        k_dec(mod_dec, "attn_decode"),
-        k_red(mod_red, "attn_reduce"),
+        mod_prep(d.ctx, kernels::path(kernels::attention::attn_prep_variant(in.M))),
+        mod_dec(d.ctx, kernels::path(kernels::attention::attn_decode_variant(in.M, in.max_len, kBlock))),
+        mod_red(d.ctx, kernels::path(kernels::attention::attn_reduce_variant(in.M, in.max_len, kBlock))),
+        k_prep(mod_prep, "attention_step_prep"),
+        k_dec(mod_dec, "attention_step"),
+        k_red(mod_red, "attention_step_reduce"),
         list(l0::CmdList::regular(d.ctx)) {
-    runtime::Control* ctrl = ctrl_mem.as<runtime::Control>();
-    *ctrl = runtime::Control{};
+    mqb::blocks::Control* ctrl = ctrl_mem.as<mqb::blocks::Control>();
+    *ctrl = mqb::blocks::Control{};
     ctrl->pos = pos;
     ctrl->n_active = n_act;
     d.imm.copy(pbuf.ptr(), in.partials.data(), in.partials.size() * 4);
@@ -650,7 +651,7 @@ int main() {
   // the only cover for per-m causal masking: inside one block at pos = 254
   // (positions 254 and 255 are both in block 3; 255 is masked at m = 0 and
   // valid at m = 1) and across the block edge at pos = 255 (block 4 wholly
-  // beyond m = 0's bound, so it writes -INF, 0, 0 and attn_reduce, whose nb(0)
+  // beyond m = 0's bound, so it writes -INF, 0, 0 and attention_step_reduce, whose nb(0)
   // is 4, must not read it).
   run_case(d, 254, 2, 2, 6000);
   run_case(d, 255, 2, 2, 7000);

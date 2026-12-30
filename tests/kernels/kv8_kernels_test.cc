@@ -1,14 +1,14 @@
-// kv8_kernels_test - src/kernels/kv8.cl on the card against tests/kernels/kv8_ref.h.
+// kv8_kernels_test - src/kernels/attention/cache_int8.cl on the card against tests/kernels/kv8_ref.h.
 //
-//   W   the writers, BITWISE: attn_prep_kv8 at M = 1..8 (QKV_S = 2; n_active < M too), the
+//   W   the writers, BITWISE: attention_step_prep_kv8 at M = 1..8 (QKV_S = 2; n_active < M too), the
 //       MTP head's S1 build (B70_MTP), and the prefill build (PF = 1) at C = 37 - attn_q
 //       (rotated, fp32 / bf16), attn_gate, the int8 K and V rows and their fp16 scales;
 //       rows outside [pos, pos + rows) keep their canary.
-//   D   decode attention v2 over int8 (attn_decode_v2_kv8 + attn_reduce_v2_kv8): M = 1 at
+//   D   decode attention v2 over int8 (attention_step_walk_kv8 + attention_step_walk_reduce_kv8): M = 1 at
 //       pos in {0, 1, 63, 64, 2047, 2048, 2049, 4095} against the fp64 reference (dequantised
 //       K / V, un-rotated, gated) - per q head cosine >= 0.99999, finite; two runs bitwise;
 //       M = 2..4 rows BITWISE the M = 1 step at pos + m (M2 with the int8 cache).
-//   F   prefill over int8 (pf_flash_attn_kv8 then pf_attn_gate_kv8): sampled rows x 24 heads
+//   F   prefill over int8 (attention_prompt_kv8 then attention_prompt_gate_kv8): sampled rows x 24 heads
 //       against the same reference - pf_o (still rotated) cosine >= 0.99999 as
 //       pf_flash_attn_test's bar, the gated rows >= 0.9999 (the flash rounds
 //       P x scale to bf16 where the bf16 kernel rounds P - kernel rounding against the same
@@ -26,15 +26,15 @@
 
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
 #include "kv8_ref.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
+#include "model/qwen38/buffers.h"
+#include "mqb/blocks/control.h"
 #include "prefill/pf_harness.h"
-#include "runtime/buffers.h"
-#include "runtime/control.h"
 
 namespace {
 
@@ -42,7 +42,7 @@ using kv8_ref::kHD;
 using kv8_ref::kKvH;
 using kv8_ref::kQH;
 constexpr uint32_t kQkvN = attn_ref::kQkvN, kRow = kQH * kHD, kKvRow = kKvH * kHD;
-constexpr uint32_t kTgt = runtime::DecodeScratch::kAttnV2Blocks;
+constexpr uint32_t kTgt = model::q38::DecodeScratch::kAttnV2Blocks;
 #ifdef B70_TEST_VERIFY_M8
 constexpr uint32_t kMaxM = 8;
 #else
@@ -93,11 +93,11 @@ WriterOut run_writer(pf_harness::Dev& d, const std::string& variant, uint32_t S,
                      uint32_t n_act, uint32_t pos, uint32_t max_len, bool pf,
                      const PrepInputs& in) {
   l0::Module mod(d.ctx, kernels::path(variant));
-  l0::Kernel k = mod.kernel("attn_prep_kv8");
-  k.group_size(pf ? kernels::kPfPrepWg : 256);
-  l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-  auto* c = ctrl.as<runtime::Control>();
-  *c = runtime::Control{};
+  l0::Kernel k = mod.kernel("attention_step_prep_kv8");
+  k.group_size(pf ? kernels::attention::kPfPrepWg : 256);
+  l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+  auto* c = ctrl.as<mqb::blocks::Control>();
+  *c = mqb::blocks::Control{};
   c->pos = pos;
   c->n_active = n_act;
   l0::Mem dp = pf_harness::upload(d.ctx, d.imm, in.partials);
@@ -202,12 +202,12 @@ bool part_w(pf_harness::Dev& d) {
     const PrepInputs in(2, M, kL, 100 + M);
     for (uint32_t n_act : {M, M > 1 ? M - 1 : M}) {
       const uint32_t pos = 37 + M;
-      const WriterOut o = run_writer(d, kernels::attn_prep_kv8_variant(M), 2, M, n_act, pos, kL,
+      const WriterOut o = run_writer(d, kernels::attention::attn_prep_kv8_variant(M), 2, M, n_act, pos, kL,
                                      false, in);
-      bad += check_writer(o, M, n_act, pos, kL, false, in, 2, kernels::attn_prep_kv8_variant(M).c_str());
+      bad += check_writer(o, M, n_act, pos, kL, false, in, 2, kernels::attention::attn_prep_kv8_variant(M).c_str());
     }
     if (M > 4) continue;   // the MTP head's writer stays at M = 1..4
-    const std::string s1 = kernels::attn_prep_s1_kv8_variant(M);
+    const std::string s1 = kernels::attention::attn_prep_s1_kv8_variant(M);
     if (have(s1)) {   // B70_MTP: the head's bf16 qkv, one slice
       const PrepInputs in1(1, M, kL, 200 + M);
       const WriterOut o = run_writer(d, s1, 1, M, M, 5, kL, false, in1);
@@ -220,8 +220,8 @@ bool part_w(pf_harness::Dev& d) {
   {
     constexpr uint32_t C = 37, pos = 200, L = 256;
     const PrepInputs in(1, C, L, 300);
-    const WriterOut o = run_writer(d, kernels::pf_attn_prep_kv8_variant(), 1, C, C, pos, L, true, in);
-    bad += check_writer(o, C, C, pos, L, true, in, 1, "pf_attn_prep_kv8");
+    const WriterOut o = run_writer(d, kernels::attention::pf_attn_prep_kv8_variant(), 1, C, C, pos, L, true, in);
+    bad += check_writer(o, C, C, pos, L, true, in, 1, "attention_prompt_prep_kv8");
   }
   return bad == 0;
 }
@@ -249,13 +249,13 @@ struct DevCache {
         ks(pf_harness::upload(d.ctx, d.imm, c.ks)), vs(pf_harness::upload(d.ctx, d.imm, c.vs)) {}
 };
 
-// attn_decode_v2_kv8 + attn_reduce_v2_kv8 at M rows from pos; q / gate rows [row0, row0 + M).
+// attention_step_walk_kv8 + attention_step_walk_reduce_kv8 at M rows from pos; q / gate rows [row0, row0 + M).
 std::vector<uint16_t> run_decode(pf_harness::Dev& d, l0::Module& mod, const DevCache& dc,
                                  uint32_t M, uint32_t pos, const std::vector<float>& q,
                                  const std::vector<float>& g, uint32_t row0) {
-  l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-  auto* c = ctrl.as<runtime::Control>();
-  *c = runtime::Control{};
+  l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+  auto* c = ctrl.as<mqb::blocks::Control>();
+  *c = mqb::blocks::Control{};
   c->pos = pos;
   c->n_active = M;
   l0::Mem aq(d.ctx, l0::MemKind::Device, size_t(M) * kRow * 4);
@@ -266,8 +266,8 @@ std::vector<uint16_t> run_decode(pf_harness::Dev& d, l0::Module& mod, const DevC
   l0::Mem out(d.ctx, l0::MemKind::Device, size_t(M) * kRow * 2);
   d.imm.fill(part.ptr(), 0x7FC00000u, part.size());   // NaN canary: an unwritten partial shows
   d.imm.fill(out.ptr(), 0u, out.size());
-  l0::Kernel dec = mod.kernel("attn_decode_v2_kv8");
-  l0::Kernel red = mod.kernel("attn_reduce_v2_kv8");
+  l0::Kernel dec = mod.kernel("attention_step_walk_kv8");
+  l0::Kernel red = mod.kernel("attention_step_walk_reduce_kv8");
   dec.group_size(256);
   red.group_size(256);
   dec.arg_ptr(0, ctrl.ptr());
@@ -294,9 +294,9 @@ bool part_d(pf_harness::Dev& d) {
   std::vector<std::unique_ptr<l0::Module>> mods;
   for (uint32_t M = 1; M <= kMaxM; ++M)
     mods.push_back(
-        std::make_unique<l0::Module>(d.ctx, kernels::path(kernels::attn_v2_kv8_variant(M, kTgt))));
+        std::make_unique<l0::Module>(d.ctx, kernels::path(kernels::attention::attn_v2_kv8_variant(M, kTgt))));
   // q (already rotated: any fp32 row is a valid rotated q) at a scale that makes the
-  // softmax peaked as well as flat; the gate bf16-valued, as attn_prep writes it.
+  // softmax peaked as well as flat; the gate bf16-valued, as attention_step_prep writes it.
   std::vector<float> q = pf_harness::random_f32(size_t(kMaxM) * kRow, 11, 0.0f, 1.0f);
   for (size_t i = 0; i < q.size(); ++i) q[i] *= (i / kHD) % 3 == 0 ? 3.0f : 1.0f;
   std::vector<float> g = pf_harness::random_f32(size_t(kMaxM) * kRow, 12, 0.0f, 1.5f);
@@ -345,7 +345,7 @@ bool flash_case(pf_harness::Dev& d, l0::Kernel& fk, l0::Kernel& gk, uint32_t pos
   const uint32_t depth = pos + C, rows = (C + 255u) & ~255u, L = (depth + 255u) & ~255u;
   const kv8_ref::Cache c = random_cache(L, 1000 + pos + C);
   DevCache dc(d, c);
-  // bf16 rotated q (what pf_attn_prep_kv8 writes), the qkv rectangle's gate columns.
+  // bf16 rotated q (what attention_prompt_prep_kv8 writes), the qkv rectangle's gate columns.
   std::mt19937 rng(pos * 3 + C);
   std::normal_distribution<float> nd(0.0f, 1.0f);
   std::vector<uint16_t> q(size_t(C) * kRow);
@@ -416,12 +416,12 @@ bool flash_case(pf_harness::Dev& d, l0::Kernel& fk, l0::Kernel& gk, uint32_t pos
 }
 
 bool part_f(pf_harness::Dev& d) {
-  l0::Module fm(d.ctx, kernels::path(kernels::pf_flash_attn_kv8_variant()));
-  l0::Module gm(d.ctx, kernels::path(kernels::pf_attn_gate_kv8_variant()));
-  l0::Kernel fk = fm.kernel("pf_flash_attn_kv8");
-  l0::Kernel gk = gm.kernel("pf_attn_gate_kv8");
-  fk.group_size(16 * 6);   // 6 sub-groups of 16, as pf_flash_attn
-  gk.group_size(kernels::kPfGateWg);
+  l0::Module fm(d.ctx, kernels::path(kernels::attention::pf_flash_attn_kv8_variant()));
+  l0::Module gm(d.ctx, kernels::path(kernels::attention::pf_attn_gate_kv8_variant()));
+  l0::Kernel fk = fm.kernel("attention_prompt_kv8");
+  l0::Kernel gk = gm.kernel("attention_prompt_gate_kv8");
+  fk.group_size(16 * 6);   // 6 sub-groups of 16, as attention_prompt
+  gk.group_size(kernels::attention::kPfGateWg);
   bool ok = true;
   ok &= flash_case(d, fk, gk, 0, 64);
   ok &= flash_case(d, fk, gk, 777, 300);

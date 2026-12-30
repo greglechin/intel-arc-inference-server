@@ -1,20 +1,20 @@
 // probe_small_chunk - where a SHORT prefill chunk's linear time goes, and what a
 // short-chunk GEMM buys. Qwen3.8's five int4 linear shapes at M rows, each through
-//   l0     runtime/prefill/linear_l0.cc's walk (the default backend): per 1024-column slab
-//          pf_dequant_slab_K<K>_N<N>_L<l> + pf_gemm (256 x 256 tiles, rows padded to 256: gemm_l0's
-//          launch before pf_gemm_small)
+//   l0     model/qwen38/linear_l0.cc's walk (the default backend): per 1024-column slab
+//          linear_unpack_int4_1024_K<K>_N<N>_L<l> + linear_prompt_bf16 (256 x 256 tiles, rows padded to 256: gemm_l0's
+//          launch before linear_prompt_bf16_short)
 //   dq     the walk's dequants alone (every slab), g256 the walk's GEMMs alone (every slab)
 //   l0_now the walk through gemm_l0 as built (pf_small_tile picks the tile up to 1024 rows)
-//   aXbYsZ the walk with pf_gemm_small_A<X>_B<Y>_S<Z> for pf_gemm (pf_gemm_small.cl: X 8-row
+//   aXbYsZ the walk with linear_prompt_bf16_short_A<X>_B<Y>_S<Z> for linear_prompt_bf16 (linear/prompt_bf16_short.cl: X 8-row
 //          blocks x Y 16-column atoms a sub-group, Z sub-groups a work-group; rows padded to 8 X
 //          only) - each slab's GEMM right after its dequant, as the engine runs it (a GEMM-only
 //          arm over one resident slab reads B hot from cache and flatters the small tiles)
-//   sm     gemm_sm (small-M decode GEMM, bf16 DPAS straight from the int4 weights - no
+//   sm     linear_rows (small-M decode GEMM, bf16 DPAS straight from the int4 weights - no
 //          slab) at M = 8 and 16 where the build has the variant; its output is the S-slice form
 //          a decode consumer folds and it rounds differently, so this arm is a time only
 // Weights and activations are random as in probe_chunk_rows (kernel TIMES do not depend on the
 // values). Before any time, every aXbYsZ walk's output equals l0's bit for bit over the M real
-// rows (the same DPAS chain per accumulator; pf_gemm_small.cl's header).
+// rows (the same DPAS chain per accumulator; linear/prompt_bf16_short.cl's header).
 //
 // Timing: each arm is the GPU span between two global timestamps around its launches on the
 // in-order list (launch gaps included, as the engine pays them); a warm-up pass, then `rounds`
@@ -36,23 +36,22 @@
 #include <string>
 #include <vector>
 
-#include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gemm_l0.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::pad256;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::pad256;
+using mqb::prefill::PtrArg;
 
-constexpr uint32_t kNs = kernels::kPfSlabWidth;
+constexpr uint32_t kNs = kernels::linear::kPfSlabWidth;
 constexpr uint32_t kMaxRows = 2048;
 
 struct Shape {
@@ -62,7 +61,7 @@ struct Shape {
   bool silu;
 };
 // Qwen3.8 (64 layers: 48 GDN + 16 full attention), probe_chunk_rows' rows; gemv_s the decode S
-// that names the shape's gemm_sm row (kernels::kSmallMTuning).
+// that names the shape's linear_rows row (kernels::linear::kSmallMTuning).
 const Shape kShapes[] = {
     {"gu", "gate||up (SiLU epilogue)", 5120, 34816, 0, 64, 8, true},
     {"down", "down", 17408, 5120, 0, 64, 4, false},
@@ -112,7 +111,7 @@ double median(std::vector<double> v) {
 // arm name -> rows -> median ms (one shape)
 using Table = std::map<std::string, std::map<uint32_t, double>>;
 
-Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefill::KernelCache& kc,
+Table run_shape(l0::Context& ctx, mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc,
                 const Shape& sh, const std::vector<uint32_t>& rows, const std::vector<Small>& smalls,
                 int rounds, std::mt19937& rng) {
   const uint32_t K = sh.K, N = sh.N;
@@ -145,12 +144,12 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   l0::Mem slab(ctx, l0::MemKind::Device, size_t(K) * kNs * 2);
   const size_t out_bytes = sh.silu ? size_t(kMaxRows) * (N / 2) * 2 : size_t(kMaxRows) * N * 4;
   l0::Mem out_a(ctx, l0::MemKind::Device, out_bytes), out_b(ctx, l0::MemKind::Device, out_bytes);
-  l0::Mem out_sm(ctx, l0::MemKind::Device, size_t(8) * 16 * N * 4);   // gemm_sm: [S][M][N] fp32
+  l0::Mem out_sm(ctx, l0::MemKind::Device, size_t(8) * 16 * N * 4);   // linear_rows: [S][M][N] fp32
   l0::Mem ts(ctx, l0::MemKind::Host, 64);
   uint64_t* stamp = ts.as<uint64_t>();
 
   const void* scales = sh.layout == 0 ? dsc.ptr() : nullptr;
-  l0::Kernel& dq = kc(kernels::pf_dequant_slab_variant(K, N, sh.layout), "pf_dequant_slab");
+  l0::Kernel& dq = kc(kernels::linear::pf_dequant_slab_variant(K, N, sh.layout), "linear_unpack_int4_1024");
   const uint32_t ldc = sh.silu ? N / 2 : N;
   auto c_at = [&](l0::Mem& o, uint32_t n0) -> void* {
     return sh.silu ? static_cast<void*>(o.as<uint16_t>() + n0 / 2) : static_cast<void*>(o.as<float>() + n0);
@@ -158,8 +157,9 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   auto deq = [&](uint32_t n0) {
     cx.launch(dq, kNs / 16, K / 64, 1, {PtrArg(dw.ptr()), PtrArg(scales), PtrArg(slab.ptr()), arg_val(n0)});
   };
-  // pf_gemm itself (gemm_l0 hands M <= kPfSmallMaxRows to pf_gemm_small): gemm_l0's launch
-  l0::Kernel& big = kc(sh.silu ? kernels::pf_gemm_silu_variant() : kernels::pf_gemm_variant(false), "pf_gemm");
+  // linear_prompt_bf16 itself (gemm_l0 hands M <= kPfSmallMaxRows to linear_prompt_bf16_short): gemm_l0's launch
+  l0::Kernel& big = kc(sh.silu ? kernels::linear::pf_gemm_silu_variant() : kernels::linear::pf_gemm_variant(false),
+      "linear_prompt_bf16");
   auto g256 = [&](uint32_t M, uint32_t n0, l0::Mem& o) {
     const uint32_t Mp = pad256(M), lda = K, ldb = kNs;
     const uint64_t z = 0;
@@ -175,18 +175,18 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   };
   auto gnow = [&](uint32_t M, uint32_t n0, l0::Mem& o) {
     if (sh.silu) {
-      const runtime::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, 0, 0, 0, 0};
-      runtime::prefill::gemm_l0_silu(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(),
+      const mqb::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, 0, 0, 0, 0};
+      mqb::prefill::gemm_l0_silu(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(),
                                      static_cast<uint16_t*>(c_at(o, n0)), N / 2);
     } else {
-      const runtime::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, N, 0, 0, 0};
-      runtime::prefill::gemm_l0(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(),
+      const mqb::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, N, 0, 0, 0};
+      mqb::prefill::gemm_l0(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(),
                                 static_cast<float*>(c_at(o, n0)), false);
     }
   };
   auto gs = [&](uint32_t M, const Small& v, uint32_t n0, l0::Mem& o) {
     const uint32_t Mt = pad_to(M, v.rows());
-    l0::Kernel& g = kc(kernels::pf_gemm_small_variant(v.na, v.nb, v.sn, sh.silu), "pf_gemm_small");
+    l0::Kernel& g = kc(kernels::linear::pf_gemm_small_variant(v.na, v.nb, v.sn, sh.silu), "linear_prompt_bf16_short");
     cx.launch(g, kNs / v.cols(), Mt / v.rows(), 1,   // columns first
               {PtrArg(dx.ptr()), PtrArg(slab.ptr()), PtrArg(c_at(o, n0)), arg_val(Mt), arg_val(K),
                arg_val(kNs), arg_val(K), arg_val(kNs), arg_val(ldc)});
@@ -213,19 +213,19 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
     arms.push_back({"g256", M, [&, M] { for (uint32_t n0 = 0; n0 < N; n0 += kNs) g256(M, n0, out_a); }});
     for (const Small& v : smalls)
       arms.push_back({v.tag(), M, [&, M, v] { for (uint32_t n0 = 0; n0 < N; n0 += kNs) { deq(n0); gs(M, v, n0, out_b); } }});
-    // gemm_sm where the build has it (Qwen3.8's rows are built at M 2..8 and 16)
-    const kernels::SmallMTuning* t = kernels::small_m_tuning(K, N, sh.gemv_s, sh.layout);
+    // linear_rows where the build has it (Qwen3.8's rows are built at M 2..8 and 16)
+    const kernels::linear::SmallMTuning* t = kernels::linear::small_m_tuning(K, N, sh.gemv_s, sh.layout);
     if (t && (M == 8 || M == 16)) {
-      const std::string vn = kernels::gemm_sm_variant(M, *t);
+      const std::string vn = kernels::linear::gemm_sm_variant(M, *t);
       l0::Kernel* g = nullptr;
-      try { g = &kc(vn, kernels::gemm_sm_entry(*t)); } catch (const std::exception&) { g = nullptr; }
+      try { g = &kc(vn, kernels::linear::gemm_sm_entry(*t)); } catch (const std::exception&) { g = nullptr; }
       if (g)
         arms.push_back({"sm", M, [&, g, t] {
-                          cx.launch(*g, N / kernels::gemm_sm_cols(*t), kernels::gemm_sm_grid_y(*t), 1,
+                          cx.launch(*g, N / kernels::linear::gemm_sm_cols(*t), kernels::linear::gemm_sm_grid_y(*t), 1,
                                     {PtrArg(dw.ptr()), PtrArg(scales), PtrArg(dx.ptr()), PtrArg(out_sm.ptr())});
                         }});
       else
-        std::printf("| %s | gemm_sm M %u: %s not built | - |\n", sh.tag, M, vn.c_str());
+        std::printf("| %s | linear_rows M %u: %s not built | - |\n", sh.tag, M, vn.c_str());
     }
   }
 
@@ -248,7 +248,7 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
       for (size_t i = 0; i < size_t(M) * row_bytes / 4; ++i) diff += pa[i] != pb[i];
       std::printf("| %s | M %u: %s vs l0, %zu words | **%zu differ** |\n", sh.tag, M, v.tag().c_str(),
                   size_t(M) * row_bytes / 4, diff);
-      if (diff) throw std::runtime_error(std::string(sh.tag) + ": " + v.tag() + " is not pf_gemm");
+      if (diff) throw std::runtime_error(std::string(sh.tag) + ": " + v.tag() + " is not linear_prompt_bf16");
     }
   }
   std::fflush(stdout);
@@ -332,13 +332,13 @@ int main(int argc, char** argv) {
     std::printf("# probe_small_chunk: Qwen3.8's prefill linears at short chunks\n");
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n\n", mask ? mask : "(unset)",
                 ctx.name().c_str(), rounds);
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kc(ctx);
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kc(ctx);
     std::vector<Small> built;
     for (const Small& v : smalls) {
       try {
-        kc(kernels::pf_gemm_small_variant(v.na, v.nb, v.sn, false), "pf_gemm_small");
-        kc(kernels::pf_gemm_small_variant(v.na, v.nb, v.sn, true), "pf_gemm_small");
+        kc(kernels::linear::pf_gemm_small_variant(v.na, v.nb, v.sn, false), "linear_prompt_bf16_short");
+        kc(kernels::linear::pf_gemm_small_variant(v.na, v.nb, v.sn, true), "linear_prompt_bf16_short");
         built.push_back(v);
       } catch (const std::exception&) {
         std::printf("# %s: not built, skipped\n", v.tag().c_str());

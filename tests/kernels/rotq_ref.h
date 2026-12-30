@@ -1,5 +1,5 @@
 #pragma once
-// The CPU reference of the int8 prompt pass's rotation and quantisation from fp32 (kernels/prefill/pf_rotq.h), bit
+// The CPU reference of the int8 prompt pass's rotation and quantisation from fp32 (kernels/linear/rotate_quantise.h), bit
 // for bit: every kernel that rotates and quantises a producer's fp32 row is checked against these functions on the
 // fp32 row it rotated (its RQ_DUMP form writes that row), not against the bf16-row forms: this path has no bf16
 // rounding before the rotation, so the words and scales differ from theirs by design.
@@ -11,7 +11,7 @@
 //   3. v[k] = v[k] x scale                      1 / 32 (H_1024), 1 / 16 (H_256), 0x1.6a09e6p-4 (the int3 H_128)
 //   4. per row:   amax = max |v| (fmax from 0), s = amax / 127, iv = s == 0 ? 0 : 1 / s, q = sat(rte(v x iv))
 //      per group of 64 consecutive values: m = max |v|, s = m / 127, inv = m > 0 ? 127 / m : 0, q = sat(rte(v x inv))
-//   (the per-row rule is pf_had.h's, the per-group rule pf_moe_i8.cl's: each granularity keeps its own)
+//   (the per-row rule is linear/rotate.h's, the per-group rule experts/prompt_int8.cl's: each granularity keeps its own)
 // A row narrower than its blocks (Qwen3.8 tp's down at 8704, Flash-Next's hidden 2560) is zero-extended to whole
 // blocks before step 1; the zeros take part in the rotation and the maximum.
 #include <cmath>
@@ -21,7 +21,7 @@
 
 namespace rotq_ref {
 
-inline constexpr float kInt3Scale = 0x1.6a09e6p-4f;   // q4_exp_rot.cl's RSCALE, sqrt(2) / 16 rounded once
+inline constexpr float kInt3Scale = 0x1.6a09e6p-4f;   // experts/rotate_int3.cl's RSCALE, sqrt(2) / 16 rounded once
 
 inline int8_t sat_rte(float v) {
   const float r = std::nearbyint(v);   // the default rounding mode: to nearest even

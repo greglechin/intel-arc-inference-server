@@ -1,6 +1,6 @@
 #!/bin/bash
-# tools/toolcall/a4_ref.sh - the A4 tool-call set and its CPU reference run for a model (Kolibri-1,
-# Qwen3.8-Flash-Next, Inkling 2 Mini, Qwen3.8), from the repo (or worktree) root.
+# tools/toolcall/a4_ref.sh - the A4 tool-call set and its CPU reference run for a model
+# (Qwen3.8-Flash-Next, Inkling 2 Mini, Qwen3.8), from the repo (or worktree) root.
 #
 #   tools/toolcall/a4_ref.sh qwen set|ref|status    Qwen3.8's own A4 reference
 #                                                   (A4_REF_DIR): `set` copies
@@ -13,14 +13,10 @@
 #                                                   GEMMs rounded to bf16 (cpu_bf16.py), HF generate, 384 new ids,
 #                                                   one scenario at a time -> $OUT/<name>.bf16.{ids,txt}
 #                                                   (resumable; no .gap). OUT default $B70_DATA/oracle-out/qwen38/a4.
-#   tools/toolcall/a4_ref.sh <kolibri|qwen4exp> set   the model's set: make_set.py --from
+#   tools/toolcall/a4_ref.sh qwen4exp set             the model's set: make_set.py --from
 #                                                   tests/golden/toolcall (the 36 conversations of
 #                                                   Qwen3.8's set, re-rendered and re-tokenised by
 #                                                   the checkpoint's own template) -> $OUT/set;
-#                                                   kolibri: the committed German set
-#                                                   tests/golden/toolcall-kolibri-de (make_set.py
-#                                                   --lang de, made from the release's tokenizer,
-#                                                   which the export copies) copied to $OUT/set;
 #                                                   qwen4exp: make_set.py --from tests/golden/toolcall
 #                                                   on the ORIGINAL's small files (TOK_DIR, default
 #                                                   the HF cache's Qwen/Qwen3.8-Flash-Next: config,
@@ -31,9 +27,14 @@
 #                                                   to Qwen3.8's, so a scenario's ids differ only where
 #                                                   the split does - the log (and $OUT/set/SAME) says
 #                                                   how many of the 36 are Qwen3.8's ids exactly
-#   tools/toolcall/a4_ref.sh <kolibri|qwen4exp> ref     the reference: oracle_generate.py over $OUT/set
+#   tools/toolcall/a4_ref.sh qwen4exp ref               the reference: oracle_generate.py over $OUT/set
 #                                                   -> $OUT/<name>.bf16.{ids,txt} (resumable)
 #   tools/toolcall/a4_ref.sh <model> status          what is done
+#   tools/toolcall/a4_ref.sh mistral5 set|ref|status Mistral 5 Nano: `set` is the 36 rendered by mistral-common (PYTHON has
+#                                                   it), `ref` tools/oracle/nemochonk_ref.py's bf16 forward, greedy, 384
+#                                                   new ids, BATCH scenarios together, INK_THREADS threads; as inkling
+#                                                   otherwise. MODEL_DIR names the snapshot. Score with `score.py
+#                                                   --format mistral`. OUT default $B70_DATA/oracle-out/nemochonk/a4.
 #   tools/toolcall/a4_ref.sh inkling set|ref|status   Inkling 2 Mini: `set` is make_set.py --from the 36 of
 #                                                   tests/golden/toolcall, re-rendered by the checkpoint's
 #                                                   own template (KWARGS default {"reasoning_effort": "none"},
@@ -48,11 +49,6 @@
 #                                                   OUT default $B70_DATA/oracle-out/inkling/a4.
 #
 # The references (tools/toolcall/oracle_generate.py, by config.json's model_type):
-#   kolibri tools/oracle/kolibri_ref.py's KolibriRef in bf16 mode (`--model kolibri`) on the 156 GB
-#           bf16 SOURCE (Aleph-Alpha/Kolibri-1-BF16 - the KL4 reference; it runs wherever the int4 export runs,
-#           MODEL_DIR, DEVICE=cuda|xpu where there is one), 384 new ids (the set renders
-#           thinking off). Score with `score.py --format hermes` (0 parse failures of the reference:
-#           the hard bar).
 #   qwen4exp tools/oracle/qwen4exp_ref.py's layer-streamed model on our W4A16 g64
 #           AutoRound export (urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ: its int4 linears
 #           dequantised, the PLE table from <snapshot>/ple-int8/ or <snapshot>-ple-int8/ when present - the engine's format),
@@ -76,7 +72,7 @@
 # --batch runs up to BATCH scenarios through each layer together (layer-major), each layer's
 # weights dequantised once per pass for all of them, a finished scenario's slot refilled at once;
 # every sequence's arithmetic stays its own (no op sees two sequences), so the ids are bitwise the
-# sequential run's (tools/toolcall/test_oracle_batched.py: ids and every logits row, tiny Kolibri /
+# sequential run's (tools/toolcall/test_oracle_batched.py: ids and every logits row, tiny
 # Flash-Next, ragged prompts, different EOS points). RESIDENT (default auto; none = off) keeps
 # dequantised weights resident once read - every layer's dense part, then whole layers of
 # experts - in what the cap leaves (also bitwise: the same values, read from RAM instead of
@@ -91,8 +87,7 @@
 # weight upcast to fp32 per call), up to 384 steps a scenario - ~10-16 h the set, one scenario at a
 # time (the dense path does not batch).
 #
-# Env: OUT ($B70_DATA/oracle-out/<model>/a4, Qwen3.8-Flash-Next's flash-next/a4-ours: tools/oracle/README.md), DEVICE (kolibri's
-# reference: cpu, cuda or xpu), MODEL_DIR (a snapshot
+# Env: OUT ($B70_DATA/oracle-out/<model>/a4, Qwen3.8-Flash-Next's flash-next/a4-ours: tools/oracle/README.md), MODEL_DIR (a snapshot
 # directory instead of the HF cache's), NEW_TOKENS, KWARGS (the template variables, JSON;
 # default make_set.py's), IMAGE, MEM,
 # ORACLE_THREADS (12), INK_THREADS, PYTHON (inkling only), HF_CACHE, FORCE, BATCH (auto; qwen: ignored), RESIDENT (auto), ONLY, NAME, FOREGROUND; qwen4exp only:
@@ -103,8 +98,8 @@ m=${1:-}
 step=${2:-}
 case "$m" in
   qwen) repo=Qwen/Qwen3.8-27B; new=${NEW_TOKENS:-384}; set_dir=qwen38/a4 ;;   # the bf16 original (MODEL_DIR for another snapshot)
-  kolibri) repo=Aleph-Alpha/Kolibri-1-BF16; new=${NEW_TOKENS:-384}; set_dir=kolibri/a4 ;;
   inkling) repo=thinkingmachines/Inkling-2-Mini; new=${NEW_TOKENS:-384}; set_dir=inkling/a4 ;;
+  mistral5) repo=mistralai/NemoChonk-Nano-95B-A7B-Preview; new=${NEW_TOKENS:-384}; set_dir=nemochonk/a4 ;;
   qwen4exp) repo=urakozz/Qwen3.8-Flash-Next-W4A16-g64-AutoRound-GPTQ; new=${NEW_TOKENS:-384}; set_dir=flash-next/a4-ours ;;
   *) sed -n '2,/^set -eu/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac
@@ -130,7 +125,7 @@ THREADS=${ORACLE_THREADS:-12}
 mac=0
 [ "$(uname -s)" = Darwin ] && mac=1
 # host=1: Flash-Next's reference restates transformers 5.26 and the oracle image carries 5.24 - on Linux it runs on the
-# host's PYTHON (the quantize scripts' venv by default), as tools/box_validate/qwen4exp_oracle.sh does
+# host's PYTHON (the quantize scripts' venv by default)
 host=0
 [ $mac = 0 ] && [ "$m" = qwen4exp ] && grep -q '^PINNED_TRANSFORMERS = "5\.26\.' tools/oracle/qwen4exp_ref.py && host=1
 if [ $host = 1 ]; then py=${PYTHON:-$HOME/auto-round/.venv/bin/python}; else py=${PYTHON:-python3}; fi
@@ -160,12 +155,13 @@ else
   fi
 fi
 tmpl=chat_template.jinja
-[ "$m" = kolibri ] && tmpl=tokenizer_config.json   # Kolibri's template is tokenizer_config.json's string
-for f in config.json generation_config.json tokenizer.json $tmpl; do
+files="config.json generation_config.json tokenizer.json $tmpl"
+[ "$m" = mistral5 ] && files="params.json tekken.json consolidated.safetensors.index.json"
+for f in $files; do
   [ -e "$snap$f" ] || { echo "a4_ref: $snap$f is missing" >&2; exit 2; }
 done
 # (The original's small files for qwen4exp's set: its index names shards that are not there.)
-[ "$m" = qwen4exp ] && [ "$step" = set ] || python3 - "$snap" << 'EOF' || exit 2
+[ "$m" = mistral5 ] || { [ "$m" = qwen4exp ] && [ "$step" = set ]; } || python3 - "$snap" << 'EOF' || exit 2
 import json, os, sys
 d = sys.argv[1]
 idx = os.path.join(d, "model.safetensors.index.json")
@@ -175,12 +171,6 @@ missing = [f for f in sorted(files) if not os.path.exists(os.path.join(d, f))]
 if missing:
     sys.exit(f"a4_ref: {d} lacks {len(missing)} shards, e.g. {missing[:2]}")
 EOF
-if [ "$step" = set ] && [ "$m" = kolibri ]; then   # the committed German set
-  mkdir -p "$OUT/set"
-  cp tests/golden/toolcall-kolibri-de/* "$OUT/set/"
-  echo "a4_ref: kolibri set: tests/golden/toolcall-kolibri-de -> $OUT/set ($(ls "$OUT"/set/*.ids | wc -l | tr -d ' ') scenarios)"
-  exit 0
-fi
 if [ "$step" = set ]; then
   cmd_set="$py tools/toolcall/make_set.py --from tests/golden/toolcall"
 else
@@ -188,7 +178,7 @@ else
   cmd_ref="$py tools/toolcall/oracle_generate.py"
   [ "$m" = inkling ] && cmd_ref="$cmd_ref --model inkling"
   [ "$m" = qwen ] && cmd_ref="$cmd_ref --model qwen"
-  [ "$m" = kolibri ] && cmd_ref="$cmd_ref --model kolibri --device ${DEVICE:-cpu}"
+  [ "$m" = mistral5 ] && cmd_ref="$cmd_ref --model mistral5"
   [ "$m" = qwen4exp ] && cmd_ref="$cmd_ref --model qwen4exp"
   BATCH=${BATCH:-auto}
   RESIDENT=${RESIDENT:-auto}
@@ -224,9 +214,9 @@ same_ids() {
   echo "same ids as Qwen3.8's set (tests/golden/toolcall): $n/$t scenarios" | tee "$1/SAME"
 }
 
-# Inkling: the interpreter on the Linux machine, no container; the run's threads are INK_THREADS.
-if [ "$m" = inkling ]; then
-  [ $mac = 0 ] || { echo "a4_ref: inkling runs on the Linux machine only" >&2; exit 2; }
+# Inkling and Mistral: the interpreter on the Linux machine, no container; the run's threads are INK_THREADS.
+if [ "$m" = inkling ] || [ "$m" = mistral5 ]; then
+  [ $mac = 0 ] || { echo "a4_ref: $m runs on the Linux machine only" >&2; exit 2; }
   mkdir -p "$OUT/set"
   export OMP_NUM_THREADS=${INK_THREADS:-8} MKL_NUM_THREADS=${INK_THREADS:-8} CUDA_VISIBLE_DEVICES=
   if [ "$step" = set ]; then

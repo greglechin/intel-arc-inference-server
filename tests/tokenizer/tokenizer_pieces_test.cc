@@ -1,7 +1,7 @@
 // A long text's encode in pieces on several threads (the tokenizer crate's cut points) gives the ids of the encode on
 // one thread (tok::Tokenizer::serial), through encode, encode_plain and encode_extending:
 //   tokenizer_pieces_test <tests/tokenizer> <tests/golden/prompts> <tokenizer.json> ...
-// "default" names tok::default_tokenizer_json() (Qwen3.8's). The texts: corpus.txt whole, a ~32k-id chat prompt (the
+// "default" names Qwen3.8's (qwen38_snapshot.h). The texts: corpus.txt whole, a ~32k-id chat prompt (the
 // template renders with corpus pieces between them, added tokens included) and each golden prompt repeated past
 // 64 KiB. Prints the 32k prompt's encode time on one thread and in pieces. A tokenizer.json that does not exist is
 // said and skipped; none at all: SKIP (77).
@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "check.h"
+#include "qwen38_snapshot.h"
 #include "tokenizer/tokenizer.h"
 
 namespace {
@@ -84,7 +85,7 @@ int main(int argc, char** argv) {
   int ran = 0;
   for (int a = 3; a < argc; ++a) {
     const std::string name = argv[a];
-    const std::string json = name == "default" ? tok::default_tokenizer_json() : name;
+    const std::string json = name == "default" ? qwen38_tokenizer() : name;
     if (!std::filesystem::exists(json)) {
       std::printf("tokenizer_pieces_test: %s does not exist, skipped\n", json.c_str());
       continue;

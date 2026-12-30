@@ -2,57 +2,57 @@
 // shapes, against tests/kernels/qwen4exp_ref.h. Needs a B70, no checkpoint (synthetic weights); exits 77 (SKIP)
 // without a GPU. Every binary of the CMake block's section (kernels::qwen4exp names) - BITWISE unless said:
 //
-//   1. q4_hc_combine_norm _E, _S8, _S1, _Y, _X, _Y_NN (H and xn; _NN leaves xn untouched); q4_hc_up_mix _I and
+//   1. residual_hyper_combine_norm _E, _S8, _S1, _Y, _X, _Y_NN (H and xn; _NN leaves xn untouched); residual_hyper_up_mix _I and
 //      plain (x and the inject weights)
-//   2. q4_ple_gather _BF16 and _F32 from REAL host-USM ranges (16 per table + 16 of scales, l0::MemKind::Host at
-//      2 MiB, the device pointer table u64 [32] as loader/qwen4exp_ple_usm.cc builds it; the real multipliers,
+//   2. embedding_ngram_step_gather _BF16 and _F32 from REAL host-USM ranges (16 per table + 16 of scales, l0::MemKind::Host at
+//      2 MiB, the device pointer table u64 [32] as model/flash_next/ngram/pin.cc builds it; the real multipliers,
 //      head sizes q4_ple_primes(100000, 16, 0)): positions 0..20 one launch each, EOS 248044 and id 248319 in the
-//      sequence - the ids against loader::q4_ple_ids through q4ref::ple_history, the rows against
-//      q4ref::ple_row, the id ring; q4_ple_check: a tag per 2 MiB page then the data's first words, read back
-//      through the pointer table; q4_ple_block over 12 positions through the 16-slot conv ring
-//   3. q4_qsa_prep at 0..3, 2044..2051, 8996..8999 (blocks 0, 511, 512, 2249: q, the 8-slot tail, the compressed
-//      keys; loader::q4_rope_table); q4_qsa_score at 600 blocks and at 65536 (max_len 262144: the grid spans
-//      every block, the early-out past n); q4_qsa_select - rows: n 512 at tails 0..3 (p 2047 ..
+//      sequence - the ids against model::qwen4::q4_ple_ids through q4ref::ple_history, the rows against
+//      q4ref::ple_row, the id ring; embedding_ngram_step_check: a tag per 2 MiB page then the data's first words, read back
+//      through the pointer table; embedding_ngram_step_block over 12 positions through the 16-slot conv ring
+//   3. sparse_attention_select_prep at 0..3, 2044..2051, 8996..8999 (blocks 0, 511, 512, 2249: q, the 8-slot tail, the compressed
+//      keys; model::qwen4::q4_rope_table); sparse_attention_select_score at 600 blocks and at 65536 (max_len 262144: the grid spans
+//      every block, the early-out past n); sparse_attention_select - rows: n 512 at tails 0..3 (p 2047 ..
 //      2050: 2049, 2050 identity), n 513 at tails 0..3 (p 2051 the first cut with (p + 1) % 4 == 0 - p's own
 //      block a candidate, losing and winning - up to 2054, tail 3), exact ties across the 512 / 513 cut (the
 //      lower block), the cut inside zeros, the fixture's four crafted rows, n 600, n 65536 once: the list
 //      ascending, the count 2048 + tail, the diagnostic
-//   4. q4_route: random rows, the fixture's four (a tie for the 10th, all -1e30 but ten), a crafted tie - the
-//      whole route row; q4_moe _SH4 and _SHB over 512 real expert blocks (1.34 GB of random int4): every slot,
+//   4. experts_step_table_route: random rows, the fixture's four (a tie for the 10th, all -1e30 but ten), a crafted tie - the
+//      whole route row; experts_step_table _SH4 and _SHB over 512 real expert blocks (1.34 GB of random int4): every slot,
 //      each routed slot alone and the shared slot alone (the others' weights zero), a replay
-//   5. prep_gated_head_M1_SIG: random and the fixture's (torch's) case
-//   7. flash (q4_qsa_attn + q4_qsa_reduce) against q4ref::qsa_attn_fp64 x rne(sigmoid(gate)) at cosine >= 0.99999
+//   5. residual_step_gated_head_M1_SIG: random and the fixture's (torch's) case
+//   7. flash (sparse_attention_step + sparse_attention_step_reduce) against q4ref::qsa_attn_fp64 x rne(sigmoid(gate)) at cosine >= 0.99999
 //      (bar) at p 1, 2050, 2051, 9000, 131072 (caches [max_len][2][256] bf16); and at p 100, 1000,
-//      2050 (identity lists) against attn_v2_M1_T32_Q24KV2's dense result within the same bar - the gate
-//      +30 on both sides (sigmoid 1: attn_v2 multiplies by the fp32 sigmoid, q4_qsa_reduce by its bf16 rounding,
+//      2050 (identity lists) against attention_step_walk_M1_T32_Q24KV2's dense result within the same bar - the gate
+//      +30 on both sides (sigmoid 1: attention_step_walk multiplies by the fp32 sigmoid, sparse_attention_step_reduce by its bf16 rounding,
 //      so with the gate saturated both outputs are rne(o))
 //   8. the int8 hyper-connection form (judged against bf16, bitwise against its host twins):
-//      loader::quantise_int8_g32_tiled against an independent host quantiser (bytes and fp16 scales bitwise; zero
-//      groups and groups with subnormal scales included); q4_hc_down_i8 (N 336 / 320, M 1..4, its _A where built),
-//      q4_hc_up_mix _I_Q8_B / _Q8_B and the prefill's _R4C64_Q8 (37 rows) against qwen4exp_ref.h's hc_down_i8 /
-//      hc_up_mix_q8, q4_hc_slab_i8 against rne(q x s); then the int8 mixer against the bf16 one (gemv_bf16 +
-//      q4_hc_up_mix) on the same random weights: max / mean relative error and cosine of down's output and of x;
+//      mqb::loader::quantise_int8_g32_tiled against an independent host quantiser (bytes and fp16 scales bitwise; zero
+//      groups and groups with subnormal scales included); residual_hyper_down_i8 (N 336 / 320, M 1..4, its _A where built),
+//      residual_hyper_up_mix _I_Q8_B / _Q8_B and the prefill's _R4C64_Q8 (37 rows) against qwen4exp_ref.h's hc_down_i8 /
+//      hc_up_mix_q8, residual_hyper_slab_i8 against rne(q x s); then the int8 mixer against the bf16 one (linear_step_bf16 +
+//      residual_hyper_up_mix) on the same random weights: max / mean relative error and cosine of down's output and of x;
 //      decode up-mix (the lists' forms: _B, one work-group a row; bf16 and int8, both shapes) at M 1..4
 //      against the twins per row, n_active M and M - 1
-//   9. q4_qsa _I4H (the engine's indexer): the prep's packed query heads and compressed keys, the score (one row at
+//   9. sparse_attention_select _I4H (the engine's indexer): the prep's packed query heads and compressed keys, the score (one row at
 //      600 / 65536 blocks, the prefill form's 10 rows) bitwise against q4ref::qsa_*_i4; the selection agreement with
 //      the bf16 form's on synthetic inputs (three regimes, 2.4k / 4k / 32k / 128k positions, 8 rows) printed
 //
 // --shapes q4d | q4m: a shape set's family kernels at its widths, the tests above where they apply - 1 and 8 (its
 // combines, up-mixes, downs and the prefill's forms; the bf16 mixer comparisons are Flash-Next's), 2 (a set with PLE),
-// 3 and 9 (an indexer off 4 x 128), 4 (a set with experts: route and q4_moe at its experts / top-k / widths), 5 (the
-// sigmoid gate), 7 (against fp64) - and 10: q4_mtp_norm / q4_mtp_fuse at M 1 and 4 against q4ref::mtp_norm / mtp_fuse.
+// 3 and 9 (an indexer off 4 x 128), 4 (a set with experts: route and experts_step_table at its experts / top-k / widths), 5 (the
+// sigmoid gate), 7 (against fp64) - and 10: drafter_mtp_fuse_norm / drafter_mtp_fuse at M 1 and 4 against q4ref::mtp_norm / mtp_fuse.
 //
 // Opt-in modes (each runs alone):
-//   --bench-attn       the sparse kernel (q4_qsa_attn + q4_qsa_reduce over the identity
-//                      list) against attn_v2 (attn_decode_v2 + attn_reduce_v2) at depths 512 / 1024 / 2048 -
+//   --bench-attn       the sparse kernel (sparse_attention_step + sparse_attention_step_reduce over the identity
+//                      list) against attention_step_walk (attention_step_walk + attention_step_walk_reduce) at depths 512 / 1024 / 2048 -
 //                      lists of 100 launch pairs, 3 warm-up replays each, then 3 rounds of 20 replays with A and B
 //                      interleaved replay by replay; the median round, printed in us per launch pair
 //   --bench-qsa-i4 [deep]  the indexer's timing: score + select, bf16 / _I4H, decode at 4k / 32k / 128k positions and
 //                      the prefill form at 32k / 128k (bench_qsa_i4); deep: both at 16k / 32k / 128k / 512k / 1M, the key slots
 //                      sized to the depth, and the int4h score and select timed apart
 //   --bench-hc8        timing at M = 1..4 (those built), each pair A / B: the down||inject
-//                      GEMV (gemv_bf16 vs the lists' q4_hc_down_i8, that vs its _A); then the int8 pair, the down and
+//                      GEMV (linear_step_bf16 vs the lists' residual_hyper_down_i8, that vs its _A); then the int8 pair, the down and
 //                      the up-mix _I after it (a list entry = both launches): the lists' (raw sums, _Q8_B a work-group
 //                      a row) vs the activation form's (_A, at M >= 2 the up-mix _R<M>C16_Q8_B_A) - lists of 96
 //                      launches
@@ -93,7 +93,7 @@
 //                      bind it (--shapes, default q4m) against the _T0 build: bitwise and timed (bench_hc_norm_tree)
 //   --long-pos         q4m's indexer scores and selection past 64k positions at max_len 131072, every form the engine
 //                      binds (the one-row step, the 4-, 8- and 16-row verify lists, prompt chunks of 37 and 64 rows on the
-//                      deep select, 128 rows on q4_qsa_select): bitwise against the host twins (qsa_long_pos_tests)
+//                      deep select, 128 rows on sparse_attention_select): bitwise against the host twins (qsa_long_pos_tests)
 //   --bench-qsa-tgt    q4m's one-row sparse attention at 64 / 128 slices against the lists' 32 (bench_qsa_tgt)
 //   --bench-qsa-dpas [flash-next]  the sparse attention with its dots on the bf16 DPAS (the opt-in _DP builds, lossy) at
 //                      1, 2, 4, 8, 16 rows, bf16 and int8 KV (--shapes, default q4m) against the fp32 form: the
@@ -115,7 +115,7 @@
 //                      DIR/<variant>.bin, every entry's h and y bitwise, gate||up and down timed in pairs (bench_moe_rows)
 //   --ple-rate [GB]    16 + 16 host-USM ranges per rule (head sizes the real primes
 //                      q4_ple_primes(20000000, 16, 0) scaled so int8 rows + bf16 scales total GB; default 16, 51.8
-//                      the real table), refused by host-fit rule (exit 77); q4_ple_gather_M1_BF16 alone in
+//                      the real table), refused by host-fit rule (exit 77); embedding_ngram_step_gather_M1_BF16 alone in
 //                      a replayed regular list at M = 1, 10^4 replays with a random token written into Control's
 //                      cur_token (and pos advanced) between replays, the readback of ids and e checked after
 //                      every replay; device 0, then device 1 (l0::Context(c0, 1), the same host ranges), then both
@@ -143,9 +143,18 @@
 
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/attention/kernels.h"
+#include "kernels/delta/kernels.h"
+#include "kernels/drafter/kernels.h"
+#include "kernels/embedding/kernels.h"
+#include "kernels/experts/kernels.h"
 #include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
+#include "kernels/lists.h"
+#include "kernels/residual/kernels.h"
+#include "kernels/shapes.h"
+#include "kernels/sparse_attention/kernels.h"
 #include "kernels/qwen4exp_fixture.h"
-#include "kernels/qwen4exp_kernels.h"
 #include "kernels/qwen4exp_ref.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -154,30 +163,32 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "loader/lm_head_int8.h"
-#include "loader/qwen4exp_ple.h"
-#include "loader/qwen4exp_ple_hash.h"
-#include "loader/qwen4exp_repack.h"
-#include "model/qwen4exp.h"
-#include "runtime/control.h"
+#include "mqb/loader/forms/int8_rows.h"
+#include "model/flash_next/ngram/table.h"
+#include "mqb/experts/host_room.h"
+#include "model/flash_next/ngram/hash.h"
+#include "model/qwen4/tensors.h"
+#include "model/qwen4/qwen4exp.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 
-namespace qk = kernels::qwen4exp;
 namespace qr = q4ref;
 namespace fx = qwen4exp_fixture;
 using qr::f32;
 using qr::rf;
 using qr::rne;
 
-static_assert(qk::route::kWords == qr::kWords && qk::route::kIds == qr::kIds && qk::route::kWeights == qr::kWeights &&
-                  qk::route::kSharedGate == qr::kSharedGate && qk::route::kP10 == qr::kP10 && qk::route::kP11 == qr::kP11,
-              "the route row: q4_moe.cl R_*, kernels::qwen4exp::route and q4ref disagree");
-static_assert(qk::kListMax == qr::kListMax && qk::kTailSlots == qr::kTailSlots && qk::kTopBlocks == qr::kTopBlocks &&
-                  qk::kSlots == qr::kSlots && qk::kPleRing == qr::kPleRing,
+static_assert(kernels::experts::route::kWords == qr::kWords && kernels::experts::route::kIds == qr::kIds && kernels::experts::route::kWeights == qr::kWeights &&
+                  kernels::experts::route::kSharedGate == qr::kSharedGate && kernels::experts::route::kP10 == qr::kP10 && kernels::experts::route::kP11 == qr::kP11,
+              "the route row: experts/step_table.cl R_*, kernels::qwen4exp::route and q4ref disagree");
+static_assert(kernels::sparse_attention::kListMax == qr::kListMax && kernels::sparse_attention::kTailSlots ==
+    qr::kTailSlots && kernels::sparse_attention::kTopBlocks == qr::kTopBlocks &&
+                  kernels::experts::kSlots == qr::kSlots && kernels::embedding::kPleRing == qr::kPleRing,
               "kernels::qwen4exp and q4ref disagree on a device constant");
 
-constexpr uint32_t D = qk::kHidden, HCN = qk::kHcN, HD = qk::kHd, QH = qk::kQHeads, KVH = qk::kKvHeads;
+constexpr uint32_t D = kernels::kFlashNext.hidden, HCN = kernels::kFlashNext.hc_n(), HD = kernels::kFlashNext.head_dim,
+    QH = kernels::kFlashNext.q_heads, KVH = kernels::kFlashNext.kv_heads;
 constexpr uint32_t QN = QH * HD, KVN = KVH * HD;
 
 std::vector<uint16_t> random_bf16(size_t n, float lo, float hi, uint32_t seed) {
@@ -310,7 +321,7 @@ struct A {
 l0::Kernel bind(l0::Module& m, const char* name, uint32_t wg, std::initializer_list<A> args) {
   l0::Kernel k = m.kernel(name);
   k.group_size(wg);
-  if (std::strncmp(name, "q4_ple_", 7) == 0) k.indirect_host();   // the PLE ranges are host memory reached through a pointer table
+  if (std::string_view(name).starts_with("embedding_ngram_step_")) k.indirect_host();   // the PLE ranges are host memory reached through a pointer table
   uint32_t i = 0;
   for (const A& a : args) {
     if (a.ptr) k.arg_ptr(i, a.p);
@@ -324,11 +335,11 @@ void launch(Dev& d, l0::Module& m, const char* name, uint32_t wg, std::array<uin
   d.run(k, grid[0], grid[1], grid[2]);
 }
 
-// The shared Control block (runtime::Control: pos word 0, n_active 1, cur_token 2.. - the CTRL_* defines).
+// The shared Control block (mqb::blocks::Control: pos word 0, n_active 1, cur_token 2.. - the CTRL_* defines).
 struct Ctl {
   l0::Mem m;
-  runtime::Control* c;
-  explicit Ctl(l0::Context& ctx) : m(ctx, l0::MemKind::Shared, sizeof(runtime::Control)), c(m.as<runtime::Control>()) {
+  mqb::blocks::Control* c;
+  explicit Ctl(l0::Context& ctx) : m(ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)), c(m.as<mqb::blocks::Control>()) {
     std::memset(c, 0, sizeof(*c));
     c->n_active = 1;
   }
@@ -339,7 +350,7 @@ struct Ctl {
 };
 
 // The host twins' widths at a shape set (q4ref::Shape's defaults are Flash-Next's).
-qr::Shape ref_shape(const qk::Q4Shapes& sh) {
+qr::Shape ref_shape(const kernels::ShapeSet& sh) {
   qr::Shape z;
   z.hidden = sh.hidden;
   z.low = sh.hc_low;
@@ -358,7 +369,7 @@ constexpr uint32_t kDenseDnS = 4;
 // ---- 1. hyper-connections ------------------------------------------------------------------------------------------
 // (another shape set: its combines - the MLP's _Y or a dense set's down slices _S4 - and the bf16 up-mix at its hidden
 // width and low rank)
-void hc_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
+void hc_tests(Dev& d, const kernels::ShapeSet& sh = kernels::kFlashNext) {
   const uint32_t D = sh.hidden, HCN = sh.hc_n(), LOW = sh.hc_low;
   const qr::Shape z = ref_shape(sh);
   Ctl ctl(d.ctx);
@@ -366,33 +377,33 @@ void hc_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
   const std::vector<uint16_t> H0 = random_bf16(HCN, -2.f, 2.f, 1);
   const std::vector<float> w = bf16_vals(HCN, 0.5f, 1.5f, 2);
   const std::vector<float> inj = {rf(0.75f), rf(1.25f), rf(0.5f), rf(1.875f)};
-  const std::vector<float> slices = random_f32(size_t(qk::kHcSlicesInt4) * D, -0.5f, 0.5f, 3);
+  const std::vector<float> slices = random_f32(size_t(kernels::residual::kHcSlicesInt4) * D, -0.5f, 0.5f, 3);
   const std::vector<uint16_t> ybf = random_bf16(D, -1.f, 1.f, 4), emb = random_bf16(D, -0.1f, 0.1f, 5);
   l0::Mem ib = d.upload(inj), wb = d.upload(w), sl = d.upload(slices), yb = d.upload(ybf), eb = d.upload(emb);
   struct V {
-    qk::HcSrc src;
+    kernels::residual::HcSrc src;
     uint32_t S;
     bool norm;
   };
   const std::vector<V> forms =
-      sh.experts ? std::vector<V>{V{qk::HcSrc::Embed, 0, true}, V{qk::HcSrc::Slices, qk::kHcSlicesInt4, true},
-                                  V{qk::HcSrc::Slices, qk::kHcSlicesBf16, true}, V{qk::HcSrc::Y, 0, true},
-                                  V{qk::HcSrc::None, 0, true}, V{qk::HcSrc::Y, 0, false}}
-                 : std::vector<V>{V{qk::HcSrc::Embed, 0, true}, V{qk::HcSrc::Slices, qk::kHcSlicesInt4, true},
-                                  V{qk::HcSrc::Slices, qk::kHcSlicesBf16, true}, V{qk::HcSrc::None, 0, true},
-                                  V{qk::HcSrc::Slices, kDenseDnS, true}, V{qk::HcSrc::Slices, kDenseDnS, false}};
+      sh.experts ? std::vector<V>{V{kernels::residual::HcSrc::Embed, 0, true}, V{kernels::residual::HcSrc::Slices, kernels::residual::kHcSlicesInt4, true},
+                                  V{kernels::residual::HcSrc::Slices, kernels::residual::kHcSlicesBf16, true}, V{kernels::residual::HcSrc::Y, 0, true},
+                                  V{kernels::residual::HcSrc::None, 0, true}, V{kernels::residual::HcSrc::Y, 0, false}}
+                 : std::vector<V>{V{kernels::residual::HcSrc::Embed, 0, true}, V{kernels::residual::HcSrc::Slices, kernels::residual::kHcSlicesInt4, true},
+                                  V{kernels::residual::HcSrc::Slices, kernels::residual::kHcSlicesBf16, true}, V{kernels::residual::HcSrc::None, 0, true},
+                                  V{kernels::residual::HcSrc::Slices, kDenseDnS, true}, V{kernels::residual::HcSrc::Slices, kDenseDnS, false}};
   for (const V& v : forms) {
-    const std::string name = qk::hc_combine_norm_variant(1, v.src, v.S, v.norm, sh);
+    const std::string name = kernels::residual::hc_combine_norm_variant(1, v.src, v.S, v.norm, sh);
     l0::Module m(d.ctx, kernels::path(name));
     l0::Mem hb = d.upload(H0), xb = d.zeros(size_t(HCN) * 2);
-    const l0::Mem& src = v.src == qk::HcSrc::Embed ? eb : v.src == qk::HcSrc::Slices ? sl : yb;
-    launch(d, m, "q4_hc_combine_norm", qk::kHcWg, {qk::kHc, 1, 1}, {ctl.m, hb, src, ib, wb, xb});
+    const l0::Mem& src = v.src == kernels::residual::HcSrc::Embed ? eb : v.src == kernels::residual::HcSrc::Slices ? sl : yb;
+    launch(d, m, "residual_hyper_combine_norm", kernels::residual::kHcWg, {kernels::kFlashNext.hc, 1, 1}, {ctl.m, hb, src, ib, wb, xb});
     std::vector<uint16_t> y(D), Hh = H0, xh(HCN, 0);
-    if (v.src == qk::HcSrc::Embed) y = emb;
-    else if (v.src == qk::HcSrc::Y) y = ybf;
-    else if (v.src == qk::HcSrc::Slices)
+    if (v.src == kernels::residual::HcSrc::Embed) y = emb;
+    else if (v.src == kernels::residual::HcSrc::Y) y = ybf;
+    else if (v.src == kernels::residual::HcSrc::Slices)
       for (uint32_t k = 0; k < D; ++k) y[k] = qr::y_of_slices(slices.data(), v.S, 1, 0, D, k);
-    const qr::HcSrc hs = v.src == qk::HcSrc::Embed ? qr::HcSrc::Embed : v.src == qk::HcSrc::None ? qr::HcSrc::None : qr::HcSrc::Y;
+    const qr::HcSrc hs = v.src == kernels::residual::HcSrc::Embed ? qr::HcSrc::Embed : v.src == kernels::residual::HcSrc::None ? qr::HcSrc::None : qr::HcSrc::Y;
     qr::hc_combine_norm(Hh.data(), hs, y.data(), inj.data(), w.data(), v.norm ? xh.data() : nullptr, z);
     Diff dh, dx;
     dh.all(d.read<uint16_t>(hb, HCN), Hh);
@@ -401,14 +412,14 @@ void hc_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     report(name + (v.norm ? " xn" : " xn untouched"), dx);
   }
   for (bool inject : {true, false}) {
-    const uint32_t rows = inject ? qk::hc_down_rows(sh) : LOW;
-    const std::string name = qk::hc_up_mix_variant(1, inject, false, sh);
+    const uint32_t rows = inject ? kernels::residual::hc_down_rows(sh) : LOW;
+    const std::string name = kernels::residual::hc_up_mix_variant(1, inject, false, sh);
     l0::Module m(d.ctx, kernels::path(name));
     const std::vector<float> down = random_f32(rows, -6.f, 6.f, 10 + inject);
     const std::vector<uint16_t> up = random_bf16(size_t(LOW) * HCN, -0.15f, 0.15f, 12);
     const std::vector<uint16_t> xn = random_bf16(HCN, -2.f, 2.f, 13);
     l0::Mem db = d.upload(down), ub = d.upload(up), xnb = d.upload(xn), xb = d.zeros(size_t(D) * 2), ijb = d.zeros(16);
-    launch(d, m, "q4_hc_up_mix", qk::kUpMixWg, {D / 16, 1, 1}, {ctl.m, db, ub, xnb, xb, ijb});
+    launch(d, m, "residual_hyper_up_mix", kernels::residual::kUpMixWg, {D / 16, 1, 1}, {ctl.m, db, ub, xnb, xb, ijb});
     std::vector<uint16_t> xh(D);
     std::vector<float> ih(4, 0.0f);
     qr::hc_up_mix(down.data(), inject, up.data(), xn.data(), xh.data(), ih.data(), z);
@@ -450,10 +461,10 @@ struct I8Lin {
 // rows: bf16 [N][K] row-major (the checkpoint's [out][in]).
 I8Lin quantise(const std::vector<uint16_t>& rows, uint32_t K, uint32_t N) {
   I8Lin l{std::vector<int8_t>(size_t(K) * N), std::vector<uint16_t>(size_t(K / 32) * N)};
-  loader::quantise_int8_g32_tiled(rows.data(), K, N, l.q.data(), l.sc.data());
+  mqb::loader::quantise_int8_g32_tiled(rows.data(), K, N, l.q.data(), l.sc.data());
   return l;
 }
-// The bf16 tiles of the same rows (gemv_bf16's layout) for the bf16 mixer.
+// The bf16 tiles of the same rows (linear_step_bf16's layout) for the bf16 mixer.
 std::vector<uint16_t> bf16_tiles(const std::vector<uint16_t>& rows, uint32_t K, uint32_t N) {
   std::vector<uint16_t> t(rows.size());
   const std::mdspan r(rows.data(), N, K);
@@ -491,10 +502,10 @@ void report_err(const std::string& what, Err& e, double min_cos) {
 }
 
 // (another shape set: (b) - (e) at its hidden width and low rank, each against the host twins; the bf16 mixer
-// comparisons are Flash-Next's alone, their gemv_bf16 at K 10240)
-void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
-  const bool fn = &sh == &qk::kFlashNext;
-  const uint32_t D = sh.hidden, HCN = sh.hc_n(), LOW = sh.hc_low, DR = qk::hc_down_rows(sh);
+// comparisons are Flash-Next's alone, their linear_step_bf16 at K 10240)
+void hc8_tests(Dev& d, const kernels::ShapeSet& sh = kernels::kFlashNext) {
+  const bool fn = &sh == &kernels::kFlashNext;
+  const uint32_t D = sh.hidden, HCN = sh.hc_n(), LOW = sh.hc_low, DR = kernels::residual::hc_down_rows(sh);
   const qr::Shape z = ref_shape(sh);
   // (a) the host conversion: random rows with an all-zero group, a group of tiny values (a subnormal scale) and a
   // small group with zeros in it
@@ -536,7 +547,7 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
   // (b) the down GEMV, both shapes, the lists' raw sums and the _A (the up-mix's activations) where built: each row at
   // 2..4 rows bitwise the one-row launch's (the DPAS sums a row alike whatever rows share the launch), the one-row
   // launch against its host twin (the scalar chain's order: close, not bitwise - the matrix engine sums a k-group's 32
-  // terms in its own order), and against gemv_bf16 (activated alike for _A)
+  // terms in its own order), and against linear_step_bf16 (activated alike for _A)
   for (bool inject : {true, false}) {
     const uint32_t N = inject ? DR : LOW;
     std::vector<uint16_t> rows = random_bf16(size_t(N) * HCN, -0.05f, 0.05f, 820 + inject);
@@ -547,17 +558,17 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     for (bool act : {false, true}) {
       std::vector<float> one;   // the one-row launch's rows, each launched alone
       for (uint32_t M = 1; M <= 4; ++M) {
-        const std::string name = qk::hc_down_i8_variant(M, inject, act, sh);
+        const std::string name = kernels::residual::hc_down_i8_variant(M, inject, act, sh);
         if (!built(name)) continue;
         l0::Module m(d.ctx, kernels::path(name));
         l0::Mem ob = d.zeros(size_t(M) * N * 4);
-        launch(d, m, "q4_hc_down_i8", qk::hc_down_i8_wg(), {N / 16, 1, 1}, {wb, xnb, ob});
+        launch(d, m, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {N / 16, 1, 1}, {wb, xnb, ob});
         const std::vector<float> got = d.read<float>(ob, size_t(M) * N);
         if (M == 1) {
           for (uint32_t r = 0; r < 4; ++r) {
             l0::Mem xr = d.upload(std::vector<uint16_t>(xn.begin() + size_t(r) * HCN, xn.begin() + size_t(r + 1) * HCN)),
                     o1 = d.zeros(size_t(N) * 4);
-            launch(d, m, "q4_hc_down_i8", qk::hc_down_i8_wg(), {N / 16, 1, 1}, {wb, xr, o1});
+            launch(d, m, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {N / 16, 1, 1}, {wb, xr, o1});
             const std::vector<float> g = d.read<float>(o1, N);
             one.insert(one.end(), g.begin(), g.end());
           }
@@ -565,7 +576,7 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
           const std::mdspan ones(one.data(), 4, N);
           for (uint32_t r = 0; r < 4; ++r) {
             std::vector<float> want(N);
-            qr::hc_down_i8(l.q.data(), l.sc.data(), N, qk::kHcDownI8Ks, xn.data() + size_t(r) * HCN, want.data(), z);
+            qr::hc_down_i8(l.q.data(), l.sc.data(), N, kernels::residual::kHcDownI8Ks, xn.data() + size_t(r) * HCN, want.data(), z);
             if (act) qr::hc_down_act(want.data(), N, z);
             for (uint32_t n = 0; n < N; ++n) e.add(ones[r, n], want[n]);
           }
@@ -576,10 +587,10 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
           report(name + " rows bitwise the one-row launch's", df);
         }
         if (M != 1 || !fn) continue;
-        const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(N);
-        l0::Module mb(d.ctx, kernels::path(kernels::gemv_bf16_variant(1, HCN, N, t)));
+        const kernels::linear::GemvBf16Tiling t = kernels::linear::gemv_bf16_tiling(N);
+        l0::Module mb(d.ctx, kernels::path(kernels::linear::gemv_bf16_variant(1, HCN, N, t)));
         l0::Mem bb = d.zeros(size_t(N) * 4);
-        launch(d, mb, "gemv_bf16", t.cols * t.ksplit, {N / t.cols, 1, 1}, {tb, xnb, bb});
+        launch(d, mb, "linear_step_bf16", t.cols * t.ksplit, {N / t.cols, 1, 1}, {tb, xnb, bb});
         std::vector<float> ref = d.read<float>(bb, N);
         if (act) qr::hc_down_act(ref.data(), N);
         Err e;
@@ -597,10 +608,10 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     const std::vector<float> down = random_f32(N, -6.f, 6.f, 840 + inject);
     l0::Mem db = d.upload(down);
     {
-      const std::string name = qk::hc_up_mix_variant(1, inject, true, sh);
+      const std::string name = kernels::residual::hc_up_mix_variant(1, inject, true, sh);
       l0::Module m(d.ctx, kernels::path(name));
       l0::Mem xb = d.zeros(size_t(D) * 2), ijb = d.zeros(16);
-      launch(d, m, "q4_hc_up_mix", qk::up_mix_wg(1, sh), {D / 16, 1, 1}, {ctl.m, db, ub8, xnb, xb, ijb});
+      launch(d, m, "residual_hyper_up_mix", kernels::residual::up_mix_wg(1, sh), {D / 16, 1, 1}, {ctl.m, db, ub8, xnb, xb, ijb});
       std::vector<uint16_t> xh(D);
       std::vector<float> ih(4, 0.0f);
       qr::hc_up_mix_q8(down.data(), inject, lu.q.data(), lu.sc.data(), xn.data(), xh.data(), ih.data(), z);
@@ -618,15 +629,15 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     l0::Mem d8 = d.zeros(size_t(N) * 4), d16 = d.zeros(size_t(N) * 4);
     l0::Mem x8 = d.zeros(size_t(D) * 2), x16 = d.zeros(size_t(D) * 2), i8 = d.zeros(16), i16 = d.zeros(16);
     {
-      l0::Module m(d.ctx, kernels::path(qk::hc_down_i8_variant(1, inject)));
-      launch(d, m, "q4_hc_down_i8", qk::hc_down_i8_wg(), {N / 16, 1, 1}, {dw8, xnb, d8});
-      const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(N);
-      l0::Module mb(d.ctx, kernels::path(kernels::gemv_bf16_variant(1, HCN, N, t)));
-      launch(d, mb, "gemv_bf16", t.cols * t.ksplit, {N / t.cols, 1, 1}, {dw, xnb, d16});
-      l0::Module u8(d.ctx, kernels::path(qk::hc_up_mix_variant(1, inject, true)));
-      launch(d, u8, "q4_hc_up_mix", qk::up_mix_wg(1), {D / 16, 1, 1}, {ctl.m, d8, ub8, xnb, x8, i8});
-      l0::Module u16(d.ctx, kernels::path(qk::hc_up_mix_variant(1, inject, false)));
-      launch(d, u16, "q4_hc_up_mix", qk::kUpMixWg, {D / 16, 1, 1}, {ctl.m, d16, ub, xnb, x16, i16});
+      l0::Module m(d.ctx, kernels::path(kernels::residual::hc_down_i8_variant(1, inject)));
+      launch(d, m, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {N / 16, 1, 1}, {dw8, xnb, d8});
+      const kernels::linear::GemvBf16Tiling t = kernels::linear::gemv_bf16_tiling(N);
+      l0::Module mb(d.ctx, kernels::path(kernels::linear::gemv_bf16_variant(1, HCN, N, t)));
+      launch(d, mb, "linear_step_bf16", t.cols * t.ksplit, {N / t.cols, 1, 1}, {dw, xnb, d16});
+      l0::Module u8(d.ctx, kernels::path(kernels::residual::hc_up_mix_variant(1, inject, true)));
+      launch(d, u8, "residual_hyper_up_mix", kernels::residual::up_mix_wg(1), {D / 16, 1, 1}, {ctl.m, d8, ub8, xnb, x8, i8});
+      l0::Module u16(d.ctx, kernels::path(kernels::residual::hc_up_mix_variant(1, inject, false)));
+      launch(d, u16, "residual_hyper_up_mix", kernels::residual::kUpMixWg, {D / 16, 1, 1}, {ctl.m, d16, ub, xnb, x16, i16});
     }
     const std::vector<uint16_t> g8 = d.read<uint16_t>(x8, D), g16 = d.read<uint16_t>(x16, D);
     Err ex;
@@ -642,8 +653,8 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
   // (d) the prefill's forms: _R4C64_Q8 over 37 rows (down at the GEMM's pitch, the set's pf_hc_down_ld: 512, 768 at
   // q4d) and the int8 slab, as wide as that pitch
   {
-    const uint32_t C = 37, LD = qk::pf_hc_down_ld(sh);
-    const std::string name = qk::pf_hc_up_mix_variant(qk::kPfC, true, sh);
+    const uint32_t C = 37, LD = kernels::residual::pf_hc_down_ld(sh);
+    const std::string name = kernels::residual::pf_hc_up_mix_variant(kernels::kPfC, true, sh);
     if (built(name)) {
       const std::vector<uint16_t> up_rows = random_bf16(size_t(HCN) * LOW, -0.15f, 0.15f, 860);
       const I8Lin lu = quantise(up_rows, LOW, HCN);
@@ -654,8 +665,8 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       l0::Mem ub8 = d.upload(lu.blob()), db = d.upload(down), xrb = d.upload(xr);
       l0::Mem xb = d.zeros(size_t(C) * D * 2), ijb = d.zeros(size_t(C) * 16);
       l0::Module m(d.ctx, kernels::path(name));
-      launch(d, m, "q4_hc_up_mix", qk::kHc * qk::kPfHcUpCols,
-             {D / qk::kPfHcUpCols, (C + qk::kPfHcUpRows - 1) / qk::kPfHcUpRows, 1}, {cc.m, db, ub8, xrb, xb, ijb});
+      launch(d, m, "residual_hyper_up_mix", kernels::kFlashNext.hc * kernels::residual::kPfHcUpCols,
+             {D / kernels::residual::kPfHcUpCols, (C + kernels::residual::kPfHcUpRows - 1) / kernels::residual::kPfHcUpRows, 1}, {cc.m, db, ub8, xrb, xb, ijb});
       const std::vector<uint16_t> gx = d.read<uint16_t>(xb, size_t(C) * D);
       const std::vector<float> gi = d.read<float>(ijb, size_t(C) * 4);
       Diff dx, di;
@@ -670,14 +681,14 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       report(name + " x (37 rows)", dx);
       report(name + " inj", di);
     }
-    const std::string sname = qk::pf_hc_slab_variant(sh);
+    const std::string sname = kernels::residual::pf_hc_slab_variant(sh);
     if (built(sname)) {
-      const uint32_t N = DR, NS = qk::pf_hc_down_ld(sh);
+      const uint32_t N = DR, NS = kernels::residual::pf_hc_down_ld(sh);
       const std::vector<uint16_t> rows = random_bf16(size_t(N) * HCN, -0.05f, 0.05f, 870);
       const I8Lin l = quantise(rows, HCN, N);
       l0::Mem wb = d.upload(l.blob()), ob = d.filled(size_t(HCN) * NS * 2, 0xFFFFFFFFu);
       l0::Module m(d.ctx, kernels::path(sname));
-      launch(d, m, "q4_hc_slab_i8", 16, {NS / 16, HCN / 8, 1}, {wb, ob, 0u, NS});
+      launch(d, m, "residual_hyper_slab_i8", 16, {NS / 16, HCN / 8, 1}, {wb, ob, 0u, NS});
       std::vector<uint16_t> want(size_t(HCN) * NS, 0);
       const std::mdspan wv(want.data(), HCN, NS);
       const std::mdspan sc(l.sc.data(), HCN / 32, N);
@@ -689,7 +700,7 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       report(sname + " (n0 0, ns " + std::to_string(NS) + ": " + std::to_string(NS - N) + " zero columns)", ds);
     }
   }
-  // (e) the decode up-mix the lists bind (qk::hc_up_mix_variant: a work-group a row, grid (160, M)) at
+  // (e) the decode up-mix the lists bind (kernels::residual::hc_up_mix_variant: a work-group a row, grid (160, M)) at
   // M = 1..4, bf16 and int8, both shapes: each active row bitwise its host twin; with n_active = M - 1 the last row's
   // x and inject weights left untouched
   {
@@ -700,7 +711,7 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     for (uint32_t M = 1; M <= 4; ++M)
       for (bool inject : {true, false})
         for (bool hc8 : {false, true}) {
-          const std::string name = qk::hc_up_mix_variant(M, inject, hc8, sh);
+          const std::string name = kernels::residual::hc_up_mix_variant(M, inject, hc8, sh);
           if (!built(name)) continue;
           const uint32_t N = inject ? DR : LOW;
           const std::vector<float> down = random_f32(size_t(M) * N, -6.f, 6.f, 881 + M);
@@ -709,7 +720,7 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
             Ctl cm(d.ctx);
             cm.at(7, na);
             l0::Mem db = d.upload(down), xb = d.zeros(size_t(M) * D * 2), ijb = d.zeros(size_t(M) * 16);
-            launch(d, m, "q4_hc_up_mix", hc8 ? qk::up_mix_wg(M, sh) : qk::kUpMixWg, {D / 16, M, 1},
+            launch(d, m, "residual_hyper_up_mix", hc8 ? kernels::residual::up_mix_wg(M, sh) : kernels::residual::kUpMixWg, {D / 16, M, 1},
                    {cm.m, db, hc8 ? ub8 : ub, xnb, xb, ijb});
             const std::vector<uint16_t> gx = d.read<uint16_t>(xb, size_t(M) * D);
             const std::vector<float> gi = d.read<float>(ijb, size_t(M) * 4);
@@ -735,17 +746,17 @@ void hc8_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
 }
 
 // ---- 2. PLE --------------------------------------------------------------------------------------------------------
-// The pages q4_ple_check reads in a range of `bytes` (the loader's rule: a page whose first u64 fits).
-uint32_t pages_of(size_t bytes) { return bytes < 8 ? 0u : uint32_t((bytes - 8) / loader::kQ4PlePage + 1); }
+// The pages embedding_ngram_step_check reads in a range of `bytes` (the loader's rule: a page whose first u64 fits).
+uint32_t pages_of(size_t bytes) { return bytes < 8 ? 0u : uint32_t((bytes - 8) / model::qwen4::kQ4PlePage + 1); }
 
 // (another shape set: its hidden width and head dim - q4m's 16 x 128 at 2048)
-void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
+void ple_tests(Dev& d, const kernels::ShapeSet& sh = kernels::kFlashNext) {
   const uint32_t D = sh.hidden, HCN = sh.hc_n(), DIM = sh.ple_dim, KVN = sh.ple_kv_n();
   const qr::Shape z = ref_shape(sh);
   const model::Qwen4ExpDesc& md = model::qwen4exp();
-  const std::array<uint64_t, 3> mult = loader::q4_ple_multipliers(md.vocab, md.ngram, 0, md.ple_seed);
-  const std::vector<uint64_t> sizes = loader::q4_ple_primes(100000, 16, 0), offs = loader::q4_ple_offsets(sizes);
-  std::vector<uint64_t> kc(qk::kPleConsts);
+  const std::array<uint64_t, 3> mult = model::qwen4::q4_ple_multipliers(md.vocab, md.ngram, 0, md.ple_seed);
+  const std::vector<uint64_t> sizes = model::qwen4::q4_ple_primes(100000, 16, 0), offs = model::qwen4::q4_ple_offsets(sizes);
+  std::vector<uint64_t> kc(kernels::embedding::kPleConsts);
   for (uint32_t i = 0; i < 3; ++i) kc[i] = mult[i];
   for (uint32_t h = 0; h < 16; ++h) {
     kc[3 + h] = sizes[h];
@@ -755,14 +766,14 @@ void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
   std::vector<uint32_t> seq(21);
   {
     std::mt19937 rng(51);
-    for (uint32_t& t : seq) t = rng() % qk::kVocab;
+    for (uint32_t& t : seq) t = rng() % kernels::kFlashNext.vocab;
     seq[0] = seq[13] = 248319;
-    seq[4] = seq[9] = seq[10] = qk::kPleEos;
+    seq[4] = seq[9] = seq[10] = kernels::embedding::kPleEos;
   }
   // the q ranges (shared by both scale forms), random int8 rows
   std::vector<std::unique_ptr<l0::Mem>> q(16);
   for (uint32_t h = 0; h < 16; ++h) {
-    q[h] = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Host, size_t(sizes[h]) * DIM, loader::kQ4PlePage);
+    q[h] = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Host, size_t(sizes[h]) * DIM, model::qwen4::kQ4PlePage);
     std::mt19937 rng(60 + h);
     int8_t* p = q[h]->as<int8_t>();
     for (size_t i = 0; i < q[h]->size(); ++i) p[i] = int8_t(int(rng() % 255) - 127);
@@ -771,7 +782,7 @@ void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     const size_t sb = bf16_scale ? 2 : 4;
     std::vector<std::unique_ptr<l0::Mem>> s(16);
     for (uint32_t h = 0; h < 16; ++h) {
-      s[h] = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Host, size_t(sizes[h]) * sb, loader::kQ4PlePage);
+      s[h] = std::make_unique<l0::Mem>(d.ctx, l0::MemKind::Host, size_t(sizes[h]) * sb, model::qwen4::kQ4PlePage);
       const std::vector<float> sc = random_f32(sizes[h], 0.001f, 0.05f, 70 + h);
       for (uint64_t r = 0; r < sizes[h]; ++r) {
         if (bf16_scale) s[h]->as<uint16_t>()[r] = rne(sc[r]);
@@ -785,7 +796,7 @@ void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     std::vector<uint64_t> ptrs(32);
     for (uint32_t r = 0; r < 32; ++r) ptrs[r] = reinterpret_cast<uint64_t>(range(r).ptr());
     l0::Mem pb = d.upload(ptrs);
-    const std::string name = qk::ple_gather_variant(1, bf16_scale, false, sh);
+    const std::string name = kernels::embedding::ple_gather_variant(1, bf16_scale, false, sh);
     l0::Module m(d.ctx, kernels::path(name));
     // the gather: positions 0..20, one launch each
     {
@@ -795,9 +806,10 @@ void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       for (uint32_t pos = 0; pos <= 20; ++pos) {
         ctl.at(pos);
         ctl.c->cur_token[0] = seq[pos];
-        launch(d, m, "q4_ple_gather", DIM, {qk::kPleHeads, 1, 1}, {ctl.m, ring, pb, kcb, e, ids});
-        const loader::Q4PleHistory hh = qr::ple_history(pos, [&](uint32_t t) { return seq[t]; });
-        const std::array<uint64_t, 16> want = loader::q4_ple_ids(hh.t0, hh.t1, hh.t2, mult, sizes, offs);
+        launch(d, m, "embedding_ngram_step_gather", DIM, {kernels::kFlashNext.ple_heads, 1, 1}, {ctl.m, ring, pb, kcb,
+            e, ids});
+        const model::qwen4::Q4PleHistory hh = qr::ple_history(pos, [&](uint32_t t) { return seq[t]; });
+        const std::array<uint64_t, 16> want = model::qwen4::q4_ple_ids(hh.t0, hh.t1, hh.t2, mult, sizes, offs);
         const std::vector<uint64_t> got = d.read<uint64_t>(ids, 16);
         const std::vector<uint16_t> eg = d.read<uint16_t>(e, D);
         std::vector<uint16_t> ew(D);
@@ -817,7 +829,8 @@ void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     // layout), the scales through the same table - e, ids_out and the ring bitwise the table form's, M = 1 and 4
     for (uint32_t M : {1u, 4u}) {
       if (!bf16_scale) break;   // the staged binaries are bf16-scale only (the shipped table's)
-      const std::string tn = qk::ple_gather_variant(M, true, false, sh), sn = qk::ple_gather_variant(M, true, true, sh);
+      const std::string tn = kernels::embedding::ple_gather_variant(M, true, false, sh), sn =
+          kernels::embedding::ple_gather_variant(M, true, true, sh);
       l0::Module tm(d.ctx, kernels::path(tn)), sm(d.ctx, kernels::path(sn));
       Ctl ct(d.ctx), cs(d.ctx);
       l0::Mem rt = d.filled(16 * 4, 0xDEADBEEFu), rs = d.filled(16 * 4, 0xDEADBEEFu);
@@ -830,14 +843,16 @@ void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
         cs.at(pos, M);
         for (uint32_t m = 0; m < M; ++m) ct.c->cur_token[m] = cs.c->cur_token[m] = seq[pos + m];
         for (uint32_t m = 0; m < M; ++m) {   // the host's ids of row m (the kernel's history rule) and its rows
-          const loader::Q4PleHistory hh = qr::ple_history(pos + m, [&](uint32_t t) { return seq[t]; });
-          const std::array<uint64_t, 16> id = loader::q4_ple_ids(hh.t0, hh.t1, hh.t2, mult, sizes, offs);
+          const model::qwen4::Q4PleHistory hh = qr::ple_history(pos + m, [&](uint32_t t) { return seq[t]; });
+          const std::array<uint64_t, 16> id = model::qwen4::q4_ple_ids(hh.t0, hh.t1, hh.t2, mult, sizes, offs);
           for (uint32_t h = 0; h < 16; ++h)
             std::memcpy(staged.as<int8_t>() + (size_t(m) * 16 + h) * DIM, q[h]->as<int8_t>() + (id[h] - offs[h]) * DIM,
                         DIM);
         }
-        launch(d, tm, "q4_ple_gather", DIM, {qk::kPleHeads, M, 1}, {ct.m, rt, pb, kcb, et, it});
-        launch(d, sm, "q4_ple_gather", DIM, {qk::kPleHeads, M, 1}, {cs.m, rs, pb, kcb, es, is, staged});
+        launch(d, tm, "embedding_ngram_step_gather", DIM, {kernels::kFlashNext.ple_heads, M, 1}, {ct.m, rt, pb, kcb,
+            et, it});
+        launch(d, sm, "embedding_ngram_step_gather", DIM, {kernels::kFlashNext.ple_heads, M, 1}, {cs.m, rs, pb, kcb,
+            es, is, staged});
         de2.all(d.read<uint16_t>(es, size_t(M) * D), d.read<uint16_t>(et, size_t(M) * D), size_t(pos) * D);
         di2.all(d.read<uint64_t>(is, size_t(M) * 16), d.read<uint64_t>(it, size_t(M) * 16), size_t(pos) * 16);
         dr2.all(d.read<uint32_t>(rs, 16), d.read<uint32_t>(rt, 16));
@@ -846,7 +861,7 @@ void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       report(sn + " ids", di2);
       report(sn + " the id ring", dr2);
     }
-    // q4_ple_check: the tags, then the data's first words, through the pointer table
+    // embedding_ngram_step_check: the tags, then the data's first words, through the pointer table
     {
       std::vector<uint32_t> first(33, 0);
       for (uint32_t r = 0; r < 32; ++r) first[r + 1] = first[r] + pages_of(range(r).size());
@@ -857,42 +872,45 @@ void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
         if (pass == 0)   // tags over the data's first words (restored after)
           for (uint32_t r = 0; r < 32; ++r)
             for (uint32_t p = 0; p < pages_of(range(r).size()); ++p) {
-              uint8_t* at = static_cast<uint8_t*>(range(r).ptr()) + size_t(p) * loader::kQ4PlePage;
+              uint8_t* at = static_cast<uint8_t*>(range(r).ptr()) + size_t(p) * model::qwen4::kQ4PlePage;
               saved.emplace_back(at, at + 8);
-              const uint64_t tag = loader::q4_ple_tag(r, p);
+              const uint64_t tag = model::qwen4::q4_ple_tag(r, p);
               std::memcpy(at, &tag, 8);
             }
-        launch(d, m, "q4_ple_check", qk::kPleCheckWg, {(pages + qk::kPleCheckWg - 1) / qk::kPleCheckWg, 1, 1},
+        launch(d, m, "embedding_ngram_step_check", kernels::embedding::kPleCheckWg, {(pages +
+            kernels::embedding::kPleCheckWg - 1) / kernels::embedding::kPleCheckWg, 1, 1},
                {pb, fb, ob, pages});
         std::vector<uint64_t> want;
         for (uint32_t r = 0; r < 32; ++r)
           for (uint32_t p = 0; p < pages_of(range(r).size()); ++p) {
             uint64_t w = 0;
-            std::memcpy(&w, static_cast<const uint8_t*>(range(r).ptr()) + size_t(p) * loader::kQ4PlePage, 8);
+            std::memcpy(&w, static_cast<const uint8_t*>(range(r).ptr()) + size_t(p) * model::qwen4::kQ4PlePage, 8);
             want.push_back(w);
           }
         Diff dc;
         dc.all(d.read<uint64_t>(ob, pages), want);
-        report(qk::ple_check_variant(bf16_scale, sh) + std::string(pass == 0 ? " q4_ple_check tags (" : " q4_ple_check data words (") +
+        report(kernels::embedding::ple_check_variant(bf16_scale, sh) + std::string(pass == 0 ?
+            " embedding_ngram_step_check tags (" : " embedding_ngram_step_check data words (") +
                    std::to_string(pages) + " pages)",
                dc);
         if (pass == 0) {
           size_t i = 0;
           for (uint32_t r = 0; r < 32; ++r)
             for (uint32_t p = 0; p < pages_of(range(r).size()); ++p)
-              std::memcpy(static_cast<uint8_t*>(range(r).ptr()) + size_t(p) * loader::kQ4PlePage, saved[i++].data(), 8);
+              std::memcpy(static_cast<uint8_t*>(range(r).ptr()) + size_t(p) * model::qwen4::kQ4PlePage, saved[i++].data(), 8);
         }
       }
     }
   }
-  // q4_ple_block: 12 positions through the conv ring
+  // embedding_ngram_step_block: 12 positions through the conv ring
   {
-    const std::string name = qk::ple_block_variant(1, sh);
+    const std::string name = kernels::embedding::ple_block_variant(1, sh);
     l0::Module m(d.ctx, kernels::path(name));
     std::vector<float> pw = bf16_vals(size_t(3) * HCN, 0.5f, 1.5f, 80);
     const std::vector<float> taps = random_f32(size_t(HCN) * 4, -0.5f, 0.5f, 81);
     pw.insert(pw.end(), taps.begin(), taps.end());
-    l0::Mem pwb = d.upload(pw), ring = d.zeros(size_t(qk::kPleRing) * HCN * 2), hb = d.zeros(size_t(HCN) * 2),
+    l0::Mem pwb = d.upload(pw), ring = d.zeros(size_t(kernels::embedding::kPleRing) * HCN * 2), hb =
+        d.zeros(size_t(HCN) * 2),
             kvb = d.zeros(size_t(KVN) * 4);
     std::vector<std::vector<uint16_t>> hring(16, std::vector<uint16_t>(HCN, 0));
     Ctl ctl(d.ctx);
@@ -903,7 +921,8 @@ void ple_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       ctl.at(pos);
       d.write(hb, H);
       d.write(kvb, kv);
-      launch(d, m, "q4_ple_block", qk::kPleBlockWg, {qk::kHc, 1, 1}, {ctl.m, hb, kvb, pwb, ring});
+      launch(d, m, "embedding_ngram_step_block", kernels::embedding::kPleBlockWg, {kernels::kFlashNext.hc, 1, 1},
+          {ctl.m, hb, kvb, pwb, ring});
       std::vector<uint16_t> Hh = H, out(HCN);
       const uint16_t* hist[3] = {pos >= 9 ? hring[(pos - 9) % 16].data() : nullptr, pos >= 6 ? hring[(pos - 6) % 16].data() : nullptr,
                                  pos >= 3 ? hring[(pos - 3) % 16].data() : nullptr};
@@ -937,27 +956,31 @@ std::vector<float> tied_scores(uint32_t n, uint32_t lo, uint32_t hi, uint32_t se
   return s;
 }
 
-// One q4_qsa_select launch for row p over `scores` against q4ref::qsa_select: the list, the count word, the words
+// One sparse_attention_select launch for row p over `scores` against q4ref::qsa_select: the list, the count word, the words
 // past the count untouched, the diagnostic - all exact.
-// `cand`: the two-launch deep form instead (q4_qsa_cand over kSelG slices, then q4_qsa_select_cand) - the same words.
+// `cand`: the two-launch deep form instead (sparse_attention_select_cand over kSelG slices, then sparse_attention_select_from_cand) - the same words.
 bool select_case(Dev& d, l0::Module& m, const std::vector<float>& scores, uint32_t p, std::string* why,
                  bool cand = false) {
   Ctl ctl(d.ctx);
   ctl.at(p);
-  l0::Mem sb = d.upload(scores), lb = d.filled(size_t(qk::kListRow) * 4, 0xFFFFFFFFu), db = d.zeros(8);
+  l0::Mem sb = d.upload(scores), lb = d.filled(size_t(kernels::sparse_attention::kListRow) * 4, 0xFFFFFFFFu), db =
+      d.zeros(8);
   if (cand) {
-    l0::Mem cb = d.filled(size_t(qk::kSelCandRow) * 4, 0xFFFFFFFFu);
-    launch(d, m, "q4_qsa_cand", qk::kSelectWg, {qk::kSelG, 1, 1}, {ctl.m, sb, uint32_t(scores.size()), cb});
-    launch(d, m, "q4_qsa_select_cand", qk::kSelectWg, {1, 1, 1}, {ctl.m, sb, uint32_t(scores.size()), cb, lb, db});
+    l0::Mem cb = d.filled(size_t(kernels::sparse_attention::kSelCandRow) * 4, 0xFFFFFFFFu);
+    launch(d, m, "sparse_attention_select_cand", kernels::sparse_attention::kSelectWg,
+        {kernels::sparse_attention::kSelG, 1, 1}, {ctl.m, sb, uint32_t(scores.size()), cb});
+    launch(d, m, "sparse_attention_select_from_cand", kernels::sparse_attention::kSelectWg, {1, 1, 1}, {ctl.m, sb,
+        uint32_t(scores.size()), cb, lb, db});
   } else {
-    launch(d, m, "q4_qsa_select", qk::kSelectWg, {1, 1, 1}, {ctl.m, sb, uint32_t(scores.size()), lb, db});
+    launch(d, m, "sparse_attention_select", kernels::sparse_attention::kSelectWg, {1, 1, 1}, {ctl.m, sb,
+        uint32_t(scores.size()), lb, db});
   }
   const qr::Selection sel = qr::qsa_select(scores.data(), p);
-  const std::vector<uint32_t> l = d.read<uint32_t>(lb, qk::kListRow);
+  const std::vector<uint32_t> l = d.read<uint32_t>(lb, kernels::sparse_attention::kListRow);
   const std::vector<float> dg = d.read<float>(db, 2);
   const uint32_t c = sel.count();
-  if (l[qk::kCountWord] != c || c != qr::qsa_count(p)) {
-    *why = "count " + std::to_string(l[qk::kCountWord]) + ", want " + std::to_string(c);
+  if (l[kernels::sparse_attention::kCountWord] != c || c != qr::qsa_count(p)) {
+    *why = "count " + std::to_string(l[kernels::sparse_attention::kCountWord]) + ", want " + std::to_string(c);
     return false;
   }
   for (uint32_t i = 0; i < c; ++i)
@@ -965,8 +988,8 @@ bool select_case(Dev& d, l0::Module& m, const std::vector<float>& scores, uint32
       *why = "list[" + std::to_string(i) + "] " + std::to_string(l[i]) + ", want " + std::to_string(sel.list[i]);
       return false;
     }
-  for (uint32_t i = c; i < qk::kListRow; ++i)
-    if (i != qk::kCountWord && l[i] != 0xFFFFFFFFu) {
+  for (uint32_t i = c; i < kernels::sparse_attention::kListRow; ++i)
+    if (i != kernels::sparse_attention::kCountWord && l[i] != 0xFFFFFFFFu) {
       *why = "word " + std::to_string(i) + " past the count written";
       return false;
     }
@@ -979,18 +1002,19 @@ bool select_case(Dev& d, l0::Module& m, const std::vector<float>& scores, uint32
 }
 
 // `sh`: the shape set's indexer (Flash-Next's 4 heads, or another set's) - the bf16 form (the reference's).
-void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
-  const std::string name = qk::qsa_variant(1, true, sh);
+void qsa_tests(Dev& d, const kernels::ShapeSet& sh = kernels::kFlashNext) {
+  const std::string name = kernels::sparse_attention::qsa_variant(1, true, sh);
   const uint32_t H = sh.idx_heads, D = sh.idx_dim, QN = H * D;
-  const uint32_t QO = 512, KO = QO + D;   // the QSA small block's indexer norms (floats, loader::q4_qsa_small)
+  const uint32_t QO = 512, KO = QO + D;   // the QSA small block's indexer norms (floats, model::qwen4::q4_qsa_small)
   l0::Module m(d.ctx, kernels::path(name));
   const model::Qwen4ExpDesc& md = model::qwen4exp();
   // -- prep
   {
     const uint32_t ML = 9004;
-    const std::vector<float> rope = loader::q4_rope_table(md, ML);
+    const std::vector<float> rope = model::qwen4::q4_rope_table(md, ML);
     const std::vector<float> small = bf16_vals(KO + D, 0.5f, 1.5f, 200);
-    l0::Mem rb = d.upload(rope), smb = d.upload(small), qb = d.zeros(QN * 4), tb = d.zeros(size_t(qk::kTailSlots) * D * 2),
+    l0::Mem rb = d.upload(rope), smb = d.upload(small), qb = d.zeros(QN * 4), tb =
+        d.zeros(size_t(kernels::sparse_attention::kTailSlots) * D * 2),
             kb = d.zeros(size_t(ML / 4) * D * 2), ib = d.zeros(sh.idx_n() * 4);
     Ctl ctl(d.ctx);
     std::vector<std::vector<uint16_t>> raw(ML);
@@ -1000,14 +1024,15 @@ void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       const std::vector<float> idx = random_f32(sh.idx_n(), -3.f, 3.f, 300 + pos);
       ctl.at(pos);
       d.write(ib, idx);
-      launch(d, m, "q4_qsa_prep", D, {H + 1, 1, 1}, {ctl.m, ib, smb, rb, qb, tb, kb});
+      launch(d, m, "sparse_attention_select_prep", D, {H + 1, 1, 1}, {ctl.m, ib, smb, rb, qb, tb, kb});
       std::vector<float> qh(QN);
       qr::qsa_q(idx.data(), small.data() + QO, rope.data() + size_t(pos) * 64, qh.data(), H, D);
       dq.all(d.read<float>(qb, QN), qh, size_t(pos) * QN);
       raw[pos].resize(D);
       qr::qsa_raw_key(idx.data(), raw[pos].data(), H, D);
-      dt.all(d.read<uint16_t>(tb, D, size_t(pos % qk::kTailSlots) * D * 2), raw[pos], size_t(pos) * D);
-      if ((pos + 1) % qk::kBlock == 0) {
+      dt.all(d.read<uint16_t>(tb, D, size_t(pos % kernels::sparse_attention::kTailSlots) * D * 2), raw[pos],
+          size_t(pos) * D);
+      if ((pos + 1) % kernels::sparse_attention::kBlock == 0) {
         const uint32_t b = (pos + 1) / 4 - 1;
         const uint16_t* r4[4] = {raw[4 * b].data(), raw[4 * b + 1].data(), raw[4 * b + 2].data(), raw[4 * b + 3].data()};
         std::vector<uint16_t> key(D);
@@ -1016,9 +1041,9 @@ void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
         blocks += (blocks.empty() ? "" : ", ") + std::to_string(b);
       }
     }
-    report(name + " q4_qsa_prep q (positions 0..3, 2044..2051, 8996..8999)", dq);
-    report(name + " q4_qsa_prep raw keys in the 8-slot tail", dt);
-    report(name + " q4_qsa_prep compressed keys (blocks " + blocks + ")", dk);
+    report(name + " sparse_attention_select_prep q (positions 0..3, 2044..2051, 8996..8999)", dq);
+    report(name + " sparse_attention_select_prep raw keys in the 8-slot tail", dt);
+    report(name + " sparse_attention_select_prep compressed keys (blocks " + blocks + ")", dk);
   }
   // -- scores, then the select over them
   std::vector<float> dev600, dev65536;
@@ -1029,21 +1054,23 @@ void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     Ctl ctl(d.ctx);
     ctl.at(p);
     l0::Mem qb = d.upload(q), kb = d.upload(keys), sb = d.filled(size_t(stride) * 4, qr::as_u32(-1.0f));
-    launch(d, m, "q4_qsa_score", qk::kScoreWg, {stride / qk::kScoreWg, 1, 1}, {ctl.m, qb, kb, sb, stride});
+    launch(d, m, "sparse_attention_select_score", kernels::sparse_attention::kScoreWg,
+        {stride / kernels::sparse_attention::kScoreWg, 1, 1}, {ctl.m, qb, kb, sb, stride});
     std::vector<float> got = d.read<float>(sb, stride), want(stride, -1.0f);
     for (uint32_t b = 0; b < n; ++b) want[b] = qr::qsa_score(q.data(), keys.data() + size_t(b) * D, H, D);
     Diff ds;
     ds.all(got, want);
-    report(name + " q4_qsa_score at " + std::to_string(n) + " blocks (grid over 65536, nothing past n)", ds);
+    report(name + " sparse_attention_select_score at " + std::to_string(n) + " blocks (grid over 65536, nothing past n)", ds);
     got.resize(n);
     (n == 600 ? dev600 : dev65536) = got;
     if (n == 600) {   // n 0 (p 2): nothing written
       ctl.at(2);
       l0::Mem s0 = d.filled(size_t(stride) * 4, qr::as_u32(-1.0f));
-      launch(d, m, "q4_qsa_score", qk::kScoreWg, {stride / qk::kScoreWg, 1, 1}, {ctl.m, qb, kb, s0, stride});
+      launch(d, m, "sparse_attention_select_score", kernels::sparse_attention::kScoreWg,
+          {stride / kernels::sparse_attention::kScoreWg, 1, 1}, {ctl.m, qb, kb, s0, stride});
       Diff d0;
       d0.all(d.read<float>(s0, stride), std::vector<float>(stride, -1.0f));
-      report(name + " q4_qsa_score at p 2 (no complete block): nothing written", d0);
+      report(name + " sparse_attention_select_score at p 2 (no complete block): nothing written", d0);
     }
   }
   {
@@ -1086,9 +1113,9 @@ void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       for (const bool cand : {false, true})
         for (uint32_t tail = 0; tail < 4 && ok; ++tail) {
           ok = select_case(d, m, c.s, 4 * uint32_t(c.s.size()) - 1 + tail, &why, cand);
-          if (!ok) why = std::string(cand ? " (q4_qsa_select_cand" : " (q4_qsa_select") + ", tail " + std::to_string(tail) + ": " + why + ")";
+          if (!ok) why = std::string(cand ? " (sparse_attention_select_from_cand" : " (sparse_attention_select") + ", tail " + std::to_string(tail) + ": " + why + ")";
         }
-      report_bool(name + " q4_qsa_select and q4_qsa_select_cand " + c.name + ", tails 0..3: list, count, diag", ok, why);
+      report_bool(name + " sparse_attention_select and sparse_attention_select_from_cand " + c.name + ", tails 0..3: list, count, diag", ok, why);
     }
     for (int k = 0; k < 2; ++k) {   // n 65536 (max_len 262144): the device's scores; coarse scores, ties everywhere
       std::vector<float> s = dev65536;
@@ -1104,13 +1131,15 @@ void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
             ok = false;
             why = std::string(cand ? " (cand" : " (") + " tail " + std::to_string(tail) + ": " + why + ")";
           }
-      report_bool(name + " q4_qsa_select and the deep form n 65536 " + (k ? "coarse ties" : "the device's scores") +
+      report_bool(name + " sparse_attention_select and the deep form n 65536 " + (k ? "coarse ties" : "the device's scores") +
                       ", tails 0 and 3", ok, why);
     }
     // the deep form at its threshold (n 4 x 513, two slices), at 32k positions (n 8235, eight), from 16 slices (n 2 x
     // kSelG x 513) and at the trained 1M (n 262144): random scores, coarse ties,
     // and a tie group straddling the 512 / 513 cut; a slice's own cut tied too (ranks 500..530 equal)
-    for (const uint32_t n : {4u * (qk::kTopBlocks + 1), 4u * (qk::kTopBlocks + 1) + 1000, 8235u, 2u * qk::kSelG * (qk::kTopBlocks + 1), 262144u}) {
+    for (const uint32_t n : {4u * (kernels::sparse_attention::kTopBlocks + 1),
+        4u * (kernels::sparse_attention::kTopBlocks + 1) + 1000, 8235u,
+            2u * kernels::sparse_attention::kSelG * (kernels::sparse_attention::kTopBlocks + 1), 262144u}) {
       std::mt19937 rng(507 + n);
       std::vector<std::pair<std::string, std::vector<float>>> deep;
       std::vector<float> r(n), c(n);
@@ -1128,7 +1157,7 @@ void qsa_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
             ok = false;
             why = " (tail " + std::to_string(tail) + ": " + why + ")";
           }
-        report_bool(name + " q4_qsa_select_cand n " + std::to_string(n) + " " + what + ", tails 0 and 3", ok, why);
+        report_bool(name + " sparse_attention_select_from_cand n " + std::to_string(n) + " " + what + ", tails 0 and 3", ok, why);
       }
     }
   }
@@ -1142,8 +1171,8 @@ struct IdxSet {
   std::vector<float> q;
   std::vector<uint16_t> keys;
 };
-IdxSet idx_set(uint32_t n, uint32_t rows, int regime, uint32_t seed, uint32_t heads = qk::kIdxHeads,
-               uint32_t D = qk::kIdxDim) {
+IdxSet idx_set(uint32_t n, uint32_t rows, int regime, uint32_t seed, uint32_t heads = kernels::kFlashNext.idx_heads,
+               uint32_t D = kernels::kFlashNext.idx_dim) {
   std::mt19937 rng(seed);
   std::normal_distribution<float> nd(0.f, 1.f);
   std::uniform_real_distribution<float> ud(0.f, 1.f);
@@ -1186,7 +1215,7 @@ IdxSet idx_set(uint32_t n, uint32_t rows, int regime, uint32_t seed, uint32_t he
   return s;
 }
 // idx_keys in the QSA_I4H layout: slot b (kI4KeySlot B) = its packed key.
-std::vector<uint8_t> i4_slots(const std::vector<uint16_t>& keys, size_t slots, uint32_t D = qk::kIdxDim) {
+std::vector<uint8_t> i4_slots(const std::vector<uint16_t>& keys, size_t slots, uint32_t D = kernels::kFlashNext.idx_dim) {
   const size_t slot = qr::qsa_key_slot(D);
   std::vector<uint8_t> out(slots * slot, 0);
   const std::mdspan in(keys.data(), keys.size() / D, D);
@@ -1195,7 +1224,8 @@ std::vector<uint8_t> i4_slots(const std::vector<uint16_t>& keys, size_t slots, u
   return out;
 }
 // idx_q rows in the QSA_I4H layout: row m's heads x 4D-byte footprint (2048 at 4 x 128) = its packed heads.
-std::vector<uint8_t> i4_rows(const std::vector<float>& q, uint32_t heads = qk::kIdxHeads, uint32_t D = qk::kIdxDim) {
+std::vector<uint8_t> i4_rows(const std::vector<float>& q, uint32_t heads = kernels::kFlashNext.idx_heads, uint32_t D =
+    kernels::kFlashNext.idx_dim) {
   std::vector<uint8_t> out(q.size() * 4, 0);
   const size_t qn = size_t(heads) * D, rb = qn * 4;
   const std::mdspan in(q.data(), q.size() / qn, qn);
@@ -1212,19 +1242,20 @@ uint32_t common_blocks(const std::vector<uint32_t>& got, const std::vector<uint3
 
 // `sh`: the shape set's indexer (Flash-Next's 4 x 128, or another set's heads x dim) - the prep, the scores, the prefill
 // form's and the selection agreement with the bf16 form.
-void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
+void qsa_i4_tests(Dev& d, const kernels::ShapeSet& sh = kernels::kFlashNext) {
   const model::Qwen4ExpDesc& md = model::qwen4exp();
   const uint32_t H = sh.idx_heads, D = sh.idx_dim, RB = H * D * 4;   // a query row's footprint (2048 B at 4 x 128)
   const size_t slot = qr::qsa_key_slot(D);                               // the packed keys' slot stride (72 B at 128)
   const uint32_t QO = 512, KO = QO + D, PQ = H * qr::qsa_key_slot(D);   // the norms; a row's packed bytes
-  const std::string name = qk::qsa_variant(1, false, sh);
+  const std::string name = kernels::sparse_attention::qsa_variant(1, false, sh);
   l0::Module m(d.ctx, kernels::path(name));
   // -- prep: the packed query heads, the packed compressed keys, the raw tail (bf16, as the bf16 form's)
   {
     const uint32_t ML = 9004;
-    const std::vector<float> rope = loader::q4_rope_table(md, ML);
+    const std::vector<float> rope = model::qwen4::q4_rope_table(md, ML);
     const std::vector<float> small = bf16_vals(KO + D, 0.5f, 1.5f, 200);
-    l0::Mem rb = d.upload(rope), smb = d.upload(small), qb = d.zeros(RB), tb = d.zeros(size_t(qk::kTailSlots) * D * 2),
+    l0::Mem rb = d.upload(rope), smb = d.upload(small), qb = d.zeros(RB), tb =
+        d.zeros(size_t(kernels::sparse_attention::kTailSlots) * D * 2),
             kb = d.zeros(size_t(ML / 4) * slot), ib = d.zeros(sh.idx_n() * 4);
     Ctl ctl(d.ctx);
     std::vector<std::vector<uint16_t>> raw(ML);
@@ -1233,7 +1264,7 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       const std::vector<float> idx = random_f32(sh.idx_n(), -3.f, 3.f, 300 + pos);
       ctl.at(pos);
       d.write(ib, idx);
-      launch(d, m, "q4_qsa_prep", D, {H + 1, 1, 1}, {ctl.m, ib, smb, rb, qb, tb, kb});
+      launch(d, m, "sparse_attention_select_prep", D, {H + 1, 1, 1}, {ctl.m, ib, smb, rb, qb, tb, kb});
       std::vector<float> qh(H * D);
       qr::qsa_q(idx.data(), small.data() + QO, rope.data() + size_t(pos) * 64, qh.data(), H, D);
       std::vector<uint8_t> want(RB, 0);
@@ -1242,8 +1273,9 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       dq.all(d.read<uint8_t>(qb, PQ), want, size_t(pos) * PQ);
       raw[pos].resize(D);
       qr::qsa_raw_key(idx.data(), raw[pos].data(), H, D);
-      dt.all(d.read<uint16_t>(tb, D, size_t(pos % qk::kTailSlots) * D * 2), raw[pos], size_t(pos) * D);
-      if ((pos + 1) % qk::kBlock == 0) {
+      dt.all(d.read<uint16_t>(tb, D, size_t(pos % kernels::sparse_attention::kTailSlots) * D * 2), raw[pos],
+          size_t(pos) * D);
+      if ((pos + 1) % kernels::sparse_attention::kBlock == 0) {
         const uint32_t b = (pos + 1) / 4 - 1;
         const uint16_t* r4[4] = {raw[4 * b].data(), raw[4 * b + 1].data(), raw[4 * b + 2].data(), raw[4 * b + 3].data()};
         std::vector<uint16_t> key(D);
@@ -1253,9 +1285,9 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
         dk.all(d.read<uint8_t>(kb, slot, size_t(b) * slot), packed, size_t(b) * slot);
       }
     }
-    report(name + " q4_qsa_prep packed query heads (positions 0..3, 2044..2051, 8996..8999)", dq);
-    report(name + " q4_qsa_prep raw keys in the 8-slot tail", dt);
-    report(name + " q4_qsa_prep packed compressed keys (blocks 0, 511, 512, 2249)", dk);
+    report(name + " sparse_attention_select_prep packed query heads (positions 0..3, 2044..2051, 8996..8999)", dq);
+    report(name + " sparse_attention_select_prep raw keys in the 8-slot tail", dt);
+    report(name + " sparse_attention_select_prep packed compressed keys (blocks 0, 511, 512, 2249)", dk);
   }
   // -- score, one row: bitwise the host twin, nothing past n
   for (uint32_t n : {600u, 65536u}) {
@@ -1265,16 +1297,17 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     Ctl ctl(d.ctx);
     ctl.at(p);
     l0::Mem qb = d.upload(rows), kb = d.upload(slots), sb = d.filled(size_t(stride) * 4, qr::as_u32(-1.0f));
-    launch(d, m, "q4_qsa_score", qk::kScoreWg, {stride / qk::kScoreWg, 1, 1}, {ctl.m, qb, kb, sb, stride});
+    launch(d, m, "sparse_attention_select_score", kernels::sparse_attention::kScoreWg,
+        {stride / kernels::sparse_attention::kScoreWg, 1, 1}, {ctl.m, qb, kb, sb, stride});
     std::vector<float> want(stride, -1.0f);
     for (uint32_t b = 0; b < n; ++b) want[b] = qr::qsa_score_i4(rows.data(), slots.data() + size_t(b) * slot, H, D);
     Diff ds;
     ds.all(d.read<float>(sb, stride), want);
-    report(name + " q4_qsa_score at " + std::to_string(n) + " blocks (grid over 65536, nothing past n)", ds);
+    report(name + " sparse_attention_select_score at " + std::to_string(n) + " blocks (grid over 65536, nothing past n)", ds);
   }
   // -- the prefill form: SCORE_R rows a work-group, 10 rows straddling block ends (rows past C untouched)
   {
-    const std::string pf = qk::pf_qsa_variant(qk::kPfC, false, sh);
+    const std::string pf = kernels::sparse_attention::pf_qsa_variant(kernels::kPfC, false, sh);
     l0::Module mp(d.ctx, kernels::path(pf));
     const uint32_t C = 10, p0 = 4 * 700 - 3, stride = 1024, nl = (p0 + C) / 4;
     const IdxSet s = idx_set(nl, C, 2, 450, H, D);
@@ -1282,7 +1315,9 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     Ctl ctl(d.ctx);
     ctl.at(p0, C);
     l0::Mem qb = d.upload(rows), kb = d.upload(slots), sb = d.filled(size_t(C + 2) * stride * 4, qr::as_u32(-1.0f));
-    launch(d, mp, "q4_qsa_score", qk::kScoreWg, {(nl + qk::kScoreWg - 1) / qk::kScoreWg, qk::pf_score_groups(C), 1},
+    launch(d, mp, "sparse_attention_select_score", kernels::sparse_attention::kScoreWg, {(nl +
+        kernels::sparse_attention::kScoreWg - 1) / kernels::sparse_attention::kScoreWg,
+            kernels::sparse_attention::pf_score_groups(C), 1},
            {ctl.m, qb, kb, sb, stride});
     std::vector<float> want(size_t(C + 2) * stride, -1.0f);
     const std::mdspan wv(want.data(), C + 2, stride);
@@ -1291,7 +1326,7 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       for (uint32_t b = 0; b < (p0 + j + 1) / 4; ++b) wv[j, b] = qr::qsa_score_i4(&rv[j, 0], &sv[b, 0], H, D);
     Diff ds;
     ds.all(d.read<float>(sb, size_t(C + 2) * stride), want);
-    report(pf + " q4_qsa_score, 10 rows from p " + std::to_string(p0) + " (4 a work-group; each row its own blocks)", ds);
+    report(pf + " sparse_attention_select_score, 10 rows from p " + std::to_string(p0) + " (4 a work-group; each row its own blocks)", ds);
   }
   // -- selection against the bf16 form's (the device's int4 scores, 8 rows a set): per row the fraction of the bf16
   //    top 512 kept
@@ -1308,7 +1343,8 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       Diff ds;
       for (uint32_t r = 0; r < R; ++r) {
         l0::Mem qb = d.upload(rows.data() + size_t(r) * RB, RB);
-        launch(d, m, "q4_qsa_score", qk::kScoreWg, {stride / qk::kScoreWg, 1, 1}, {ctl.m, qb, kb, sb, stride});
+        launch(d, m, "sparse_attention_select_score", kernels::sparse_attention::kScoreWg,
+            {stride / kernels::sparse_attention::kScoreWg, 1, 1}, {ctl.m, qb, kb, sb, stride});
         const std::vector<float> got = d.read<float>(sb, n);
         std::vector<float> ref(n), twin(n);
         for (uint32_t b = 0; b < n; ++b) {
@@ -1317,7 +1353,7 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
         }
         ds.all(got, twin, size_t(r) * n);
         const qr::Selection a = qr::qsa_select(ref.data(), p), g = qr::qsa_select(got.data(), p);
-        const double frac = double(common_blocks(g.blocks, a.blocks)) / qk::kTopBlocks;
+        const double frac = double(common_blocks(g.blocks, a.blocks)) / kernels::sparse_attention::kTopBlocks;
         sum += frac;
         worst = std::min(worst, frac);
       }
@@ -1330,8 +1366,8 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
 
 // ---- 9b. the selection deep in the cache (--long-pos) ---------------------------------------------------------------
 // Qwen4-35B-A3B on one card past 64k positions: the rows of a 2..16-row verify list and of a prompt chunk of at most
-// kPfSelDeepRows rows switch to the deep select (q4_qsa_cand + q4_qsa_select_cand) once a row sees kSelDeep blocks
-// (position 65,663); a wider chunk keeps q4_qsa_select, the one-row step goes deep from 4 x 513 blocks. Each form at the
+// kPfSelDeepRows rows switch to the deep select (sparse_attention_select_cand + sparse_attention_select_from_cand) once a row sees kSelDeep blocks
+// (position 65,663); a wider chunk keeps sparse_attention_select, the one-row step goes deep from 4 x 513 blocks. Each form at the
 // binary and work-group the engine binds, max_len 131072 (stride 32768 blocks), rows straddling 65,663, from 70,000 and
 // ending at 131,071: the int4 scores bitwise the host twin (nothing written past a row's blocks), then every row's list,
 // count and diagnostic exactly q4ref::qsa_select's (score desc, block asc: ties to the lower block) - on those scores,
@@ -1339,22 +1375,23 @@ void qsa_i4_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
 struct LongForm {
   std::string bin;
   uint32_t wg, rows;
-  bool pf, deep;   // pf: SCORE_R rows a score work-group; deep: q4_qsa_cand + q4_qsa_select_cand, else q4_qsa_select
+  bool pf, deep;   // pf: SCORE_R rows a score work-group; deep: sparse_attention_select_cand + sparse_attention_select_from_cand, else sparse_attention_select
 };
 // The R rows' lists from p0 against q4ref::qsa_select over row j's scores at s + j x stride: list, count, the words
 // past the count untouched, diag.
 bool long_lists_ok(Dev& d, const l0::Mem& lb, const l0::Mem& db, const std::vector<float>& s, uint32_t stride, uint32_t p0,
                    uint32_t R, std::string* why) {
-  const std::vector<uint32_t> l = d.read<uint32_t>(lb, size_t(R) * qk::kListRow);
+  const std::vector<uint32_t> l = d.read<uint32_t>(lb, size_t(R) * kernels::sparse_attention::kListRow);
   const std::vector<float> dg = d.read<float>(db, size_t(R) * 2);
   for (uint32_t j = 0; j < R; ++j) {
     const uint32_t p = p0 + j;
     const qr::Selection sel = qr::qsa_select(s.data() + size_t(j) * stride, p);
-    const uint32_t* row = l.data() + size_t(j) * qk::kListRow;
+    const uint32_t* row = l.data() + size_t(j) * kernels::sparse_attention::kListRow;
     const std::string at = "row " + std::to_string(j) + " (p " + std::to_string(p) + ", " +
-                           std::to_string((p + 1) / qk::kBlock) + " blocks): ";
-    if (row[qk::kCountWord] != sel.count()) {
-      *why = at + "count " + std::to_string(row[qk::kCountWord]) + ", want " + std::to_string(sel.count());
+                           std::to_string((p + 1) / kernels::sparse_attention::kBlock) + " blocks): ";
+    if (row[kernels::sparse_attention::kCountWord] != sel.count()) {
+      *why = at + "count " + std::to_string(row[kernels::sparse_attention::kCountWord]) + ", want " +
+          std::to_string(sel.count());
       return false;
     }
     for (uint32_t i = 0; i < sel.count(); ++i)
@@ -1362,8 +1399,8 @@ bool long_lists_ok(Dev& d, const l0::Mem& lb, const l0::Mem& db, const std::vect
         *why = at + "list[" + std::to_string(i) + "] " + std::to_string(row[i]) + ", want " + std::to_string(sel.list[i]);
         return false;
       }
-    for (uint32_t i = sel.count(); i < qk::kListRow; ++i)
-      if (i != qk::kCountWord && row[i] != 0xFFFFFFFFu) {
+    for (uint32_t i = sel.count(); i < kernels::sparse_attention::kListRow; ++i)
+      if (i != kernels::sparse_attention::kCountWord && row[i] != 0xFFFFFFFFu) {
         *why = at + "word " + std::to_string(i) + " past the count written";
         return false;
       }
@@ -1377,18 +1414,25 @@ bool long_lists_ok(Dev& d, const l0::Mem& lb, const l0::Mem& db, const std::vect
 }
 
 int qsa_long_pos_tests(Dev& d) {
-  const qk::Q4Shapes& sh = qk::kQwen4Moe;
-  const uint32_t H = sh.idx_heads, D = sh.idx_dim, RB = H * D * 4, stride = 131072 / qk::kBlock, QR = 128;
+  const kernels::ShapeSet& sh = kernels::kQwen4Moe;
+  const uint32_t H = sh.idx_heads, D = sh.idx_dim, RB = H * D * 4, stride = 131072 / kernels::sparse_attention::kBlock,
+      QR = 128;
   const size_t slot = qr::qsa_key_slot(D);
   std::vector<LongForm> forms = {
-      {qk::qsa_variant(1, false, sh), qk::kSelectWg, 1, false, true},              // the plain step
-      {qk::qsa_variant(4, false, sh), qk::kSelectWg, 4, false, true},              // the MTP head's verify
-      {qk::wide_qsa_variant(qk::kDfRows, sh), qk::kSelectWg, qk::kDfRows, true, true},       // the drafter's verify
-      {qk::wide_qsa_variant(qk::kWideRows, sh), qk::kSelectWg, qk::kWideRows, true, true},   // the 16-row list
-      {qk::pf_qsa_variant(qk::kPfC, false, sh), qk::kPfSelectWg, qk::kPfSelDeepRows, true, true},   // a short chunk
-      {qk::pf_qsa_variant(qk::kPfC, false, sh), qk::kPfSelectWg, 37, true, true},
-      {qk::pf_qsa_variant(qk::kPfCWide, false, sh), qk::kPfSelectWg, qk::kPfSelDeepRows, true, true},
-      {qk::pf_qsa_variant(qk::kPfC, false, sh), qk::kPfSelectWg, QR, true, false},   // a wider chunk: q4_qsa_select
+      {kernels::sparse_attention::qsa_variant(1, false, sh), kernels::sparse_attention::kSelectWg, 1, false, true},
+                       // the plain step
+      {kernels::sparse_attention::qsa_variant(4, false, sh), kernels::sparse_attention::kSelectWg, 4, false, true},
+                       // the MTP head's verify
+      {kernels::sparse_attention::wide_qsa_variant(kernels::kDfRows, sh), kernels::sparse_attention::kSelectWg, kernels::kDfRows, true, true},       // the drafter's verify
+      {kernels::sparse_attention::wide_qsa_variant(kernels::kWideRows, sh), kernels::sparse_attention::kSelectWg, kernels::kWideRows, true, true},   // the 16-row list
+      {kernels::sparse_attention::pf_qsa_variant(kernels::kPfC, false, sh), kernels::sparse_attention::kPfSelectWg,
+          kernels::sparse_attention::kPfSelDeepRows, true, true},   // a short chunk
+      {kernels::sparse_attention::pf_qsa_variant(kernels::kPfC, false, sh), kernels::sparse_attention::kPfSelectWg, 37,
+          true, true},
+      {kernels::sparse_attention::pf_qsa_variant(kernels::kPfCWide, false, sh), kernels::sparse_attention::kPfSelectWg,
+          kernels::sparse_attention::kPfSelDeepRows, true, true},
+      {kernels::sparse_attention::pf_qsa_variant(kernels::kPfC, false, sh), kernels::sparse_attention::kPfSelectWg, QR,
+          true, false},   // a wider chunk: sparse_attention_select
   };
   // one key set over the whole cache and QR query rows; the host twin's score of query j against block b, once
   const IdxSet s = idx_set(stride, QR, 2, 1910, H, D);
@@ -1399,7 +1443,7 @@ int qsa_long_pos_tests(Dev& d) {
   for (uint32_t j = 0; j < QR; ++j)
     for (uint32_t b = 0; b < stride; ++b) hv[j, b] = qr::qsa_score_i4(&rv[j, 0], &sv[b, 0], H, D);
   l0::Mem qb = d.upload(rows), kb = d.upload(slots);
-  const uint32_t thr = qk::kBlock * qk::kSelDeep - 1;   // the first position whose row sees kSelDeep blocks
+  const uint32_t thr = kernels::sparse_attention::kBlock * kernels::sparse_attention::kSelDeep - 1;   // the first position whose row sees kSelDeep blocks
   for (const LongForm& f : forms) {
     if (!built(f.bin)) {
       report_bool(f.bin + " (" + std::to_string(f.rows) + " rows): built", false, " - its binary is missing");
@@ -1410,24 +1454,27 @@ int qsa_long_pos_tests(Dev& d) {
     for (const uint32_t p0 : {thr - R / 2, 70000u, 131072u - R}) {
       Ctl ctl(d.ctx);
       ctl.at(p0, R);
-      l0::Mem sb = d.filled(size_t(R) * stride * 4, qr::as_u32(-1.0f)), cb = d.filled(size_t(R) * qk::kSelCandRow * 4, 0xFFFFFFFFu);
-      launch(d, m, "q4_qsa_score", qk::kScoreWg, {stride / qk::kScoreWg, f.pf ? qk::pf_score_groups(R) : R, 1},
+      l0::Mem sb = d.filled(size_t(R) * stride * 4, qr::as_u32(-1.0f)), cb =
+          d.filled(size_t(R) * kernels::sparse_attention::kSelCandRow * 4, 0xFFFFFFFFu);
+      launch(d, m, "sparse_attention_select_score", kernels::sparse_attention::kScoreWg,
+          {stride / kernels::sparse_attention::kScoreWg, f.pf ? kernels::sparse_attention::pf_score_groups(R) : R, 1},
              {ctl.m, qb, kb, sb, stride});
       std::vector<float> want(size_t(R) * stride, -1.0f);
       for (uint32_t j = 0; j < R; ++j)
-        std::copy_n(host.begin() + size_t(j) * stride, (p0 + j + 1) / qk::kBlock, want.begin() + size_t(j) * stride);
+        std::copy_n(host.begin() + size_t(j) * stride, (p0 + j + 1) / kernels::sparse_attention::kBlock, want.begin() +
+            size_t(j) * stride);
       const std::vector<float> got = d.read<float>(sb, size_t(R) * stride);
       Diff ds;
       ds.all(got, want);
       const std::string at = f.bin + " " + std::to_string(R) + " rows from p " + std::to_string(p0);
-      report(at + ": q4_qsa_score (nothing past a row's blocks)", ds);
+      report(at + ": sparse_attention_select_score (nothing past a row's blocks)", ds);
       // the selection over the device's scores, then over coarse and tied scores written in their place
       std::vector<std::pair<std::string, std::vector<float>>> sets;
       sets.push_back({"the device's scores", got});
       std::vector<float> coarse = want, tied = want, wide = want;
       std::mt19937 rng(p0 + R);
       for (uint32_t j = 0; j < R; ++j) {
-        const uint32_t n = (p0 + j + 1) / qk::kBlock;
+        const uint32_t n = (p0 + j + 1) / kernels::sparse_attention::kBlock;
         float* c = coarse.data() + size_t(j) * stride;
         for (uint32_t b = 0; b < n; ++b) c[b] = 0.25f * float(rng() % 4096);
         const std::vector<float> t = tied_scores(n, 500, 530, p0 + j), w = tied_scores(n, 100, 2100, p0 + 7 * j);
@@ -1439,16 +1486,17 @@ int qsa_long_pos_tests(Dev& d) {
       sets.push_back({"a tie group of 2000 across the cut", wide});
       for (const auto& [what, sc] : sets) {
         d.write(sb, sc);
-        l0::Mem lb = d.filled(size_t(R) * qk::kListRow * 4, 0xFFFFFFFFu), db = d.zeros(size_t(R) * 8);
+        l0::Mem lb = d.filled(size_t(R) * kernels::sparse_attention::kListRow * 4, 0xFFFFFFFFu), db = d.zeros(size_t(R) * 8);
         if (f.deep) {
-          launch(d, m, "q4_qsa_cand", f.wg, {qk::kSelG, R, 1}, {ctl.m, sb, stride, cb});
-          launch(d, m, "q4_qsa_select_cand", f.wg, {1, R, 1}, {ctl.m, sb, stride, cb, lb, db});
+          launch(d, m, "sparse_attention_select_cand", f.wg, {kernels::sparse_attention::kSelG, R, 1}, {ctl.m, sb,
+              stride, cb});
+          launch(d, m, "sparse_attention_select_from_cand", f.wg, {1, R, 1}, {ctl.m, sb, stride, cb, lb, db});
         } else {
-          launch(d, m, "q4_qsa_select", f.wg, {1, R, 1}, {ctl.m, sb, stride, lb, db});
+          launch(d, m, "sparse_attention_select", f.wg, {1, R, 1}, {ctl.m, sb, stride, lb, db});
         }
         std::string why;
         const bool ok = long_lists_ok(d, lb, db, sc, stride, p0, R, &why);
-        report_bool(at + (f.deep ? ": q4_qsa_cand + q4_qsa_select_cand, " : ": q4_qsa_select, ") + what +
+        report_bool(at + (f.deep ? ": sparse_attention_select_cand + sparse_attention_select_from_cand, " : ": sparse_attention_select, ") + what +
                         ": list, count, diag", ok, ok ? "" : " (" + why + ")");
       }
     }
@@ -1458,23 +1506,23 @@ int qsa_long_pos_tests(Dev& d) {
 }
 
 // ---- 4. the route and the MoE --------------------------------------------------------------------------------------
-// q4_route at a shape set (Flash-Next's: the fixture's rows and its crafted tie as well; another set - the
+// experts_step_table_route at a shape set (Flash-Next's: the fixture's rows and its crafted tie as well; another set - the
 // q4m at 256 experts top 8, one expert a lane - random rows and a crafted tie for its K-th slot).
-void route_tests(Dev& d, const qk::Q4Shapes& sh) {
-  const std::string name = qk::route_variant(1, sh);
-  const uint32_t E = sh.experts, K = sh.top_k, RN = qk::router_n(sh);
-  const bool fn = &sh == &qk::kFlashNext;
+void route_tests(Dev& d, const kernels::ShapeSet& sh) {
+  const std::string name = kernels::experts::route_variant(1, sh);
+  const uint32_t E = sh.experts, K = sh.top_k, RN = kernels::router_n(sh);
+  const bool fn = &sh == &kernels::kFlashNext;
   l0::Module m(d.ctx, kernels::path(name));
   const auto one = [&](const std::vector<float>& lg) {
-    l0::Mem lb = d.upload(lg), rb = d.filled(qk::route::kWords * 4, 0xFFFFFFFFu);
-    launch(d, m, "q4_route", qk::route_lanes(sh), {1, 1, 1}, {lb, rb});
-    return d.read<uint32_t>(rb, qk::route::kWords);
+    l0::Mem lb = d.upload(lg), rb = d.filled(kernels::experts::route::kWords * 4, 0xFFFFFFFFu);
+    launch(d, m, "experts_step_table_route", kernels::experts::route_lanes(sh), {1, 1, 1}, {lb, rb});
+    return d.read<uint32_t>(rb, kernels::experts::route::kWords);
   };
   Diff dr;
   size_t tag = 0;
   const auto check = [&](const std::vector<float>& lg) {
     const std::vector<uint32_t> got = one(lg);
-    dr.all(got, qr::route_row(qr::route(lg.data(), E, K)), tag++ * qk::route::kWords);
+    dr.all(got, qr::route_row(qr::route(lg.data(), E, K)), tag++ * kernels::experts::route::kWords);
     return got;
   };
   for (uint32_t s = 0; s < (fn ? 8u : 64u); ++s) {
@@ -1517,9 +1565,9 @@ void route_tests(Dev& d, const qk::Q4Shapes& sh) {
 }
 
 // (another shape set: its experts, top-k, widths and slots - q4m's 256 x 512 top 8 at 2048)
-void moe_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
+void moe_tests(Dev& d, const kernels::ShapeSet& sh = kernels::kFlashNext) {
   route_tests(d, sh);
-  const bool fn = &sh == &qk::kFlashNext;
+  const bool fn = &sh == &kernels::kFlashNext;
   const uint32_t D = sh.hidden, I = sh.inter, K = sh.top_k, SL = sh.slots();
   const qr::Shape z = ref_shape(sh);
   const size_t gub = qr::gate_up_block_words(z), dnb = qr::down_block_words(z);
@@ -1537,7 +1585,7 @@ void moe_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     for (uint32_t k = 0; k < K; ++k) ids[k] = (sh.experts - 1 + 37 * k) % sh.experts;
   const float sg_all = rf(0.40625f);
   for (bool shb : {false, true}) {
-    const std::string name = qk::moe_variant(1, shb, false, false, false, sh);
+    const std::string name = kernels::experts::moe_table_variant(1, shb, false, false, false, sh);
     l0::Module m(d.ctx, kernels::path(name));
     l0::Mem sgu = shb ? d.upload(sh_gub) : d.upload(sh_gu4), sdn = shb ? d.upload(sh_dnb) : d.upload(sh_dn4);
     const std::vector<uint16_t> h_ref =
@@ -1548,15 +1596,17 @@ void moe_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
       float w[10];
       for (uint32_t k = 0; k < K; ++k) w[k] = (every || c == int(k)) ? w_all[k] : 0.0f;
       const float sg = (every || c == int(K)) ? sg_all : 0.0f;
-      std::vector<uint32_t> row(qk::route::kWords, 0);
+      std::vector<uint32_t> row(kernels::experts::route::kWords, 0);
       for (uint32_t k = 0; k < K; ++k) {
-        row[qk::route::kIds + k] = ids[k];
-        row[qk::route::kWeights + k] = qr::as_u32(w[k]);
+        row[kernels::experts::route::kIds + k] = ids[k];
+        row[kernels::experts::route::kWeights + k] = qr::as_u32(w[k]);
       }
-      row[qk::route::kSharedGate] = qr::as_u32(sg);
+      row[kernels::experts::route::kSharedGate] = qr::as_u32(sg);
       l0::Mem rb = d.upload(row), hb = d.zeros(size_t(SL) * I * 2), yb = d.zeros(size_t(D) * 2);
-      launch(d, m, "q4_moe_gate_up", qk::moe_gate_up_wg(sh), {qk::moe_gate_up_groups(sh), 1, 1}, {rb, xb, gb, sgu, hb});
-      launch(d, m, "q4_moe_down", qk::moe_down_wg(sh), {D / 16, 1, 1}, {rb, hb, db, sdn, yb});
+      launch(d, m, "experts_step_table_gate_up", kernels::experts::moe_table_gate_up_wg(sh),
+          {kernels::experts::moe_table_gate_up_groups(sh), 1, 1}, {rb, xb, gb, sgu, hb});
+      launch(d, m, "experts_step_table_down", kernels::experts::moe_table_down_wg(sh), {D / 16, 1, 1}, {rb, hb, db,
+          sdn, yb});
       const std::vector<uint16_t> h = d.read<uint16_t>(hb, size_t(SL) * I), y = d.read<uint16_t>(yb, D);
       const std::vector<uint16_t> y_ref =
           qr::down(ids, w, sg, h_ref, dn.data(), shb ? nullptr : sh_dn4.data(), shb ? sh_dnb.data() : nullptr, sh.moe_dn_ks, z);
@@ -1580,9 +1630,9 @@ void moe_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
   }
 }
 
-// ---- the int3 routed experts (q4_moe.cl EXP_BITS 3) and their input rotations (q4_exp_rot.cl) ---------------------
+// ---- the int3 routed experts (experts/step_table.cl EXP_BITS 3) and their input rotations (experts/rotate_int3.cl) ---------------------
 // int4 blocks whose nibbles are all code + 4 (code 0 .. 7: 4 + (n & 7)), and the same tiles as int3 (the 2-bit and
-// 1-bit planes q4_exp3.h reads, the scales unchanged): the _X3 binary over the int3 tiles must be the int4 reference
+// 1-bit planes experts/int3.h reads, the scales unchanged): the _X3 binary over the int3 tiles must be the int4 reference
 // over the int4 blocks, its routed slots over the rotated x, bitwise.
 void int3_codes(uint32_t* tiles, size_t n) {
   for (size_t t = 0; t < n; ++t)
@@ -1603,7 +1653,7 @@ void int3_tiles(const uint32_t* b4, size_t n, uint32_t* b3) {   // b3 zeroed, n 
   }
 }
 void int3_moe_tests(Dev& d) {
-  const qk::Q4Shapes& sh = qk::kFlashNext;
+  const kernels::ShapeSet& sh = kernels::kFlashNext;
   const uint32_t D = sh.hidden, I = sh.inter, K = sh.top_k, SL = sh.slots();
   const qr::Shape z = ref_shape(sh);
   const size_t gub = qr::gate_up_block_words(z), dnb = qr::down_block_words(z);
@@ -1628,20 +1678,21 @@ void int3_moe_tests(Dev& d) {
   const std::vector<uint16_t> x = random_bf16(D, -0.5f, 0.5f, 706);
   std::vector<uint16_t> xr(D);
   for (uint32_t b = 0; b < D / 128; ++b) qr::hadamard128(x.data() + b * 128, xr.data() + b * 128);
-  std::vector<uint32_t> row(qk::route::kWords, 0);
+  std::vector<uint32_t> row(kernels::experts::route::kWords, 0);
   for (uint32_t k = 0; k < K; ++k) {
-    row[qk::route::kIds + k] = ids[k];
-    row[qk::route::kWeights + k] = qr::as_u32(w[k]);
+    row[kernels::experts::route::kIds + k] = ids[k];
+    row[kernels::experts::route::kWeights + k] = qr::as_u32(w[k]);
   }
-  row[qk::route::kSharedGate] = qr::as_u32(sg);
-  const std::string name = qk::moe_variant(1, false, false, false, false, sh) + "_X3";
-  l0::Module m(d.ctx, kernels::path(name)), mx(d.ctx, kernels::path(qk::rot_x_variant(sh))),
-      mh(d.ctx, kernels::path(qk::rot_h_variant(1, false, sh)));
+  row[kernels::experts::route::kSharedGate] = qr::as_u32(sg);
+  const std::string name = kernels::experts::moe_table_variant(1, false, false, false, false, sh) + "_X3";
+  l0::Module m(d.ctx, kernels::path(name)), mx(d.ctx, kernels::path(kernels::experts::rot_x_variant(sh))),
+      mh(d.ctx, kernels::path(kernels::experts::rot_h_variant(1, false, sh)));
   l0::Mem gb = d.upload(gu), db = d.upload(dn), xb = d.upload(x), sgu = d.upload(sh_gu4), sdn = d.upload(sh_dn4);
   l0::Mem rb = d.upload(row), xrb = d.zeros(size_t(D) * 2), hb = d.zeros(size_t(SL) * I * 2), yb = d.zeros(size_t(D) * 2);
-  launch(d, mx, "q4_rot_x", 16, {D / qk::kRotBlock, 1, 1}, {xb, xrb});
-  report_bool(qk::rot_x_variant(sh) + " against q4ref::hadamard128", d.read<uint16_t>(xrb, D) == xr);
-  launch(d, m, "q4_moe_gate_up", qk::moe_gate_up_wg(sh), {qk::moe_gate_up_groups(sh), 1, 1}, {rb, xb, gb, sgu, hb, xrb});
+  launch(d, mx, "experts_rotate_int3_x", 16, {D / kernels::experts::kRotBlock, 1, 1}, {xb, xrb});
+  report_bool(kernels::experts::rot_x_variant(sh) + " against q4ref::hadamard128", d.read<uint16_t>(xrb, D) == xr);
+  launch(d, m, "experts_step_table_gate_up", kernels::experts::moe_table_gate_up_wg(sh),
+      {kernels::experts::moe_table_gate_up_groups(sh), 1, 1}, {rb, xb, gb, sgu, hb, xrb});
   // the routed slots over the rotated x, the shared slot over x
   std::vector<uint16_t> h_ref = qr::gate_up(ids, xr.data(), gu4.data(), sh_gu4.data(), nullptr, sh.moe_up_ks, z);
   const std::vector<uint16_t> h_x = qr::gate_up(ids, x.data(), gu4.data(), sh_gu4.data(), nullptr, sh.moe_up_ks, z);
@@ -1651,15 +1702,15 @@ void int3_moe_tests(Dev& d) {
   dh.all(h, h_ref);
   report(name + " gate_up h (int3 routed slots over the rotated x)", dh);
   // the rotation against the host's of the device's own rows
-  launch(d, mh, "q4_rot_h", 16, {I / qk::kRotBlock, K, 1}, {hb});
+  launch(d, mh, "experts_rotate_int3_h", 16, {I / kernels::experts::kRotBlock, K, 1}, {hb});
   for (uint32_t k = 0; k < K; ++k)
     for (uint32_t b = 0; b < I / 128; ++b) {
       uint16_t* p = h.data() + size_t(k) * I + b * 128;
       qr::hadamard128(p, p);
     }
-  report_bool(qk::rot_h_variant(1, false, sh) + " the routed slots against q4ref::hadamard128, the shared slot kept",
+  report_bool(kernels::experts::rot_h_variant(1, false, sh) + " the routed slots against q4ref::hadamard128, the shared slot kept",
               d.read<uint16_t>(hb, size_t(SL) * I) == h);
-  launch(d, m, "q4_moe_down", qk::moe_down_wg(sh), {D / 16, 1, 1}, {rb, hb, db, sdn, yb});
+  launch(d, m, "experts_step_table_down", kernels::experts::moe_table_down_wg(sh), {D / 16, 1, 1}, {rb, hb, db, sdn, yb});
   Diff dy;
   dy.all(d.read<uint16_t>(yb, D), qr::down(ids, w, sg, h, dn4.data(), sh_dn4.data(), nullptr, sh.moe_dn_ks, z));
   report(name + " down + combine (int3 routed slots)", dy);
@@ -1669,7 +1720,7 @@ void int3_moe_tests(Dev& d) {
 // int4 blocks and the same values as int8 tiles (code = nibble + 120, so (q - 128) = (nibble - 8); the scales copied):
 // the MTP head's one-card MoE _SHB_X8 over the int8 tiles against q4ref's sums over the int4 blocks - each bf16 h and y
 // within one bf16 ulp (the int8 tile_dot adds a word of 4 products where the int4 one adds 8: the same exact products
-// in another fp32 association), the down over the device's own h; and the tp card's q||k||v||z gemv at layout 4 (M 1
+// in another fp32 association), the down over the device's own h; and the tp card's q||k||v||z linear_step_int4 at layout 4 (M 1
 // and 4) against the fp64 dequant (q - 128) x scale, |err| <= 2^-16 x sum |w x| a column. Built with B70_TP only.
 void int4_to_int8_tiles(const uint32_t* b4, size_t n, uint32_t* b8) {   // b8 zeroed, n tiles
   for (size_t t = 0; t < n; ++t) {
@@ -1696,8 +1747,9 @@ uint32_t bf16_ulps(const std::vector<uint16_t>& a, const std::vector<uint16_t>& 
   return worst;
 }
 void int8_tests(Dev& d) {
-  const qk::Q4Shapes& sh = qk::kQwen4Moe;
-  const std::string name = qk::x8_variant(qk::moe_variant(1, true, false, false, false, sh));
+  const kernels::ShapeSet& sh = kernels::kQwen4Moe;
+  const std::string name = kernels::experts::x8_variant(kernels::experts::moe_table_variant(1, true, false, false,
+      false, sh));
   if (!built(name)) {
     std::printf("  int8 forms: %s not built (B70_TP off), skipped\n", name.c_str());
     return;
@@ -1721,18 +1773,19 @@ void int8_tests(Dev& d) {
   const std::vector<uint16_t> sh_gub = random_bf16(size_t(D) * 2 * I, -0.03f, 0.03f, 804);
   const std::vector<uint16_t> sh_dnb = random_bf16(size_t(I) * D, -0.05f, 0.05f, 805);
   const std::vector<uint16_t> x = random_bf16(D, -0.5f, 0.5f, 806);
-  std::vector<uint32_t> row(qk::route::kWords, 0);
+  std::vector<uint32_t> row(kernels::experts::route::kWords, 0);
   for (uint32_t k = 0; k < K; ++k) {
-    row[qk::route::kIds + k] = ids[k];
-    row[qk::route::kWeights + k] = qr::as_u32(w[k]);
+    row[kernels::experts::route::kIds + k] = ids[k];
+    row[kernels::experts::route::kWeights + k] = qr::as_u32(w[k]);
   }
-  row[qk::route::kSharedGate] = qr::as_u32(sg);
+  row[kernels::experts::route::kSharedGate] = qr::as_u32(sg);
   {
     l0::Module m(d.ctx, kernels::path(name));
     l0::Mem gb = d.upload(gu), db = d.upload(dn), xb = d.upload(x), sgu = d.upload(sh_gub), sdn = d.upload(sh_dnb);
     l0::Mem rb = d.upload(row), hb = d.zeros(size_t(SL) * I * 2), yb = d.zeros(size_t(D) * 2);
-    launch(d, m, "q4_moe_gate_up", qk::moe_gate_up_wg(sh), {qk::moe_gate_up_groups(sh), 1, 1}, {rb, xb, gb, sgu, hb});
-    launch(d, m, "q4_moe_down", qk::moe_down_wg(sh), {D / 16, 1, 1}, {rb, hb, db, sdn, yb});
+    launch(d, m, "experts_step_table_gate_up", kernels::experts::moe_table_gate_up_wg(sh),
+        {kernels::experts::moe_table_gate_up_groups(sh), 1, 1}, {rb, xb, gb, sgu, hb});
+    launch(d, m, "experts_step_table_down", kernels::experts::moe_table_down_wg(sh), {D / 16, 1, 1}, {rb, hb, db, sdn, yb});
     const std::vector<uint16_t> h = d.read<uint16_t>(hb, size_t(SL) * I), y = d.read<uint16_t>(yb, D);
     const std::vector<uint16_t> h_ref = qr::gate_up(ids, x.data(), gu4.data(), nullptr, sh_gub.data(), sh.moe_up_ks, z);
     const std::vector<uint16_t> y_ref = qr::down(ids, w, sg, h, dn4.data(), nullptr, sh_dnb.data(), sh.moe_dn_ks, z);
@@ -1752,16 +1805,13 @@ void int8_tests(Dev& d) {
   for (uint32_t& v : qw) v = uint32_t(rng());
   for (uint16_t& v : sc) v = common::f32_to_f16(sd(rng));
   l0::Mem qb = d.upload(qw), scb = d.upload(sc);
-  for (const uint32_t M : {1u, 4u}) {
-    const std::string gv = kernels::gemv_variant(M, GK, GN, 1, 4);
-    if (!built(gv)) {   // M 4: the verify lists' (B70_MTP)
-      std::printf("  %s not built, skipped\n", gv.c_str());
-      continue;
-    }
+  {
+    constexpr uint32_t M = 1;
+    const std::string gv = kernels::linear::gemv_variant(M, GK, GN, 1, 4);
     const std::vector<uint16_t> xs = random_bf16(size_t(M) * GK, -1.f, 1.f, 812 + M);
     l0::Module m(d.ctx, kernels::path(gv));
     l0::Mem xb = d.upload(xs), ob = d.zeros(size_t(M) * GN * 4);
-    launch(d, m, "gemv", kernels::gemv_wg_size(GK, GN, 1, 4, M), {GN / 64, 1, 1}, {qb, scb, xb, ob});
+    launch(d, m, "linear_step_int4", kernels::linear::gemv_wg_size(GK, GN, 1, 4, M), {GN / 64, 1, 1}, {qb, scb, xb, ob});
     const std::vector<float> o = d.read<float>(ob, size_t(M) * GN);
     size_t over = 0;
     double worst = 0;
@@ -1791,20 +1841,20 @@ struct Caches {
       : rows(r), k(random_bf16(size_t(r) * kvn, -1.f, 1.f, seed)), v(random_bf16(size_t(r) * kvn, -1.f, 1.f, seed + 1)) {}
 };
 std::vector<uint32_t> list_row(const qr::Selection& sel) {
-  std::vector<uint32_t> row(qk::kListRow, 0);
+  std::vector<uint32_t> row(kernels::sparse_attention::kListRow, 0);
   std::copy(sel.list.begin(), sel.list.end(), row.begin());
-  row[qk::kCountWord] = sel.count();
+  row[kernels::sparse_attention::kCountWord] = sel.count();
   return row;
 }
 
 // (another shape set with the sigmoid gate: its GDN heads - q4m's 16 / 32 - on random inputs)
-void gated_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
-  const std::string name = qk::gated_head_q4_variant(1, sh);
+void gated_tests(Dev& d, const kernels::ShapeSet& sh = kernels::kFlashNext) {
+  const std::string name = kernels::residual::gated_head_shape_variant(1, sh);
   l0::Module m(d.ctx, kernels::path(name));
-  const uint32_t ON = sh.gdn_v_heads * qk::kGdnHd;
+  const uint32_t ON = sh.gdn_v_heads * kernels::kGdnHd;
   const auto run = [&](const std::vector<float>& qkvz, const std::vector<float>& o, const std::vector<uint16_t>& gw) {
     l0::Mem zb = d.upload(qkvz), obuf = d.upload(o), wb = d.upload(gw), xb = d.zeros(size_t(ON) * 2);
-    launch(d, m, "prep_gated_head", 128, {sh.gdn_v_heads, 1, 1}, {zb, obuf, wb, xb});
+    launch(d, m, "residual_step_gated_head", 128, {sh.gdn_v_heads, 1, 1}, {zb, obuf, wb, xb});
     return d.read<uint16_t>(xb, ON);
   };
   {
@@ -1816,10 +1866,10 @@ void gated_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     dd.all(run(qkvz, o, gw), want);
     report(name + " random", dd);
   }
-  if (&sh == &qk::kFlashNext) {
+  if (&sh == &kernels::kFlashNext) {
     const std::vector<uint16_t> xo = qr::fixture_bf16(true, 60, ON, 7, 0.25f), z = qr::fixture_bf16(false, 61, ON, 7, 0.125f, 6.0f),
                                 gw = qr::fixture_bf16(false, 62, 128, 7, 0.125f, 1.5f), want = qr::hex16(fx::kGated);
-    std::vector<float> o(ON), qkvz(qk::kQkvzN, 0.0f);
+    std::vector<float> o(ON), qkvz(kernels::kFlashNext.qkvz_n(), 0.0f);
     for (uint32_t i = 0; i < ON; ++i) {
       o[i] = f32(xo[i]);
       qkvz[qr::kZOff + i] = f32(z[i]);
@@ -1830,16 +1880,16 @@ void gated_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
   }
 }
 
-// ---- 10. the MTP head's fusion (q4_mtp_norm, q4_mtp_fuse) at a shape set ------------------------------------------
+// ---- 10. the MTP head's fusion (drafter_mtp_fuse_norm, drafter_mtp_fuse) at a shape set ------------------------------------------
 // M = 1 and 4 (n_active 4 and 3: the last row untouched), each row against q4ref::mtp_norm / mtp_fuse.
-void mtp_tests(Dev& d, const qk::Q4Shapes& sh) {
+void mtp_tests(Dev& d, const kernels::ShapeSet& sh) {
   const uint32_t D = sh.hidden, HCN = sh.hc_n(), V = 8;   // the embedding table's first 8 rows
   const qr::Shape z = ref_shape(sh);
   const std::vector<uint16_t> emb = random_bf16(size_t(V) * D, -0.1f, 0.1f, 1100);
   const std::vector<float> we = bf16_vals(D, 0.5f, 1.5f, 1101), wh = bf16_vals(HCN, 0.5f, 1.5f, 1102);
   l0::Mem eb = d.upload(emb), web = d.upload(we), whb = d.upload(wh);
   for (uint32_t M : {1u, 4u}) {
-    const std::string name = qk::mtp_variant(M, false, sh);
+    const std::string name = kernels::drafter::mtp_variant(M, false, sh);
     l0::Module m(d.ctx, kernels::path(name));
     const std::vector<uint16_t> R = random_bf16(size_t(M) * HCN, -2.f, 2.f, 1110 + M);
     const std::vector<float> fe = random_f32(size_t(M) * D, -1.f, 1.f, 1120 + M), fh = random_f32(size_t(M) * HCN, -1.f, 1.f, 1130 + M);
@@ -1849,8 +1899,8 @@ void mtp_tests(Dev& d, const qk::Q4Shapes& sh) {
       ctl.at(9, na);
       for (uint32_t r = 0; r < M; ++r) ctl.c->cur_token[r] = (3 + 5 * r) % V;
       l0::Mem xe = d.zeros(size_t(M) * D * 2), xh = d.zeros(size_t(M) * HCN * 2), hb = d.zeros(size_t(M) * HCN * 2);
-      launch(d, m, "q4_mtp_norm", qk::kMtpWg, {1 + qk::kHc, M, 1}, {ctl.m, rb, eb, web, whb, xe, xh});
-      launch(d, m, "q4_mtp_fuse", qk::kMtpWg, {HCN / qk::kMtpWg, M, 1}, {ctl.m, feb, fhb, hb});
+      launch(d, m, "drafter_mtp_fuse_norm", kernels::drafter::kMtpWg, {1 + kernels::kFlashNext.hc, M, 1}, {ctl.m, rb, eb, web, whb, xe, xh});
+      launch(d, m, "drafter_mtp_fuse", kernels::drafter::kMtpWg, {HCN / kernels::drafter::kMtpWg, M, 1}, {ctl.m, feb, fhb, hb});
       std::vector<uint16_t> we_(size_t(M) * D, 0), wh_(size_t(M) * HCN, 0), wH(size_t(M) * HCN, 0);
       for (uint32_t r = 0; r < na; ++r) {
         qr::mtp_norm(R.data() + size_t(r) * HCN, emb.data() + size_t(ctl.c->cur_token[r]) * D, we.data(), wh.data(),
@@ -1862,9 +1912,9 @@ void mtp_tests(Dev& d, const qk::Q4Shapes& sh) {
       dh.all(d.read<uint16_t>(xh, size_t(M) * HCN), wh_);
       dH.all(d.read<uint16_t>(hb, size_t(M) * HCN), wH);
       const std::string at = " (n_active " + std::to_string(na) + ")";
-      report(name + " q4_mtp_norm xe" + at, de);
-      report(name + " q4_mtp_norm xh" + at, dh);
-      report(name + " q4_mtp_fuse H" + at, dH);
+      report(name + " drafter_mtp_fuse_norm xe" + at, de);
+      report(name + " drafter_mtp_fuse_norm xh" + at, dh);
+      report(name + " drafter_mtp_fuse H" + at, dH);
     }
   }
 }
@@ -1880,40 +1930,43 @@ double cosine(const std::vector<double>& a, const std::vector<double>& b) {
   return na == 0 && nb == 0 ? 1.0 : dot / std::sqrt(na * nb);
 }
 
-// q4_qsa_attn at a shape set's heads (attention v2, the dense comparison: Flash-Next's 24 / 2 alone).
+// sparse_attention_step at a shape set's heads (attention v2, the dense comparison: Flash-Next's 24 / 2 alone).
 struct Flash {
   uint32_t qh, kvh, qn;
   l0::Module m;
   std::unique_ptr<l0::Module> v2;
   l0::Mem part, part2, ob;
-  Flash(Dev& d, const qk::Q4Shapes& sh)
+  Flash(Dev& d, const kernels::ShapeSet& sh)
       : qh(sh.q_heads),
         kvh(sh.kv_heads),
         qn(sh.q_heads * HD),
-        m(d.ctx, kernels::path(qk::qsa_attn_variant(1, sh))),
-        v2(&sh == &qk::kFlashNext ? std::make_unique<l0::Module>(d.ctx, kernels::path(qk::attn_v2_q4_variant(1))) : nullptr),
-        part(d.zeros(size_t(qh) * qk::kAttnTgt * qk::kAttnPart * 4)),
-        part2(d.zeros(size_t(qh) * qk::kAttnTgt * qk::kAttnPart * 4)),
+        m(d.ctx, kernels::path(kernels::sparse_attention::qsa_attn_variant(1, sh))),
+        v2(&sh == &kernels::kFlashNext ? std::make_unique<l0::Module>(d.ctx, kernels::path(kernels::attention::attn_v2_shape_variant(1))) : nullptr),
+        part(d.zeros(size_t(qh) * kernels::sparse_attention::kAttnTgt * kernels::sparse_attention::kAttnPart * 4)),
+        part2(d.zeros(size_t(qh) * kernels::sparse_attention::kAttnTgt * kernels::sparse_attention::kAttnPart * 4)),
         ob(d.zeros(size_t(qn) * 2)) {}
   std::vector<uint16_t> sparse(Dev& d, const Ctl& ctl, const l0::Mem& q, const l0::Mem& gate, const l0::Mem& k, const l0::Mem& v,
                                const l0::Mem& list) {
-    launch(d, m, "q4_qsa_attn", qk::kAttnWg, {kvh, qk::kAttnTgt, 1}, {ctl.m, q, k, v, list, part});
-    launch(d, m, "q4_qsa_reduce", qk::kAttnWg, {qh, 1, 1}, {ctl.m, part, gate, list, ob});
+    launch(d, m, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {kvh,
+        kernels::sparse_attention::kAttnTgt, 1}, {ctl.m, q, k, v, list, part});
+    launch(d, m, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {qh, 1, 1}, {ctl.m, part, gate,
+        list, ob});
     return d.read<uint16_t>(ob, qn);
   }
   std::vector<uint16_t> dense(Dev& d, const Ctl& ctl, const l0::Mem& q, const l0::Mem& gate, const l0::Mem& k, const l0::Mem& v) {
-    launch(d, *v2, "attn_decode_v2", qk::kAttnWg, {kvh, qk::kAttnTgt, 1}, {ctl.m, q, k, v, part2});
-    launch(d, *v2, "attn_reduce_v2", qk::kAttnWg, {qh, 1, 1}, {ctl.m, part2, gate, ob});
+    launch(d, *v2, "attention_step_walk", kernels::sparse_attention::kAttnWg, {kvh,
+        kernels::sparse_attention::kAttnTgt, 1}, {ctl.m, q, k, v, part2});
+    launch(d, *v2, "attention_step_walk_reduce", kernels::sparse_attention::kAttnWg, {qh, 1, 1}, {ctl.m, part2, gate, ob});
     return d.read<uint16_t>(ob, qn);
   }
 };
 
 // (another shape set: its q / kv heads - q4d's 24 / 4, q4m's 16 / 2 - against fp64 alone)
-void flash_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
+void flash_tests(Dev& d, const kernels::ShapeSet& sh = kernels::kFlashNext) {
   Flash fl(d, sh);
   const uint32_t QH = sh.q_heads, QN = fl.qn;
   const qr::Shape z = ref_shape(sh);
-  const std::string name = qk::qsa_attn_variant(1, sh);
+  const std::string name = kernels::sparse_attention::qsa_attn_variant(1, sh);
   const Caches c(131073, 1000, sh.kv_heads * HD);   // max_len 131073: [max_len][kv heads][256] bf16 K and V
   const std::vector<float> q = random_f32(QN, -2.f, 2.f, 1002), gate = random_f32(QN, -4.f, 4.f, 1003);
   const std::vector<float> sat(QN, 30.0f);   // sigmoid(30) = 1 in fp32 and in bf16
@@ -1963,7 +2016,7 @@ void flash_tests(Dev& d, const qk::Q4Shapes& sh = qk::kFlashNext) {
     }
     const bool ok = worst >= 0.99999;
     std::printf("  %s%s at p %u (identity, %u listed) against %s: worst cosine %.7f, worst %d bf16 ulp\n", ok ? "" : "FAIL ",
-                name.c_str(), p, sel.count(), qk::attn_v2_q4_variant(1).c_str(), worst, wu);
+                name.c_str(), p, sel.count(), kernels::attention::attn_v2_shape_variant(1).c_str(), worst, wu);
     if (!ok) ++failures;
   }
 }
@@ -1979,7 +2032,7 @@ double median(std::vector<double> v) {
 
 int bench_attn(Dev& d) {
   const uint32_t R = 100, N = 20, ROUNDS = 3;
-  Flash fl(d, qk::kFlashNext);
+  Flash fl(d, kernels::kFlashNext);
   const Caches c(2049, 1100);
   const std::vector<float> q = random_f32(QN, -2.f, 2.f, 1102), gate = random_f32(QN, -4.f, 4.f, 1103);
   l0::Mem kb = d.upload(c.k), vb = d.upload(c.v), qb = d.upload(q), gb = d.upload(gate);
@@ -1991,15 +2044,18 @@ int bench_attn(Dev& d) {
     const qr::Selection sel = qr::qsa_select(none.data(), p);   // n <= 512: the identity list 0..p
     l0::Mem lb = d.upload(list_row(sel));
     ctl.at(p);
-    l0::Kernel ka = bind(fl.m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, qb, kb, vb, lb, fl.part});
-    l0::Kernel kr = bind(fl.m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, fl.part, gb, lb, fl.ob});
-    l0::Kernel va = bind(*fl.v2, "attn_decode_v2", qk::kAttnWg, {ctl.m, qb, kb, vb, fl.part2});
-    l0::Kernel vr = bind(*fl.v2, "attn_reduce_v2", qk::kAttnWg, {ctl.m, fl.part2, gb, fl.ob});
+    l0::Kernel ka = bind(fl.m, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {ctl.m, qb, kb, vb, lb,
+        fl.part});
+    l0::Kernel kr = bind(fl.m, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {ctl.m, fl.part, gb,
+        lb, fl.ob});
+    l0::Kernel va = bind(*fl.v2, "attention_step_walk", kernels::sparse_attention::kAttnWg, {ctl.m, qb, kb, vb, fl.part2});
+    l0::Kernel vr = bind(*fl.v2, "attention_step_walk_reduce", kernels::sparse_attention::kAttnWg, {ctl.m, fl.part2,
+        gb, fl.ob});
     l0::CmdList la = l0::CmdList::regular(d.ctx), lv = l0::CmdList::regular(d.ctx);
     for (uint32_t r = 0; r < R; ++r) {
-      la.launch(ka, KVH, qk::kAttnTgt, 1);
+      la.launch(ka, KVH, kernels::sparse_attention::kAttnTgt, 1);
       la.launch(kr, QH, 1, 1);
-      lv.launch(va, KVH, qk::kAttnTgt, 1);
+      lv.launch(va, KVH, kernels::sparse_attention::kAttnTgt, 1);
       lv.launch(vr, QH, 1, 1);
     }
     la.close();
@@ -2026,14 +2082,15 @@ int bench_attn(Dev& d) {
     }
     std::printf("bench-attn: depth %u (%u keys): %s %.2f us, %s %.2f us per launch pair (rounds %.2f / %.2f / %.2f vs "
                 "%.2f / %.2f / %.2f)\n",
-                p, p + 1, qk::qsa_attn_variant(1).c_str(), median(ta), qk::attn_v2_q4_variant(1).c_str(), median(tv),
+                p, p + 1, kernels::sparse_attention::qsa_attn_variant(1).c_str(), median(ta),
+                    kernels::attention::attn_v2_shape_variant(1).c_str(), median(tv),
                 ta[0], ta[1], ta[2], tv[0], tv[1], tv[2]);
   }
   return 0;
 }
 
 // ---- --bench-qsa-i4 ----------------------------------------------------------------------------------------------
-// The indexer's scoring + selection (q4_qsa_score then q4_qsa_select, what a QSA layer launches) as bf16 vs _I4H: decode
+// The indexer's scoring + selection (sparse_attention_select_score then sparse_attention_select, what a QSA layer launches) as bf16 vs _I4H: decode
 // (one row, the score grid over max_len / 4 = 32768 blocks as replay launches it) at 1k / 8k / 32k complete blocks and the
 // prefill form (2048 rows, SCORE_R 4) at 8k / 32k blocks (32k / 128k positions). Lists of R pairs, 3 warm-up replays
 // each, then A B A B: 2 rounds of N replays each, the forms interleaved; us a pair per round.
@@ -2050,7 +2107,7 @@ int bench_qsa_i4(Dev& d, bool deep) {
                       : pf ? std::vector<uint32_t>{8192u, 32768u} : std::vector<uint32_t>{1024u, 8192u, 32768u}) {
       // deep: 128k / 512k / 1M positions, the key slots sized to the depth
       const uint32_t stride = deep ? n : 32768u;
-      const uint32_t C = pf ? qk::kPfC : 1, R = pf ? 2 : 100, p0 = 4 * n - C;   // the last row sees n blocks
+      const uint32_t C = pf ? kernels::kPfC : 1, R = pf ? 2 : 100, p0 = 4 * n - C;   // the last row sees n blocks
       const IdxSet s = idx_set(n, C, 2, 700 + n);
       Ctl ctl(d.ctx);
       ctl.at(p0, C);
@@ -2068,23 +2125,26 @@ int bench_qsa_i4(Dev& d, bool deep) {
       bufs.push_back(d.upload(keys));                                // 2 bf16 keys
       bufs.push_back(d.upload(i4_rows(s.q)));                        // 3 packed rows
       bufs.push_back(d.upload(i4_slots(s.keys, stride)));            // 4 packed keys
-      bufs.push_back(d.zeros(size_t(C) * qk::kListRow * 4));        // 5 lists
+      bufs.push_back(d.zeros(size_t(C) * kernels::sparse_attention::kListRow * 4));        // 5 lists
       bufs.push_back(d.zeros(size_t(C) * 8));                       // 6 diag
       for (const bool bf16 : {true, false}) {
-        const std::string v = pf ? qk::pf_qsa_variant(qk::kPfC, bf16) : qk::qsa_variant(1, bf16);
+        const std::string v = pf ? kernels::sparse_attention::pf_qsa_variant(kernels::kPfC,
+            bf16) : kernels::sparse_attention::qsa_variant(1, bf16);
         if (!built(v)) {
           std::printf("bench-qsa-i4: %s not built\n", v.c_str());
           return 1;
         }
         mods.push_back(std::make_unique<l0::Module>(d.ctx, kernels::path(v)));
-        ks.push_back(bind(*mods.back(), "q4_qsa_score", qk::kScoreWg,
+        ks.push_back(bind(*mods.back(), "sparse_attention_select_score", kernels::sparse_attention::kScoreWg,
                           {ctl.m, bf16 ? bufs[1] : bufs[3], bf16 ? bufs[2] : bufs[4], bufs[0], stride}));
-        ks.push_back(bind(*mods.back(), "q4_qsa_select", pf ? qk::kPfSelectWg : qk::kSelectWg,
+        ks.push_back(bind(*mods.back(), "sparse_attention_select", pf ?
+            kernels::sparse_attention::kPfSelectWg : kernels::sparse_attention::kSelectWg,
                           {ctl.m, bufs[0], stride, bufs[5], bufs[6]}));
         lists.push_back(l0::CmdList::regular(d.ctx));
-        const uint32_t gx = pf ? (n + qk::kScoreWg - 1) / qk::kScoreWg : stride / qk::kScoreWg;
+        const uint32_t gx = pf ? (n +
+            kernels::sparse_attention::kScoreWg - 1) / kernels::sparse_attention::kScoreWg : stride / kernels::sparse_attention::kScoreWg;
         for (uint32_t r = 0; r < R; ++r) {
-          lists.back().launch(ks[ks.size() - 2], gx, pf ? qk::pf_score_groups(C) : 1, 1);
+          lists.back().launch(ks[ks.size() - 2], gx, pf ? kernels::sparse_attention::pf_score_groups(C) : 1, 1);
           lists.back().launch(ks.back(), 1, C, 1);
         }
         lists.back().close();
@@ -2103,10 +2163,11 @@ int bench_qsa_i4(Dev& d, bool deep) {
                   pf ? "prefill 2048 rows" : "decode 1 row", n, n * 4, t[0][0], t[1][0], t[0][1], t[1][1],
                   (t[0][0] + t[1][0]) / (t[0][1] + t[1][1]));
       if (deep) {   // the int4h pair's two kernels apart: score alone, then select alone over the scores it left
-        const uint32_t gx = pf ? (n + qk::kScoreWg - 1) / qk::kScoreWg : stride / qk::kScoreWg;
+        const uint32_t gx = pf ? (n +
+            kernels::sparse_attention::kScoreWg - 1) / kernels::sparse_attention::kScoreWg : stride / kernels::sparse_attention::kScoreWg;
         l0::CmdList ls = l0::CmdList::regular(d.ctx), lt = l0::CmdList::regular(d.ctx);
         for (uint32_t r = 0; r < R; ++r) {
-          ls.launch(ks[2], gx, pf ? qk::pf_score_groups(C) : 1, 1);
+          ls.launch(ks[2], gx, pf ? kernels::sparse_attention::pf_score_groups(C) : 1, 1);
           lt.launch(ks[3], 1, C, 1);
         }
         ls.close();
@@ -2116,38 +2177,46 @@ int bench_qsa_i4(Dev& d, bool deep) {
         for (uint32_t i = 0; i < N; ++i) ts += replay(ls), tt += replay(lt);
         std::printf("bench-qsa-i4: %s, %u positions, int4h apart: score %.2f us, select %.2f us\n",
                     pf ? "prefill 2048 rows" : "decode 1 row", n * 4, ts / (N * R) * 1e6, tt / (N * R) * 1e6);
-        if (!pf) {   // the deep select: q4_qsa_cand + q4_qsa_select_cand over the same scores
-          l0::Mem cb = d.zeros(size_t(qk::kSelCandRow) * 4);
-          l0::Kernel kc = bind(*mods[1], "q4_qsa_cand", qk::kSelectWg, {ctl.m, bufs[0], stride, cb});
-          l0::Kernel kx = bind(*mods[1], "q4_qsa_select_cand", qk::kSelectWg, {ctl.m, bufs[0], stride, cb, bufs[5], bufs[6]});
+        if (!pf) {   // the deep select: sparse_attention_select_cand + sparse_attention_select_from_cand over the same scores
+          l0::Mem cb = d.zeros(size_t(kernels::sparse_attention::kSelCandRow) * 4);
+          l0::Kernel kc = bind(*mods[1], "sparse_attention_select_cand", kernels::sparse_attention::kSelectWg, {ctl.m,
+              bufs[0], stride, cb});
+          l0::Kernel kx = bind(*mods[1], "sparse_attention_select_from_cand", kernels::sparse_attention::kSelectWg,
+              {ctl.m, bufs[0], stride, cb, bufs[5], bufs[6]});
           l0::CmdList lc = l0::CmdList::regular(d.ctx);
           for (uint32_t r = 0; r < R; ++r) {
-            lc.launch(kc, qk::kSelG, 1, 1);
+            lc.launch(kc, kernels::sparse_attention::kSelG, 1, 1);
             lc.launch(kx, 1, 1, 1);
           }
           lc.close();
           for (int w = 0; w < 3; ++w) replay(lc);
           double tc = 0;
           for (uint32_t i = 0; i < N; ++i) tc += replay(lc);
-          std::printf("bench-qsa-i4: decode 1 row, %u positions, the deep select (q4_qsa_cand + q4_qsa_select_cand) "
-                      "%.2f us against q4_qsa_select %.2f us\n", n * 4, tc / (N * R) * 1e6, tt / (N * R) * 1e6);
+          std::printf("bench-qsa-i4: decode 1 row, %u positions, the deep select (sparse_attention_select_cand + sparse_attention_select_from_cand) "
+                      "%.2f us against sparse_attention_select %.2f us\n", n * 4, tc / (N * R) * 1e6, tt / (N * R) * 1e6);
         }
         if (pf)   // a short turn deep in the cache: the first `rows` rows of the chunk alone, score + select, then
                   // score + the deep select (its pair at the prompt pass's 256 lanes)
           for (const uint32_t rows : {16u, 64u, 256u}) {
             Ctl cr(d.ctx);
             cr.at(4 * n - rows, rows);
-            l0::Mem cb = d.zeros(size_t(rows) * qk::kSelCandRow * 4);
-            l0::Kernel s1 = bind(*mods[1], "q4_qsa_score", qk::kScoreWg, {cr.m, bufs[3], bufs[4], bufs[0], stride});
-            l0::Kernel s2 = bind(*mods[1], "q4_qsa_select", qk::kPfSelectWg, {cr.m, bufs[0], stride, bufs[5], bufs[6]});
-            l0::Kernel s3 = bind(*mods[1], "q4_qsa_cand", qk::kPfSelectWg, {cr.m, bufs[0], stride, cb});
-            l0::Kernel s4 = bind(*mods[1], "q4_qsa_select_cand", qk::kPfSelectWg, {cr.m, bufs[0], stride, cb, bufs[5], bufs[6]});
+            l0::Mem cb = d.zeros(size_t(rows) * kernels::sparse_attention::kSelCandRow * 4);
+            l0::Kernel s1 = bind(*mods[1], "sparse_attention_select_score", kernels::sparse_attention::kScoreWg, {cr.m,
+                bufs[3], bufs[4], bufs[0], stride});
+            l0::Kernel s2 = bind(*mods[1], "sparse_attention_select", kernels::sparse_attention::kPfSelectWg, {cr.m,
+                bufs[0], stride, bufs[5], bufs[6]});
+            l0::Kernel s3 = bind(*mods[1], "sparse_attention_select_cand", kernels::sparse_attention::kPfSelectWg,
+                {cr.m, bufs[0], stride, cb});
+            l0::Kernel s4 = bind(*mods[1], "sparse_attention_select_from_cand", kernels::sparse_attention::kPfSelectWg,
+                {cr.m, bufs[0], stride, cb, bufs[5], bufs[6]});
             l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
             for (uint32_t r = 0; r < 4; ++r) {
-              la.launch(s1, (n + qk::kScoreWg - 1) / qk::kScoreWg, qk::pf_score_groups(rows), 1);
+              la.launch(s1, (n + kernels::sparse_attention::kScoreWg - 1) / kernels::sparse_attention::kScoreWg,
+                  kernels::sparse_attention::pf_score_groups(rows), 1);
               la.launch(s2, 1, rows, 1);
-              lb.launch(s1, (n + qk::kScoreWg - 1) / qk::kScoreWg, qk::pf_score_groups(rows), 1);
-              lb.launch(s3, qk::kSelG, rows, 1);
+              lb.launch(s1, (n + kernels::sparse_attention::kScoreWg - 1) / kernels::sparse_attention::kScoreWg,
+                  kernels::sparse_attention::pf_score_groups(rows), 1);
+              lb.launch(s3, kernels::sparse_attention::kSelG, rows, 1);
               lb.launch(s4, 1, rows, 1);
             }
             la.close();
@@ -2165,10 +2234,10 @@ int bench_qsa_i4(Dev& d, bool deep) {
 
 // ---- --bench-hc8 -------------------------------------------------------------------------------------------------
 int bench_hc8(Dev& d) {
-  const uint32_t R = 96, NC = 48, NR = 20, ROUNDS = 3, N = qk::kHcDownN;
+  const uint32_t R = 96, NC = 48, NR = 20, ROUNDS = 3, N = 336;
   const std::vector<uint16_t> rows = random_bf16(size_t(N) * HCN, -0.05f, 0.05f, 900);
-  const std::vector<uint16_t> up_rows = random_bf16(size_t(HCN) * qk::kHcLow, -0.15f, 0.15f, 901);
-  const I8Lin ld = quantise(rows, HCN, N), lu = quantise(up_rows, qk::kHcLow, HCN);
+  const std::vector<uint16_t> up_rows = random_bf16(size_t(HCN) * kernels::kFlashNext.hc_low, -0.15f, 0.15f, 901);
+  const I8Lin ld = quantise(rows, HCN, N), lu = quantise(up_rows, kernels::kFlashNext.hc_low, HCN);
   const std::vector<uint8_t> db8 = ld.blob(), ub8 = lu.blob();
   const std::vector<uint16_t> dbt = bf16_tiles(rows, HCN, N);
   std::vector<l0::Mem> dw8, dw, uw8;   // NC copies each: a launch reads its weights from memory
@@ -2232,7 +2301,7 @@ int bench_hc8(Dev& d) {
     mods.push_back(std::make_unique<l0::Module>(d.ctx, kernels::path(v)));
     Form f{v, {}, N / 16, 1, {}, 0, 0};
     for (uint32_t i = 0; i < NC; ++i)
-      f.k.push_back(bind(*mods.back(), "q4_hc_down_i8", qk::hc_down_i8_wg(), {dw8[i], xnb, ob}));
+      f.k.push_back(bind(*mods.back(), "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {dw8[i], xnb, ob}));
     return f;
   };
   // the pair: `down` then the int8 up-mix _I `up` over its output, grid (160, gy)
@@ -2243,25 +2312,26 @@ int bench_hc8(Dev& d) {
     f.gx2 = D / 16;
     f.gy2 = gy;
     for (uint32_t i = 0; i < NC; ++i)
-      f.k2.push_back(bind(*mods.back(), "q4_hc_up_mix",
-                          up.find("_R") != std::string::npos ? qk::kUpMixWg : qk::up_mix_wg(gy),
+      f.k2.push_back(bind(*mods.back(), "residual_hyper_up_mix",
+                          up.find("_R") != std::string::npos ? kernels::residual::kUpMixWg : kernels::residual::up_mix_wg(gy),
                           {ctl.m, ob, uw8[i], xnb, xb, ijb}));
     return f;
   };
   for (uint32_t M = 1; M <= 4; ++M) {
     // the activation form: the down writes the activations (_A), the up-mix reads them - at M >= 2 in the _R<M>C16
     // form (the M rows in one work-group, grid (160, 1))
-    const kernels::GemvBf16Tiling t = kernels::gemv_bf16_tiling(N);
-    const std::string vb = kernels::gemv_bf16_variant(M, HCN, N, t), vk = qk::hc_down_i8_variant(M, true),
-                      va = qk::hc_down_i8_variant(M, true, true), uk = qk::hc_up_mix_variant(M, true, true),
-                      ua = "q4_hc_up_mix_M" + std::to_string(M) + "_I" +
+    const kernels::linear::GemvBf16Tiling t = kernels::linear::gemv_bf16_tiling(N);
+    const std::string vb = kernels::linear::gemv_bf16_variant(M, HCN, N, t), vk =
+        kernels::residual::hc_down_i8_variant(M, true),
+                      va = kernels::residual::hc_down_i8_variant(M, true, true), uk = kernels::residual::hc_up_mix_variant(M, true, true),
+                      ua = "residual_hyper_up_mix_M" + std::to_string(M) + "_I" +
                            (M > 1 ? "_R" + std::to_string(M) + "C16" : "") + "_Q8_B_A";
     if (!built(vb) || !built(vk) || !built(va) || !built(uk) || !built(ua)) continue;
     ctl.at(7, M);
     mods.push_back(std::make_unique<l0::Module>(d.ctx, kernels::path(vb)));
     Form fb{vb, {}, N / t.cols, 1, {}, 0, 0};
     for (uint32_t i = 0; i < NC; ++i)
-      fb.k.push_back(bind(*mods.back(), "gemv_bf16", t.cols * t.ksplit, {dw[i], xnb, ob}));
+      fb.k.push_back(bind(*mods.back(), "linear_step_bf16", t.cols * t.ksplit, {dw[i], xnb, ob}));
     Form fk = down_form(vk), fa = down_form(va);
     pair("down||inject {10240, 336}", M, fb, fk);
     pair("down||inject {10240, 336}, lead 4 (the activations written)", M, fk, fa);
@@ -2286,17 +2356,17 @@ int bench_hc8(Dev& d) {
 }
 
 // ---- --bench-hc-rows ----------------------------------------------------------------------------------------------
-// The down||inject and final mixer's down GEMVs (q4_hc_down_i8) at the row lists' M (4, 5..8, 16; --shapes: that set's
+// The down||inject and final mixer's down GEMVs (residual_hyper_down_i8) at the row lists' M (4, 5..8, 16; --shapes: that set's
 // widths): the lists' binary (every row in each of the N / 16 work-groups) against its _R<mr> builds (mr rows a
 // work-group, grid (N / 16, M / mr)) - every output bitwise the lists' from the same inputs, then lists of 96
 // launches over 48 weight copies, 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median round in us
 // a launch.
 // ---- --bench-hc-dpas ------------------------------------------------------------------------------------------------
 // q4m's (or Flash-Next's) hyper-connection down (down||inject, the final mixer's) at 1 and 8 rows as the lists bind it
-// (the DPAS, q4_hc.cl DN_DPAS) against its scalar chain's _SC build: the largest difference relative to the column's
+// (the DPAS, residual/hyper.cl DN_DPAS) against its scalar chain's _SC build: the largest difference relative to the column's
 // largest value, then lists of 96 launches over 48 weight copies (the weights come cold), 3 warm-up replays, 3 rounds
 // of 20 replays A / B interleaved; the median in us a launch and the weights' GB/s.
-int bench_hc_dpas(Dev& d, const qk::Q4Shapes& sh) {
+int bench_hc_dpas(Dev& d, const kernels::ShapeSet& sh) {
   const uint32_t R = 96, NC = 48, NR = 20, ROUNDS = 3, HCN = sh.hc_n();
   const auto replay = [&](l0::CmdList& l) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -2307,21 +2377,21 @@ int bench_hc_dpas(Dev& d, const qk::Q4Shapes& sh) {
   int ran = 0;
   for (uint32_t M : {1u, 8u})
   for (bool inject : {true, false}) {
-    const uint32_t N = inject ? qk::hc_down_rows(sh) : sh.hc_low, mr = qk::hc_down_i8_mr(M), gy = mr ? M / mr : 1;
-    const bool act = qk::up_mix_kr(M) != 0;
+    const uint32_t N = inject ? kernels::residual::hc_down_rows(sh) : sh.hc_low, mr = kernels::residual::hc_down_i8_mr(M), gy = mr ? M / mr : 1;
+    const bool act = kernels::residual::up_mix_kr(M) != 0;
     const I8Lin l = quantise(random_bf16(size_t(N) * HCN, -0.05f, 0.05f, 960 + inject), HCN, N);
     std::vector<l0::Mem> w;
     for (uint32_t i = 0; i < NC; ++i) w.push_back(d.upload(l.blob()));
     const double gb = double(l.blob().size()) * 1e-9;
-    const std::string base = qk::hc_down_i8_variant(M, inject, act, sh, mr, true),
-                      v = qk::hc_down_i8_variant(M, inject, act, sh, mr);
+    const std::string base = kernels::residual::hc_down_i8_variant(M, inject, act, sh, mr, true),
+                      v = kernels::residual::hc_down_i8_variant(M, inject, act, sh, mr);
     if (!built(base) || !built(v)) continue;
     ++ran;
     l0::Mem xb = d.upload(random_bf16(size_t(M) * HCN, -2.f, 2.f, 970 + M)), oa = d.zeros(size_t(M) * N * 4),
             ob = d.zeros(size_t(M) * N * 4);
     l0::Module ma(d.ctx, kernels::path(base)), mb(d.ctx, kernels::path(v));
-    launch(d, ma, "q4_hc_down_i8", qk::hc_down_i8_wg(), {N / 16, gy, 1}, {w[0], xb, oa});
-    launch(d, mb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {N / 16, gy, 1}, {w[0], xb, ob});
+    launch(d, ma, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {N / 16, gy, 1}, {w[0], xb, oa});
+    launch(d, mb, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {N / 16, gy, 1}, {w[0], xb, ob});
     const std::vector<float> want = d.read<float>(oa, size_t(M) * N), got = d.read<float>(ob, size_t(M) * N);
     float worst = 0.f;   // the largest |difference| relative to the column's largest |value|
     const std::mdspan wv(want.data(), M, N), gv(got.data(), M, N);
@@ -2336,8 +2406,8 @@ int bench_hc_dpas(Dev& d, const qk::Q4Shapes& sh) {
     l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
     std::vector<l0::Kernel> ka, kb;
     for (uint32_t i = 0; i < NC; ++i) {
-      ka.push_back(bind(ma, "q4_hc_down_i8", qk::hc_down_i8_wg(), {w[i], xb, oa}));
-      kb.push_back(bind(mb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {w[i], xb, ob}));
+      ka.push_back(bind(ma, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {w[i], xb, oa}));
+      kb.push_back(bind(mb, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {w[i], xb, ob}));
     }
     for (uint32_t r = 0; r < R; ++r) {
       la.launch(ka[r % NC], N / 16, gy, 1);
@@ -2385,39 +2455,39 @@ std::pair<double, double> ab_us(Dev& d, l0::CmdList& la, l0::CmdList& lb, uint32
 
 // ---- --bench-hc-norm-tree -----------------------------------------------------------------------------------------
 // The decode rows' combine + norm (the mixer's _S8 and the MoE's _Y) at 1, 2, 4, 8 and 16 rows as the lists bind it
-// (the two-barrier sum, the norm's weights read first: q4_hc.cl HC_TREE; --shapes, default q4m) against the form
+// (the two-barrier sum, the norm's weights read first: residual/hyper.cl HC_TREE; --shapes, default q4m) against the form
 // before (_T0): H and xn bitwise the lists' from the same inputs, then lists of 96 launches over 48 norm weight copies
 // (H and the source shared, as a list's layers share them), A / B as ab_us.
-int bench_hc_norm_tree(Dev& d, const qk::Q4Shapes& sh) {
+int bench_hc_norm_tree(Dev& d, const kernels::ShapeSet& sh) {
   const uint32_t R = 96, NC = 48, HC = sh.hc, HD = sh.hidden, HN = sh.hc_n();
   std::printf("bench-hc-norm-tree (%s): %u launches a list over %u norm weight copies\n", sh.name, R, NC);
   std::vector<l0::Mem> nw;
   for (uint32_t i = 0; i < NC; ++i) nw.push_back(d.upload(random_f32(size_t(HN), -0.5f, 0.5f, 1040 + i)));
   int bad = 0, ran = 0;
-  for (qk::HcSrc src : {qk::HcSrc::Slices, qk::HcSrc::Y})
+  for (kernels::residual::HcSrc src : {kernels::residual::HcSrc::Slices, kernels::residual::HcSrc::Y})
     for (uint32_t M : {1u, 2u, 4u, 8u, 16u}) {
-      const std::string v = qk::hc_combine_norm_variant(M, src, 8, true, sh),
-                        base = qk::hc_combine_norm_variant(M, src, 8, true, sh, true);
+      const std::string v = kernels::residual::hc_combine_norm_variant(M, src, 8, true, sh),
+                        base = kernels::residual::hc_combine_norm_variant(M, src, 8, true, sh, true);
       if (!built(v) || !built(base)) continue;
       ++ran;
       Ctl ctl(d.ctx);
       ctl.at(100, M);
       const std::vector<uint16_t> h0 = random_bf16(size_t(M) * HN, -2.f, 2.f, 1050 + M);
-      l0::Mem srcb = src == qk::HcSrc::Y ? d.upload(random_bf16(size_t(M) * HD, -2.f, 2.f, 1060 + M))
+      l0::Mem srcb = src == kernels::residual::HcSrc::Y ? d.upload(random_bf16(size_t(M) * HD, -2.f, 2.f, 1060 + M))
                                          : d.upload(random_f32(size_t(8) * M * HD, -0.3f, 0.3f, 1060 + M)),
               inj = d.upload(bf16_vals(size_t(M) * HC, 0.f, 2.f, 1070 + M)), ha = d.upload(h0), hb = d.upload(h0),
               xa = d.zeros(size_t(M) * HN * 2), xb = d.zeros(size_t(M) * HN * 2);
       l0::Module ma(d.ctx, kernels::path(base)), mb(d.ctx, kernels::path(v));
-      launch(d, ma, "q4_hc_combine_norm", qk::kHcWg, {HC, M, 1}, {ctl.m, ha, srcb, inj, nw[0], xa});
-      launch(d, mb, "q4_hc_combine_norm", qk::kHcWg, {HC, M, 1}, {ctl.m, hb, srcb, inj, nw[0], xb});
+      launch(d, ma, "residual_hyper_combine_norm", kernels::residual::kHcWg, {HC, M, 1}, {ctl.m, ha, srcb, inj, nw[0], xa});
+      launch(d, mb, "residual_hyper_combine_norm", kernels::residual::kHcWg, {HC, M, 1}, {ctl.m, hb, srcb, inj, nw[0], xb});
       const bool same = d.read<uint16_t>(ha, size_t(M) * HN) == d.read<uint16_t>(hb, size_t(M) * HN) &&
                         d.read<uint16_t>(xa, size_t(M) * HN) == d.read<uint16_t>(xb, size_t(M) * HN);
       bad += !same;
       l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
       std::vector<l0::Kernel> ka, kb;
       for (uint32_t i = 0; i < NC; ++i) {
-        ka.push_back(bind(ma, "q4_hc_combine_norm", qk::kHcWg, {ctl.m, ha, srcb, inj, nw[i], xa}));
-        kb.push_back(bind(mb, "q4_hc_combine_norm", qk::kHcWg, {ctl.m, hb, srcb, inj, nw[i], xb}));
+        ka.push_back(bind(ma, "residual_hyper_combine_norm", kernels::residual::kHcWg, {ctl.m, ha, srcb, inj, nw[i], xa}));
+        kb.push_back(bind(mb, "residual_hyper_combine_norm", kernels::residual::kHcWg, {ctl.m, hb, srcb, inj, nw[i], xb}));
       }
       for (uint32_t r = 0; r < R; ++r) {
         la.launch(ka[r % NC], HC, M, 1);
@@ -2433,7 +2503,7 @@ int bench_hc_norm_tree(Dev& d, const qk::Q4Shapes& sh) {
   return bad || !ran ? 1 : 0;
 }
 
-int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
+int bench_hc_rows(Dev& d, const kernels::ShapeSet& sh) {
   const uint32_t R = 96, NC = 48, NR = 20, ROUNDS = 3, HCN = sh.hc_n();
   const auto replay = [&](l0::CmdList& l) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -2445,30 +2515,30 @@ int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
               "replays interleaved A / B; the median round\n", sh.name, R, NC, ROUNDS, NR);
   int bad = 0;
   for (bool inject : {true, false}) {
-    const uint32_t N = inject ? qk::hc_down_rows(sh) : sh.hc_low;
+    const uint32_t N = inject ? kernels::residual::hc_down_rows(sh) : sh.hc_low;
     const I8Lin l = quantise(random_bf16(size_t(N) * HCN, -0.05f, 0.05f, 960 + inject), HCN, N);
     std::vector<l0::Mem> w;
     for (uint32_t i = 0; i < NC; ++i) w.push_back(d.upload(l.blob()));
     for (uint32_t M : {4u, 5u, 6u, 7u, 8u, 16u}) {
-      const std::string base = qk::hc_down_i8_variant(M, inject, false, sh);
+      const std::string base = kernels::residual::hc_down_i8_variant(M, inject, false, sh);
       if (!built(base)) continue;
       l0::Mem xb = d.upload(random_bf16(size_t(M) * HCN, -2.f, 2.f, 970 + M)), oa = d.zeros(size_t(M) * N * 4),
               ob = d.zeros(size_t(M) * N * 4);
       l0::Module ma(d.ctx, kernels::path(base));
-      launch(d, ma, "q4_hc_down_i8", qk::hc_down_i8_wg(), {N / 16, 1, 1}, {w[0], xb, oa});
+      launch(d, ma, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {N / 16, 1, 1}, {w[0], xb, oa});
       const std::vector<float> want = d.read<float>(oa, size_t(M) * N);
       for (uint32_t mr : {1u, 2u, 4u, 8u}) {
-        const std::string v = qk::hc_down_i8_variant(M, inject, false, sh, mr);
+        const std::string v = kernels::residual::hc_down_i8_variant(M, inject, false, sh, mr);
         if (mr >= M || M % mr != 0 || !built(v)) continue;
         l0::Module mb(d.ctx, kernels::path(v));
-        launch(d, mb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {N / 16, M / mr, 1}, {w[0], xb, ob});
+        launch(d, mb, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {N / 16, M / mr, 1}, {w[0], xb, ob});
         const bool same = d.read<float>(ob, size_t(M) * N) == want;
         bad += !same;
         l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
         std::vector<l0::Kernel> ka, kb;
         for (uint32_t i = 0; i < NC; ++i) {
-          ka.push_back(bind(ma, "q4_hc_down_i8", qk::hc_down_i8_wg(), {w[i], xb, oa}));
-          kb.push_back(bind(mb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {w[i], xb, ob}));
+          ka.push_back(bind(ma, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {w[i], xb, oa}));
+          kb.push_back(bind(mb, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {w[i], xb, ob}));
         }
         for (uint32_t r = 0; r < R; ++r) {
           la.launch(ka[r % NC], N / 16, 1, 1);
@@ -2489,23 +2559,23 @@ int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
       }
     }
   }
-  // the pair down + up-mix at the M the lists bind the up-mix's _KR8_A (kernels::qwen4exp::up_mix_kr): the raw-sum
+  // the pair down + up-mix at the M the lists bind the up-mix's _KR8_A (kernels::residual::up_mix_kr): the raw-sum
   // forms (the down's raw sums, the up-mix's work-group of 64 a row computing the activations) against the lists'
   // (the down's _A, the up-mix's _KR8_A) - x and inj bitwise, then lists of 96 pairs, the same replays
   const uint32_t D = sh.hidden, LOW = sh.hc_low;
   for (bool inject : {true, false}) {
-    const uint32_t DN = inject ? qk::hc_down_rows(sh) : LOW;
+    const uint32_t DN = inject ? kernels::residual::hc_down_rows(sh) : LOW;
     const I8Lin ld = quantise(random_bf16(size_t(DN) * HCN, -0.05f, 0.05f, 1000 + inject), HCN, DN);
     const I8Lin lu = quantise(random_bf16(size_t(HCN) * LOW, -0.15f, 0.15f, 1010 + inject), LOW, HCN);
     std::vector<l0::Mem> wd, wu;
     for (uint32_t i = 0; i < NC; ++i) wd.push_back(d.upload(ld.blob())), wu.push_back(d.upload(lu.blob()));
     for (uint32_t M : {5u, 6u, 7u, 8u, 16u}) {
-      const uint32_t mr = qk::hc_down_i8_mr(M), gd = mr ? M / mr : 1, gu = qk::up_mix_groups(M),
-                     wg = qk::up_mix_wg(M, sh);
-      const std::string dbase = qk::hc_down_i8_variant(M, inject, false, sh, mr),
-                        ubase = "q4_hc_up_mix_M" + std::to_string(M) + (inject ? "_I" : "") + "_Q8_B" + qk::hc_tag(sh),
-                        dnew = qk::hc_down_i8_variant(M, inject, true, sh, mr),
-                        unew = qk::hc_up_mix_variant(M, inject, true, sh);
+      const uint32_t mr = kernels::residual::hc_down_i8_mr(M), gd = mr ? M / mr : 1, gu = kernels::residual::up_mix_groups(M),
+                     wg = kernels::residual::up_mix_wg(M, sh);
+      const std::string dbase = kernels::residual::hc_down_i8_variant(M, inject, false, sh, mr),
+                        ubase = "residual_hyper_up_mix_M" + std::to_string(M) + (inject ? "_I" : "") + "_Q8_B" + kernels::hc_tag(sh),
+                        dnew = kernels::residual::hc_down_i8_variant(M, inject, true, sh, mr),
+                        unew = kernels::residual::hc_up_mix_variant(M, inject, true, sh);
       if (!built(dbase) || !built(ubase) || !built(dnew) || !built(unew)) continue;
       Ctl ctl(d.ctx);
       ctl.at(100, M);
@@ -2514,20 +2584,20 @@ int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
               ia = d.zeros(size_t(M) * 16), ib = d.zeros(size_t(M) * 16);
       l0::Module mda(d.ctx, kernels::path(dbase)), mdb(d.ctx, kernels::path(dnew)), mua(d.ctx, kernels::path(ubase)),
           mub(d.ctx, kernels::path(unew));
-      launch(d, mda, "q4_hc_down_i8", qk::hc_down_i8_wg(), {DN / 16, gd, 1}, {wd[0], xnb, oa});
-      launch(d, mua, "q4_hc_up_mix", qk::kUpMixWg, {D / 16, M, 1}, {ctl.m, oa, wu[0], xnb, xa, ia});
-      launch(d, mdb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {DN / 16, gd, 1}, {wd[0], xnb, ob});
-      launch(d, mub, "q4_hc_up_mix", wg, {D / 16, gu, 1}, {ctl.m, ob, wu[0], xnb, xb, ib});
+      launch(d, mda, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {DN / 16, gd, 1}, {wd[0], xnb, oa});
+      launch(d, mua, "residual_hyper_up_mix", kernels::residual::kUpMixWg, {D / 16, M, 1}, {ctl.m, oa, wu[0], xnb, xa, ia});
+      launch(d, mdb, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {DN / 16, gd, 1}, {wd[0], xnb, ob});
+      launch(d, mub, "residual_hyper_up_mix", wg, {D / 16, gu, 1}, {ctl.m, ob, wu[0], xnb, xb, ib});
       const bool same = d.read<uint16_t>(xb, size_t(M) * D) == d.read<uint16_t>(xa, size_t(M) * D) &&
                         d.read<float>(ib, size_t(M) * 4) == d.read<float>(ia, size_t(M) * 4);
       bad += !same;
       l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
       std::vector<l0::Kernel> kda, kua, kdb, kub;
       for (uint32_t i = 0; i < NC; ++i) {
-        kda.push_back(bind(mda, "q4_hc_down_i8", qk::hc_down_i8_wg(), {wd[i], xnb, oa}));
-        kua.push_back(bind(mua, "q4_hc_up_mix", qk::kUpMixWg, {ctl.m, oa, wu[i], xnb, xa, ia}));
-        kdb.push_back(bind(mdb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {wd[i], xnb, ob}));
-        kub.push_back(bind(mub, "q4_hc_up_mix", wg, {ctl.m, ob, wu[i], xnb, xb, ib}));
+        kda.push_back(bind(mda, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {wd[i], xnb, oa}));
+        kua.push_back(bind(mua, "residual_hyper_up_mix", kernels::residual::kUpMixWg, {ctl.m, oa, wu[i], xnb, xa, ia}));
+        kdb.push_back(bind(mdb, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {wd[i], xnb, ob}));
+        kub.push_back(bind(mub, "residual_hyper_up_mix", wg, {ctl.m, ob, wu[i], xnb, xb, ib}));
       }
       for (uint32_t r = 0; r < R; ++r) {
         la.launch(kda[r % NC], DN / 16, gd, 1);
@@ -2553,7 +2623,7 @@ int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
   // the 16-row lists' pair (the down's _A_R8 + the up-mix's _KR16_A) against the _A_R2 + _KR8_A pair:
   // x and inj bitwise, then the same replays
   for (bool inject : {true, false}) {
-    const uint32_t M = 16, DN = inject ? qk::hc_down_rows(sh) : LOW;
+    const uint32_t M = 16, DN = inject ? kernels::residual::hc_down_rows(sh) : LOW;
     const I8Lin ld = quantise(random_bf16(size_t(DN) * HCN, -0.05f, 0.05f, 1000 + inject), HCN, DN);
     const I8Lin lu = quantise(random_bf16(size_t(HCN) * LOW, -0.15f, 0.15f, 1010 + inject), LOW, HCN);
     std::vector<l0::Mem> wd, wu;
@@ -2571,8 +2641,8 @@ int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
     const std::string I = inject ? "_I" : "";
     const auto arm = [&](uint32_t mr, uint32_t kr) {
       auto a = std::make_unique<Arm>();
-      a->dn = "q4_hc_down_i8_M16_N" + std::to_string(DN) + "_KS32_A_R" + std::to_string(mr) + qk::hc_tag(sh);
-      a->up = "q4_hc_up_mix_M16" + I + "_Q8_B_KR" + std::to_string(kr) + "_A" + qk::hc_tag(sh);
+      a->dn = "residual_hyper_down_i8_M16_N" + std::to_string(DN) + "_KS32_A_R" + std::to_string(mr) + kernels::hc_tag(sh);
+      a->up = "residual_hyper_up_mix_M16" + I + "_Q8_B_KR" + std::to_string(kr) + "_A" + kernels::hc_tag(sh);
       a->gd = M / mr;
       a->gu = M / kr;
       if (!built(a->dn) || !built(a->up)) return std::unique_ptr<Arm>();
@@ -2582,15 +2652,15 @@ int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
       a->md = std::make_unique<l0::Module>(d.ctx, kernels::path(a->dn));
       a->mu = std::make_unique<l0::Module>(d.ctx, kernels::path(a->up));
       for (uint32_t i = 0; i < NC; ++i) {
-        a->kd.push_back(bind(*a->md, "q4_hc_down_i8", qk::hc_down_i8_wg(), {wd[i], xnb, a->b[0]}));
-        a->ku.push_back(bind(*a->mu, "q4_hc_up_mix", qk::up_mix_wg(M, sh), {ctl.m, a->b[0], wu[i], xnb, a->b[1], a->b[2]}));
+        a->kd.push_back(bind(*a->md, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {wd[i], xnb, a->b[0]}));
+        a->ku.push_back(bind(*a->mu, "residual_hyper_up_mix", kernels::residual::up_mix_wg(M, sh), {ctl.m, a->b[0], wu[i], xnb, a->b[1], a->b[2]}));
       }
       return a;
     };
     const auto base = arm(2, 8);
     if (!base) continue;
     {
-      const uint32_t mr = qk::hc_down_i8_mr(M), kr = qk::up_mix_kr(M);
+      const uint32_t mr = kernels::residual::hc_down_i8_mr(M), kr = kernels::residual::up_mix_kr(M);
       const auto b = arm(mr, kr);
       if (!b) continue;
       l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
@@ -2635,7 +2705,7 @@ int bench_hc_rows(Dev& d, const qk::Q4Shapes& sh) {
 // starts from the same values, primed by one step that left the pending rows. Every output (gdn_o, state, ring, pending
 // rows) bitwise across the arms, then lists of 30 layers' worth of launches (one state a layer), 3 warm-up replays, 3
 // rounds of 20 replays A / B / C interleaved; the median round in us a layer.
-int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
+int bench_gdn_runs(Dev& d, const kernels::ShapeSet& sh) {
   constexpr uint32_t L = 30, NR = 20, ROUNDS = 3;
   const std::vector<std::vector<uint32_t>> layouts = {{4, 4},          {4, 4, 4},          {4, 4, 4, 4},
                                                       {8, 8},          {8, 4, 4},          {4, 4, 4, 4, 4},
@@ -2645,15 +2715,15 @@ int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
   for (const uint32_t div : {1u, 2u})
     for (const std::vector<uint32_t>& lay : layouts) {
       const uint32_t Z = uint32_t(lay.size()), MR = *std::max_element(lay.begin(), lay.end());
-      const uint32_t KH = sh.gdn_k_heads / div, VH = sh.gdn_v_heads / div, CONV = (2 * KH + VH) * qk::kGdnHd,
-                     QN = CONV + VH * qk::kGdnHd, ON = VH * qk::kGdnHd;
+      const uint32_t KH = sh.gdn_k_heads / div, VH = sh.gdn_v_heads / div, CONV = (2 * KH + VH) * kernels::kGdnHd,
+                     QN = CONV + VH * kernels::kGdnHd, ON = VH * kernels::kGdnHd;
       const auto one_v = [&](uint32_t m) {
-        return "gdn_step_defer_M" + std::to_string(m) + kernels::gdn_suffix(KH, VH) + "_G1";
+        return "delta_step_defer_M" + std::to_string(m) + kernels::gdn_suffix(KH, VH) + "_G1";
       };
-      const uint32_t R = qk::runs_build(Z);
+      const uint32_t R = kernels::runs_build(Z);
       const std::string vr = one_v(MR) + "_RUNS" + std::to_string(R), vc = vr + "_C128";
       // arm A: _RUNS4 at 4 rows up to 4 requests, else a launch a run
-      const bool narrow = MR == qk::kMtpVerifyRows && Z <= 4;
+      const bool narrow = MR == kernels::kMtpVerifyRows && Z <= 4;
       if (!built(vr) || (R == 4 && !built(vc)) || !built(one_v(4)) || !built(one_v(MR))) continue;
       std::vector<std::string> arms{vr};   // arms 1..: the build the list binds, then the others that are built
       if (built(vc)) arms.push_back(vc);
@@ -2667,11 +2737,11 @@ int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
       std::array<uint64_t, 2> run_r0{}, run_n{};
       for (uint32_t z = 0; z < Z; ++z)
         run_r0[z / 8] |= uint64_t(r0[z]) << (8 * (z % 8)), run_n[z / 8] |= uint64_t(lay[z]) << (8 * (z % 8));
-      const size_t ring_b = size_t(32) * CONV * 2, state_b = size_t(VH) * qk::kGdnHd * qk::kGdnHd * 4,
-                   pend_b = 2 * kernels::gdn_pend_layer_bytes(KH, VH), small_b = size_t(1) << 22;
+      const size_t ring_b = size_t(32) * CONV * 2, state_b = size_t(VH) * kernels::kGdnHd * kernels::kGdnHd * 4,
+                   pend_b = 2 * kernels::delta::gdn_pend_layer_bytes(KH, VH), small_b = size_t(1) << 22;
       // the partials hold the build's rows past the last run's first (the lists' scratch does)
       const std::vector<float> part = random_f32(size_t(r0[Z - 1] + MR) * QN, -1.f, 1.f, 990),
-                               ab = random_f32(size_t(rows) * qk::kAbN, -1.f, 1.f, 991),
+                               ab = random_f32(size_t(rows) * kernels::kAbN, -1.f, 1.f, 991),
                                small = random_f32(small_b / 4, -0.3f, -0.01f, 992);
       const std::vector<uint16_t> ring0 = random_bf16(ring_b / 2, -1.f, 1.f, 993);
       const std::vector<float> state0 = random_f32(state_b / 4, -0.05f, 0.05f, 994);
@@ -2700,11 +2770,11 @@ int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
         return *m;
       };
       const auto one = [&](Req& r, uint32_t z, uint32_t l, const l0::Mem& o) {
-        l0::Kernel k = mod(one_v(lay[z])).kernel("gdn_step");
+        l0::Kernel k = mod(one_v(lay[z])).kernel("delta_step");
         k.group_size(256);
         k.arg_ptr(0, r.ctl->m.ptr());
         k.arg_ptr(1, static_cast<const float*>(pb.ptr()) + size_t(r0[z]) * QN);
-        k.arg_ptr(2, static_cast<const float*>(abb.ptr()) + size_t(r0[z]) * qk::kAbN);
+        k.arg_ptr(2, static_cast<const float*>(abb.ptr()) + size_t(r0[z]) * kernels::kAbN);
         k.arg_ptr(3, smb.ptr());
         k.arg_ptr(4, r.ring.ptr());
         k.arg_ptr(5, r.state[l].ptr());
@@ -2713,7 +2783,7 @@ int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
         return k;
       };
       const auto runs = [&](const std::string& v, std::vector<Req>& rr, uint32_t l, const l0::Mem& o) {
-        l0::Kernel k = mod(v).kernel("gdn_step");
+        l0::Kernel k = mod(v).kernel("delta_step");
         k.group_size(256);
         k.arg_ptr(0, rr[0].ctl->m.ptr());
         k.arg_ptr(1, pb.ptr());
@@ -2751,7 +2821,7 @@ int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
         else
           ks.push_back({runs(arms[a - 1], rq[a], l, out[a]), Z});
       };
-      const auto chunks = [&](uint32_t a) { return a && arms[a - 1] == vc ? 1u : qk::kGdnDeferChunks; };
+      const auto chunks = [&](uint32_t a) { return a && arms[a - 1] == vc ? 1u : kernels::delta::kGdnDeferChunks; };
       const auto run_arm = [&](uint32_t a, uint32_t l) {
         std::vector<std::pair<l0::Kernel, uint32_t>> ks;
         arm(a, l, ks);
@@ -2846,7 +2916,7 @@ int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
 }
 
 // ---- --bench-attn-runs ---------------------------------------------------------------------------------------------
-// The several-request verify's QSA K / V write and attention (attn_prep + q4_qsa_attn + q4_qsa_reduce, the pool form)
+// The several-request verify's QSA K / V write and attention (attention_step_prep + sparse_attention_step + sparse_attention_step_reduce, the pool form)
 // at each run layout a list takes: 2, 3 or 4 requests at 4 rows and beside the drafter two at 8 or one at 8 and two at
 // 4 (a 16-row list), two at 4 in the 8-row one (q4m); one card's heads and the tp card's half; bf16 and int8 KV. Arm A is
 // what the lists ran before - each run its own launches at its rows, its q||gate||k||v slices copied into its scratch
@@ -2855,11 +2925,11 @@ int bench_gdn_runs(Dev& d, const qk::Q4Shapes& sh) {
 // pages interleaved with the others'), each row a 2052-position list of its request's positions up to its own. The
 // outputs (attn_out, every K / V row and scale of the pool) bitwise across the arms, then lists of 10 layers' worth
 // (a pool a layer), 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median round in us a layer.
-int bench_attn_runs(Dev& d, const qk::Q4Shapes& sh) {
+int bench_attn_runs(Dev& d, const kernels::ShapeSet& sh) {
   constexpr uint32_t L = 10, NR = 20, ROUNDS = 3, HD = 256, PG = 2048, PAGES = 3, LIST = 2052;
   std::vector<std::pair<uint32_t, std::vector<uint32_t>>> layouts = {
       {16, {4, 4}}, {16, {4, 4, 4}}, {16, {4, 4, 4, 4}}, {16, {8, 8}}, {16, {8, 4, 4}}};
-  if (&sh == &qk::kQwen4Moe) layouts.push_back({8, {4, 4}});
+  if (&sh == &kernels::kQwen4Moe) layouts.push_back({8, {4, 4}});
   int bad = 0, ran = 0;
   for (const uint32_t div : {1u, 2u})
     for (const bool kv8 : {false, true})
@@ -2867,15 +2937,17 @@ int bench_attn_runs(Dev& d, const qk::Q4Shapes& sh) {
         const uint32_t Z = uint32_t(lay.size()), QH = sh.q_heads / div, KVH = sh.kv_heads / div;
         const uint32_t QN = 2 * QH * HD + 2 * KVH * HD, kvn = KVH * HD;
         const auto prep_v = [&](uint32_t M) {
-          const std::string v = div == 1 ? qk::attn_prep_q4_variant(M, 2, sh) : qk::tp_attn_prep_variant(M, sh);
-          return kv8 ? qk::kv8_variant(v) : v;
+          const std::string v = div == 1 ? kernels::attention::attn_prep_shape_variant(M, 2,
+              sh) : kernels::attention::tp_attn_prep_variant(M, sh);
+          return kv8 ? kernels::kv8_variant(v) : v;
         };
         const auto attn_v = [&](uint32_t M) {
-          const std::string v = div == 1 ? qk::qsa_attn_variant(M, sh) : qk::tp_qsa_attn_variant(M, sh);
-          return kv8 ? qk::list_kv8_variant(v) : v;
+          const std::string v = div == 1 ? kernels::sparse_attention::qsa_attn_variant(M,
+              sh) : kernels::sparse_attention::tp_qsa_attn_variant(M, sh);
+          return kv8 ? kernels::list_kv8_variant(v) : v;
         };
-        const std::string pb = kernels::kv_paged(qk::runs_variant(prep_v(MA))),
-                          ab = kernels::kv_paged(qk::runs_variant(attn_v(MA)));
+        const std::string pb = kernels::kv_paged(kernels::runs_variant(prep_v(MA))),
+                          ab = kernels::kv_paged(kernels::runs_variant(attn_v(MA)));
         bool have = built(pb) && built(ab);
         for (const uint32_t n : lay) have = have && built(kernels::kv_paged(prep_v(n))) && built(kernels::kv_paged(attn_v(n)));
         if (!have) continue;
@@ -2915,7 +2987,7 @@ int bench_attn_runs(Dev& d, const qk::Q4Shapes& sh) {
         for (uint32_t l = 0; l < L; ++l) pools.push_back({make_pool(2700 + l), make_pool(2700 + l)});
         std::vector<l0::Mem> tables;
         std::vector<std::unique_ptr<Ctl>> ctl;
-        std::vector<uint32_t> lists(size_t(MA) * qk::kListRow, 0);
+        std::vector<uint32_t> lists(size_t(MA) * kernels::sparse_attention::kListRow, 0);
         for (uint32_t z = 0; z < Z; ++z) {
           std::vector<uint32_t> t(8, 0);
           for (uint32_t i = 0; i < PAGES; ++i) t[i] = i * Z + z;
@@ -2928,9 +3000,9 @@ int bench_attn_runs(Dev& d, const qk::Q4Shapes& sh) {
             for (uint32_t i = 0; i < all.size(); ++i) all[i] = i;
             std::shuffle(all.begin(), all.end(), rng);
             std::sort(all.begin(), all.begin() + LIST);
-            uint32_t* row = &lists[size_t(r0[z] + m) * qk::kListRow];
+            uint32_t* row = &lists[size_t(r0[z] + m) * kernels::sparse_attention::kListRow];
             std::copy(all.begin(), all.begin() + LIST, row);
-            row[qk::kCountWord] = LIST;
+            row[kernels::sparse_attention::kCountWord] = LIST;
           }
         }
         const std::vector<float> part_h = random_f32(size_t(2) * MA * QN, -2.f, 2.f, 2801),
@@ -2943,13 +3015,14 @@ int bench_attn_runs(Dev& d, const qk::Q4Shapes& sh) {
         };
         const auto scr = [&](uint32_t M) {
           return Scr{d.zeros(size_t(2) * M * QN * 4), d.zeros(size_t(M) * QH * HD * 4), d.zeros(size_t(M) * QH * HD * 4),
-                     d.zeros(size_t(QH) * qk::kAttnTgt * M * qk::kAttnPart * 4), d.zeros(size_t(M) * QH * HD * 2),
-                     d.zeros(size_t(M) * qk::kListRow * 4)};
+                     d.zeros(size_t(QH) * kernels::sparse_attention::kAttnTgt * M * kernels::sparse_attention::kAttnPart * 4), d.zeros(size_t(M) * QH * HD * 2),
+                     d.zeros(size_t(M) * kernels::sparse_attention::kListRow * 4)};
         };
         std::vector<Scr> sa;
         for (uint32_t z = 0; z < Z; ++z) {
           sa.push_back(scr(lay[z]));
-          d.imm.copy(sa[z].list.ptr(), &lists[size_t(r0[z]) * qk::kListRow], size_t(lay[z]) * qk::kListRow * 4);
+          d.imm.copy(sa[z].list.ptr(), &lists[size_t(r0[z]) * kernels::sparse_attention::kListRow],
+              size_t(lay[z]) * kernels::sparse_attention::kListRow * 4);
         }
         Scr sb = scr(MA);
         d.write(sb.list, lists);
@@ -2977,7 +3050,7 @@ int bench_attn_runs(Dev& d, const qk::Q4Shapes& sh) {
           const Pool& P = pools[l][a];
           const auto three = [&](const std::string& pv, const std::string& av, const Scr& s, const void* part,
                                  const void* ctl0, const void* tab, uint32_t n, bool runs) {
-            l0::Kernel& kp = kern(pv, kv8 ? "attn_prep_kv8" : "attn_prep", 256);
+            l0::Kernel& kp = kern(pv, kv8 ? "attention_step_prep_kv8" : "attention_step_prep", 256);
             const std::vector<const void*> pa = {ctl0, part, smb.ptr(), ropeb.ptr(), s.q.ptr(), s.gate.ptr(), P.k.ptr(),
                                                  P.v.ptr()};
             uint32_t i = 0;
@@ -2986,14 +3059,14 @@ int bench_attn_runs(Dev& d, const qk::Q4Shapes& sh) {
             kp.arg_ptr(i++, tab);
             if (runs) runs_args(kp, i, true);
             cl.launch(kp, QH + KVH, n, 1);
-            l0::Kernel& ka = kern(av, "q4_qsa_attn", qk::kAttnWg);
+            l0::Kernel& ka = kern(av, "sparse_attention_step", kernels::sparse_attention::kAttnWg);
             i = 0;
             for (const void* p : std::initializer_list<const void*>{ctl0, s.q.ptr(), P.k.ptr(), P.v.ptr(), s.list.ptr(), s.ap.ptr()}) ka.arg_ptr(i++, p);
             if (kv8) ka.arg_ptr(i++, P.ks.ptr()), ka.arg_ptr(i++, P.vs.ptr());
             ka.arg_ptr(i++, tab);
             if (runs) runs_args(ka, i, true);
-            cl.launch(ka, KVH, qk::kAttnTgt, n);
-            l0::Kernel& kr = kern(av, "q4_qsa_reduce", qk::kAttnWg);
+            cl.launch(ka, KVH, kernels::sparse_attention::kAttnTgt, n);
+            l0::Kernel& kr = kern(av, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg);
             i = 0;
             for (const void* p : std::initializer_list<const void*>{ctl0, s.ap.ptr(), s.gate.ptr(), s.list.ptr(), s.out.ptr()}) kr.arg_ptr(i++, p);
             if (runs) runs_args(kr, i, false);
@@ -3062,17 +3135,17 @@ int bench_attn_runs(Dev& d, const qk::Q4Shapes& sh) {
 }
 
 // ---- --bench-select-runs -------------------------------------------------------------------------------------------
-// The several-request verify's indexer and selection (q4_qsa_prep, q4_qsa_score, q4_qsa_cand, q4_qsa_select_cand, the
+// The several-request verify's indexer and selection (sparse_attention_select_prep, sparse_attention_select_score, sparse_attention_select_cand, sparse_attention_select_from_cand, the
 // pool's int4 forms) at runs of 4 rows, 4k and 70k deep: arm A a run at a time (the 4-row builds, its scratch rows),
 // arm B the RUNS build at the list's rows over the segment table. The lists, diagnostics, the pool's index keys and
 // every run's tail ring bitwise across the arms (one replay of layer 0 each from equal state), then lists of 10
 // layers, 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median round in us a layer.
-int bench_select_runs(Dev& d, const qk::Q4Shapes& sh) {
+int bench_select_runs(Dev& d, const kernels::ShapeSet& sh) {
   constexpr uint32_t L = 10, NR = 20, ROUNDS = 3, PG = 2048, PAGES = 36, KEYB = 72, TAILN = 8;
   const uint32_t ID = sh.idx_dim, IH = sh.idx_heads, IN = (IH + 1) * ID;
   const uint32_t stride = PAGES * PG / 4, blk_pg = PG / 4;
   std::vector<std::pair<uint32_t, std::vector<uint32_t>>> layouts = {{16, {4, 4}}, {16, {4, 4, 4}}, {16, {4, 4, 4, 4}}};
-  if (&sh == &qk::kQwen4Moe) layouts.push_back({8, {4, 4}});
+  if (&sh == &kernels::kQwen4Moe) layouts.push_back({8, {4, 4}});
   std::map<std::string, std::unique_ptr<l0::Module>> mods;
   const auto mod = [&](const std::string& v) -> l0::Module& {
     auto& m = mods[v];
@@ -3085,8 +3158,8 @@ int bench_select_runs(Dev& d, const qk::Q4Shapes& sh) {
   int bad = 0, ran = 0;
   for (const uint32_t base : {4100u, 70000u})
     for (const auto& [MA, lay] : layouts) {
-      const std::string va = kernels::kv_paged(qk::qsa_variant(4, false, sh)),
-                        vb = kernels::kv_paged(qk::runs_variant(qk::qsa_variant(MA, false, sh)));
+      const std::string va = kernels::kv_paged(kernels::sparse_attention::qsa_variant(4, false, sh)),
+                        vb = kernels::kv_paged(kernels::runs_variant(kernels::sparse_attention::qsa_variant(MA, false, sh)));
       if (!built(va) || !built(vb)) continue;
       ++ran;
       const uint32_t Z = uint32_t(lay.size());
@@ -3130,12 +3203,13 @@ int bench_select_runs(Dev& d, const qk::Q4Shapes& sh) {
       }
       l0::Mem idx = d.upload(random_f32(size_t(MA) * IN, -2.f, 2.f, 3203));
       // arm A's scratch a run (idx_q, scores + candidates); arm B's the list's; the lists and diagnostics the list's rows
-      const auto scores_b = [&](uint32_t M) { return size_t(M) * (stride + qk::kSelCandRow) * 4; };
+      const auto scores_b = [&](uint32_t M) { return size_t(M) * (stride + kernels::sparse_attention::kSelCandRow) * 4; };
       std::vector<std::array<l0::Mem, 2>> sa;   // [run] {idx_q, scores}
       for (uint32_t z = 0; z < Z; ++z)
         sa.push_back({d.zeros(size_t(lay[z]) * IH * ID * 4), d.zeros(scores_b(lay[z]))});
       l0::Mem qb = d.zeros(size_t(MA) * IH * ID * 4), scb = d.zeros(scores_b(MA));
-      l0::Mem list[2] = {d.zeros(size_t(MA) * qk::kListRow * 4), d.zeros(size_t(MA) * qk::kListRow * 4)},
+      l0::Mem list[2] = {d.zeros(size_t(MA) * kernels::sparse_attention::kListRow * 4),
+          d.zeros(size_t(MA) * kernels::sparse_attention::kListRow * 4)},
               diag[2] = {d.zeros(size_t(MA) * 2 * 4), d.zeros(size_t(MA) * 2 * 4)};
       std::vector<std::unique_ptr<l0::Kernel>> keep;
       const auto kern = [&](const std::string& v, const char* e, uint32_t wg) -> l0::Kernel& {
@@ -3163,25 +3237,25 @@ int bench_select_runs(Dev& d, const qk::Q4Shapes& sh) {
           const void* ky = keys[l][a].ptr();
           void* const cand = static_cast<uint8_t*>(sc) + size_t(M) * stride * 4;
           uint32_t i = 0;
-          l0::Kernel& kp = kern(v, "q4_qsa_prep", ID);
+          l0::Kernel& kp = kern(v, "sparse_attention_select_prep", ID);
           args(kp, i, {c0, x, smb.ptr(), ropeb.ptr(), q, tail, ky, tab});
           if (runs) runs_args(kp, i, true, true);
           cl.launch(kp, IH + 1, n, 1);
-          l0::Kernel& ks = kern(v, "q4_qsa_score", qk::kScoreWg);
+          l0::Kernel& ks = kern(v, "sparse_attention_select_score", kernels::sparse_attention::kScoreWg);
           i = 0;
           args(ks, i, {c0, q, ky, sc});
           ks.arg<uint32_t>(i++, stride);
           ks.arg_ptr(i++, tab);
           if (runs) runs_args(ks, i, false, true);
-          cl.launch(ks, (stride + qk::kScoreWg - 1) / qk::kScoreWg, n, 1);
-          l0::Kernel& kc = kern(v, "q4_qsa_cand", qk::kSelectWg);
+          cl.launch(ks, (stride + kernels::sparse_attention::kScoreWg - 1) / kernels::sparse_attention::kScoreWg, n, 1);
+          l0::Kernel& kc = kern(v, "sparse_attention_select_cand", kernels::sparse_attention::kSelectWg);
           i = 0;
           args(kc, i, {c0, sc});
           kc.arg<uint32_t>(i++, stride);
           kc.arg_ptr(i++, cand);
           if (runs) runs_args(kc, i, false, false);
-          cl.launch(kc, qk::kSelG, n, 1);
-          l0::Kernel& kl = kern(v, "q4_qsa_select_cand", qk::kSelectWg);
+          cl.launch(kc, kernels::sparse_attention::kSelG, n, 1);
+          l0::Kernel& kl = kern(v, "sparse_attention_select_from_cand", kernels::sparse_attention::kSelectWg);
           i = 0;
           args(kl, i, {c0, sc});
           kl.arg<uint32_t>(i++, stride);
@@ -3195,7 +3269,7 @@ int bench_select_runs(Dev& d, const qk::Q4Shapes& sh) {
         for (uint32_t z = 0; z < Z; ++z)
           four(va, ctl[z]->m.ptr(), static_cast<const float*>(idx.ptr()) + size_t(r0[z]) * IN, sa[z][0].ptr(),
                tails[z][0].ptr(), tables[z].ptr(), sa[z][1].ptr(), lay[z],
-               static_cast<uint32_t*>(list[0].ptr()) + size_t(r0[z]) * qk::kListRow,
+               static_cast<uint32_t*>(list[0].ptr()) + size_t(r0[z]) * kernels::sparse_attention::kListRow,
                static_cast<float*>(diag[0].ptr()) + size_t(r0[z]) * 2, lay[z], false);
       };
       for (uint32_t a = 0; a < 2; ++a) {
@@ -3205,13 +3279,14 @@ int bench_select_runs(Dev& d, const qk::Q4Shapes& sh) {
         d.q.execute(cl, &d.f);
         d.f.wait();
       }
-      bool same = d.read<uint32_t>(list[0], size_t(rows) * qk::kListRow) ==
-                      d.read<uint32_t>(list[1], size_t(rows) * qk::kListRow) &&
+      bool same = d.read<uint32_t>(list[0], size_t(rows) * kernels::sparse_attention::kListRow) ==
+                      d.read<uint32_t>(list[1], size_t(rows) * kernels::sparse_attention::kListRow) &&
                   d.read<uint32_t>(diag[0], size_t(rows) * 2) == d.read<uint32_t>(diag[1], size_t(rows) * 2) &&
                   d.read<uint8_t>(keys[0][0], pool_b) == d.read<uint8_t>(keys[0][1], pool_b);
       for (uint32_t z = 0; z < Z; ++z)
         same = same && d.read<uint16_t>(tails[z][0], size_t(TAILN) * ID) == d.read<uint16_t>(tails[z][1], size_t(TAILN) * ID);
-      const uint32_t count0 = d.read<uint32_t>(list[1], qk::kListRow)[qk::kCountWord];
+      const uint32_t count0 = d.read<uint32_t>(list[1],
+          kernels::sparse_attention::kListRow)[kernels::sparse_attention::kCountWord];
       std::vector<l0::CmdList> cls;
       for (uint32_t a = 0; a < 2; ++a) {
         cls.push_back(l0::CmdList::regular(d.ctx));
@@ -3246,14 +3321,14 @@ int bench_select_runs(Dev& d, const qk::Q4Shapes& sh) {
 }
 
 // ---- --bench-ple-rows ----------------------------------------------------------------------------------------------
-// The several-request verify's PLE key||value projection (gemv_bf16 at the set's PLE widths) at each run layout: arm A
+// The several-request verify's PLE key||value projection (linear_step_bf16 at the set's PLE widths) at each run layout: arm A
 // a launch a run at its rows (what the lists ran), arm B one launch at the list's rows (16, or 8 for two at 4) over the
 // same rows. Every run's output rows bitwise across the arms, then lists of 10 launches' worth over two weight
 // copies, 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median round in us a step.
-int bench_ple_rows(Dev& d, const qk::Q4Shapes& sh) {
+int bench_ple_rows(Dev& d, const kernels::ShapeSet& sh) {
   constexpr uint32_t L = 10, NR = 20, ROUNDS = 3, COPIES = 2;
   const uint32_t K = sh.ple_e(), N = sh.ple_kv_n();
-  const kernels::GemvBf16Tiling tl = kernels::gemv_bf16_tiling(N);
+  const kernels::linear::GemvBf16Tiling tl = kernels::linear::gemv_bf16_tiling(N);
   std::vector<std::pair<uint32_t, std::vector<uint32_t>>> layouts = {
       {16, {4, 4}}, {16, {4, 4, 4}}, {16, {4, 4, 4, 4}}, {16, {8, 8}}, {16, {8, 4, 4}}, {8, {4, 4}}};
   std::vector<l0::Mem> w;
@@ -3267,8 +3342,8 @@ int bench_ple_rows(Dev& d, const qk::Q4Shapes& sh) {
   };
   int bad = 0, ran = 0;
   for (const auto& [MA, lay] : layouts) {
-    bool have = built(qk::bf16_m_variant(MA, K, N));
-    for (const uint32_t n : lay) have = have && built(qk::bf16_m_variant(n, K, N));
+    bool have = built(kernels::linear::bf16_m_variant(MA, K, N));
+    for (const uint32_t n : lay) have = have && built(kernels::linear::bf16_m_variant(n, K, N));
     if (!have) continue;
     ++ran;
     const uint32_t Z = uint32_t(lay.size());
@@ -3280,14 +3355,14 @@ int bench_ple_rows(Dev& d, const qk::Q4Shapes& sh) {
     // arm a's launches of copy c on `cl`
     const auto record = [&](uint32_t a, uint32_t c, l0::CmdList& cl) {
       const auto one = [&](uint32_t M, const void* xp, void* op) {
-        keep.push_back(std::make_unique<l0::Kernel>(mod(qk::bf16_m_variant(M, K, N)).kernel("gemv_bf16")));
+        keep.push_back(std::make_unique<l0::Kernel>(mod(kernels::linear::bf16_m_variant(M, K, N)).kernel("linear_step_bf16")));
         l0::Kernel& k = *keep.back();
         k.group_size(tl.cols * tl.ksplit);
         k.arg_ptr(0, w[c].ptr());
         k.arg_ptr(1, xp);
         k.arg_ptr(2, op);
         if (M == 16)
-          cl.launch(k, M / qk::bf16_rowg_rows(N), N / tl.cols, 1);
+          cl.launch(k, M / kernels::linear::bf16_rowg_rows(N), N / tl.cols, 1);
         else
           cl.launch(k, N / tl.cols, 1, 1);
       };
@@ -3326,7 +3401,7 @@ int bench_ple_rows(Dev& d, const qk::Q4Shapes& sh) {
     std::string tag;
     for (uint32_t z = 0; z < Z; ++z) tag += (z ? "+" : "") + std::to_string(lay[z]);
     std::printf("bench-ple-rows (%s): K %u N %u, runs %s in %u: A a launch a run %.1f us, B %s %.1f us (%.2fx), %s\n",
-                sh.name, K, N, tag.c_str(), MA, median(t[0]), qk::bf16_m_variant(MA, K, N).c_str(), median(t[1]),
+                sh.name, K, N, tag.c_str(), MA, median(t[0]), kernels::linear::bf16_m_variant(MA, K, N).c_str(), median(t[1]),
                 median(t[0]) / median(t[1]), same ? "bitwise" : "DIFFERS");
     bad += !same;
   }
@@ -3340,13 +3415,13 @@ int bench_ple_rows(Dev& d, const qk::Q4Shapes& sh) {
 // fc_hidden a launch a row over its 4 streams), arm B one pass over the list's 16 rows (the ROWG builds; fc_hidden a
 // launch over 4 rows' streams). Every run's output rows bitwise across the arms, then lists of 4 passes' worth over two
 // weight copies, 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median round in us a pass.
-int bench_head_rows(Dev& d, const qk::Q4Shapes& sh) {
+int bench_head_rows(Dev& d, const kernels::ShapeSet& sh) {
   constexpr uint32_t L = 4, NR = 20, ROUNDS = 3, COPIES = 2, RUN = 4, ROWS = 16;
   const uint32_t K = sh.hidden, S = sh.hc;
   // the four GEMVs: fc_embedding, fc_hidden (its rows a row's streams), q||gate||k||v, the indexer
   const uint32_t Ns[4] = {sh.hidden, sh.hidden, sh.qkvg_n(), sh.idx_n()};
   for (const uint32_t N : Ns)
-    if (!built(qk::bf16_m_variant(RUN, K, N)) || !built(qk::bf16_m_variant(ROWS, K, N))) {
+    if (!built(kernels::linear::bf16_m_variant(RUN, K, N)) || !built(kernels::linear::bf16_m_variant(ROWS, K, N))) {
       std::printf("bench-head-rows (%s): no build\n", sh.name);
       return 1;
     }
@@ -3370,15 +3445,15 @@ int bench_head_rows(Dev& d, const qk::Q4Shapes& sh) {
     std::vector<std::unique_ptr<l0::Kernel>> keep;
     const auto one = [&](l0::CmdList& cl, uint32_t g, uint32_t c, uint32_t M, size_t row, l0::Mem& o) {
       const uint32_t N = Ns[g];
-      const kernels::GemvBf16Tiling tl = kernels::gemv_bf16_tiling(N);
-      keep.push_back(std::make_unique<l0::Kernel>(mod(qk::bf16_m_variant(M, K, N)).kernel("gemv_bf16")));
+      const kernels::linear::GemvBf16Tiling tl = kernels::linear::gemv_bf16_tiling(N);
+      keep.push_back(std::make_unique<l0::Kernel>(mod(kernels::linear::bf16_m_variant(M, K, N)).kernel("linear_step_bf16")));
       l0::Kernel& k = *keep.back();
       k.group_size(tl.cols * tl.ksplit);
       k.arg_ptr(0, w[g][c].ptr());
       k.arg_ptr(1, static_cast<const uint16_t*>(x.ptr()) + row * K);
       k.arg_ptr(2, static_cast<float*>(o.ptr()) + row * N);
       if (M == ROWS)
-        cl.launch(k, M / qk::bf16_rowg_rows(N), N / tl.cols, 1);
+        cl.launch(k, M / kernels::linear::bf16_rowg_rows(N), N / tl.cols, 1);
       else
         cl.launch(k, N / tl.cols, 1, 1);
     };
@@ -3441,21 +3516,21 @@ int bench_head_rows(Dev& d, const qk::Q4Shapes& sh) {
 // by one step that left M rows, then replay 4 (every launch replays them from parity 1): gdn_o, state, ring and pending
 // rows bitwise after the priming step and after one replaying launch, then lists of 30 layers' launches (one state a
 // layer), 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the median round in us a layer.
-int bench_gdn_cols(Dev& d, const qk::Q4Shapes& sh) {
+int bench_gdn_cols(Dev& d, const kernels::ShapeSet& sh) {
   constexpr uint32_t L = 30, NR = 20, ROUNDS = 3, REP = 4;
   int bad = 0, ran = 0;
   for (const uint32_t div : {1u, 2u})
     for (const uint32_t M : {4u, 8u, 16u}) {
-      const uint32_t KH = sh.gdn_k_heads / div, VH = sh.gdn_v_heads / div, CONV = (2 * KH + VH) * qk::kGdnHd,
-                     QN = CONV + VH * qk::kGdnHd, ON = VH * qk::kGdnHd;
-      const std::string vb = "gdn_step_defer_M" + std::to_string(M) + kernels::gdn_suffix(KH, VH) + "_G1",
+      const uint32_t KH = sh.gdn_k_heads / div, VH = sh.gdn_v_heads / div, CONV = (2 * KH + VH) * kernels::kGdnHd,
+                     QN = CONV + VH * kernels::kGdnHd, ON = VH * kernels::kGdnHd;
+      const std::string vb = "delta_step_defer_M" + std::to_string(M) + kernels::gdn_suffix(KH, VH) + "_G1",
                         va = vb + "_BAND";
       if (!built(va) || !built(vb)) continue;
       ++ran;
-      const size_t ring_b = size_t(32) * CONV * 2, state_b = size_t(VH) * qk::kGdnHd * qk::kGdnHd * 4,
-                   pend_b = 2 * kernels::gdn_pend_layer_bytes(KH, VH), small_b = size_t(1) << 22;
+      const size_t ring_b = size_t(32) * CONV * 2, state_b = size_t(VH) * kernels::kGdnHd * kernels::kGdnHd * 4,
+                   pend_b = 2 * kernels::delta::gdn_pend_layer_bytes(KH, VH), small_b = size_t(1) << 22;
       const std::vector<float> part = random_f32(size_t(M) * QN, -1.f, 1.f, 980 + M),
-                               ab = random_f32(size_t(M) * qk::kAbN, -1.f, 1.f, 981 + M),
+                               ab = random_f32(size_t(M) * kernels::kAbN, -1.f, 1.f, 981 + M),
                                small = random_f32(small_b / 4, -0.3f, -0.01f, 982);
       const std::vector<uint16_t> ring0 = random_bf16(ring_b / 2, -1.f, 1.f, 983);
       const std::vector<float> state0 = random_f32(state_b / 4, -0.05f, 0.05f, 984);
@@ -3472,7 +3547,7 @@ int bench_gdn_cols(Dev& d, const qk::Q4Shapes& sh) {
         return a;
       };
       const auto kern = [&](l0::Module& mod, Arm& a, uint32_t l) {
-        l0::Kernel k = mod.kernel("gdn_step");
+        l0::Kernel k = mod.kernel("delta_step");
         k.group_size(256);
         k.arg_ptr(0, a.ctl->m.ptr());
         k.arg_ptr(1, pb.ptr());
@@ -3485,7 +3560,7 @@ int bench_gdn_cols(Dev& d, const qk::Q4Shapes& sh) {
         return k;
       };
       l0::Module ma(d.ctx, kernels::path(va)), mb(d.ctx, kernels::path(vb));
-      constexpr uint32_t CA = 4, CB = qk::kGdnDeferChunks;
+      constexpr uint32_t CA = 4, CB = kernels::delta::kGdnDeferChunks;
       Arm A = make(), B = make();
       const auto same_all = [&]() {
         return d.read<uint8_t>(A.o, size_t(M) * ON * 4) == d.read<uint8_t>(B.o, size_t(M) * ON * 4) &&
@@ -3535,21 +3610,21 @@ int bench_gdn_cols(Dev& d, const qk::Q4Shapes& sh) {
 }
 
 // ---- --bench-gdn-row1 ----------------------------------------------------------------------------------------------
-// The plain list's one-row GDN step (gdn_step_M1, the set's heads and the tp card's half) as the lists bind it (the
-// state read ahead, sub-group norms, register trees: gdn_step.cl GDN_ROW1) against the _T0 build ( grid (heads,
+// The plain list's one-row GDN step (delta_step_M1, the set's heads and the tp card's half) as the lists bind it (the
+// state read ahead, sub-group norms, register trees: delta/step.cl GDN_ROW1) against the _T0 build ( grid (heads,
 // 4) both): gdn_o, state and ring bitwise after one launch from the same Control (pos 200), ring and state, then lists
 // of 30 layers' launches (a state a layer), A / B as ab_us.
-int bench_gdn_row1(Dev& d, const qk::Q4Shapes& sh) {
+int bench_gdn_row1(Dev& d, const kernels::ShapeSet& sh) {
   constexpr uint32_t L = 30;
   int bad = 0, ran = 0;
   for (const uint32_t div : {1u, 2u}) {
-    const uint32_t KH = sh.gdn_k_heads / div, VH = sh.gdn_v_heads / div, CONV = (2 * KH + VH) * qk::kGdnHd,
-                   QN = CONV + VH * qk::kGdnHd, ON = VH * qk::kGdnHd;
-    const std::string vb = kernels::gdn_step_variant(1, KH, VH), va = vb + "_T0";
+    const uint32_t KH = sh.gdn_k_heads / div, VH = sh.gdn_v_heads / div, CONV = (2 * KH + VH) * kernels::kGdnHd,
+                   QN = CONV + VH * kernels::kGdnHd, ON = VH * kernels::kGdnHd;
+    const std::string vb = kernels::delta::gdn_step_variant(1, KH, VH), va = vb + "_T0";
     if (!built(va) || !built(vb)) continue;
     ++ran;
-    const size_t ring_b = size_t(32) * CONV * 2, state_b = size_t(VH) * qk::kGdnHd * qk::kGdnHd * 4;
-    l0::Mem pb = d.upload(random_f32(QN, -1.f, 1.f, 1301)), abb = d.upload(random_f32(qk::kAbN, -1.f, 1.f, 1302)),
+    const size_t ring_b = size_t(32) * CONV * 2, state_b = size_t(VH) * kernels::kGdnHd * kernels::kGdnHd * 4;
+    l0::Mem pb = d.upload(random_f32(QN, -1.f, 1.f, 1301)), abb = d.upload(random_f32(kernels::kAbN, -1.f, 1.f, 1302)),
             smb = d.upload(random_f32(size_t(1) << 20, -0.3f, -0.01f, 1303));
     const std::vector<uint16_t> ring0 = random_bf16(ring_b / 2, -1.f, 1.f, 1304);
     const std::vector<float> state0 = random_f32(state_b / 4, -0.05f, 0.05f, 1305);
@@ -3565,7 +3640,7 @@ int bench_gdn_row1(Dev& d, const qk::Q4Shapes& sh) {
       return a;
     };
     const auto kern = [&](l0::Module& mod, Arm& a, uint32_t l) {
-      return bind(mod, "gdn_step", 256, {a.ctl->m, pb, abb, smb, a.ring, a.state[l], a.o});
+      return bind(mod, "delta_step", 256, {a.ctl->m, pb, abb, smb, a.ring, a.state[l], a.o});
     };
     l0::Module ma(d.ctx, kernels::path(va)), mb(d.ctx, kernels::path(vb));
     Arm A = make(), B = make();
@@ -3593,29 +3668,29 @@ int bench_gdn_row1(Dev& d, const qk::Q4Shapes& sh) {
 }
 
 // ---- --bench-ab-rows -----------------------------------------------------------------------------------------------
-// a||b (gemv_bf16 K hidden, N kAbN) at 1, 4, 6, 8 rows as the one-card lists bind it (kernels::qwen4exp::ab_m_variant:
+// a||b (linear_step_bf16 K hidden, N kAbN) at 1, 4, 6, 8 rows as the one-card lists bind it (kernels::linear::ab_m_variant:
 // the a and b columns' tiles alone, the even rows from 4 as row groups) against the M-row build over the whole padded
-// row: the 2 x v-heads columns gdn_step reads bitwise for every row, then lists of 30 launches over
+// row: the 2 x v-heads columns delta_step reads bitwise for every row, then lists of 30 launches over
 // 64 weight copies, A / B as ab_us.
-int bench_ab_rows(Dev& d, const qk::Q4Shapes& sh) {
-  constexpr uint32_t L = 30, COPIES = 64, N = qk::kAbN;
+int bench_ab_rows(Dev& d, const kernels::ShapeSet& sh) {
+  constexpr uint32_t L = 30, COPIES = 64, N = kernels::kAbN;
   const uint32_t K = sh.hidden, AB = 2 * sh.gdn_v_heads, TILES = (AB + 15) / 16;
   std::vector<l0::Mem> w;
   for (uint32_t i = 0; i < COPIES; ++i) w.push_back(d.upload(random_bf16(size_t(K) * N, -0.05f, 0.05f, 1400 + i)));
   int bad = 0, ran = 0;
   for (const uint32_t M : {1u, 4u, 6u, 8u}) {
-    const std::string va = qk::bf16_m_variant(M, K, N), vb = qk::ab_m_variant(M, sh);
-    const bool rg = qk::ab_rowg(M);
+    const std::string va = kernels::linear::bf16_m_variant(M, K, N), vb = kernels::linear::ab_m_variant(M, sh);
+    const bool rg = kernels::linear::ab_rowg(M);
     if (!built(va) || !built(vb)) continue;
     ++ran;
-    const uint32_t G = rg ? qk::bf16_rowg_rows(N) : M;
+    const uint32_t G = rg ? kernels::linear::bf16_rowg_rows(N) : M;
     l0::Mem x = d.upload(random_bf16(size_t(M) * K, -1.f, 1.f, 1399 + M)), oa = d.zeros(size_t(M) * N * 4),
             ob = d.zeros(size_t(M) * N * 4);
     l0::Module ma(d.ctx, kernels::path(va)), mb(d.ctx, kernels::path(vb));
     std::vector<l0::Kernel> ka, kb;
     for (uint32_t l = 0; l < L; ++l) {
-      ka.push_back(bind(ma, "gemv_bf16", 256, {w[l % COPIES], x, oa}));
-      kb.push_back(bind(mb, "gemv_bf16", 256, {w[l % COPIES], x, ob}));
+      ka.push_back(bind(ma, "linear_step_bf16", 256, {w[l % COPIES], x, oa}));
+      kb.push_back(bind(mb, "linear_step_bf16", 256, {w[l % COPIES], x, ob}));
     }
     d.run(ka[0], N / 16);
     if (rg) d.run(kb[0], M / G, TILES);
@@ -3641,16 +3716,16 @@ int bench_ab_rows(Dev& d, const qk::Q4Shapes& sh) {
 
 // ---- --bench-bf16-xreg ---------------------------------------------------------------------------------------------
 // The {16, 16} bf16 GEMV (a||b at 128 columns, the router + shared gate at experts + 16) at 1 and 8 rows (q4m's
-// hidden 2048) against its scalar step loop (_X0: BF16_XREG 0, gemv_bf16.cl): outputs bitwise, then lists of 30 launches
+// hidden 2048) against its scalar step loop (_X0: BF16_XREG 0, linear/step_bf16.cl): outputs bitwise, then lists of 30 launches
 // over 64 weight copies (cold, as a step's layers), 3 warm-up replays, 3 rounds of 20 replays A / B interleaved; the
 // median round in us a launch.
-int bench_bf16_xreg(Dev& d, const qk::Q4Shapes& sh) {
+int bench_bf16_xreg(Dev& d, const kernels::ShapeSet& sh) {
   constexpr uint32_t L = 30, NR = 20, ROUNDS = 3, COPIES = 64;
   const uint32_t K = sh.hidden;
   int bad = 0, ran = 0;
   for (const uint32_t N : {128u, sh.experts + 16})
     for (const uint32_t M : {1u, 8u}) {
-      const std::string vb = "gemv_bf16_M" + std::to_string(M) + "_K" + std::to_string(K) + "_N" + std::to_string(N) +
+      const std::string vb = "linear_step_bf16_M" + std::to_string(M) + "_K" + std::to_string(K) + "_N" + std::to_string(N) +
                              "_C16_S16",
                         va = vb + "_X0";
       if (!built(va) || !built(vb)) continue;
@@ -3662,8 +3737,8 @@ int bench_bf16_xreg(Dev& d, const qk::Q4Shapes& sh) {
       l0::Module ma(d.ctx, kernels::path(va)), mb(d.ctx, kernels::path(vb));
       std::vector<l0::Kernel> ka, kb;
       for (uint32_t l = 0; l < L; ++l) {
-        ka.push_back(bind(ma, "gemv_bf16", 256, {w[l % COPIES], x, oa}));
-        kb.push_back(bind(mb, "gemv_bf16", 256, {w[l % COPIES], x, ob}));
+        ka.push_back(bind(ma, "linear_step_bf16", 256, {w[l % COPIES], x, oa}));
+        kb.push_back(bind(mb, "linear_step_bf16", 256, {w[l % COPIES], x, ob}));
       }
       d.run(ka[0], N / 16), d.run(kb[0], N / 16);
       const bool same = d.read<uint8_t>(oa, size_t(M) * N * 4) == d.read<uint8_t>(ob, size_t(M) * N * 4);
@@ -3695,11 +3770,11 @@ int bench_bf16_xreg(Dev& d, const qk::Q4Shapes& sh) {
 }
 
 // ---- --bench-hc-norm -----------------------------------------------------------------------------------------------
-// The prompt pass's q4_hc_combine_norm at 4096 rows (the set's widths): the lists' binary (HC_SG, two sub-groups a row)
+// The prompt pass's residual_hyper_combine_norm at 4096 rows (the set's widths): the lists' binary (HC_SG, two sub-groups a row)
 // against its 256-lane twin (_W256, HC_SG 0) - H and xn bitwise over the whole chunk from the same inputs, then lists
 // of R launches each, 3 warm-up replays, 3 rounds of NR replays A / B interleaved; the median round in us a launch and
 // the traffic it moves (H read and written, the source, xn) in GB/s.
-int bench_hc_norm(Dev& d, const qk::Q4Shapes& sh) {
+int bench_hc_norm(Dev& d, const kernels::ShapeSet& sh) {
   const uint32_t C = 4096, R = 20, NR = 5, ROUNDS = 3, HCN = sh.hc_n(), D = sh.hidden;
   Ctl ctl(d.ctx);
   ctl.at(7, C);
@@ -3713,20 +3788,20 @@ int bench_hc_norm(Dev& d, const qk::Q4Shapes& sh) {
   std::printf("bench-hc-norm (%s): M %u, %u launches a list, 3 warm-up replays, %u rounds of %u replays interleaved A / B; "
               "the median round\n", sh.name, C, R, ROUNDS, NR);
   struct V {
-    qk::HcSrc src;
+    kernels::residual::HcSrc src;
     uint32_t S;
     bool norm;
   };
-  for (const V v : {V{qk::HcSrc::Slices, 1, true}, V{qk::HcSrc::Y, 0, true}, V{qk::HcSrc::Embed, 0, true},
-                    V{qk::HcSrc::None, 0, true}, V{qk::HcSrc::Y, 0, false}, V{qk::HcSrc::Slices, 2, true},
-                    V{qk::HcSrc::Halves, 2, true}}) {
-    const std::string vb = qk::hc_combine_norm_variant(C, v.src, v.S, v.norm, sh), va = vb + "_W256";
+  for (const V v : {V{kernels::residual::HcSrc::Slices, 1, true}, V{kernels::residual::HcSrc::Y, 0, true}, V{kernels::residual::HcSrc::Embed, 0, true},
+                    V{kernels::residual::HcSrc::None, 0, true}, V{kernels::residual::HcSrc::Y, 0, false}, V{kernels::residual::HcSrc::Slices, 2, true},
+                    V{kernels::residual::HcSrc::Halves, 2, true}}) {
+    const std::string vb = kernels::residual::hc_combine_norm_variant(C, v.src, v.S, v.norm, sh), va = vb + "_W256";
     if (!built(va) || !built(vb)) continue;
     l0::Module ma(d.ctx, kernels::path(va)), mb(d.ctx, kernels::path(vb));
-    const l0::Mem& src = v.src == qk::HcSrc::Slices ? sl : yb;
+    const l0::Mem& src = v.src == kernels::residual::HcSrc::Slices ? sl : yb;
     l0::Mem ha = d.upload(H0), hb = d.upload(H0), xa = d.zeros(size_t(C) * HCN * 2), xb = d.zeros(size_t(C) * HCN * 2);
-    l0::Kernel ka = bind(ma, "q4_hc_combine_norm", qk::kHcWg, {ctl.m, ha, src, ib, wb, xa});
-    l0::Kernel kb = bind(mb, "q4_hc_combine_norm", qk::kPfHcWg, {ctl.m, hb, src, ib, wb, xb});
+    l0::Kernel ka = bind(ma, "residual_hyper_combine_norm", kernels::residual::kHcWg, {ctl.m, ha, src, ib, wb, xa});
+    l0::Kernel kb = bind(mb, "residual_hyper_combine_norm", kernels::residual::kPfHcWg, {ctl.m, hb, src, ib, wb, xb});
     d.run(ka, sh.hc, C);
     d.run(kb, sh.hc, C);
     Diff dh, dx;
@@ -3761,10 +3836,10 @@ int bench_hc_norm(Dev& d, const qk::Q4Shapes& sh) {
       ta.push_back(sa / (NR * R) * 1e6);
       tb.push_back(sb / (NR * R) * 1e6);
     }
-    const size_t src_b = v.src == qk::HcSrc::None ? 0
-                         : v.src == qk::HcSrc::Slices ? size_t(v.S) * D * 4
-                         : v.src == qk::HcSrc::Halves ? size_t(v.S) * D * 2 : size_t(D) * 2;
-    const double bytes = double(C) * (size_t(HCN) * 2 * ((v.src != qk::HcSrc::Embed) + (v.src != qk::HcSrc::None) + v.norm) + src_b);
+    const size_t src_b = v.src == kernels::residual::HcSrc::None ? 0
+                         : v.src == kernels::residual::HcSrc::Slices ? size_t(v.S) * D * 4
+                         : v.src == kernels::residual::HcSrc::Halves ? size_t(v.S) * D * 2 : size_t(D) * 2;
+    const double bytes = double(C) * (size_t(HCN) * 2 * ((v.src != kernels::residual::HcSrc::Embed) + (v.src != kernels::residual::HcSrc::None) + v.norm) + src_b);
     std::printf("bench-hc-norm: %s %.1f us (%.0f GB/s), %s %.1f us (%.0f GB/s) a launch (%.3fx; rounds %.1f / %.1f / %.1f vs "
                 "%.1f / %.1f / %.1f)\n",
                 va.c_str(), median(ta), bytes / median(ta) * 1e-3, vb.c_str(), median(tb), bytes / median(tb) * 1e-3,
@@ -3773,7 +3848,7 @@ int bench_hc_norm(Dev& d, const qk::Q4Shapes& sh) {
   return failures ? 1 : 0;
 }
 
-void hc_moe_fold_test(Dev& d, const qk::Q4Shapes& sh) {
+void hc_moe_fold_test(Dev& d, const kernels::ShapeSet& sh) {
   constexpr uint32_t C = 29;
   const uint32_t D = sh.hidden, K = sh.top_k;
   Ctl ctl(d.ctx);
@@ -3792,15 +3867,15 @@ void hc_moe_fold_test(Dev& d, const qk::Q4Shapes& sh) {
   const auto H = random_bf16(size_t(C) * sh.hc_n(), -2.f, 2.f, 950);
   l0::Mem y = d.zeros(size_t(C) * D * 2);
   l0::Mem w = d.upload(bf16_vals(sh.hc_n(), 0.5f, 1.5f, 952)), inj = d.upload(bf16_vals(C * 4, 0.1f, 1.2f, 953));
-  l0::Module mm(d.ctx, kernels::path(qk::pf_moe_variant(sh)));
-  launch(d, mm, "q4_pf_moe_combine", 64, {D / 512, C, 1}, {rt, hdr, pr, down, y, C});
-  const uint32_t widest = D == qk::kFlashNext.hidden ? qk::kPfCMax : qk::kPfCWide;
-  for (uint32_t width = qk::kPfC; width <= widest; width *= 2) {
-    const std::string base = qk::pf_hc_combine_norm_variant(qk::HcSrc::Y, true, width, sh);
+  l0::Module mm(d.ctx, kernels::path(kernels::experts::pf_moe_shape_variant(sh)));
+  launch(d, mm, "experts_prompt_table_combine", 64, {D / 512, C, 1}, {rt, hdr, pr, down, y, C});
+  const uint32_t widest = D == kernels::kFlashNext.hidden ? kernels::kPfCMax : kernels::kPfCWide;
+  for (uint32_t width = kernels::kPfC; width <= widest; width *= 2) {
+    const std::string base = kernels::residual::pf_hc_combine_norm_variant(kernels::residual::HcSrc::Y, true, width, sh);
     l0::Module ma(d.ctx, kernels::path(base)), mb(d.ctx, kernels::path(base + "_MOE"));
     l0::Mem ha = d.upload(H), hb = d.upload(H), xa = d.zeros(H.size() * 2), xb = d.zeros(H.size() * 2);
-    launch(d, ma, "q4_hc_combine_norm", 32, {4, C, 1}, {ctl.m, ha, y, inj, w, xa});
-    launch(d, mb, "q4_hc_combine_norm", 128, {1, C, 1}, {ctl.m, hb, down, inj, w, xb, rt, hdr, pr});
+    launch(d, ma, "residual_hyper_combine_norm", 32, {4, C, 1}, {ctl.m, ha, y, inj, w, xa});
+    launch(d, mb, "residual_hyper_combine_norm", 128, {1, C, 1}, {ctl.m, hb, down, inj, w, xb, rt, hdr, pr});
     Diff h, x;
     h.all(d.read<uint16_t>(ha, H.size()), d.read<uint16_t>(hb, H.size()));
     x.all(d.read<uint16_t>(xa, H.size()), d.read<uint16_t>(xb, H.size()));
@@ -3817,7 +3892,7 @@ struct PleTable {   // 16 + 16 host-USM ranges in the primary context: every dev
   std::vector<uint64_t> ptrs, consts;
   size_t bytes = 0;
 };
-// One device's gather list: `n` launches of q4_ple_gather_M1_BF16, each with its own Control block, id ring, e and
+// One device's gather list: `n` launches of embedding_ngram_step_gather_M1_BF16, each with its own Control block, id ring, e and
 // ids_out (n 1: the narrow mode; 16: the wide one).
 struct PleRig {
   l0::Context& ctx;
@@ -3831,26 +3906,28 @@ struct PleRig {
   l0::CmdList list;
   std::vector<std::vector<uint32_t>> seq;   // per launch: the tokens it has been given, by position
   PleRig(l0::Context& c, const PleTable& t, uint32_t n)
-      : ctx(c), q(c), f(q), imm(l0::CmdList::immediate(c)), mod(c, kernels::path(qk::ple_gather_variant(1, true))),
+      : ctx(c), q(c), f(q), imm(l0::CmdList::immediate(c)), mod(c,
+          kernels::path(kernels::embedding::ple_gather_variant(1, true))),
         ptrs(c, l0::MemKind::Device, 32 * 8), consts(c, l0::MemKind::Device, t.consts.size() * 8), list(l0::CmdList::regular(c)),
         seq(n) {
     imm.copy(ptrs.ptr(), t.ptrs.data(), 32 * 8);
     imm.copy(consts.ptr(), t.consts.data(), t.consts.size() * 8);
     ks.reserve(n);
     for (uint32_t j = 0; j < n; ++j) {
-      ctl.push_back(std::make_unique<l0::Mem>(c, l0::MemKind::Shared, sizeof(runtime::Control)));
-      std::memset(ctl[j]->ptr(), 0, sizeof(runtime::Control));
+      ctl.push_back(std::make_unique<l0::Mem>(c, l0::MemKind::Shared, sizeof(mqb::blocks::Control)));
+      std::memset(ctl[j]->ptr(), 0, sizeof(mqb::blocks::Control));
       ring.push_back(std::make_unique<l0::Mem>(c, l0::MemKind::Device, 16 * 4));
       e.push_back(std::make_unique<l0::Mem>(c, l0::MemKind::Device, size_t(D) * 2));
       ids.push_back(std::make_unique<l0::Mem>(c, l0::MemKind::Device, 16 * 8));
-      ks.push_back(bind(mod, "q4_ple_gather", qk::kPleWg, {*ctl[j], *ring[j], ptrs, consts, *e[j], *ids[j]}));
-      list.launch(ks[j], qk::kPleHeads, 1, 1);
+      ks.push_back(bind(mod, "embedding_ngram_step_gather", kernels::embedding::kPleWg, {*ctl[j], *ring[j], ptrs,
+          consts, *e[j], *ids[j]}));
+      list.launch(ks[j], kernels::kFlashNext.ple_heads, 1, 1);
     }
     list.close();
   }
   // Launch j's next token at position `pos`.
   void set(uint32_t j, uint32_t pos, uint32_t token) {
-    runtime::Control* c = ctl[j]->as<runtime::Control>();
+    mqb::blocks::Control* c = ctl[j]->as<mqb::blocks::Control>();
     c->pos = pos;
     c->n_active = 1;
     c->cur_token[0] = token;
@@ -3863,22 +3940,22 @@ struct PleRig {
     std::vector<uint16_t> eg(D);
     imm.copy(got.data(), ids[j]->ptr(), 16 * 8);
     imm.copy(eg.data(), e[j]->ptr(), size_t(D) * 2);
-    const loader::Q4PleHistory hh = qr::ple_history(pos, [&](uint32_t p) { return seq[j][p]; });
-    const std::array<uint64_t, 16> want = loader::q4_ple_ids(hh.t0, hh.t1, hh.t2, t.mult, t.sizes, t.offs);
+    const model::qwen4::Q4PleHistory hh = qr::ple_history(pos, [&](uint32_t p) { return seq[j][p]; });
+    const std::array<uint64_t, 16> want = model::qwen4::q4_ple_ids(hh.t0, hh.t1, hh.t2, t.mult, t.sizes, t.offs);
     size_t bad = 0;
     for (uint32_t h = 0; h < 16; ++h) {
       bad += got[h] != want[h];
       const uint64_t r = want[h] - t.offs[h];
-      uint16_t row[qk::kPleDim];
-      qr::ple_row(t.q[h]->as<int8_t>() + r * qk::kPleDim, f32(t.s[h]->as<uint16_t>()[r]), row);
-      for (uint32_t i = 0; i < qk::kPleDim; ++i) bad += eg[h * qk::kPleDim + i] != row[i];
+      uint16_t row[kernels::kFlashNext.ple_dim];
+      qr::ple_row(t.q[h]->as<int8_t>() + r * kernels::kFlashNext.ple_dim, f32(t.s[h]->as<uint16_t>()[r]), row);
+      for (uint32_t i = 0; i < kernels::kFlashNext.ple_dim; ++i) bad += eg[h * kernels::kFlashNext.ple_dim + i] != row[i];
     }
     return bad;
   }
 };
 
 // --bench-moe (--shapes q4m): the one-row MoE block (gate||up then down, the shared expert int4) at the in-work-group K
-// splits built (_UK<up>_DK<down>) against the lists' (Q4Shapes::moe_up_ks / moe_dn_ks): each against q4ref's sums at its own split,
+// splits built (_UK<up>_DK<down>) against the lists' (ShapeSet::moe_up_ks / moe_dn_ks): each against q4ref's sums at its own split,
 // then lists of 40 launch pairs over 40 route rows of distinct experts (the weights come from memory, as decode's 40
 // layers), 3 warm-up replays, 3 rounds of 5 replays A / B interleaved; the median round in us a pair, gate||up and down
 // timed apart in lists of their own. Flash-Next's also times the int3 row (_X3 over the same codes as int3 tiles, the x
@@ -3887,7 +3964,7 @@ struct PleRig {
 // here (their gate||up is the DPAS's sum order; qwen4exp_moe_union_test checks them); b_dir: the lists' split and the
 // union-read binaries also from b_dir where a file of the variant's name is there - a probe arm on the same buffers,
 // grids and routes, timed after its A, not checked.
-int bench_moe(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
+int bench_moe(Dev& d, const kernels::ShapeSet& sh, const std::string& b_dir) {
   const uint32_t D = sh.hidden, I = sh.inter, K = sh.top_k, SL = sh.slots(), L = 40, NR = 5, ROUNDS = 3;
   const qr::Shape z = ref_shape(sh);
   const size_t gub = qr::gate_up_block_words(z), dnb = qr::down_block_words(z);
@@ -3902,7 +3979,7 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
     tdn[e] = uint64_t(reinterpret_cast<uintptr_t>(db.ptr())) + uint64_t(e) * dnb * 4;
   }
   l0::Mem tgb = d.upload(tgu), tdb = d.upload(tdn);
-  const bool x3 = built(qk::moe_variant(1, false, false, false, false, sh) + "_X3");
+  const bool x3 = built(kernels::experts::moe_table_variant(1, false, false, false, false, sh) + "_X3");
   std::vector<uint32_t> gu3, dn3;
   if (x3) {   // every expert's tiles as int3 (the int4 words' codes cut to 0 .. 7: the timing reads only the bytes)
     std::vector<uint32_t> g4 = gu, d4 = dn;
@@ -3918,16 +3995,16 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
   std::vector<l0::Mem> rows;
   std::vector<std::array<uint32_t, 10>> ids(L);
   for (uint32_t l = 0; l < L; ++l) {
-    std::vector<uint32_t> row(qk::route::kWords, 0);
+    std::vector<uint32_t> row(kernels::experts::route::kWords, 0);
     for (uint32_t k = 0; k < K; ++k) {
       ids[l][k] = (l * 61 + k * 29) % sh.experts;
-      row[qk::route::kIds + k] = ids[l][k];
-      row[qk::route::kWeights + k] = qr::as_u32(rf(0.25f - 0.015625f * float(k)));
+      row[kernels::experts::route::kIds + k] = ids[l][k];
+      row[kernels::experts::route::kWeights + k] = qr::as_u32(rf(0.25f - 0.015625f * float(k)));
     }
-    row[qk::route::kSharedGate] = qr::as_u32(rf(0.40625f));
+    row[kernels::experts::route::kSharedGate] = qr::as_u32(rf(0.40625f));
     rows.push_back(d.upload(row));
   }
-  const std::string base = qk::moe_variant(1, false, false, false, false, sh);
+  const std::string base = kernels::experts::moe_table_variant(1, false, false, false, false, sh);
   std::printf("bench-moe (%s): %u launch pairs a list over %u route rows of distinct experts, the median of %u rounds of "
               "%u replays\n", sh.name, L, L, ROUNDS, NR);
   struct Ks { uint32_t up, dn; };
@@ -3940,17 +4017,18 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
     std::vector<l0::Kernel> ku, kd;
     for (uint32_t l = 0; l < L; ++l) {
       if (i3) {
-        ku.push_back(bind(m, "q4_moe_gate_up", uwg, {rows[l], xb, gb3, sgu, hb, xrb}));
-        kd.push_back(bind(m, "q4_moe_down", dwg, {rows[l], hb, db3, sdn, yb}));
+        ku.push_back(bind(m, "experts_step_table_gate_up", uwg, {rows[l], xb, gb3, sgu, hb, xrb}));
+        kd.push_back(bind(m, "experts_step_table_down", dwg, {rows[l], hb, db3, sdn, yb}));
       } else {
-        ku.push_back(bind(m, "q4_moe_gate_up", uwg, {rows[l], xb, tbl ? tgb : gb, sgu, hb}));
-        kd.push_back(bind(m, "q4_moe_down", dwg, {rows[l], hb, tbl ? tdb : db, sdn, yb}));
+        ku.push_back(bind(m, "experts_step_table_gate_up", uwg, {rows[l], xb, tbl ? tgb : gb, sgu, hb}));
+        kd.push_back(bind(m, "experts_step_table_down", dwg, {rows[l], hb, tbl ? tdb : db, sdn, yb}));
       }
     }
     if (!i3 && check) {
     // correctness on route row 0 against q4ref at this split
-    launch(d, m, "q4_moe_gate_up", uwg, {qk::moe_gate_up_groups(sh), 1, 1}, {rows[0], xb, gb, sgu, hb});
-    launch(d, m, "q4_moe_down", dwg, {D / 16, 1, 1}, {rows[0], hb, db, sdn, yb});
+    launch(d, m, "experts_step_table_gate_up", uwg, {kernels::experts::moe_table_gate_up_groups(sh), 1, 1}, {rows[0],
+        xb, gb, sgu, hb});
+    launch(d, m, "experts_step_table_down", dwg, {D / 16, 1, 1}, {rows[0], hb, db, sdn, yb});
     float w[10];
     for (uint32_t k = 0; k < K; ++k) w[k] = rf(0.25f - 0.015625f * float(k));
     const std::vector<uint16_t> h_ref = qr::gate_up(ids[0].data(), x.data(), gu.data(), sgu4.data(), nullptr, ks.up, z);
@@ -3964,7 +4042,7 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
     }
     l0::CmdList lu = l0::CmdList::regular(d.ctx), ld = l0::CmdList::regular(d.ctx);
     for (uint32_t l = 0; l < L; ++l) {
-      lu.launch(ku[l], qk::moe_gate_up_groups(sh), 1, 1);
+      lu.launch(ku[l], kernels::experts::moe_table_gate_up_groups(sh), 1, 1);
       ld.launch(kd[l], D / 16, 1, 1);
     }
     lu.close();
@@ -4010,7 +4088,7 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
   line(base + " (again)", time_variant(base, {sh.moe_up_ks, sh.moe_dn_ks}));
   // the union read's down work-group is 16 x slots at any DN_KS (moe_down_union_wg): the per-row binary's only at DN_KS 1
   for (const bool tbl : {false, true}) {
-    const std::string u = qk::moe_variant(1, false, tbl, true, false, sh);
+    const std::string u = kernels::experts::moe_table_variant(1, false, tbl, true, false, sh);
     if (!built(u) || sh.moe_dn_ks != 1) continue;
     const std::array<double, 2> ta = time_variant(u, {sh.moe_up_ks, sh.moe_dn_ks}, false, "", false, tbl);
     line(u, ta);
@@ -4031,7 +4109,7 @@ int bench_moe(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
 // them), each entry's h and y bitwise A's; then a list of the 40 downs alone (each over its own A gate||up's h) and one
 // of the 40 gate||ups, 3 warm-up replays each, 15 pairs A B / B A, the median us a launch. The first line times A
 // against A (the identical-binary row).
-int bench_moe_rows(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
+int bench_moe_rows(Dev& d, const kernels::ShapeSet& sh, const std::string& b_dir) {
   const uint32_t D = sh.hidden, I = sh.inter, K = sh.top_k, SL = sh.slots(), L = 40, PAIRS = 15;
   const qr::Shape z = ref_shape(sh);
   const size_t gub = qr::gate_up_block_words(z), dnb = qr::down_block_words(z);
@@ -4064,19 +4142,19 @@ int bench_moe_rows(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
   for (uint32_t M = 1; M <= 4; ++M) {
     std::vector<l0::Mem> rows, xs;
     for (uint32_t l = 0; l < L; ++l) {
-      std::vector<uint32_t> r(size_t(M) * qk::route::kWords, 0);
+      std::vector<uint32_t> r(size_t(M) * kernels::experts::route::kWords, 0);
       for (uint32_t m = 0; m < M; ++m)
         for (uint32_t k = 0; k < K; ++k) {
-          uint32_t* row = r.data() + size_t(m) * qk::route::kWords;
-          row[qk::route::kIds + k] = (l * 61 + (l % 2 ? 0 : m * 7) + k * 29) % sh.experts;
-          row[qk::route::kWeights + k] = qr::as_u32(rf(0.25f - 0.015625f * float(k + m)));
-          row[qk::route::kSharedGate] = qr::as_u32(rf(0.40625f - 0.03125f * float(m)));
+          uint32_t* row = r.data() + size_t(m) * kernels::experts::route::kWords;
+          row[kernels::experts::route::kIds + k] = (l * 61 + (l % 2 ? 0 : m * 7) + k * 29) % sh.experts;
+          row[kernels::experts::route::kWeights + k] = qr::as_u32(rf(0.25f - 0.015625f * float(k + m)));
+          row[kernels::experts::route::kSharedGate] = qr::as_u32(rf(0.40625f - 0.03125f * float(m)));
         }
       rows.push_back(d.upload(r));
       xs.push_back(d.upload(random_bf16(size_t(M) * D, -0.5f, 0.5f, 800 + l)));
     }
     for (const bool tbl : {false, true}) {
-      const std::string v = qk::moe_variant(M, false, tbl, true, false, sh);
+      const std::string v = kernels::experts::moe_table_variant(M, false, tbl, true, false, sh);
       const std::string fa = kernels::kernel_dir() + "/" + v + ".bin", fb = b_dir + "/" + v + ".bin";
       if (!std::ifstream(fa).good()) continue;
       const bool same = M == 1 && !tbl;   // the identical-binary row first
@@ -4084,7 +4162,7 @@ int bench_moe_rows(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
         const std::string fbb = pass == 0 ? fa : fb;
         if (!std::ifstream(fbb).good()) continue;
         l0::Module ma(d.ctx, fa), mb(d.ctx, fbb);
-        const uint32_t uwg = qk::moe_gate_up_wg(sh), dwg = qk::moe_down_union_wg(sh);
+        const uint32_t uwg = kernels::experts::moe_table_gate_up_wg(sh), dwg = kernels::experts::moe_down_union_wg(sh);
         std::vector<l0::Mem> ha, hb, ya, yb;
         std::vector<l0::Kernel> ua, ub, da, dbk;
         for (uint32_t l = 0; l < L; ++l) {
@@ -4092,18 +4170,18 @@ int bench_moe_rows(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
           hb.push_back(d.zeros(size_t(M) * SL * I * 2));
           ya.push_back(d.zeros(size_t(M) * D * 2));
           yb.push_back(d.zeros(size_t(M) * D * 2));
-          ua.push_back(bind(ma, "q4_moe_gate_up", uwg, {rows[l], xs[l], tbl ? tgb : gb, sgu, ha[l]}));
-          ub.push_back(bind(mb, "q4_moe_gate_up", uwg, {rows[l], xs[l], tbl ? tgb : gb, sgu, hb[l]}));
-          da.push_back(bind(ma, "q4_moe_down", dwg, {rows[l], ha[l], tbl ? tdb : db, sdn, ya[l]}));
-          dbk.push_back(bind(mb, "q4_moe_down", dwg, {rows[l], hb[l], tbl ? tdb : db, sdn, yb[l]}));
+          ua.push_back(bind(ma, "experts_step_table_gate_up", uwg, {rows[l], xs[l], tbl ? tgb : gb, sgu, ha[l]}));
+          ub.push_back(bind(mb, "experts_step_table_gate_up", uwg, {rows[l], xs[l], tbl ? tgb : gb, sgu, hb[l]}));
+          da.push_back(bind(ma, "experts_step_table_down", dwg, {rows[l], ha[l], tbl ? tdb : db, sdn, ya[l]}));
+          dbk.push_back(bind(mb, "experts_step_table_down", dwg, {rows[l], hb[l], tbl ? tdb : db, sdn, yb[l]}));
         }
         l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
         l0::CmdList pa = l0::CmdList::regular(d.ctx), pb = l0::CmdList::regular(d.ctx);
         for (uint32_t l = 0; l < L; ++l) {
           la.launch(da[l], D / 16, M, 1);
           lb.launch(dbk[l], D / 16, M, 1);
-          pa.launch(ua[l], qk::moe_gate_up_groups(sh), M, 1);
-          pb.launch(ub[l], qk::moe_gate_up_groups(sh), M, 1);
+          pa.launch(ua[l], kernels::experts::moe_table_gate_up_groups(sh), M, 1);
+          pb.launch(ub[l], kernels::experts::moe_table_gate_up_groups(sh), M, 1);
         }
         for (l0::CmdList* c : {&la, &lb, &pa, &pb}) c->close();
         // the bytes: every entry's gate||up then down, A's and B's
@@ -4128,11 +4206,11 @@ int bench_moe_rows(Dev& d, const qk::Q4Shapes& sh, const std::string& b_dir) {
   return failures ? 1 : 0;
 }
 
-// --bench-qsa-tgt: q4m's one-row sparse attention (q4_qsa_attn + q4_qsa_reduce) at TGT 32 (the lists') against 64 /
+// --bench-qsa-tgt: q4m's one-row sparse attention (sparse_attention_step + sparse_attention_step_reduce) at TGT 32 (the lists') against 64 /
 // 128 slices, over identity lists of 512 / 1024 / 2048 positions: 40 launch pairs a list (40 layers' caches in turn),
 // 3 warm-up replays, 3 rounds of 5 replays; each against T32's output (another merge order: max abs difference printed).
 int bench_qsa_tgt(Dev& d) {
-  const qk::Q4Shapes& sh = qk::kQwen4Moe;
+  const kernels::ShapeSet& sh = kernels::kQwen4Moe;
   const uint32_t L = 40, NR = 5, ROUNDS = 3, QHN = sh.q_heads, KVHN = sh.kv_heads, HDN = sh.head_dim;
   const uint32_t kvn = KVHN * HDN, qn = QHN * HDN, P = 2049;
   std::vector<l0::Mem> ks, vs;
@@ -4153,13 +4231,14 @@ int bench_qsa_tgt(Dev& d) {
     ctl.at(p);
     std::vector<uint16_t> o32;
     for (uint32_t T : {32u, 64u, 128u}) {
-      const std::string name = "q4_qsa_attn_M1_T" + std::to_string(T) + "_Q" + std::to_string(QHN) + "KV" + std::to_string(KVHN);
+      const std::string name = "sparse_attention_step_M1_T" + std::to_string(T) + "_Q" + std::to_string(QHN) + "KV" + std::to_string(KVHN);
       if (!built(name)) continue;
       l0::Module m(d.ctx, kernels::path(name));
-      l0::Mem part = d.zeros(size_t(QHN) * T * qk::kAttnPart * 4);
+      l0::Mem part = d.zeros(size_t(QHN) * T * kernels::sparse_attention::kAttnPart * 4);
       std::vector<l0::Kernel> ka;
-      for (uint32_t l = 0; l < L; ++l) ka.push_back(bind(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb, part}));
-      l0::Kernel kr = bind(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part, gb, lb, ob});
+      for (uint32_t l = 0; l < L; ++l) ka.push_back(bind(m, "sparse_attention_step",
+          kernels::sparse_attention::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb, part}));
+      l0::Kernel kr = bind(m, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {ctl.m, part, gb, lb, ob});
       l0::CmdList cl = l0::CmdList::regular(d.ctx);
       for (uint32_t l = 0; l < L; ++l) {
         cl.launch(ka[l], KVHN, T, 1);
@@ -4190,15 +4269,15 @@ int bench_qsa_tgt(Dev& d) {
   return failures ? 1 : 0;
 }
 
-// --bench-qsa-sync [flash-next]: the sparse attention (q4_qsa_attn + q4_qsa_reduce) as the lists bind it - every wave's
+// --bench-qsa-sync [flash-next]: the sparse attention (sparse_attention_step + sparse_attention_step_reduce) as the lists bind it - every wave's
 // reads at once, then the dots, the waves' softmax and the values, two barriers a slice (the int8 cache's 2..8 rows at
 // one kv head: QSA_KV8_REG) - against its per-wave build (_SYNC, two barriers a wave): q4m's bf16 at 1..4, 8 and 16
 // rows and int8 KV at 1 row (q4m's int8 builds are 256-register test arms: its lists bind the DPAS form), or
 // Flash-Next's int8 KV at 2, 4, 8 rows at a tp card's heads (the lists' builds; one card's bind the per-wave form): the
 // slices' partials and the output bitwise over random lists of 17..2052 positions out of 8192, then 20 launch pairs a list (20 layers' caches in turn), 3 warm-up
 // replays, 3 rounds of 5 replays interleaved A / B, the median round in us a launch pair.
-int bench_qsa_sync(Dev& d, const qk::Q4Shapes& sh) {
-  const bool fn = &sh == &qk::kFlashNext;
+int bench_qsa_sync(Dev& d, const kernels::ShapeSet& sh) {
+  const bool fn = &sh == &kernels::kFlashNext;
   for (const uint32_t div : {1u, 2u}) {
     if (div == 2 && !fn) break;   // q4m's tp card binds the DPAS form over int8 KV and has no per-wave twins
     if (div == 1 && fn) continue;   // Flash-Next's one card binds the per-wave form at 2..8 int8 rows
@@ -4210,10 +4289,10 @@ int bench_qsa_sync(Dev& d, const qk::Q4Shapes& sh) {
       std::vector<uint32_t> all(P);
       for (uint32_t i = 0; i < P; ++i) all[i] = i;
       std::shuffle(all.begin(), all.end(), rng);
-      std::vector<uint32_t> row(qk::kListRow, 0);
+      std::vector<uint32_t> row(kernels::sparse_attention::kListRow, 0);
       std::sort(all.begin(), all.begin() + c);
       std::copy(all.begin(), all.begin() + c, row.begin());
-      row[qk::kCountWord] = c;
+      row[kernels::sparse_attention::kCountWord] = c;
       return row;
     };
     for (const bool kv8 : {false, true}) {
@@ -4241,8 +4320,9 @@ int bench_qsa_sync(Dev& d, const qk::Q4Shapes& sh) {
       for (const uint32_t M : {1u, 2u, 3u, 4u, 8u, 16u}) {
         if (kv8 && M > (fn ? 8u : 1u)) continue;   // q4m's several int8 rows and the 16-row list: the per-wave form
         if (fn && (M == 1 || M == 3)) continue;   // Flash-Next's per-wave twins: 2, 4, 8 rows
-        const std::string v0 = div == 2 ? qk::tp_qsa_attn_variant(M, sh) : qk::qsa_attn_variant(M, sh);
-        const std::string a = kv8 ? qk::kv8_variant(v0) : v0;
+        const std::string v0 = div == 2 ? kernels::sparse_attention::tp_qsa_attn_variant(M,
+            sh) : kernels::sparse_attention::qsa_attn_variant(M, sh);
+        const std::string a = kv8 ? kernels::kv8_variant(v0) : v0;
         const std::string b = a + "_SYNC";
         if (!built(a) || !built(b)) {
           std::printf("bench-qsa-sync: %s or %s not built\n", a.c_str(), b.c_str());
@@ -4254,10 +4334,12 @@ int bench_qsa_sync(Dev& d, const qk::Q4Shapes& sh) {
         l0::Mem qb = d.upload(q), gb = d.upload(gate);
         Ctl ctl(d.ctx);
         ctl.at(P, M);
-        const size_t part_n = size_t(QHN) * qk::kAttnTgt * M * qk::kAttnPart;
+        const size_t part_n = size_t(QHN) * kernels::sparse_attention::kAttnTgt * M * kernels::sparse_attention::kAttnPart;
         const auto bind_arm = [&](l0::Module& m, uint32_t l, const l0::Mem& lb, const l0::Mem& part) {
-          return kv8 ? bind(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb, part, kss[l], vss[l]})
-                     : bind(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb, part});
+          return kv8 ? bind(m, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {ctl.m, qb, ks[l], vs[l],
+              lb, part, kss[l], vss[l]})
+                     : bind(m, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {ctl.m, qb, ks[l], vs[l],
+                         lb, part});
         };
         // the bytes: rows of 2052, 17, 512, 1000, 80, 2051, 1, 1500 positions in turn (M of them)
         {
@@ -4279,8 +4361,9 @@ int bench_qsa_sync(Dev& d, const qk::Q4Shapes& sh) {
               l0::Module& m = arm ? mb : ma;
               l0::Mem part = d.zeros(part_n * 4), out = d.zeros(size_t(M) * qn * 2);
               l0::Kernel k = bind_arm(m, 3, lb, part);
-              d.run(k, KVHN, qk::kAttnTgt, M);
-              l0::Kernel kr = bind(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part, gb, lb, out});
+              d.run(k, KVHN, kernels::sparse_attention::kAttnTgt, M);
+              l0::Kernel kr = bind(m, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {ctl.m, part,
+                  gb, lb, out});
               d.run(kr, QHN, M, 1);
               (arm ? pb : pa) = d.read<float>(part, part_n);
               (arm ? ob : oa) = d.read<uint16_t>(out, size_t(M) * qn);
@@ -4309,8 +4392,9 @@ int bench_qsa_sync(Dev& d, const qk::Q4Shapes& sh) {
           parts.push_back(d.zeros(part_n * 4));
           for (uint32_t l = 0; l < L; ++l) {
             keep.push_back(bind_arm(m, l, lb, parts.back()));
-            cl.launch(keep.back(), KVHN, qk::kAttnTgt, M);
-            keep.push_back(bind(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, parts.back(), gb, lb, out}));
+            cl.launch(keep.back(), KVHN, kernels::sparse_attention::kAttnTgt, M);
+            keep.push_back(bind(m, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {ctl.m,
+                parts.back(), gb, lb, out}));
             cl.launch(keep.back(), QHN, M, 1);
           }
           cl.close();
@@ -4337,14 +4421,14 @@ int bench_qsa_sync(Dev& d, const qk::Q4Shapes& sh) {
   return failures ? 1 : 0;
 }
 
-// --bench-qsa-dpas [flash-next]: the sparse attention (q4_qsa_attn + q4_qsa_reduce) with its two dots on the bf16 DPAS
-// (q4_qsa_attn.cl QSA_DPAS, the opt-in _DP builds; lossy) against the fp32 form, bf16 and int8 KV at 1, 2, 4, 8, 16
+// --bench-qsa-dpas [flash-next]: the sparse attention (sparse_attention_step + sparse_attention_step_reduce) with its two dots on the bf16 DPAS
+// (sparse_attention/step.cl QSA_DPAS, the opt-in _DP builds; lossy) against the fp32 form, bf16 and int8 KV at 1, 2, 4, 8, 16
 // rows (--shapes, default q4m): attn_out over rows of 2052, 17, 512, 1000, 80, 2051, 1, 1500 positions in turn out of
 // 8192 (one row: 2052) - the largest and the mean distance in bf16 ulp (ordered bits) and the largest |difference| -
 // then 20 launch pairs a list (20 layers' caches in turn, every row at 2052 positions), 3 warm-up replays, 3 rounds of
 // 5 replays interleaved A / B, the median round in us a launch pair. Fails only on a missing build or a non-finite
 // output.
-int bench_qsa_dpas(Dev& d, const qk::Q4Shapes& sh) {
+int bench_qsa_dpas(Dev& d, const kernels::ShapeSet& sh) {
   const uint32_t L = 20, NR = 5, ROUNDS = 3, QHN = sh.q_heads, KVHN = sh.kv_heads, HDN = sh.head_dim, P = 8192;
   const uint32_t kvn = KVHN * HDN, qn = QHN * HDN;
   std::mt19937 rng(1501);
@@ -4352,10 +4436,10 @@ int bench_qsa_dpas(Dev& d, const qk::Q4Shapes& sh) {
     std::vector<uint32_t> all(P);
     for (uint32_t i = 0; i < P; ++i) all[i] = i;
     std::shuffle(all.begin(), all.end(), rng);
-    std::vector<uint32_t> row(qk::kListRow, 0);
+    std::vector<uint32_t> row(kernels::sparse_attention::kListRow, 0);
     std::sort(all.begin(), all.begin() + c);
     std::copy(all.begin(), all.begin() + c, row.begin());
-    row[qk::kCountWord] = c;
+    row[kernels::sparse_attention::kCountWord] = c;
     return row;
   };
   const auto ordered = [](uint16_t b) { return (b & 0x8000) ? -int32_t(b & 0x7FFF) : int32_t(b & 0x7FFF); };
@@ -4382,7 +4466,8 @@ int bench_qsa_dpas(Dev& d, const qk::Q4Shapes& sh) {
       }
     }
     for (const uint32_t M : {1u, 2u, 4u, 8u, 16u}) {
-      const std::string a = kv8 ? qk::kv8_variant(qk::qsa_attn_variant(M, sh)) : qk::qsa_attn_variant(M, sh);
+      const std::string a = kv8 ? kernels::kv8_variant(kernels::sparse_attention::qsa_attn_variant(M,
+          sh)) : kernels::sparse_attention::qsa_attn_variant(M, sh);
       const std::string b = a + "_DP";
       if (!built(a) || !built(b)) {
         std::printf("bench-qsa-dpas (%s): %s or %s not built\n", sh.name, a.c_str(), b.c_str());
@@ -4393,10 +4478,12 @@ int bench_qsa_dpas(Dev& d, const qk::Q4Shapes& sh) {
               gb = d.upload(random_f32(size_t(M) * qn, -4.f, 4.f, 1511 + M));
       Ctl ctl(d.ctx);
       ctl.at(P, M);
-      const size_t part_n = size_t(QHN) * qk::kAttnTgt * M * qk::kAttnPart;
+      const size_t part_n = size_t(QHN) * kernels::sparse_attention::kAttnTgt * M * kernels::sparse_attention::kAttnPart;
       const auto bind_arm = [&](l0::Module& m, uint32_t l, const l0::Mem& lb, const l0::Mem& part) {
-        return kv8 ? bind(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb, part, kss[l], vss[l]})
-                   : bind(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb, part});
+        return kv8 ? bind(m, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb,
+            part, kss[l], vss[l]})
+                   : bind(m, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {ctl.m, qb, ks[l], vs[l], lb,
+                       part});
       };
       {   // the distance
         const uint32_t counts[8] = {2052, 17, 512, 1000, 80, 2051, 1, 1500};
@@ -4411,8 +4498,9 @@ int bench_qsa_dpas(Dev& d, const qk::Q4Shapes& sh) {
           l0::Module& m = arm ? mb : ma;
           l0::Mem part = d.zeros(part_n * 4), out = d.zeros(size_t(M) * qn * 2);
           l0::Kernel k = bind_arm(m, 3, lb, part);
-          d.run(k, KVHN, qk::kAttnTgt, M);
-          l0::Kernel kr = bind(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part, gb, lb, out});
+          d.run(k, KVHN, kernels::sparse_attention::kAttnTgt, M);
+          l0::Kernel kr = bind(m, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {ctl.m, part, gb,
+              lb, out});
           d.run(kr, QHN, M, 1);
           (arm ? ob : oa) = d.read<uint16_t>(out, size_t(M) * qn);
         }
@@ -4447,8 +4535,9 @@ int bench_qsa_dpas(Dev& d, const qk::Q4Shapes& sh) {
         parts.push_back(d.zeros(part_n * 4));
         for (uint32_t l = 0; l < L; ++l) {
           keep.push_back(bind_arm(m, l, lb, parts.back()));
-          cl.launch(keep.back(), KVHN, qk::kAttnTgt, M);
-          keep.push_back(bind(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, parts.back(), gb, lb, out}));
+          cl.launch(keep.back(), KVHN, kernels::sparse_attention::kAttnTgt, M);
+          keep.push_back(bind(m, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {ctl.m,
+              parts.back(), gb, lb, out}));
           cl.launch(keep.back(), QHN, M, 1);
         }
         cl.close();
@@ -4477,22 +4566,22 @@ int bench_qsa_dpas(Dev& d, const qk::Q4Shapes& sh) {
 int ple_rate(double gb) {
   const model::Qwen4ExpDesc& md = model::qwen4exp();
   const uint32_t REPLAYS = 10000;
-  const size_t row_b = qk::kPleDim + 2;   // int8 row + bf16 scale (default form)
+  const size_t row_b = kernels::kFlashNext.ple_dim + 2;   // int8 row + bf16 scale (default form)
   PleTable t;
   {
-    const std::vector<uint64_t> primes = loader::q4_ple_primes(md.ple_base, qk::kPleHeads, 0);
-    const double real = double(loader::q4_ple_total_rows(primes)) * double(row_b);
+    const std::vector<uint64_t> primes = model::qwen4::q4_ple_primes(md.ple_base, kernels::kFlashNext.ple_heads, 0);
+    const double real = double(model::qwen4::q4_ple_total_rows(primes)) * double(row_b);
     const double f = gb * 1e9 / real;
     for (uint64_t p : primes) t.sizes.push_back(std::max<uint64_t>(1, uint64_t(double(p) * f)));
-    t.offs = loader::q4_ple_offsets(t.sizes);
-    t.mult = loader::q4_ple_multipliers(md.vocab, md.ngram, 0, md.ple_seed);
-    t.bytes = size_t(loader::q4_ple_total_rows(t.sizes)) * row_b;
+    t.offs = model::qwen4::q4_ple_offsets(t.sizes);
+    t.mult = model::qwen4::q4_ple_multipliers(md.vocab, md.ngram, 0, md.ple_seed);
+    t.bytes = size_t(model::qwen4::q4_ple_total_rows(t.sizes)) * row_b;
     std::printf("ple-rate: %.1f GB requested (the real table %.2f GB): 16 heads of %llu..%llu rows, %.2f GB of host USM\n", gb,
                 real / 1e9, (unsigned long long)*std::min_element(t.sizes.begin(), t.sizes.end()),
                 (unsigned long long)*std::max_element(t.sizes.begin(), t.sizes.end()), double(t.bytes) / 1e9);
   }
   try {
-    loader::check_q4_ple_host_fit(t.bytes, loader::q4_mem_available());
+    model::qwen4::check_q4_ple_host_fit(t.bytes, mqb::experts::host_available());
   } catch (const std::exception& e) {
     std::printf("SKIP ple-rate: %s\n", e.what());
     return 77;
@@ -4501,11 +4590,12 @@ int ple_rate(double gb) {
   const uint32_t ndev = l0::Context::gpu_count();
   const auto t_alloc = std::chrono::steady_clock::now();
   for (uint32_t h = 0; h < 16; ++h) {
-    t.q.push_back(std::make_unique<l0::Mem>(c0, l0::MemKind::Host, size_t(t.sizes[h]) * qk::kPleDim, loader::kQ4PlePage));
-    t.s.push_back(std::make_unique<l0::Mem>(c0, l0::MemKind::Host, size_t(t.sizes[h]) * 2, loader::kQ4PlePage));
+    t.q.push_back(std::make_unique<l0::Mem>(c0, l0::MemKind::Host, size_t(t.sizes[h]) * kernels::kFlashNext.ple_dim,
+        model::qwen4::kQ4PlePage));
+    t.s.push_back(std::make_unique<l0::Mem>(c0, l0::MemKind::Host, size_t(t.sizes[h]) * 2, model::qwen4::kQ4PlePage));
     uint64_t x = 0x9E3779B97F4A7C15ull * (h + 1);
     uint64_t* qw = t.q[h]->as<uint64_t>();
-    for (size_t i = 0; i < t.q[h]->size() / 8; ++i) qw[i] = loader::q4_splitmix64(x + i);
+    for (size_t i = 0; i < t.q[h]->size() / 8; ++i) qw[i] = model::qwen4::q4_splitmix64(x + i);
     uint16_t* sw = t.s[h]->as<uint16_t>();
     for (uint64_t r = 0; r < t.sizes[h]; ++r) sw[r] = uint16_t(0x3C00u | (r % 251));   // ~0.0078 .. 0.0156, finite
   }
@@ -4548,7 +4638,7 @@ int ple_rate(double gb) {
       }
       const double med = median(ts);
       const double tokens = double(n) * double(cfg.size());   // per replay
-      const double rows = tokens * qk::kPleHeads;
+      const double rows = tokens * kernels::kFlashNext.ple_heads;
       std::string devs;
       for (uint32_t r : cfg) devs += (devs.empty() ? "" : "+") + std::to_string(r);
       std::printf("ple-rate: %s, device %s: median %.2f us a replay (%u replays, %.0f tokens = %.0f rows each): %.3f us per token, "
@@ -4561,28 +4651,28 @@ int ple_rate(double gb) {
   return bad_runs ? 1 : 0;
 }
 
-// ---- the HC tail (q4_moe_union.cl HC_TAIL) -------------------------------------------------------------------------
+// ---- the HC tail (experts/rows_once.cl HC_TAIL) -------------------------------------------------------------------------
 // The wide lists' MoE finish with the next gated residual's combine and norm in its launch (_HCT) against the two
-// launches it replaces, q4_moe_finish + q4_hc_combine_norm _Y, at 5..8 and 16 rows: H and xn bitwise from the same
+// launches it replaces, experts_step_table_finish + residual_hyper_combine_norm _Y, at 5..8 and 16 rows: H and xn bitwise from the same
 // partials, route weights, H, inject weights and norm, at n_active M and M - 1 (the rows past it untouched). `timed`
 // (--bench-hc-tail): lists of R blocks each, 3 warm-up replays, 3 rounds of NR replays A / B interleaved; the median
 // round in us a block.
-int hc_tail_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
+int hc_tail_test(Dev& d, const kernels::ShapeSet& sh, bool timed) {
   const uint32_t HCN = sh.hc_n(), D = sh.hidden, S = sh.top_k + 1, R = 80, NR = 20, ROUNDS = 3;
   for (uint32_t M : {5u, 8u, 16u}) {
-    const std::string va = qk::wide_moe_variant(M, false, false, sh), vb = qk::wide_moe_tail_variant(M, sh),
-                      vc = qk::hc_combine_norm_variant(M, qk::HcSrc::Y, 0, true, sh);
+    const std::string va = kernels::experts::wide_moe_variant(M, false, false, sh), vb = kernels::experts::wide_moe_tail_variant(M, sh),
+                      vc = kernels::residual::hc_combine_norm_variant(M, kernels::residual::HcSrc::Y, 0, true, sh);
     if (!built(va) || !built(vb) || !built(vc)) {
       std::printf("hc tail %s M %u: not built, skipped\n", sh.name, M);
       continue;
     }
     l0::Module ma(d.ctx, kernels::path(va)), mb(d.ctx, kernels::path(vb)), mc(d.ctx, kernels::path(vc));
     const std::vector<float> part = random_f32(size_t(M) * S * D, -0.2f, 0.2f, 960 + M);
-    std::vector<uint32_t> route(size_t(M) * qk::route::kWords, 0u);
+    std::vector<uint32_t> route(size_t(M) * kernels::experts::route::kWords, 0u);
     const std::vector<float> rw = bf16_vals(size_t(M) * 16, 0.01f, 0.9f, 961 + M);
     for (uint32_t m = 0; m < M; ++m) {
-      for (uint32_t k = 0; k < sh.top_k; ++k) std::memcpy(&route[m * qk::route::kWords + qk::route::kWeights + k], &rw[m * 16 + k], 4);
-      std::memcpy(&route[m * qk::route::kWords + qk::route::kSharedGate], &rw[m * 16 + 15], 4);
+      for (uint32_t k = 0; k < sh.top_k; ++k) std::memcpy(&route[m * kernels::experts::route::kWords + kernels::experts::route::kWeights + k], &rw[m * 16 + k], 4);
+      std::memcpy(&route[m * kernels::experts::route::kWords + kernels::experts::route::kSharedGate], &rw[m * 16 + 15], 4);
     }
     const std::vector<uint16_t> H0 = random_bf16(size_t(M) * HCN, -2.f, 2.f, 962 + M);
     const std::vector<float> w = bf16_vals(HCN, 0.5f, 1.5f, 963), inj = bf16_vals(size_t(M) * 4, 0.25f, 2.f, 964 + M);
@@ -4591,9 +4681,9 @@ int hc_tail_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
       Ctl ctl(d.ctx);
       ctl.at(100, n);
       l0::Mem ha = d.upload(H0), hb = d.upload(H0), xa = d.zeros(size_t(M) * HCN * 2), xb = d.zeros(size_t(M) * HCN * 2);
-      launch(d, ma, "q4_moe_finish", qk::kWideMoeFinishWg, {D / qk::kWideMoeFinishWg, M, 1}, {rb, pb, yb});
-      launch(d, mc, "q4_hc_combine_norm", qk::kHcWg, {sh.hc, M, 1}, {ctl.m, ha, yb, ib, wb, xa});
-      launch(d, mb, "q4_moe_finish", qk::kHcTailWg, {1, M, 1}, {rb, pb, ctl.m, hb, ib, wb, xb});
+      launch(d, ma, "experts_step_table_finish", kernels::experts::kWideMoeFinishWg, {D / kernels::experts::kWideMoeFinishWg, M, 1}, {rb, pb, yb});
+      launch(d, mc, "residual_hyper_combine_norm", kernels::residual::kHcWg, {sh.hc, M, 1}, {ctl.m, ha, yb, ib, wb, xa});
+      launch(d, mb, "experts_step_table_finish", kernels::residual::kHcTailWg, {1, M, 1}, {rb, pb, ctl.m, hb, ib, wb, xb});
       Diff dh, dx;
       dh.all(d.read<uint16_t>(hb, size_t(M) * HCN), d.read<uint16_t>(ha, size_t(M) * HCN));
       dx.all(d.read<uint16_t>(xb, size_t(M) * HCN), d.read<uint16_t>(xa, size_t(M) * HCN));
@@ -4605,12 +4695,12 @@ int hc_tail_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
     Ctl ctl(d.ctx);
     ctl.at(100, M);
     l0::Mem ha = d.upload(H0), hb = d.upload(H0), xa = d.zeros(size_t(M) * HCN * 2), xb = d.zeros(size_t(M) * HCN * 2);
-    l0::Kernel kf = bind(ma, "q4_moe_finish", qk::kWideMoeFinishWg, {rb, pb, yb});
-    l0::Kernel kc = bind(mc, "q4_hc_combine_norm", qk::kHcWg, {ctl.m, ha, yb, ib, wb, xa});
-    l0::Kernel kt = bind(mb, "q4_moe_finish", qk::kHcTailWg, {rb, pb, ctl.m, hb, ib, wb, xb});
+    l0::Kernel kf = bind(ma, "experts_step_table_finish", kernels::experts::kWideMoeFinishWg, {rb, pb, yb});
+    l0::Kernel kc = bind(mc, "residual_hyper_combine_norm", kernels::residual::kHcWg, {ctl.m, ha, yb, ib, wb, xa});
+    l0::Kernel kt = bind(mb, "experts_step_table_finish", kernels::residual::kHcTailWg, {rb, pb, ctl.m, hb, ib, wb, xb});
     l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
     for (uint32_t r = 0; r < R; ++r) {
-      la.launch(kf, D / qk::kWideMoeFinishWg, M, 1);
+      la.launch(kf, D / kernels::experts::kWideMoeFinishWg, M, 1);
       la.launch(kc, sh.hc, M, 1);
       lb.launch(kt, 1, M, 1);
     }
@@ -4652,18 +4742,18 @@ int hc_tail_test(Dev& d, const qk::Q4Shapes& sh, bool timed) {
 // `timed` (--bench-hc-rows32, --bench-hc-rows-at M): lists of 96 launches over 48 weight copies, the variant's own
 // binary against the loaded one as ab_us - the down, the up-mix and the pair, in us a launch (with
 // B70_EXTRA_KERNELS=0 both arms are one binary).
-int hc_rows_test(Dev& d, const qk::Q4Shapes& sh, uint32_t M, bool timed) {
-  const uint32_t W = qk::kWideRows, D = sh.hidden, HCN = sh.hc_n(), LOW = sh.hc_low, R = 96, NC = 48;
-  const uint32_t gd = qk::hc_down_i8_mr(M) ? M / qk::hc_down_i8_mr(M) : 1, gu = qk::up_mix_groups(M),
-                 wgu = qk::up_mix_wg(M, sh);
-  const uint32_t gd16 = W / qk::hc_down_i8_mr(W), gu16 = qk::up_mix_groups(W);
+int hc_rows_test(Dev& d, const kernels::ShapeSet& sh, uint32_t M, bool timed) {
+  const uint32_t W = kernels::kWideRows, D = sh.hidden, HCN = sh.hc_n(), LOW = sh.hc_low, R = 96, NC = 48;
+  const uint32_t gd = kernels::residual::hc_down_i8_mr(M) ? M / kernels::residual::hc_down_i8_mr(M) : 1, gu = kernels::residual::up_mix_groups(M),
+                 wgu = kernels::residual::up_mix_wg(M, sh);
+  const uint32_t gd16 = W / kernels::residual::hc_down_i8_mr(W), gu16 = kernels::residual::up_mix_groups(W);
   const auto own = [](const std::string& v) { return kernels::kernel_dir() + "/" + v + ".bin"; };
   for (bool inject : {true, false}) {
-    const uint32_t DN = inject ? qk::hc_down_rows(sh) : LOW;
-    const std::string dv = qk::hc_down_i8_variant(M, inject, true, sh, qk::hc_down_i8_mr(M)),
-                      uv = qk::hc_up_mix_variant(M, inject, true, sh),
-                      dv16 = qk::hc_down_i8_variant(W, inject, true, sh, qk::hc_down_i8_mr(W)),
-                      uv16 = qk::hc_up_mix_variant(W, inject, true, sh);
+    const uint32_t DN = inject ? kernels::residual::hc_down_rows(sh) : LOW;
+    const std::string dv = kernels::residual::hc_down_i8_variant(M, inject, true, sh, kernels::residual::hc_down_i8_mr(M)),
+                      uv = kernels::residual::hc_up_mix_variant(M, inject, true, sh),
+                      dv16 = kernels::residual::hc_down_i8_variant(W, inject, true, sh, kernels::residual::hc_down_i8_mr(W)),
+                      uv16 = kernels::residual::hc_up_mix_variant(W, inject, true, sh);
     if (!built(dv) || !built(uv) || !built(dv16) || !built(uv16)) {
       std::printf("hc rows %u %s N %u: not built, skipped\n", M, sh.name, DN);
       continue;
@@ -4678,8 +4768,8 @@ int hc_rows_test(Dev& d, const qk::Q4Shapes& sh, uint32_t M, bool timed) {
     l0::Module mda(d.ctx, own(dv)), mdb(d.ctx, kernels::path(dv)), mua(d.ctx, own(uv)), mub(d.ctx, kernels::path(uv)),
         md16(d.ctx, kernels::path(dv16)), mu16(d.ctx, kernels::path(uv16));
     l0::Mem oa = d.zeros(size_t(M) * DN * 4), ob = d.zeros(size_t(M) * DN * 4);
-    launch(d, mda, "q4_hc_down_i8", qk::hc_down_i8_wg(), {DN / 16, gd, 1}, {wd[0], xnb, oa});
-    launch(d, mdb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {DN / 16, gd, 1}, {wd[0], xnb, ob});
+    launch(d, mda, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {DN / 16, gd, 1}, {wd[0], xnb, oa});
+    launch(d, mdb, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {DN / 16, gd, 1}, {wd[0], xnb, ob});
     {
       Diff dd;
       dd.all(d.read<float>(ob, size_t(M) * DN), d.read<float>(oa, size_t(M) * DN));
@@ -4690,8 +4780,8 @@ int hc_rows_test(Dev& d, const qk::Q4Shapes& sh, uint32_t M, bool timed) {
       ctl.at(100, n);
       l0::Mem xa = d.zeros(size_t(M) * D * 2), xb = d.zeros(size_t(M) * D * 2), ia = d.zeros(size_t(M) * 16),
               ib = d.zeros(size_t(M) * 16);
-      launch(d, mua, "q4_hc_up_mix", wgu, {D / 16, gu, 1}, {ctl.m, oa, wu[0], xnb, xa, ia});
-      launch(d, mub, "q4_hc_up_mix", wgu, {D / 16, gu, 1}, {ctl.m, oa, wu[0], xnb, xb, ib});
+      launch(d, mua, "residual_hyper_up_mix", wgu, {D / 16, gu, 1}, {ctl.m, oa, wu[0], xnb, xa, ia});
+      launch(d, mub, "residual_hyper_up_mix", wgu, {D / 16, gu, 1}, {ctl.m, oa, wu[0], xnb, xb, ib});
       const std::string at = " (n_active " + std::to_string(n) + ")";
       Diff dx, di;
       dx.all(d.read<uint16_t>(xb, size_t(M) * D), d.read<uint16_t>(xa, size_t(M) * D));
@@ -4706,8 +4796,8 @@ int hc_rows_test(Dev& d, const qk::Q4Shapes& sh, uint32_t M, bool timed) {
         c16.at(100, n16);
         l0::Mem x16 = d.upload(xn.data() + r0 * HCN, size_t(W) * HCN * 2), o16 = d.zeros(size_t(W) * DN * 4),
                 y16 = d.zeros(size_t(W) * D * 2), i16 = d.zeros(size_t(W) * 16);
-        launch(d, md16, "q4_hc_down_i8", qk::hc_down_i8_wg(), {DN / 16, gd16, 1}, {wd[0], x16, o16});
-        launch(d, mu16, "q4_hc_up_mix", qk::up_mix_wg(W, sh), {D / 16, gu16, 1}, {c16.m, o16, wu[0], x16, y16, i16});
+        launch(d, md16, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {DN / 16, gd16, 1}, {wd[0], x16, o16});
+        launch(d, mu16, "residual_hyper_up_mix", kernels::residual::up_mix_wg(W, sh), {D / 16, gu16, 1}, {c16.m, o16, wu[0], x16, y16, i16});
         const std::string rows = " (rows " + std::to_string(r0) + ".." + std::to_string(r0 + W - 1) + ", n_active " +
                                  std::to_string(n) + ")";
         Diff d0, d1, d2;
@@ -4726,10 +4816,10 @@ int hc_rows_test(Dev& d, const qk::Q4Shapes& sh, uint32_t M, bool timed) {
             ib = d.zeros(size_t(M) * 16);
     std::vector<l0::Kernel> kda, kdb, kua, kub;
     for (uint32_t i = 0; i < NC; ++i) {
-      kda.push_back(bind(mda, "q4_hc_down_i8", qk::hc_down_i8_wg(), {wd[i], xnb, oa}));
-      kdb.push_back(bind(mdb, "q4_hc_down_i8", qk::hc_down_i8_wg(), {wd[i], xnb, ob}));
-      kua.push_back(bind(mua, "q4_hc_up_mix", wgu, {ctl.m, oa, wu[i], xnb, xa, ia}));
-      kub.push_back(bind(mub, "q4_hc_up_mix", wgu, {ctl.m, ob, wu[i], xnb, xb, ib}));
+      kda.push_back(bind(mda, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {wd[i], xnb, oa}));
+      kdb.push_back(bind(mdb, "residual_hyper_down_i8", kernels::residual::hc_down_i8_wg(), {wd[i], xnb, ob}));
+      kua.push_back(bind(mua, "residual_hyper_up_mix", wgu, {ctl.m, oa, wu[i], xnb, xa, ia}));
+      kub.push_back(bind(mub, "residual_hyper_up_mix", wgu, {ctl.m, ob, wu[i], xnb, xb, ib}));
     }
     for (int what = 0; what < 3; ++what) {   // the down, the up-mix, the pair
       l0::CmdList la = l0::CmdList::regular(d.ctx), lb = l0::CmdList::regular(d.ctx);
@@ -4752,10 +4842,10 @@ int hc_rows_test(Dev& d, const qk::Q4Shapes& sh, uint32_t M, bool timed) {
 int main(int argc, char** argv) {
   bool bench_dp = false, bench_abr = false, bench_r1 = false, bench = false, rate = false, bench8 = false, bench_hd = false, bench_hr = false, bench_gr = false, bench_ar = false, bench_pr = false, bench_sr = false, bench_gc = false, bench_bx = false, bench_i4 = false, bench_hn = false, bench_moe_ = false, bench_tgt = false, bench_sync = false, deep_i4 = false, bench_ht = false, bench_nt = false, bench_hk = false, long_pos = false;
   uint32_t bench_hrows = 0;   // --bench-hc-rows32 / --bench-hc-rows-at M: the list's rows
-  const qk::Q4Shapes* hrows_set = &qk::kQwen4Moe;   // --bench-hc-rows-at M flash-next: Flash-Next's widths
+  const kernels::ShapeSet* hrows_set = &kernels::kQwen4Moe;   // --bench-hc-rows-at M flash-next: Flash-Next's widths
   std::string moe_b_dir;   // --moe-b-dir: --bench-moe's probe arm directory
   std::string moe_rows_dir;   // --bench-moe-rows DIR: the B arm's directory
-  const qk::Q4Shapes* set = nullptr;   // --shapes q4d | q4m: that shape set's family kernels alone
+  const kernels::ShapeSet* set = nullptr;   // --shapes q4d | q4m: that shape set's family kernels alone
   double gb = 16.0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -4772,69 +4862,69 @@ int main(int argc, char** argv) {
       bench_hn = true;
     } else if (a == "--bench-hc-rows") {
       bench_hr = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-gdn-runs") {
       bench_gr = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-select-runs") {
       bench_sr = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-ple-rows") {
       bench_pr = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-head-rows") {
       bench_hk = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-attn-runs") {
       bench_ar = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-bf16-xreg") {
       bench_bx = true;
     } else if (a == "--bench-qsa-dpas") {
       bench_dp = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-gdn-cols") {
       bench_gc = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-gdn-row1") {
       bench_r1 = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-ab-rows") {
       bench_abr = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-hc-dpas") {
       bench_hd = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-hc-norm-tree") {
       bench_nt = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-qsa-tgt") {
       bench_tgt = true;
     } else if (a == "--bench-qsa-sync") {
       bench_sync = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-hc-tail") {
       bench_ht = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-hc-rows32") {
-      bench_hrows = qk::kTpRows;
+      bench_hrows = kernels::kTpRows;
     } else if (a == "--bench-hc-rows-at" && i + 1 < argc) {
       bench_hrows = uint32_t(std::atoi(argv[++i]));
-      if (!qk::up_mix_kr(bench_hrows)) {
+      if (!kernels::residual::up_mix_kr(bench_hrows)) {
         std::fprintf(stderr, "--bench-hc-rows-at %s: not a list's rows (5..8, 16, 32, 64)\n", argv[i]);
         return 2;
       }
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) hrows_set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) hrows_set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-moe") {
       bench_moe_ = true;
-      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &qk::kFlashNext, ++i;
+      if (i + 1 < argc && argv[i + 1] == std::string("flash-next")) set = &kernels::kFlashNext, ++i;
     } else if (a == "--bench-moe-rows" && i + 1 < argc) {
       moe_rows_dir = argv[++i];
     } else if (a == "--moe-b-dir" && i + 1 < argc) {
       moe_b_dir = argv[++i];
     } else if (a == "--shapes" && i + 1 < argc) {
-      for (const qk::Q4Shapes* s : qk::kShapeSets)
-        if (s != &qk::kFlashNext && argv[i + 1] == std::string(s->name)) set = s;
+      for (const kernels::ShapeSet* s : kernels::kShapeSets)
+        if (s != &kernels::kFlashNext && argv[i + 1] == std::string(s->name)) set = s;
       if (!set) {
         std::fprintf(stderr, "--shapes %s: not a built shape set (q4d, q4m)\n", argv[i + 1]);
         return 2;
@@ -4864,25 +4954,25 @@ int main(int argc, char** argv) {
   if (bench8) return bench_hc8(d);
   if (bench_i4) return bench_qsa_i4(d, deep_i4);
   if (long_pos) return qsa_long_pos_tests(d);
-  if (bench_hn) return bench_hc_norm(d, set ? *set : qk::kFlashNext);
-  if (bench_hr) return bench_hc_rows(d, set ? *set : qk::kQwen4Moe);
-  if (bench_gr) return bench_gdn_runs(d, set ? *set : qk::kQwen4Moe);
-  if (bench_ar) return bench_attn_runs(d, set ? *set : qk::kQwen4Moe);
-  if (bench_pr) return bench_ple_rows(d, set ? *set : qk::kQwen4Moe);
-  if (bench_hk) return bench_head_rows(d, set ? *set : qk::kQwen4Moe);
-  if (bench_sr) return bench_select_runs(d, set ? *set : qk::kQwen4Moe);
-  if (bench_gc) return bench_gdn_cols(d, set ? *set : qk::kQwen4Moe);
-  if (bench_dp) return bench_qsa_dpas(d, set ? *set : qk::kQwen4Moe);
-  if (bench_abr) return bench_ab_rows(d, set ? *set : qk::kQwen4Moe);
-  if (bench_r1) return bench_gdn_row1(d, set ? *set : qk::kQwen4Moe);
-  if (bench_bx) return bench_bf16_xreg(d, qk::kQwen4Moe);
-  if (bench_hd) return bench_hc_dpas(d, set ? *set : qk::kQwen4Moe);
-  if (bench_nt) return bench_hc_norm_tree(d, set ? *set : qk::kQwen4Moe);
-  if (bench_moe_) return bench_moe(d, set ? *set : qk::kQwen4Moe, moe_b_dir);
-  if (!moe_rows_dir.empty()) return bench_moe_rows(d, set ? *set : qk::kQwen4Moe, moe_rows_dir);
+  if (bench_hn) return bench_hc_norm(d, set ? *set : kernels::kFlashNext);
+  if (bench_hr) return bench_hc_rows(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_gr) return bench_gdn_runs(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_ar) return bench_attn_runs(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_pr) return bench_ple_rows(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_hk) return bench_head_rows(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_sr) return bench_select_runs(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_gc) return bench_gdn_cols(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_dp) return bench_qsa_dpas(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_abr) return bench_ab_rows(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_r1) return bench_gdn_row1(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_bx) return bench_bf16_xreg(d, kernels::kQwen4Moe);
+  if (bench_hd) return bench_hc_dpas(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_nt) return bench_hc_norm_tree(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_moe_) return bench_moe(d, set ? *set : kernels::kQwen4Moe, moe_b_dir);
+  if (!moe_rows_dir.empty()) return bench_moe_rows(d, set ? *set : kernels::kQwen4Moe, moe_rows_dir);
   if (bench_tgt) return bench_qsa_tgt(d);
-  if (bench_sync) return bench_qsa_sync(d, set ? *set : qk::kQwen4Moe);
-  if (bench_ht) return hc_tail_test(d, set ? *set : qk::kQwen4Moe, true);
+  if (bench_sync) return bench_qsa_sync(d, set ? *set : kernels::kQwen4Moe);
+  if (bench_ht) return hc_tail_test(d, set ? *set : kernels::kQwen4Moe, true);
   if (bench_hrows) return hc_rows_test(d, *hrows_set, bench_hrows, true);
   std::printf("qwen4exp_kernels_test on %s\n", d.ctx.name().c_str());
   if (set) {   // the set's family kernels: HC, PLE, the indexer (when not Flash-Next's), the route and MoE, the sigmoid gated
@@ -4890,17 +4980,17 @@ int main(int argc, char** argv) {
     hc_tests(d, *set);
     hc8_tests(d, *set);
     if (set->ple_heads) ple_tests(d, *set);
-    if (set->idx_heads != qk::kIdxHeads || set->idx_dim != qk::kIdxDim) {
+    if (set->idx_heads != kernels::kFlashNext.idx_heads || set->idx_dim != kernels::kFlashNext.idx_dim) {
       qsa_tests(d, *set);
       qsa_i4_tests(d, *set);
     }
     if (set->experts) {
       moe_tests(d, *set);
-      if (set == &qk::kQwen4Moe) int8_tests(d);
+      if (set == &kernels::kQwen4Moe) int8_tests(d);
       hc_moe_fold_test(d, *set);
       hc_tail_test(d, *set, false);
-      if (qk::is_set(*set, qk::kQwen4Moe))
-        for (uint32_t m : {5u, 6u, 7u, 8u, 16u, qk::kTpRows, qk::kTpRows64}) hc_rows_test(d, *set, m, false);
+      if (kernels::is_set(*set, kernels::kQwen4Moe))
+        for (uint32_t m : {5u, 6u, 7u, 8u, 16u, kernels::kTpRows, kernels::kTpRows64}) hc_rows_test(d, *set, m, false);
     }
     if (!set->gate_silu) gated_tests(d, *set);
     flash_tests(d, *set);
@@ -4915,8 +5005,8 @@ int main(int argc, char** argv) {
   qsa_i4_tests(d);
   moe_tests(d);
   int3_moe_tests(d);
-  hc_moe_fold_test(d, qk::kFlashNext);
-  hc_tail_test(d, qk::kFlashNext, false);
+  hc_moe_fold_test(d, kernels::kFlashNext);
+  hc_tail_test(d, kernels::kFlashNext, false);
   gated_tests(d);
   flash_tests(d);
   if (failures) {

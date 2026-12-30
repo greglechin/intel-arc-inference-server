@@ -336,7 +336,7 @@ def test_rtn_engine_format():
     gu, dn = head.lazy.expert(0, 1)
     gu0, dn0 = mtp.MtpHead(s["d"], s["tc"], model=s["model"]).lazy.expert(0, 1)
     assert torch.equal(gu, mtp.rtn_dequant(gu0)) and torch.equal(dn, mtp.rtn_dequant(dn0))
-    print("  rtn_dequant = loader/rtn.h's formula per element; engine_format swaps the routed experts")
+    print("  rtn_dequant = mqb/loader/makings/rtn.h's formula per element; engine_format swaps the routed experts")
 
 
 def test_accept_cli():

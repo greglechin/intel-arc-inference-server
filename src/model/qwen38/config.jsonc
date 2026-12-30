@@ -1,0 +1,215 @@
+// Qwen3.8-27B: what the engine is measured to run best with (model/settings.h reads this file at compile time).
+// A value by split stands under the number of cards that share one copy of the model: "1", "2", "4" or "8".
+{
+  "name": "Qwen3.8-27B",
+  "chat_format": "qwen",
+
+  // The numbers of cards a copy of the model is split over: "1", it runs on one card; "2", on two (tp).
+  // `pairs_from`: four cards become two pairs from so many requests on (replica-tp).
+  "splits": { "1": {}, "2": { "pairs_from": 2 } },
+
+  // The requests at once a card.
+  "requests_a_card": 8,
+
+  // The image tower: a vision transformer over patches of 16 pixels, two copies of the picture deep.
+  "media": {
+    "image": { "patch": 16, "temporal": 2, "merge": 2, "layers": 27, "width": 1152, "heads": 16, "mlp": 4304,
+               "positions": 48, "norm": 0.000001, "theta": 10000 }
+  },
+
+  // The drafters with a checkpoint of their own: what theirs must say, field by field.
+  "drafters": [
+    { "kind": "dflash2", "hidden": 5120, "heads": [32, 8, 128], "inter": 17408, "taps": [5, 19, 33, 47, 61], "block": 8,
+      "window": 2048, "vocab": 248320, "mask": 248070,
+      // the checkpoints to download, the preferred first
+      "repos": ["urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound",
+                "z-lab/Qwen3.8-27B-DFlash2"] },
+    { "kind": "dspine", "hidden": 5120, "heads": [32, 8, 128], "inter": 17408, "taps": [1, 16, 31, 46, 61], "block": 16,
+      "window": 8192, "causal": true, "vocab": 248320, "mask": 248070, "rank": 512, "code": 1024 }
+  ],
+
+  "experts": null,
+  "ngram": null,
+
+  "memory": {
+    // The weights' card memory with the driver's compression (true) or without.
+    // Without it the plain step is 1.4 % faster on one card at 4k, 1.7 % at 32k, and 1.9 % on two cards at 4k, timed with
+    // all card memory one way or the other.
+    "compression": {
+      "1": { "on": false,
+             "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-27" } },
+      "2": { "on": false,
+             "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-27" } }
+    }
+  },
+
+  "prompt": {
+    // What the int8 prompt pass (--prefill-backend l0-int8) reads faster than the bf16 pass, and what it wrote wrong:
+    // the line a start with it prints (docs/benchmarks.md).
+    "int8": { "faster": "60 to 69 %",
+              "copies": "of 6,504 ids copied from a file into tool calls it got 1 wrong, the first space of a copy",
+              "cache": { "form": "int8", "reason": "its attention multiplies the int8 keys and values" } },
+
+    "direct_rows": null,
+    "selection": null,
+    "short_calls": null,
+    // The rows of one call of the delta net; the same bits at any number. One card: 256 rows against one call, 0.933 /
+    // 0.958; two cards: 1024, 0.990 / 0.975.
+    "recurrent_call_rows": { "1": { "rows": 256, "source": { "basis": "estimate" } },
+                             "2": { "rows": 1024, "source": { "basis": "estimate" } } },
+    // Up to so many rows of a chunk the int8 pass multiplies in bf16, launch for launch as the bf16 pass: its int8 walk
+    // rebuilds every weight once a chunk, which costs a full chunk's time whatever the rows. It decides those rows'
+    // bits. One card: 320 ids 208 ms in bf16 and 248 in int8, 384 ids 269 and 253, 640 ids 438 and 351. Two, whose calls
+    // are two chunks: 384 ids 186 ms and 197, 640 ids 237 and 217, 1,024 ids 447 and 242.
+    "int8_bf16_rows": { "1": { "rows": 320, "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" } },
+                        "2": { "rows": 256, "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" } } },
+
+    // The fold of the cards' halves and the norm behind it, each card over its run of a chunk's rows.
+    "row_split": {
+      // tile: the 256-row tile of the products that read the normed rows. min_rows: a chunk of up to 1,024 rows takes
+      // the small products, planned whole. l0: split rows read 4,096 ids at 3,864 t/s for 3,729 and 32,768 ids at
+      // 3,345 for 3,244. l0_int8: whole rows are faster (4,096 ids 6,526 t/s against 6,164, 32,768 ids 5,355 against
+      // 5,016).
+      "2": { "l0": { "min_rows": 1025, "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-28" } },
+             "l0_int8": null,
+             "tile": 256, "tile_rows": 1025 }
+    },
+    // The exchange between the cards: two chunks in flight; the partial sums cross as bf16 rows on both passes.
+    // A compute list waits for a crossing on a word.
+    "exchange": {
+      "2": { "lanes": 2, "waits": "word", "sums_l0": "bf16", "sums_l0_int8": "bf16",
+             "source": { "basis": "estimate" } }
+    },
+    // How a prompt is cut (mqb/prefill/cut.h): two chunks a walk, the cards ending behind them; a chunk takes the rows
+    // the start's plan gave the scratch. multiple, grid: the delta rule's 64-row sub-chunks count from a part's first
+    // row, so a part starts on them. margin: a next turn repeats a prompt up to its last message, the 7 ids of the
+    // generation prompt before its end. width: 4,096 rows, the width with the fastest prompt pass.
+    // l0_int8: a chunk of up to int8_bf16_rows rows takes bf16 products, so a row rounds by its chunk: no state is kept at
+    // the grid point before a prompt's end (no margin). least: more than those rows ask for, since most of a short call is
+    // the rebuild of the weights: on two cards 640 ids take 217 ms and 1,280 take 280.
+    // image_back: a call reads on over a snapshot point at most so many rows before its end, grid + margin, the state
+    // there kept in an image in host memory; a point further back ends the walk. Reading on over any point is slower at
+    // some lengths: to the first id of a new prompt on two cards it takes 1.71 s in place of 1.29 at 4,341 ids and 1.79 in
+    // place of 1.45 at 4,716, with 2.03 in place of 2.32 at 6,979 and the same at 9,300.
+    // wide_l0_int8: the int8 pass requantises its weights once a chunk, so it reads in chunks of up to 16,384 rows
+    // where a card holds that scratch (8,192 where not) and keeps 4 GB free for the pass's int8 weights.
+    "cut": {
+      "1": { "width": [{ "rows": 4096 }], "joined": false, "runs": 8, "block": 2048, "grid": 64,
+             "wide_l0_int8": { "rows": [{ "from": 0, "rows": 16384 }],
+                               "wider": [{ "rows": 8192, "room_mb": 4000 }, { "rows": 16384, "room_mb": 4000 }] },
+             "l0": { "multiple": 64, "margin": 8, "image_back": 72 },
+             "l0_int8": { "multiple": 64, "least": 704, "image_back": 72 },
+             "source": { "basis": "estimate" } },
+      // even: a walk's rows in two halves, so that what one chunk sends crosses beside the other's work. tail: the
+      // state is kept at the prompt's last block end too, where a turn that leaves it before the grid point goes on;
+      // on the int8 pass it is the one state kept before a prompt's end.
+      // width: 2,048 rows for several requests: the chunks in flight hold up every request that decodes, and wider ones
+      // twice as long (and take about 1 GB more of each card).
+      "2": { "width": [{ "rows": 4096 }, { "rows": 2048, "requests": { "least": 2, "most": 16 } }],
+             "joined": false, "even": 64, "even_from": 65, "runs": 16, "block": 2048, "grid": 64,
+             "wide_l0_int8": { "rows": [{ "from": 0, "rows": 16384 }],
+                               "wider": [{ "rows": 8192, "room_mb": 4000 }, { "rows": 16384, "room_mb": 4000 }] },
+             "l0": { "multiple": 64, "tail": 1, "margin": 8, "image_back": 72 },
+             "l0_int8": { "multiple": 64, "least": 1408, "tail": 1, "image_back": 72 },
+             "source": { "basis": "estimate" } }
+    }
+  },
+
+  "choices": {
+    // The numbers of requests at which the next round's draft is submitted behind a step's verify; null: at none.
+    "draft_behind_verify": {
+      // One card: rounds of 2 and 8 requests are 0.7 to 1.9 % shorter; the texts' speed was not compared alone.
+      "1": { "requests": { "least": 2, "most": 8 }, "source": { "basis": "estimate" } },
+      // Two cards: level at 2 and 8 requests (+0.3 %, -0.5 %).
+      "2": { "requests": null,
+             "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-26" } }
+    },
+    // The share of its plain speed below which no request falls, averaged over its last rounds. The plain speed is what it
+    // would write without drafts beside the same requests. 1: nobody pays for the drafts of the others; lower: more text in
+    // total, and a request whose drafts are seldom kept writes that much slower; 0: nothing is held.
+    "plain_share": {
+      // One card: no pair timed, the value of two.
+      "1": { "share": 0.65, "source": { "basis": "estimate" } },
+      // Two cards: no pair timed on this model, the value Qwen4-35B-A3B and Muse Glimmer 1.5 are timed with.
+      "2": { "share": 0.65, "source": { "basis": "estimate" } }
+    },
+    // Whether a request's drafts may branch, several ids after one: the round then checks a tree of them.
+    // A round with branches keeps more ids: 3 to 10 % faster texts at 1, 2 and 8 requests, on one card and on two.
+    "draft_trees": true
+  },
+
+  // What a step, a draft pass and a prompt call take, in ms: the times the rounds are planned with until the server has
+  // timed its own. A step's stand by its rows and the depths, a drafter's by its pass's rows, a prompt call's by its
+  // rows, each pass's from a server that reads prompts of these lengths alone (calls_source).
+  "prices": {
+    "1": {
+      "trees": 2,
+      "depths": [4096, 24000],
+      "steps": [
+        { "rows": 1, "ms": [29, 31.2] }, { "rows": 2, "ms": [29, 31.2] }, { "rows": 4, "ms": [29.6, 31.6] },
+        { "rows": 8, "ms": [31.2, 33.7] }, { "rows": 16, "ms": [35.6, 40.7] }, { "rows": 32, "ms": [47.4, 57.8] }
+      ],
+      "passes": [
+        { "kind": "dflash2", "rows": 8, "ms": [3.44] }, { "kind": "dflash2", "rows": 16, "ms": [4.3] },
+        { "kind": "dflash2", "rows": 32, "ms": [5.9, 5.8] }, { "kind": "dspine", "rows": 8, "ms": [4.81] },
+        { "kind": "dspine", "rows": 16, "ms": [4.98] }, { "kind": "mtp", "rows": 1, "ms": [3.78] },
+        { "kind": "mtp", "rows": 4, "ms": [3.78], "basis": "estimate" },
+        { "kind": "mtp", "rows": 8, "ms": [3.78], "basis": "estimate" },
+        { "kind": "mtp", "rows": 16, "ms": [3.78], "basis": "estimate" }
+      ],
+      "calls_l0": [
+        { "rows": 32, "ms": 57.2 }, { "rows": 64, "ms": 73.9 }, { "rows": 128, "ms": 125 },
+        { "rows": 256, "ms": 190 }, { "rows": 384, "ms": 287 }, { "rows": 512, "ms": 397 },
+        { "rows": 768, "ms": 514 }, { "rows": 1024, "ms": 618 }, { "rows": 1536, "ms": 937 },
+        { "rows": 2048, "ms": 1060 }, { "rows": 3072, "ms": 1758 }, { "rows": 4096, "ms": 2013 },
+        { "rows": 6144, "ms": 3144 }, { "rows": 8192, "ms": 4139 }, { "rows": 16384, "ms": 8738 }
+      ],
+      "calls_l0_int8": [
+        { "rows": 32, "ms": 56.6 }, { "rows": 64, "ms": 74.5 }, { "rows": 128, "ms": 105 },
+        { "rows": 256, "ms": 170 }, { "rows": 384, "ms": 265 }, { "rows": 512, "ms": 265 },
+        { "rows": 768, "ms": 400 }, { "rows": 1024, "ms": 433 }, { "rows": 1536, "ms": 597 },
+        { "rows": 2048, "ms": 675 }, { "rows": 3072, "ms": 1009 }, { "rows": 4096, "ms": 1233 },
+        { "rows": 6144, "ms": 1980 }, { "rows": 8192, "ms": 2579 }, { "rows": 16384, "ms": 5526 }
+      ],
+      "calls_source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" },
+      "source": { "basis": "estimate" }
+    },
+    "2": {
+      "depths": [4096, 24000, 64000],
+      "steps": [
+        { "rows": 1, "ms": [17.1, 19, 22.1] }, { "rows": 2, "ms": [17.1, 18.8, 22.3] },
+        { "rows": 4, "ms": [18.1, 19.8, 23.3] }, { "rows": 8, "ms": [20.6, 22.5, 26.3] },
+        { "rows": 16, "ms": [25, 27.4, 34] }, { "rows": 32, "ms": [35, 40, 52] },
+        { "rows": 64, "ms": [70, 80, 104], "basis": "estimate" }
+      ],
+      "passes": [
+        { "kind": "dflash2", "rows": 8, "ms": [2.36, 2.32, 2.31] }, { "kind": "dflash2", "rows": 16, "ms": [3.2] },
+        { "kind": "dflash2", "rows": 32, "ms": [4.2] }, { "kind": "dspine", "rows": 8, "ms": [3.33] },
+        { "kind": "dspine", "rows": 16, "ms": [3.44] }, { "kind": "mtp", "rows": 1, "ms": [2.68] },
+        { "kind": "mtp", "rows": 4, "ms": [2.68], "basis": "estimate" },
+        { "kind": "mtp", "rows": 8, "ms": [2.68], "basis": "estimate" },
+        { "kind": "mtp", "rows": 16, "ms": [2.68], "basis": "estimate" }
+      ],
+      "calls_l0": [
+        { "rows": 32, "ms": 43.1 }, { "rows": 64, "ms": 58.1 }, { "rows": 128, "ms": 110 },
+        { "rows": 256, "ms": 143 }, { "rows": 384, "ms": 180 }, { "rows": 512, "ms": 218 },
+        { "rows": 768, "ms": 307 }, { "rows": 1024, "ms": 400 }, { "rows": 1536, "ms": 532 },
+        { "rows": 2048, "ms": 680 }, { "rows": 3072, "ms": 1122 }, { "rows": 4096, "ms": 1388 },
+        { "rows": 6144, "ms": 1844 }, { "rows": 8192, "ms": 2592 }, { "rows": 16384, "ms": 4966 }
+      ],
+      "calls_l0_int8": [
+        { "rows": 32, "ms": 42.2 }, { "rows": 64, "ms": 55.9 }, { "rows": 128, "ms": 97.6 },
+        { "rows": 256, "ms": 127 }, { "rows": 384, "ms": 163 }, { "rows": 512, "ms": 199 },
+        { "rows": 768, "ms": 242 }, { "rows": 1024, "ms": 242 }, { "rows": 1536, "ms": 367 },
+        { "rows": 2048, "ms": 391 }, { "rows": 3072, "ms": 819 }, { "rows": 4096, "ms": 819 },
+        { "rows": 6144, "ms": 1121 }, { "rows": 8192, "ms": 1574 }, { "rows": 16384, "ms": 3072 }
+      ],
+      "calls_source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" },
+      "source": { "basis": "estimate" }
+    }
+  },
+
+  // The presence penalty of a sampled request that names none, against loops, with thinking off and on; `card`: the
+  // values are the model card's.
+  "sampling": { "presence": { "thinking_off": 1.5, "thinking_on": 0, "card": true } }
+}

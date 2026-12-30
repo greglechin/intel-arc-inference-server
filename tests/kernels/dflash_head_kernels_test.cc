@@ -1,19 +1,19 @@
 // full-vocabulary top-64 candidates, then exact int8-row reranking to the selector's top 16.
 //   dflash_head_kernels_test                 the checks
-//   dflash_head_kernels_test --bench <dir>   the drafters' df_candidate_select1 / select2 (64 and 80 candidates;
+//   dflash_head_kernels_test --bench <dir>   the drafters' drafter_candidate_select1 / select2 (64 and 80 candidates;
 //                                            select1's pairs and select2's outputs compared byte for byte first)
 //                                            timed against the same names' binaries in <dir> (another tree's
 //                                            build/kernels): a list of 40 launches, A / B interleaved, the median of 7
-//                                            rounds in us a launch; the candidate readback's df_candidate_stage1 and
-//                                            df_candidate_values the same way (their outputs compared on random rows
-//                                            and on masked, penalised and tied ones); the selector walk (df_select at
+//                                            rounds in us a launch; the candidate readback's drafter_candidate_stage1 and
+//                                            drafter_candidate_values the same way (their outputs compared on random rows
+//                                            and on masked, penalised and tied ones); the selector walk (drafter_select at
 //                                            248320-row codebooks, K 7, T 0 and 0.7: A's and B's readback and Control
 //                                            compared byte for byte first)
-//   dflash_head_kernels_test --bench-rerank <dir>  every drafter's df_rerank build (Qwen4-35B-A3B's K 2048,
+//   dflash_head_kernels_test --bench-rerank <dir>  every drafter's drafter_rerank build (Qwen4-35B-A3B's K 2048,
 //                                            Flash-Next's 2560, Qwen3.8's 5120 at 80 candidates, Inkling's 2304; the
 //                                            full vocabulary and a tp half) against the same names' binaries in <dir>,
-//                                            each in its own form (one launch a work-group a row, or df_rerank over
-//                                            C / kRerankCands work-groups a row and df_rerank_top): A's and B's
+//                                            each in its own form (one launch a work-group a row, or drafter_rerank over
+//                                            C / kRerankCands work-groups a row and drafter_rerank_top): A's and B's
 //                                            cand / unary compared byte for byte first, then a list of 40 reranks
 //                                            (new random ids each), A / B interleaved, the median of 7 rounds in us
 //                                            a rerank
@@ -24,14 +24,14 @@
 //                                            the outputs and the parts' partials compared byte for byte
 //   dflash_head_kernels_test --bench-spine-attn [<part>:<KS>[:<PB>:<reduce>] ...]  DSpine's causal attention over
 //                                            its 8192-slot ring (16 rows, K 15): the tiled part (H4 B4) against the
-//                                            production DPAS part, or against each named DPAS part (df_attn_dpas.cl at
+//                                            production DPAS part, or against each named DPAS part (drafter/attn_dpas.cl at
 //                                            M 16, its KS, PB and reduce; PB 64 and the tiled binary's reduce by
 //                                            default), 5 layers of part + reduce in one list at
 //                                            positions 4096 and 32768, A / B interleaved, the median of 7 rounds in us
 //                                            a layer (the default run checks them first: the tiled part byte for byte,
 //                                            the production DPAS part by cosine)
 //   dflash_head_kernels_test --bench-spine-rb2  DSpine's DPAS part with both 8-row blocks of a kv head in one
-//                                            work-group (df_attn_dpas.cl RB2, grid (NKV, TGT)) against the grid-z part
+//                                            work-group (drafter/attn_dpas.cl RB2, grid (NKV, TGT)) against the grid-z part
 //                                            (grid (NKV, TGT, 2)), one card's shape and a tp card's half, each with its
 //                                            reduce: 5 layers of part + reduce in one list at positions 4096 and 32768,
 //                                            K 15, A / B interleaved, the median of 7 rounds in us a layer (the default
@@ -46,8 +46,8 @@
 //   dflash_head_kernels_test --bench-draft-attn [<dir>]  the same, then each list's part, reduce and pair timed: 5
 //                                            layers a pass, own / loaded interleaved, the median of 15 rounds in us a
 //                                            layer
-//   dflash_head_kernels_test --bench-prep <dir>  the drafters' df_norm (8 rows) and df_qkv_prep (8 rows at position
-//                                            4000) - every model's df_prep build, one card and a tp card - timed
+//   dflash_head_kernels_test --bench-prep <dir>  the drafters' drafter_prep_norm (8 rows) and drafter_prep_qkv (8 rows at position
+//                                            4000) - every model's drafter_prep build, one card and a tp card - timed
 //                                            against the same names' binaries in <dir> (another tree's
 //                                            build/kernels): a list of 40 launches, A / B interleaved, the median of
 //                                            7 rounds in us a launch; A's and B's outputs compared byte for byte first
@@ -66,7 +66,8 @@
 #include <vector>
 
 #include "check.h"
-#include "kernels/dflash_kernels.h"
+#include "kernels/drafter/kernels.h"
+#include "kernels/kernels.h"
 #include "kernels/dflash_ref.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -76,11 +77,10 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/control.h"
-#include "runtime/dflash/dflash_control.h"
-#include "runtime/dflash/dflash_rows.h"
+#include "mqb/blocks/control.h"
+#include "mqb/speculation/dflash/dflash_control.h"
+#include "mqb/speculation/dflash/dflash_rows.h"
 
-namespace kd = kernels::dflash;
 
 struct Env {
   l0::Context ctx{0};
@@ -106,7 +106,7 @@ struct Env {
   }
 };
 
-// R logits rows of N for the candidate readback (runtime::TopLogits), by the row's number mod 4: masked ids (-inf,
+// R logits rows of N for the candidate readback (mqb::blocks::TopLogits), by the row's number mod 4: masked ids (-inf,
 // a chunk all -inf, so real ids at -inf are candidates) and penalised ones; ties (more of one value in a chunk than
 // places, a whole chunk of one value, one value across chunks); a chunk with fewer live ids than places (the rest NaN)
 // and the float range's ends; a row all -inf but 5 ids. Ids at or above `used` hold +inf, as a head's padding may.
@@ -147,9 +147,9 @@ std::vector<float> readback_rows(unsigned N, unsigned used, unsigned R, std::mt1
   return logits;
 }
 
-// The candidate readback's two kernels on readback_rows at 1, 8, 16 and 32 rows: df_candidate_stage1's part is each
+// The candidate readback's two kernels on readback_rows at 1, 8, 16 and 32 rows: drafter_candidate_stage1's part is each
 // chunk's C best (the larger logit, then the lower id; NaN never), best first, each value bitwise its logit, (-inf,
-// 2^31) past the live ones; df_candidate_values' ids and values are the row's C best the same way, (0x7FFFFFFF, -inf)
+// 2^31) past the live ones; drafter_candidate_values' ids and values are the row's C best the same way, (0x7FFFFFFF, -inf)
 // past them. A row's bytes are the same at every row count (row r of 32 is row r of 8). `variant`: the binary of rows
 // of N with `used` real ids at C; one not built is skipped.
 void check_readback(Env& e, const std::string& variant, unsigned N, unsigned used, unsigned C) {
@@ -165,7 +165,7 @@ void check_readback(Env& e, const std::string& variant, unsigned N, unsigned use
   auto cand = e.up(std::vector<uint32_t>(size_t(RMAX) * C));
   auto val = e.up(std::vector<float>(size_t(RMAX) * C));
   l0::Module mod(e.ctx, kernels::path(variant));
-  l0::Kernel k1(mod, "df_candidate_stage1"), k2v(mod, "df_candidate_values");
+  l0::Kernel k1(mod, "drafter_candidate_stage1"), k2v(mod, "drafter_candidate_values");
   k1.group_size(256);
   k1.arg_ptr(0, in.ptr());
   k1.arg_ptr(1, part.ptr());
@@ -236,15 +236,15 @@ void check_candidates(Env& e, unsigned C) {
   auto in = e.up(logits);
   auto part = e.up(std::vector<float>(size_t(R) * chunks * C * 2));
   auto cand = e.up(std::vector<uint32_t>(size_t(R) * C));
-  l0::Module mod(e.ctx, kernels::path(kd::candidate_topk_variant(C)));
-  l0::Kernel k1(mod, "df_candidate_stage1"), k2(mod, "df_candidate_stage2");
+  l0::Module mod(e.ctx, kernels::path(kernels::drafter::candidate_topk_variant(C)));
+  l0::Kernel k1(mod, "drafter_candidate_stage1"), k2(mod, "drafter_candidate_stage2");
   k1.group_size(256);
   k1.arg_ptr(0, in.ptr());
   k1.arg_ptr(1, part.ptr());
   k2.group_size(256);
   k2.arg_ptr(0, part.ptr());
   k2.arg_ptr(1, cand.ptr());
-  l0::Kernel k1r(mod, "df_candidate_select1");   // stage 1 by radix select, the same cand
+  l0::Kernel k1r(mod, "drafter_candidate_select1");   // stage 1 by radix select, the same cand
   k1r.group_size(256);
   k1r.arg_ptr(0, in.ptr());
   k1r.arg_ptr(1, part.ptr());
@@ -281,7 +281,7 @@ void check_candidates(Env& e, unsigned C) {
   // stage 2 with the values (a sampled verify's candidate rows): the same ids in the same order, each value bitwise its
   // logit, -inf past the live ones
   auto val = e.up(std::vector<float>(size_t(R) * C));
-  l0::Kernel k2v(mod, "df_candidate_values");
+  l0::Kernel k2v(mod, "drafter_candidate_values");
   k2v.group_size(256);
   k2v.arg_ptr(0, part.ptr());
   k2v.arg_ptr(1, cand.ptr());
@@ -302,7 +302,7 @@ void check_candidates(Env& e, unsigned C) {
   }
   // stage 2 by a threshold or radix select - the same ids, in the lanes' order of stage 1's pairs (lane by lane, each
   // lane's pairs ascending), ties at the C-th place included
-  l0::Kernel k2s(mod, "df_candidate_select2");
+  l0::Kernel k2s(mod, "drafter_candidate_select2");
   k2s.group_size(256);
   k2s.arg_ptr(0, part.ptr());
   k2s.arg_ptr(1, cand.ptr());
@@ -333,7 +333,7 @@ void check_candidates(Env& e, unsigned C) {
 
 // The rerank reads the real head's layout (N 248320 rows: k-major tiles at that width, loader::
 // int8_tiled_index); rows 0..127 hold random weights, the rest zero. Against the host reference, and byte for byte
-// against the n-major order (the test's own df_rerank_*_NM build over the same rows tiled n-major).
+// against the n-major order (the test's own drafter_rerank_*_NM build over the same rows tiled n-major).
 void check_rerank(Env& e, unsigned C) {
   constexpr unsigned K = 5120, N = 248320, ROWS = 128, USED = 248077, R = 7;
   std::mt19937 g(92);
@@ -364,8 +364,8 @@ void check_rerank(Env& e, unsigned C) {
                     std::vector<float>& vals) {
     l0::Mem bw = e.up(wt);
     l0::Module mod(e.ctx, kernels::path(v));
-    l0::Kernel k(mod, "df_rerank"), top(mod, "df_rerank_top");
-    k.group_size(kd::kRerankCands * 16);
+    l0::Kernel k(mod, "drafter_rerank"), top(mod, "drafter_rerank_top");
+    k.group_size(kernels::drafter::kRerankCands * 16);
     k.arg_ptr(0, bw.ptr());
     k.arg_ptr(1, bs.ptr());
     k.arg_ptr(2, bx.ptr());
@@ -378,7 +378,7 @@ void check_rerank(Env& e, unsigned C) {
     top.arg(3, cap);
     top.arg_ptr(4, out.ptr());
     top.arg_ptr(5, unary.ptr());
-    e.run(k, C / kd::kRerankCands, R);
+    e.run(k, C / kernels::drafter::kRerankCands, R);
     e.run(top, R);
     got = e.read<uint32_t>(out, R * 16);
     vals = e.read<float>(unary, R * 16);
@@ -386,8 +386,8 @@ void check_rerank(Env& e, unsigned C) {
   for (float cap : {0.0f, 30.0f}) {
     std::vector<uint32_t> got, got_nm;
     std::vector<float> vals, vals_nm;
-    rerank(kd::rerank_variant(C), w, cap, got, vals);
-    rerank(kd::rerank_variant(C) + "_NM", wn, cap, got_nm, vals_nm);
+    rerank(kernels::drafter::rerank_variant(C), w, cap, got, vals);
+    rerank(kernels::drafter::rerank_variant(C) + "_NM", wn, cap, got_nm, vals_nm);
     CHECK(got == got_nm);
     CHECK(std::memcmp(vals.data(), vals_nm.data(), vals.size() * 4) == 0);   // bitwise the n-major order
     for (unsigned r = 0; r < R; ++r) {
@@ -440,7 +440,7 @@ void bench(Env& e, const std::string& adir) {
                                    std::tuple{248320u, 248077u, 80u}, std::tuple{124160u, 123917u, 80u},
                                    std::tuple{200064u, 200058u, 64u}}) {
     const std::string v =
-        "df_candidate_R7_N" + std::to_string(N) + "_U" + std::to_string(used) + "_K" + std::to_string(C);
+        "drafter_candidate_R7_N" + std::to_string(N) + "_U" + std::to_string(used) + "_K" + std::to_string(C);
     const std::string a = adir + "/" + v + ".bin";
     if (!std::filesystem::exists(kernels::path(v)) || !std::filesystem::exists(a)) continue;
     const unsigned chunks = (N + 4095) / 4096;
@@ -451,7 +451,7 @@ void bench(Env& e, const std::string& adir) {
     auto part = e.up(std::vector<float>(size_t(R) * chunks * C * 2));
     auto cand = e.up(std::vector<uint32_t>(size_t(R) * C));
     l0::Module ma(e.ctx, a), mb(e.ctx, kernels::path(v));
-    l0::Kernel ka(ma, "df_candidate_select1"), kb(mb, "df_candidate_select1");
+    l0::Kernel ka(ma, "drafter_candidate_select1"), kb(mb, "drafter_candidate_select1");
     std::vector<double> ta, tb;
     for (l0::Kernel* k : {&ka, &kb}) {
       k->group_size(256);
@@ -476,7 +476,7 @@ void bench(Env& e, const std::string& adir) {
     }
     std::printf("bench %s R%u select1: A %.2f us, B %.2f us a launch\n", v.c_str(), R, median(ta), median(tb));
     // stage 2 on B's pairs: A's cand and B's compared byte for byte first
-    l0::Kernel sa(ma, "df_candidate_select2"), sb(mb, "df_candidate_select2");
+    l0::Kernel sa(ma, "drafter_candidate_select2"), sb(mb, "drafter_candidate_select2");
     for (l0::Kernel* k : {&sa, &sb}) {
       k->group_size(256);
       k->arg_ptr(0, part.ptr());
@@ -497,12 +497,12 @@ void bench(Env& e, const std::string& adir) {
       tb.push_back(time_list(e, sb, R, 1, L, nop));
     }
     std::printf("bench %s R%u select2: A %.2f us, B %.2f us a launch\n", v.c_str(), R, median(ta), median(tb));
-    // the candidate readback (runtime::TopLogits): stage 1's part, then the ids and values, A's and B's compared byte
+    // the candidate readback (mqb::blocks::TopLogits): stage 1's part, then the ids and values, A's and B's compared byte
     // for byte on these rows and on readback_rows' masked, penalised and tied ones
     auto val = e.up(std::vector<float>(size_t(R) * C));
     auto hard = e.up(readback_rows(N, used, R, g));
-    l0::Kernel ra(ma, "df_candidate_stage1"), rb(mb, "df_candidate_stage1");
-    l0::Kernel va(ma, "df_candidate_values"), vb(mb, "df_candidate_values");
+    l0::Kernel ra(ma, "drafter_candidate_stage1"), rb(mb, "drafter_candidate_stage1");
+    l0::Kernel va(ma, "drafter_candidate_values"), vb(mb, "drafter_candidate_values");
     for (l0::Kernel* k : {&ra, &rb}) {
       k->group_size(256);
       k->arg_ptr(1, part.ptr());
@@ -553,7 +553,7 @@ void bench(Env& e, const std::string& adir) {
                 v.c_str(), R, median(ta), median(tb), median(ua), median(ub));
   }
   {
-    const std::string v = kd::select_variant(true);
+    const std::string v = kernels::drafter::select_variant(true);
     const std::string a = adir + "/" + v + ".bin";
     if (!std::filesystem::exists(a)) return;
     constexpr unsigned R = 7, V = 248320, RK = 256;
@@ -569,20 +569,20 @@ void bench(Env& e, const std::string& adir) {
     auto bc = e.up(cand), bu = e.up(unary), bh = e.up(hid);
     l0::Module ma(e.ctx, a), mb(e.ctx, kernels::path(v));
     for (float T : {0.0f, 0.7f}) {   // greedy, and sampled (the served default)
-      runtime::Control c{};
+      mqb::blocks::Control c{};
       c.pos = 3000;
       c.cur_token[0] = 1234;
-      runtime::dflash::DFlashCtl dc{};
+      mqb::speculation::dflash::DFlashCtl dc{};
       dc.k = 7;
       dc.temperature = T;
       dc.seed_lo = 0x9E3779B9u;
       dc.seed_hi = 7;
       l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof c), dctl(e.ctx, l0::MemKind::Shared, sizeof dc),
-          out(e.ctx, l0::MemKind::Shared, sizeof(runtime::dflash::DFlashDraftOut));
+          out(e.ctx, l0::MemKind::Shared, sizeof(mqb::speculation::dflash::DFlashDraftOut));
       std::memcpy(dctl.ptr(), &dc, sizeof dc);
-      l0::Kernel ka(ma, "df_select"), kb(mb, "df_select");
+      l0::Kernel ka(ma, "drafter_select"), kb(mb, "drafter_select");
       for (l0::Kernel* k : {&ka, &kb}) {
-        k->group_size(kd::kWg);
+        k->group_size(kernels::drafter::kWg);
         k->arg_ptr(0, ctrl.ptr());
         k->arg_ptr(1, dctl.ptr());
         k->arg_ptr(2, bc.ptr());
@@ -639,9 +639,9 @@ void bench_attn(Env& e, char** a) {
   auto bq = e.up(dfref::q_image(q, M, NH, HD)), bk = e.up(kv), bv = e.up(kv);   // fp32 rows and their split
   auto part = e.up(std::vector<float>(size_t(NH) * TGT * M * (HD + 2)));
   auto out = e.up(std::vector<uint16_t>(size_t(M) * NH * HD));
-  runtime::Control c{};
+  mqb::blocks::Control c{};
   c.pos = 4300;
-  runtime::dflash::DFlashCtl dc{};
+  mqb::speculation::dflash::DFlashCtl dc{};
   dc.k = 7;
   l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof c), dctl(e.ctx, l0::MemKind::Shared, sizeof dc);
   std::memcpy(ctrl.ptr(), &c, sizeof c);
@@ -653,7 +653,7 @@ void bench_attn(Env& e, char** a) {
     unsigned wg, tgt;
     l0::CmdList list;
     Arm(l0::Context& ctx, const char* p, const char* r, unsigned w, unsigned t)
-        : mp(ctx, p), mr(ctx, r), kp(mp, "df_attn_part"), kr(mr, "df_attn_reduce"), wg(w), tgt(t),
+        : mp(ctx, p), mr(ctx, r), kp(mp, "drafter_attn_part"), kr(mr, "drafter_attn_reduce"), wg(w), tgt(t),
           list(l0::CmdList::regular(ctx)) {}
   };
   const auto arm = [&](const char* pbin, const char* wg, const char* pb, const char* rbin) {
@@ -734,13 +734,13 @@ void bench_prep(Env& e, const std::string& adir) {
     return v;
   };
   // Qwen4-35B-A3B's, Qwen3.8's, its tp card's, Flash-Next's and Inkling's drafters; Inkling's own draft layers
-  // (df_norm only: no df_qkv_prep in that build)
-  for (const char* name : {"df_prep_M8_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320",
-                           "df_prep_M8_H5120_I17408_Q32KV8_D128_G16T2_R2048_V248320",
-                           "df_prep_M8_H5120_I8704_Q16KV4_D128_G16T2_R2048_V248320",
-                           "df_prep_M8_H2560_I7680_Q32KV8_D128_G16T2_R2048_V248320",
-                           "df_prep_M8_H2304_I6912_Q32KV8_D128_G16T2_R2048_V201024",
-                           "df_prep_M8_H2304_I9216_Q24KV8_D128_R2048"}) {
+  // (drafter_prep_norm only: no drafter_prep_qkv in that build)
+  for (const char* name : {"drafter_prep_M8_H2048_I6144_Q16KV2_D128_G16T2_R2048_V248320",
+                           "drafter_prep_M8_H5120_I17408_Q32KV8_D128_G16T2_R2048_V248320",
+                           "drafter_prep_M8_H5120_I8704_Q16KV4_D128_G16T2_R2048_V248320",
+                           "drafter_prep_M8_H2560_I7680_Q32KV8_D128_G16T2_R2048_V248320",
+                           "drafter_prep_M8_H2304_I6912_Q32KV8_D128_G16T2_R2048_V201024",
+                           "drafter_prep_M8_H2304_I9216_Q24KV8_D128_R2048"}) {
     const std::string v = name, a = adir + "/" + v + ".bin";
     if (!std::filesystem::exists(kernels::path(v)) || !std::filesystem::exists(a)) continue;
     const unsigned H = field(v, "_H"), NH = field(v, "_Q"), NKV = field(v, "KV"), QKVN = (NH + 2 * NKV) * HD;
@@ -750,9 +750,9 @@ void bench_prep(Env& e, const std::string& adir) {
     {
       auto src = e.up(rnd(size_t(M) * H, -3, 3)), w = e.up(rnd(H, 0.5f, 1.5f));
       auto h = e.up(std::vector<float>(size_t(M) * H)), x = e.up(std::vector<uint16_t>(size_t(M) * H));
-      l0::Kernel ka(ma, "df_norm"), kb(mb, "df_norm");
+      l0::Kernel ka(ma, "drafter_prep_norm"), kb(mb, "drafter_prep_norm");
       for (l0::Kernel* k : {&ka, &kb}) {
-        k->group_size(kd::kWg);
+        k->group_size(kernels::drafter::kWg);
         k->arg_ptr(0, src.ptr());
         k->arg_ptr(1, w.ptr());
         k->arg_ptr(2, h.ptr());
@@ -767,11 +767,11 @@ void bench_prep(Env& e, const std::string& adir) {
         ta.push_back(time_list(e, ka, 1, M, L, nop));
         tb.push_back(time_list(e, kb, 1, M, L, nop));
       }
-      std::printf("bench %s df_norm: A %.2f us, B %.2f us a launch; outputs %s\n", v.c_str(), median(ta), median(tb),
+      std::printf("bench %s drafter_prep_norm: A %.2f us, B %.2f us a launch; outputs %s\n", v.c_str(), median(ta), median(tb),
                   ha == hb && xa == xb ? "bitwise" : "DIFFER");
     }
     if (!qkv) continue;
-    runtime::Control c{};
+    mqb::blocks::Control c{};
     c.pos = POS;
     l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof c);
     std::memcpy(ctrl.ptr(), &c, sizeof c);
@@ -779,7 +779,7 @@ void bench_prep(Env& e, const std::string& adir) {
          rope = e.up(rnd(size_t(POS + M) * HD, -1, 1));
     auto q = e.up(std::vector<uint8_t>(size_t(M) * NH * HD * 10)), kv = e.up(std::vector<float>(size_t(M) * NKV * HD)),
          vv = e.up(std::vector<float>(size_t(M) * NKV * HD));
-    l0::Kernel ka(ma, "df_qkv_prep"), kb(mb, "df_qkv_prep");
+    l0::Kernel ka(ma, "drafter_prep_qkv"), kb(mb, "drafter_prep_qkv");
     for (l0::Kernel* k : {&ka, &kb}) {
       k->group_size(HD);
       k->arg_ptr(0, ctrl.ptr());
@@ -805,12 +805,12 @@ void bench_prep(Env& e, const std::string& adir) {
       ta.push_back(time_list(e, ka, NH + 2 * NKV, M, L, nop));
       tb.push_back(time_list(e, kb, NH + 2 * NKV, M, L, nop));
     }
-    std::printf("bench %s df_qkv_prep: A %.2f us, B %.2f us a launch; outputs %s\n", v.c_str(), median(ta),
+    std::printf("bench %s drafter_prep_qkv: A %.2f us, B %.2f us a launch; outputs %s\n", v.c_str(), median(ta),
                 median(tb), same ? "bitwise" : "DIFFER");
   }
 }
 
-// --bench-head <A variant> <B variant> <N>: two gemm_sm 2-bit candidate pass builds (K 2048, 7 rows, grid split-K)
+// --bench-head <A variant> <B variant> <N>: two linear_rows 2-bit candidate pass builds (K 2048, 7 rows, grid split-K)
 void bench_head(Env& e, char** a) {
   const unsigned K = 2048, N = std::stoul(a[2]), R = 7, L = 10, ROUNDS = 7;
   std::vector<uint32_t> w(size_t(N / 16) * (K / 64) * 72);
@@ -822,7 +822,7 @@ void bench_head(Env& e, char** a) {
   auto bx = e.up(x);
   auto out = e.up(std::vector<float>(size_t(R) * N));
   l0::Module ma(e.ctx, kernels::path(a[0])), mb(e.ctx, kernels::path(a[1]));
-  l0::Kernel ka(ma, "gemm_sm"), kb(mb, "gemm_sm");
+  l0::Kernel ka(ma, "linear_rows"), kb(mb, "linear_rows");
   for (l0::Kernel* k : {&ka, &kb}) {
     k->group_size(64);
     k->arg_ptr(0, bw.ptr());
@@ -844,13 +844,13 @@ void bench_head(Env& e, char** a) {
 void bench_rerank(Env& e, const std::string& adir) {
   constexpr unsigned R = 7, L = 40, ROUNDS = 7;
   std::mt19937 g(94);
-  for (const auto& [v, K, N, C] : {std::tuple{"df_rerank_R7_K2048_U248077_C64_Q4", 2048u, 248320u, 64u},
-                                   std::tuple{"df_rerank_R7_K2048_U123917_C64_Q4_B124160", 2048u, 124160u, 64u},
-                                   std::tuple{"df_rerank_R7_K2560_U248077_C64_Q4", 2560u, 248320u, 64u},
-                                   std::tuple{"df_rerank_R7_K2560_U123917_C64_Q4_B124160", 2560u, 124160u, 64u},
-                                   std::tuple{"df_rerank_R7_K5120_U248077_C80_Q4", 5120u, 248320u, 80u},
-                                   std::tuple{"df_rerank_R7_K5120_U123917_C80_Q4_B124160", 5120u, 124160u, 80u},
-                                   std::tuple{"df_rerank_R7_K2304_U200058_C64_Q4", 2304u, 200064u, 64u}}) {
+  for (const auto& [v, K, N, C] : {std::tuple{"drafter_rerank_R7_K2048_U248077_C64_Q4", 2048u, 248320u, 64u},
+                                   std::tuple{"drafter_rerank_R7_K2048_U123917_C64_Q4_B124160", 2048u, 124160u, 64u},
+                                   std::tuple{"drafter_rerank_R7_K2560_U248077_C64_Q4", 2560u, 248320u, 64u},
+                                   std::tuple{"drafter_rerank_R7_K2560_U123917_C64_Q4_B124160", 2560u, 124160u, 64u},
+                                   std::tuple{"drafter_rerank_R7_K5120_U248077_C80_Q4", 5120u, 248320u, 80u},
+                                   std::tuple{"drafter_rerank_R7_K5120_U123917_C80_Q4_B124160", 5120u, 124160u, 80u},
+                                   std::tuple{"drafter_rerank_R7_K2304_U200058_C64_Q4", 2304u, 200064u, 64u}}) {
     const std::string a = adir + "/" + v + ".bin";
     if (!std::filesystem::exists(kernels::path(v)) || !std::filesystem::exists(a)) continue;
     const unsigned used = unsigned(std::stoul(std::strstr(v, "_U") + 2));
@@ -874,14 +874,14 @@ void bench_rerank(Env& e, const std::string& adir) {
     auto unary = e.up(std::vector<float>(R * 16));
     auto score = e.up(std::vector<float>(size_t(R) * C));
     l0::Module ma(e.ctx, a), mb(e.ctx, kernels::path(v));
-    // a build's kernels in its form: df_rerank alone (main's one launch, a work-group of C x 16 lanes - 512 past 64
-    // candidates - a row) or with df_rerank_top (this tree's kRerankCands candidates a work-group)
+    // a build's kernels in its form: drafter_rerank alone (main's one launch, a work-group of C x 16 lanes - 512 past 64
+    // candidates - a row) or with drafter_rerank_top (this tree's kRerankCands candidates a work-group)
     using Form = std::vector<std::unique_ptr<l0::Kernel>>;
     const auto form = [&](l0::Module& m) {
       Form f;
-      f.push_back(std::make_unique<l0::Kernel>(m, "df_rerank"));
+      f.push_back(std::make_unique<l0::Kernel>(m, "drafter_rerank"));
       try {
-        f.push_back(std::make_unique<l0::Kernel>(m, "df_rerank_top"));
+        f.push_back(std::make_unique<l0::Kernel>(m, "drafter_rerank_top"));
       } catch (const l0::Error&) {
       }
       l0::Kernel& d = *f[0];
@@ -895,7 +895,7 @@ void bench_rerank(Env& e, const std::string& adir) {
         d.arg_ptr(6, out.ptr());
         d.arg_ptr(7, unary.ptr());
       } else {
-        d.group_size(kd::kRerankCands * 16);
+        d.group_size(kernels::drafter::kRerankCands * 16);
         d.arg_ptr(4, score.ptr());
         l0::Kernel& t = *f[1];
         t.group_size(C);
@@ -914,7 +914,7 @@ void bench_rerank(Env& e, const std::string& adir) {
         list.launch(*f[0], R);
         return;
       }
-      list.launch(*f[0], C / kd::kRerankCands, R);
+      list.launch(*f[0], C / kernels::drafter::kRerankCands, R);
       f[1]->arg_ptr(0, ids[i].ptr());
       list.launch(*f[1], R);
     };
@@ -964,8 +964,9 @@ struct SpineArm {
   std::string reduce;
 };
 void spine_attn(Env& e, bool bench, const std::vector<SpineArm>& dpas = {}) {
-  const kd::Shape& s = kd::kQwen38Spine;
-  const unsigned M = s.M, NH = s.NH, NKV = s.NKV, HD = s.HD, RING = s.ring, TGT = RING / kd::kAttnPb, LAYERS = 5;
+  const kernels::drafter::Shape& s = kernels::drafter::kQwen38Spine;
+  const unsigned M = s.M, NH = s.NH, NKV = s.NKV, HD = s.HD, RING = s.ring, TGT = RING / kernels::drafter::kAttnPb,
+      LAYERS = 5;
   std::mt19937 g(53);
   std::vector<l0::Mem> rk, rv;
   for (unsigned l = 0; l < LAYERS; ++l) {
@@ -980,8 +981,8 @@ void spine_attn(Env& e, bool bench, const std::vector<SpineArm>& dpas = {}) {
   for (auto& x : kv) x = float(int(g() % 2001) - 1000) / 1000.0f;
   auto bq = e.up(dfref::q_image(q, M, NH, HD)), bk = e.up(kv), bv = e.up(kv);
   const size_t parts = size_t(NH) * TGT * M * (HD + 2);
-  l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof(runtime::Control)),
-      dctl(e.ctx, l0::MemKind::Shared, sizeof(runtime::dflash::DFlashCtl));
+  l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)),
+      dctl(e.ctx, l0::MemKind::Shared, sizeof(mqb::speculation::dflash::DFlashCtl));
   std::memset(ctrl.ptr(), 0, ctrl.size());
   std::memset(dctl.ptr(), 0, dctl.size());
   const float scale = 0.0883883f;
@@ -991,7 +992,7 @@ void spine_attn(Env& e, bool bench, const std::vector<SpineArm>& dpas = {}) {
     l0::Mem part, out;
     l0::CmdList list;
     Arm(Env& e, const std::string& v, const std::string& redv, size_t parts, size_t outs)
-        : m(e.ctx, kernels::path(v)), mr(e.ctx, kernels::path(redv)), kp(m, "df_attn_part"), kr(mr, "df_attn_reduce"),
+        : m(e.ctx, kernels::path(v)), mr(e.ctx, kernels::path(redv)), kp(m, "drafter_attn_part"), kr(mr, "drafter_attn_reduce"),
           part(e.ctx, l0::MemKind::Device, parts * 4), out(e.ctx, l0::MemKind::Device, outs * 2),
           list(l0::CmdList::regular(e.ctx)) {}
   };
@@ -1025,11 +1026,11 @@ void spine_attn(Env& e, bool bench, const std::vector<SpineArm>& dpas = {}) {
     return x;
   };
   const auto arm = [&](unsigned heads, unsigned wg, unsigned gx, unsigned reps) {
-    const std::string v = kd::attn_variant(s, heads, 4);
+    const std::string v = kernels::drafter::attn_variant(s, heads, 4);
     return part_arm(v, v, wg, gx, M / 4, reps, TGT);
   };
-  const std::string tiled = kd::attn_variant(s, NH / NKV, 4);
-  const auto dpas_arm = [&](const std::string& pv, unsigned ks, unsigned reps, unsigned pb = kd::kAttnPb,
+  const std::string tiled = kernels::drafter::attn_variant(s, NH / NKV, 4);
+  const auto dpas_arm = [&](const std::string& pv, unsigned ks, unsigned reps, unsigned pb = kernels::drafter::kAttnPb,
                             const std::string& redv = "") {
     return part_arm(pv, redv.empty() ? tiled : redv, 16 * (NH / NKV) * ks, NKV, M / 8, reps, RING / pb);
   };
@@ -1040,11 +1041,11 @@ void spine_attn(Env& e, bool bench, const std::vector<SpineArm>& dpas = {}) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
   };
   const auto set = [&](uint32_t pos, uint32_t K) {
-    ctrl.as<runtime::Control>()->pos = pos;
-    dctl.as<runtime::dflash::DFlashCtl>()->k = K;
+    ctrl.as<mqb::blocks::Control>()->pos = pos;
+    dctl.as<mqb::speculation::dflash::DFlashCtl>()->k = K;
   };
   if (!bench) {
-    auto A = arm(1, kd::kAttnWg, NH, 1), B = arm(NH / NKV, kd::kAttnPb, NKV, 1);
+    auto A = arm(1, kernels::drafter::kAttnWg, NH, 1), B = arm(NH / NKV, kernels::drafter::kAttnPb, NKV, 1);
     for (uint32_t pos : {600u, 4100u, 9000u, 33000u})
       for (uint32_t K : {15u, 5u, 0u}) {
         set(pos, K);
@@ -1057,8 +1058,9 @@ void spine_attn(Env& e, bool bench, const std::vector<SpineArm>& dpas = {}) {
                     pe ? "bitwise" : "DIFFER", oe ? "bitwise" : "DIFFER");
         CHECK(pe && oe);
       }
-    auto D = dpas_arm(kd::attn_dpas_variant(s, kd::kSpineAttnKs), kd::kSpineAttnKs, 1, kd::kSpineAttnPb,
-                      kd::attn_dpas_reduce_variant(s));
+    auto D = dpas_arm(kernels::drafter::attn_dpas_variant(s, kernels::drafter::kSpineAttnKs),
+        kernels::drafter::kSpineAttnKs, 1, kernels::drafter::kSpineAttnPb,
+                      kernels::drafter::attn_dpas_reduce_variant(s));
     for (uint32_t pos : {600u, 4100u, 9000u, 33000u})
       for (uint32_t K : {15u, 5u, 0u}) {
         set(pos, K);
@@ -1088,10 +1090,11 @@ void spine_attn(Env& e, bool bench, const std::vector<SpineArm>& dpas = {}) {
   }
   constexpr unsigned REPS = 8, ROUNDS = 7;
   std::vector<std::pair<std::string, std::unique_ptr<Arm>>> arms;
-  arms.emplace_back("tiled", arm(NH / NKV, kd::kAttnPb, NKV, REPS));
+  arms.emplace_back("tiled", arm(NH / NKV, kernels::drafter::kAttnPb, NKV, REPS));
   if (dpas.empty())
-    arms.emplace_back("DPAS", dpas_arm(kd::attn_dpas_variant(s, kd::kSpineAttnKs), kd::kSpineAttnKs, REPS,
-                                       kd::kSpineAttnPb, kd::attn_dpas_reduce_variant(s)));
+    arms.emplace_back("DPAS", dpas_arm(kernels::drafter::attn_dpas_variant(s, kernels::drafter::kSpineAttnKs),
+        kernels::drafter::kSpineAttnKs, REPS,
+                                       kernels::drafter::kSpineAttnPb, kernels::drafter::attn_dpas_reduce_variant(s)));
   for (const SpineArm& a : dpas) arms.emplace_back(a.part, dpas_arm(a.part, a.ks, REPS, a.pb, a.reduce));
   for (uint32_t pos : {4096u, 32768u}) {
     set(pos, 15);
@@ -1110,14 +1113,15 @@ void spine_attn(Env& e, bool bench, const std::vector<SpineArm>& dpas = {}) {
 // DSpine's DPAS part, grid-z (A) against RB2 (B), at shape `s` (kQwen38Spine or kQwen38SpineTp) with its reduce.
 // check: byte for byte at positions 600 / 4100 / 9000 / 33000, K 15 / 5 / 0 (K < 8: row block 1 dead; the early
 // positions: dead ring blocks). bench: 5 layers' pairs a list at 4096 / 32768, K 15.
-void spine_rb2(Env& e, bool bench, const kd::Shape& s, const std::string& rb2) {
-  const std::string grid_z = kd::attn_dpas_variant(s, kd::kSpineAttnKs), red = kd::attn_dpas_reduce_variant(s);
+void spine_rb2(Env& e, bool bench, const kernels::drafter::Shape& s, const std::string& rb2) {
+  const std::string grid_z = kernels::drafter::attn_dpas_variant(s, kernels::drafter::kSpineAttnKs), red =
+      kernels::drafter::attn_dpas_reduce_variant(s);
   for (const std::string& v : {grid_z, rb2, red})
     if (!std::ifstream(kernels::path(v)).good()) {
       std::printf("DSpine RB2 at %u / %u heads: %s is not built - not run\n", s.NH, s.NKV, v.c_str());
       return;
     }
-  const unsigned M = s.M, NH = s.NH, NKV = s.NKV, HD = s.HD, RING = s.ring, TGT = RING / kd::kSpineAttnPb,
+  const unsigned M = s.M, NH = s.NH, NKV = s.NKV, HD = s.HD, RING = s.ring, TGT = RING / kernels::drafter::kSpineAttnPb,
                  G = NH / NKV, LAYERS = 5, REPS = 8, ROUNDS = 7;
   std::mt19937 g(57);
   std::vector<l0::Mem> rk, rv;
@@ -1133,8 +1137,8 @@ void spine_rb2(Env& e, bool bench, const kd::Shape& s, const std::string& rb2) {
   for (auto& x : kv) x = float(int(g() % 2001) - 1000) / 1000.0f;
   auto bq = e.up(dfref::q_image(q, M, NH, HD)), bk = e.up(kv), bv = e.up(kv);
   const size_t parts = size_t(NH) * TGT * M * (HD + 2), outs = size_t(M) * NH * HD;
-  l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof(runtime::Control)),
-      dctl(e.ctx, l0::MemKind::Shared, sizeof(runtime::dflash::DFlashCtl));
+  l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)),
+      dctl(e.ctx, l0::MemKind::Shared, sizeof(mqb::speculation::dflash::DFlashCtl));
   std::memset(ctrl.ptr(), 0, ctrl.size());
   std::memset(dctl.ptr(), 0, dctl.size());
   struct Arm {
@@ -1143,7 +1147,7 @@ void spine_rb2(Env& e, bool bench, const kd::Shape& s, const std::string& rb2) {
     l0::Mem part, out;
     l0::CmdList list;
     Arm(Env& e, const std::string& v, const std::string& redv, size_t parts, size_t outs)
-        : m(e.ctx, kernels::path(v)), mr(e.ctx, kernels::path(redv)), kp(m, "df_attn_part"), kr(mr, "df_attn_reduce"),
+        : m(e.ctx, kernels::path(v)), mr(e.ctx, kernels::path(redv)), kp(m, "drafter_attn_part"), kr(mr, "drafter_attn_reduce"),
           part(e.ctx, l0::MemKind::Device, parts * 4), out(e.ctx, l0::MemKind::Device, outs * 2),
           list(l0::CmdList::regular(e.ctx)) {}
   };
@@ -1181,8 +1185,8 @@ void spine_rb2(Env& e, bool bench, const kd::Shape& s, const std::string& rb2) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
   };
   const auto set = [&](uint32_t pos, uint32_t K) {
-    ctrl.as<runtime::Control>()->pos = pos;
-    dctl.as<runtime::dflash::DFlashCtl>()->k = K;
+    ctrl.as<mqb::blocks::Control>()->pos = pos;
+    dctl.as<mqb::speculation::dflash::DFlashCtl>()->k = K;
   };
   if (!bench) {
     auto A = make(grid_z, false, 1), B = make(rb2, true, 1);
@@ -1222,7 +1226,7 @@ void spine_rb2(Env& e, bool bench, const kd::Shape& s, const std::string& rb2) {
 // draft_attn: Qwen4-35B-A3B's 8-row ring form (the KS 2 DPAS part, its 2D reads and SLM K / V, and the H1 B4 causal
 // reduce) and its batched forms (the SEQS part at KS 1 and its reduce) at 8 / 16 / 32 / 64 rows; the batched forms
 // Qwen3.8's and Flash-Next's one-card drafter binds (32 / 8 heads) at 8 / 16 / 32 rows and a tp card's half's (16 / 4)
-// at 16 / 32 rows; the blocks packed as the drafter packs them (runtime::dflash::pack_rows) at the request counts that
+// at 16 / 32 rows; the blocks packed as the drafter packs them (mqb::speculation::dflash::pack_rows) at the request counts that
 // take each list. Per list: the binaries the
 // drafter loads (kernels::path) against the variants' own (kernel_dir()/<v>.bin, or <bdir>/<v>.bin) - every partial
 // and output word byte for byte at positions 600 (the window part-filled), 4300 and 33000; `bench`: 5 layers (each
@@ -1230,16 +1234,17 @@ void spine_rb2(Env& e, bool bench, const kd::Shape& s, const std::string& rb2) {
 // interleaved, the median of 15 rounds in us a layer (with B70_EXTRA_KERNELS=0 and no bdir both arms are one binary).
 // Exits 1 on any difference.
 int draft_attn(Env& e, bool bench, const std::string& bdir) {
-  namespace rd = runtime::dflash;
-  constexpr unsigned HD = 128, RING = 2048, TGT = RING / kd::kAttnPb, PART = HD + 2, LAYERS = 5, REPS = 8,
+  namespace rd = mqb::speculation::dflash;
+  constexpr unsigned HD = 128, RING = 2048, TGT = RING / kernels::drafter::kAttnPb, PART = HD + 2, LAYERS = 5, REPS = 8,
                      ROUNDS = 15;
   struct Case {
     const char* what;
-    const kd::Shape* s0;
+    const kernels::drafter::Shape* s0;
     unsigned M, slots;              // M 8 slots 0: the ring form (Qwen4-35B-A3B's)
     std::vector<unsigned> need;     // each request's rows (K + 1)
   };
-  const kd::Shape *q4 = &kd::kQwen4Moe, *q38 = &kd::kQwen38, *tp = &kd::kQwen38Tp;
+  const kernels::drafter::Shape *q4 = &kernels::drafter::kQwen4Moe, *q38 = &kernels::drafter::kQwen38, *tp =
+      &kernels::drafter::kQwen38Tp;
   const std::vector<Case> cases = {
       {"Qwen4-35B-A3B 1 request, K 7", q4, 8, 0, {8}},
       {"Qwen4-35B-A3B 2 requests, K 3", q4, 8, 4, {4, 4}},
@@ -1266,7 +1271,7 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
   for (auto& r : hring)
     for (auto& h : r) h = dfref::rne(uni());
   std::vector<l0::Mem> rk, rv;   // [layer][request]
-  for (unsigned i = 0; i < LAYERS * kd::kSeqsMost; ++i) {
+  for (unsigned i = 0; i < LAYERS * kernels::drafter::kSeqsMost; ++i) {
     rk.push_back(e.up(hring[i % 3]));
     rv.push_back(e.up(hring[(i + 1) % 3]));
   }
@@ -1276,14 +1281,15 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
   const float scale = 0.0883883f;
   bool all_ok = true;
   for (const Case& c : cases) {
-    const kd::Shape& s0 = *c.s0;
+    const kernels::drafter::Shape& s0 = *c.s0;
     const unsigned NH = s0.NH, NKV = s0.NKV, G = NH / NKV;
-    kd::Shape s = s0;
+    kernels::drafter::Shape s = s0;
     s.M = c.M;
     const bool ring = c.slots == 0;
-    const std::string pv = ring ? kd::attn_dpas_variant(s0, kd::kQwen4MoeAttnKs) : kd::attn_seqs_part_variant(s, c.slots);
-    const std::string rv_ = ring ? kd::attn_variant(s0, 1, 4) : kd::attn_seqs_reduce_variant(s);
-    const unsigned wg = ring ? 16 * G * kd::kQwen4MoeAttnKs : 16 * G;
+    const std::string pv = ring ? kernels::drafter::attn_dpas_variant(s0,
+        kernels::drafter::kQwen4MoeAttnKs) : kernels::drafter::attn_seqs_part_variant(s, c.slots);
+    const std::string rv_ = ring ? kernels::drafter::attn_variant(s0, 1, 4) : kernels::drafter::attn_seqs_reduce_variant(s);
+    const unsigned wg = ring ? 16 * G * kernels::drafter::kQwen4MoeAttnKs : 16 * G;
     if (!std::filesystem::exists(own(pv)) || !std::filesystem::exists(own(rv_))) {   // a build without Qwen4-35B-A3B's
       std::printf("draft-attn %s: %s not built, skipped\n", c.what, pv.c_str());
       continue;
@@ -1300,13 +1306,13 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
     auto bq = e.up(dfref::q_image(q, c.M, NH, HD)), bk = e.up(kv), bv = e.up(kv);
     const size_t parts = size_t(NH) * TGT * c.M * PART, outs = size_t(c.M) * NH * HD;
     auto part = e.up(std::vector<float>(parts)), out = e.up(std::vector<uint16_t>(outs));
-    l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof(runtime::Control)),
-        dctl(e.ctx, l0::MemKind::Shared, sizeof(runtime::dflash::DFlashCtl)),
-        tab(e.ctx, l0::MemKind::Shared, rd::seqs_table_words(c.M, ring ? kd::kSeqs : c.slots) * 4);
+    l0::Mem ctrl(e.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)),
+        dctl(e.ctx, l0::MemKind::Shared, sizeof(mqb::speculation::dflash::DFlashCtl)),
+        tab(e.ctx, l0::MemKind::Shared, rd::seqs_table_words(c.M, ring ? kernels::drafter::kSeqs : c.slots) * 4);
     const auto place = [&](unsigned pos) {
-      runtime::Control ct{};
+      mqb::blocks::Control ct{};
       ct.pos = pos;
-      runtime::dflash::DFlashCtl dc{};
+      mqb::speculation::dflash::DFlashCtl dc{};
       dc.k = c.need[0] - 1;
       std::memcpy(ctrl.ptr(), &ct, sizeof ct);
       std::memcpy(dctl.ptr(), &dc, sizeof dc);
@@ -1322,7 +1328,7 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
       l0::Kernel kp, kr;
       l0::CmdList both, parts_only, reduce_only;
       Arm(l0::Context& ctx, const std::string& p, const std::string& r)
-          : mp(ctx, p), mr(ctx, r), kp(mp, "df_attn_part"), kr(mr, "df_attn_reduce"),
+          : mp(ctx, p), mr(ctx, r), kp(mp, "drafter_attn_part"), kr(mr, "drafter_attn_reduce"),
             both(l0::CmdList::regular(ctx)), parts_only(l0::CmdList::regular(ctx)),
             reduce_only(l0::CmdList::regular(ctx)) {}
     };
@@ -1337,13 +1343,13 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
             x->kp.arg_ptr(a++, ctrl.ptr());
             x->kp.arg_ptr(a++, dctl.ptr());
             x->kp.arg_ptr(a++, bq.ptr());
-            x->kp.arg_ptr(a++, rk[l * kd::kSeqsMost].ptr());
-            x->kp.arg_ptr(a++, rv[l * kd::kSeqsMost].ptr());
+            x->kp.arg_ptr(a++, rk[l * kernels::drafter::kSeqsMost].ptr());
+            x->kp.arg_ptr(a++, rv[l * kernels::drafter::kSeqsMost].ptr());
           } else {
             x->kp.arg_ptr(a++, tab.ptr());
             x->kp.arg_ptr(a++, bq.ptr());
-            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rk[l * kd::kSeqsMost + z].ptr());
-            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rv[l * kd::kSeqsMost + z].ptr());
+            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rk[l * kernels::drafter::kSeqsMost + z].ptr());
+            for (unsigned z = 0; z < c.slots; ++z) x->kp.arg_ptr(a++, rv[l * kernels::drafter::kSeqsMost + z].ptr());
           }
           x->kp.arg(a++, scale);
           x->kp.arg_ptr(a, part.ptr());
@@ -1448,9 +1454,11 @@ int draft_attn(Env& e, bool bench, const std::string& bdir) {
 // all at K 3; K 0..7; a third of the slots without rows (their Control and readback stay as they were). True when every
 // one matches; skipped where the binaries are not built.
 bool sixteen_in_one(Env& e) {
-  namespace rd = runtime::dflash;
-  constexpr unsigned HD = 128, RING = 2048, TGT = RING / kd::kAttnPb, PART = HD + 2, S16 = kd::kSeqsMost,
-                     S8 = kd::kSeqsWide, M64 = kd::kSeqsRowsWide, M32 = kd::kSeqsRows;
+  namespace rd = mqb::speculation::dflash;
+  constexpr unsigned HD = 128, RING = 2048, TGT = RING / kernels::drafter::kAttnPb, PART = HD + 2, S16 =
+      kernels::drafter::kSeqsMost,
+                     S8 = kernels::drafter::kSeqsWide, M64 = kernels::drafter::kSeqsRowsWide, M32 =
+                         kernels::drafter::kSeqsRows;
   const std::vector<std::vector<unsigned>> mixes = {   // each request's rows (K + 1), 0: none
       std::vector<unsigned>(16, 4),
       {3, 5, 2, 6, 1, 7, 4, 4, 2, 2, 8, 3, 1, 5, 4, 4},
@@ -1501,15 +1509,15 @@ bool sixteen_in_one(Env& e) {
   const auto uni = [&] { return float(int(g() % 2001) - 1000) / 1000.0f; };
   bool all_ok = true;
 
-  for (const kd::Shape* s0 : {&kd::kQwen4Moe, &kd::kFlashNext}) {
+  for (const kernels::drafter::Shape* s0 : {&kernels::drafter::kQwen4Moe, &kernels::drafter::kFlashNext}) {
     const unsigned NH = s0->NH, NKV = s0->NKV;
     const auto shape = [&](unsigned M) {
-      kd::Shape s = *s0;
+      kernels::drafter::Shape s = *s0;
       s.M = M;
       return s;
     };
-    const auto part_of = [&](const List& l) { return kd::attn_seqs_part_variant(shape(l.M), l.slots); };
-    const auto reduce_of = [&](const List& l) { return kd::attn_seqs_reduce_variant(shape(l.M)); };
+    const auto part_of = [&](const List& l) { return kernels::drafter::attn_seqs_part_variant(shape(l.M), l.slots); };
+    const auto reduce_of = [&](const List& l) { return kernels::drafter::attn_seqs_reduce_variant(shape(l.M)); };
     bool built = true;
     for (const List& l : {List{M64, S16, 0, {}, {}}, List{M32, S8, 0, {}, {}}})
       for (const std::string& v : {part_of(l), reduce_of(l)}) built &= std::filesystem::exists(kernels::path(v));
@@ -1551,7 +1559,7 @@ bool sixteen_in_one(Env& e) {
         auto out = e.up(std::vector<uint16_t>(l.M * qrow, 0x7FA5));
         const float scale = 0.0883883f;
         l0::Module mp(e.ctx, kernels::path(part_of(l))), mr(e.ctx, kernels::path(reduce_of(l)));
-        l0::Kernel kp(mp, "df_attn_part"), kr(mr, "df_attn_reduce");
+        l0::Kernel kp(mp, "drafter_attn_part"), kr(mr, "drafter_attn_reduce");
         kp.group_size(16 * (NH / NKV));
         kp.arg_ptr(0, tab.ptr());
         kp.arg_ptr(1, bq.ptr());
@@ -1603,12 +1611,13 @@ bool sixteen_in_one(Env& e) {
     }
   }
 
-  const std::string one = kd::select_seqs_variant(M64, false, S16), two = kd::select_seqs_variant(M32, false, S8);
+  const std::string one = kernels::drafter::select_seqs_variant(M64, false, S16), two =
+      kernels::drafter::select_seqs_variant(M32, false, S8);
   if (!std::filesystem::exists(kernels::path(one)) || !std::filesystem::exists(kernels::path(two))) {
     std::printf("sixteen in one list, %s: not built, skipped\n", one.c_str());
     return all_ok;
   }
-  constexpr unsigned V = 248320, RK = 256, TOP = kd::kTopK;
+  constexpr unsigned V = 248320, RK = 256, TOP = kernels::drafter::kTopK;
   std::vector<uint16_t> run(1048573), book(size_t(V) * RK);
   for (auto& h : run) h = dfref::rne(uni() * 0.5f);
   for (size_t i = 0; i < book.size(); ++i) book[i] = run[i % run.size()];
@@ -1620,7 +1629,7 @@ bool sixteen_in_one(Env& e) {
     for (auto& c : cand) c = g() % V;
     for (auto& x : unary) x = 10.0f + 3.0f * uni();
     for (auto& x : hid) x = uni();
-    constexpr size_t CB = sizeof(runtime::Control), OB = sizeof(rd::DFlashDraftOut);
+    constexpr size_t CB = sizeof(mqb::blocks::Control), OB = sizeof(rd::DFlashDraftOut);
     std::vector<std::vector<uint8_t>> got[2];   // [one list, two lists][request]: the Control's bytes, the readback's
     for (const List& l : lists_of(need)) {
       std::vector<uint32_t> lc((l.M - 1) * TOP, 0u);
@@ -1638,8 +1647,8 @@ bool sixteen_in_one(Env& e) {
         out.push_back(e.up(std::vector<uint8_t>(OB, 0xA5)));
       }
       l0::Module m(e.ctx, kernels::path(l.slots == S16 ? one : two));
-      l0::Kernel k(m, "df_select");
-      k.group_size(kd::kWg);
+      l0::Kernel k(m, "drafter_select");
+      k.group_size(kernels::drafter::kWg);
       k.arg_ptr(0, tab.ptr());
       for (unsigned z = 0; z < l.slots; ++z) {
         k.arg_ptr(1 + z, ctrl[z].ptr());
@@ -1678,13 +1687,14 @@ bool sixteen_in_one(Env& e) {
   return all_ok;
 }
 
-const char* const kSpineRb2Tp = "df_attn_M16_Q16KV4_D128_R8192_W8192_P128_dpas_k1_g256_blk_rb2";
+const char* const kSpineRb2Tp = "drafter_attn_M16_Q16KV4_D128_R8192_W8192_P128_dpas_k1_g256_blk_rb2";
 
 int main(int argc, char** argv) {
   Env e;
   if (argc == 2 && std::string(argv[1]) == "--bench-spine-rb2") {
-    spine_rb2(e, true, kd::kQwen38Spine, kd::attn_dpas_rb2_variant(kd::kQwen38Spine));
-    spine_rb2(e, true, kd::kQwen38SpineTp, kSpineRb2Tp);
+    spine_rb2(e, true, kernels::drafter::kQwen38Spine,
+        kernels::drafter::attn_dpas_rb2_variant(kernels::drafter::kQwen38Spine));
+    spine_rb2(e, true, kernels::drafter::kQwen38SpineTp, kSpineRb2Tp);
     return 0;
   }
   if (argc >= 2 && argc <= 3 && (std::string(argv[1]) == "--draft-attn" || std::string(argv[1]) == "--bench-draft-attn"))
@@ -1707,7 +1717,8 @@ int main(int argc, char** argv) {
         if (c == std::string::npos) break;
         a = a.substr(c + 1);
       }
-      dpas.push_back({f[0], unsigned(std::stoul(f[1])), f.size() > 2 ? unsigned(std::stoul(f[2])) : kd::kAttnPb,
+      dpas.push_back({f[0], unsigned(std::stoul(f[1])), f.size() > 2 ?
+          unsigned(std::stoul(f[2])) : kernels::drafter::kAttnPb,
                       f.size() > 3 ? f[3] : ""});
     }
     spine_attn(e, true, dpas);
@@ -1727,19 +1738,19 @@ int main(int argc, char** argv) {
   }
   for (unsigned C : {64u, 80u}) {
     check_candidates(e, C);
-    check_readback(e, kd::candidate_topk_variant(C), 248320, 248077, C);
+    check_readback(e, kernels::drafter::candidate_topk_variant(C), 248320, 248077, C);
     check_rerank(e, C);
   }
-  // a tp card's half (card 1's real ids end at 123917) and Kolibri-1's 128000-row head at C 128
-  check_readback(e, kd::candidate_half_variant(123917, 64), kd::kTpVocabHalf, 123917, 64);
-  check_readback(e, "df_candidate_R7_N128000_U127998_K128", 128000, 127998, 128);
+  // a tp card's half (card 1's real ids end at 123917)
+  check_readback(e, kernels::drafter::candidate_half_variant(123917, 64), kernels::drafter::kTpVocabHalf, 123917, 64);
   // Muse Glimmer 1.5's logits rows, one card's and a tp card's half
-  check_readback(e, "muse_candidates_K64", 202048, 202048, 64);
-  check_readback(e, "muse_candidates_K64_TP", 101024, 101024, 64);
+  check_readback(e, "drafter_candidate_K64", 202048, 202048, 64);
+  check_readback(e, "drafter_candidate_K64_TP", 101024, 101024, 64);
   spine_attn(e, false);
   CHECK(draft_attn(e, false, "") == 0);
   CHECK(sixteen_in_one(e));
-  spine_rb2(e, false, kd::kQwen38Spine, kd::attn_dpas_rb2_variant(kd::kQwen38Spine));
-  spine_rb2(e, false, kd::kQwen38SpineTp, kSpineRb2Tp);
+  spine_rb2(e, false, kernels::drafter::kQwen38Spine,
+      kernels::drafter::attn_dpas_rb2_variant(kernels::drafter::kQwen38Spine));
+  spine_rb2(e, false, kernels::drafter::kQwen38SpineTp, kSpineRb2Tp);
   std::puts("dflash_head_kernels_test: PASS");
 }

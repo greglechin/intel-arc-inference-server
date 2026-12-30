@@ -1,5 +1,5 @@
 // host: the taps kernel's host twin (tests/kernels/tap_mean_ref.h, the same arithmetic as
-// kernels/tap_mean.cl's tap_mean) on random data - the mean of a row's HC hyper-connection streams, an fp32 sum then
+// kernels/drafter/tap_mean.cl's drafter_tap_mean) on random data - the mean of a row's HC hyper-connection streams, an fp32 sum then
 // one bf16 rounding. The card test later runs the kernel against tap_mean_ref bitwise; this checks the twin against
 // a double-precision reference (exact bitwise on small-integer data, within one bf16 ulp on random data) and the
 // Flash-Next shape's constants (H 2560, HC 4, the five tap layers 5 / 15 / 25 / 35 / 45).
@@ -16,7 +16,7 @@
 int main() {
   std::mt19937 rng(42);
   const uint32_t H = 2560, HC = 4;
-  // the tap layers the drafter's config names (model::kFlashNextDflashTaps)
+  // the tap layers the drafter's config names (src/model/flash_next/config.jsonc)
   const uint32_t taps[5] = {5, 15, 25, 35, 45};
   for (uint32_t t : taps) CHECK(t < 48);
 

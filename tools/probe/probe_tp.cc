@@ -15,7 +15,7 @@
 //                 [--spin N] [--cpu-spin N] [--barrier]
 //                                                    the all-reduce (fold-then-send) inside one replayed list per card:
 //                                                    `calls` calls a list (default: the model's all-reduces a token,
-//                                                    128 / 144), each call tp_send + tp_wait; timed against the same
+//                                                    128 / 144), each call cards_step_send + tp_wait; timed against the same
 //                                                    lists without the crossing (interleaved pairs after a warm-up,
 //                                                    median of `rounds`); with --replays the check lists instead:
 //                                                    every output word against the host formula on both cards, the
@@ -31,7 +31,7 @@
 // kernel spin is bounded and records why it stopped (tp_protocol.h's state words). Exit 1 on any failure.
 //
 // Routes (tp_protocol.h has the protocol):
-//   p2p-push   each card's tp_send writes its row into the PEER's landing buffer (a device allocation on the peer)
+//   p2p-push   each card's cards_step_send writes its row into the PEER's landing buffer (a device allocation on the peer)
 //   p2p-pull   each card writes its own exposed buffer; the peer's tp_wait reads it over PCIe
 //   host-mbox  each card writes a pinned host mailbox; the peer reads it (no CPU in the loop)
 //   host-bar   (H) cards write pinned host mailboxes; a CPU thread on one pinned core sums in the fixed order and
@@ -66,6 +66,7 @@
 #endif
 
 #include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/error.h"
@@ -157,7 +158,7 @@ struct Opts {
   uint32_t cpu_spin = 1u << 24;  // the CPU-sum thread's bound (its loads are ~0.1 us; it must outwait list start-up)
   std::string host_mem = "uncached", dev_mem = "cached";
   bool send_copy = false;
-  bool barrier = false;        // a zeCommandListAppendBarrier after every tp_send (and its copies)
+  bool barrier = false;        // a zeCommandListAppendBarrier after every cards_step_send (and its copies)
   uint32_t flag_mode = 1;      // 0: system-scope atomic store; 1: plain store + release fence (probe_tp.cl tp_publish)
   std::string inject = "none";
   uint32_t inject_at = 0;
@@ -502,7 +503,7 @@ struct ArSetup {
   std::unique_ptr<RawMem> hsum;           // host-read: the sum, pinned host
   std::unique_ptr<l0::Mem> stage[2];      // --send copy: the card's local staging copy of the message
   bool copy_send = false;
-  void* dst[2] = {nullptr, nullptr};      // tp_send's destination per card
+  void* dst[2] = {nullptr, nullptr};      // cards_step_send's destination per card
   void* src[2] = {nullptr, nullptr};      // tp_wait's source per card
   uint32_t* cpu_dst[2] = {nullptr, nullptr};
   uint32_t cpu_ndst = 0;
@@ -598,7 +599,7 @@ std::unique_ptr<ArSetup> make_ar(Card (&c)[2], tpp::Route r, uint32_t words, con
       a->cpu = a->take = true;
       break;
   }
-  // --send copy (host-* routes): tp_send writes a local staging copy; the list copies data + trailers, then the flags,
+  // --send copy (host-* routes): cards_step_send writes a local staging copy; the list copies data + trailers, then the flags,
   // into the mailbox with the command list's copies (the external engine's device -> pinned host step)
   if (o.send_copy && (r == tpp::Route::HostMbox || r == tpp::Route::HostBar || r == tpp::Route::HostRead)) {
     a->copy_send = true;
@@ -630,7 +631,7 @@ struct Lists {
   std::unique_ptr<l0::CmdList> cross, ctl;
 };
 
-// One card's two lists: `calls` x (tp_send, tp_wait), with the crossing and without (the control).
+// One card's two lists: `calls` x (cards_step_send, tp_wait), with the crossing and without (the control).
 Lists build_lists(Card& card, ArSetup& a, int rank, uint32_t calls, const Opts& o, bool check, uint32_t inject_kind) {
   Lists l;
   Side& s = a.side[rank];
@@ -640,9 +641,9 @@ Lists build_lists(Card& card, ArSetup& a, int rank, uint32_t calls, const Opts& 
     k->group_size(256);
     return k;
   };
-  l.send = mk("tp_send");
+  l.send = mk("cards_step_send");
   l.wait = mk("tp_wait");
-  l.csend = mk("tp_send");
+  l.csend = mk("cards_step_send");
   l.cwait = mk("tp_wait");
   auto bind_send = [&](l0::Kernel& k, uint32_t cross, l0::Mem& ctr) {
     k.arg_ptr(0, s.P->ptr());
@@ -946,14 +947,14 @@ struct GemvArm {
   std::unique_ptr<l0::CmdList> list;
 };
 std::string card_variant(const tp::Linear& l) {
-  if (l.kind == model::WeightKind::Int8)
+  if (l.kind == mqb::blocks::WeightKind::Int8)
     return "ptp_gemv_i8w_M1_K" + std::to_string(l.card.K) + "_N" + std::to_string(l.card.N);
   return "ptp_gemv_M1_K" + std::to_string(l.card.K) + "_N" + std::to_string(l.card.N) + "_S" +
          std::to_string(l.card.S) + "_L" + std::to_string(l.card.layout);
 }
 std::string one_variant(const tp::Linear& l) {
-  if (l.kind == model::WeightKind::Int8) return kernels::gemv_i8w_variant(1, l.one.K, l.one.N);
-  return kernels::gemv_variant(1, l.one.K, l.one.N, l.one.S, l.one.layout);
+  if (l.kind == mqb::blocks::WeightKind::Int8) return kernels::linear::gemv_i8w_variant(1, l.one.K, l.one.N);
+  return kernels::linear::gemv_variant(1, l.one.K, l.one.N, l.one.S, l.one.layout);
 }
 bool file_exists(const std::string& p) {
   std::ifstream f(p, std::ios::binary);
@@ -967,7 +968,7 @@ std::unique_ptr<GemvArm> make_gemv(l0::Context& ctx, const std::string& name, co
   a->K = g.K; a->N = g.N; a->S = g.S; a->L = g.layout; a->i8 = i8;
   if (!file_exists(kernels::path(name))) return a;
   a->mod = std::make_unique<l0::Module>(ctx, kernels::path(name));
-  a->k = std::make_unique<l0::Kernel>(*a->mod, i8 ? "gemv_i8w" : "gemv");
+  a->k = std::make_unique<l0::Kernel>(*a->mod, i8 ? "linear_step_int8" : "linear_step_int4");
   a->k->group_size(64);
   // random, incompressible weights of the shape (the B70 compresses constant fills); bytes as the layouts store them
   size_t wb, sb;
@@ -1033,9 +1034,9 @@ int run_step(const Opts& o) {
               "GB/s one | GB/s card |\n|---|---|---|---|---|---|---|---|\n");
   double sum_one = 0, sum_card = 0;
   for (const tp::Linear& l : sh.linears) {
-    if (l.kind == model::WeightKind::Bf16) continue;   // a‖b: unchanged per card (zero-padded to the same tile)
+    if (l.kind == mqb::blocks::WeightKind::Bf16) continue;   // a‖b: unchanged per card (zero-padded to the same tile)
     if (!o.shapes.empty() && std::find(o.shapes.begin(), o.shapes.end(), l.key) == o.shapes.end()) continue;
-    const bool i8 = l.kind == model::WeightKind::Int8;
+    const bool i8 = l.kind == mqb::blocks::WeightKind::Int8;
     const uint32_t n_one = i8 ? std::max(1u, o.launches / 5) : o.launches;   // the head: fewer, 1.27 GB each
     auto one = make_gemv(ctx, one_variant(l), l.one, i8, n_one, 11);
     auto card = make_gemv(ctx, card_variant(l), l.card, i8, n_one, 13);

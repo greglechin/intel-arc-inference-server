@@ -19,8 +19,8 @@
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/error.h"
-#include "model/model_desc.h"
-#include "runtime/buffers.h"
+#include "model/qwen38/desc.h"
+#include "model/qwen38/buffers.h"
 #include "timer.h"
 
 namespace {
@@ -42,21 +42,20 @@ int main(int argc, char** argv) {
   }
   l0::Context ctx(0);
   const model::ModelDesc& d = model::qwen38();
-  const runtime::KvCache kv = runtime::KvCache::Bf16;
+  const mqb::mnemosyne::KvCache kv = mqb::mnemosyne::KvCache::Bf16;
 
-  runtime::PersistentBuffers ps(ctx, small, d, kv), pb(ctx, big, d, kv);
-  runtime::MtpBuffers ms(ctx, small, d, kv), mb(ctx, big, d, kv);
+  model::q38::PersistentBuffers ps(ctx, small, d, kv), pb(ctx, big, d, kv);
+  model::q38::MtpBuffers ms(ctx, small, d, kv), mb(ctx, big, d, kv);
   std::printf("max_len %u / %u, bf16 KV\n", small, big);
   std::printf("  persistent: control %zu  gdn_state %.3f GB  conv_ring %.3f GB  kv_k %.3f / %.3f GB  kv_v same\n",
               ps.control.size(), gb(ps.gdn_state.size()), gb(ps.conv_ring.size()), gb(ps.kv_k.size()),
               gb(pb.kv_k.size()));
-  std::printf("  mtp: gdn_spec %.3f GB  kv_k %.3f / %.3f GB  hh %zu  dh %zu  logits %zu\n", gb(ms.gdn_spec->size()),
-              gb(ms.kv_k.size()), gb(mb.kv_k.size()), ms.hh.size(), ms.dh.size(), ms.logits.size());
+  std::printf("  mtp: kv_k %.3f / %.3f GB  hh %zu  dh %zu  logits %zu\n", gb(ms.kv_k.size()), gb(mb.kv_k.size()), ms.hh.size(), ms.dh.size(), ms.logits.size());
   std::printf("  reset() bytes: %.3f GB / %.3f GB\n", gb(ps.bytes() + ms.bytes()), gb(pb.bytes() + mb.bytes()));
 
   // The engine's list: CmdList::immediate(ctx) - ordinal 0.
   l0::CmdList imm = l0::CmdList::immediate(ctx);
-  auto arm = [&](runtime::PersistentBuffers& p, runtime::MtpBuffers& m) {
+  auto arm = [&](model::q38::PersistentBuffers& p, model::q38::MtpBuffers& m) {
     Timer t;
     t.start();
     p.zero(imm);

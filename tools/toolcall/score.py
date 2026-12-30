@@ -1,6 +1,6 @@
 """Score tool calls: the first tool call of each output against a reference run.
 
-    score.py [--format qwen|hermes|inkling|muse] [--min N] <out dir> <reference run> <candidate run>...
+    score.py [--format qwen|inkling|muse|mistral] [--min N] <out dir> <reference run> <candidate run>...
 
 Reads <out dir>/<scenario>.<run>.txt (the generated text, special tokens kept) and compares
 each candidate's first call - its name and raw argument strings - with the reference's.
@@ -9,7 +9,7 @@ Validity: every first call is also checked against the scenario's
 files - tests/golden/toolcall/tree.json, the repository the 36 conversations were made from (its file
 list and the full text of the six files they read; revision in the file, the one whose lines every
 prompt's read results show; Flash-Next's set re-renders the same
-conversations, and so does Inkling 2 Mini's). Not for `--format hermes`: Kolibri-1's German set was made from a later tree. A call is
+conversations, and so does Inkling 2 Mini's). A call is
 'invalid' when it does not parse ('incomplete') or when its
 arguments would not work there:
   edit   filePath one of the six files; oldString occurs in it exactly once (opencode's edit refuses
@@ -27,11 +27,6 @@ exit 1 when a candidate has fewer than N matches or any invalid call.
 Call syntaxes:
   Qwen XML (Qwen3.8, Flash-Next): <tool_call>\\n<function=NAME>\\n<parameter=K>\\nV\\n</parameter>
       ...</function>\\n</tool_call>; the first <tool_call> block wins.
-  hermes (Kolibri-1; `--format hermes`: its tags are Qwen's, so it is never detected):
-      <tool_call>\n{"name": NAME, "arguments": {...}}\n</tool_call> - the body JSON ("arguments"
-      may be a JSON string holding an object), the first block wins; reasoning the MODEL opens
-      (optional whitespace, then <think> ... </think>) is skipped first, and an output that ends
-      inside it is 'reasoning'. Arguments are kept as JSON values and compared as such.
   Inkling 2 Mini (`--format inkling`): blocks opened by <|message_model|> and closed by <|end_message|>;
       a call is NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}, the first such block wins.
       The JSON's name must be the block's NAME and "args" an object; values are compared as JSON values.
@@ -42,9 +37,12 @@ Call syntaxes:
       order, and a count other than one is printed. A value is typed as the server types it: a parameter the set's
       tools.json types as a string is the text as written, any other is JSON where it parses. A to=self message is
       skipped, and an output that ends inside one is 'reasoning'.
+  Mistral 5 Nano (`--format mistral`): [TOOL_CALLS]NAME[ARGS]{...}, a call up to the next one or the end of the
+      output (</s>); an id between the two ([CALL_ID]id) is read past. Every call of the turn is compared, as Muse's.
+      A [THINK] ... [/THINK] is skipped, and an output that ends inside one is 'reasoning'.
 
 Kinds: 'call', 'no call', 'incomplete' (a call opened and not closed, or one that does not
-parse), 'reasoning' (hermes, inkling, muse: generation ended inside the reasoning).
+parse), 'reasoning' (inkling, muse, mistral: generation ended inside the reasoning).
 """
 import json
 import os
@@ -65,48 +63,6 @@ def _trim(v: str) -> str:
     if v.endswith("\n"):
         v = v[:-1]
     return v
-
-
-HERMES_CALL = re.compile(r"<tool_call>(.*?)</tool_call>", re.S)
-
-
-def hermes_parse_call(body: str):
-    """One hermes call body -> (name, arguments) or None (server::parse_json_call's rule)."""
-    try:
-        obj = json.loads(body.strip())
-    except ValueError:
-        return None
-    if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not obj["name"].strip() \
-            or any(c.isspace() for c in obj["name"]):
-        return None
-    args = obj.get("arguments", {})
-    if args is None:
-        args = {}
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except ValueError:
-            return None
-    if not isinstance(args, dict):
-        return None
-    return obj["name"], args
-
-
-def parse_first_call_hermes(text: str):
-    """-> (kind, name, arguments, n_calls) for Kolibri-1's output (hermes JSON calls)."""
-    rest = text.lstrip()
-    if rest.startswith("<think>"):
-        end = rest.find("</think>")
-        if end < 0:
-            return ("reasoning", None, {}, 0)
-        rest = rest[end + len("</think>"):]
-    calls = HERMES_CALL.findall(rest)
-    if not calls:
-        return ("incomplete" if "<tool_call>" in rest else "no call", None, {}, 0)
-    got = hermes_parse_call(calls[0])
-    if got is None:
-        return ("incomplete", None, {}, len(calls))
-    return ("call", got[0], got[1], len(calls))
 
 
 INK_HEADER = "<|message_model|>"
@@ -207,24 +163,47 @@ def parse_calls_muse(text: str):
     return ("call", calls)
 
 
-def parse_first_call_muse(text: str):
-    """-> (kind, name, arguments, n_calls): the turn's first call and how many it holds (parse_calls_muse)."""
-    kind, calls = parse_calls_muse(text)
+MISTRAL_CALL = re.compile(r"\s*([^\s\[]+)(?:\[CALL_ID\][^\[]*)?\[ARGS\](.*)\Z", re.S)
+
+
+def parse_calls_mistral(text: str):
+    """-> (kind, [(name, arguments), ...]) for Mistral 5 Nano's output; one call that does not parse makes the turn
+    'incomplete'."""
+    text = re.sub(r"\[THINK\].*?\[/THINK\]", "", text, flags=re.S)
+    if "[THINK]" in text:
+        return ("reasoning", [])
+    calls = []
+    for block in text.split("</s>")[0].split("[TOOL_CALLS]")[1:]:
+        m = MISTRAL_CALL.match(block)
+        try:
+            args = json.loads(m.group(2).strip() or "{}") if m else None
+        except ValueError:
+            args = None
+        if not isinstance(args, dict):
+            return ("incomplete", [])
+        calls.append((m.group(1), args))
+    return ("call" if calls else "no call", calls)
+
+
+CALLS_OF = {"muse": parse_calls_muse, "mistral": parse_calls_mistral}   # the formats read turn by turn
+
+
+def parse_turn(text: str, fmt: str):
+    """-> (kind, name, arguments, n_calls): the turn's first call and how many it holds (CALLS_OF)."""
+    kind, calls = CALLS_OF[fmt](text)
     if kind != "call":
         return (kind, None, {}, 0)
     return ("call", calls[0][0], calls[0][1], len(calls))
 
 
 def parse_first_call(text: str, fmt: str = "auto"):
-    """-> (kind, name, params, n_calls); kind is 'call', 'no call', 'incomplete' or (hermes/inkling/muse)
-    'reasoning'. fmt 'hermes' reads Kolibri-1's calls, 'inkling' Inkling 2 Mini's, 'muse' Muse Glimmer 1.5's;
-    'auto' (and 'qwen') Qwen XML."""
-    if fmt == "hermes":
-        return parse_first_call_hermes(text)
+    """-> (kind, name, params, n_calls); kind is 'call', 'no call', 'incomplete' or (inkling/muse/mistral)
+    'reasoning'. fmt 'inkling' reads Inkling 2 Mini's, 'muse' Muse Glimmer 1.5's, 'mistral'
+    Mistral 5 Nano's; 'auto' (and 'qwen') Qwen XML."""
     if fmt == "inkling":
         return parse_first_call_inkling(text)
-    if fmt == "muse":
-        return parse_first_call_muse(text)
+    if fmt in CALLS_OF:
+        return parse_turn(text, fmt)
     calls = CALL.findall(text)
     if not calls:
         return ("incomplete" if "<tool_call>" in text else "no call", None, {}, 0)
@@ -311,8 +290,8 @@ def main() -> None:
     args = sys.argv[1:]
     fmt = "auto"
     if args[:1] == ["--format"]:
-        if len(args) < 2 or args[1] not in ("qwen", "hermes", "inkling", "muse"):
-            sys.exit("--format expects qwen, hermes, inkling or muse")
+        if len(args) < 2 or args[1] not in ("qwen", "inkling", "muse", "mistral"):
+            sys.exit("--format expects qwen, inkling, muse or mistral")
         fmt, args = args[1], args[2:]
     need = None
     if args[:1] == ["--min"]:
@@ -323,22 +302,22 @@ def main() -> None:
     names = sorted(n[: -len(f".{ref}.txt")] for n in os.listdir(out) if n.endswith(f".{ref}.txt"))
     matches = {c: 0 for c in cands}
     invalid = {c: [] for c in cands}
-    tree = load_tree() if fmt != "hermes" else None
+    tree = load_tree()
     print(f"| scenario | {ref} | " + " | ".join(cands) + " |")
     print("|---|---|" + "---|" * len(cands))
-    # Muse: a turn may hold several calls, each a message of its own - all of them are compared, and a count other
+    # Muse, Mistral: a turn may hold several calls - all of them are compared, and a count other
     # than one is printed
     def count(got) -> str:
-        return f" ({got[3]} calls)" if fmt == "muse" and got[0] == "call" and got[3] != 1 else ""
+        return f" ({got[3]} calls)" if fmt in CALLS_OF and got[0] == "call" and got[3] != 1 else ""
 
     for n in names:
         ref_text = open(os.path.join(out, f"{n}.{ref}.txt"), encoding="utf-8").read()
         r = parse_first_call(ref_text, fmt)
 
         def same_turn(path: str) -> bool:
-            if fmt != "muse":
+            if fmt not in CALLS_OF:
                 return True
-            return parse_calls_muse(open(path, encoding="utf-8").read()) == parse_calls_muse(ref_text)
+            return CALLS_OF[fmt](open(path, encoding="utf-8").read()) == CALLS_OF[fmt](ref_text)
 
         cells = []
         for c in cands:
@@ -365,7 +344,7 @@ def main() -> None:
         print(f"{c}: {matches[c]} / {len(names)} match {ref}")
     for c in cands:
         print(f"{c}: {len(invalid[c])} invalid call(s)" + (": " + "; ".join(invalid[c]) if invalid[c] else ""))
-    if fmt in ("hermes", "inkling", "muse"):   # every reference call parses
+    if fmt in ("inkling", "muse", "mistral"):   # every reference call parses
         bad = [n for n in names if parse_first_call(
             open(os.path.join(out, f"{n}.{ref}.txt"), encoding="utf-8").read(), fmt)[0] == "incomplete"]
         print(f"{ref}: {len(bad)} parse failure(s)" + (f": {', '.join(bad)}" if bad else ""))

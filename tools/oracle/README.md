@@ -125,16 +125,15 @@ Each tool's docstring holds its full usage.
 | `dflash_accept.py`, `mtp_accept.py` | how many drafts the target accepts on recorded text |
 | `dflash_d1.py`, `dflash_engine_accept.py` | the engine's drafts against the reference's on the same inputs |
 | `drafter_replay.py` | tokens per round of a drafter on recorded text, as chains and as trees |
-| `gen_dflash2_seed.py` | writes a drafter's acceptance table into the engine's source |
 
 ### Vision and audio
 
 | File | What it does |
 |---|---|
 | `qwen4_vision_ref.py`, `inkling2_vision_ref.py` | the vision towers in bf16 and fp32, on synthetic or given images |
-| `qwen4_image_fixtures.py`, `inkling2_image_fixtures.py` | the image preprocessing fixtures of `tests/vision/` |
+| `qwen4_image_fixtures.py`, `inkling2_image_fixtures.py` | the image preprocessing fixtures in `tests/mqb/media_tower/image/` and `tests/model/` |
 | `hostile_image_corpus.py` | malformed and oversized images for `hostile_image_test` |
-| `audio_fixtures.py` | the audio decoding fixtures of `tests/audio/` |
+| `audio_fixtures.py` | the audio decoding fixtures of `tests/mqb/media_tower/audio/` |
 
 ### Quantisation studies
 
@@ -153,7 +152,7 @@ Several C++ tests read small committed fixtures that these tools write: `qwen4ex
 
 ```sh
 tools/oracle/run_in_container.sh 'python3 tools/oracle/qwen4exp_ple_fixture.py \
-  "$SNAP/config.json" tests/loader/qwen4exp_ple_fixture.h'
+  "$SNAP/config.json" tests/model/flash_next/ngram_fixture.h'
 ```
 
 `*_make_tiny.py` write small random checkpoints, so that the references and loaders can be tested without a model.
@@ -226,7 +225,7 @@ python tools/oracle/muse_ref.py run $S --mode f32 --chunk 1024 --taps resid --ma
   --prompt $P/muse_4k.ids --out $O/qat-f32/4k.golden.safetensors
 python tools/oracle/muse_ref.py run $S --mode bf16 --chunk 1024 --taps resid --max-prompt 16384 \
   --prompt $P/muse_long.ids --out $O/qat-bf16/long.golden.safetensors --force $O/qat-f32/long.golden.safetensors
-python tools/oracle/muse_vision_ref.py --weights $S --image tests/vision/fixtures/rgba_alpha_ramp.png
+python tools/oracle/muse_vision_ref.py --weights $S --image tests/mqb/media_tower/image/fixtures/rgba_alpha_ramp.png
 ```
 
 The fp32 judge does not reproduce itself row for row: its int8 activation codes still round, so one code that falls
@@ -234,5 +233,5 @@ the other way (the order of an fp32 sum is enough: a prompt in one pass or in 16
 and the recipe in another pass shape, the bf16 twin and the two-scale variant all sit at the same distance from the
 judge - on the 30B's prose prompt mean KL 0.034 to 0.047, another top id in 9 to 13 of 75 rows and a row cosine
 median of 0.9983 to 0.9986, on code mean KL 0.004 to 0.007 and no row; the residual of the twin is 2 % from the
-judge's after layer 0 and 20 % after the last. `muse_golden_test` therefore holds the engine to that spread
+judge's after layer 0 and 20 % after the last. `family_judge_test` therefore holds the engine to that spread
 (`spread:` the set `qat-f32-reorder`, `baseline:` the twin) and not to a row cosine.

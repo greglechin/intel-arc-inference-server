@@ -1,21 +1,23 @@
-# A model's kernel table: one row a built variant, the one place its name is written. A row names the binary, what
+# A folder's kernel table: one row a built variant, the one place its name is written. A row names the binary, what
 # the engine binds it by - a role and up to four numbers the host agrees on (rows, rank, a tiling it launches with) -
 # and builds it with add_ocloc_kernel, or names one a shared builder (add_gemv_bf16_variant, add_gemm_sm_variant, ...)
-# made just above. b70_write_variant_table writes a table's rows as a C++ header in the build tree
-# (<generated>/kernels/<table>_variants.h, kernels::Variant rows): the model's name functions look their names up in it
-# (kernels/variant_table.h), and its names test holds the names the engine binds to the rows. So a variant is added,
-# renamed or removed in its row alone; a row nothing binds, or a binding with no row, fails the names test.
+# made just above. b70_write_variant_table writes a folder's rows as a C++ header in the build tree
+# (<generated>/kernels/<folder>/variants.h, kernels::Variant rows and their lookup `name`): the folder's name functions
+# (src/kernels/<folder>/kernels.h) look their names up in it. A row also belongs to a set, the names that are bound
+# together: b70_write_variant_set writes a set's rows over all folders (<generated>/kernels/sets/<set>.h), and its names
+# test holds the names the engine binds to them. So a variant is added, renamed or removed in its row alone; a row
+# nothing binds, or a binding with no row, fails the names test.
 #
-#   b70_variant(<table> [ROLE <role> [<n>...]] NAME <name> [BUILD_IF <flag>] [SOURCE <file.cl> DEFINES ... [OPTIONS ...] [DEPENDS ...]])
+#   b70_variant(<folder> SET <set> [ROLE <role> [<n>...]] NAME <name> [BUILD_IF <flag>] [SOURCE <file.cl> DEFINES ... [OPTIONS ...] [DEPENDS ...]])
 #
-# Without ROLE the name is bound through a shared name function (kernels.h's gemv_bf16_variant, gemm_sm_variant, ...)
-# or composed by the engine (`+ "_KV8"`), and the row only puts it in the table's list.
+# Without ROLE the name is bound through a name function that composes it (gemv_bf16_variant, gemm_sm_variant, ...) or
+# composed by the engine (`+ "_KV8"`), and the row only puts it in the set's list.
 # BUILD_IF keeps the name available to host code when an optional family's binaries are disabled.
 set(B70_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 function(b70_variant TABLE)
-  cmake_parse_arguments(V "" "NAME;SOURCE;BUILD_IF" "ROLE;DEFINES;OPTIONS;DEPENDS" ${ARGN})
-  if(NOT V_NAME OR V_UNPARSED_ARGUMENTS)
-    message(FATAL_ERROR "b70_variant(${TABLE}): NAME is required (unparsed: ${V_UNPARSED_ARGUMENTS})")
+  cmake_parse_arguments(V "" "SET;NAME;SOURCE;BUILD_IF" "ROLE;DEFINES;OPTIONS;DEPENDS" ${ARGN})
+  if(NOT V_NAME OR NOT V_SET OR V_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR "b70_variant(${TABLE}): SET and NAME are required (unparsed: ${V_UNPARSED_ARGUMENTS})")
   endif()
   set(build TRUE)
   if(V_BUILD_IF AND NOT ${V_BUILD_IF})
@@ -34,41 +36,68 @@ function(b70_variant TABLE)
     message(FATAL_ERROR "b70_variant(${TABLE}): ${V_NAME}'s role ${role} has more than four numbers")
   endif()
   string(REPLACE ";" ", " key "${V_ROLE}")
-  get_property(names GLOBAL PROPERTY B70_VARIANT_NAMES_${TABLE})
+  get_property(names GLOBAL PROPERTY B70_VARIANT_NAMES_${V_SET})
   get_property(keys GLOBAL PROPERTY B70_VARIANT_KEYS_${TABLE})
   if(V_NAME IN_LIST names)
-    message(FATAL_ERROR "b70_variant(${TABLE}): ${V_NAME} is in the table twice")
+    message(FATAL_ERROR "b70_variant(${TABLE}): ${V_NAME} is in the set ${V_SET} twice")
   endif()
   if(role AND "${role}(${key})" IN_LIST keys)
     message(FATAL_ERROR "b70_variant(${TABLE}): ${role}(${key}) names two variants (the second ${V_NAME})")
   endif()
-  set_property(GLOBAL APPEND PROPERTY B70_VARIANT_NAMES_${TABLE} ${V_NAME})
-  set_property(GLOBAL PROPERTY B70_VARIANT_TABLE_OF_${V_NAME} ${TABLE})
+  set_property(GLOBAL APPEND PROPERTY B70_VARIANT_NAMES_${V_SET} ${V_NAME})
+  set_property(GLOBAL PROPERTY B70_VARIANT_TABLE_OF_${V_NAME} ${TABLE} ${V_SET})
   if(build)
-    set_property(GLOBAL APPEND PROPERTY B70_VARIANT_BUILDS_${TABLE} ${V_NAME})
+    set_property(GLOBAL APPEND PROPERTY B70_VARIANT_BUILDS_${V_SET} ${V_NAME})
   endif()
+  set(row "    {\"${role}\", {${key}}, \"${V_NAME}\"},\n")
   if(role)
     set_property(GLOBAL APPEND PROPERTY B70_VARIANT_KEYS_${TABLE} "${role}(${key})")
+    set_property(GLOBAL APPEND_STRING PROPERTY B70_VARIANT_ROWS_${TABLE} "${row}")
   endif()
-  set_property(GLOBAL APPEND_STRING PROPERTY B70_VARIANT_ROWS_${TABLE} "    {\"${role}\", {${key}}, \"${V_NAME}\"},\n")
+  set_property(GLOBAL APPEND_STRING PROPERTY B70_VARIANT_SET_ROWS_${V_SET} "${row}")
 endfunction()
 
-# b70_write_variant_table(<table> <namespace> <array> <list variable>): the header, and the table's names in the list
-# variable (CACHE INTERNAL: the tests' target dependencies). The header is rewritten only when a row changes.
-function(b70_write_variant_table TABLE NAMESPACE ARRAY LIST)
+# b70_write_variant_table(<folder>): the header of the rows bound by a role, nothing for a folder without one. The header
+# is rewritten only when a row changes.
+function(b70_write_variant_table TABLE)
   get_property(rows GLOBAL PROPERTY B70_VARIANT_ROWS_${TABLE})
-  get_property(names GLOBAL PROPERTY B70_VARIANT_BUILDS_${TABLE})
-  file(GENERATE OUTPUT "${B70_GENERATED_DIR}/kernels/${TABLE}_variants.h" CONTENT
-"// Generated by CMake from the b70_variant rows of table ${TABLE} (src/kernels/CMakeLists.txt). Edit the rows.
+  if(NOT rows)
+    return()
+  endif()
+  file(GENERATE OUTPUT "${B70_GENERATED_DIR}/kernels/${TABLE}/variants.h" CONTENT
+"// Generated by CMake from the b70_variant rows of src/kernels/${TABLE}/CMakeLists.txt. Edit the rows.
 #pragma once
 #include \"kernels/variant_table.h\"
 
-namespace ${NAMESPACE} {
+namespace kernels::${TABLE} {
 
-inline constexpr kernels::Variant ${ARRAY}[] = {
+inline constexpr Variant kVariants[] = {
 ${rows}};
 
-}  // namespace ${NAMESPACE}
+inline std::string name(std::string_view role, std::array<unsigned, 4> key = {}) {
+  return std::string(variant(kVariants, role, key));
+}
+
+}  // namespace kernels::${TABLE}
 ")
-  set(${LIST} ${names} CACHE INTERNAL "the ${TABLE} kernel table's variants")
+endfunction()
+
+# b70_write_variant_set(<set> <array> <list variable>): the header of a set's rows, and the built names in the list
+# variable (CACHE INTERNAL: the tests' target dependencies).
+function(b70_write_variant_set SET ARRAY LIST)
+  get_property(rows GLOBAL PROPERTY B70_VARIANT_SET_ROWS_${SET})
+  get_property(names GLOBAL PROPERTY B70_VARIANT_BUILDS_${SET})
+  file(GENERATE OUTPUT "${B70_GENERATED_DIR}/kernels/sets/${SET}.h" CONTENT
+"// Generated by CMake from the b70_variant rows of set ${SET} (src/kernels/<folder>/CMakeLists.txt). Edit the rows.
+#pragma once
+#include \"kernels/variant_table.h\"
+
+namespace kernels::sets {
+
+inline constexpr Variant ${ARRAY}[] = {
+${rows}};
+
+}  // namespace kernels::sets
+")
+  set(${LIST} ${names} CACHE INTERNAL "the ${SET} set's variants")
 endfunction()

@@ -1,7 +1,7 @@
-// the binaries a Qwen3.8-Flash-Next decode list binds (kernels::qwen4exp::decode_variants - the
-// names runtime/qwen4exp/qwen4exp_capture.cc forms) for every head form, attention form, PLE scale form and card count, against the ones src/kernels/CMakeLists.txt's block
+// the binaries a Qwen3.8-Flash-Next decode list binds (kernels::decode_variants - the
+// names model/qwen4/record.cc forms) for every head form, attention form, PLE scale form and card count, against the ones src/kernels/CMakeLists.txt's block
 // builds (passed as arguments: tests/CMakeLists.txt's B70_Q4EXP_DECODE_KERNELS, `kernel_<name>`; the reused
-// binaries other blocks build - Qwen3.8's gdn_step_M1 / argmax, Kolibri's shared shapes - are in the list
+// binaries other blocks build - Qwen3.8's delta_step_M1 / argmax - are in the list
 // too). Host only: a name the capture would ask for that no CMake line builds fails here on the host, not at capture
 // on the GPU machine; and nothing in the list is dead.
 // The shape sets (after `--set <name>`: src/kernels/CMakeLists.txt's B70_Q4_SET_<name>, `kernel_<name>` or
@@ -26,11 +26,20 @@
 
 #include "check.h"
 #include "common/json.h"
-#include "kernels/qwen4exp_kernels.h"
-#include "model/qwen4exp.h"
+#include "embeds/test_data.h"
+#include "kernels/attention/kernels.h"
+#include "kernels/delta/kernels.h"
+#include "kernels/embedding/kernels.h"
+#include "kernels/experts/kernels.h"
+#include "kernels/head/kernels.h"
+#include "kernels/linear/kernels.h"
+#include "kernels/lists.h"
+#include "kernels/residual/kernels.h"
+#include "kernels/shapes.h"
+#include "kernels/sparse_attention/kernels.h"
+#include "model/qwen4/qwen4exp.h"
 
 namespace {
-namespace kq = kernels::qwen4exp;
 
 // d loaded with its vision tower: the set's kMropeSets form
 model::Qwen4ExpDesc with_tower(model::Qwen4ExpDesc d) {
@@ -38,7 +47,7 @@ model::Qwen4ExpDesc with_tower(model::Qwen4ExpDesc d) {
   return d;
 }
 
-// Where n carries the M-RoPE tag (kq::mr_tag), or npos: "_MR" not followed by a digit (a row count).
+// Where n carries the M-RoPE tag (kernels::mr_tag), or npos: "_MR" not followed by a digit (a row count).
 size_t mr_at(const std::string& n) {
   for (size_t at = n.find("_MR"); at != std::string::npos; at = n.find("_MR", at + 1))
     if (at + 3 == n.size() || !std::isdigit(static_cast<unsigned char>(n[at + 3]))) return at;
@@ -86,49 +95,48 @@ std::set<std::string> set_bound(const model::Qwen4ExpDesc& d) {
   return b;
 }
 std::set<std::string> set_bound_kv(const model::Qwen4ExpDesc& d) {
-  const kq::Q4Shapes& sh = kq::shapes(d);
+  const kernels::ShapeSet& sh = kernels::shapes(d);
   std::set<std::string> b;
   const auto add = [&](const std::vector<std::string>& v) { b.insert(v.begin(), v.end()); };
   for (bool int8 : {false, true})
     for (bool ple_bf16 : {false, true}) {
-      add(kq::decode_variants(d, int8, ple_bf16));
-      for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) add(kq::verify_variants(d, M, int8, ple_bf16));
-      add(kq::wide_variants(d, int8, ple_bf16));
+      add(kernels::decode_variants(d, int8, ple_bf16));
+      for (unsigned M = 1; M <= kernels::kMtpVerifyRows; ++M) add(kernels::verify_variants(d, M, int8, ple_bf16));
+      add(kernels::wide_variants(d, int8, ple_bf16));
       if (!d.dense())   // a MoE set's 8-row lists (a DFlash drafter's verify, with the head's KV pass for its check)
-        for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) add(kq::wide_variants(d, int8, ple_bf16, M));
-      add(kq::kv8_variants(kq::draft_variants(int8, sh), d.kv8));
-      for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u, kq::kPfCMax}) {
-        add(kq::kv8_variants(kq::prefill_variants(d, ple_bf16, C), d.kv8));
-        add(kq::kv8_variants(kq::mtp_prefill_variants(C, sh), d.kv8));
-        if (d.has_ple()) b.insert(kq::pf_ple_gather_variant(true, C, true, sh));   // --n-gram-location ssd
+        for (unsigned M = kernels::kMtpVerifyRows + 1; M <= kernels::kDfRows; ++M) add(kernels::wide_variants(d, int8, ple_bf16, M));
+      add(kernels::kv8_variants(kernels::draft_variants(int8, sh), d.kv8));
+      for (unsigned C : {kernels::kPfC, kernels::kPfCWide, 8192u, kernels::kPfCMax}) {
+        add(kernels::kv8_variants(kernels::prefill_variants(d, ple_bf16, C), d.kv8));
+        add(kernels::kv8_variants(kernels::mtp_prefill_variants(C, sh), d.kv8));
+        if (d.has_ple()) b.insert(kernels::embedding::pf_ple_gather_variant(true, C, true, sh));   // --n-gram-location ssd
       }
     }
-  add(kq::pf_int8_variants(d, sh));
-  if (!d.dense())   // the lists over several requests' verifies (Qwen4ExpEngine::verify_rows): 16 rows, and 8 for two
-    for (unsigned M : {kq::kDfRows, kq::kWideRows})   // requests at 4 rows beside the drafter
-      for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
+  add(kernels::pf_int8_variants(d, sh));
+  if (!d.dense())   // the lists over several requests' verifies (the copy on one card): 16 rows, and 8 for two
+    for (unsigned M : {kernels::kDfRows, kernels::kWideRows})   // requests at 4 rows beside the drafter
+      for (bool table : {false, true}) b.insert(kernels::experts::rows_moe_variant(M, table, sh));
   if (!d.dense())   // the GDN step over their runs: 4 rows each, or beside the drafter one or two at 8
-    for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})
-      for (unsigned n : {2u, 3u}) b.insert(kq::gdn_defer_runs_variant(M, n, sh));
-  if (kq::is_set(sh, kq::kQwen4Moe)) {   // q4m's one-card 32-row list over five to eight requests beside the drafter
-    const unsigned M = kq::kTpRows;
-    const kernels::LinearKind k = kernels::LinearKind::SmallM;
-    for (bool table : {false, true}) b.insert(kq::rows_moe_variant(M, table, sh));
-    b.insert(kq::gdn_defer_runs_variant(kq::kMtpVerifyRows, M / kq::kMtpVerifyRows, sh));
-    add({kq::embed_variant(M, sh), kq::route_variant(M, sh), kq::gated_head_q4_variant(M, sh), kq::argmax1_variant(M),
-         kq::qkvz_m_variant(M, k, sh), kq::out_m_variant(M, k, sh), kq::qkvg_m_variant(M, true, k, sh),
-         kq::lm_head_m_variant(M, true, k, sh)});
-    for (kq::HcSrc src : {kq::HcSrc::Embed, kq::HcSrc::Slices, kq::HcSrc::Y, kq::HcSrc::None})
-      b.insert(kq::hc_combine_norm_variant(M, src, kq::kHcSlicesInt4, true, sh));
-    b.insert(kq::hc_combine_norm_variant(M, kq::HcSrc::Y, 0, false, sh));   // the PLE prologue's
+    for (unsigned M : {kernels::kMtpVerifyRows, kernels::kDfRows})
+      for (unsigned n : {2u, 3u}) b.insert(kernels::delta::gdn_defer_runs_variant(M, n, sh));
+  if (kernels::is_set(sh, kernels::kQwen4Moe)) {   // q4m's one-card 32-row list over five to eight requests beside the drafter
+    const unsigned M = kernels::kTpRows;
+    for (bool table : {false, true}) b.insert(kernels::experts::rows_moe_variant(M, table, sh));
+    b.insert(kernels::delta::gdn_defer_runs_variant(kernels::kMtpVerifyRows, M / kernels::kMtpVerifyRows, sh));
+    add({kernels::embedding::embed_variant(M, sh), kernels::experts::route_variant(M, sh), kernels::residual::gated_head_shape_variant(M, sh), kernels::head::argmax1_variant(M),
+         kernels::linear::qkvz_m_variant(M, sh), kernels::linear::out_m_variant(M, sh), kernels::linear::qkvg_m_variant(M, true, sh),
+         kernels::linear::lm_head_m_variant(M, true, sh)});
+    for (kernels::residual::HcSrc src : {kernels::residual::HcSrc::Embed, kernels::residual::HcSrc::Slices, kernels::residual::HcSrc::Y, kernels::residual::HcSrc::None})
+      b.insert(kernels::residual::hc_combine_norm_variant(M, src, kernels::residual::kHcSlicesInt4, true, sh));
+    b.insert(kernels::residual::hc_combine_norm_variant(M, kernels::residual::HcSrc::Y, 0, false, sh));   // the PLE prologue's
     for (bool inject : {true, false}) {
-      b.insert(kq::hc_up_mix_variant(M, inject, true, sh));
-      b.insert(kq::hc_down_i8_variant(M, inject, kq::up_mix_act(M, inject, sh), sh, kq::hc_down_i8_mr(M)));
+      b.insert(kernels::residual::hc_up_mix_variant(M, inject, true, sh));
+      b.insert(kernels::residual::hc_down_i8_variant(M, inject, kernels::residual::up_mix_act(M, inject, sh), sh, kernels::residual::hc_down_i8_mr(M)));
     }
   }
-  if (!d.dense())   // one draft step over several requests (Qwen4ExpEngine::draft_rows): the head layer at a row each
+  if (!d.dense())   // one draft step over several requests (the copy on one card): the head layer at a row each
     for (bool int8 : {false, true})
-      for (unsigned M = 2; M <= kq::kMtpVerifyRows; ++M) add(kq::draft_rows_variants(M, int8, kernels::gemv_kind(M), sh));
+      for (unsigned M = 2; M <= kernels::kMtpVerifyRows; ++M) add(kernels::draft_rows_variants(M, int8, sh));
   return b;
 }
 
@@ -139,7 +147,7 @@ constexpr char kQ4mConfig[] = {
 #embed "../../tools/testdata/q4m.config.json" suffix(, 0)
 };
 
-model::Qwen4ExpDesc set_desc(const kq::Q4Shapes& sh, const model::Q4Forms& forms = {}) {
+model::Qwen4ExpDesc set_desc(const kernels::ShapeSet& sh, const model::Q4Forms& forms = {}) {
   const std::string name = sh.name;
   CHECK(name == "q4d" || name == "q4m");
   return model::qwen4exp_desc(common::json::parse(name == "q4d" ? kQ4dConfig : kQ4mConfig), forms);
@@ -160,64 +168,64 @@ std::set<std::string> tp_bound(const model::Qwen4ExpDesc& d) {
   return b;
 }
 std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {
-  const kq::Q4Shapes& sh = kq::shapes(d);
+  const kernels::ShapeSet& sh = kernels::shapes(d);
   std::set<std::string> b;
   const auto add = [&](const std::vector<std::string>& v) { b.insert(v.begin(), v.end()); };
   for (unsigned rank : {0u, 1u})
     for (bool table : {false, true}) {
-      add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, 1, false), d.kv8));
-      for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
-        add(kq::kv8_variants(kq::tp_decode_variants(d, rank, table, M, true), d.kv8));
+      add(kernels::kv8_variants(kernels::tp_decode_variants(d, rank, table, 1, false), d.kv8));
+      for (unsigned M = 1; M <= kernels::kMtpVerifyRows; ++M)
+        add(kernels::kv8_variants(kernels::tp_decode_variants(d, rank, table, M, true), d.kv8));
     }
   const bool x8 = d.forms.int8();
   if (x8)   // the head's MoE on its card (draft_variants, draft_rows_variants), the main model's form
-    for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M) b.insert(kq::x8_variant(kq::moe_variant(M, true, false, false, false, sh)));
+    for (unsigned M = 1; M <= kernels::kMtpVerifyRows; ++M) b.insert(kernels::experts::x8_variant(kernels::experts::moe_table_variant(M, true, false, false, false, sh)));
   else
-    for (unsigned M = 1; M <= kq::kMtpVerifyRows; ++M)
-      b.insert(kq::tp_moe_mail_variant(true, M, M > 1 || kq::moe_union_one_row(sh), true, sh));
+    for (unsigned M = 1; M <= kernels::kMtpVerifyRows; ++M)
+      b.insert(kernels::experts::tp_moe_mail_variant(true, M, M > 1 || kernels::experts::moe_union_one_row(sh), true, sh));
   if (!d.dense()) {   // the 16-row list a card (B70_VERIFY_M8), q4m's 8-row ones, the CPU route's MoE beside
-    std::vector<unsigned> rows{kq::kWideRows};
-    if (kq::is_set(sh, kq::kQwen4Moe))
-      for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) rows.push_back(M);
+    std::vector<unsigned> rows{kernels::kWideRows};
+    if (kernels::is_set(sh, kernels::kQwen4Moe))
+      for (unsigned M = kernels::kMtpVerifyRows + 1; M <= kernels::kDfRows; ++M) rows.push_back(M);
     for (unsigned rank : {0u, 1u})
       for (unsigned M : rows) {
         for (bool table : {false, true})
-          add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh), d.kv8));
-        if (!x8) b.insert(kq::tp_wide_moe_variant(M, true, true, sh));
-        b.insert(kq::hc_combine_norm_variant(M, kq::HcSrc::Slices, 1, true, sh));   // the replicated rows' fold
+          add(kernels::kv8_variants(kernels::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh), d.kv8));
+        if (!x8) b.insert(kernels::experts::tp_wide_moe_variant(M, true, true, sh));
+        b.insert(kernels::residual::hc_combine_norm_variant(M, kernels::residual::HcSrc::Slices, 1, true, sh));   // the replicated rows' fold
       }
-    for (unsigned M : {kq::kMtpVerifyRows, kq::kDfRows})   // the drafter's list over several requests' runs
-      for (unsigned n : {2u, 3u}) b.insert(kq::tp_gdn_defer_runs_variant(M, n, sh));
+    for (unsigned M : {kernels::kMtpVerifyRows, kernels::kDfRows})   // the drafter's list over several requests' runs
+      for (unsigned n : {2u, 3u}) b.insert(kernels::delta::tp_gdn_defer_runs_variant(M, n, sh));
     // the 32-row list over five to eight requests and the 64-row one over nine to sixteen (q4m's, Flash-Next's)
-    if (kq::is_set(sh, kq::kQwen4Moe) || kq::is_set(sh, kq::kFlashNext))
-      for (unsigned M : {kq::kTpRows, kq::kTpRows64}) {
+    if (kernels::is_set(sh, kernels::kQwen4Moe) || kernels::is_set(sh, kernels::kFlashNext))
+      for (unsigned M : {kernels::kTpRows, kernels::kTpRows64}) {
         for (unsigned rank : {0u, 1u})
           for (bool table : {false, true})
-            add(kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh), d.kv8));
-        add(kq::tp_rows_variants(sh, M));
+            add(kernels::kv8_variants(kernels::tp_wide_variants(model::q4_tp_card(d, rank), rank, table, M, sh), d.kv8));
+        add(kernels::tp_rows_variants(sh, M));
       }
   }
   for (bool ple_bf16 : {false, true})
-    for (unsigned C : {kq::kPfC, kq::kPfCWide, 8192u, kq::kPfCMax}) add(kq::kv8_variants(kq::tp_prefill_variants(d, ple_bf16, C), d.kv8));
-  add(kq::pf_int8_variants(model::q4_tp_card(d, 0), sh));
+    for (unsigned C : {kernels::kPfC, kernels::kPfCWide, 8192u, kernels::kPfCMax}) add(kernels::kv8_variants(kernels::tp_prefill_variants(d, ple_bf16, C), d.kv8));
+  add(kernels::pf_int8_variants(model::q4_tp_card(d, 0), sh));
   return b;
 }
 
-int check_tp_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const std::set<std::string>& missing,
+int check_tp_set(const kernels::ShapeSet& sh, const std::set<std::string>& listed, const std::set<std::string>& missing,
                  const std::set<std::string>& set_listed, const std::set<std::string>& gemm_sm) {
   const model::Qwen4ExpDesc d = set_desc(sh);
   const std::set<std::string> off = tp_bound(d), on = tp_bound(with_tower(d));
-  int bad = check_twins(std::string(sh.name) + " tp", off, on, kq::shapes(with_tower(d)).mrope);
+  int bad = check_twins(std::string(sh.name) + " tp", off, on, kernels::shapes(with_tower(d)).mrope);
   std::set<std::string> bound = off;
   bound.insert(on.begin(), on.end());
-  if (&sh == &kq::kQwen4Moe) {   // and the W8A16 export's (tp only)
+  if (&sh == &kernels::kQwen4Moe) {   // and the W8A16 export's (tp only)
     model::Q4Forms f8;
     f8.bits = 8;
     const model::Qwen4ExpDesc d8 = set_desc(sh, f8);
     CHECK(d8.linear(model::Q4LinearId::GdnQkvz).shape.layout == 4);
     for (const std::string& v : tp_bound(d8)) {
       bound.insert(v);
-      CHECK_EQ(kq::x8_variant(v), v);   // the capture's check passes the lists' _X8 names through x8_variant again
+      CHECK_EQ(kernels::experts::x8_variant(v), v);   // the capture's check passes the lists' _X8 names through x8_variant again
     }
   }
   for (const std::string& v : bound)
@@ -240,12 +248,12 @@ int check_tp_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, co
   return bad;
 }
 
-int check_set(const kq::Q4Shapes& sh, const std::set<std::string>& listed, const std::set<std::string>& missing,
+int check_set(const kernels::ShapeSet& sh, const std::set<std::string>& listed, const std::set<std::string>& missing,
               const std::set<std::string>& gemm_sm) {
   const model::Qwen4ExpDesc d = set_desc(sh);
-  CHECK(kq::shapes_of(d) == &sh && d.dense() == (sh.dense != 0) && d.has_ple() == (sh.ple_heads != 0));
+  CHECK(kernels::shapes_of(d) == &sh && d.dense() == (sh.dense != 0) && d.has_ple() == (sh.ple_heads != 0));
   const std::set<std::string> off = set_bound(d), on = set_bound(with_tower(d));
-  int bad = check_twins(sh.name, off, on, kq::shapes(with_tower(d)).mrope);
+  int bad = check_twins(sh.name, off, on, kernels::shapes(with_tower(d)).mrope);
   std::set<std::string> bound = off;
   bound.insert(on.begin(), on.end());
   for (const std::string& v : bound)
@@ -276,11 +284,11 @@ std::set<std::string> flash_next_mr_bound() {
       if (v.find("_MR") != std::string::npos) b.insert(v);
   for (bool kv8 : {false, true})   // a card's 8-row lists (the DFlash drafter's verifies)
     for (unsigned rank : {0u, 1u})
-      for (unsigned M = kq::kMtpVerifyRows + 1; M <= kq::kDfRows; ++M) {
+      for (unsigned M = kernels::kMtpVerifyRows + 1; M <= kernels::kDfRows; ++M) {
         model::Qwen4ExpDesc d = f;
         d.kv8 = kv8;
         for (const std::string& n :
-             kq::kv8_variants(kq::tp_wide_variants(model::q4_tp_card(d, rank), rank, false, M, kq::kFlashNextMr), kv8))
+             kernels::kv8_variants(kernels::tp_wide_variants(model::q4_tp_card(d, rank), rank, false, M, kernels::kFlashNextMr), kv8))
           if (n.find("_MR") != std::string::npos) b.insert(n);
       }
   for (bool kv8 : {false, true})
@@ -288,8 +296,8 @@ std::set<std::string> flash_next_mr_bound() {
       model::Qwen4ExpDesc d = f;
       d.kv8 = kv8;
       for (const std::vector<std::string>& v :
-           {kq::prefill_variants(d, ple_bf16, kq::kPfCMax), kq::tp_prefill_variants(d, ple_bf16, kq::kPfCMax)})
-        for (const std::string& n : kq::kv8_variants(v, kv8))
+           {kernels::prefill_variants(d, ple_bf16, kernels::kPfCMax), kernels::tp_prefill_variants(d, ple_bf16, kernels::kPfCMax)})
+        for (const std::string& n : kernels::kv8_variants(v, kv8))
           if (n.find("_MR") != std::string::npos) b.insert(n);
     }
   return b;
@@ -297,9 +305,9 @@ std::set<std::string> flash_next_mr_bound() {
 
 int check_flash_next_mr(const std::set<std::string>& mr_built) {
   const std::set<std::string> bound = flash_next_mr_bound();
-  // the names q4m's set binds too: its indexer is Flash-Next's (4 x 128), so a q4_qsa _MR name is one binary for both
+  // the names q4m's set binds too: its indexer is Flash-Next's (4 x 128), so a sparse_attention_select _MR name is one binary for both
   std::set<std::string> q4m_bound;
-  for (const std::string& v : set_bound(with_tower(set_desc(kq::kQwen4Moe))))
+  for (const std::string& v : set_bound(with_tower(set_desc(kernels::kQwen4Moe))))
     if (v.find("_MR") != std::string::npos) q4m_bound.insert(v);
   int bad = 0;
   for (const std::string& v : bound)
@@ -352,19 +360,23 @@ int main(int argc, char** argv) {
   CHECK(!built.empty());
   // The descriptor's shapes and PROVISIONAL split-K cells are the names' (qkvz S1, q||gate||k||v S2, out / o S8).
   const model::Qwen4ExpDesc& d = model::qwen4exp();
-  CHECK(d.hidden == kq::kHidden && d.hc_n() == kq::kHcN && d.hc_low == kq::kHcLow && d.hc_down_rows() == kq::kHcDownN);
-  CHECK(d.q_heads == kq::kQHeads && d.kv_heads == kq::kKvHeads && d.head_dim == kq::kHd && d.qkvg_n() == kq::kQkvgN);
-  CHECK(d.idx_n() == kq::kIdxN && d.idx_compress == kq::kBlock && d.block_topk() == kq::kTopBlocks);
-  CHECK(d.max_visible() + 1 == kq::kListMax && kq::kListRow >= kq::kListMax + 1 && kq::kListRow * 4 % 64 == 0);
-  CHECK(d.experts == kq::kExperts && d.top_k == kq::kTopK && d.moe_inter == kq::kInter && d.router_n() == kq::kRouterN);
-  CHECK(d.ple_heads == kq::kPleHeads && d.ple_dim == kq::kPleDim && d.ple_kv_n() == kq::kPleKvN && d.ple_eos == kq::kPleEos);
-  CHECK(d.vocab == kq::kVocab && d.vocab_used == kq::kVocabUsed && d.qkvz_n() == kq::kQkvzN);
+  CHECK(d.hidden == kernels::kFlashNext.hidden && d.hc_n() == kernels::kFlashNext.hc_n() && d.hc_low == kernels::kFlashNext.hc_low && d.hc_down_rows() == 336);
+  CHECK(d.q_heads == kernels::kFlashNext.q_heads && d.kv_heads == kernels::kFlashNext.kv_heads && d.head_dim ==
+      kernels::kFlashNext.head_dim && d.qkvg_n() == kernels::kFlashNext.qkvg_n());
+  CHECK(d.idx_n() == kernels::kFlashNext.idx_n() && d.idx_compress == kernels::sparse_attention::kBlock &&
+      d.block_topk() == kernels::sparse_attention::kTopBlocks);
+  CHECK(d.max_visible() + 1 == kernels::sparse_attention::kListMax && kernels::sparse_attention::kListRow >=
+      kernels::sparse_attention::kListMax + 1 && kernels::sparse_attention::kListRow * 4 % 64 == 0);
+  CHECK(d.experts == kernels::kFlashNext.experts && d.top_k == kernels::kFlashNext.top_k && d.moe_inter == kernels::kFlashNext.inter && d.router_n() == 528);
+  CHECK(d.ple_heads == kernels::kFlashNext.ple_heads && d.ple_dim == kernels::kFlashNext.ple_dim && d.ple_kv_n() ==
+      kernels::kFlashNext.ple_kv_n() && d.ple_eos == kernels::embedding::kPleEos);
+  CHECK(d.vocab == kernels::kFlashNext.vocab && d.vocab_used == kernels::kVocabUsed && d.qkvz_n() == kernels::kFlashNext.qkvz_n());
   CHECK(d.linear(model::Q4LinearId::GdnQkvz).shape.S == 1 && d.qkvg_s == 2 && d.gdn_out_s == 8 && d.o_s == 8);
   std::set<std::string> bound, bound_mr;
   for (bool int8 : {false, true})
     for (bool ple_bf16 : {false, true}) {
-      for (const std::string& v : kq::decode_variants(d, int8, ple_bf16)) bound.insert(v);
-      for (const std::string& v : kq::decode_variants(with_tower(d), int8, ple_bf16)) bound_mr.insert(v);
+      for (const std::string& v : kernels::decode_variants(d, int8, ple_bf16)) bound.insert(v);
+      for (const std::string& v : kernels::decode_variants(with_tower(d), int8, ple_bf16)) bound_mr.insert(v);
     }
   for (const std::string& v : bound)
     if (!built.count(v)) {
@@ -379,86 +391,87 @@ int main(int argc, char** argv) {
   // The shape sets' binaries.
   int bad = check_twins("the Qwen3.8-Flash-Next decode list", bound, bound_mr, true);
   for (const auto& [name, names] : listed) {
-    const kq::Q4Shapes* sh = nullptr;
-    for (const kq::Q4Shapes* s : kq::kShapeSets)
-      if (s != &kq::kFlashNext && name == s->name) sh = s;
+    const kernels::ShapeSet* sh = nullptr;
+    for (const kernels::ShapeSet* s : kernels::kShapeSets)
+      if (s != &kernels::kFlashNext && name == s->name) sh = s;
     CHECK(sh != nullptr);
     bad += check_set(*sh, names, missing[name], gemm_sm);
   }
   for (const auto& [name, names] : tp_listed) {
-    const kq::Q4Shapes* sh = nullptr;
-    for (const kq::Q4Shapes* s : kq::kShapeSets)
-      if (s != &kq::kFlashNext && name == s->name) sh = s;
+    const kernels::ShapeSet* sh = nullptr;
+    for (const kernels::ShapeSet* s : kernels::kShapeSets)
+      if (s != &kernels::kFlashNext && name == s->name) sh = s;
     CHECK(sh != nullptr);
     bad += check_tp_set(*sh, names, tp_missing[name], listed[name], gemm_sm);
   }
   CHECK(!mr_built.empty());
   bad += check_flash_next_mr(mr_built);
   if (bad) return 1;
-  CHECK(kq::shapes_of(d) == &kq::kFlashNext && kq::qsa_variant(1) == "q4_qsa_M1_T512_W1024_I4H");
+  CHECK(kernels::shapes_of(d) == &kernels::kFlashNext && kernels::sparse_attention::qsa_variant(1) == "sparse_attention_select_M1_T512_W1024_I4H");
   // The shape sets' indexer names: the heads, and the dim off 128.
-  CHECK(kq::qsa_variant(1, false, kq::kQwen4Dense) == "q4_qsa_M1_T512_W1024_H16D256_I4H" &&
-        kq::qsa_variant(1, false, kq::kQwen4Moe) == "q4_qsa_M1_T512_W1024_I4H");
+  CHECK(kernels::sparse_attention::qsa_variant(1, false, kernels::kQwen4Dense) == "sparse_attention_select_M1_T512_W1024_H16D256_I4H" &&
+        kernels::sparse_attention::qsa_variant(1, false, kernels::kQwen4Moe) == "sparse_attention_select_M1_T512_W1024_I4H");
   // The GDN gated head by the set's output gate: Flash-Next's sigmoid builds (_SIG), a silu set Qwen3.8's.
   {
-    kq::Q4Shapes silu = kq::kFlashNext;
+    kernels::ShapeSet silu = kernels::kFlashNext;
     silu.gate_silu = true;
-    CHECK(kq::gated_head_q4_variant(1) == "prep_gated_head_M1_SIG" && kq::gated_head_q4_variant(1, silu) == "prep_gated_head_M1");
-    CHECK(kq::pf_gated_head_q4_variant() == "pf_gated_head_SIG_OB" && kq::pf_gated_head_q4_variant(silu) == "pf_gated_head_OB");
-    CHECK(kq::tp_gated_head_q4_variant(2) == "prep_gated_head_M2_GK8V24_SIG" &&
-          kq::tp_gated_head_q4_variant(2, true) == "prep_gated_head_M2_GK8V24");
+    CHECK(kernels::residual::gated_head_shape_variant(1) == "residual_step_gated_head_M1_SIG" &&
+        kernels::residual::gated_head_shape_variant(1, silu) == "residual_step_gated_head_M1");
+    CHECK(kernels::delta::pf_gated_head_shape_variant() == "delta_prompt_head_SIG_OB" && kernels::delta::pf_gated_head_shape_variant(silu) == "delta_prompt_head_OB");
+    CHECK(kernels::residual::tp_gated_head_shape_variant(2) == "residual_step_gated_head_M2_GK8V24_SIG" &&
+          kernels::residual::tp_gated_head_shape_variant(2, true) == "residual_step_gated_head_M2_GK8V24");
     silu.gdn_v_heads = 32;
-    CHECK(kq::gated_head_q4_variant(3, silu) == "prep_gated_head_M3_GK16V32");
-    CHECK(bound.count("prep_gated_head_M1_SIG") && !bound.count("prep_gated_head_M1"));   // Flash-Next's list unchanged
+    CHECK(kernels::residual::gated_head_shape_variant(3, silu) == "residual_step_gated_head_M3_GK16V32");
+    CHECK(bound.count("residual_step_gated_head_M1_SIG") && !bound.count("residual_step_gated_head_M1"));   // Flash-Next's list unchanged
   }
   // The names carry their shapes (a host / device disagreement names a binary that does not exist).
-  CHECK(kq::hc_combine_norm_variant(1, kq::HcSrc::Slices, 4, true) == "q4_hc_combine_norm_M1_S4");
-  CHECK(kq::hc_combine_norm_variant(1, kq::HcSrc::Y, 0, false) == "q4_hc_combine_norm_M1_Y_NN");
-  CHECK(kq::qsa_attn_variant(1) == "q4_qsa_attn_M1_T32");
-  CHECK(kq::route_variant(1) == "q4_route_M1_E512_T10_N528_L256");
-  CHECK(kq::hc_down_variant(true) == "q4_hc_down_i8_M1_N336_KS32_A");   // the gated residual's: it writes the activations
-  CHECK(kq::hc_up_mix_variant(1, true, true, kq::kFlashNext, true) == "q4_hc_up_mix_M1_I_Q8_B_A");
-  CHECK(kq::hc_down_variant(false) == "q4_hc_down_i8_M1_N320_KS32");
-  CHECK(kq::hc_up_mix_variant(1, true) == "q4_hc_up_mix_M1_I_Q8_B");
-  CHECK(kq::hc_up_mix_variant(1, true, false) == "q4_hc_up_mix_M1_I_B");   // the kernels test's bf16 comparison
-  CHECK(kq::attn_prep_q4_variant(1, 1) == "attn_prep_M1_Q24KV2_S1");
+  CHECK(kernels::residual::hc_combine_norm_variant(1, kernels::residual::HcSrc::Slices, 4, true) == "residual_hyper_combine_norm_M1_S4");
+  CHECK(kernels::residual::hc_combine_norm_variant(1, kernels::residual::HcSrc::Y, 0, false) == "residual_hyper_combine_norm_M1_Y_NN");
+  CHECK(kernels::sparse_attention::qsa_attn_variant(1) == "sparse_attention_step_M1_T32");
+  CHECK(kernels::experts::route_variant(1) == "experts_step_table_route_M1_E512_T10_N528_L256");
+  CHECK(kernels::residual::hc_down_variant(true) == "residual_hyper_down_i8_M1_N336_KS32_A");   // the gated residual's: it writes the activations
+  CHECK(kernels::residual::hc_up_mix_variant(1, true, true, kernels::kFlashNext, true) == "residual_hyper_up_mix_M1_I_Q8_B_A");
+  CHECK(kernels::residual::hc_down_variant(false) == "residual_hyper_down_i8_M1_N320_KS32");
+  CHECK(kernels::residual::hc_up_mix_variant(1, true) == "residual_hyper_up_mix_M1_I_Q8_B");
+  CHECK(kernels::residual::hc_up_mix_variant(1, true, false) == "residual_hyper_up_mix_M1_I_B");   // the kernels test's bf16 comparison
+  CHECK(kernels::attention::attn_prep_shape_variant(1, 1) == "attention_step_prep_M1_Q24KV2_S1");
   // Flash-Next's M-RoPE twins (loaded with the vision tower): the target's preps carry _MR, the MTP head's stay plain
   // (index positions); without the tower every one is plain
   {
-    const kq::Q4Shapes& f = kq::kFlashNextMr;
-    CHECK(kq::shapes_of(with_tower(d)) == &f && kq::is_set(f, kq::kFlashNext) && f.mrope);
-    CHECK(!kq::kFlashNext.mrope && !kq::kQwen4Moe.mrope && kq::shapes_of(with_tower(set_desc(kq::kQwen4Dense))) ==
-                                                                &kq::kQwen4Dense);
-    CHECK(kq::attn_prep_q4_variant(1, 2) == "attn_prep_M1_Q24KV2" &&
-          kq::attn_prep_q4_variant(1, 2, f) == "attn_prep_M1_Q24KV2_MR" &&
-          kq::kv8_variant(kq::attn_prep_q4_variant(3, 2, f)) == "attn_prep_M3_Q24KV2_MR_KV8");
-    CHECK(kq::qsa_variant(1, true, f) == "q4_qsa_M1_T512_W1024" &&
-          kq::qsa_variant(1, false, f) == "q4_qsa_M1_T512_W1024_MR_I4H" &&
-          kq::wide_qsa_variant() == "q4_qsa_M16_T512_W1024_PF_I4H_LD640" &&
-          kq::wide_qsa_variant(kq::kWideRows, f) == "q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640");
-    CHECK(kq::tp_attn_prep_variant(2) == "attn_prep_M2_Q12KV1" &&
-          kq::tp_attn_prep_variant(2, f) == "attn_prep_M2_Q12KV1_MR" &&
-          kq::tp_pf_attn_prep_variant(f) == "pf_attn_prep_q16_Q12KV1_MR");
-    CHECK(kq::pf_attn_prep_q4_variant() == "pf_attn_prep_q16_Q24KV2" &&
-          kq::pf_attn_prep_q4_variant(f) == "pf_attn_prep_q16_Q24KV2_MR" &&
-          kq::kv8_variant(kq::pf_attn_prep_q4_variant(f)) == "pf_attn_prep_kv8_Q24KV2_MR");
-    CHECK(kq::pf_attn_prep_q4_variant(f, true) == "pf_attn_prep_q16_Q24KV2" &&
-          kq::pf_qsa_variant(kq::kPfC, false, f, true) == "q4_qsa_M2048_T512_W256_PF_I4H");
-    CHECK(kq::pf_qsa_variant(kq::kPfCWide) == "q4_qsa_M4096_T512_W256_PF_I4H" &&
-          kq::pf_qsa_variant(kq::kPfCWide, false, f) == "q4_qsa_M4096_T512_W256_MR_PF_I4H");
+    const kernels::ShapeSet& f = kernels::kFlashNextMr;
+    CHECK(kernels::shapes_of(with_tower(d)) == &f && kernels::is_set(f, kernels::kFlashNext) && f.mrope);
+    CHECK(!kernels::kFlashNext.mrope && !kernels::kQwen4Moe.mrope && kernels::shapes_of(with_tower(set_desc(kernels::kQwen4Dense))) ==
+                                                                &kernels::kQwen4Dense);
+    CHECK(kernels::attention::attn_prep_shape_variant(1, 2) == "attention_step_prep_M1_Q24KV2" &&
+          kernels::attention::attn_prep_shape_variant(1, 2, f) == "attention_step_prep_M1_Q24KV2_MR" &&
+          kernels::kv8_variant(kernels::attention::attn_prep_shape_variant(3, 2, f)) == "attention_step_prep_M3_Q24KV2_MR_KV8");
+    CHECK(kernels::sparse_attention::qsa_variant(1, true, f) == "sparse_attention_select_M1_T512_W1024" &&
+          kernels::sparse_attention::qsa_variant(1, false, f) == "sparse_attention_select_M1_T512_W1024_MR_I4H" &&
+          kernels::sparse_attention::wide_qsa_variant() == "sparse_attention_select_M16_T512_W1024_PF_I4H_LD640" &&
+          kernels::sparse_attention::wide_qsa_variant(kernels::kWideRows, f) == "sparse_attention_select_M16_T512_W1024_MR_PF_I4H_LD640");
+    CHECK(kernels::attention::tp_attn_prep_variant(2) == "attention_step_prep_M2_Q12KV1" &&
+          kernels::attention::tp_attn_prep_variant(2, f) == "attention_step_prep_M2_Q12KV1_MR" &&
+          kernels::attention::tp_pf_attn_prep_variant(f) == "attention_prompt_prep_q16_Q12KV1_MR");
+    CHECK(kernels::attention::pf_attn_prep_shape_variant() == "attention_prompt_prep_q16_Q24KV2" &&
+          kernels::attention::pf_attn_prep_shape_variant(f) == "attention_prompt_prep_q16_Q24KV2_MR" &&
+          kernels::kv8_variant(kernels::attention::pf_attn_prep_shape_variant(f)) == "attention_prompt_prep_kv8_Q24KV2_MR");
+    CHECK(kernels::attention::pf_attn_prep_shape_variant(f, true) == "attention_prompt_prep_q16_Q24KV2" &&
+          kernels::sparse_attention::pf_qsa_variant(kernels::kPfC, false, f, true) == "sparse_attention_select_M2048_T512_W256_PF_I4H");
+    CHECK(kernels::sparse_attention::pf_qsa_variant(kernels::kPfCWide) == "sparse_attention_select_M4096_T512_W256_PF_I4H" &&
+          kernels::sparse_attention::pf_qsa_variant(kernels::kPfCWide, false, f) == "sparse_attention_select_M4096_T512_W256_MR_PF_I4H");
     model::Qwen4ExpDesc k = model::qwen4exp();
     k.kv8 = true;
-    const std::vector<std::string> i8 = kq::pf_int8_variants(k, kq::kFlashNext),
-                                   i8_mr = kq::pf_int8_variants(k, f);
-    CHECK(std::find(i8.begin(), i8.end(), "pf_attn_prep_kv8_Q24KV2_I8S") != i8.end() &&
-          std::find(i8_mr.begin(), i8_mr.end(), "pf_attn_prep_kv8_Q24KV2_MR_I8S") != i8_mr.end());
-    CHECK(kq::kv8_variant(kq::attn_prep_q4_variant(1, 1, f)) == "attn_prep_M1_Q24KV2_S1_KV8");   // the head's: no twin
+    const std::vector<std::string> i8 = kernels::pf_int8_variants(k, kernels::kFlashNext),
+                                   i8_mr = kernels::pf_int8_variants(k, f);
+    CHECK(std::find(i8.begin(), i8.end(), "attention_prompt_prep_kv8_Q24KV2_I8S") != i8.end() &&
+          std::find(i8_mr.begin(), i8_mr.end(), "attention_prompt_prep_kv8_Q24KV2_MR_I8S") != i8_mr.end());
+    CHECK(kernels::kv8_variant(kernels::attention::attn_prep_shape_variant(1, 1, f)) == "attention_step_prep_M1_Q24KV2_S1_KV8");   // the head's: no twin
   }
   // the sets' HC names carry the hidden width and the low rank off 320 (q4m's down rows: 256 + 4 padded to 272, q4d's
   // 640 + 4 padded to 656)
-  CHECK(kq::hc_down_variant(true, kq::kQwen4Moe) == "q4_hc_down_i8_M1_N272_KS32_D2048L256" &&
-        kq::hc_down_variant(false, kq::kQwen4Dense) == "q4_hc_down_i8_M1_N640_KS32_D5120L640" &&
-        kq::hc_down_variant(true, kq::kQwen4Dense) == "q4_hc_down_i8_M1_N656_KS32_D5120L640");
+  CHECK(kernels::residual::hc_down_variant(true, kernels::kQwen4Moe) == "residual_hyper_down_i8_M1_N272_KS32_D2048L256" &&
+        kernels::residual::hc_down_variant(false, kernels::kQwen4Dense) == "residual_hyper_down_i8_M1_N640_KS32_D5120L640" &&
+        kernels::residual::hc_down_variant(true, kernels::kQwen4Dense) == "residual_hyper_down_i8_M1_N656_KS32_D5120L640");
   std::printf("qwen4exp_variant_names_test OK: %zu bound names, %zu binaries\n", bound.size(), built.size());
   return 0;
 }

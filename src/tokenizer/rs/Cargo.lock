@@ -29,6 +29,10 @@ dependencies = [
 name = "b70_tok"
 version = "0.1.0"
 dependencies = [
+ "ahash",
+ "base64",
+ "serde",
+ "serde_json",
  "tokenizers",
 ]
 

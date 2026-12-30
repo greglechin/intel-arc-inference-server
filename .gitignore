@@ -55,7 +55,9 @@ build.ninja
 *.safetensors
 # ...except small committed test fixtures (gitignore has no inline comments).
 !tests/golden/*.safetensors
-!tests/loader/*.safetensors
+!tests/common/*.safetensors
+!tests/kernels/*.safetensors
+!tests/model/muse15/*.safetensors
 *.gguf
 *.pt
 *.pth

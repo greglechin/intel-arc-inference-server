@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <utility>
 
-#include "server/json_exact.h"
+#include "mqb/chat/json_exact.h"
 
 namespace server {
 namespace {
@@ -110,7 +110,7 @@ const char* error_type(int status) {
 Request parse_messages(const std::string& body, const Sampling& defaults, const ThinkingRestore& restore,
                        bool turn_order) {
   if (json_nests_past(body)) invalid(body_too_deep());
-  // (a tool_use block's input keeps an integer of any length digit by digit: server/json_exact.h)
+  // (a tool_use block's input keeps an integer of any length digit by digit: mqb/chat/json_exact.h)
   ojson request = parse_exact(body);
   if (request.is_discarded()) invalid("invalid JSON body");
   if (!request.is_object()) invalid("request body must be an object");
@@ -247,7 +247,7 @@ Request parse_messages(const std::string& body, const Sampling& defaults, const 
       ojson fn{{"name", string_field(tool, "name", "a tool")}};
       if (tool.contains("description") && tool.at("description").is_string()) fn["description"] = tool.at("description");
       fn["parameters"] = without_big_integers(tool.at("input_schema"));
-      // a strict tool's arguments follow its input_schema (server/structured_output.h); the prompt's tools stay as
+      // a strict tool's arguments follow its input_schema (mqb/chat/structured_output.h); the prompt's tools stay as
       // they were
       if (tool.contains("strict") && tool.at("strict") == true) {
         ojson view = fn;
@@ -284,7 +284,7 @@ Request parse_messages(const std::string& body, const Sampling& defaults, const 
   if (const auto t = request.find("thinking"); t != request.end() && t->is_object()) {
     if (type_of(*t) == "disabled") {
       out.enable_thinking = false;
-      out.template_kwargs["enable_thinking"] = false;   // the formats that read it from the kwargs (Qwen4, Kolibri-1)
+      out.template_kwargs["enable_thinking"] = false;   // the formats that read it from the kwargs (Qwen4)
     }
     if (const auto b = t->find("budget_tokens"); b != t->end() && !b->is_null()) {
       if (!b->is_number_integer() || b->get<int64_t>() < 0) invalid("thinking.budget_tokens must be an integer, 0 or more");

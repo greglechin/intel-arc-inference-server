@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Greedy bf16 baseline for the tool-call set (gate A4), on CPU.
 
-    oracle_generate.py [--model qwen|kolibri|qwen4exp|inkling]
-                       [--device cpu|cuda|xpu] <snapshot> <set dir> <out dir>
+    oracle_generate.py [--model qwen|qwen4exp|inkling|mistral5] <snapshot> <set dir> <out dir>
                        [--new-tokens N] [--batch 1|N|auto] [--resident none|auto] [--only a,b,..]
 
 Builds transformers' Qwen3_5ForCausalLM (text config, eager attention, layer-streamed,
@@ -30,11 +29,6 @@ The model follows config.json's model_type:
                     the test machine's CPU has no bf16
                     units), HF generate, one scenario at a time (--batch is ignored). NOT bitwise
                     torch's own bf16 GEMM (summation order); writes no .gap;
-  kolibri1          Kolibri-1 (`--model kolibri` says so and checks it):
-                    tools/oracle/kolibri_ref.py's KolibriRef, layer at a time, mode bf16, on the
-                    checkpoint given - the 156 GB bf16 source (the KL4 reference, wherever the int4
-                    export runs: `--device` cuda / xpu where there is one) or the int4 export
-                    (dequantised) - greedy through its own cache, the head's 128000 rows.
   qwen4_exp         Qwen3.8-Flash-Next (`--model qwen4exp` says so and checks it):
                     tools/oracle/qwen4exp_ref.py's layer-streamed model (transformers 5.24) on the checkpoint given - its int4 g64
                     linears dequantised, the PLE rows from <snapshot>-ple-int8
@@ -44,6 +38,9 @@ The model follows config.json's model_type:
                     Inkling in bf16 on the release's own checkpoint (the CPU forward of the prompt checks:
                     chunks of 128 ids through one cache), greedy through its cache, INK_THREADS threads
                     (default 8), one scenario at a time (--batch and --resident are ignored).
+  mistral5          Mistral 5 Nano (`--model mistral5`; the release has params.json and no config.json):
+                    tools/oracle/nemochonk_ref.py in bf16, up to --batch scenarios (auto: 12) through each block
+                    together, ORACLE_THREADS threads (default 22).
 The MoE paths stop after an EOS id of generation_config.json (kept, as HF generate keeps it)
 or --new-tokens ids (default 192), and
 also write <out>/<name>.bf16.gap: each greedy step's top-1 minus top-2 logit (compare_ref.py).
@@ -196,20 +193,6 @@ def mem_model(mtype: str, cfg: dict) -> dict:
                 "per_seq": lambda T: state + T * nq * (2 * kvh * hd * 2 + c.get("index_head_dim", 128) * 2) + T * hc * H * 2,
                 "dense": dense, "experts": [ex] * L,
                 "what": f"KV bf16 + indexer keys in {nq} QSA layers + GDN state fp32 in {ng} ({state / 2**20:.0f} MiB)"}
-    L, H, V = cfg["num_hidden_layers"], cfg["hidden_size"], cfg["vocab_size"]
-    heads, kvh = cfg["num_attention_heads"], cfg["num_key_value_heads"]
-    hd = cfg.get("head_dim") or H // heads
-    E, I = cfg["num_experts"], cfg["moe_intermediate_size"]
-    types = cfg.get("layer_types") or []
-    ns = types.count("sliding_attention")
-    W = (cfg.get("sliding_window") or 0) if cfg.get("use_sliding_window", True) else 0
-    nf = L - ns
-    layer = 2 * (2 * H * heads * hd + 2 * H * kvh * hd + 3 * H * cfg.get("shared_expert_intermediate_size", I))
-    return {"base": 2 * V * H * 2 + E * 3 * I * H * 2 + 2 * layer,
-            "transient": lambda T: V * H * 4 + T * V * 4 + heads * T * T * 8,
-            "per_seq": lambda T: (T * nf + ns * min(T, max(W - 1, 0))) * 2 * kvh * hd * 2 + T * H * 2,
-            "dense": [], "experts": [],          # kolibri_ref: no --resident (its source is 156 GB bf16)
-            "what": f"KV bf16 in {nf} full + {ns} sliding layers (window {W})"}
 
 
 def mem_limit() -> int | None:
@@ -237,7 +220,7 @@ def mem_limit() -> int | None:
 
 # auto's most sequences in flight. A MoE reference's time is mostly per-sequence compute (a prompt forward
 # is minutes, and a pass of B prompts holds every other sequence for all B), so a few.
-MAX_AUTO_BATCH = {"kolibri1": 4, "qwen4_exp": 4, "qwen4_exp_text": 4}
+MAX_AUTO_BATCH = {"qwen4_exp": 4, "qwen4_exp_text": 4}
 
 
 def batch_plan(mtype: str, cfg: dict, lens: list[int], n: int, cap: int | None, want="auto",
@@ -290,11 +273,10 @@ def batch_plan(mtype: str, cfg: dict, lens: list[int], n: int, cap: int | None, 
     return {"batch": b, "keep_dense": kd, "keep_experts": ke, "text": text}
 
 
-def moe_runner(snap: str, mtype: str, device: str = "cpu", keep: tuple[int, int] = (0, 0)):
-    """-> a namespace for Kolibri-1 (kolibri1;
-    `device` is its reference's): generate(ids, n, eos[, on_row]) - the sequential path, one
+def moe_runner(snap: str, mtype: str, keep: tuple[int, int] = (0, 0)):
+    """-> a namespace: generate(ids, n, eos[, on_row]) - the sequential path, one
     scenario at a time - and new_state() / step_many(items) - the layer-major batched path
-    (greedy_batched); `ref` is the reference object (KolibriRef / the streamed model).
+    (greedy_batched); `ref` is the reference object (the streamed model).
     keep = (dense layers, expert layers) resident once dequantised (batch_plan's counts: the
     first that many layers; expert layers among those with experts); Flash-Next only."""
     import torch
@@ -312,19 +294,6 @@ def moe_runner(snap: str, mtype: str, device: str = "cpu", keep: tuple[int, int]
 
     def watch(am, on_row):        # generate(..., on_row): every logits row the greedy loop reads (tests)
         return am if on_row is None else (lambda row: (on_row(row), am(row))[1])
-
-    if mtype == "kolibri1":
-        KR = load("kolibri_ref")
-        src = KR.Checkpoint(snap)
-        ref = KR.KolibriRef(src.cfg, src, mode="bf16", device=device)
-        print(f"Kolibri-1 reference: kolibri_ref.py, {src.cfg.num_hidden_layers} layers, mode bf16, "
-              f"device {device}", flush=True)
-
-        def generate(ids, n, eos, on_row=None):
-            cache = ref.new_cache()
-            return greedy(lambda chunk, pos: ref.forward(chunk, pos, cache)[-1], ids, n, eos, watch(argmax, on_row))
-        return SimpleNamespace(generate=generate, new_state=ref.new_cache, argmax=argmax,
-                               step_many=ref.forward_many, ref=ref)
 
     if mtype in Q4_TYPES:
         # Qwen3.8-Flash-Next - tools/oracle/qwen4exp_ref.py's layer-streamed model (transformers 5.24), the checkpoint's linears as stored (int4 g64 dequantised), the
@@ -446,22 +415,22 @@ def dense_build(snap: str, keep: str = "auto"):
     return model, tc, pf, plan
 
 
-MOE_TYPES = ("kolibri1", "qwen4_exp", "qwen4_exp_text")
+MOE_TYPES = ("qwen4_exp", "qwen4_exp_text")
 # --model NAME -> the model_type(s) it must be (qwen4exp - the checkpoints say qwen4_exp, a text-only
 # export qwen4_exp_text; qwen: Qwen3.8, the dense path)
-MODELS = {"qwen": ("qwen3_5",), "kolibri": ("kolibri1",), "qwen4exp": ("qwen4_exp", "qwen4_exp_text"),
-          "inkling": ("inkling2_loop",)}
+MODELS = {"qwen": ("qwen3_5",), "qwen4exp": ("qwen4_exp", "qwen4_exp_text"),
+          "inkling": ("inkling2_loop",), "mistral5": ("mistral5",)}
 
 
 def parse_args(argv: list[str]) -> dict:
-    """[--model kolibri] [--device D] <snapshot> <set dir> <out dir> [--new-tokens N]
+    """[--model NAME] <snapshot> <set dir> <out dir> [--new-tokens N]
     [--batch N|auto] [--resident none|auto] [--only NAME,...] -> a dict."""
-    a = {"model": None, "device": "cpu", "new_tokens": NEW_TOKENS, "batch": "1", "keep": "none", "only": None}
+    a = {"model": None, "new_tokens": NEW_TOKENS, "batch": "1", "keep": "none", "only": None}
     pos: list[str] = []
     i = 0
     while i < len(argv):
         x = argv[i]
-        if x in ("--model", "--device", "--new-tokens", "--batch", "--resident", "--only"):
+        if x in ("--model", "--new-tokens", "--batch", "--resident", "--only"):
             if i + 1 >= len(argv):
                 sys.exit(f"{x} needs a value")
             v = argv[i + 1]
@@ -469,8 +438,6 @@ def parse_args(argv: list[str]) -> dict:
                 if v not in MODELS:
                     sys.exit(f"--model expects one of {', '.join(MODELS)}, got {v!r}")
                 a["model"] = v
-            elif x == "--device":
-                a["device"] = v
             elif x == "--batch":
                 if v != "auto" and not (v.isdigit() and int(v) >= 1):
                     sys.exit(f"--batch expects a count >= 1 or auto, got {v!r}")
@@ -517,15 +484,21 @@ def main() -> None:
     if not todo:
         return
 
-    with open(os.path.join(snap, "config.json"), encoding="utf-8") as f:
-        mtype = json.load(f).get("model_type", "")
+    if os.path.exists(os.path.join(snap, "params.json")) and not os.path.exists(os.path.join(snap, "config.json")):
+        mtype = "mistral5"
+    else:
+        with open(os.path.join(snap, "config.json"), encoding="utf-8") as f:
+            mtype = json.load(f).get("model_type", "")
     if a["model"] is not None and mtype not in MODELS[a["model"]]:
         sys.exit(f"--model {a['model']}: {snap} is model_type {mtype!r}, not {' or '.join(MODELS[a['model']])}")
     if mtype == "inkling2_loop":
         inkling_main(snap, out, todo, prompts, new_tokens)
         return
+    if mtype == "mistral5":
+        mistral_main(snap, out, todo, prompts, new_tokens, 12 if a["batch"] == "auto" else int(a["batch"]))
+        return
     if mtype in MOE_TYPES:
-        moe_main(snap, out, todo, prompts, new_tokens, mtype, a["device"], a["batch"], a["keep"])
+        moe_main(snap, out, todo, prompts, new_tokens, mtype, a["batch"], a["keep"])
         return
 
     import torch
@@ -568,7 +541,7 @@ def save(out: str, name: str, new: list[int], text: str, i: int, n: int, n_promp
     if gaps is not None:      # the MoE paths: each greedy step's top-1 minus top-2 logit (fp32, exact)
         write_atomic(os.path.join(out, f"{name}.{RUN}.gap"), " ".join("%.9g" % g for g in gaps) + "\n")
     write_atomic(os.path.join(out, f"{name}.{RUN}.txt"), text)
-    call = "<tool_call>" in text or "<|tool_call_start|>" in text or "<|content_invoke_tool_json|>" in text
+    call = "<tool_call>" in text or "[TOOL_CALLS]" in text or "<|tool_call_start|>" in text or "<|content_invoke_tool_json|>" in text
     low = f", min gap {min(gaps):.3g}" if gaps else ""
     print(f"[{i}/{n}] {name}: {n_prompt} prompt ids, {len(new)} new, {time.time() - t:.0f}s, call={call}{low}",
           flush=True)
@@ -630,8 +603,32 @@ def inkling_main(snap: str, out: str, todo: list[dict], prompts: dict, new_token
     print("done", flush=True)
 
 
+def mistral_main(snap: str, out: str, todo: list[dict], prompts: dict, new_tokens: int, batch: int) -> None:
+    """Mistral 5 Nano: tools/oracle/nemochonk_ref.py's bf16 forward, `batch` scenarios block by block together, greedy until
+    </s> or new_tokens ids."""
+    import torch
+    sys.path.insert(0, os.path.join(HERE, "..", ".."))
+    from tools.oracle.nemochonk_prompts import Encoder
+    from tools.oracle.nemochonk_ref import Model
+    torch.set_num_threads(int(os.environ.get("ORACLE_THREADS", "22")))
+    model, tok = Model(snap), Encoder(snap)
+    started, gaps, ended = {}, {e["name"]: [] for e in todo}, []
+
+    def step_many(items):
+        hidden = model.forward([(torch.tensor(ids), chat) for ids, _, chat in items])
+        return [model.logits(h[-1:])[0] for h in hidden]
+
+    def on_done(name, new):
+        ended.append(name)
+        save(out, name, new, tok.decode(new), len(ended), len(todo), len(prompts[name]), started[name], gaps[name])
+    greedy_batched(step_many, model.new_chat, [(e["name"], prompts[e["name"]], new_tokens) for e in todo], batch, {2},
+                   lambda row: int(row.argmax()), on_done, on_row=lambda name, row: gaps[name].append(top2_gap(row)),
+                   log=lambda s: print(s, flush=True), on_start=lambda name: started.__setitem__(name, time.time()))
+    print("done", flush=True)
+
+
 def moe_main(snap: str, out: str, todo: list[dict], prompts: dict, new_tokens: int, mtype: str,
-             device: str = "cpu", batch: str = "1", keep: str = "none") -> None:
+             batch: str = "1", keep: str = "none") -> None:
     import torch
     from tokenizers import Tokenizer
     with open(os.path.join(snap, "generation_config.json"), encoding="utf-8") as f:
@@ -652,7 +649,7 @@ def moe_main(snap: str, out: str, todo: list[dict], prompts: dict, new_tokens: i
         print(plan["text"], flush=True)
         b, kept = plan["batch"], (plan["keep_dense"], plan["keep_experts"])
     t = time.time()
-    runner = moe_runner(snap, mtype, device, kept)
+    runner = moe_runner(snap, mtype, kept)
     print(f"ready in {time.time() - t:.0f}s", flush=True)
     if b == 1:
         print("sequential: one scenario at a time", flush=True)

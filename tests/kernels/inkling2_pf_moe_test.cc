@@ -14,26 +14,27 @@
 #include <vector>
 
 #include "check.h"
-#include "kernels/inkling2_kernels.h"
+#include "kernels/experts/kernels.h"
+#include "kernels/kernels.h"
+#include "kernels/shapes.h"
 #include "l0/cmdlist.h"
 #include "l0/fence.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "loader/expert_fp.h"
+#include "kernels/expert_fp_matrix.h"
 
 namespace {
-namespace ink = kernels::inkling2;
-using D = ink::D;
+using D = kernels::InklingDesc;
 using common::ExpertFpFormat;
 constexpr uint32_t rows = 64;
 
-loader::ExpertFpMatrix matrix(ExpertFpFormat f, uint32_t K, uint32_t N) {
+ExpertFpMatrix matrix(ExpertFpFormat f, uint32_t K, uint32_t N) {
   const bool fp4 = f == ExpertFpFormat::Nvfp4;
   const auto bits = common::expert_fp_code_bits(f);
   const auto tile_words = common::expert_fp_tile_words(f);
-  loader::ExpertFpMatrix w{f, K, N, std::vector<uint32_t>(size_t(N / 16) * (K / 64) * tile_words + fp4)};
+  ExpertFpMatrix w{f, K, N, std::vector<uint32_t>(size_t(N / 16) * (K / 64) * tile_words + fp4)};
   // Two nonzero columns in distinct tiles, with different block scales.
   // The dot can be evaluated exactly in either DPAS or scalar order.
   for (uint32_t n = 0; n < N; ++n) {
@@ -50,7 +51,7 @@ loader::ExpertFpMatrix matrix(ExpertFpFormat f, uint32_t K, uint32_t N) {
   return w;
 }
 
-float dot(const loader::ExpertFpMatrix& w, uint32_t n, const uint16_t* x) {
+float dot(const ExpertFpMatrix& w, uint32_t n, const uint16_t* x) {
   // DPAS starts from positive zero, including when all products are -0.
   float sum = 0.f;
   for (uint32_t k : {0u, 65u})
@@ -58,7 +59,7 @@ float dot(const loader::ExpertFpMatrix& w, uint32_t n, const uint16_t* x) {
   return sum * w.outer_scale();
 }
 
-// ---- the two-card int8 pass's gate||up: the rotated s4 copy (ink_s4_weight) and pf_moe_w4a8.cl INK_S4 -------------
+// ---- the two-card int8 pass's gate||up: the rotated s4 copy (linear_prompt_int8_rot256_weight_int4) and experts/prompt_int8_shared.cl INK_S4 -------------
 constexpr uint32_t kG = D::hidden / 64, kFpTile = 144, kS4Tile = 136;
 size_t fp4_block(uint32_t N) { return size_t(N / 16) * kG * kFpTile + 1; }
 size_t s4_block(uint32_t N) { return size_t(N / 16) * kG * kS4Tile + 1; }
@@ -98,11 +99,11 @@ l0::Mem upload_to(l0::Context& ctx, l0::CmdList& list, const void* p, size_t byt
   list.copy(mem.ptr(), p, bytes);
   return mem;
 }
-// ink_s4_weight over `experts` blocks.
+// linear_prompt_int8_rot256_weight_int4 over `experts` blocks.
 void make_s4(l0::Context& ctx, l0::CmdList& list, const l0::Mem& fp4, const l0::Mem& s4, uint32_t N, uint32_t experts,
              uint32_t gk) {
-  l0::Module module(ctx, kernels::path("ink_int8_K2304"));
-  auto k = module.kernel("ink_s4_weight");
+  l0::Module module(ctx, kernels::path("linear_prompt_int8_rot256_K2304"));
+  auto k = module.kernel("linear_prompt_int8_rot256_weight_int4");
   k.group_size(16);
   k.arg_ptr(0, fp4.ptr());
   k.arg_ptr(1, s4.ptr());
@@ -116,20 +117,20 @@ struct S4Gemm {
 };
 // The engine's binary at `pp`'s and `tp`'s columns.
 std::vector<S4Gemm> s4_gemms(uint32_t N) {
-  return {{ink::prefill_expert_s4(N), N, ink::kPrefillExpertS4Step, ink::kPrefillExpertS4WgN, ink::kPrefillExpertGroup}};
+  return {{kernels::experts::prompt_shared_s4(N), N, kernels::experts::kPromptSharedS4Step, kernels::experts::kPromptSharedS4WgN, kernels::experts::kPromptFp4Group}};
 }
 struct S4Kernels {
   l0::Module rot, module;
   l0::Kernel quant, gather, gemm;
   S4Kernels(l0::Context& ctx, const S4Gemm& g)
-      : rot(ctx, kernels::path("ink_int8_K2304")), module(ctx, kernels::path(g.name)), quant(rot.kernel("ink_quant_rot")),
-        gather(module.kernel("pf_moe_gather_i8g")), gemm(module.kernel("pf_moe_w4a8")) {
+      : rot(ctx, kernels::path("linear_prompt_int8_rot256_K2304")), module(ctx, kernels::path(g.name)), quant(rot.kernel("linear_prompt_int8_rot256_quant")),
+        gather(module.kernel("experts_prompt_int8_shared_gather")), gemm(module.kernel("experts_prompt_int8_shared")) {
     quant.group_size(16 * D::hidden / 256);
     gather.group_size(64);
     gemm.group_size(g.group);
   }
 };
-// ink_int8.cl's R_K on one column: the signs, then an orthonormal Walsh-Hadamard transform a 256 block.
+// linear/prompt_int8_rot256.cl's R_K on one column: the signs, then an orthonormal Walsh-Hadamard transform a 256 block.
 void rotate(std::vector<double>& v) {
   for (uint32_t k = 0; k < v.size(); ++k)
     if (((k * 2654435761u) >> 15) & 1u) v[k] = -v[k];
@@ -265,8 +266,8 @@ void check_s4(l0::Context& ctx, l0::CmdList& list, const S4Gemm& g) {
 }
 
 // --bench: a 4k chunk's gate||up at one layer (4,096 tokens x 8 routes = 256 rows on each of the 128 experts; and a
-// 2,048-row chunk's 128), the NVFP4 form (kol_pf_gather + pf_moe_q4gemm) against the s4 copy's (ink_quant_rot +
-// pf_moe_gather_i8g + pf_moe_w4a8), each also the GEMM alone; 10 launch sets a list, 3 warm-up replays, 3 rounds of 5
+// 2,048-row chunk's 128), the NVFP4 form (experts_prompt_fp4_gather + experts_prompt_int4) against the s4 copy's (linear_prompt_int8_rot256_quant +
+// experts_prompt_int8_shared_gather + experts_prompt_int8_shared), each also the GEMM alone; 10 launch sets a list, 3 warm-up replays, 3 rounds of 5
 // replays interleaved, the median round.
 double median3(std::vector<double> v) {
   std::sort(v.begin(), v.end());
@@ -321,18 +322,18 @@ int bench(l0::Context& ctx) {
       l0::Mem xb(ctx, l0::MemKind::Device, size_t(S) * K * 2), xq(ctx, l0::MemKind::Device, size_t(C) * K),
           xs(ctx, l0::MemKind::Device, size_t(C) * 4), xg(ctx, l0::MemKind::Device, size_t(S) * K),
           xsg(ctx, l0::MemKind::Device, size_t(S) * 4), out(ctx, l0::MemKind::Device, size_t(S) * N * 2);
-      l0::Module gm(ctx, kernels::path(std::string(N == 2304 ? ink::kPrefillMoe : ink::kTpPrefillMoe)));
-      auto gather = gm.kernel("kol_pf_gather");
+      l0::Module gm(ctx, kernels::path(std::string(N == 2304 ? kernels::experts::kPromptFp4 : kernels::experts::kTpPromptFp4)));
+      auto gather = gm.kernel("experts_prompt_fp4_gather");
       gather.group_size(64);
       gather.arg_ptr(0, xd.ptr());
       gather.arg_ptr(1, hd.ptr());
       gather.arg_ptr(2, td.ptr());
       gather.arg_ptr(3, xb.ptr());
-      const auto fp4_name = N == 2304 ? ink::prefill_expert(ExpertFpFormat::Nvfp4, true)
-                                      : ink::tp_prefill_expert(ExpertFpFormat::Nvfp4, true);
+      const auto fp4_name = N == 2304 ? kernels::experts::prompt_fp4_gemm(ExpertFpFormat::Nvfp4, true)
+                                      : kernels::experts::tp_prompt_fp4_gemm(ExpertFpFormat::Nvfp4, true);
       l0::Module fm(ctx, kernels::path(fp4_name));
-      auto fp4 = fm.kernel("pf_moe_q4gemm");
-      fp4.group_size(ink::kPrefillExpertGroup);
+      auto fp4 = fm.kernel("experts_prompt_int4");
+      fp4.group_size(kernels::experts::kPromptFp4Group);
       fp4.arg_ptr(0, id.ptr());
       fp4.arg_ptr(1, xb.ptr());
       fp4.arg_ptr(2, wd.ptr());
@@ -382,8 +383,8 @@ int bench(l0::Context& ctx) {
   }
   return 0;
 }
-// --bench-i8: `tp`'s int8 gate||up of one NVFP4 layer, the gathered form (ink_quant_rot + pf_moe_gather_i8g +
-// pf_moe_w4a8 INK_S4 + ink_prefill_swiglu) against pf_moe_i8.cl's fused INK_S4 form (ink_quant_rot_g64 + pf_moe_i8_gu),
+// --bench-i8: `tp`'s int8 gate||up of one NVFP4 layer, the gathered form (linear_prompt_int8_rot256_quant + experts_prompt_int8_shared_gather +
+// experts_prompt_int8_shared INK_S4 + experts_prompt_fp4_swiglu) against experts/prompt_int8.cl's fused INK_S4 form (linear_prompt_int8_rot256_quant_g64 + experts_prompt_int8_gate_up),
 // chunks of 512-8,192 rows on random top-8 routes (the sort's layout: an expert's rows in whole 32-row tiles, 256-row
 // items), interleaved pairs (time_lists). At 1,024 rows both forms' h against the double NVFP4 product and SwiGLU, on
 // every 8th live row: relative RMS.
@@ -396,24 +397,24 @@ int bench_i8(l0::Context& ctx) {
   const auto w = random_nvfp4(N, E, rng);
   auto wd = upload_to(ctx, list, w.data(), w.size() * 4);
   l0::Mem sd(ctx, l0::MemKind::Device, s4_block(N) * E * 4);
-  make_s4(ctx, list, wd, sd, N, E, ink::kPrefillExpertS4Step);
+  make_s4(ctx, list, wd, sd, N, E, kernels::experts::kPromptSharedS4Step);
   const S4Gemm g = s4_gemms(N)[0];
   S4Kernels k(ctx, g);
-  auto g64 = k.rot.kernel("ink_quant_rot_g64");
+  auto g64 = k.rot.kernel("linear_prompt_int8_rot256_quant_g64");
   g64.group_size(16 * K / 256);
-  l0::Module mm(ctx, kernels::path(std::string(ink::kTpPrefillMoe)));
-  auto swiglu = mm.kernel("ink_prefill_swiglu");
-  swiglu.group_size(ink::kTpSwigluGroup);
+  l0::Module mm(ctx, kernels::path(std::string(kernels::experts::kTpPromptFp4)));
+  auto swiglu = mm.kernel("experts_prompt_fp4_swiglu");
+  swiglu.group_size(kernels::experts::kTpSwigluGroup);
   std::vector<uint32_t> s4(s4_block(N) * E);
   list.copy(s4.data(), sd.ptr(), s4.size() * 4);
   {
-    l0::Module fm(ctx, kernels::path(std::string(ink::kTpPrefillExpertI8)));
-    auto fused = fm.kernel("pf_moe_i8_gu");
+    l0::Module fm(ctx, kernels::path(std::string(kernels::experts::kTpPromptGateUpS4)));
+    auto fused = fm.kernel("experts_prompt_int8_gate_up");
     ze_kernel_properties_t kp{};   // its own reqd_work_group_size (the row sub-groups an item: WGR)
     kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
     zeKernelGetProperties(fused.handle(), &kp);
     fused.group_size(kp.requiredGroupSizeX);
-    const uint32_t wg_n = ink::kTpPrefillExpertI8WgN, parts = 4;
+    const uint32_t wg_n = kernels::experts::kTpPromptGateUpS4WgN, parts = 4;
     for (const uint32_t C : {512u, 1024u, 2048u, 4096u, 8192u}) {
       std::vector<uint16_t> x(size_t(C) * K);
       std::normal_distribution<float> nd(0.f, 1.f);
@@ -478,7 +479,7 @@ int bench_i8(l0::Context& ctx) {
         l.launch(k.quant, C);
         l.launch(k.gather, S);
         l.launch(k.gemm, N / g.wg_n, I);
-        l.launch(swiglu, HN / (4 * ink::kTpSwigluGroup), S);
+        l.launch(swiglu, HN / (4 * kernels::experts::kTpSwigluGroup), S);
       };
       const auto record_b = [&](l0::CmdList& l) {
         l.launch(g64, C);
@@ -498,7 +499,7 @@ int bench_i8(l0::Context& ctx) {
       list.launch(k.quant, C);
       list.launch(k.gather, S);
       list.launch(k.gemm, N / g.wg_n, I);
-      list.launch(swiglu, HN / (4 * ink::kTpSwigluGroup), S);
+      list.launch(swiglu, HN / (4 * kernels::experts::kTpSwigluGroup), S);
       list.launch(g64, C);
       list.launch(fused, N / wg_n, parts * I);
       std::vector<uint16_t> ya(size_t(S) * HN), yb(ya.size());
@@ -629,21 +630,21 @@ Routed route_items(uint32_t C, std::mt19937& rng) {
 int i8_gate_up_against(l0::Context& ctx, const std::string& b_dir, const std::string& a_dir,
                        const std::vector<uint32_t>& chunks) {
   constexpr uint32_t K = D::hidden, N = D::inter, HN = N / 2, E = D::experts, L = 10, kNone = 0xFFFFFFFFu;
-  const std::string v(ink::kTpPrefillExpertI8), pa = a_dir + "/" + v + ".bin", pb = b_dir + "/" + v + ".bin";
+  const std::string v(kernels::experts::kTpPromptGateUpS4), pa = a_dir + "/" + v + ".bin", pb = b_dir + "/" + v + ".bin";
   if (!std::ifstream(pb).good()) return 0;
   auto list = l0::CmdList::immediate(ctx);
   l0::Queue queue(ctx);
   l0::Fence fence(queue);
   l0::Module ma(ctx, pa), mb(ctx, pb);
-  l0::Kernel ks[2] = {ma.kernel("pf_moe_i8_gu"), mb.kernel("pf_moe_i8_gu")};
-  l0::Module rot(ctx, kernels::path("ink_int8_K2304"));
-  auto quant = rot.kernel("ink_quant_rot_g64");
+  l0::Kernel ks[2] = {ma.kernel("experts_prompt_int8_gate_up"), mb.kernel("experts_prompt_int8_gate_up")};
+  l0::Module rot(ctx, kernels::path("linear_prompt_int8_rot256_K2304"));
+  auto quant = rot.kernel("linear_prompt_int8_rot256_quant_g64");
   quant.group_size(16 * K / 256);
   std::mt19937 rng(29);
   const auto w = random_nvfp4(N, E, rng);
   const auto wd = upload_to(ctx, list, w.data(), w.size() * 4);
   l0::Mem sd(ctx, l0::MemKind::Device, s4_block(N) * E * 4);
-  make_s4(ctx, list, wd, sd, N, E, ink::kPrefillExpertS4Step);
+  make_s4(ctx, list, wd, sd, N, E, kernels::experts::kPromptSharedS4Step);
   const auto check = [&](const Routed& o, uint32_t C, const char* what, bool timed) {
     const uint32_t I = uint32_t(o.items.size() / 4), S = uint32_t(o.row_tok.size());
     std::vector<uint16_t> x(size_t(C) * K);
@@ -668,7 +669,7 @@ int i8_gate_up_against(l0::Context& ctx, const std::string& b_dir, const std::st
       const void* arg[9] = {id.ptr(), xq.ptr(), xs.ptr(), sd.ptr(), nullptr, out[j].ptr(), nullptr, nullptr, td.ptr()};
       for (uint32_t i = 0; i < 9; ++i) ks[j].arg_ptr(i, arg[i]);
       ks[j].arg(9, 2u);
-      list.launch(ks[j], N / ink::kTpPrefillExpertI8WgN, 4 * I);
+      list.launch(ks[j], N / kernels::experts::kTpPromptGateUpS4WgN, 4 * I);
       y[j].resize(bytes / 2);
       list.copy(y[j].data(), out[j].ptr(), bytes);
     }
@@ -686,7 +687,7 @@ int i8_gate_up_against(l0::Context& ctx, const std::string& b_dir, const std::st
     if (timed) {
       l0::CmdList l[2] = {l0::CmdList::regular(ctx), l0::CmdList::regular(ctx)};
       for (int j = 0; j < 2; ++j) {
-        for (uint32_t i = 0; i < L; ++i) l[j].launch(ks[j], N / ink::kTpPrefillExpertI8WgN, 4 * I);
+        for (uint32_t i = 0; i < L; ++i) l[j].launch(ks[j], N / kernels::experts::kTpPromptGateUpS4WgN, 4 * I);
         l[j].close();
       }
       const auto t = time_pairs(queue, fence, l[0], l[1], L);
@@ -727,11 +728,11 @@ int gemms_against(l0::Context& ctx, const std::string& b_dir, const std::string&
         continue;
       const uint32_t inter = two ? D::inter / 2 : D::inter;
       const uint32_t K = gate_up ? D::hidden : inter, N = gate_up ? 2 * inter : D::hidden;
-      const std::string v = two ? ink::tp_prefill_expert(format, gate_up) : ink::prefill_expert(format, gate_up);
+      const std::string v = two ? kernels::experts::tp_prompt_fp4_gemm(format, gate_up) : kernels::experts::prompt_fp4_gemm(format, gate_up);
       const std::string pa = a_dir + "/" + v + ".bin", pb = b_dir + "/" + v + ".bin";
       if (!std::ifstream(pb).good()) continue;
       l0::Module ma(ctx, pa), mb(ctx, pb);
-      l0::Kernel ks[2] = {ma.kernel("pf_moe_q4gemm"), mb.kernel("pf_moe_q4gemm")};
+      l0::Kernel ks[2] = {ma.kernel("experts_prompt_int4"), mb.kernel("experts_prompt_int4")};
       std::mt19937 rng(K + unsigned(format));
       const auto w = random_fp_blocks(format, K, N, E, rng);
       const auto wd = upload_to(ctx, list, w.data(), w.size() * 4);
@@ -746,7 +747,7 @@ int gemms_against(l0::Context& ctx, const std::string& b_dir, const std::string&
         std::vector<uint16_t> y[2];
         for (int j = 0; j < 2; ++j) {
           list.fill(out[j].ptr(), 0x5A5A5A5Au, bytes);
-          ks[j].group_size(ink::kPrefillExpertGroup);
+          ks[j].group_size(kernels::experts::kPromptFp4Group);
           ks[j].arg_ptr(0, id.ptr());
           ks[j].arg_ptr(1, xd.ptr());
           ks[j].arg_ptr(2, wd.ptr());
@@ -834,8 +835,8 @@ int main(int argc, char** argv) {
   const auto header = upload(std::array<uint32_t, 4>{rows / 32, 0, rows, rows});   // the sort's header: rows tiled
   const auto gemm = [&](const std::string& name, const void* a, const l0::Mem& w, void* out) {
     l0::Module module(ctx, kernels::path(name));
-    auto k = module.kernel("pf_moe_q4gemm");
-    k.group_size(ink::kPrefillExpertGroup);
+    auto k = module.kernel("experts_prompt_int4");
+    k.group_size(kernels::experts::kPromptFp4Group);
     k.arg_ptr(0, items.ptr());
     k.arg_ptr(1, a);
     k.arg_ptr(2, w.ptr());
@@ -847,17 +848,17 @@ int main(int argc, char** argv) {
     const auto gu = matrix(format, D::hidden, 2 * D::inter);
     const auto dn = matrix(format, D::inter, D::hidden);
     auto wgu = upload(gu.words), wdn = upload(dn.words);
-    gemm(ink::prefill_expert(format, true), input.ptr(), wgu, output.ptr());
+    gemm(kernels::experts::prompt_fp4_gemm(format, true), input.ptr(), wgu, output.ptr());
     {
-      l0::Module module(ctx, kernels::path(std::string(ink::kPrefillMoe)));
-      auto k = module.kernel("ink_prefill_swiglu");
+      l0::Module module(ctx, kernels::path(std::string(kernels::experts::kPromptFp4)));
+      auto k = module.kernel("experts_prompt_fp4_swiglu");
       k.group_size(96);
       k.arg_ptr(0, output.ptr());
       k.arg_ptr(1, header.ptr());
       k.arg_ptr(2, hidden.ptr());
       list.launch(k, D::inter / (4 * 96), rows);
     }
-    gemm(ink::prefill_expert(format, false), hidden.ptr(), wdn, output.ptr());
+    gemm(kernels::experts::prompt_fp4_gemm(format, false), hidden.ptr(), wdn, output.ptr());
     list.copy(h.data(), hidden.ptr(), hidden.size());
     list.copy(y.data(), output.ptr(), output.size());
     for (uint32_t r = 0; r < rows; ++r) {
@@ -888,8 +889,8 @@ int main(int argc, char** argv) {
   auto ld = upload(logits), bd = upload(bias);
   std::array<std::array<uint32_t, 32>, 3> route{};
   auto rd = upload(route);
-  l0::Module module(ctx, kernels::path(ink::route()));
-  auto k = module.kernel("kol_route");
+  l0::Module module(ctx, kernels::path(kernels::experts::fp4_route()));
+  auto k = module.kernel("experts_step_fp4_route");
   k.group_size(128);
   k.arg_ptr(0, ld.ptr());
   k.arg_ptr(1, bd.ptr());

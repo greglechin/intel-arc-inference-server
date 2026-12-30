@@ -1,15 +1,15 @@
 // probe_offload.cl - the expert-offload probe's helper kernels (tools/probe/probe_offload.cc).
-// The expert GEMVs themselves are tools/probe/probe_offload_moe.cl (q4_moe.cl through a pointer table, generated).
+// The expert GEMVs themselves are tools/probe/probe_offload_moe.cl (experts/step_table.cl through a pointer table, generated).
 //
 //   po_page_check(ptrs, first_page, out, pages, ranges)   grid (ceil(pages / 64)), WG 64
 //       one lane per 2 MiB page of every range: out[g] = the first u64 of page g - first_page[r] of range r, read
 //       through the u64 pointer table `ptrs` [ranges] (first_page [ranges + 1]: the ranges' page prefix sums) -
-//       q4_ple_check's form for any number of ranges (is fixed at 32). The host compares with its own view.
+//       embedding_ngram_step_check's form for any number of ranges (is fixed at 32). The host compares with its own view.
 //   po_page_tag(ptr, pages, salt)                         grid (ceil(pages / 64)), WG 64
 //       the device writes po_tag(page, salt) at the first u64 of every 2 MiB page of one device arena (the alias
 //       check: a page another page aliases reads back the later page's tag).
 //   po_read_sum(ptr, words, out)                          grid (any), WG 256
-//       a wide uint4 read and XOR fold over `words` uint4s from a host or device pointer - bw_sum.cl's pattern: the
+//       a wide uint4 read and XOR fold over `words` uint4s from a host or device pointer - support/bw_sum.cl's pattern: the
 //       streaming ceiling of the bytes the expert kernels read.
 //   po_stage(route, table, vram_lo, vram_hi, bounce, ltable)   grid (MOE_K, PO_CHUNKS), WG 256
 //       the realisable in-list staging (arm K): for routed slot k (route row word k), entry e = table[id] and
@@ -18,7 +18,7 @@
 //       all MOE_K gate||up slots) and the launch table `ltable` [1024] gets the bounce addresses for id; a hit keeps
 //       its table entry. The expert kernels then run bound at ltable / ltable + 512.
 //
-// Defines: GU_BYTES, DN_BYTES (loader/qwen4exp_layout.h: 1,740,800 / 870,400 B a block), MOE_E (512), MOE_K (10),
+// Defines: GU_BYTES, DN_BYTES (model/qwen4/layout.h: 1,740,800 / 870,400 B a block), MOE_E (512), MOE_K (10),
 // RW (the route row words, 32), PO_CHUNKS (work-groups per slot). Plain OpenCL C 1.2 apart from intptr_t casts.
 #ifndef GU_BYTES
 #error "probe_offload.cl: GU_BYTES, DN_BYTES, MOE_E, MOE_K, RW, PO_CHUNKS must be defined (tools/probe/CMakeLists.txt)"

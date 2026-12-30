@@ -20,11 +20,16 @@ next one, so it does not slow decoding.
 | `tokenizer.json` | the vocabulary, merges, pre-tokenizer pattern and added tokens |
 | `chat_template.jinja` | the chat template |
 | `generation_config.json` | the stop ids and the sampling defaults |
-| `config.json` | `model_type`, which selects the chat format, and `vocab_size` |
+| `config.json` | the model, whose settings file names the chat format, and `vocab_size` |
 
 The pre-tokenizer pattern (the rule that cuts text into words before the merges apply) is the one in `tokenizer.json`. A
 different `pretokenize_regex` in `tokenizer_config.json` is not used. Ids at or above the tokenizer's vocabulary, which pad
 the output head, are never generated.
+
+A chat format is one object (`mqb::chat::Format`, `src/mqb/chat/format.h`): it turns a chat into the prompt's text and reads
+reasoning, text and tool calls out of an answer. The Qwen XML form is shared (`src/mqb/chat/dialects/`); the others are in
+their models' folders under `src/model/`. The grammar for structured output and the repetition guard are in `src/mqb/chat/`
+as well.
 
 ## Tokenizer
 
@@ -44,6 +49,7 @@ The CMake option `B70_TOKENIZER` controls the component: `AUTO` (the default) bu
 | Qwen3.8-27B, Qwen3.8-Flash-Next | the checkpoint's Jinja template | `enable_thinking` |
 | Qwen4-35B-A3B | the release's own encoder, in code | `reasoning_effort` (`xhigh`, `high`, `low`, `off`), `enable_thinking`, `preserve_thinking` |
 | Inkling 2 Mini | the checkpoint's Jinja template | `reasoning_effort` (a name, or a number from 0 to 0.99), `enable_thinking` |
+| Muse Glimmer 1.5 | the release's template, in code | `reasoning_effort` (`low`, `medium`, `high`, `xhigh`), `enable_thinking`, `current_date` |
 
 Options are sent in `chat_template_kwargs`; `reasoning_effort` is also read from the top level of the request. A value a
 model does not take is refused with a 400.
@@ -98,4 +104,5 @@ decoded text, stop ids on each id.
 
 A new model's tokenizer must reproduce the Python package's ids on the corpus in `tests/tokenizer/`, and its template the
 bytes of `tokenizer.apply_chat_template(...)` for plain, multi-turn, thinking and tool conversations. The existing
-`*_test.cc` files there show both.
+`*_test.cc` files there show both. How a model names or brings its chat format is in
+[21-adding-a-model.md](21-adding-a-model.md#the-chat-format).

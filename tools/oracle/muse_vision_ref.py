@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 """Muse Glimmer 1.5's image path on the CPU, as transformers runs it for the checkpoint: the reference the engine's
-image preprocessing (src/vision/muse_image.cc) and the card's vision tower (src/runtime/vision/muse_tower.cc,
-tests/runtime/muse_vision_test.cc) are held to.
+image preprocessing (src/model/muse15/picture.cc) and the card's vision tower (src/model/muse15/tower.cc,
+tests/model/muse15/muse_vision_test.cc) are held to.
 
     muse_vision_ref.py --weights <snapshot dir> [--out DIR] [--cases square,screen,wide,tall,small,full,tile]
                        [--image FILE ...] [--threads N] [--wrong-towers]

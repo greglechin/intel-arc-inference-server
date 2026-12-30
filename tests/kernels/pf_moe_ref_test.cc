@@ -1,5 +1,5 @@
 // the prefill MoE host reference (tests/kernels/pf_moe_ref.h) on the host - the
-// reference tests/kernels/pf_moe_test.cc holds the kernels to must itself route, sort,
+// reference the kernels' tests hold them to must itself route, sort,
 // combine and multiply correctly. Host only, no device.
 //
 //   1. the tile bound: tmax(C) covers every count distribution - the adversarial ones
@@ -13,7 +13,7 @@
 //      and moving rows across tiles of the same expert - leaves every row's grouped-GEMM
 //      output (gate||up + SiLU, and down) bitwise unchanged;
 //   4. the combine is decode's: combine_token over the sorted rows equals moe_ref::combine
-//      (moe_down's epilogue) bit for bit, on random terms and on terms whose bf16 sum
+//      (experts_step_down's epilogue) bit for bit, on random terms and on terms whose bf16 sum
 //      depends on the order (fixed slot order);
 //   5. the whole chunk (route, sort, gather, gate||up, SiLU, down, combine) against the
 //      decode reference token by token (moe_ref's int4 GEMV chain): the residual within a
@@ -32,6 +32,7 @@
 
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/experts/kernels.h"
 #include "pf_moe_ref.h"
 
 namespace {
@@ -40,7 +41,6 @@ using moe_ref::f32;
 using moe_ref::rne;
 using pf_moe_ref::kNone;
 using pf_moe_ref::kTm;
-namespace hk = kernels::pf_moe;
 
 
 // Route rows [C][kWords] with the given expert ids per token (weights / gate unset).
@@ -74,9 +74,9 @@ void check_sorted(const pf_moe_ref::Sorted& st, const std::vector<std::vector<ui
   std::vector<uint32_t> cnt(s.experts, 0);
   for (const auto& v : ids)
     for (uint32_t e : v) ++cnt[e];
-  for (uint32_t e = 0; e < s.experts; ++e) CHECK_EQ(st.hdr[hk::kHdrCount + e], cnt[e]);
-  CHECK_EQ(st.hdr[hk::kHdrCount + s.experts], C);
-  CHECK_EQ(st.hdr[hk::kHdrC], C);
+  for (uint32_t e = 0; e < s.experts; ++e) CHECK_EQ(st.hdr[kernels::experts::pf_moe::kHdrCount + e], cnt[e]);
+  CHECK_EQ(st.hdr[kernels::experts::pf_moe::kHdrCount + s.experts], C);
+  CHECK_EQ(st.hdr[kernels::experts::pf_moe::kHdrC], C);
   // the block of every used row
   std::vector<uint32_t> row_block(st.rows_used(), kNone);
   uint32_t prev_block = 0;
@@ -172,12 +172,12 @@ void test_sort() {
     std::vector<std::vector<uint32_t>> ids = {{999, 1, 2, 3, 4, 5, 6, 7}};
     const auto rr = route_rows(ids);
     const pf_moe_ref::Sorted st = pf_moe_ref::sort(rr.data(), 1, s);
-    CHECK_EQ(st.hdr[hk::kHdrCount + s.experts - 1], 1u);
+    CHECK_EQ(st.hdr[kernels::experts::pf_moe::kHdrCount + s.experts - 1], 1u);
     CHECK(st.pair_row[0] < st.rows_used());
   }
 }
 
-// Random layout-1 blocks, as tests/kernels/moe_test.cc generates them.
+// Random layout-1 blocks.
 std::vector<uint32_t> random_blocks(size_t words, uint32_t seed) {
   std::vector<uint32_t> v(words);
   std::mt19937 rng(seed);
@@ -283,8 +283,8 @@ void test_combine_is_decode() {
   const moe_ref::Shape s = moe_ref::e256_shape();
   // One token, one column: rows 0..top_k-1 its routed terms, row top_k its shared one.
   pf_moe_ref::Sorted st;
-  st.hdr.assign(hk::hdr_words(s.experts), 0);
-  st.hdr[hk::kHdrSharedRow] = s.top_k;
+  st.hdr.assign(kernels::experts::pf_moe::hdr_words(s.experts), 0);
+  st.hdr[kernels::experts::pf_moe::kHdrSharedRow] = s.top_k;
   st.pair_row.resize(s.top_k);
   std::iota(st.pair_row.begin(), st.pair_row.end(), 0u);
   std::mt19937 rng(12);
@@ -339,7 +339,7 @@ void test_combine_is_decode() {
     CHECK_EQ(got, rne(16777216.0f));
     CHECK(rne(rev) != got);   // the other order really is a different bf16 value
   }
-  std::printf("  combine: %llu random cases bitwise equal to moe_ref::combine (moe_down's "
+  std::printf("  combine: %llu random cases bitwise equal to moe_ref::combine (experts_step_down's "
               "epilogue; %llu of them order-sensitive) and the crafted order-sensitive token "
               "summed in ascending slot order\n", (unsigned long long)cases,
               (unsigned long long)order_sensitive);
@@ -436,7 +436,7 @@ void test_chunk_vs_decode() {
   std::puts("  chunk boundary: 70 tokens as one chunk and as 37 + 33, bitwise equal");
 }
 
-// The blocked walk (pf_moe_sort_mw.cl's) == the serial one, every buffer, at 256 experts (top 8)
+// The blocked walk (experts/prompt_sort.cl's) == the serial one, every buffer, at 256 experts (top 8)
 // shape and Flash-Next's (512 experts, top 10): random routes, every token on the same top_k experts, one-row
 // experts (the tile bound's adversary), and C = 1 / 37 / 2048 / 4096 / 16384.
 void test_sort_blocked() {

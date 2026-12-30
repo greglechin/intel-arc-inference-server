@@ -1,0 +1,100 @@
+// Mistral 5 Nano Preview: what the engine runs best with (model/settings.h reads this file at compile time).
+// A value by split stands under the number of cards that share one copy of the model: "1", "2", "4" or "8".
+{
+  "name": "Mistral 5 Nano Preview",
+  "chat_format": "mistral",
+
+  // The numbers of cards a copy of the model is split over: it does not fit one card. Four cards do not become two pairs:
+  // no pair is timed.
+  "splits": { "2": {} },
+
+  // The requests at once a card.
+  "requests_a_card": 8,
+
+  // The experts that do not fit the cards lie in host memory. `lend`: the card memory that holds some of them while nobody
+  // else uses it; a request has no buffers of its own to lend. `ahead`: the buffers a prompt's next layers are read into.
+  // `host`: where no --host-experts says it, the CPU or the card computes them, by a measurement at the start (auto).
+  // copy_from_rows: from so many prompt rows on the missing experts are copied to the card ahead of their layers; below it
+  // the card reads them in host memory. copy_piece_mb: what is copied between two crossings of the cards.
+  "experts": { "lend": ["prompt", "pool"], "ahead": 2, "host": "auto", "copy_from_rows": 1280, "copy_piece_mb": 24 },
+  "ngram": null,
+
+  "memory": {
+    // The weights' card memory with the driver's compression (true) or without. Quantised weights do not shrink.
+    "compression": { "2": { "on": false, "source": { "basis": "estimate" } } }
+  },
+
+  "prompt": {
+    // Every matrix is read from tiles of its own form or unpacked: there is no int4 weight to multiply with directly.
+    "direct_rows": null,
+    // A sparse attention lies whole on one card: its choice of positions is not shared.
+    "selection": null,
+    // The kernels have one binary for short and long calls.
+    "short_calls": null,
+    // The delta net walks a chunk's rows in one call.
+    "recurrent_call_rows": null,
+    // There is no int8 pass.
+    "int8_bf16_rows": null,
+
+    // Every card computes every row between the big products: a write, a read and a norm of three streams a sublayer.
+    "row_split": {},
+    // The exchange between the cards: the chunks in flight; the partial sums cross as bf16 rows. A compute list waits for a crossing on a word.
+    "exchange": {
+      "2": { "lanes": 2, "waits": "word", "sums_l0": "bf16", "sums_l0_int8": "bf16",
+             "source": { "basis": "estimate" } }
+    },
+    // How a prompt is cut (mqb/prefill/cut.h). A row's bits do not depend on the chunk it is read in: multiple, grid. tail:
+    // the state is kept at the prompt's last block end too. margin: the prompt ends without a generation prompt, so a next
+    // turn repeats it whole.
+    // width: the prompt scratch a start plans first, 2,048 rows, which leaves the experts the most memory.
+    // wider: the scratch past `width` a start may plan, out of the memory that holds experts.
+    "cut": {
+      "2": { "width": [{ "rows": 2048 }],
+             "rows": [{ "from": 0, "rows": 2048 }, { "from": 8193, "rows": 4096 }],
+             "wider": [{ "rows": 4096, "over": 2048 }],
+             "joined": false, "runs": 16, "block": 2048, "grid": 64,
+             "l0": { "multiple": 64, "tail": 1, "margin": 1 },
+             "l0_int8": { "multiple": 64, "tail": 1, "margin": 1 },
+             "source": { "basis": "estimate" } }
+    }
+  },
+
+  "choices": {
+    // The numbers of requests at which the next round's draft is submitted behind a step's verify; null: at none.
+    "draft_behind_verify": { "2": { "requests": null, "source": { "basis": "estimate" } } },
+    // The share of its plain speed below which no request falls, averaged over its last rounds. The plain speed is what it
+    // would write without drafts beside the same requests. 1: nobody pays for the drafts of the others; lower: more text in
+    // total, and a request whose drafts are seldom kept writes that much slower; 0: nothing is held.
+    "plain_share": {
+      // No pair timed on this model: the value Qwen4-35B-A3B and Muse Glimmer 1.5 are timed with on two cards.
+      "2": { "share": 0.65, "source": { "basis": "estimate" } }
+    },
+    // Whether a request's drafts may branch. Every further row reads more experts: the prices say in which round one pays.
+    "draft_trees": true
+  },
+
+  // What a step, a draft pass and a prompt call take, in ms: the times the rounds are planned with until the server has
+  // timed its own. Derived: the plain step at 55 % of a card's byte floor; the lists at the ratios Qwen4-35B-A3B and
+  // Flash-Next have, whatever the requests (1.4 plain steps at 4 rows, 1.77 at 8, 2.6, 3.7 and 6.5 at 16, 32 and 64); a step of the drafting layer
+  // at 60 % of its floor; a prompt call at 9,200 ids a second behind 54 ms. The int8 pass does not exist: its calls are the lossless
+  // pass's.
+  "prices": {
+    "2": {
+      "depths": [4096],
+      "steps": [
+        { "rows": 1, "ms": [11.4] }, { "rows": 4, "ms": [16] }, { "rows": 8, "ms": [20.2] },
+        { "rows": 16, "ms": [29.6] }, { "rows": 32, "ms": [42.2] }, { "rows": 64, "ms": [74.1] }
+      ],
+      "passes": [{ "kind": "mtp", "rows": 1, "ms": [1.25] }, { "kind": "mtp", "rows": 16, "ms": [2] }],
+      "calls_l0": [{ "rows": 64, "ms": 60 }, { "rows": 256, "ms": 78 }, { "rows": 512, "ms": 102 }, { "rows": 1024, "ms": 150 },
+                   { "rows": 2048, "ms": 245 }, { "rows": 4096, "ms": 445 }],
+      "calls_l0_int8": [{ "rows": 64, "ms": 60 }, { "rows": 256, "ms": 78 }, { "rows": 512, "ms": 102 }, { "rows": 1024, "ms": 150 },
+                   { "rows": 2048, "ms": 245 }, { "rows": 4096, "ms": 445 }],
+      "source": { "basis": "estimate" }
+    }
+  },
+
+  // Of the maker's release, which has no generation_config.json: the id that ends an answer, and what a request that names
+  // nothing is sampled with. No presence penalty: the maker names none.
+  "sampling": { "release": { "end_id": 2, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 } }
+}

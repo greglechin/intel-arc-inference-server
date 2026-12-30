@@ -1,4 +1,4 @@
-// embed_gather.cl - the first kernel of a decode step.
+// embedding/step.cl - the first kernel of a decode step.
 //
 // The check that matters here is the **two-replay** one. Level Zero captures a
 // kernel's arguments at `zeCommandListAppendLaunchKernel` time, not at execute
@@ -6,7 +6,7 @@
 // as a kernel argument would be frozen into the list at capture and every
 // replay would gather the same row. This kernel instead reads the id out of the
 // shared-memory control block, which the host (or, from the second token on,
-// `argmax_stage2`) updates between replays. So: one closed list, executed
+// `head_argmax_stage2`) updates between replays. So: one closed list, executed
 // twice, with nothing rebound and only `Control::cur_token[0]` changed -
 // different rows must come out. That property is what the whole capture-once /
 // replay-per-token design rests on.
@@ -24,6 +24,7 @@
 
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/embedding/kernels.h"
 #include "kernels/kernels.h"
 #include "kernels/shape_suffix.h"   // kRefHidden: embed_gather_M1 is built at HIDDEN 5120
 #include "l0/cmdlist.h"
@@ -33,8 +34,8 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "model/qwen35.h"
-#include "runtime/control.h"
+#include "model/qwen38/qwen35.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 using Q = model::Qwen35;
@@ -43,7 +44,7 @@ constexpr uint32_t kM = 1;
 constexpr uint32_t kWG = 256;
 constexpr uint32_t kRows = 64;           // stand-in table depth
 constexpr uint16_t kSentinel = 0xA5A5;   // resid is prefilled with this
-constexpr uint32_t kBadRow = 0xDEAD0001u;  // embed_gather's debug_flag value
+constexpr uint32_t kBadRow = 0xDEAD0001u;  // embedding_step's debug_flag value
 
 struct Dev {
   l0::Context ctx{0};
@@ -83,13 +84,13 @@ int main() {
   l0::Mem embed(d.ctx, l0::MemKind::Device, table.size() * 2);
   d.imm.copy(embed.ptr(), table.data(), table.size() * 2);
   l0::Mem resid(d.ctx, l0::MemKind::Device, size_t{kM} * kernels::kRefHidden * 2);
-  l0::Mem ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-  runtime::Control* ctrl = ctrl_mem.as<runtime::Control>();
-  *ctrl = runtime::Control{};
+  l0::Mem ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+  mqb::blocks::Control* ctrl = ctrl_mem.as<mqb::blocks::Control>();
+  *ctrl = mqb::blocks::Control{};
   ctrl->n_active = kM;
 
-  l0::Module mod(d.ctx, kernels::path(kernels::embed_gather_variant(kM)));
-  l0::Kernel k = mod.kernel("embed_gather");
+  l0::Module mod(d.ctx, kernels::path(kernels::embedding::embed_gather_variant(kM)));
+  l0::Kernel k = mod.kernel("embedding_step");
   k.group_size(kWG);
   k.arg_ptr(0, ctrl_mem.ptr());
   k.arg_ptr(1, embed.ptr());
@@ -112,7 +113,7 @@ int main() {
   auto expect_row = [&](uint32_t row) {
     for (uint32_t j = 0; j < kernels::kRefHidden; ++j) CHECK_EQ(got[j], table[size_t{row} * kernels::kRefHidden + j]);
     CHECK_EQ(ctrl->debug_flag, 0u);
-    std::printf("embed_gather cur_token[0]=%u -> resid == embed row %u (5120 bf16 exact)\n", row,
+    std::printf("embedding_step cur_token[0]=%u -> resid == embed row %u (5120 bf16 exact)\n", row,
                 row);
   };
 
@@ -135,7 +136,7 @@ int main() {
     replay(bad);
     for (uint32_t j = 0; j < kernels::kRefHidden; ++j) CHECK_EQ(got[j], kSentinel);
     CHECK_EQ(ctrl->debug_flag, kBadRow);
-    std::printf("embed_gather cur_token[0]=%u (out of range) -> resid untouched, debug_flag=%#x\n",
+    std::printf("embedding_step cur_token[0]=%u (out of range) -> resid untouched, debug_flag=%#x\n",
                 bad, ctrl->debug_flag);
   }
 
@@ -150,7 +151,7 @@ int main() {
     l0::CmdList timed = l0::CmdList::regular(d.ctx);
     for (int i = 0; i < kIters; ++i) timed.launch(k, 1, kM);
     timed.close();
-    std::printf("embed_gather: %.2f us per token (%u-row L2-resident table)\n",
+    std::printf("embedding_step: %.2f us per token (%u-row L2-resident table)\n",
                 median_us(d, timed, kIters), kRows);
   }
 

@@ -12,7 +12,7 @@
 //             destination card loading from the peer), direction (0>1, 1>0, both at once), rows, dtype: ms a
 //             crossing (the wall of --reps back-to-back crossings / reps) and GB/s (a direction's bytes / its ms)
 //   event     a cross-device event round trip: card 0 signals, card 1's list waits and signals back, --reps times
-//   overlap   --gemms pf_gemm launches (2048 x 5120 x 1024, a slab of the per-card linears) on each card's compute
+//   overlap   --gemms linear_prompt_bf16 launches (2048 x 5120 x 1024, a slab of the per-card linears) on each card's compute
 //             list, alone; --reps fp32 crossings both ways on the copy engines, alone; both together - whether the
 //             copy engine hides the crossing behind the GEMMs and what each costs the other
 //
@@ -38,15 +38,14 @@
 #include "l0/error.h"
 #include "l0/memory.h"
 #include "l0/sync_event.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gemm.h"
-#include "runtime/prefill/gemm_l0.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/gemm.h"
+#include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
-namespace pf = runtime::prefill;
 
 constexpr uint32_t kHidden = 5120;
 
@@ -138,16 +137,16 @@ struct Card {
   bool bcs_wait() { return zeCommandListHostSynchronize(bcs, g_timeout_ns) == ZE_RESULT_SUCCESS; }
   void kernel_copy(const void* s, void* d, size_t n) {
     const uint32_t n4 = uint32_t(n / 16);
-    cx.launch(kc("ptpf_kernels", "ptpf_copy"), 1024, 1, 1, {pf::PtrArg(s), pf::PtrArg(d), pf::arg_val(n4)});
+    cx.launch(kc("ptpf_kernels", "ptpf_copy"), 1024, 1, 1, {mqb::prefill::PtrArg(s), mqb::prefill::PtrArg(d), mqb::prefill::arg_val(n4)});
   }
   void gemm() {
-    const pf::GemmBatch g{2048, kHidden, 1024, 1, kHidden, 1024, 1024, 0, 0, 0};
-    pf::gemm_l0(cx, kc, g, a.as<uint16_t>(), b.as<uint16_t>(), out.as<float>(), false);
+    const mqb::prefill::GemmBatch g{2048, kHidden, 1024, 1, kHidden, 1024, 1024, 0, 0, 0};
+    mqb::prefill::gemm_l0(cx, kc, g, a.as<uint16_t>(), b.as<uint16_t>(), out.as<float>(), false);
   }
 
   l0::Context& ctx;
-  pf::Context cx;
-  pf::KernelCache kc;
+  mqb::prefill::Context cx;
+  mqb::prefill::KernelCache kc;
   l0::Mem src, land;
   l0::Mem a, b, out;
   l0::CmdList imm;

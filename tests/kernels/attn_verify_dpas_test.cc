@@ -1,6 +1,6 @@
 // attn_verify_dpas_test - gates N1 / N2a / N2b on the card for the PRODUCTION binaries
-// attn_verify_dpas_M<M>_T32[_KV8] (src/kernels/attn_verify_dpas.cl at the CMake block's option line) followed by
-// the attn_v2_M<M>_T32[_KV8] binary's reduce - exactly the pair the capture binds.
+// attention_rows_M<M>_T32[_KV8] (src/kernels/attention/rows.cl at the CMake block's option line) followed by
+// the attention_step_walk_M<M>_T32[_KV8] binary's reduce - exactly the pair the capture binds.
 //
 //   attn_verify_dpas_test [<dump dir>]
 //
@@ -37,6 +37,7 @@
 #include "common/bf16.h"
 #include "common/kv8.h"
 #include "kernels/attn_verify_ref.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -45,9 +46,9 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/buffers.h"
-#include "runtime/control.h"
-#include "runtime/verify_attn.h"
+#include "model/qwen38/verify_attn.h"
+#include "model/qwen38/buffers.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 
@@ -57,9 +58,9 @@ namespace avr = attn_verify_ref;
 // gives 0.9999984 - 0.99999999, so the bar sits between the two: P in bf16 fails it.
 constexpr double kN1 = 0.999997;
 constexpr uint32_t kQH = 24, kKvH = 4, kHD = 256, kRow = kQH * kHD;
-constexpr uint32_t kTgt = runtime::DecodeScratch::kAttnV2Blocks, kPart = 258, kMaxM = 64;   // 64: part W
+constexpr uint32_t kTgt = model::q38::DecodeScratch::kAttnV2Blocks, kPart = 258, kMaxM = 64;   // 64: part W
 
-// The production option line's work-group (attn_verify_dpas.cl: 16 RB DS KS). The test reads the options from the
+// The production option line's work-group (attention/rows.cl: 16 RB DS KS). The test reads the options from the
 // binary's own reqd_work_group_size through the kernel properties instead of repeating CMake's line.
 uint32_t wg_of(l0::Kernel& k) {
   ze_kernel_properties_t p{};
@@ -89,7 +90,7 @@ struct Rig {
   l0::Queue q{ctx};
   l0::Fence fence{q};
   l0::CmdList imm = l0::CmdList::immediate(ctx);
-  l0::Mem ctrl{ctx, l0::MemKind::Shared, sizeof(runtime::Control)};
+  l0::Mem ctrl{ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)};
   std::unique_ptr<l0::Mem> k, v, ks, vs;
   l0::Mem aq{ctx, l0::MemKind::Device, size_t(kMaxM) * kRow * 4};
   l0::Mem ag{ctx, l0::MemKind::Device, size_t(kMaxM) * kRow * 4};
@@ -139,14 +140,15 @@ struct Rig {
   }
   // One launch at (pos, M) of the DPAS pair (dpas) or v2's pair; q / gate already uploaded; returns [M][6144].
   std::vector<uint16_t> run(uint32_t pos, uint32_t M, bool dpas) {
-    runtime::Control* c = ctrl.as<runtime::Control>();
+    mqb::blocks::Control* c = ctrl.as<mqb::blocks::Control>();
     c->pos = pos;
     c->n_active = M;
-    const std::string v2 = kv8 ? kernels::attn_v2_kv8_variant(M, kTgt) : kernels::attn_v2_variant(M, kTgt);
+    const std::string v2 = kv8 ? kernels::attention::attn_v2_kv8_variant(M,
+        kTgt) : kernels::attention::attn_v2_variant(M, kTgt);
     l0::Module& rm = mod(v2);
-    l0::Module& dm = dpas ? mod(kernels::attn_verify_dpas_variant(M, kTgt, kv8)) : rm;
-    const char* dn = dpas ? (kv8 ? "attn_verify_dpas_kv8" : "attn_verify_dpas")
-                          : (kv8 ? "attn_decode_v2_kv8" : "attn_decode_v2");
+    l0::Module& dm = dpas ? mod(kernels::attention::attn_verify_dpas_variant(M, kTgt, kv8)) : rm;
+    const char* dn = dpas ? (kv8 ? "attention_rows_kv8" : "attention_rows")
+                          : (kv8 ? "attention_step_walk_kv8" : "attention_step_walk");
     l0::Kernel dec(dm, dn);
     dec.group_size(dpas ? wg_of(dec) : 256);
     uint32_t a = 0;
@@ -157,7 +159,7 @@ struct Rig {
     dec.arg_ptr(a++, v->ptr());
     if (kv8) dec.arg_ptr(a++, vs->ptr());
     dec.arg_ptr(a++, part.ptr());
-    l0::Kernel red(rm, kv8 ? "attn_reduce_v2_kv8" : "attn_reduce_v2");
+    l0::Kernel red(rm, kv8 ? "attention_step_walk_reduce_kv8" : "attention_step_walk_reduce");
     red.group_size(256);
     red.arg_ptr(0, ctrl.ptr());
     red.arg_ptr(1, part.ptr());

@@ -1,16 +1,16 @@
-// The draft-tree builds of the 16-row list's full attention (src/kernels/tree_desc.h): attn_prep_M16_TREE (RoPE at
-// pos + the row's depth, K / V at slot pos + m) and attn_verify_dpas_M16_T8_TREE (a row's list keys its ancestors and
-// itself) with its reduce attn_v2_M16_T8_TREE, against the one form's 16-row binaries (the 8-row line in two row
-// chunks of 8 at 8 key blocks, attn_verify_dpas_M16_T8 and attn_v2_M16_T8).
+// The draft-tree builds of the 16-row list's full attention (src/kernels/drafter/tree_desc.h): attention_step_prep_M16_TREE (RoPE at
+// pos + the row's depth, K / V at slot pos + m) and attention_rows_M16_T8_TREE (a row's list keys its ancestors and
+// itself) with its reduce attention_step_walk_M16_T8_TREE, against the one form's 16-row binaries (the 8-row line in two row
+// chunks of 8 at 8 key blocks, attention_rows_M16_T8 and attention_step_walk_M16_T8).
 //   1. chain: a chain's tree gives every partial and output word of the production attention, and every q, gate, K
-//      and V word of the production attn_prep, at 0 .. 32k keys and 16 / 15 active rows;
+//      and V word of the production attention_step_prep, at 0 .. 32k keys and 16 / 15 active rows;
 //   2. siblings: a row's partials and output are bit for bit the same when every list slot off its ancestors holds other
 //      K / V and the rest of the tree changes (random trees of 15 at 4k and 32k, the row's path kept);
-//   3. prep: row m of attn_prep's TREE build at depth d is the production row m at position pos + d - m (its K / V at
+//   3. prep: row m of attention_step_prep's TREE build at depth d is the production row m at position pos + d - m (its K / V at
 //      slot pos + m), bit for bit;
 //   4. path: row i of a tree against the production row at its depth d over the chain of its path (the ancestors' K / V
 //      at pos .. pos + d): every partial and output word bit for bit.
-//   attn_tree_test [--bench]   --bench: the production and TREE attention (with its attn_verify_tree_pv; a chain, a
+//   attn_tree_test [--bench]   --bench: the production and TREE attention (with its attention_rows_tree_pv; a chain, a
 //                              random tree of 15) at 16 rows, 512, 4k and 32k keys, us a launch.
 #include <algorithm>
 #include <chrono>
@@ -26,17 +26,19 @@
 
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
+#include "mqb/blocks/control.h"
+#include "mqb/blocks/row_moves.h"
 #include "prefill/pf_harness.h"
-#include "runtime/control.h"
 
 namespace {
 constexpr uint32_t M = 16, kCapacity = 33000, kKvRow = 1024, kRow = 6144, kHeads = 24, kBlocks = 8, kHd = 256, kChunks = 2;
 constexpr size_t kPart = size_t(kHeads) * kBlocks * M * 258;
 
 // parent[r] for r = 1..15 (row 0 the anchor): the tree's depth and ancestor masks into `t`, a chain where parent is empty
-void set_tree(runtime::Control* c, const std::vector<uint8_t>& parent) {
-  runtime::TreeDesc& t = c->tree;
+void set_tree(mqb::blocks::Control* c, const std::vector<uint8_t>& parent) {
+  mqb::blocks::TreeDesc& t = c->tree;
   std::memset(&t, 0, sizeof t);
   t.rows = M;
   t.anc[0] = 1;
@@ -64,13 +66,14 @@ struct Attn {
   l0::CmdList list;
   std::unique_ptr<l0::Kernel> pv;   // the TREE build's second entry: the rows off the top-1 chain
   Attn(pf_harness::Dev& d, bool tree, l0::Mem& control, l0::Mem& q, l0::Mem& gate, l0::Mem& k, l0::Mem& v)
-      : module(d.ctx, kernels::path(tree ? kernels::attn_verify_dpas_tree_variant()
-                                         : kernels::attn_verify_dpas_variant(M, kBlocks, false))),
-        red_module(d.ctx, kernels::path(tree ? kernels::attn_v2_tree_variant() : kernels::attn_v2_variant(M, kBlocks))),
-        dec(module.kernel("attn_verify_dpas")), reduce(red_module.kernel("attn_reduce_v2")),
+      : module(d.ctx, kernels::path(tree ? kernels::attention::attn_verify_dpas_tree_variant()
+                                         : kernels::attention::attn_verify_dpas_variant(M, kBlocks, false))),
+        red_module(d.ctx, kernels::path(tree ?
+            kernels::attention::attn_v2_tree_variant() : kernels::attention::attn_v2_variant(M, kBlocks))),
+        dec(module.kernel("attention_rows")), reduce(red_module.kernel("attention_step_walk_reduce")),
         partial(d.ctx, l0::MemKind::Device, (kPart + 16) * 4),
         out(d.ctx, l0::MemKind::Device, (size_t(M) * kRow + 16) * 2),
-        tfix(d.ctx, l0::MemKind::Device, kernels::attn_tree_fix_bytes()), list(l0::CmdList::regular(d.ctx)) {
+        tfix(d.ctx, l0::MemKind::Device, kernels::attention::attn_tree_fix_bytes()), list(l0::CmdList::regular(d.ctx)) {
     ze_kernel_properties_t p{};
     p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
     CHECK(zeKernelGetProperties(dec.handle(), &p) == ZE_RESULT_SUCCESS && p.requiredGroupSizeX >= 16);
@@ -83,7 +86,7 @@ struct Attn {
     if (tree) dec.arg_ptr(5, tfix.ptr());
     list.launch(dec, kChunks, 4, kBlocks);
     if (tree) {
-      pv = std::make_unique<l0::Kernel>(module.kernel("attn_verify_tree_pv"));
+      pv = std::make_unique<l0::Kernel>(module.kernel("attention_rows_tree_pv"));
       pv->group_size(256);
       pv->arg_ptr(0, control.ptr()); pv->arg_ptr(1, v.ptr()); pv->arg_ptr(2, tfix.ptr()); pv->arg_ptr(3, partial.ptr());
       list.launch(*pv, 2 * M, kHeads);
@@ -115,7 +118,7 @@ bool same_row_partials(const std::vector<uint32_t>& a, const std::vector<uint32_
   return true;
 }
 
-// the attention launch (and the TREE build's attn_verify_tree_pv after it), us a launch
+// the attention launch (and the TREE build's attention_rows_tree_pv after it), us a launch
 double time_us(pf_harness::Dev& d, Attn& a, uint32_t reps) {
   l0::CmdList list = l0::CmdList::regular(d.ctx);
   for (uint32_t i = 0; i < reps; ++i) {
@@ -130,6 +133,63 @@ double time_us(pf_harness::Dev& d, Attn& a, uint32_t reps) {
   d.fence.wait();
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
 }
+
+// The moves of a kept path's rows (mqb::blocks::RowMover) against a copy a move, in the order they were added: every
+// byte of every buffer, for kinds of several row sizes and steps, more buffers than one launch takes, no move to as
+// many as a list has rows, and rows that one move writes and a later one reads. Two rows are the same one or lie apart,
+// as every model's do: a work-item moves its own words of each row, so rows that overlap in part have no order.
+void row_moves(pf_harness::Dev& d) {
+  const std::unique_ptr<mqb::blocks::RowMover> mover = mqb::blocks::RowMover::make(d.ctx);
+  if (!mover) return void(std::printf("row moves: this build has no mover's kernel, skipped\n"));
+  struct Kind {
+    uint32_t buffers;
+    size_t row, step;
+  };
+  constexpr Kind kKinds[] = {{1, 10240, 10240}, {17, 2048, 2048}, {3, 96, 32}, {40, 514, 2}};
+  constexpr uint32_t kRows = 96;   // a buffer's
+  const auto place = [](const Kind& k) { return k.row == k.step ? k.row : k.row + k.step; };   // the bytes from a row to the next
+  std::mt19937 g(29);
+  std::vector<std::vector<l0::Mem>> moved, copied;
+  for (const Kind& k : kKinds) {
+    moved.emplace_back(), copied.emplace_back();
+    std::vector<void*> at;
+    for (uint32_t b = 0; b < k.buffers; ++b) {
+      std::vector<uint16_t> h(kRows * place(k) / 2);
+      for (uint16_t& w : h) w = uint16_t(g());
+      moved.back().push_back(pf_harness::upload(d.ctx, d.imm, h));
+      copied.back().push_back(pf_harness::upload(d.ctx, d.imm, h));
+      at.push_back(moved.back().back().ptr());
+    }
+    mover->kind(std::move(at), k.row, k.step);
+  }
+  mover->record();
+  size_t moves = 0;
+  for (const uint32_t n : {0u, 1u, 7u, mqb::blocks::RowMover::kMost}) {
+    for (uint32_t i = 0; i < std::size(kKinds); ++i) {
+      const Kind& k = kKinds[i];
+      uint64_t last = 0;
+      for (uint32_t m = 0; m < n; ++m) {
+        const uint64_t source = m % 3 == 2 ? last : g() % kRows, target = (source + 1 + g() % (kRows - 1)) % kRows;
+        const uint64_t from = source * place(k), to = target * place(k);
+        mover->add(m % 4, i, from, to);
+        last = target, ++moves;
+        for (const l0::Mem& b : copied[i]) d.imm.copy(b.as<uint8_t>() + to, b.as<uint8_t>() + from, k.row);
+      }
+    }
+    mover->fill();
+    d.q.execute(mover->list(), &d.fence);
+    d.fence.wait();
+    for (uint32_t i = 0; i < std::size(kKinds); ++i)
+      for (uint32_t b = 0; b < kKinds[i].buffers; ++b) {
+        std::vector<uint8_t> a(moved[i][b].size()), want(a.size());
+        d.imm.copy(a.data(), moved[i][b].ptr(), a.size());
+        d.imm.copy(want.data(), copied[i][b].ptr(), want.size());
+        if (a != want) std::printf("row moves: rows of %zu bytes, buffer %u, %u moves: other bytes than the copies'\n", kKinds[i].row, b, n);
+        CHECK(a == want);
+      }
+  }
+  std::printf("row moves: %zu moves in %zu kinds of rows, every byte a copy's\n", moves, std::size(kKinds));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -138,8 +198,8 @@ int main(int argc, char** argv) {
   l0::Mem k(d.ctx, l0::MemKind::Device, size_t(kCapacity) * kKvRow * 2), v(d.ctx, l0::MemKind::Device, k.size());
   l0::Mem q(d.ctx, l0::MemKind::Device, size_t(M) * kRow * 4), gate(d.ctx, l0::MemKind::Device, q.size());
   l0::Mem q2(d.ctx, l0::MemKind::Device, q.size()), gate2(d.ctx, l0::MemKind::Device, q.size());
-  l0::Mem control(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-  auto* c = control.as<runtime::Control>();
+  l0::Mem control(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+  auto* c = control.as<mqb::blocks::Control>();
   {
     std::vector<uint16_t> h(k.size() / 2);
     for (size_t i = 0; i < h.size(); ++i)
@@ -158,7 +218,7 @@ int main(int argc, char** argv) {
 
   if (bench) {
     for (uint32_t pos : {512u - M, 4096u - M, 32768u - M}) {
-      *c = runtime::Control{};
+      *c = mqb::blocks::Control{};
       c->pos = pos;
       c->n_active = M;
       set_tree(c, {});
@@ -172,7 +232,7 @@ int main(int argc, char** argv) {
         set_tree(c, branchy);
         bt = std::min(bt, time_us(d, tree, 200));
       }
-      std::printf("bench keys=%u attn_verify_dpas M16 T8 %.2f us, TREE chain %.2f us (%.3fx), a random tree of 15 %.2f us "
+      std::printf("bench keys=%u attention_rows M16 T8 %.2f us, TREE chain %.2f us (%.3fx), a random tree of 15 %.2f us "
                   "(%.3fx)\n", pos + M, a, b, b / a, bt, bt / a);
     }
     return 0;
@@ -182,7 +242,7 @@ int main(int argc, char** argv) {
   size_t cases = 0;
   for (uint32_t pos : {0u, 1u, 31u, 2047u, 4080u, 4096u, 11585u, 32752u}) {
     for (uint32_t active : {M, M - 1}) {
-      *c = runtime::Control{};
+      *c = mqb::blocks::Control{};
       c->pos = pos;
       c->n_active = active;
       set_tree(c, {});
@@ -203,11 +263,11 @@ int main(int argc, char** argv) {
   for (uint32_t pos : {4096u - M, 32768u - M}) {
     for (int t = 0; t < 4; ++t) {
       const std::vector<uint8_t> parent = random_tree(g);
-      *c = runtime::Control{};
+      *c = mqb::blocks::Control{};
       c->pos = pos;
       c->n_active = M;
       set_tree(c, parent);
-      const runtime::TreeDesc base = c->tree;
+      const mqb::blocks::TreeDesc base = c->tree;
       tree.run(d);
       const std::vector<uint32_t> p0 = tree.partials(d);
       const std::vector<uint16_t> o0 = tree.outs(d);
@@ -289,8 +349,9 @@ int main(int argc, char** argv) {
   // 3. prep
   {
     constexpr uint32_t kQkvN = 14336, kS = 2, kRot = 64;
-    l0::Module pm(d.ctx, kernels::path(kernels::attn_prep_variant(M))), tm(d.ctx, kernels::path(kernels::attn_prep_tree_variant()));
-    l0::Kernel pk = pm.kernel("attn_prep"), tk = tm.kernel("attn_prep");
+    l0::Module pm(d.ctx, kernels::path(kernels::attention::attn_prep_variant(M))), tm(d.ctx,
+        kernels::path(kernels::attention::attn_prep_tree_variant()));
+    l0::Kernel pk = pm.kernel("attention_step_prep"), tk = tm.kernel("attention_step_prep");
     const auto part = pf_harness::random_f32(size_t(kS) * M * kQkvN, 401, 0.0f, 1.0f);
     const auto small = pf_harness::random_f32(512, 402, 0.0f, 0.2f);
     std::vector<float> rope(size_t(kCapacity) * kRot);
@@ -307,8 +368,8 @@ int main(int argc, char** argv) {
         tg(d.ctx, l0::MemKind::Device, qb);
     l0::Mem pk_k(d.ctx, l0::MemKind::Device, k.size()), pk_v(d.ctx, l0::MemKind::Device, k.size()),
         tk_k(d.ctx, l0::MemKind::Device, k.size()), tk_v(d.ctx, l0::MemKind::Device, k.size());
-    l0::Mem pctl(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-    auto* pc = pctl.as<runtime::Control>();
+    l0::Mem pctl(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+    auto* pc = pctl.as<mqb::blocks::Control>();
     const auto bind = [&](l0::Kernel& kn, l0::Mem& ctl, l0::Mem& oq, l0::Mem& og, l0::Mem& ok, l0::Mem& ov) {
       kn.group_size(256);
       kn.arg_ptr(0, ctl.ptr()); kn.arg_ptr(1, dpart.ptr()); kn.arg_ptr(2, dsmall.ptr()); kn.arg_ptr(3, drope.ptr());
@@ -324,7 +385,7 @@ int main(int argc, char** argv) {
     const size_t qrow = size_t(kHeads) * kHd * 4, kvrow = size_t(kKvRow) * 2;
     for (uint32_t pos : {16u, 4080u, 32752u})
       for (int t = 0; t < 3; ++t) {
-        *c = runtime::Control{};
+        *c = mqb::blocks::Control{};
         c->pos = pos;
         c->n_active = M;
         set_tree(c, t == 0 ? std::vector<uint8_t>{} : random_tree(g));
@@ -332,7 +393,7 @@ int main(int argc, char** argv) {
         for (uint32_t m = 0; m < M; ++m) {
           if (t == 0 && m > 0) break;   // the chain's: one production run at pos covers every row
           const uint32_t dep = c->tree.depth[m];
-          *pc = runtime::Control{};
+          *pc = mqb::blocks::Control{};
           pc->pos = t == 0 ? pos : pos + dep - m;
           pc->n_active = M;
           d.run(pk, 28, M);
@@ -349,6 +410,7 @@ int main(int argc, char** argv) {
         }
       }
   }
+  row_moves(d);
   std::printf("attn_tree_test: %zu cases PASS\n", cases);
   return 0;
 }

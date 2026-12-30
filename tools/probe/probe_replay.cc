@@ -1,7 +1,7 @@
 // probe_replay: fixed cost per kernel inside a replayed regular command list.
 // One in-order list with N launches, closed once, executed 1000x with a fence.
-// Reports us per replay and us per kernel for N in {1, 250, 700}, for noop
-// and for ctrl_read (which reads a shared-memory dword, like every decode
+// Reports us per replay and us per kernel for N in {1, 250, 700}, for support_noop
+// and for support_ctrl_read (which reads a shared-memory dword, like every decode
 // kernel will). Each N also in the grouped list (l0::CmdList::regular_grouped,
 // no in-order flag): a barrier ahead of every launch (what a decode list pays at
 // each real dependency), launches in groups of two, and one group of all N - the
@@ -40,7 +40,7 @@ int main() {
   ctrl.as<uint32_t>()[0] = 7;
 
   struct Case { const char* bin; const char* fn; bool has_ctrl; };
-  const Case cases[] = {{"noop", "noop", false}, {"ctrl_read", "ctrl_read", true}};
+  const Case cases[] = {{"support_noop", "support_noop", false}, {"support_ctrl_read", "support_ctrl_read", true}};
   std::printf("| kernel | list | N | us/replay | us/kernel |\n|---|---|---|---|---|\n");
   {
     l0::CmdList empty = l0::CmdList::regular(ctx);

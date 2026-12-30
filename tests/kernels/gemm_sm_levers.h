@@ -1,16 +1,16 @@
 #pragma once
-// gemm_sm_levers.h - alternate builds of the six Qwen3.8 rows of kernels::kSmallMTuning, held to N2 / N3 at every M
+// gemm_sm_levers.h - alternate builds of the six Qwen3.8 rows of kernels::linear::kSmallMTuning, held to N2 / N3 at every M
 // (tests/kernels/gemm_sm_test --levers) and timed by tools/probe/probe_small_m prod. tools/probe/CMakeLists.txt builds
 // exactly these at M = 2..8 and 16 (GEMM_SM_LEVERS there - same order).
 #include <vector>
 
-#include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
 
 namespace gemm_sm {
 
 //                                 K      N      S  L  wg     magic  g256   blk2d
-inline const std::vector<kernels::SmallMTuning>& lever_rows() {
-  static const std::vector<kernels::SmallMTuning> v = {
+inline const std::vector<kernels::linear::SmallMTuning>& lever_rows() {
+  static const std::vector<kernels::linear::SmallMTuning> v = {
       {5120, 16384, 1, 1, false, false, false, false},   // qkv||z  base (shift dequant, 128 GRF)
       {5120, 16384, 1, 1, false, true, true, false},     // qkv||z  magic + 256 GRF
       {6144, 5120, 4, 0, false, false, false, true},     // out_proj / o_proj  base
@@ -28,8 +28,8 @@ inline const std::vector<kernels::SmallMTuning>& lever_rows() {
   return v;
 }
 
-// The DFlash drafters' int4 layout-1 linears at the block's 8 rows (kernels::kSmallMTuning's rows the captures bind, at
-// kernels::dflash::int4_slices' S) with alternate thread shapes and load paths (gemm_sm.cl COLS_SG, NT, WPF,
+// The DFlash drafters' int4 layout-1 linears at the block's 8 rows (kernels::linear::kSmallMTuning's rows the captures bind, at
+// kernels::drafter::int4_slices' S) with alternate thread shapes and load paths (linear/rows.cl COLS_SG, NT, WPF,
 // XA2D). Each arm keeps every column's chain and order, so its output is bitwise the row's plain form (those knobs
 // off). tools/probe/CMakeLists.txt builds the plain form and every arm
 // (GEMM_SM_DRAFTER there - the same rows and arms); probe_gemv --sm-arms times them against the plain form, gemm_sm_test
@@ -74,15 +74,15 @@ inline const std::vector<DrafterArm>& drafter_arms() {
   return v;
 }
 // the row's plain form: the knobs the arms set, off
-inline kernels::SmallMTuning drafter_plain(const kernels::SmallMTuning& t) {
-  kernels::SmallMTuning p = t;
+inline kernels::linear::SmallMTuning drafter_plain(const kernels::linear::SmallMTuning& t) {
+  kernels::linear::SmallMTuning p = t;
   p.cols_sg = 0;
   p.nt = 1;
   p.wpf = p.xa2d = false;
   return p;
 }
-inline kernels::SmallMTuning drafter_arm(const kernels::SmallMTuning& t, const DrafterArm& a) {
-  kernels::SmallMTuning p = drafter_plain(t);
+inline kernels::linear::SmallMTuning drafter_arm(const kernels::linear::SmallMTuning& t, const DrafterArm& a) {
+  kernels::linear::SmallMTuning p = drafter_plain(t);
   p.cols_sg = a.half ? (t.wg ? 1 : 2) : 0;
   p.nt = a.nt;
   p.wpf = a.wpf;
@@ -90,4 +90,4 @@ inline kernels::SmallMTuning drafter_arm(const kernels::SmallMTuning& t, const D
   return p;
 }
 
-}  // namespace gemm_sm
+}  // namespace linear_rows

@@ -1,7 +1,7 @@
 // Slab-interleaved dequant + `pf_gemm_bf16_slab` on ONE Level Zero
 // in-order immediate list, with ZERO host waits between the dequant and the
 // GEMM of each slab. The protocol and the names (C1 / C2 / C3 / C4) are
-// `probe_dequant_slab.cc`'s; the GEMM is `pf_gemm_bf16` / `pf_gemm_bf16_slab` everywhere.
+// `probe_dequant_slab.cc`'s; the GEMM is `linear_prompt_bf16_bf16` / `pf_gemm_bf16_slab` everywhere.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -20,12 +20,12 @@
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
-#include "runtime/prefill/context.h"
+#include "mqb/prefill/context.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 
 // gate‖up -- the shape 2048 divides exactly.
 constexpr uint32_t kK = 5120;
@@ -85,7 +85,7 @@ uint64_t raw_start(const l0::Event& e, uint64_t mask) {
 
 int main() {
   l0::Context ctx(0);
-  runtime::prefill::Context cx(ctx);
+  mqb::prefill::Context cx(ctx);
   std::printf("# P-B: slab dequant + pf_gemm_bf16_slab, ONE L0 list, zero host waits\n");
   std::printf("# L0 device: %s\n", ctx.name().c_str());
   std::printf("# shape: gate|up K=%u N=%u layout 0 [K][N]; GEMM at M=%u\n", kK, kN, kM);
@@ -114,10 +114,10 @@ int main() {
     up.copy(ds.ptr(), w0.scales.data(), w0.scales.size() * sizeof(uint16_t));
   }
 
-  l0::Module prod_mod(ctx, kernels::path("pf_dequant_tile_K5120_N34816_L0_T0"));
-  l0::Kernel prod = prod_mod.kernel("pf_dequant_tile");
-  l0::Module pfmod(ctx, kernels::path("pf_gemm_bf16"));
-  l0::Kernel pf_full = pfmod.kernel("pf_gemm_bf16");
+  l0::Module prod_mod(ctx, kernels::path("linear_unpack_int4_tile_K5120_N34816_L0_T0"));
+  l0::Kernel prod = prod_mod.kernel("linear_unpack_int4_tile");
+  l0::Module pfmod(ctx, kernels::path("linear_prompt_bf16_bf16"));
+  l0::Kernel pf_full = pfmod.kernel("linear_prompt_bf16_bf16");
   l0::Kernel pf_slab = pfmod.kernel("pf_gemm_bf16_slab");
 
   const uint32_t kWidths[] = {1024, 2048};
@@ -127,7 +127,7 @@ int main() {
   for (uint32_t ns : kWidths) {
     slab_mods.push_back(
         std::make_unique<l0::Module>(ctx, kernels::path("pds_K5120_N34816_NS" + std::to_string(ns))));
-    slab_ks.push_back(std::make_unique<l0::Kernel>(slab_mods.back()->kernel("pf_dequant_slab")));
+    slab_ks.push_back(std::make_unique<l0::Kernel>(slab_mods.back()->kernel("linear_unpack_int4_1024")));
   }
   auto kernel_for = [&](uint32_t ns) -> l0::Kernel& {
     for (size_t i = 0; i < kNumWidths; ++i)
@@ -172,8 +172,8 @@ int main() {
   const double gflop = 2.0 * double(kM) * kK * kN / 1e9;
   std::printf("\n## controls (measured, this probe's own harness)\n");
   std::printf("| control | ms | rate |\n|---|---:|---:|\n");
-  std::printf("| C1 full dequant (pf_dequant_tile) | %.3f | - |\n", t_dq_full);
-  std::printf("| C2 pf_gemm_bf16 full width | %.3f | %.2f TFLOP/s |\n", t_gemm_full, gflop / t_gemm_full);
+  std::printf("| C1 full dequant (linear_unpack_int4_tile) | %.3f | - |\n", t_dq_full);
+  std::printf("| C2 linear_prompt_bf16_bf16 full width | %.3f | %.2f TFLOP/s |\n", t_gemm_full, gflop / t_gemm_full);
   std::printf("| C3 two-pass, host wait between (C1 then C2) | %.3f | sum model %.3f, %+.2f%% |\n",
               t_twopass, t_dq_full + t_gemm_full, 100.0 * (t_twopass / (t_dq_full + t_gemm_full) - 1.0));
 
@@ -201,7 +201,7 @@ int main() {
              static_cast<const char*>(dc_lever.ptr()) + size_t(r) * kN * 4, sl.ns * 4);
     }
     correctness_ok = std::memcmp(h1.ptr(), h2.ptr(), h1.size()) == 0;
-    std::printf("\nslab GEMM (pf_gemm_bf16_slab, Ns=2048, n0=0) vs full GEMM (pf_gemm_bf16), "
+    std::printf("\nslab GEMM (pf_gemm_bf16_slab, Ns=2048, n0=0) vs full GEMM (linear_prompt_bf16_bf16), "
                 "%zu output elements: %s\n",
                 size_t(kM) * sl.ns, correctness_ok ? "**bitwise identical**" : "**DIFFER**");
   }

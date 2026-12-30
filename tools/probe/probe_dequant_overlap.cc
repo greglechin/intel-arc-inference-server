@@ -21,7 +21,7 @@
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
-#include "runtime/prefill/context.h"
+#include "mqb/prefill/context.h"
 
 namespace {
 
@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
   }
   if (enumerate_only) return 0;
 
-  runtime::prefill::Context cx(ctx);
+  mqb::prefill::Context cx(ctx);
 
   // The alternate immediate list: the same shape prefill::Context builds
   // (IN_ORDER + ASYNCHRONOUS) on a different ordinal/index. Created here rather
@@ -230,9 +230,9 @@ int main(int argc, char** argv) {
     }
   }
 
-  l0::Module module(ctx, kernels::path("pf_dequant_tile_K" + std::to_string(kK) + "_N" +
+  l0::Module module(ctx, kernels::path("linear_unpack_int4_tile_K" + std::to_string(kK) + "_N" +
                                        std::to_string(kN) + "_L0_T0"));
-  l0::Kernel kernel = module.kernel("pf_dequant_tile");
+  l0::Kernel kernel = module.kernel("linear_unpack_int4_tile");
 
   // Appends one dequant of weight copy `i&1` into scratch slot `slot` on the L0
   // immediate list. Returns immediately: the list is ASYNCHRONOUS (context.cc).

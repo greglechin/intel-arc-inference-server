@@ -1,5 +1,5 @@
 // one card: Inkling's full-visit decode / verify attention at depth, kernels only - the
-// production kol_attn pair beside probe builds of it (tools/probe/CMakeLists.txt). One arm is one list of `visits`
+// production attention_step_window pair beside probe builds of it (tools/probe/CMakeLists.txt). One arm is one list of `visits`
 // launch pairs (decode + reduce), each visit on its OWN cache over incompressible random data, timed as interleaved
 // rounds after a warm-up; the medians, the bytes the visits' caches hold over the time, and each arm's ratio to the
 // first are printed. After each depth every arm runs once more and its outputs are compared word for word with arm
@@ -8,14 +8,14 @@
 // The binary's name gives its form: _KV8 the int8 cache, _T<n>_ its key blocks (the partial table's TGT), _Q12KV4_ a
 // tp card's half heads (every arm the first binary's heads).
 //   probe_ink_attn_depth pf<rows> <visits> <depths,...> <binary> [<binary> ...]
-// the prompt flash (kol_pf_flash_attn, a full visit's PAIR form) over a <rows>-row turn at each depth; a *_VERIFY
-// binary walks the keys in 32 spans from the Control block (the deep verify's form), then kol_pf_flash_merge.
+// the prompt flash (attention_prompt_window, a full visit's PAIR form) over a <rows>-row turn at each depth; a *_VERIFY
+// binary walks the keys in 32 spans from the Control block (the deep verify's form), then attention_prompt_window_merge.
 //   probe_ink_attn_depth rows<R>x<N> <visits> <depths,...> <binary> [<binary> ...]
 // a row step's attention: R requests of N rows each, every request's first row at the depth, each on its own pages
-// (full visits) or ring (a binary with W1024: the window visits); a kol_attn_M<R N>_..._ROWS binary (decode + reduce,
-// a work-group a run) or a kol_pf_flash_attn_..._ROWS one (the DPAS row form over 32 spans, then the merge). The
+// (full visits) or ring (a binary with W1024: the window visits); a attention_step_window_M<R N>_..._ROWS binary (decode + reduce,
+// a work-group a run) or a attention_prompt_window_..._ROWS one (the DPAS row form over 32 spans, then the merge). The
 // outputs are compared with arm 0's as the largest difference of a value in bf16 ulp of the larger magnitude.
-// With one request (rows1x<N>) a kol_attn_M<N>_..._PAGED binary is a request's own verify build on its page table
+// With one request (rows1x<N>) a attention_step_window_M<N>_..._PAGED binary is a request's own verify build on its page table
 // (an _RS2 one: its rows over grid z in two), what a lone verify runs without the row table.
 #include <algorithm>
 #include <chrono>
@@ -37,8 +37,8 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/batch_rows.h"
-#include "runtime/control.h"
+#include "mqb/blocks/batch_rows.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -112,10 +112,10 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
     arm.row_split = arm.binary.find("_RS2") != std::string::npos ? 2 : 1;
     arm.kv8 = arm.binary.find("_KV8") != std::string::npos;
     arm.window = arm.binary.find("_W1024") != std::string::npos;
-    arm.flash = arm.binary.starts_with("kol_pf_flash_attn");
+    arm.flash = arm.binary.starts_with("attention_prompt_window");
     (arm.window ? anyw : arm.kv8 ? any8 : anyf) = true;
     arm.module = std::make_unique<l0::Module>(ctx, kernels::path(arm.binary));
-    arm.part = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(kQ) * std::max(kSpans, 32u) * M * (kHd + 2) * 4);   // kol_attn: 32 blocks
+    arm.part = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(kQ) * std::max(kSpans, 32u) * M * (kHd + 2) * 4);   // attention_step_window: 32 blocks
     arm.out = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(M) * kQ * kHd * 2);
   }
   // Each visit's own pool (R requests x `pages` pages, request r's at r x pages) or rings (R x 4096 rows).
@@ -154,12 +154,12 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
       sinks(ctx, l0::MemKind::Device, size_t(M) * 64 * 4), gate(ctx, l0::MemKind::Device, size_t(M) * kQ * kHd * 4);
   for (l0::Mem* m : {&q, &relq, &rel_table, &sinks, &gate})
     seed(ctx, imm, m->ptr(), m->size(), 7, 0x807FFFFFu, 0x3D000000u);
-  l0::Mem ctrl_mem(ctx, l0::MemKind::Host, sizeof(runtime::Control));
-  auto* ctrl = static_cast<runtime::Control*>(ctrl_mem.ptr());
+  l0::Mem ctrl_mem(ctx, l0::MemKind::Host, sizeof(mqb::blocks::Control));
+  auto* ctrl = static_cast<mqb::blocks::Control*>(ctrl_mem.ptr());
   std::memset(ctrl, 0, sizeof(*ctrl));
   ctrl->n_active = M;
-  l0::Mem rows_mem(ctx, l0::MemKind::Host, sizeof(runtime::BatchRowTable));
-  auto* rows = static_cast<runtime::BatchRowTable*>(rows_mem.ptr());
+  l0::Mem rows_mem(ctx, l0::MemKind::Host, sizeof(mqb::blocks::BatchRowTable));
+  auto* rows = static_cast<mqb::blocks::BatchRowTable*>(rows_mem.ptr());
   const uint32_t ring_stride = kRing * kKv * kHd;
 
   const auto record = [&](RowArm& arm) {
@@ -168,7 +168,7 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
     for (uint32_t v = 0; v < visits; ++v) {
       void* kc = (arm.window ? kw : arm.kv8 ? k8 : k16)[v]->ptr();
       void* vc = (arm.window ? vw : arm.kv8 ? v8 : v16)[v]->ptr();
-      auto& f = arm.kernels.emplace_back(arm.module->kernel(arm.flash ? "kol_pf_flash_attn" : "kol_attn_decode"));
+      auto& f = arm.kernels.emplace_back(arm.module->kernel(arm.flash ? "attention_prompt_window" : "attention_step_window"));
       uint32_t i = 0;
       if (arm.flash) {
         f.group_size(16 * 2 * 3);
@@ -204,7 +204,7 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
       if (!arm.window) f.arg_ptr(i++, page_table.ptr());
       if (arm.flash) arm.list->launch(f, R, kKv, kSpans);
       else arm.list->launch(f, kKv, kSpans, arm.plain ? arm.row_split : R);
-      auto& red = arm.kernels.emplace_back(arm.module->kernel(arm.flash ? "kol_pf_flash_merge" : "kol_attn_reduce"));
+      auto& red = arm.kernels.emplace_back(arm.module->kernel(arm.flash ? "attention_prompt_window_merge" : "attention_step_window_reduce"));
       red.group_size(kHd);
       if (arm.flash) {
         red.arg_ptr(0, arm.part->ptr());
@@ -239,7 +239,7 @@ int rows_main(uint32_t R, uint32_t N, uint32_t visits, const std::vector<uint32_
   };
   for (const uint32_t depth : depths) {
     ctrl->pos = depth;   // a request's own build's first row
-    *rows = runtime::BatchRowTable{};
+    *rows = mqb::blocks::BatchRowTable{};
     for (uint32_t r = 0; r < R; ++r)
       for (uint32_t n = 0; n < N; ++n) {
         auto& row = rows->row[r * N + n];
@@ -354,8 +354,8 @@ int main(int argc, char** argv) {
       gate(ctx, l0::MemKind::Device, size_t(M) * kQ * kHd * 4);
   // f32 inputs of modest size: sign, a small exponent, random mantissa.
   for (l0::Mem* m : {&q, &relq, &table, &sinks, &gate}) seed(ctx, imm, m->ptr(), m->size(), 7, 0x807FFFFFu, 0x3D000000u);
-  l0::Mem ctrl_mem(ctx, l0::MemKind::Host, sizeof(runtime::Control));
-  auto* ctrl = static_cast<runtime::Control*>(ctrl_mem.ptr());
+  l0::Mem ctrl_mem(ctx, l0::MemKind::Host, sizeof(mqb::blocks::Control));
+  auto* ctrl = static_cast<mqb::blocks::Control*>(ctrl_mem.ptr());
   std::memset(ctrl, 0, sizeof(*ctrl));
   ctrl->n_active = M;
 
@@ -364,7 +364,7 @@ int main(int argc, char** argv) {
     arm.list = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx));
     for (uint32_t v = 0; v < visits && pf; ++v) {
       const uint32_t spans = arm.verify ? 32 : 1;
-      auto& f = arm.kernels.emplace_back(arm.module->kernel("kol_pf_flash_attn"));
+      auto& f = arm.kernels.emplace_back(arm.module->kernel("attention_prompt_window"));
       f.group_size(16 * 2 * 3);
       uint32_t i = 0;
       f.arg_ptr(i++, q.ptr());
@@ -388,7 +388,7 @@ int main(int argc, char** argv) {
       if (arm.verify) f.arg_ptr(i++, arm.part->ptr());
       arm.list->launch(f, (M + 15) / 16, kKv, spans);
       if (arm.verify) {
-        auto& mg = arm.kernels.emplace_back(arm.module->kernel("kol_pf_flash_merge"));
+        auto& mg = arm.kernels.emplace_back(arm.module->kernel("attention_prompt_window_merge"));
         mg.group_size(kHd);
         mg.arg_ptr(0, arm.part->ptr());
         mg.arg_ptr(1, arm.out->ptr());
@@ -400,7 +400,7 @@ int main(int argc, char** argv) {
       }
     }
     for (uint32_t v = 0; v < visits && !pf; ++v) {
-      auto& dec = arm.kernels.emplace_back(arm.module->kernel("kol_attn_decode"));
+      auto& dec = arm.kernels.emplace_back(arm.module->kernel("attention_step_window"));
       dec.group_size(128);
       uint32_t i = 0;
       dec.arg_ptr(i++, ctrl);
@@ -415,7 +415,7 @@ int main(int argc, char** argv) {
       dec.arg_ptr(i++, relq.ptr());
       dec.arg_ptr(i++, table.ptr());
       arm.list->launch(dec, kKv, arm.tgt);
-      auto& red = arm.kernels.emplace_back(arm.module->kernel("kol_attn_reduce"));
+      auto& red = arm.kernels.emplace_back(arm.module->kernel("attention_step_window_reduce"));
       red.group_size(128);
       red.arg_ptr(0, ctrl);
       red.arg_ptr(1, arm.part->ptr());

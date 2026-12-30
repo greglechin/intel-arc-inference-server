@@ -41,7 +41,7 @@
 #include <nlohmann/json.hpp>
 
 #include "server/openai.h"
-#include "server/toolcall.h"
+#include "mqb/chat/parser.h"
 
 namespace server {
 

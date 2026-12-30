@@ -3,11 +3,10 @@
 //   probe_flash_attn <pos> <C> [--arms all|none|<name>[,<name>...]] [--qscale S]
 //                    [--bar B] [--time]
 //
-// Inputs, in the production layouts (src/runtime/prefill/attn.cc):
+// Inputs, in the production layouts (src/model/qwen38/attn.cc):
 //   Q      bf16 [C][24][256]  N(0,1) x qscale, in PrefillScratch::pf_q (rows past C zero)
 //   K, V   bf16 [pos + C][4][256]  N(0,1), one layer's KV cache, max_len rows allocated
-// The CONTROL is the production composed path, runtime::prefill::attn_chunk on the L0
-// backend, writing pf_o fp32 [24][pad256(C)][256]. Every ARM (probe_flash_attn.cl, one
+// The CONTROL is the composed reference attention (tests/model/qwen38/composed_attention.h), writing pf_o fp32 [24][pad256(C)][256]. Every ARM (probe_flash_attn.cl, one
 // binary per -D set) writes the same layout into a buffer of its own.
 //
 // Correctness, before any time is printed: per-(row, head) cosine and max abs error of
@@ -37,25 +36,24 @@
 
 #include "common/bf16.h"
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/memory.h"
-#include "runtime/buffers.h"
-#include "runtime/prefill/attn.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gemm_l0.h"
-#include "runtime/prefill/kernels.h"
-#include "runtime/prefill_backend.h"
+#include "model/qwen38/buffers.h"
+#include "model/qwen38/composed_attention.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/kernels.h"
+#include "mqb/prefill/prefill_backend.h"
 
 namespace {
 
-using runtime::PrefillBackend;
-using runtime::PrefillScratch;
-using runtime::PrefillScratchDims;
-using runtime::prefill::arg_val;
-using runtime::prefill::pad256;
-using runtime::prefill::PtrArg;
+using mqb::prefill::PrefillBackend;
+using model::q38::PrefillScratch;
+using model::q38::PrefillScratchDims;
+using mqb::prefill::arg_val;
+using mqb::prefill::pad256;
+using mqb::prefill::PtrArg;
 
 constexpr uint32_t kHD = 256;
 // Qwen3.8's 24 / 4 heads.
@@ -127,7 +125,7 @@ int main(int argc, char** argv) {
       else if (a == "--time") timing = true;
       else throw std::runtime_error("unknown argument " + a);
     }
-    if (C == 0 || C > PrefillScratchDims::kCMax) throw std::runtime_error("C must be in (0, 4096]");
+    if (C == 0 || C > 4096u) throw std::runtime_error("C must be in (0, 4096]");
     const uint32_t gqa = kQH / kKvH;
     const uint32_t depth = pos + C;
     const uint32_t rows = pad256(C);
@@ -169,7 +167,7 @@ int main(int argc, char** argv) {
     // the composed control runs in the Qwen3.8 scratch (whose score buffers grow with the depth).
     const auto sp = std::make_unique<PrefillScratch>(
         ctx, max_len, model::qwen38(),
-        C > PrefillScratchDims::kCDefault ? PrefillScratchDims::kCMax : PrefillScratchDims::kCDefault);
+        C > 2048u ? 4096u : 2048u);
     void* const q_ptr = sp->pf_q.ptr();
     void* const ctl_ptr = sp->pf_o.ptr();
     l0::Mem dk(ctx, l0::MemKind::Device, kc.size() * 2);
@@ -180,11 +178,8 @@ int main(int argc, char** argv) {
     upload(ctx, dk.ptr(), kc.data(), kc.size() * 2);
     upload(ctx, dv.ptr(), vc.data(), vc.size() * 2);
 
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kcache(ctx);
-    // attn_chunk runs pf_flash_attn by default on L0; the control here is,
-    // and stays, the composed path.
-    runtime::prefill::set_attn_mode_for_test(runtime::prefill::AttnMode::Composed);
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kcache(ctx);
 
     // --- the fp64 reference on sampled (row, head) pairs ----------------------
     std::vector<uint32_t> srows = {0, 1, 7, 8, 63, 64, C / 2, C - 2, C - 1};
@@ -269,8 +264,8 @@ int main(int argc, char** argv) {
 
     // --- the composed control ---------------------------------------------------
     auto run_control = [&]() {
-      runtime::prefill::attn_chunk(cx, kcache, *sp, pos, C, static_cast<const uint16_t*>(q_ptr),
-                                   dk.as<uint16_t>(), dv.as<uint16_t>(), PrefillBackend::L0);
+      composed::attn_chunk(cx, kcache, *sp, pos, C, static_cast<const uint16_t*>(q_ptr), dk.as<uint16_t>(),
+                           dv.as<uint16_t>());
     };
     run_control();
     cx.wait();

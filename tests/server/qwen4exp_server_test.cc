@@ -1,10 +1,10 @@
 // host only: the server over Qwen3.8-Flash-Next's chat template - the real renderer
 // (chat::Template on the checkpoint's own chat_template.jinja + tokenizer_config.json: the original's small files,
 // which synthetic checkpoints carry; not vendored) behind the OpenAI endpoint, a scripted engine and the mock
-// tokenizer, with the server::Options b70-serve's qwen4_exp dispatch sets (cli::qwen4exp::chat_options). Pinned:
+// tokenizer, with the chat format the model's plug-in names ("qwen"). Pinned:
 //
-//   1. ChatFormat::for_model_type("qwen4_exp") is Kind::Qwen, and the request's chat_template_kwargs do not reach
-//      the template (template_kwargs() false: Qwen3.8's server path, reasoning_effort not forwarded);
+//   1. the XML dialect writes its prompt with the checkpoint's template, and the request's chat_template_kwargs do not
+//      reach it (Qwen3.8's server path, reasoning_effort not forwarded);
 //   2. a tools request with thinking off: the engine's prompt is transformers' render (agnes_template_tools.txt:
 //      the template is Qwen3.8's byte for byte), and two parallel Qwen XML calls come back as two OpenAI
 //      tool calls, finish_reason "tool_calls" - buffered and streamed (SSE) in 5-byte pieces;
@@ -30,9 +30,10 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
-#include "cli/qwen4exp_chat.h"
-#include "server/chat_format.h"
+#include "mqb/chat/dialects/qwen_xml.h"
+#include "mqb/chat/format.h"
 #include "server/engine_slots.h"
+#include "server/log_lines.h"
 #include "server/mock.h"
 #include "server/openai.h"
 #include "server/server.h"
@@ -50,7 +51,7 @@ std::string slurp(const std::string& path) {
   return s.str();
 }
 
-struct Q4Template : server::TemplateIface {
+struct Q4Template : mqb::chat::TemplateIface {
   explicit Q4Template(const std::string& dir) : tmpl(dir) {}
   std::string render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools, bool think) override {
     return tmpl.render(messages, tools, think);
@@ -63,37 +64,29 @@ struct Q4Template : server::TemplateIface {
   int with_kwargs = 0;
 };
 
-// MockEngine, recording the Sampling every step was given.
-struct RecordingEngine : MockEngine {
-  std::vector<server::Sampling> seen;
-  uint32_t step(const server::Sampling& s) override {
-    seen.push_back(s);
-    return MockEngine::step(s);
-  }
-};
-
 struct Fixture {
-  explicit Fixture(const std::string& snap) : tmpl(snap), server({tok, tmpl, engine}, options(), &slots) {
+  explicit Fixture(const std::string& snap) : tmpl(snap), server({tok, tmpl}, options(), slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
-  static server::Options options() {
-    server::Options o;
+  static ::server::Options options() {
+    ::server::Options o;
     o.host = "127.0.0.1";
     o.port = 0;
     o.served_model = "qwen4exp";
     // generation_config.json's eos_token_id, as b70-serve reads it (eos_ids(snapshot_dir)).
-    cli::qwen4exp::chat_options(o, {248046, 248044});
+    o.chat_format = &mqb::chat::qwen_xml();
+    o.eos_ids = {248046, 248044};
     // generation_config.json's sampling fields (Qwen3.8-Flash-Next's), as b70-serve reads them for every model.
-    o.sampling_defaults = server::generation_sampling(
+    o.sampling_defaults = ::server::generation_sampling(
         json{{"do_sample", true}, {"temperature", 1.0}, {"top_k", 20}, {"top_p", 0.95}});
     return o;
   }
   MockTok tok;
   Q4Template tmpl;
-  RecordingEngine engine;
+  MockEngine engine;
   EngineSlots slots{engine};
-  server::Server server;
+  ::server::Server server;
 };
 
 std::string post(Fixture& f, const json& body) {
@@ -142,16 +135,9 @@ const char* kCalls =
     "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/util.h\n</parameter>\n</function>\n</tool_call>";
 
 void chat_format() {
-  const server::ChatFormat f = server::ChatFormat::for_model_type("qwen4_exp");
-  CHECK(f.kind == server::ChatFormat::Kind::Qwen);
-  CHECK(!f.template_kwargs());
-  CHECK(!f.string_content());
-  server::Options o;
-  cli::qwen4exp::chat_options(o, {248046, 248044});
-  CHECK(o.chat_format.kind == server::ChatFormat::Kind::Qwen);
-  CHECK(o.eos_ids == std::vector<uint32_t>({248046, 248044}));
-  std::printf("chat format: qwen4_exp -> %s, no template kwargs, eos [248046, 248044]\n",
-              f.name());
+  const mqb::chat::Format& f = mqb::chat::qwen_xml();
+  CHECK(f.facts.name == "qwen" && !f.facts.renders);
+  std::printf("chat format: %s, no template kwargs\n", std::string(f.facts.name).c_str());
 }
 
 void parallel_calls_buffered(const std::string& snap, const std::string& dir, const json& cases) {
@@ -264,25 +250,19 @@ void both_eos(const std::string& snap, const json& cases) {
 }
 
 void sampling_defaults(const std::string& snap, const json& cases) {
-  {
+  const auto logged = [&](const json& fields) {   // how the server says it chose the ids
+    const LogLines log;
     Fixture f(snap);
     f.engine.script = f.tok.raw("91", 2);
-    post(f, request(find_case(cases, "plain"), false, false));
-    CHECK(!f.engine.seen.empty());
-    for (const server::Sampling& s : f.engine.seen) {
-      CHECK(!s.greedy);
-      CHECK(s.temperature == 1.0f && s.top_p == 0.95f && s.top_k == 20);
-    }
-  }
-  {
-    Fixture f(snap);
-    f.engine.script = f.tok.raw("97", 2);
     json b = request(find_case(cases, "plain"), false, false);
-    b["temperature"] = 0;
+    b.update(fields);
     post(f, b);
-    CHECK(!f.engine.seen.empty());
-    for (const server::Sampling& s : f.engine.seen) CHECK(s.greedy);
-  }
+    const std::string line = log.line("request: prompt");
+    CHECK_EQ(f.engine.offers != 0, line.find("temperature") != std::string::npos);   // a greedy one reads no row
+    return line;
+  };
+  CHECK(logged(json::object()).find("; temperature 1, top_k 20, top_p 0.95") != std::string::npos);
+  CHECK(logged({{"temperature", 0}}).find("; greedy") != std::string::npos);
   std::printf("sampling: no fields -> T 1.0 / top-p 0.95 / top-k 20 (generation_config.json); temperature 0 -> "
               "greedy\n");
 }

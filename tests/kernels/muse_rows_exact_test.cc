@@ -1,25 +1,25 @@
-// muse_prep.cl's row kernels on the card, each against the model's definition (tools/oracle/muse_ref.py's qat recipe
+// residual/step_fp32.cl's row kernels on the card, each against the model's definition (tools/oracle/muse_ref.py's qat recipe
 // through kernels/muse_kref.h and common/fq4.h), bit for bit, in every build the engine launches:
 //
 //   the plain step and the verify lists (1, 2, 4, 8, 16 rows; one card's widths and a card of two's):
-//     muse_embed, muse_norm_q, muse_attn_prep (a sliding layer's ring, a global layer's 4-bit cache), muse_post_a,
-//     muse_post_h, muse_post_norm_q, muse_swiglu_q_sg, muse_quant_row, muse_head, muse_sig_table, muse_silu_table
+//     residual_step_fp32_embed, residual_step_fp32_norm_quant, residual_step_fp32_prep (a sliding layer's ring, a global layer's 4-bit cache), residual_step_fp32_post_a,
+//     residual_step_fp32_post_h, residual_step_fp32_post_norm_quant, residual_step_fp32_swiglu_quant_sg, residual_step_fp32_quant_row, residual_step_fp32_head, residual_step_fp32_sigmoid_table, residual_step_fp32_silu_table
 //   the prompt pass (chunks of 1, 15, 16, 17, 63, 64, 65, 320, 321 and 4,096 rows; `l0` and `l0-int8`):
-//     muse_embed, muse_norm_q, muse_attn_prep, muse_attn_prep_sl, muse_gate_q_tab, muse_post_add_q,
-//     muse_swiglu_q_tab
+//     residual_step_fp32_embed, residual_step_fp32_norm_quant, residual_step_fp32_prep, residual_step_fp32_prep_window, residual_step_fp32_gate_quant_tab, residual_step_fp32_post_add_quant,
+//     residual_step_fp32_swiglu_quant_tab
 //
 // A row's sum of squares is the one thing the recipe leaves to the kernel (its order). Rows on a grid make every order
 // give the same fp32 sum, so their bytes are fixed; rows off the grid must equal the recipe for one sum within the
 // error any order can make (muse_kref.h). The gate and SwiGLU read exp: their inputs are drawn so the bf16 result is
 // the same over the whole error exp is allowed, or they go through the card's tables, which are checked entry by
-// entry against double first. Only muse_head's fp32 logits (tanh, not rounded) carry a bound: 2^-20 relative.
+// entry against double first. Only residual_step_fp32_head's fp32 logits (tanh, not rounded) carry a bound: 2^-20 relative.
 //
 // Inputs reach what prompts reach: all-zero rows, rows the norm's eps dominates, rows whose activation scale is the
 // 2^-24 floor or a subnormal half, a zero span and the largest and smallest scales in a 4-bit K/V group, positions
 // 0, 2,047 / 2,048, 8,191 / 8,192 (the ring's wrap inside a list or chunk) and 1,000,000, several requests' rows
 // (per-row position and slot words), and lists with fewer active rows than the build holds.
 //
-// A global layer's muse_attn_prep runs flat and on the KV pool (page_map: pages in shuffled order, slots' pages
+// A global layer's residual_step_fp32_prep runs flat and on the KV pool (page_map: pages in shuffled order, slots' pages
 // interleaved, the 16th slot at 1,048,576 positions each), in builds of 128 and of 256 registers a thread; every build
 // is held to the recipe, and to the shipped flat build's bytes.
 //
@@ -29,6 +29,7 @@
 #include <memory>
 
 #include "check.h"
+#include "kernels/kernels.h"
 #include "kernels/muse_kref.h"
 
 namespace {
@@ -329,7 +330,7 @@ void embed(Dev& dev, l0::Module& mod, uint32_t rows, Tally& t, const std::string
     std::vector<uint32_t> ids(rows);
     for (uint32_t m = 0; m < rows; ++m) ids[m] = (m + shift) % R;
     void* d_h = dev.filled(size_t(rows) * kHidden * 2 + 64, kFill);
-    l0::Kernel k = mod.kernel("muse_embed");
+    l0::Kernel k = mod.kernel("residual_step_fp32_embed");
     k.group_size(512);
     k.arg_ptr(0, dev.up(ids));
     k.arg_ptr(1, d_codes);
@@ -345,10 +346,10 @@ void embed(Dev& dev, l0::Module& mod, uint32_t rows, Tally& t, const std::string
       if (ids[m] == 0 || ids[m] == 1 || ids[m] == 3 || ids[m] == 5 || ids[m] == 6) CHECK(s.exact);
       row_some_r(t, rstd_window(s, kHidden, kRmsEps), slice(h, size_t(m) * kHidden, kHidden),
                  [&](size_t c, float r) { return e[c] * r; }, [&](size_t c) { return sign_of(e[c]); },
-                 tag + " muse_embed id " + std::to_string(ids[m]));
+                 tag + " residual_step_fp32_embed id " + std::to_string(ids[m]));
     }
     untouched(t, dev.down<uint8_t>(d_h, size_t(rows) * kHidden * 2 + 64), size_t(rows) * kHidden * 2, 64, kFill,
-              tag + " muse_embed");
+              tag + " residual_step_fp32_embed");
   }
 }
 
@@ -369,7 +370,7 @@ void norm_q(Dev& dev, l0::Module& mod, uint32_t rows, bool i8, Tally& t, const s
       const auto r = row_of(cls_at(m, shift), kHidden);
       h.insert(h.end(), r.begin(), r.end());
     }
-    l0::Kernel k = mod.kernel("muse_norm_q");
+    l0::Kernel k = mod.kernel("residual_step_fp32_norm_quant");
     k.group_size(512);
     k.arg_ptr(0, dev.up(h));
     k.arg_ptr(1, d_g);
@@ -379,7 +380,7 @@ void norm_q(Dev& dev, l0::Module& mod, uint32_t rows, bool i8, Tally& t, const s
       const I8Bufs b(dev, rows, kHidden);
       b.bind(k, 2);
       dev.run(k, 1, rows);
-      got8 = b.rows(dev, rows, t, tag + " muse_norm_q");
+      got8 = b.rows(dev, rows, t, tag + " residual_step_fp32_norm_quant");
     } else {
       void* d_xq = dev.filled(size_t(rows) * kHidden * 2, kFill);
       k.arg_ptr(2, d_xq);
@@ -391,7 +392,7 @@ void norm_q(Dev& dev, l0::Module& mod, uint32_t rows, bool i8, Tally& t, const s
       const Sum s = sum_sq(x);
       if (exact_cls(cls_at(m, shift))) CHECK(s.exact);
       const RWin w = rstd_window(s, kHidden, kRmsEps);
-      const std::string what = tag + " muse_norm_q class " + std::to_string(cls_at(m, shift));
+      const std::string what = tag + " residual_step_fp32_norm_quant class " + std::to_string(cls_at(m, shift));
       act_some_r(t, w, kHidden, [&](size_t c, float r) { return rf(x[c] * r * g[c]); },
                  [&](size_t c) { return sign_of(x[c] * g[c]); }, i8 ? nullptr : got16.data() + size_t(m) * kHidden,
                  i8 ? &got8[m] : nullptr, what);
@@ -463,7 +464,7 @@ void attn_prep(Dev& dev, std::vector<Mod>& mods, const Widths& W, bool sliding, 
                const std::vector<PrepRow>& list, uint32_t kv_stride, Rope* rope, Tally& t, const std::string& list_tag,
                uint32_t first = 0) {
   const uint32_t rows = uint32_t(list.size()), QN = W.qn(), KVN = W.kvn(), N = W.qkvg();
-  const bool sl_entry = std::string(entry) == "muse_attn_prep_sl";
+  const bool sl_entry = std::string(entry) == "residual_step_fp32_prep_window";
   uint32_t n_act = 0, slots = 1;
   for (const PrepRow& r : list) {
     n_act += r.active;
@@ -541,7 +542,7 @@ void attn_prep(Dev& dev, std::vector<Mod>& mods, const Widths& W, bool sliding, 
 
     const auto gq = dev.down<uint16_t>(d_q, size_t(rows) * QN);
     const auto gg = dev.down<uint16_t>(d_g, size_t(rows) * QN);
-    // a cache row as bf16 [KV][128]: the ring's row, or the packed row through the layout muse_attn_prep documents
+    // a cache row as bf16 [KV][128]: the ring's row, or the packed row through the layout residual_step_fp32_prep documents
     // (codes u32 [row][KV][16], eight 4-bit codes a word in dim order; {scale, offset} fp16 pairs u32 [row][KV][8],
     // four K groups - dims 16 j .. 16 j + 15 and 64 + 16 j .. - then four V groups of 32 dims): bf16((c + o) * s)
     auto cache_row = [&](void* d_c, size_t row, bool is_k) {
@@ -674,7 +675,7 @@ std::vector<uint16_t> add_values(const std::vector<float>& h, const std::vector<
 void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::string& tag) {
   const uint32_t G = kHidden / 256;
   const std::vector<float> post = gains(kHidden), next = gains(kHidden);
-  // --- muse_post_a: a = bf16(the linear's fp32 output), each 256-group's sum of a^2
+  // --- residual_step_fp32_post_a: a = bf16(the linear's fp32 output), each 256-group's sum of a^2
   std::vector<float> part(size_t(M) * kHidden);
   std::normal_distribution<float> nd(0.0f, 3.0f);
   for (uint32_t m = 0; m < M; ++m) {
@@ -686,7 +687,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
   void* d_a = dev.filled(size_t(M) * kHidden * 2, kFill);
   void* d_ssa = dev.filled(size_t(M) * G * 4, kFill);
   {
-    l0::Kernel k = mod.kernel("muse_post_a");
+    l0::Kernel k = mod.kernel("residual_step_fp32_post_a");
     k.group_size(256);
     k.arg_ptr(0, d_part);
     k.arg(1, uint32_t(1));
@@ -696,7 +697,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
   }
   const auto ga = dev.down<uint16_t>(d_a, size_t(M) * kHidden);
   const auto gssa = dev.down<float>(d_ssa, size_t(M) * G);
-  exact(t, ga, narrow(part), tag + " muse_post_a a");
+  exact(t, ga, narrow(part), tag + " residual_step_fp32_post_a a");
   // a group's sum: exact on the grid; off it within 257 * 2^-24 of the sum (256 rounded squares, 255 additions of
   // non-negative terms in any order)
   auto group_sums = [&](const std::vector<float>& x, const float* got, const std::string& what) {
@@ -709,9 +710,9 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
   };
   for (uint32_t m = 0; m < M; ++m)
     group_sums(widen(ga.data() + size_t(m) * kHidden, kHidden), gssa.data() + size_t(m) * G,
-               tag + " muse_post_a sums row " + std::to_string(m));
+               tag + " residual_step_fp32_post_a sums row " + std::to_string(m));
 
-  // --- muse_post_h alone: the post norm from the given group sums, h += it; each group's sum of h^2 and the pair
+  // --- residual_step_fp32_post_h alone: the post norm from the given group sums, h += it; each group's sum of h^2 and the pair
   // (h, next) of the largest |h x next|
   std::vector<uint16_t> a_in, h_in;
   std::vector<float> ss_a(size_t(M) * G);
@@ -732,7 +733,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
   void* d_mh = dev.filled(size_t(M) * G * 4, kFill);
   void* d_mn = dev.filled(size_t(M) * G * 4, kFill);
   auto run_post_h = [&](void* a, void* ssa, void* h) {
-    l0::Kernel k = mod.kernel("muse_post_h");
+    l0::Kernel k = mod.kernel("residual_step_fp32_post_h");
     k.group_size(256);
     k.arg_ptr(0, a);
     k.arg_ptr(1, ssa);
@@ -765,7 +766,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
     t.fail(what, bad, G);
   };
   for (uint32_t m = 0; m < M; ++m) {
-    const std::string what = tag + " muse_post_h row " + std::to_string(m);
+    const std::string what = tag + " residual_step_fp32_post_h row " + std::to_string(m);
     Sum tot;
     for (uint32_t g = 0; g < G; ++g) tot.v += double(ss_a[size_t(m) * G + g]);
     const std::vector<uint16_t> want = add_values(widen(h_in.data() + size_t(m) * kHidden, kHidden),
@@ -777,7 +778,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
     pairs(hn, gmh.data() + size_t(m) * G, gmn.data() + size_t(m) * G, what + " largest pair");
   }
 
-  // --- muse_post_norm_q alone: the next norm from the given group sums, and the int8 activation whose scale is the
+  // --- residual_step_fp32_post_norm_quant alone: the next norm from the given group sums, and the int8 activation whose scale is the
   // row's largest |value|. The host hands it each group's true pair, so a scale that the pair does not give shows.
   std::vector<uint16_t> h2;
   std::vector<float> ss_h(size_t(M) * G), mh(size_t(M) * G), mn(size_t(M) * G);
@@ -801,7 +802,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
   }
   void* d_xq = dev.filled(size_t(M) * kHidden * 2, kFill);
   auto run_norm_q = [&](void* h, void* ssh, void* pmh, void* pmn) {
-    l0::Kernel k = mod.kernel("muse_post_norm_q");
+    l0::Kernel k = mod.kernel("residual_step_fp32_post_norm_quant");
     k.group_size(256);
     k.arg_ptr(0, h);
     k.arg_ptr(1, d_next);
@@ -820,7 +821,7 @@ void post_step(Dev& dev, l0::Module& mod, uint32_t M, Tally& t, const std::strin
     exact(t, slice(gxq, size_t(m) * kHidden, kHidden),
           act_values(norm_values(widen(h2.data() + size_t(m) * kHidden, kHidden), next,
                                  rstd(tot.f(), kHidden, kRmsEps))),
-          tag + " muse_post_norm_q row " + std::to_string(m));
+          tag + " residual_step_fp32_post_norm_quant row " + std::to_string(m));
   }
 
   // --- the three in a row, as the step runs them: the recipe's post norm + add + next norm + activation
@@ -858,7 +859,7 @@ void post_add_q(Dev& dev, l0::Module& mod, uint32_t C, bool i8, Tally& t, const 
     h_in.insert(h_in.end(), hr.begin(), hr.end());
   }
   void* d_h = dev.up(h_in);
-  l0::Kernel k = mod.kernel("muse_post_add_q");
+  l0::Kernel k = mod.kernel("residual_step_fp32_post_add_quant");
   k.group_size(512);
   k.arg_ptr(0, dev.up(part));
   k.arg(1, uint32_t(1));
@@ -871,7 +872,7 @@ void post_add_q(Dev& dev, l0::Module& mod, uint32_t C, bool i8, Tally& t, const 
     const I8Bufs b(dev, C, kHidden);
     b.bind(k, 5);
     dev.run(k, 1, C);
-    got8 = b.rows(dev, C, t, tag + " muse_post_add_q");
+    got8 = b.rows(dev, C, t, tag + " residual_step_fp32_post_add_quant");
   } else {
     void* d_xq = dev.filled(size_t(C) * kHidden * 2, kFill);
     k.arg_ptr(5, d_xq);
@@ -880,7 +881,7 @@ void post_add_q(Dev& dev, l0::Module& mod, uint32_t C, bool i8, Tally& t, const 
   }
   const auto gh = dev.down<uint16_t>(d_h, size_t(C) * kHidden);
   for (uint32_t m = 0; m < C; ++m) {
-    const std::string what = tag + " muse_post_add_q row " + std::to_string(m);
+    const std::string what = tag + " residual_step_fp32_post_add_quant row " + std::to_string(m);
     const std::vector<float> a = widen(part.data() + size_t(m) * kHidden, kHidden);
     const std::vector<float> h = widen(h_in.data() + size_t(m) * kHidden, kHidden);
     row_some_r(t, rstd_window(sum_sq(a), kHidden, kPostEps), slice(gh, size_t(m) * kHidden, kHidden),
@@ -901,7 +902,7 @@ void post_add_q(Dev& dev, l0::Module& mod, uint32_t C, bool i8, Tally& t, const 
 // The bf16 word times 2^by (zero stays zero): a drawn row at another scale.
 uint16_t scaled(uint16_t w, int by) { return (w & 0x7F80) ? uint16_t(w + (by << 7)) : w; }
 
-// muse_sig_table: every bf16 x -> bf16(sigmoid(x)); muse_silu_table: x -> fp32 x * sigmoid(x).
+// residual_step_fp32_sigmoid_table: every bf16 x -> bf16(sigmoid(x)); residual_step_fp32_silu_table: x -> fp32 x * sigmoid(x).
 struct Tables {
   std::vector<uint16_t> sig;
   std::vector<float> silu;
@@ -911,7 +912,7 @@ Tables tables(Dev& dev, l0::Module& mod, Tally& t, const std::string& tag) {
   Tables T;
   T.d_sig = dev.alloc_kept(65536 * 2);
   T.d_silu = dev.alloc_kept(65536 * 4);
-  l0::Kernel ks = mod.kernel("muse_sig_table"), kl = mod.kernel("muse_silu_table");
+  l0::Kernel ks = mod.kernel("residual_step_fp32_sigmoid_table"), kl = mod.kernel("residual_step_fp32_silu_table");
   ks.group_size(256);
   ks.arg_ptr(0, T.d_sig);
   dev.run(ks, 256, 1);
@@ -942,8 +943,8 @@ Tables tables(Dev& dev, l0::Module& mod, Tally& t, const std::string& tag) {
       bad_silu += !(std::fabs(double(T.silu[w]) - sl) <= kTransRel * std::fabs(sl));
   }
   std::printf("%s tables: %zu sigmoid entries where exp's error spans a bf16 tie\n", tag.c_str(), open);
-  t.fail(tag + " muse_sig_table", bad_sig, 65536);
-  t.fail(tag + " muse_silu_table", bad_silu, 65536);
+  t.fail(tag + " residual_step_fp32_sigmoid_table", bad_sig, 65536);
+  t.fail(tag + " residual_step_fp32_silu_table", bad_silu, 65536);
   return T;
 }
 
@@ -958,7 +959,7 @@ void gate_q_tab(Dev& dev, l0::Module& mod, const Widths& W, const Tables& T, uin
     o.insert(o.end(), r.begin(), r.end());
   }
   for (size_t i = 0; i < g.size(); ++i) g[i] = i < 65536 ? f32_to_bf16(nd(rng)) : scaled(g[i - 65536], int(i % 3) - 1);
-  l0::Kernel k = mod.kernel("muse_gate_q_tab");
+  l0::Kernel k = mod.kernel("residual_step_fp32_gate_quant_tab");
   k.group_size(512);
   k.arg_ptr(0, dev.up(o));
   k.arg_ptr(1, dev.up(g));
@@ -969,7 +970,7 @@ void gate_q_tab(Dev& dev, l0::Module& mod, const Widths& W, const Tables& T, uin
     const I8Bufs b(dev, C, QN);
     b.bind(k, 3);
     dev.run(k, 1, C);
-    got8 = b.rows(dev, C, t, tag + " muse_gate_q_tab");
+    got8 = b.rows(dev, C, t, tag + " residual_step_fp32_gate_quant_tab");
   } else {
     void* d_xq = dev.filled(size_t(C) * QN * 2, kFill);
     k.arg_ptr(3, d_xq);
@@ -983,7 +984,7 @@ void gate_q_tab(Dev& dev, l0::Module& mod, const Widths& W, const Tables& T, uin
       y[n] = f32_to_bf16(bf16_to_f32(T.sig[g[size_t(m) * QN + n]]) * bf16_to_f32(o[size_t(m) * QN + n]));
     bad += i8 ? diff(i8_of(y), got8[m]) != 0 : diff(act_values(y), slice(got16, size_t(m) * QN, QN)) != 0;
   }
-  t.fail(tag + " muse_gate_q_tab", bad, C);
+  t.fail(tag + " residual_step_fp32_gate_quant_tab", bad, C);
   dev.release();
 }
 
@@ -1006,7 +1007,7 @@ void swiglu_q_tab(Dev& dev, l0::Module& mod, const Widths& W, const Tables& T, u
       dst[I + i] = scaled(src[I + (i + rot) % I], int(m % 3) - 1);
     }
   }
-  l0::Kernel k = mod.kernel("muse_swiglu_q_tab");
+  l0::Kernel k = mod.kernel("residual_step_fp32_swiglu_quant_tab");
   k.group_size(512);
   k.arg_ptr(0, dev.up(part));
   k.arg_ptr(1, T.d_silu);
@@ -1016,7 +1017,7 @@ void swiglu_q_tab(Dev& dev, l0::Module& mod, const Widths& W, const Tables& T, u
     const I8Bufs b(dev, C, I);
     b.bind(k, 2);
     dev.run(k, 1, C);
-    got8 = b.rows(dev, C, t, tag + " muse_swiglu_q_tab");
+    got8 = b.rows(dev, C, t, tag + " residual_step_fp32_swiglu_quant_tab");
   } else {
     void* d_xq = dev.filled(size_t(C) * I * 2, kFill);
     k.arg_ptr(2, d_xq);
@@ -1030,7 +1031,7 @@ void swiglu_q_tab(Dev& dev, l0::Module& mod, const Widths& W, const Tables& T, u
     for (uint32_t i = 0; i < I; ++i) y[i] = f32_to_bf16(T.silu[p[i]] * bf16_to_f32(p[I + i]));
     bad += i8 ? diff(i8_of(y), got8[m]) != 0 : diff(act_values(y), slice(got16, size_t(m) * I, I)) != 0;
   }
-  t.fail(tag + " muse_swiglu_q_tab", bad, C);
+  t.fail(tag + " residual_step_fp32_swiglu_quant_tab", bad, C);
   dev.release();
 }
 
@@ -1065,7 +1066,7 @@ void swiglu_q_sg(Dev& dev, l0::Module& mod, const Widths& W, uint32_t M, Tally& 
     }
   }
   void* d_xq = dev.filled(size_t(M) * I * 2, kFill);
-  l0::Kernel k = mod.kernel("muse_swiglu_q_sg");
+  l0::Kernel k = mod.kernel("residual_step_fp32_swiglu_quant_sg");
   k.group_size(1024);
   k.arg_ptr(0, dev.up(part));
   k.arg_ptr(1, d_xq);
@@ -1080,7 +1081,7 @@ void swiglu_q_sg(Dev& dev, l0::Module& mod, const Widths& W, uint32_t M, Tally& 
       bad += !(a == b || ((a | b) & 0x7FFF) == 0);
     }
   }
-  t.fail(tag + " muse_swiglu_q_sg", bad, size_t(M) * I);
+  t.fail(tag + " residual_step_fp32_swiglu_quant_sg", bad, size_t(M) * I);
   dev.release();
 }
 
@@ -1096,7 +1097,7 @@ void quant_row(Dev& dev, l0::Module& mod, const Widths& W, uint32_t M, Tally& t,
       amax[size_t(m) * G + i / 64] = std::max(amax[size_t(m) * G + i / 64], std::fabs(bf16_to_f32(r[i])));
   }
   void* d_xq = dev.filled(size_t(M) * n * 2, kFill);
-  l0::Kernel k = mod.kernel("muse_quant_row");
+  l0::Kernel k = mod.kernel("residual_step_fp32_quant_row");
   k.group_size(256);
   k.arg_ptr(0, dev.up(h));
   k.arg_ptr(1, dev.up(amax));
@@ -1108,7 +1109,7 @@ void quant_row(Dev& dev, l0::Module& mod, const Widths& W, uint32_t M, Tally& t,
   size_t bad = 0;
   for (uint32_t m = 0; m < M; ++m)
     bad += diff(act_values(slice(h, size_t(m) * n, n)), slice(got, size_t(m) * n, n)) != 0;
-  t.fail(tag + " muse_quant_row", bad, M);
+  t.fail(tag + " residual_step_fp32_quant_row", bad, M);
   dev.release();
 }
 
@@ -1128,7 +1129,7 @@ void head(Dev& dev, l0::Module& mod, const Widths& W, uint32_t M, Tally& t, cons
     p[V - 1] = 101.0f;   // the last id
   }
   void* d_l = dev.filled((size_t(M) * V + 256) * 4, kFill);
-  l0::Kernel k = mod.kernel("muse_head");
+  l0::Kernel k = mod.kernel("residual_step_fp32_head");
   k.group_size(256);
   k.arg_ptr(0, dev.up(part));
   k.arg(1, uint32_t(1));
@@ -1148,10 +1149,10 @@ void head(Dev& dev, l0::Module& mod, const Widths& W, uint32_t M, Tally& t, cons
     worst = std::max(worst, err / std::fabs(want));
     bad += !(err <= kTransRel * std::fabs(want));
   }
-  std::printf("%s muse_head: worst relative difference %.2e (bound %.2e)\n", tag.c_str(), worst, kTransRel);
-  t.fail(tag + " muse_head", bad, got.size());
+  std::printf("%s residual_step_fp32_head: worst relative difference %.2e (bound %.2e)\n", tag.c_str(), worst, kTransRel);
+  t.fail(tag + " residual_step_fp32_head", bad, got.size());
   untouched(t, dev.down<uint8_t>(d_l, (size_t(M) * V + 256) * 4), size_t(M) * V * 4, 256 * 4, kFill,
-            tag + " muse_head");
+            tag + " residual_step_fp32_head");
   dev.release();
 }
 
@@ -1184,38 +1185,38 @@ void step_tests(Dev& dev, Tally& t) {
     for (const uint32_t M : {1u, 2u, 4u, 8u, 16u}) {
       const std::string ms = std::to_string(M);
       const std::string tag = std::string(W == &kOne ? "one card" : "card of two") + ", " + ms + " rows:";
-      l0::Module sl(dev.ctx, kernels::path("muse_prep_M" + ms + "_W2048_R8192" + W->sfx));
-      std::vector<Mod> sl1 = mods_of(dev, "muse_prep_M" + ms + "_W2048_R8192" + W->sfx, {{"", false}});
-      std::vector<Mod> gl = mods_of(dev, "muse_prep_M" + ms + "_W0" + W->sfx, global_builds("_G256"));
+      l0::Module sl(dev.ctx, kernels::path("residual_step_fp32_M" + ms + "_W2048_R8192" + W->sfx));
+      std::vector<Mod> sl1 = mods_of(dev, "residual_step_fp32_M" + ms + "_W2048_R8192" + W->sfx, {{"", false}});
+      std::vector<Mod> gl = mods_of(dev, "residual_step_fp32_M" + ms + "_W0" + W->sfx, global_builds("_G256"));
       embed(dev, sl, M, t, tag);
       dev.release();
       norm_q(dev, sl, M, false, t, tag);
       for (const auto& l : lists_of(M, true))
-        attn_prep(dev, sl1, *W, true, false, "muse_attn_prep", l, 0, &rope, t, tag);
+        attn_prep(dev, sl1, *W, true, false, "residual_step_fp32_prep", l, 0, &rope, t, tag);
       for (const auto& l : lists_of(M, M == 1 || M == 16))
-        attn_prep(dev, gl, *W, false, false, "muse_attn_prep", l, 0, nullptr, t, tag);
+        attn_prep(dev, gl, *W, false, false, "residual_step_fp32_prep", l, 0, nullptr, t, tag);
       // several requests: every row its own position and slot, three slots
       {
         const uint32_t base[3] = {5, 8190, 2047};
         std::vector<PrepRow> l(M);
         for (uint32_t m = 0; m < M; ++m) l[m] = {base[m % 3] + m, m % 3, true};
-        attn_prep(dev, sl1, *W, true, false, "muse_attn_prep", l, 10240, &rope, t, tag + " 3 requests,");
-        attn_prep(dev, gl, *W, false, false, "muse_attn_prep", l, 10240, nullptr, t, tag + " 3 requests,");
+        attn_prep(dev, sl1, *W, true, false, "residual_step_fp32_prep", l, 10240, &rope, t, tag + " 3 requests,");
+        attn_prep(dev, gl, *W, false, false, "residual_step_fp32_prep", l, 10240, nullptr, t, tag + " 3 requests,");
       }
       // the 16th request's last positions of 1,048,576, the 15th's rows across its first page's edge beside them
       if (M == 1 || M == 16) {
         std::vector<PrepRow> l(M);
         for (uint32_t m = 0; m < M; ++m)
           l[m] = m < M / 2 ? PrepRow{2044 + m, 0, true} : PrepRow{1048576 - M + m, 1, true};
-        attn_prep(dev, gl, *W, false, false, "muse_attn_prep", l, 1048576, nullptr, t, tag + " requests 15 and 16,",
+        attn_prep(dev, gl, *W, false, false, "residual_step_fp32_prep", l, 1048576, nullptr, t, tag + " requests 15 and 16,",
                   14);
       }
       // fewer active rows than the build holds
       if (M > 1) {
         std::vector<PrepRow> l(M);
         for (uint32_t m = 0; m < M; ++m) l[m] = {8190 + m, 0, m + 1 < M};
-        attn_prep(dev, sl1, *W, true, false, "muse_attn_prep", l, 0, &rope, t, tag + " one row idle,");
-        attn_prep(dev, gl, *W, false, false, "muse_attn_prep", l, 0, nullptr, t, tag + " one row idle,");
+        attn_prep(dev, sl1, *W, true, false, "residual_step_fp32_prep", l, 0, &rope, t, tag + " one row idle,");
+        attn_prep(dev, gl, *W, false, false, "residual_step_fp32_prep", l, 0, nullptr, t, tag + " one row idle,");
       }
       post_step(dev, sl, M, t, tag);
       swiglu_q_sg(dev, sl, *W, M, t, tag);
@@ -1230,11 +1231,11 @@ void prompt_tests(Dev& dev, Tally& t) {
   Rope rope(dev, 8192 + 4096 + 16);
   for (const Widths* W : {&kOne, &kTwo}) {
     const std::string who = W == &kOne ? "one card" : "card of two";
-    l0::Module sl(dev.ctx, kernels::path(std::string("muse_prep_M4096_W2048_R8192") + W->sfx));
-    std::vector<Mod> sl1 = mods_of(dev, std::string("muse_prep_M4096_W2048_R8192") + W->sfx, {{"", false}});
-    std::vector<Mod> i81 = mods_of(dev, std::string("muse_prep_M4096_I8") + W->sfx, {{"", false}});
-    std::vector<Mod> gl = mods_of(dev, std::string("muse_prep_M4096_W0") + W->sfx, global_builds("_G256"));
-    l0::Module i8(dev.ctx, kernels::path(std::string("muse_prep_M4096_I8") + W->sfx));
+    l0::Module sl(dev.ctx, kernels::path(std::string("residual_step_fp32_M4096_W2048_R8192") + W->sfx));
+    std::vector<Mod> sl1 = mods_of(dev, std::string("residual_step_fp32_M4096_W2048_R8192") + W->sfx, {{"", false}});
+    std::vector<Mod> i81 = mods_of(dev, std::string("residual_step_fp32_M4096_I8") + W->sfx, {{"", false}});
+    std::vector<Mod> gl = mods_of(dev, std::string("residual_step_fp32_M4096_W0") + W->sfx, global_builds("_G256"));
+    l0::Module i8(dev.ctx, kernels::path(std::string("residual_step_fp32_M4096_I8") + W->sfx));
     const Tables T = tables(dev, sl, t, who + ", prompt pass:");
     for (const uint32_t C : {1u, 15u, 16u, 17u, 63u, 64u, 65u, 320u, 321u, 4096u}) {
       const std::string tag = who + ", chunk of " + std::to_string(C) + ":";
@@ -1246,19 +1247,19 @@ void prompt_tests(Dev& dev, Tally& t) {
       std::vector<PrepRow> l(C);
       const uint32_t p0 = C == 1 ? 8192 : 8192 - C / 2;
       for (uint32_t m = 0; m < C; ++m) l[m].pos = p0 + m;
-      attn_prep(dev, sl1, *W, true, true, "muse_attn_prep", l, 0, &rope, t, tag + " l0");
-      attn_prep(dev, i81, *W, true, true, "muse_attn_prep_sl", l, 0, &rope, t, tag + " l0-int8");
-      attn_prep(dev, gl, *W, false, true, "muse_attn_prep", l, 0, nullptr, t, tag);
+      attn_prep(dev, sl1, *W, true, true, "residual_step_fp32_prep", l, 0, &rope, t, tag + " l0");
+      attn_prep(dev, i81, *W, true, true, "residual_step_fp32_prep_window", l, 0, &rope, t, tag + " l0-int8");
+      attn_prep(dev, gl, *W, false, true, "residual_step_fp32_prep", l, 0, nullptr, t, tag);
       if (C == 4096) {   // from the middle of a page into a third one
         for (uint32_t m = 0; m < C; ++m) l[m].pos = 3000 + m;
-        attn_prep(dev, gl, *W, false, true, "muse_attn_prep", l, 0, nullptr, t, tag);
+        attn_prep(dev, gl, *W, false, true, "residual_step_fp32_prep", l, 0, nullptr, t, tag);
       }
       if (C == 1 || C == 17) {
         for (const uint32_t p : {0u, 2047u}) {
           for (uint32_t m = 0; m < C; ++m) l[m].pos = p + m;
-          attn_prep(dev, sl1, *W, true, true, "muse_attn_prep", l, 0, &rope, t, tag + " l0");
-          attn_prep(dev, i81, *W, true, true, "muse_attn_prep_sl", l, 0, &rope, t, tag + " l0-int8");
-          attn_prep(dev, gl, *W, false, true, "muse_attn_prep", l, 0, nullptr, t, tag);
+          attn_prep(dev, sl1, *W, true, true, "residual_step_fp32_prep", l, 0, &rope, t, tag + " l0");
+          attn_prep(dev, i81, *W, true, true, "residual_step_fp32_prep_window", l, 0, &rope, t, tag + " l0-int8");
+          attn_prep(dev, gl, *W, false, true, "residual_step_fp32_prep", l, 0, nullptr, t, tag);
         }
       }
       gate_q_tab(dev, sl, *W, T, C, false, t, tag + " l0");

@@ -1,9 +1,9 @@
 // Muse Glimmer 1.5's attention kernels on the card, held bit for bit to the model's attention (the qat recipe of
 // tools/oracle/muse_ref.py: key j is visible to query i iff j <= i, and i - 2048 < j on a sliding layer; query head h
 // reads KV head h // 16; a global layer's K and V are the 4-bit groups of common/fq4.h): the decode and verify entries
-// (muse_attn_decode at 1, 2, 4, 8 and 16 rows, muse_attn_decode_shared, muse_attn_reduce_gate_q,
-// muse_attn_reduce_gate_h2 + muse_quant_row) and the prompt pass (muse_kv_widen, muse_pf_flash_attn, its split form
-// with muse_pf_attn_merge), at one card's widths and a card of two's, launched as runtime::muse::MuseEngine does.
+// (attention_step_fp32 at 1, 2, 4, 8 and 16 rows, attention_step_fp32_shared, attention_step_fp32_reduce_gate_quant,
+// attention_step_fp32_reduce_gate_h2 + residual_step_fp32_quant_row) and the prompt pass (residual_step_fp32_kv_widen, attention_prompt_fp32, its split form
+// with attention_prompt_fp32_merge), at one card's widths and a card of two's, launched as the plug-in (model/muse15) does.
 //
 // A softmax over random scores is only as exact as exp and the order of its sums. So the caches here are built for
 // weights that no exp or sum order can move:
@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/kernels.h"
 #include "kernels/muse_kref.h"
 
 namespace {
@@ -54,7 +55,7 @@ using namespace muse_kref;
 struct Shape {
   uint32_t qh, kvh, gtgt;   // query heads, KV heads, a global layer's key blocks
   const char* tag;          // in the attention binaries' names
-  const char* tp;           // suffix of the muse_prep binaries
+  const char* tp;           // suffix of the residual_step_fp32 binaries
 };
 constexpr Shape kShapes[] = {{32, 2, 128, "Q32KV2", ""}, {16, 1, 128, "Q16KV1", "_TP"}};
 constexpr uint32_t kGqa = 16, kSlTgt = 34, kNsup = 16, kTie = 4;
@@ -463,10 +464,10 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
                pm.copy(dev, args[0].so, so_row, slot_rows), dev.up(pm.table)};
   }
   const size_t acc_bytes = size_t(qh) * tgt * M * kHd * 4, ms_bytes = size_t(qh) * tgt * M * 8;
-  const std::string base = "muse_attn_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" + sh.tag +
+  const std::string base = "attention_step_fp32_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" + sh.tag +
                            (dc.sliding ? "_W2048_R8192" : "_F");
-  const std::string prep = "muse_prep_M" + std::to_string(M) + "_W2048_R8192" + sh.tp;
-  // muse_attn_decode_shared where the engine takes it: 4 or more rows of one request with one block length
+  const std::string prep = "residual_step_fp32_M" + std::to_string(M) + "_W2048_R8192" + sh.tp;
+  // attention_step_fp32_shared where the engine takes it: 4 or more rows of one request with one block length
   const bool can_share = global && M >= 4 && run_of_one &&
                          blk_keys(dc.rows[0].pos + 1, tgt) == blk_keys(dc.rows[n - 1].pos + 1, tgt);
   std::vector<Build> builds;
@@ -481,7 +482,7 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
       void* d_acc = filled32(dev, acc_bytes, 0xFFFFFFFFu);
       void* d_ms = filled32(dev, ms_bytes, 0xFFFFFFFFu);
       void* d_xq = dev.filled(size_t(M) * qn * 2, 0xA5);
-      l0::Kernel kd = mods.kernel(bin, shared ? "muse_attn_decode_shared" : "muse_attn_decode");
+      l0::Kernel kd = mods.kernel(bin, shared ? "attention_step_fp32_shared" : "attention_step_fp32");
       kd.group_size(shared ? 32u * M : 32u);
       kd.arg_ptr(0, a.ctrl);
       kd.arg_ptr(1, d_q);
@@ -514,7 +515,7 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
       }
       std::vector<uint16_t> got_xq, want_xq;
       if (dc.sliding) {
-        l0::Kernel kr = mods.kernel(bin, "muse_attn_reduce_gate_q");
+        l0::Kernel kr = mods.kernel(bin, "attention_step_fp32_reduce_gate_quant");
         kr.group_size(qh * 32u);
         kr.arg_ptr(0, a.ctrl);
         kr.arg_ptr(1, d_acc);
@@ -525,7 +526,7 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
       } else {
         void* d_out = dev.filled(size_t(M) * qn * 2, 0xA5);
         void* d_am = dev.filled(size_t(M) * 2 * qh * 4, 0xA5);
-        l0::Kernel kr = mods.kernel(bin, "muse_attn_reduce_gate_h2");
+        l0::Kernel kr = mods.kernel(bin, "attention_step_fp32_reduce_gate_h2");
         kr.group_size(64);
         kr.arg_ptr(0, a.ctrl);
         kr.arg_ptr(1, d_acc);
@@ -534,7 +535,7 @@ void run_decode(Dev& dev, Mods& mods, Tally& t, Stats& st, const DecodeCase& dc,
         kr.arg_ptr(4, d_out);
         kr.arg_ptr(5, d_am);
         dev.run(kr, 2 * qh, M);
-        l0::Kernel kq = mods.kernel(prep, "muse_quant_row");
+        l0::Kernel kq = mods.kernel(prep, "residual_step_fp32_quant_row");
         kq.group_size(256);
         kq.arg_ptr(0, d_out);
         kq.arg_ptr(1, d_am);
@@ -605,13 +606,13 @@ struct PfBufs {
 std::vector<uint16_t> launch_pf(Dev& dev, Mods& mods, const Shape& sh, PfKind kind, uint32_t pos, uint32_t C,
                                 const PfBufs& b) {
   const uint32_t qh = sh.qh, kvh = sh.kvh, qn = qh * kHd, depth = pos + C;
-  const std::string base = std::string("muse_pf_attn_") + sh.tag;
+  const std::string base = std::string("attention_prompt_fp32_") + sh.tag;
   if (kind == kPfSplit) {
     uint32_t span, nsp;
     split_spans(depth, C, &span, &nsp);
     void* d_op = filled32(dev, size_t(nsp) * C * qn * 4, 0xFFFFFFFFu);
     void* d_ml = filled32(dev, size_t(2) * nsp * C * qh * 4, 0xFFFFFFFFu);
-    l0::Kernel fa = mods.kernel(base + "_F_SPLIT", "muse_pf_flash_attn");
+    l0::Kernel fa = mods.kernel(base + "_F_SPLIT", "attention_prompt_fp32");
     fa.group_size(64);
     fa.arg_ptr(0, b.q);
     fa.arg_ptr(1, b.k);
@@ -622,7 +623,7 @@ std::vector<uint16_t> launch_pf(Dev& dev, Mods& mods, const Shape& sh, PfKind ki
     fa.arg(6, C);
     fa.arg(7, span);
     dev.run(fa, (C + 1) / 2, kvh, nsp);
-    l0::Kernel mg = mods.kernel(base + "_F_SPLIT", "muse_pf_attn_merge");
+    l0::Kernel mg = mods.kernel(base + "_F_SPLIT", "attention_prompt_fp32_merge");
     mg.group_size(kHd);
     mg.arg_ptr(0, d_op);
     mg.arg_ptr(1, d_ml);
@@ -637,7 +638,7 @@ std::vector<uint16_t> launch_pf(Dev& dev, Mods& mods, const Shape& sh, PfKind ki
     const uint32_t sub = kind == kPfSliding ? C : 256u;
     for (uint32_t r0 = 0; r0 < C; r0 += sub) {
       const uint32_t rc = std::min(sub, C - r0);
-      l0::Kernel fa = mods.kernel(base + (kind == kPfSliding ? "_W2048_R8192" : "_F"), "muse_pf_flash_attn");
+      l0::Kernel fa = mods.kernel(base + (kind == kPfSliding ? "_W2048_R8192" : "_F"), "attention_prompt_fp32");
       fa.group_size(64);
       fa.arg_ptr(0, static_cast<char*>(b.q) + size_t(r0) * qn * 2);
       fa.arg_ptr(1, b.k);
@@ -651,7 +652,7 @@ std::vector<uint16_t> launch_pf(Dev& dev, Mods& mods, const Shape& sh, PfKind ki
   return dev.down<uint16_t>(b.out, size_t(C) * qn);
 }
 
-// A global layer's packed cache [depth] through muse_kv_widen: bf16 K and V [depth][kvh][128], with `pad` rows of
+// A global layer's packed cache [depth] through residual_step_fp32_kv_widen: bf16 K and V [depth][kvh][128], with `pad` rows of
 // 0xA5 behind them that the kernel must leave alone. A pool build takes the page table, `pages`.
 void widen(Dev& dev, Mods& mods, const Shape& sh, void* d_k, void* d_v, void* d_so, uint32_t depth, void** wk,
            void** wv, size_t* pad_bytes, const std::string& sfx = "", void* pages = nullptr) {
@@ -659,7 +660,7 @@ void widen(Dev& dev, Mods& mods, const Shape& sh, void* d_k, void* d_v, void* d_
   *pad_bytes = (rows - depth) * row;
   *wk = filled32(dev, rows * row, 0xA5A5A5A5u);
   *wv = filled32(dev, rows * row, 0xA5A5A5A5u);
-  l0::Kernel wd = mods.kernel(std::string("muse_prep_M4096_W0") + sh.tp + sfx, "muse_kv_widen");
+  l0::Kernel wd = mods.kernel(std::string("residual_step_fp32_M4096_W0") + sh.tp + sfx, "residual_step_fp32_kv_widen");
   wd.group_size(256);
   wd.arg_ptr(0, d_k);
   wd.arg_ptr(1, d_v);
@@ -883,7 +884,7 @@ std::vector<uint16_t> random_q(std::mt19937& rng, size_t n) {
 }
 
 // A global layer's decode list of M rows from pos (the shared entry where the engine takes it) through
-// muse_attn_reduce_gate_h2 with the gate open (sigmoid(40) is 1 in bf16): its bf16 output is the attention's.
+// attention_step_fp32_reduce_gate_h2 with the gate open (sigmoid(40) is 1 in bf16): its bf16 output is the attention's.
 void random_decode(Dev& dev, Mods& mods, Tally& t, const Shape& sh, uint32_t M, uint32_t pos, uint32_t seed) {
   const uint32_t qh = sh.qh, kvh = sh.kvh, qn = qh * kHd, tgt = sh.gtgt;
   std::mt19937 rng(seed);
@@ -903,7 +904,7 @@ void random_decode(Dev& dev, Mods& mods, Tally& t, const Shape& sh, uint32_t M, 
                               pm.copy(dev, c.d_v, size_t(kvh) * 64, size_t(pos) + M),
                               pm.copy(dev, c.d_so, size_t(kvh) * 32, size_t(pos) + M)}};
   void* d_pages = dev.up(pm.table);
-  const std::string base = "muse_attn_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" + sh.tag + "_F";
+  const std::string base = "attention_step_fp32_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" + sh.tag + "_F";
   const bool shared = M >= 4 && blk_keys(pos + 1, tgt) == blk_keys(pos + M, tgt);
   std::vector<uint16_t> out;   // the first build's
   for (const Build& build : global_builds("_G128")) {
@@ -911,7 +912,7 @@ void random_decode(Dev& dev, Mods& mods, Tally& t, const Shape& sh, uint32_t M, 
     void* d_ms = filled32(dev, size_t(qh) * tgt * M * 8, 0xFFFFFFFFu);
     void* d_out = dev.filled(size_t(M) * qn * 2, 0xA5);
     void* d_am = dev.filled(size_t(M) * 2 * qh * 4, 0xA5);
-    l0::Kernel kd = mods.kernel(base + build.sfx, shared ? "muse_attn_decode_shared" : "muse_attn_decode");
+    l0::Kernel kd = mods.kernel(base + build.sfx, shared ? "attention_step_fp32_shared" : "attention_step_fp32");
     kd.group_size(shared ? 32u * M : 32u);
     kd.arg_ptr(0, d_ctrl);
     kd.arg_ptr(1, d_q);
@@ -920,7 +921,7 @@ void random_decode(Dev& dev, Mods& mods, Tally& t, const Shape& sh, uint32_t M, 
     kd.arg_ptr(6, d_ms);
     if (build.paged) kd.arg_ptr(7, d_pages);
     dev.run(kd, kvh, tgt, shared ? 1u : M);
-    l0::Kernel kr = mods.kernel(base + build.sfx, "muse_attn_reduce_gate_h2");
+    l0::Kernel kr = mods.kernel(base + build.sfx, "attention_step_fp32_reduce_gate_h2");
     kr.group_size(64);
     kr.arg_ptr(0, d_ctrl);
     kr.arg_ptr(1, d_acc);

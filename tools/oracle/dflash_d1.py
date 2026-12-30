@@ -7,7 +7,7 @@ DFlash drafter on the card) against tools/oracle/dflash_ref.py drafting from the
 
 The reference is built to the engine's arm (the run line of OUT.jsonl): the drafter bf16 as shipped, or int8 per-row
 RTN simulated (dflash_accept.int8_simulate - quantiser, which the loader applies at load); the target's
-lm_head bf16 or int8 RTN (dflash_accept.Head); the head's rows >= vocab_used masked (argmax.cl's rule, the engine's
+lm_head bf16 or int8 RTN (dflash_accept.Head); the head's rows >= vocab_used masked (head/argmax.cl's rule, the engine's
 top-16 applies it). Context: dump_taps.load_dump's taps from tap_from, context_kv over them,
 draft_block(anchor, p, K) at T 0.
 

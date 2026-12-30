@@ -1,7 +1,7 @@
-// gemv.cl's GEMV_FQ4 (Muse Glimmer 1.5's decode linears, loader/muse15_layout.h) on the card: every built variant
+// linear/step_int4.cl's GEMV_FQ4 (Muse Glimmer 1.5's decode linears, model/muse15/tensors.h) on the card: every built variant
 // (CMake's B70_MUSE_GEMV_SHAPES, each split S) against a host reference, then timed.
 //
-// The weights are a random packed fractional_q4 linear repacked by loader::muse_repack_rows; the activation row is the
+// The weights are a random packed fractional_q4 linear packed by the loader; the activation row is the
 // qat recipe's: a bf16 row through common::act_int8, the GEMV reading act_int8_value's bf16(c x s). The reference is
 // double over the trained bf16 weights (Fq4Packed::bf16_at). Bound: 1e-4 of the row's sum of |w x| (fp32
 // accumulation over up to 19,968 k).
@@ -21,8 +21,8 @@
 #include "common/bf16.h"
 #include "common/fq4.h"
 #include "gemv_harness.h"
-#include "loader/muse15_layout.h"
-#include "loader/muse15_repack.h"
+#include "kernels/kernels.h"
+#include "kernels/packed_fq4.h"
 
 namespace {
 
@@ -87,8 +87,8 @@ void reference(const common::Fq4Packed& w, const std::vector<uint16_t>& x, std::
   for (auto& t : th) t.join();
 }
 
-// The builds compared: gemv.cl's GEMV_FQ4 forms (CMake's B70_MUSE_GEMV_KERNELS), bit for bit against the first.
-const char* const kBuilds[] = {"gemv_fq4", "gemv_fq4_nc2"};
+// The builds compared: linear/step_int4.cl's GEMV_FQ4 forms (CMake's B70_MUSE_GEMV_KERNELS), bit for bit against the first.
+const char* const kBuilds[] = {"linear_step_int4_offset", "linear_step_int4_offset_nc2"};
 
 struct Shape {
   uint32_t K, N;
@@ -111,9 +111,7 @@ int main() {
   for (const Shape& sh : shapes) {
     const Src src = random_src(sh.K, sh.N, sh.K * 7919u + sh.N);
     const std::vector<uint16_t> x = act_row(sh.K);
-    loader::MuseHostLinear lin;
-    loader::muse_linear_init(sh.K, sh.N, lin);
-    loader::muse_repack_rows(src.view(), sh.N, 0, lin);
+    const PackedFq4 lin = packed_fq4(src.view());
     std::vector<double> ref, mag;
     reference(src.view(), x, ref, mag);
     const size_t wbytes = lin.bytes();
@@ -134,13 +132,13 @@ int main() {
      std::vector<float> first;   // the first build's partials: every other build's must be the same bits
      for (const char* build : kBuilds) {
       const std::string bs(build);
-      const bool is_nc2 = (bs == "gemv_fq4_nc2");
+      const bool is_nc2 = (bs == "linear_step_int4_offset_nc2");
       if (is_nc2 && !((sh.K == 6656 && sh.N == 39936 && S == 1) || (sh.K == 6656 && sh.N == 202048 && S == 4))) continue;
       const std::string var = bs + "_M1_K" + std::to_string(sh.K) + "_N" + std::to_string(sh.N) +
                               "_S" + std::to_string(S);
       l0::Mem ob(ctx, l0::MemKind::Device, size_t(S) * sh.N * 4);
       l0::Module mod(ctx, kernels::path(var));
-      l0::Kernel k = mod.kernel("gemv");
+      l0::Kernel k = mod.kernel("linear_step_int4");
       k.group_size(is_nc2 ? 32 : 64);
       auto bind = [&](int i) {
         int a = 0;

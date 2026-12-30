@@ -1,9 +1,9 @@
 // probe_moe_prefill.cl - PROBE kernels of the MoE prefill: the grouped expert GEMM read
 // straight from the int4 layout-1 expert blocks (no per-chunk bf16 weight pass). No runtime path binds them; the
-// probe's control runs the production binaries (pf_moe_dequant_* + pf_moe_gemm), which is what makes the memcmp a
+// probe's control runs the production binaries (experts_prompt_dequant_* + experts_prompt_bf16), which is what makes the memcmp a
 // gate. One source, the form by define:
 //
-//   FORM 1  bf16, each sub-group converts its own B columns in registers (pf_gemm_q4.cl's layout-1 read and its B
+//   FORM 1  bf16, each sub-group converts its own B columns in registers (linear/prompt_int4.cl's layout-1 read and its B
 //           value statement for statement), work-group = WGM x WGN sub-groups of 8 NA rows x 16 NB columns
 //   FORM 2  bf16, the work-group's B slab of one 64-k group converted ONCE into a double-buffered SLM image in the
 //           VNNI register layout, shared by its WGM row sub-groups
@@ -17,17 +17,17 @@
 // whose rows start past the item's end skips its DPAS (FORM 2: it still converts its share of B).
 //
 // CVT (FORMS 1-2), the B value rne((q - 8) x scale) as bf16 - every form the same value:
-//   0  pf_gemm_q4.cl's q4_pair verbatim (sign-extending shifts, int -> float, x scale, software rne)
+//   0  linear/prompt_int4.cl's q4_pair verbatim (sign-extending shifts, int -> float, x scale, software rne)
 //   1  the same float, rounded by the hardware f32 -> bf16 conversion (RNE; cl_intel_bfloat16_conversions)
 //   2  the magic exponent: as_float(0x41800000 | q << 19) = 16 + q, fma(that, scale, -24 scale) = (q - 8) scale
 //      exactly (both products exact: 4-bit x 11-bit significands), then the hardware conversion
 //   4  (FORM 1 only) the EXACT integer (q - 8) as bf16, no scale: the same magic exponent, 16 + q - 24
 //      = q - 8 exactly, and the bf16 bits are the float's top half. The group's scale is applied to the group's DPAS
 //      partial sum instead (below), so the weight the model sees is the checkpoint's integer exactly.
-// EPI 1: gate||up's SiLU epilogue (pf_moe_gemm.cl's chain, verbatim) -> h bf16 [rows][N/2]; EPI 0: down,
+// EPI 1: gate||up's SiLU epilogue (experts/prompt_bf16.cl's chain, verbatim) -> h bf16 [rows][N/2]; EPI 0: down,
 // y = rne(acc) bf16 [rows][N]; EPI 2 (FORM 3, and CVT 4): the fp32 result before any epilogue -> [rows][N], the check.
 //
-// CVT 4's group loop (pf_moe_w4a8.cl's, with a bf16 A): a zeroed fp32 tile per 64-k group takes the group's four k16
+// CVT 4's group loop (experts/prompt_int8_shared.cl's, with a bf16 A): a zeroed fp32 tile per 64-k group takes the group's four k16
 // DPAS steps, then acc = fma(tile, scale[group][column], acc) - the scale is per lane (lane = column). The tile and
 // A for the whole group are live together, so the register budget allows NA 4 (32 rows) only.
 //

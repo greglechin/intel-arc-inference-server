@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "check.h"
+#include "qwen38_snapshot.h"
 #include "server/openai.h"
 #include "tokenizer/chat_template.h"
 
@@ -24,18 +25,9 @@ std::string slurp(const std::string& path) {
   return contents.str();
 }
 
-// Same resolution as tok::default_tokenizer_json: no home directory baked in.
 std::string snapshot() {
-  if (const char* env = std::getenv("B70_SNAPSHOT_DIR")) return env;
-  std::string root;
-  if (const char* hf = std::getenv("HF_HOME")) {
-    root = hf;
-  } else if (const char* home = std::getenv("HOME")) {
-    root = std::string(home) + "/.cache/huggingface";
-  } else {
-    root = ".cache/huggingface";
-  }
-  return root + "/hub/models--urakozz--Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ/snapshots/84575a18f209992ef96d819b31f924b489e3d55d";
+  const char* const env = std::getenv("B70_SNAPSHOT_DIR");
+  return env ? env : qwen38_snapshot();
 }
 
 void diff_report(const char* name, const std::string& got, const std::string& want) {
@@ -50,10 +42,10 @@ void diff_report(const char* name, const std::string& got, const std::string& wa
 // file (name, messages, tools, think) through <snapshot>'s template and compares with
 // <dir>/agnes_template_<name>.txt (tools/tokenizer/dump_agnes_template.py, transformers). The agnes_template_*
 // fixtures are renders of Qwen3.8's chat template; Flash-Next's tests read them.
-// an optional fifth argument names the reference files' prefix (`kolibri` ->
-// <dir>/kolibri_template_<name>.txt). A snapshot without its two template files is a
+// an optional fifth argument names the reference files' prefix (`inkling2` ->
+// <dir>/inkling2_template_<name>.txt). A snapshot without its two template files is a
 // SKIP (77), not a failure - the test is about the renderer, not about the cache.
-// the cases file may also be an object (e.g. kolibri_template_cases.json):
+// the cases file may also be an object (e.g. inkling2_template_cases.json):
 // "bos_token" / "eos_token" the snapshot's tokenizer_config must name, "tools" a table of tool
 // objects by name, and "cases" whose "tools" lists names from it and whose "kwargs" are the
 // request's chat_template_kwargs (reasoning_effort, ...); "think" defaults to
@@ -65,7 +57,7 @@ int run_cases(const std::string& dir, const std::string& snap, const std::string
     return 77;
   }
   // the template is chat_template.jinja or, without it, tokenizer_config.json's
-  // "chat_template" string (Kolibri-1's layout; chat::Template reads either).
+  // "chat_template" string (chat::Template reads either).
   if (!std::ifstream(snap + "/chat_template.jinja").good() &&
       !nlohmann::json::parse(slurp(snap + "/tokenizer_config.json"), nullptr, false)
            .contains("chat_template")) {

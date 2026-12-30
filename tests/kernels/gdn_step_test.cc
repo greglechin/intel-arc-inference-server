@@ -1,4 +1,4 @@
-// gdn_step.cl vs the CPU reference in gdn_ref.h - the gated delta-rule decode
+// delta/step.cl vs the CPU reference in gdn_ref.h - the gated delta-rule decode
 // step, the kernel 48 of the model's 64 layers run.
 //
 // The reference is the *same op chain in the same order* as the kernel, trees
@@ -12,7 +12,7 @@
 //   * `conv_ring` - bit-exact over all kRing x 10240 words. The written slots carry
 //     `rne_bf16` of the qkv linear's fp32 output, which is a rounding and not an
 //     arithmetic; the untouched slots prove no work-group wrote outside the ones
-//     it owns (see gdn_step.cl, "Ring ownership").
+//     it owns (see delta/step.cl, "Ring ownership").
 //   * `state` - relative error <= 1e-5.
 //   * `gdn_o`  - relative error <= 1e-3 (it is `qᵀS` after the same chain, so it
 //     carries every earlier ulp plus a 128-term contraction).
@@ -62,6 +62,7 @@
 #include "check.h"
 #include "common/bf16.h"
 #include "gdn_ref.h"
+#include "kernels/delta/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -70,7 +71,7 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/control.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 
@@ -83,7 +84,7 @@ using gdn_ref::kQkvzN;
 using gdn_ref::kRing;
 
 constexpr uint32_t kWG = 256;
-constexpr size_t kSmallFloats = 164480 / 4;              // loader::kGdnBlockBytes / 4
+constexpr size_t kSmallFloats = 164480 / 4;              // the block mqb/blocks/delta_block.h lays out
 constexpr size_t kStateElems = size_t(kHeads) * kDim * kDim;
 constexpr size_t kRingElems = size_t(kRing) * kConvRows;
 
@@ -196,8 +197,8 @@ Inputs make_inputs(uint32_t M, uint32_t seed) {
     for (uint32_t j = 96; j < kAbStride; ++j) in.ab[size_t(m) * kAbStride + j] = 0.f;
 
   // The layer's GDN small block: conv[10240][4] fp32 at 0, negA[48] at 163840,
-  // dt_bias[48] at 164032 (loader/small_layout.h). The gated norm at 164224 is
-  // bf16 and belongs to prep_gated_head - filled here, never read by this kernel.
+  // dt_bias[48] at 164032 (mqb/blocks/delta_block.h). The gated norm at 164224 is
+  // bf16 and belongs to residual_step_gated_head - filled here, never read by this kernel.
   in.small = uniform_f32(kSmallFloats, seed + 3, -0.5f, 0.5f);
   std::mt19937 rng(seed + 4);
   std::uniform_real_distribution<float> alog(-4.0f, 0.5f), dtb(-1.0f, 1.0f);
@@ -233,18 +234,18 @@ struct Bound {
         o_elems(size_t(in.M) * kHeads * kDim),
         ring_elems(in.ring0.size()),
         state_elems(in.state0.size()),
-        ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control)),
+        ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)),
         qbuf(d.ctx, l0::MemKind::Device, in.qkvz.size() * 4),
         abuf(d.ctx, l0::MemKind::Device, in.ab.size() * 4),
         sbuf(d.ctx, l0::MemKind::Device, in.small.size() * 4),
         rbuf(d.ctx, l0::MemKind::Device, ring_elems * 2),
         stbuf(d.ctx, l0::MemKind::Device, state_elems * 4),
         obuf(d.ctx, l0::MemKind::Device, o_elems * 4),
-        mod(d.ctx, kernels::path(kernels::gdn_step_variant(in.M))),
-        k(mod, "gdn_step"),
+        mod(d.ctx, kernels::path(kernels::delta::gdn_step_variant(in.M))),
+        k(mod, "delta_step"),
         list(l0::CmdList::regular(d.ctx)) {
-    runtime::Control* ctrl = ctrl_mem.as<runtime::Control>();
-    *ctrl = runtime::Control{};
+    mqb::blocks::Control* ctrl = ctrl_mem.as<mqb::blocks::Control>();
+    *ctrl = mqb::blocks::Control{};
     ctrl->pos = pos;
     ctrl->n_active = n_act;
     d.imm.copy(qbuf.ptr(), in.qkvz.data(), in.qkvz.size() * 4);
@@ -299,18 +300,18 @@ void run_case(Dev& d, uint32_t pos, uint32_t M, uint32_t n_act, uint32_t seed) {
 
   const Err es = compare_f32(r0.state, state_ref);
   const Err eo = compare_f32(r0.o, o_ref);
-  std::printf("gdn_step pos=%u M=%u n_act=%u: state rel %.3e (>=rms %.3e, max abs %.3e), "
+  std::printf("delta_step pos=%u M=%u n_act=%u: state rel %.3e (>=rms %.3e, max abs %.3e), "
               "gdn_o rel %.3e (>=rms %.3e, max abs %.3e), ring %zu words rewritten\n",
               pos, M, n_act, es.worst, es.plain, es.max_abs, eo.worst, eo.plain, eo.max_abs,
               ring_written);
-  require(es, 1e-5, "gdn_step state");
-  require(eo, 1e-3, "gdn_step gdn_o");
-  require_bits(r0.ring, ring_ref, "gdn_step conv_ring");
+  require(es, 1e-5, "delta_step state");
+  require(eo, 1e-3, "delta_step gdn_o");
+  require_bits(r0.ring, ring_ref, "delta_step conv_ring");
 
   CHECK(std::memcmp(r0.o.data(), r1.o.data(), o_ref.size() * 4) == 0);
   CHECK(std::memcmp(r0.state.data(), r1.state.data(), in.state0.size() * 4) == 0);
   CHECK(std::memcmp(r0.ring.data(), r1.ring.data(), in.ring0.size() * 2) == 0);
-  std::printf("gdn_step pos=%u: replay bitwise identical (gdn_o, state, conv_ring)\n", pos);
+  std::printf("delta_step pos=%u: replay bitwise identical (gdn_o, state, conv_ring)\n", pos);
 }
 
 // Which ring slots the conv window actually reads, asked of the device alone.
@@ -339,7 +340,7 @@ void case_ring_slots(Dev& d, uint32_t pos, uint32_t seed) {
   const size_t obytes = full.o.size() * 4;
   const bool moved = std::memcmp(full.o.data(), without.o.data(), obytes) != 0;
   const bool same = std::memcmp(full.o.data(), only.o.data(), obytes) == 0;
-  std::printf("gdn_step pos=%u slot ownership: blanking slots %u,%u,%u %s gdn_o; "
+  std::printf("delta_step pos=%u slot ownership: blanking slots %u,%u,%u %s gdn_o; "
               "blanking the other 13 %s it\n",
               pos, (pos - 3) % kRing, (pos - 2) % kRing, (pos - 1) % kRing,
               moved ? "moves" : "does NOT move", same ? "leaves" : "MOVES");

@@ -1,7 +1,8 @@
 #pragma once
 #include <cstddef>
+#include <unordered_map>
 
-// Level Zero virtual memory as the KV page pool's growth into the expert cache uses it (runtime/kv_elastic.h): an
+// Level Zero virtual memory as the KV page pool's growth into the expert cache uses it (mqb/mnemosyne/kv_elastic.h): an
 // address range reserved once, physical objects made on the card and mapped into it or out of it whole. VmOps is the
 // interface, so a host test drives the bookkeeping over a mock; ZeVm is the card's.
 namespace l0 {
@@ -36,5 +37,6 @@ class ZeVm final : public VmOps {
 
  private:
   Context& ctx_;
+  std::unordered_map<void*, size_t> objects_;   // the objects made and not destroyed, their bytes
 };
 }  // namespace l0

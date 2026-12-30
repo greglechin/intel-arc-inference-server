@@ -2,13 +2,14 @@
 // A DFlash drafter's origin on its startup line: the release our export was made from and the day it was made (its
 // dflash_recipe.json's `source` and `made`), or, for a release loaded as it is (no recipe), the release itself, read
 // from its HF cache path. A drafter made from a release that has a newer replacement gets one more line naming the
-// repo to download (kOutdated). A recipe without `source` adds nothing.
+// repo to download (the model's settings). A recipe without `source` adds nothing.
 #include <fstream>
 #include <sstream>
 #include <string>
 
 #include "common/json.h"
-#include "loader/snapshot.h"
+#include "model/settings.h"
+#include "mqb/loader/snapshot.h"
 
 namespace cli::drafter_origin {
 
@@ -43,7 +44,7 @@ inline Origin from(const std::string& recipe, const std::string& snapshot_dir) {
 
 // The drafter `model` names (a snapshot directory or a repo id in the HF cache).
 inline Origin read(const std::string& model) {
-  const std::string dir = loader::resolve_snapshot(model);
+  const std::string dir = mqb::loader::resolve_snapshot(model);
   std::ifstream f(dir + (dir.ends_with('/') ? "" : "/") + "dflash_recipe.json");
   std::stringstream text;
   if (f) text << f.rdbuf();
@@ -55,27 +56,14 @@ inline std::string describe(const Origin& o) {
   return o.source.empty() || o.made.empty() ? "" : ", made from " + o.source + " on " + o.made;
 }
 
-// The drafters that have a newer replacement: the target, the release they were made from, what replaces it and the
-// repo to download.
-struct Outdated {
-  const char* model;
-  const char* source;
-  const char* newer;
-  const char* repo;
-};
-inline constexpr Outdated kOutdated[] = {
-    {"Qwen4-35B-A3B", "RadixArk/Qwen4-35B-A3B-Dflash2", "the long-context one",
-     "urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound"},
-};
-
-// The line for `model`'s drafter of origin `o` when a newer one replaces it, else "".
-inline std::string warning(const std::string& model, const Origin& o) {
-  for (const Outdated& e : kOutdated) {
-    const std::string source = e.source;
-    if (model == e.model && o.source == source)
-      return "drafter: an older export (made from " + source.substr(0, source.find('/')) + "'s drafter); " + e.newer +
-             ": hf download " + e.repo;
-  }
+// The line for a drafter of `model` of origin `o` when a newer one replaces it (the model's settings, a drafter's
+// `outdated`), else "".
+inline std::string warning(const model::Settings& model, const Origin& o) {
+  for (const model::BlockDrafter& d : model.drafters)
+    for (const model::Outdated& e : d.outdated)
+      if (o.source == e.source)
+        return "drafter: an older export (made from " + std::string(e.source.substr(0, e.source.find('/'))) + "'s drafter); " +
+               std::string(e.newer) + ": hf download " + std::string(e.repo);
   return "";
 }
 

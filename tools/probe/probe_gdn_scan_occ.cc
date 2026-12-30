@@ -1,4 +1,4 @@
-// probe_gdn_scan_occ - is the GDN prefill scan (`pf_gdn_scan_dpas_split`, the walk's
+// probe_gdn_scan_occ - is the GDN prefill scan (`delta_prompt_scan_dpas_split`, the walk's
 // production entry) bound by how many of its work-groups the card holds at once?
 // The production kernel only - nothing here is a candidate.
 //
@@ -18,9 +18,9 @@
 // state reset is appended before the first timestamp), one warm-up of every arm, then `rounds`
 // rounds in a rotating order. Medians.
 //
-// The production entry reads A2 as the packed hi / lo words `pf_gdn_A2_hilo` writes
-// (runtime/prefill/gdn_a2_pack.h; packed here on the host from the same fp32 tiles);
-// `pf_gdn_scan_dpas_split_staged` takes fp32 A2 and splits it in its SLM. The probe times
+// The production entry reads A2 as the packed hi / lo words `delta_prompt_A2_hilo` writes
+// (mqb/prefill/gdn_a2_pack.h; packed here on the host from the same fp32 tiles);
+// `delta_prompt_scan_dpas_split_staged` takes fp32 A2 and splits it in its SLM. The probe times
 // both: a second sanity line requires the two to agree bitwise over all 48 heads, and the arm
 // "staged 48" (all 192 work-groups) runs in the same rotation.
 //
@@ -36,18 +36,18 @@
 #include <string>
 #include <vector>
 
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/delta/kernels.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gdn_a2_pack.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/kernels.h"
+#include "mqb/prefill/gdn_a2_pack.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 
 constexpr uint32_t kHeads = 48, kKHeads = 16, kDim = 128, kConv = 10240, kCt = 64;
 constexpr uint32_t kColChunks = 4;   // gdn.cc's kStateColChunks
@@ -82,13 +82,13 @@ int main(int argc, char** argv) {
     const uint32_t nch = (C + kCt - 1) / kCt;
     const char* mask = std::getenv("ZE_AFFINITY_MASK");
     l0::Context ctx(0);
-    std::printf("# probe_gdn_scan_occ: pf_gdn_scan_dpas_split over the first h heads, C = %u\n", C);
+    std::printf("# probe_gdn_scan_occ: delta_prompt_scan_dpas_split over the first h heads, C = %u\n", C);
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n", mask ? mask : "(unset)", ctx.name().c_str(),
                 rounds);
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kc(ctx);
-    l0::Kernel& scan = kc(kernels::pf_gdn_scan_variant(kKHeads, kHeads), "pf_gdn_scan_dpas_split");
-    l0::Kernel& staged = kc(kernels::pf_gdn_scan_variant(kKHeads, kHeads), "pf_gdn_scan_dpas_split_staged");
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kc(ctx);
+    l0::Kernel& scan = kc(kernels::delta::pf_gdn_scan_variant(kKHeads, kHeads), "delta_prompt_scan_dpas_split");
+    l0::Kernel& staged = kc(kernels::delta::pf_gdn_scan_variant(kKHeads, kHeads), "delta_prompt_scan_dpas_split_staged");
 
     // Synthetic inputs at the model's shapes and magnitudes: q / k as l2-normalised rows, w / u and
     // A2 small, the cumulative gate a steady decay restarting every 64 positions, the state small.
@@ -104,8 +104,8 @@ int main(int argc, char** argv) {
     for (uint32_t m = 0; m < C; ++m)
       for (uint32_t h = 0; h < kHeads; ++h) g[size_t(m) * kHeads + h] = -0.02f * float(m % kCt + 1);
     for (auto& x : st) x = nd(rng) * 0.01f;
-    std::vector<uint32_t> a2hl(size_t(nch) * kHeads * runtime::prefill::kA2HlWords);
-    runtime::prefill::pack_a2_hilo(a2.data(), size_t(nch) * kHeads, a2hl.data());
+    std::vector<uint32_t> a2hl(size_t(nch) * kHeads * mqb::prefill::kA2HlWords);
+    mqb::prefill::pack_a2_hilo(a2.data(), size_t(nch) * kHeads, a2hl.data());
 
     l0::Mem d_xb(ctx, l0::MemKind::Device, xb.size() * 2), d_w(ctx, l0::MemKind::Device, w.size() * 2),
         d_u(ctx, l0::MemKind::Device, u.size() * 2), d_a2(ctx, l0::MemKind::Device, a2.size() * 4),
@@ -181,7 +181,7 @@ int main(int argc, char** argv) {
       size_t d2 = 0;
       for (size_t i = 0; i < size_t(C) * kHeads * kDim; ++i) d2 += std::memcmp(&oS[i], &o48[i], 4) != 0;
       for (size_t i = 0; i < sS.size(); ++i) d2 += std::memcmp(&sS[i], &s48[i], 4) != 0;
-      std::printf("SANITY packed A2: pf_gdn_scan_dpas_split (packed A2) vs %s, 48 heads: "
+      std::printf("SANITY packed A2: delta_prompt_scan_dpas_split (packed A2) vs %s, 48 heads: "
                   "differing words %zu of %zu -> %s\n", "_staged (fp32 A2)", d2, size_t(C) * kHeads * kDim + sS.size(),
                   d2 == 0 ? "PASS" : "FAIL");
       if (d2 != 0) return 1;

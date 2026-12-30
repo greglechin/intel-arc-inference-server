@@ -128,8 +128,7 @@ Template::Template(const std::string& dir, const std::string& template_file) : i
   impl_->bos = token_string(config, "bos_token");
   impl_->eos = token_string(config, "eos_token");
   // a checkpoint without chat_template.jinja keeps its template as tokenizer_config.json's
-  // "chat_template" string - transformers' older layout, which Kolibri-1's release (and Kolibri's
-  // export of it) uses. transformers reads the .jinja first when both exist; so does this.
+  // "chat_template" string - transformers' older layout. transformers reads the .jinja first when both exist; so does this.
   // an explicit file (`template_file`) replaces both.
   const std::string jinja_path = dir + "/chat_template.jinja";
   std::string template_source, origin;

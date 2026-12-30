@@ -28,7 +28,7 @@ for b in "${backends[@]}"; do
   pass=0
   for p in $places; do
     # shellcheck disable=SC2086 # DECODE_ARGS is a list of flags
-    ids=$(./build/src/cli/b70-decode "$MODEL" --ids "$dir/p$p.ids" --n 8 --prefill \
+    ids=$(./build/src/cli/b70-decode "$MODEL" --ids "$dir/p$p.ids" --n 8 \
           --prefill-backend "$b" --max-len "$MAX_LEN" ${DECODE_ARGS:-} 2> "$dir/p$p.$b.log" | tr '\n' ' ')
     text=$(tools/oracle/run_in_container.sh "python3 -P tools/oracle/tokenize.py \"\$SNAP\" decode $ids" 2>/dev/null)
     if printf '%s' "$text" | grep -q 71432; then verdict=PASS; pass=$((pass+1)); else verdict=FAIL; fi

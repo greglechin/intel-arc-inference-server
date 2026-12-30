@@ -1,25 +1,30 @@
 // Muse Glimmer 1.5's two-card kernels on ONE card, the host playing the other card:
 //
-//   muse_post_a_tp      (muse_prep_M{1,2,4,8,16}_W2048_R8192_TP) decode's and verify's crossing of o_proj / down: each
+//   residual_step_fp32_post_a_tp      (residual_step_fp32_M{1,2,4,8,16}_W2048_R8192_TP) decode's and verify's crossing of o_proj / down: each
 //                       card rounds its partial row to bf16, sends it as packed pairs through the mailbox
-//                       (src/kernels/tp_mail.h: a word is the value's bits inverted, 0 is empty), and both hold
+//                       (src/kernels/cards/mail.h: a word is the value's bits inverted, 0 is empty), and both hold
 //                       bf16(bf16(card 0's) + bf16(card 1's)). Run as card 0 and as card 1: the host writes the
 //                       peer's words into the kernel's own box before the launch and reads the kernel's words out of
 //                       the peer's box after it. Held bit for bit: the row, the words sent, the box left empty, the
 //                       call counters, a clean state; the sums of squares bit for bit where the order is free of
 //                       them (grid rows, or at most two values a work-group), else within the bound below.
-//   muse_post_add_q_tp  (muse_prep_M4096_W2048_R8192_TP and muse_prep_M4096_I8_TP) the prompt pass's post norm,
+//   residual_step_fp32_post_add_quant_tp  (residual_step_fp32_M4096_W2048_R8192_TP and residual_step_fp32_M4096_I8_TP) the prompt pass's post norm,
 //                       residual add, next norm and int8 activation over the two cards' bf16 partials, against the
 //                       recipe (tools/oracle/muse_ref.py: norm, quant_act_int8) at chunks of 1 to 4,096 rows.
-//   muse_post_row_tp, muse_post_row  the three launches muse_post_a(_tp), muse_post_h and muse_post_norm_q as one, where
+//   muse_post_add_q_tp_i8  where a build holds it: the prompt pass's post-add over the two cards' int8 rows as they crossed,
+//                       every byte of h and of the activation that residual_step_fp32_post_add_quant leaves over the
+//                       sum's bf16 rows (cards/prompt_int8_rows.cl: each product and the sum rounded to fp32 once).
+//                       Every group holds a value that a fused product and add would round to another bf16 one.
+//   residual_step_fp32_post_row_tp, residual_step_fp32_post_row  the three launches residual_step_fp32_post_a(_tp), residual_step_fp32_post_h and residual_step_fp32_post_norm_quant as one, where
 //                       the build holds them: every word those three leave, on two cards and on one.
-//   tp_argmax_stage1/2  (tp.cl at Muse's defines: muse_tp_argmax_B0 / _B101024 and the 16-row pair) a card's half of
+//   cards_step_argmax_stage1/2  (cards/step.cl at Muse's defines: cards_step_argmax_N101024_B0 / _B101024 and the 16-row pair) a card's half of
 //                       the vocabulary: the largest value, ties to the lower id, NaN never, the id offset by the
 //                       half's first id, the value's bits beside it.
 //
 // Inputs that reach the edges: all-zero rows; a pair whose odd column is +0 or -0 beside a non-zero even column (its
 // 32-bit word has a zero exponent field: a denormal when read as a float); pairs of NaN; the largest and the smallest
 // normal bf16; sums that round to even; rows that cancel between the cards; rows far below each norm's eps.
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -29,9 +34,11 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "check.h"
+#include "kernels/kernels.h"
 #include "muse_kref.h"
 
 namespace {
@@ -39,11 +46,11 @@ using namespace muse_kref;
 
 constexpr uint32_t H = kHidden, G = H / 256, kRows = 16;
 constexpr uint32_t kSlotWords = kRows * (H / 2);        // a slot of the box: 16 rows of packed pairs
-constexpr uint32_t kBoxWords = 2 * kRows * H;           // the engine's allocation (runtime::muse::MuseEngine)
-constexpr uint32_t kTimeout = 1;                        // runtime/tp_protocol.h's state words
+constexpr uint32_t kBoxWords = 2 * kRows * H;           // the engine's allocation (model/muse15)
+constexpr uint32_t kTimeout = 1;                        // mqb/fiber/tp_protocol.h's state words
 enum : uint32_t { kStatus = 0, kChunk = 4, kFailed = 5, kStateWords = 8 };
 
-// The mailbox word of a pair of bf16 values (tp_mail.h): the pair's bits inverted; the one pair whose inverse is 0
+// The mailbox word of a pair of bf16 values (cards/mail.h): the pair's bits inverted; the one pair whose inverse is 0
 // goes as two canonical NaNs.
 uint32_t mail_word(uint16_t even, uint16_t odd) {
   uint32_t p = uint32_t(even) | (uint32_t(odd) << 16);
@@ -134,12 +141,12 @@ Rows make_rows(uint32_t M, uint32_t call, std::mt19937& rng) {
   return r;
 }
 
-// muse_post_a_tp as card `rank` at M rows: two calls, the second into the other slot.
+// residual_step_fp32_post_a_tp as card `rank` at M rows: two calls, the second into the other slot.
 void post_a_tp(Dev& dev, Tally& t, uint32_t M, uint32_t rank) {
-  const std::string bin = "muse_prep_M" + std::to_string(M) + "_W2048_R8192_TP";
+  const std::string bin = "residual_step_fp32_M" + std::to_string(M) + "_W2048_R8192_TP";
   const std::string tag = "post_a_tp M " + std::to_string(M) + " card " + std::to_string(rank);
   l0::Module mod(dev.ctx, kernels::path(bin));
-  l0::Kernel k = mod.kernel("muse_post_a_tp");
+  l0::Kernel k = mod.kernel("residual_step_fp32_post_a_tp");
   k.group_size(128);
   void* d_part = dev.alloc(size_t(M) * H * 4);
   void* d_land = dev.filled(size_t(kBoxWords) * 4);
@@ -262,8 +269,8 @@ void post_a_tp(Dev& dev, Tally& t, uint32_t M, uint32_t rank) {
 
 // A peer that never sends: the wait is bounded, the failure is recorded once and the row is the card's own.
 void post_a_tp_timeout(Dev& dev, Tally& t) {
-  l0::Module mod(dev.ctx, kernels::path("muse_prep_M1_W2048_R8192_TP"));
-  l0::Kernel k = mod.kernel("muse_post_a_tp");
+  l0::Module mod(dev.ctx, kernels::path("residual_step_fp32_M1_W2048_R8192_TP"));
+  l0::Kernel k = mod.kernel("residual_step_fp32_post_a_tp");
   k.group_size(128);
   std::mt19937 rng(77);
   std::normal_distribution<float> nd(0.0f, 2.0f);
@@ -299,13 +306,13 @@ void post_a_tp_timeout(Dev& dev, Tally& t) {
 // call has pairs of the NaN whose bits are all ones on both cards and one in h, a fifth a word of the peer's that
 // never comes.
 void post_row(Dev& dev, Tally& t, uint32_t M, bool tp, uint32_t rank) {
-  const std::string sfx = tp ? "_TP" : "", ms = std::to_string(M), bin = "muse_post_row_M" + ms + sfx;
+  const std::string sfx = tp ? "_TP" : "", ms = std::to_string(M), bin = "residual_step_fp32_post_row_M" + ms + sfx;
   if (!std::filesystem::exists(kernels::path(bin))) return;
   const std::string tag = bin + " card " + std::to_string(rank);
-  l0::Module mod(dev.ctx, kernels::path(bin)), old(dev.ctx, kernels::path("muse_prep_M" + ms + "_W2048_R8192" + sfx));
-  l0::Kernel kr = mod.kernel(tp ? "muse_post_row_tp" : "muse_post_row");
-  l0::Kernel ka = old.kernel(tp ? "muse_post_a_tp" : "muse_post_a"), kh = old.kernel("muse_post_h"),
-             kn = old.kernel("muse_post_norm_q");
+  l0::Module mod(dev.ctx, kernels::path(bin)), old(dev.ctx, kernels::path("residual_step_fp32_M" + ms + "_W2048_R8192" + sfx));
+  l0::Kernel kr = mod.kernel(tp ? "residual_step_fp32_post_row_tp" : "residual_step_fp32_post_row");
+  l0::Kernel ka = old.kernel(tp ? "residual_step_fp32_post_a_tp" : "residual_step_fp32_post_a"), kh = old.kernel("residual_step_fp32_post_h"),
+             kn = old.kernel("residual_step_fp32_post_norm_quant");
   std::mt19937 rng(31 * M + rank);
   std::normal_distribution<float> nd(0.0f, 1.0f);
   const float few[] = {0.5f, 1.0f, 2.0f, -0.5f, -1.0f, -2.0f};
@@ -486,11 +493,11 @@ std::vector<float> gains(std::mt19937& rng, bool zero) {
 constexpr float kLooseSteps = 2.1f;
 
 void post_add_q_tp(Dev& dev, Tally& t, bool i8, uint32_t C, bool zero_post) {
-  const char* bin = i8 ? "muse_prep_M4096_I8_TP" : "muse_prep_M4096_W2048_R8192_TP";
+  const char* bin = i8 ? "residual_step_fp32_M4096_I8_TP" : "residual_step_fp32_M4096_W2048_R8192_TP";
   const std::string what = std::string("post_add_q_tp ") + (i8 ? "l0-int8" : "l0") + ", " + std::to_string(C) +
                            " rows" + (zero_post ? ", post gain 0" : "");
   l0::Module mod(dev.ctx, kernels::path(bin));
-  l0::Kernel k = mod.kernel("muse_post_add_q_tp");
+  l0::Kernel k = mod.kernel("residual_step_fp32_post_add_quant_tp");
   k.group_size(512);
   std::mt19937 rng(31 * C + (i8 ? 7 : 0) + (zero_post ? 1 : 0));
   const PostRows r = post_rows(C, rng);
@@ -601,7 +608,7 @@ void post_add_q_tp(Dev& dev, Tally& t, bool i8, uint32_t C, bool zero_post) {
 void tp_argmax(Dev& dev, Tally& t, bool wide, uint32_t base, uint32_t n) {
   constexpr uint32_t V = kVocab / 2, GR = (V + 1023) / 1024, kNoIdx = 0x7FFFFFFFu;
   const uint32_t cur = wide ? 32 : 2, out = wide ? 48 : 10, outv = wide ? 128 : 20;
-  const std::string bin = std::string(wide ? "muse_tp_argmax_W16_B" : "muse_tp_argmax_B") + std::to_string(base);
+  const std::string bin = std::string(wide ? "cards_step_argmax_N101024_W16_B" : "cards_step_argmax_N101024_B") + std::to_string(base);
   const std::string what = bin + ", " + std::to_string(n) + " rows";
   l0::Module mod(dev.ctx, kernels::path(bin));
   std::mt19937 rng(base + 17 * n);
@@ -631,7 +638,7 @@ void tp_argmax(Dev& dev, Tally& t, bool wide, uint32_t base, uint32_t n) {
   ctrl[1] = n;      // the rows
   void* d_ctrl = dev.up(ctrl);
   void* d_part = dev.filled(size_t(n) * GR * 8);
-  l0::Kernel k1 = mod.kernel("tp_argmax_stage1"), k2 = mod.kernel("tp_argmax_stage2");
+  l0::Kernel k1 = mod.kernel("cards_step_argmax_stage1"), k2 = mod.kernel("cards_step_argmax_stage2");
   k1.group_size(256);
   k1.arg_ptr(0, dev.up(lg));
   k1.arg_ptr(1, d_part);
@@ -660,6 +667,136 @@ void tp_argmax(Dev& dev, Tally& t, bool wide, uint32_t base, uint32_t n) {
   dev.release();
 }
 
+// --- the prompt pass's post-add over the cards' int8 rows ---------------------------------------------------------------
+
+// The sum's value of an element: each product and the sum rounded to fp32 once, then to bf16.
+float once(float v) {   // the compiler fuses nothing across it
+  volatile float x = v;
+  return x;
+}
+uint16_t sum_of(int8_t c0, float s0, int8_t c1, float s1) {
+  return f32_to_bf16(once(once(float(c0) * s0) + once(float(c1) * s1)));
+}
+bool fused_differs(int8_t c0, float s0, int8_t c1, float s1) {
+  const uint16_t v = sum_of(c0, s0, c1, s1);
+  return f32_to_bf16(std::fma(float(c0), s0, once(float(c1) * s1))) != v ||
+         f32_to_bf16(std::fma(float(c1), s1, once(float(c0) * s0))) != v;
+}
+// 64 columns of both cards' codes with their scales, one element of them such a value.
+struct Group {
+  std::array<int8_t, 64> c0{}, c1{};
+  float s0 = 0, s1 = 0;
+};
+const std::vector<Group>& groups() {
+  static const std::vector<Group> pool = [] {
+    std::mt19937 rng(97);
+    std::uniform_int_distribution<int> code(-127, 127);
+    std::uniform_real_distribution<float> scale(0x1p-9f, 0x1p-5f);
+    std::vector<Group> out;
+    while (out.size() < 512) {
+      Group g;
+      for (auto& c : g.c0) c = int8_t(code(rng));
+      for (auto& c : g.c1) c = int8_t(code(rng));
+      for (bool found = false; !found;) {
+        g.s0 = scale(rng), g.s1 = scale(rng);
+        for (uint32_t k = 0; k < 64 && !found; ++k) found = fused_differs(g.c0[k], g.s0, g.c1[k], g.s1);
+      }
+      out.push_back(g);
+    }
+    return out;
+  }();
+  return pool;
+}
+
+void post_add_q_tp_i8(Dev& dev, Tally& t, bool i8, uint32_t C) {
+  const char* bin = i8 ? "residual_step_fp32_M4096_I8_TP" : "residual_step_fp32_M4096_W2048_R8192_TP";
+  const std::string what = std::string("post_add_q_tp_i8 ") + (i8 ? "l0-int8" : "l0") + ", " + std::to_string(C) + " rows";
+  l0::Module mod(dev.ctx, kernels::path(bin));
+  uint32_t n = 0;   // the entries the binary lists; anything the driver refuses fails the test
+  ZE_CHECK(zeModuleGetKernelNames(mod.handle(), &n, nullptr));
+  std::vector<const char*> names(n);
+  ZE_CHECK(zeModuleGetKernelNames(mod.handle(), &n, names.data()));
+  if (std::ranges::none_of(names, [](const char* s) { return std::string_view(s) == "muse_post_add_q_tp_i8"; })) {
+    std::printf("%s: NOT COMPARED, %s has no muse_post_add_q_tp_i8\n", what.c_str(), bin);
+    return;
+  }
+  l0::Kernel one = mod.kernel("muse_post_add_q_tp_i8");
+  l0::Kernel plain = mod.kernel("residual_step_fp32_post_add_quant");
+  constexpr uint32_t S = H / 64;
+  std::mt19937 rng(61 * C + i8);
+  std::normal_distribution<float> nd(0.0f, 4.0f);
+  std::vector<int8_t> q0(size_t(C) * H), q1(size_t(C) * H);
+  std::vector<float> s0(size_t(C) * S), s1(size_t(C) * S);
+  std::vector<uint16_t> sum(size_t(C) * H), h(size_t(C + 1) * H, 0xA5A5);
+  for (uint32_t m = 0; m < C; ++m)
+    for (uint32_t g = 0; g < S; ++g) {
+      Group v = groups()[rng() % groups().size()];
+      switch (rng() % 16) {
+        case 0: v = {}; break;                                                       // no value on either card
+        case 1: v.c0 = {}, v.s0 = 0; break;                                          // ... on one
+        case 2: v.c1 = v.c0, v.s1 = -v.s0; break;                                    // the cards cancel
+        case 3: v.s0 = std::ldexp(v.s0, -100), v.s1 = std::ldexp(v.s1, -100); break;  // far below the norm's eps
+        default: break;
+      }
+      const size_t e = size_t(m) * S + g;
+      s0[e] = v.s0, s1[e] = v.s1;
+      for (uint32_t k = 0; k < 64; ++k) {
+        q0[e * 64 + k] = v.c0[k], q1[e * 64 + k] = v.c1[k];
+        sum[e * 64 + k] = sum_of(v.c0[k], v.s0, v.c1[k], v.s1);
+        h[e * 64 + k] = f32_to_bf16(nd(rng));
+      }
+    }
+  const std::vector<float> post = gains(rng, false), next = gains(rng, false);
+  const uint32_t Mp = (C + 127) / 128 * 128;
+  const size_t act = size_t(i8 ? Mp + 1 : C + 1) * H * (i8 ? 1 : 2);
+  struct Out {
+    std::vector<uint8_t> h, xq, xs, xsum;
+  };
+  const auto run = [&](l0::Kernel& k, auto&& operands) {
+    k.group_size(512);
+    void *const d_h = dev.up(h), *const d_xq = dev.filled(act, 0xA5), *const d_xs = dev.filled(size_t(Mp + 1) * 4, 0xA5),
+         *const d_xsum = dev.filled(size_t(G) * Mp * 4, 0xA5);
+    uint32_t a = operands(k);
+    k.arg_ptr(a++, dev.up(post));
+    k.arg_ptr(a++, d_h);
+    k.arg_ptr(a++, dev.up(next));
+    k.arg_ptr(a++, d_xq);
+    if (i8) {
+      k.arg_ptr(a++, d_xs);
+      k.arg_ptr(a++, d_xsum);
+      k.arg(a++, Mp);
+    }
+    dev.run(k, 1, C);
+    return Out{dev.down<uint8_t>(d_h, h.size() * 2), dev.down<uint8_t>(d_xq, act), dev.down<uint8_t>(d_xs, size_t(Mp + 1) * 4),
+               dev.down<uint8_t>(d_xsum, size_t(G) * Mp * 4)};
+  };
+  const Out want = run(plain, [&](l0::Kernel& k) {
+    k.arg_ptr(0, dev.up(sum));
+    k.arg(1, 1u);
+    return 2u;
+  });
+  const Out got = run(one, [&](l0::Kernel& k) {
+    k.arg_ptr(0, dev.up(q0));
+    k.arg_ptr(1, dev.up(s0));
+    k.arg_ptr(2, dev.up(q1));
+    k.arg_ptr(3, dev.up(s1));
+    return 4u;
+  });
+  const auto differ = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    size_t n = 0;
+    for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i];
+    return n;
+  };
+  t.fail(what + ": h", differ(got.h, want.h), want.h.size());
+  t.fail(what + ": the activation", differ(got.xq, want.xq), want.xq.size());
+  std::printf("%s: compared, %zu B of h and %zu B of the activation\n", what.c_str(), want.h.size(), want.xq.size());
+  if (i8) {
+    t.fail(what + ": the rows' scales", differ(got.xs, want.xs), want.xs.size());
+    t.fail(what + ": the groups' code sums", differ(got.xsum, want.xsum), want.xsum.size());
+  }
+  dev.release();
+}
+
 }  // namespace
 
 int main() {
@@ -676,6 +813,8 @@ int main() {
     for (const uint32_t C : {1u, 15u, 16u, 17u, 63u, 64u, 65u, 320u, 321u, 4096u}) post_add_q_tp(dev, t, i8, C, false);
     for (const uint32_t C : {17u, 321u}) post_add_q_tp(dev, t, i8, C, true);
   }
+  for (const bool i8 : {false, true})
+    for (const uint32_t C : {1u, 15u, 16u, 17u, 65u, 321u, 4096u}) post_add_q_tp_i8(dev, t, i8, C);
   for (const uint32_t base : {0u, kVocab / 2}) {
     tp_argmax(dev, t, false, base, 1);
     tp_argmax(dev, t, false, base, 8);

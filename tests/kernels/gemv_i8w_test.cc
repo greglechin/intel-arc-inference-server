@@ -1,4 +1,4 @@
-// gemv_i8w: the int8 `lm_head` GEMV at its real shape,
+// linear_step_int8: the int8 `lm_head` GEMV at its real shape,
 // K 5120 x N 248320, against an fp64 host reference on random int8 weights, random
 // fp32 row scales and random bf16 activations - at M = 1 (decode, prefill's step_head,
 // the MTP draft) and M = 4 (the MTP verify list at K = 3).
@@ -13,7 +13,7 @@
 // none of it) and prints GB/s against the bytes read: 1 271 398 400 weight + 993 280
 // scale bytes. The in-situ number is the engine profile's.
 //
-// the production binary reads the head in the loader's order (loader::int8_tiled_index: k-major while
+// the production binary reads the head in the loader's order (mqb::loader::int8_tiled_index: k-major while
 // kInt8HeadKMajor holds); its output must be byte for byte the n-major order's - probe_gemv's explicit
 // pi8h_gemv_i8w_M<M>_K5120_N248320_NM over the same weights tiled n-major.
 #include <cmath>
@@ -26,17 +26,18 @@
 #include "gemv_harness.h"
 #include "gemv_ref.h"
 #include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/context.h"
 #include "l0/fence.h"
 #include "l0/queue.h"
-#include "loader/lm_head_int8.h"
+#include "mqb/loader/forms/int8_rows.h"
 
 namespace {
 constexpr uint32_t K = 5120, N = 248320;
 
 struct Case {
   std::vector<int8_t> q_rm;      // [N][K]
-  std::vector<int8_t> q_tiled;   // loader::int8_tiled_index (the head's order)
+  std::vector<int8_t> q_tiled;   // mqb::loader::int8_tiled_index (the head's order)
   std::vector<int8_t> q_nmajor;  // [N/16][K/16][16 k][16 n]
   std::vector<float> s;          // [N]
 };
@@ -55,7 +56,7 @@ Case make_weights() {
     for (uint32_t k = 0; k < K; ++k) {
       const int8_t v = int8_t(qd(g));
       c.q_rm[size_t(n) * K + k] = v;
-      c.q_tiled[loader::int8_tiled_index(K, N, k, n)] = v;
+      c.q_tiled[mqb::loader::int8_tiled_index(K, N, k, n)] = v;
       c.q_nmajor[(size_t(n / 16) * (K / 16) + k / 16) * 256 + size_t(k % 16) * 16 + n % 16] = v;
     }
   }
@@ -109,9 +110,9 @@ int main() {
     l0::Mem xbuf(ctx, l0::MemKind::Device, x.size() * 2);
     imm.copy(xbuf.ptr(), x.data(), x.size() * 2);
     l0::Mem obuf(ctx, l0::MemKind::Device, size_t(M) * N * 4);
-    l0::Module mod(ctx, kernels::path(kernels::gemv_i8w_variant(M, K, N)));
-    l0::Kernel k = mod.kernel("gemv_i8w");
-    k.group_size(kernels::kGemvI8wCols);
+    l0::Module mod(ctx, kernels::path(M == 1 ? kernels::linear::gemv_i8w_variant(1, K, N) : "pi8h_gemv_i8w_M4_K5120_N248320"));
+    l0::Kernel k = mod.kernel("linear_step_int8");
+    k.group_size(kernels::linear::kGemvI8wCols);
     auto bind = [&](int i) {
       k.arg_ptr(0, wbufs[i].ptr());
       k.arg_ptr(1, sbuf.ptr());
@@ -122,7 +123,7 @@ int main() {
     {
       l0::CmdList list = l0::CmdList::regular(ctx);
       bind(0);
-      list.launch(k, N / kernels::kGemvI8wCols);
+      list.launch(k, N / kernels::linear::kGemvI8wCols);
       list.close();
       q.execute(list, &fence);
       fence.wait();
@@ -132,14 +133,14 @@ int main() {
     bool same_as_nmajor = true;
     {   // the n-major build over the n-major tiles, the same output bytes
       l0::Module nm(ctx, kernels::path("pi8h_gemv_i8w_M" + std::to_string(M) + "_K5120_N248320_NM"));
-      l0::Kernel kn = nm.kernel("gemv_i8w");
-      kn.group_size(kernels::kGemvI8wCols);
+      l0::Kernel kn = nm.kernel("linear_step_int8");
+      kn.group_size(kernels::linear::kGemvI8wCols);
       kn.arg_ptr(0, nmbuf.ptr());
       kn.arg_ptr(1, sbuf.ptr());
       kn.arg_ptr(2, xbuf.ptr());
       kn.arg_ptr(3, obuf.ptr());
       l0::CmdList list = l0::CmdList::regular(ctx);
-      list.launch(kn, N / kernels::kGemvI8wCols);
+      list.launch(kn, N / kernels::linear::kGemvI8wCols);
       list.close();
       q.execute(list, &fence);
       fence.wait();
@@ -153,13 +154,13 @@ int main() {
       l0::CmdList list = l0::CmdList::regular(ctx);
       for (int i = 0; i < launches; ++i) {
         bind(i % 2);
-        list.launch(k, N / kernels::kGemvI8wCols);
+        list.launch(k, N / kernels::linear::kGemvI8wCols);
       }
       list.close();
       us = time_list(q, fence, list, launches);
     }
     const double bytes = double(wbytes) + double(N) * 4 + double(M) * K * 2;
-    std::printf("gemv_i8w M=%u K=%u N=%u: max rel err %.3g (bar 1e-5); %.1f us/launch, %.1f GB/s; %s today's "
+    std::printf("linear_step_int8 M=%u K=%u N=%u: max rel err %.3g (bar 1e-5); %.1f us/launch, %.1f GB/s; %s today's "
                 "n-major order\n", M, K, N, err, us, bytes / us / 1e3, same_as_nmajor ? "bitwise" : "NOT BITWISE");
     CHECK(err <= 1e-5);
     CHECK(same_as_nmajor);

@@ -12,7 +12,12 @@
 
 #include "check.h"
 #include "common/expert_fp.h"
-#include "kernels/inkling2_kernels.h"
+#include "kernels/attention/kernels.h"
+#include "kernels/experts/kernels.h"
+#include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
+#include "kernels/residual/kernels.h"
+#include "kernels/shapes.h"
 #include "kernels/inkling2_ref.h"
 #include "l0/cmdlist.h"
 #include "l0/fence.h"
@@ -20,14 +25,13 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/batch_rows.h"
-#include "runtime/control.h"
+#include "mqb/blocks/batch_rows.h"
+#include "mqb/blocks/control.h"
 
 int main(int argc, char** argv) {
   // --bench-fused: after the checks, the controller's and the mixes' split chains against their fused kernels at 1 row
   const bool bench_fused = argc > 1 && std::string(argv[1]) == "--bench-fused";
-  namespace ink = kernels::inkling2;
-  constexpr uint32_t H = ink::D::hidden;
+  constexpr uint32_t H = kernels::InklingDesc::hidden;
   l0::Context ctx(0);
   auto list = l0::CmdList::immediate(ctx);
   const auto upload = [&](const auto& a) {
@@ -35,11 +39,11 @@ int main(int argc, char** argv) {
     list.copy(m.ptr(), a.data(), m.size());
     return m;
   };
-  l0::Module glue(ctx, kernels::path(std::string(ink::kGlue)));
+  l0::Module glue(ctx, kernels::path(std::string(kernels::residual::kConvMix)));
   const auto bits = [](float x) { return std::bit_cast<uint32_t>(x); };
   std::vector<float> x(H, 2.f), q(H, 0.f), mix(H);
   auto input = upload(x), query = upload(q), out = upload(mix);
-  auto depth = glue.kernel("ink_depth_mix");
+  auto depth = glue.kernel("residual_conv_mix_depth");
   depth.group_size(128);
   depth.arg_ptr(0, input.ptr());
   depth.arg_ptr(1, query.ptr());
@@ -62,7 +66,7 @@ int main(int argc, char** argv) {
   std::vector<uint16_t> normed(H);
   auto bank_dev = upload(std::span(bank).first(H)), last_dev = upload(std::span(bank).subspan(H));
   auto gamma_dev = upload(gamma), normed_dev = upload(normed);
-  auto mix_norm = glue.kernel("ink_depth_mix_norm");
+  auto mix_norm = glue.kernel("residual_conv_mix_depth_norm");
   mix_norm.group_size(128);
   mix_norm.arg_ptr(0, bank_dev.ptr());
   mix_norm.arg_ptr(1, query.ptr());
@@ -88,7 +92,7 @@ int main(int argc, char** argv) {
     message[i] = float(i % 11);
   }
   auto gains = upload(gain), forgets = upload(forget), messages = upload(message);
-  auto controller = glue.kernel("ink_controller_blend");
+  auto controller = glue.kernel("residual_conv_mix_controller_blend");
   controller.group_size(128);
   controller.arg_ptr(0, input.ptr());
   controller.arg_ptr(1, messages.ptr());
@@ -104,7 +108,7 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < hist.size(); ++i) hist[i] = float(i % 11);
   for (size_t i = 0; i < taps.size(); ++i) taps[i] = (int(i % 7) - 3) * .125f;
   auto history = upload(hist), weights = upload(taps);
-  auto post = glue.kernel("ink_post_conv");
+  auto post = glue.kernel("residual_conv_mix_post");
   post.group_size(128);
   post.arg_ptr(0, input.ptr());
   post.arg_ptr(1, history.ptr());
@@ -121,7 +125,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(normed[i], common::f32_to_bf16(expected));
   }
 
-  constexpr uint32_t K = ink::D::kv_n, D = ink::D::head_dim;
+  constexpr uint32_t K = kernels::InklingDesc::kv_n, D = kernels::InklingDesc::head_dim;
   std::vector<float> kv(K), kv_hist(3 * K), kv_taps(4 * K);
   std::copy_n(x.begin(), K, kv.begin());
   std::copy_n(hist.begin(), 3 * K, kv_hist.begin());
@@ -129,11 +133,11 @@ int main(int argc, char** argv) {
   auto kin = upload(kv), kh = upload(kv_hist), kw = upload(kv_taps);
   std::vector<uint16_t> cache(K);
   auto ko = upload(cache);
-  std::vector<runtime::Control> control(1);
+  std::vector<mqb::blocks::Control> control(1);
   control[0].n_active = 1;
   auto ctrl = upload(control);
-  l0::Module prep(ctx, kernels::path(std::string(ink::kPrep)));
-  auto prepare_kv = prep.kernel("ink_kv_prep");
+  l0::Module prep(ctx, kernels::path(std::string(kernels::attention::kPrepRelative)));
+  auto prepare_kv = prep.kernel("attention_prep_relative_kv");
   prepare_kv.group_size(D);
   prepare_kv.arg_ptr(0, kin.ptr());
   prepare_kv.arg_ptr(1, kh.ptr());
@@ -146,9 +150,9 @@ int main(int argc, char** argv) {
   prepare_kv.arg(9, 2.f);
   for (const uint32_t key : {0u, 1u}) {
     prepare_kv.arg(7, key);
-    list.launch(prepare_kv, ink::D::kv_heads, 1);
+    list.launch(prepare_kv, kernels::InklingDesc::kv_heads, 1);
     list.copy(cache.data(), ko.ptr(), ko.size());
-    for (uint32_t h = 0; h < ink::D::kv_heads; ++h) {
+    for (uint32_t h = 0; h < kernels::InklingDesc::kv_heads; ++h) {
       std::array<float, D> expected;
       for (uint32_t i = 0; i < D; ++i)
         expected[i] = inkling2_ref::convolve(kv, kv_hist, K, 0, h * D + i, kv_taps);
@@ -169,7 +173,7 @@ int main(int argc, char** argv) {
     history_host.emplace_back(visits * 3 * width, -1.f);
     history_dev.push_back(upload(history_host.back()));
   }
-  auto commit = glue.kernel("ink_commit_conv");
+  auto commit = glue.kernel("residual_conv_mix_commit");
   commit.group_size(128);
   commit.arg_ptr(0, pending_dev.ptr());
   for (uint32_t stream = 0; stream < widths.size(); ++stream) commit.arg_ptr(stream + 1, history_dev[stream].ptr());
@@ -192,16 +196,16 @@ int main(int argc, char** argv) {
     offset += width;
   }
 
-  constexpr uint32_t Q = ink::D::q_heads, E = ink::D::relative_extent, R = ink::D::relative_dim;
+  constexpr uint32_t Q = kernels::InklingDesc::q_heads, E = kernels::InklingDesc::relative_extent, R = kernels::InklingDesc::relative_dim;
   std::vector<float> attn_q(Q * D), rel_q(Q * R), rel_table(R * E), sinks(64), gate(Q * D);
   for (uint32_t h = 0; h < Q; ++h) rel_q[h * R] = 1.f;
   rel_table[0] = .5f;
   std::vector<uint16_t> keys(16 * K), values(16 * K, common::f32_to_bf16(2.f)), attention(Q * D);
-  std::vector<float> parts(Q * ink::kPartitions * (D + 2));
+  std::vector<float> parts(Q * kernels::attention::kWindowPartitions * (D + 2));
   auto aq = upload(attn_q), rq = upload(rel_q), rt = upload(rel_table), si = upload(sinks), ga = upload(gate);
   auto ca_k = upload(keys), ca_v = upload(values), ap = upload(parts), ao = upload(attention);
-  l0::Module attn(ctx, kernels::path(ink::attn(1, false)));
-  auto decode = attn.kernel("kol_attn_decode");
+  l0::Module attn(ctx, kernels::path(kernels::attention::step_window(1, false)));
+  auto decode = attn.kernel("attention_step_window");
   decode.group_size(D);
   decode.arg_ptr(0, ctrl.ptr());
   decode.arg_ptr(1, aq.ptr());
@@ -210,8 +214,8 @@ int main(int argc, char** argv) {
   decode.arg_ptr(4, ap.ptr());
   decode.arg_ptr(5, rq.ptr());
   decode.arg_ptr(6, rt.ptr());
-  list.launch(decode, ink::D::kv_heads, ink::kPartitions);
-  auto reduce = attn.kernel("kol_attn_reduce");
+  list.launch(decode, kernels::InklingDesc::kv_heads, kernels::attention::kWindowPartitions);
+  auto reduce = attn.kernel("attention_step_window_reduce");
   reduce.group_size(D);
   reduce.arg_ptr(0, ctrl.ptr());
   reduce.arg_ptr(1, ap.ptr());
@@ -231,8 +235,8 @@ int main(int argc, char** argv) {
   auto logits_dev = upload(logits), bias_dev = upload(bias);
   std::vector<uint32_t> route(32);
   auto route_dev = upload(route);
-  l0::Module router(ctx, kernels::path(ink::route()));
-  auto route_k = router.kernel("kol_route");
+  l0::Module router(ctx, kernels::path(kernels::experts::fp4_route()));
+  auto route_k = router.kernel("experts_step_fp4_route");
   route_k.group_size(128);
   route_k.arg_ptr(0, logits_dev.ptr());
   route_k.arg_ptr(1, bias_dev.ptr());
@@ -246,7 +250,7 @@ int main(int argc, char** argv) {
   CHECK_EQ(route[24], bits(.5f));
   // Overlapping rows share four experts. Compare both output stages with
   // the per-row kernels, including distinct expert ids and both pack formats.
-  constexpr uint32_t M = 2, top = ink::D::top_k, inter = ink::D::inter, experts = 12;
+  constexpr uint32_t M = 2, top = kernels::InklingDesc::top_k, inter = kernels::InklingDesc::inter, experts = 12;
   std::vector<uint32_t> routes(M * 32);
   for (uint32_t r = 0; r < M; ++r)
     for (uint32_t slot = 0; slot < top; ++slot) {
@@ -285,7 +289,7 @@ int main(int argc, char** argv) {
       return upload(w);
     };
     auto up = packed(H, inter * 2), down = packed(inter, H);
-    l0::Module moe(ctx, kernels::path(ink::moe(M, format)));
+    l0::Module moe(ctx, kernels::path(kernels::experts::fp4(M, format)));
     auto run = [&](const char* name, uint32_t wg, uint32_t gx, uint32_t gy, std::initializer_list<void*> args) {
       auto kernel = moe.kernel(name);
       kernel.group_size(wg);
@@ -293,14 +297,14 @@ int main(int argc, char** argv) {
       for (auto ptr : args) kernel.arg_ptr(j++, ptr);
       list.launch(kernel, gx, gy);
     };
-    run("kol_moe_gate_up", 256, top * inter / 32, M, {er.ptr(), ex.ptr(), up.ptr(), nullptr, eh.ptr()});
-    run("kol_moe_down", 128, H / 16, M, {er.ptr(), eh.ptr(), down.ptr(), nullptr, y.ptr()});
-    run("kol_moe_union_plan", 128, 1, 1, {er.ptr(), plan.ptr()});
-    run("kol_moe_union_gate_up", 256, inter / 32, top * M, {plan.ptr(), ex.ptr(), up.ptr(), uh.ptr()});
+    run("experts_step_fp4_gate_up", 256, top * inter / 32, M, {er.ptr(), ex.ptr(), up.ptr(), nullptr, eh.ptr()});
+    run("experts_step_fp4_down", 128, H / 16, M, {er.ptr(), eh.ptr(), down.ptr(), nullptr, y.ptr()});
+    run("experts_step_fp4_union_plan", 128, 1, 1, {er.ptr(), plan.ptr()});
+    run("experts_step_fp4_union_gate_up", 256, inter / 32, top * M, {plan.ptr(), ex.ptr(), up.ptr(), uh.ptr()});
     l0::Mem contrib(ctx, l0::MemKind::Device, M * top * H * sizeof(float));
-    run("kol_moe_union_down", 64, H / 64, top * M, {plan.ptr(), uh.ptr(), down.ptr(), contrib.ptr()});
+    run("experts_step_fp4_union_down", 64, H / 64, top * M, {plan.ptr(), uh.ptr(), down.ptr(), contrib.ptr()});
     list.copy(rs.ptr(), residual.data(), rs.size());
-    run("kol_moe_union_finish", 128, H / 128, M, {er.ptr(), contrib.ptr(), hh.ptr(), et.ptr(), raw.ptr(), rs.ptr(), tap_dev.ptr()});
+    run("experts_step_fp4_union_finish", 128, H / 128, M, {er.ptr(), contrib.ptr(), hh.ptr(), et.ptr(), raw.ptr(), rs.ptr(), tap_dev.ptr()});
 
     std::vector<uint16_t> union_h(expert_h.size());
     list.copy(expert_h.data(), eh.ptr(), eh.size());
@@ -335,14 +339,14 @@ int main(int argc, char** argv) {
       }
       std::vector<uint16_t> wx(W * H), wh(W * top * inter);
       for (size_t i = 0; i < wx.size(); ++i) wx[i] = common::f32_to_bf16(float(int(i % 13) - 6) / 32.f);
-      std::vector<runtime::BatchRow> table(32);
+      std::vector<mqb::blocks::BatchRow> table(32);
       for (uint32_t r = 0; r < W; ++r) table[r].pos = r;   // one request's rows: the sums read no history
       auto wr = upload(wroutes), wxd = upload(wx), whd = upload(wh), wuh = upload(wh), wtab = upload(table);
       std::vector<float> wres(W * H, 0.f);
       auto wy = upload(wres), wpend = upload(wres), wsum = upload(wres);
       l0::Mem wplan(ctx, l0::MemKind::Device, W * top * 2 * sizeof(uint32_t));
       l0::Mem wcontrib(ctx, l0::MemKind::Device, W * top * H * sizeof(float));
-      l0::Module rows16(ctx, kernels::path(ink::moe_rows(W, format)));
+      l0::Module rows16(ctx, kernels::path(kernels::experts::fp4_rows(W, format)));
       const auto launch = [&](l0::Module& mod, const char* name, uint32_t wg, uint32_t gx, uint32_t gy,
                               std::initializer_list<void*> args) {
         auto kernel = mod.kernel(name);
@@ -351,13 +355,13 @@ int main(int argc, char** argv) {
         for (auto ptr : args) kernel.arg_ptr(j++, ptr);
         list.launch(kernel, gx, gy);
       };
-      launch(moe, "kol_moe_gate_up", 256, top * inter / 32, W, {wr.ptr(), wxd.ptr(), up.ptr(), nullptr, whd.ptr()});
-      launch(moe, "kol_moe_down", 128, H / 16, W, {wr.ptr(), whd.ptr(), down.ptr(), nullptr, wy.ptr()});
-      launch(rows16, "kol_moe_union_plan", 128, 1, 1, {wr.ptr(), wplan.ptr()});
-      launch(rows16, "kol_moe_union_gate_up", 256, inter / 32, top * W, {wplan.ptr(), wxd.ptr(), up.ptr(), wuh.ptr()});
-      launch(rows16, "kol_moe_union_down", 64, H / 64, top * W, {wplan.ptr(), wuh.ptr(), down.ptr(), wcontrib.ptr()});
+      launch(moe, "experts_step_fp4_gate_up", 256, top * inter / 32, W, {wr.ptr(), wxd.ptr(), up.ptr(), nullptr, whd.ptr()});
+      launch(moe, "experts_step_fp4_down", 128, H / 16, W, {wr.ptr(), whd.ptr(), down.ptr(), nullptr, wy.ptr()});
+      launch(rows16, "experts_step_fp4_union_plan", 128, 1, 1, {wr.ptr(), wplan.ptr()});
+      launch(rows16, "experts_step_fp4_union_gate_up", 256, inter / 32, top * W, {wplan.ptr(), wxd.ptr(), up.ptr(), wuh.ptr()});
+      launch(rows16, "experts_step_fp4_union_down", 64, H / 64, top * W, {wplan.ptr(), wuh.ptr(), down.ptr(), wcontrib.ptr()});
       {
-        auto fin = rows16.kernel("kol_moe_union_finish");
+        auto fin = rows16.kernel("experts_step_fp4_union_finish");
         fin.group_size(128);
         uint32_t j = 0;
         for (void* ptr : {wr.ptr(), wcontrib.ptr(), hh.ptr(), et.ptr(), wpend.ptr(), wsum.ptr()}) fin.arg_ptr(j++, ptr);
@@ -396,8 +400,8 @@ int main(int argc, char** argv) {
     std::vector<float> g(3 * H);
     for (auto& x : g) x = 1.f + next(1.f);
     auto g0 = upload(std::span(g).first(H)), g1 = upload(std::span(g).subspan(H, H)), g2 = upload(std::span(g).subspan(2 * H));
-    l0::Module ctrl_glue(ctx, kernels::path(std::string(ink::kControllerGlue)));
-    l0::Module split_glue(ctx, kernels::path(std::string(ink::kSplitGlue)));
+    l0::Module ctrl_glue(ctx, kernels::path(std::string(kernels::residual::kConvMixController)));
+    l0::Module split_glue(ctx, kernels::path(std::string(kernels::residual::kConvMixSplit)));
     const auto run = [&](l0::Module& module, const char* entry, uint32_t group, uint32_t gx, uint32_t gy, uint32_t gz,
                          auto... args) {
       auto k = module.kernel(entry);
@@ -424,64 +428,64 @@ int main(int argc, char** argv) {
     const float eps = 1e-6f;
     void* st = states_dev.ptr(), *la = last_dev.ptr(), *qu = queries_dev.ptr(), *me = messages_dev.ptr();
     void* pa = parts.ptr(), *np = norm_parts.ptr();
-    // ink_depth_mix_norm, three streams
+    // residual_conv_mix_depth_norm, three streams
     l0::Mem want(ctx, l0::MemKind::Device, streams * rows * H * 2), got(ctx, l0::MemKind::Device, streams * rows * H * 2);
     l0::Mem mixed(ctx, l0::MemKind::Device, streams * rows * H * 4), mixed2(ctx, l0::MemKind::Device, streams * rows * H * 4);
-    run(glue, "ink_depth_mix_norm", 128, rows, streams, 1, st, qu, want.ptr(), count, rows, eps, g0.ptr(), g1.ptr(),
+    run(glue, "residual_conv_mix_depth_norm", 128, rows, streams, 1, st, qu, want.ptr(), count, rows, eps, g0.ptr(), g1.ptr(),
         g2.ptr(), la);
-    run(split_glue, "ink_split_sums", 16, split, rows, streams, st, la, qu, pa, count, rows, 0u);
-    run(split_glue, "ink_split_mix", 128, H / 128, rows, streams, st, la, pa, mixed.ptr(), count, rows);
-    run(split_glue, "ink_split_squares", 16, split, rows, streams, mixed.ptr(), np, rows);
-    run(split_glue, "ink_split_norm", 16, split, rows, streams, mixed.ptr(), np, got.ptr(), rows, eps, g0.ptr(),
+    run(split_glue, "residual_conv_mix_split_sums", 16, split, rows, streams, st, la, qu, pa, count, rows, 0u);
+    run(split_glue, "residual_conv_mix_split_mix", 128, H / 128, rows, streams, st, la, pa, mixed.ptr(), count, rows);
+    run(split_glue, "residual_conv_mix_split_squares", 16, split, rows, streams, mixed.ptr(), np, rows);
+    run(split_glue, "residual_conv_mix_split_norm", 16, split, rows, streams, mixed.ptr(), np, got.ptr(), rows, eps, g0.ptr(),
         g1.ptr(), g2.ptr());
     same(read(want, uint16_t{}), read(got, uint16_t{}));
-    constexpr uint32_t fw = 768;   // the fused chains (ink_glue.cl FUSED_WG), bitwise the split ones
-    run(split_glue, "ink_fused_mix_norm", fw, 1, rows, streams, st, la, qu, got.ptr(), count, rows, eps, g0.ptr(),
+    constexpr uint32_t fw = 768;   // the fused chains (residual/conv_mix.cl FUSED_WG), bitwise the split ones
+    run(split_glue, "residual_conv_mix_fused_mix_norm", fw, 1, rows, streams, st, la, qu, got.ptr(), count, rows, eps, g0.ptr(),
         g1.ptr(), g2.ptr());
     same(read(want, uint16_t{}), read(got, uint16_t{}));
-    // ink_post_mix_norm, one stream, no attention residual
-    run(ctrl_glue, "ink_post_mix_norm", 128, rows, 1, 1, st, la, qu, want.ptr(), g0.ptr(), count, rows, eps, nullptr,
+    // residual_conv_mix_post_norm, one stream, no attention residual
+    run(ctrl_glue, "residual_conv_mix_post_norm", 128, rows, 1, 1, st, la, qu, want.ptr(), g0.ptr(), count, rows, eps, nullptr,
         nullptr, nullptr, nullptr);
-    run(split_glue, "ink_split_sums", 16, split, rows, 1, st, la, qu, pa, count, rows, 0u);
-    run(split_glue, "ink_split_mix", 128, H / 128, rows, 1, st, la, pa, mixed.ptr(), count, rows);
-    run(split_glue, "ink_split_squares", 16, split, rows, 1, mixed.ptr(), np, rows);
-    run(split_glue, "ink_split_norm", 16, split, rows, 1, mixed.ptr(), np, got.ptr(), rows, eps, g0.ptr(), nullptr,
+    run(split_glue, "residual_conv_mix_split_sums", 16, split, rows, 1, st, la, qu, pa, count, rows, 0u);
+    run(split_glue, "residual_conv_mix_split_mix", 128, H / 128, rows, 1, st, la, pa, mixed.ptr(), count, rows);
+    run(split_glue, "residual_conv_mix_split_squares", 16, split, rows, 1, mixed.ptr(), np, rows);
+    run(split_glue, "residual_conv_mix_split_norm", 16, split, rows, 1, mixed.ptr(), np, got.ptr(), rows, eps, g0.ptr(), nullptr,
         nullptr);
     same(read(want, uint16_t{}), read(got, uint16_t{}));
-    run(split_glue, "ink_fused_mix_norm", fw, 1, rows, 1, st, la, qu, got.ptr(), count, rows, eps, g0.ptr(), nullptr,
+    run(split_glue, "residual_conv_mix_fused_mix_norm", fw, 1, rows, 1, st, la, qu, got.ptr(), count, rows, eps, g0.ptr(), nullptr,
         nullptr);
     same(read(want, uint16_t{}), read(got, uint16_t{}));
-    // ink_mix_cat (a shared and a per-stream query), then ink_controller_norm on its mixed rows
+    // residual_conv_mix_cat (a shared and a per-stream query), then residual_conv_mix_controller_norm on its mixed rows
     for (const uint32_t shared : {1u, 0u}) {
       l0::Mem cat(ctx, l0::MemKind::Device, streams * rows * 2 * H * 2), cat2(ctx, l0::MemKind::Device, cat.size());
-      run(ctrl_glue, "ink_mix_cat", 128, rows, streams, 1, st, la, qu, me, mixed.ptr(), cat.ptr(), count, rows, shared,
+      run(ctrl_glue, "residual_conv_mix_cat", 128, rows, streams, 1, st, la, qu, me, mixed.ptr(), cat.ptr(), count, rows, shared,
           eps, nullptr, nullptr, nullptr, nullptr);
-      run(split_glue, "ink_split_sums", 16, split, rows, streams, st, la, qu, pa, count, rows, shared);
-      run(split_glue, "ink_split_mix_cat", 128, H / 128, rows, streams, st, la, pa, mixed2.ptr(), count, rows);
-      run(split_glue, "ink_split_cat_squares", 16, split, rows, streams, mixed2.ptr(), me, np, rows);
-      run(split_glue, "ink_split_cat", 16, split, rows, streams, mixed2.ptr(), me, np, cat2.ptr(), rows, eps);
+      run(split_glue, "residual_conv_mix_split_sums", 16, split, rows, streams, st, la, qu, pa, count, rows, shared);
+      run(split_glue, "residual_conv_mix_split_mix_cat", 128, H / 128, rows, streams, st, la, pa, mixed2.ptr(), count, rows);
+      run(split_glue, "residual_conv_mix_split_cat_squares", 16, split, rows, streams, mixed2.ptr(), me, np, rows);
+      run(split_glue, "residual_conv_mix_split_cat", 16, split, rows, streams, mixed2.ptr(), me, np, cat2.ptr(), rows, eps);
       same(read(mixed, uint32_t{}), read(mixed2, uint32_t{}));
       same(read(cat, uint16_t{}), read(cat2, uint16_t{}));
-      run(ctrl_glue, "ink_controller_norm", 128, rows, streams, 1, mixed.ptr(), me, fg_dev.ptr(), want.ptr(), g0.ptr(),
+      run(ctrl_glue, "residual_conv_mix_controller_norm", 128, rows, streams, 1, mixed.ptr(), me, fg_dev.ptr(), want.ptr(), g0.ptr(),
           g1.ptr(), g2.ptr(), rows, eps);
-      run(split_glue, "ink_split_blend", 128, H / 128, rows, streams, mixed2.ptr(), me, fg_dev.ptr(), rows, streams);
-      run(split_glue, "ink_split_squares", 16, split, rows, streams, mixed2.ptr(), np, rows);
-      run(split_glue, "ink_split_norm", 16, split, rows, streams, mixed2.ptr(), np, got.ptr(), rows, eps, g0.ptr(),
+      run(split_glue, "residual_conv_mix_split_blend", 128, H / 128, rows, streams, mixed2.ptr(), me, fg_dev.ptr(), rows, streams);
+      run(split_glue, "residual_conv_mix_split_squares", 16, split, rows, streams, mixed2.ptr(), np, rows);
+      run(split_glue, "residual_conv_mix_split_norm", 16, split, rows, streams, mixed2.ptr(), np, got.ptr(), rows, eps, g0.ptr(),
           g1.ptr(), g2.ptr());
       same(read(want, uint16_t{}), read(got, uint16_t{}));
       l0::Mem mixed3(ctx, l0::MemKind::Device, mixed.size()), cat3(ctx, l0::MemKind::Device, cat.size());
-      run(split_glue, "ink_fused_mix_cat", fw, 1, rows, streams, st, la, qu, me, mixed3.ptr(), cat3.ptr(), count, rows,
+      run(split_glue, "residual_conv_mix_fused_mix_cat", fw, 1, rows, streams, st, la, qu, me, mixed3.ptr(), cat3.ptr(), count, rows,
           shared, eps);
       same(read(mixed, uint32_t{}), read(mixed3, uint32_t{}));
       same(read(cat, uint16_t{}), read(cat3, uint16_t{}));
-      run(split_glue, "ink_fused_blend_norm", fw, 1, rows, streams, mixed3.ptr(), me, fg_dev.ptr(), got.ptr(), rows,
+      run(split_glue, "residual_conv_mix_fused_blend_norm", fw, 1, rows, streams, mixed3.ptr(), me, fg_dev.ptr(), got.ptr(), rows,
           streams, eps, g0.ptr(), g1.ptr(), g2.ptr());
       same(read(want, uint16_t{}), read(got, uint16_t{}));
     }
     if (bench_fused) {
       // 1 row: a list of 24 layers each arm, 3 warm-up replays, 3 rounds of 20 A / B interleaved, the median round
       // in us a layer. Controller: the 7 split launches around its two GEMVs against the 2 fused ones (3 streams and
-      // 1); mix: the 4 split launches against ink_fused_mix_norm.
+      // 1); mix: the 4 split launches against residual_conv_mix_fused_mix_norm.
       l0::Queue queue(ctx);
       l0::Fence fence(queue);
       constexpr uint32_t L = 24, NR = 20, ROUNDS = 3;
@@ -505,22 +509,22 @@ int main(int argc, char** argv) {
         void* g1p = ss > 1 ? g1.ptr() : nullptr, *g2p = ss > 1 ? g2.ptr() : nullptr;
         for (uint32_t l = 0; l < L; ++l) {
           if (ctrl) {
-            add(la_, "ink_split_sums", 16, split, st, la, qu, pa, count, 1u, 0u);
-            add(la_, "ink_split_mix_cat", 128, H / 128, st, la, pa, mixed2.ptr(), count, 1u);
-            add(la_, "ink_split_cat_squares", 16, split, mixed2.ptr(), me, np, 1u);
-            add(la_, "ink_split_cat", 16, split, mixed2.ptr(), me, np, cat.ptr(), 1u, eps);
-            add(la_, "ink_split_blend", 128, H / 128, mixed2.ptr(), me, fg_dev.ptr(), 1u, ss);
-            add(la_, "ink_split_squares", 16, split, mixed2.ptr(), np, 1u);
-            add(la_, "ink_split_norm", 16, split, mixed2.ptr(), np, got.ptr(), 1u, eps, g0.ptr(), g1p, g2p);
-            add(lb, "ink_fused_mix_cat", fw, 1, st, la, qu, me, mixed.ptr(), cat.ptr(), count, 1u, 0u, eps);
-            add(lb, "ink_fused_blend_norm", fw, 1, mixed.ptr(), me, fg_dev.ptr(), got.ptr(), 1u, ss, eps, g0.ptr(), g1p,
+            add(la_, "residual_conv_mix_split_sums", 16, split, st, la, qu, pa, count, 1u, 0u);
+            add(la_, "residual_conv_mix_split_mix_cat", 128, H / 128, st, la, pa, mixed2.ptr(), count, 1u);
+            add(la_, "residual_conv_mix_split_cat_squares", 16, split, mixed2.ptr(), me, np, 1u);
+            add(la_, "residual_conv_mix_split_cat", 16, split, mixed2.ptr(), me, np, cat.ptr(), 1u, eps);
+            add(la_, "residual_conv_mix_split_blend", 128, H / 128, mixed2.ptr(), me, fg_dev.ptr(), 1u, ss);
+            add(la_, "residual_conv_mix_split_squares", 16, split, mixed2.ptr(), np, 1u);
+            add(la_, "residual_conv_mix_split_norm", 16, split, mixed2.ptr(), np, got.ptr(), 1u, eps, g0.ptr(), g1p, g2p);
+            add(lb, "residual_conv_mix_fused_mix_cat", fw, 1, st, la, qu, me, mixed.ptr(), cat.ptr(), count, 1u, 0u, eps);
+            add(lb, "residual_conv_mix_fused_blend_norm", fw, 1, mixed.ptr(), me, fg_dev.ptr(), got.ptr(), 1u, ss, eps, g0.ptr(), g1p,
                 g2p);
           } else {
-            add(la_, "ink_split_sums", 16, split, st, la, qu, pa, count, 1u, 0u);
-            add(la_, "ink_split_mix", 128, H / 128, st, la, pa, mixed2.ptr(), count, 1u);
-            add(la_, "ink_split_squares", 16, split, mixed2.ptr(), np, 1u);
-            add(la_, "ink_split_norm", 16, split, mixed2.ptr(), np, got.ptr(), 1u, eps, g0.ptr(), g1p, g2p);
-            add(lb, "ink_fused_mix_norm", fw, 1, st, la, qu, got.ptr(), count, 1u, eps, g0.ptr(), g1p, g2p);
+            add(la_, "residual_conv_mix_split_sums", 16, split, st, la, qu, pa, count, 1u, 0u);
+            add(la_, "residual_conv_mix_split_mix", 128, H / 128, st, la, pa, mixed2.ptr(), count, 1u);
+            add(la_, "residual_conv_mix_split_squares", 16, split, mixed2.ptr(), np, 1u);
+            add(la_, "residual_conv_mix_split_norm", 16, split, mixed2.ptr(), np, got.ptr(), 1u, eps, g0.ptr(), g1p, g2p);
+            add(lb, "residual_conv_mix_fused_mix_norm", fw, 1, st, la, qu, got.ptr(), count, 1u, eps, g0.ptr(), g1p, g2p);
           }
         }
         la_.close();
@@ -558,12 +562,15 @@ int main(int argc, char** argv) {
     l0::Mem logits(ctx, l0::MemKind::Device, rows * 128 * 4);
     list.fill(fused.ptr(), 0, fused.size());
     list.fill(split_route.ptr(), 0, split_route.size());
-    l0::Module fused_route(ctx, kernels::path(ink::route() + "_M1_FUSED")), plain_route(ctx, kernels::path(ink::route()));
-    run(fused_route, "kol_route", 128 * ink::kRouteSplit, 1, rows, 1, rw_dev.ptr(), rx_dev.ptr(), rb_dev.ptr(), fused.ptr());
-    run(fused_route, "kol_route_logits", 16 * ink::kRouteSplit, 8, rows, 1, rw_dev.ptr(), rx_dev.ptr(), logits.ptr());
-    run(plain_route, "kol_route", 128, 1, rows, 1, logits.ptr(), rb_dev.ptr(), split_route.ptr());
+    l0::Module fused_route(ctx, kernels::path(kernels::experts::fp4_route() + "_M1_FUSED")), plain_route(ctx,
+        kernels::path(kernels::experts::fp4_route()));
+    run(fused_route, "experts_step_fp4_route", 128 * kernels::experts::kFp4RouteSplit, 1, rows, 1, rw_dev.ptr(),
+        rx_dev.ptr(), rb_dev.ptr(), fused.ptr());
+    run(fused_route, "experts_step_fp4_route_logits", 16 * kernels::experts::kFp4RouteSplit, 8, rows, 1, rw_dev.ptr(),
+        rx_dev.ptr(), logits.ptr());
+    run(plain_route, "experts_step_fp4_route", 128, 1, rows, 1, logits.ptr(), rb_dev.ptr(), split_route.ptr());
     same(read(fused, uint32_t{}), read(split_route, uint32_t{}));
-    // The candidate-ranked selection against kol_route on random rows, rows of tied values, and a row with
+    // The candidate-ranked selection against experts_step_fp4_route on random rows, rows of tied values, and a row with
     // exactly 8 candidates (each sub-group's largest above every other expert: `next` from the rest).
     {
       constexpr uint32_t R = 8;
@@ -577,15 +584,15 @@ int main(int argc, char** argv) {
       l0::Mem plain(ctx, l0::MemKind::Device, R * 32 * 4), cand(ctx, l0::MemKind::Device, R * 32 * 4);
       list.fill(plain.ptr(), 0xff, plain.size());
       list.fill(cand.ptr(), 0xff, cand.size());
-      l0::Module cand_route(ctx, kernels::path(ink::route_select()));
-      run(plain_route, "kol_route", 128, 1, R, 1, lg_dev.ptr(), rb_dev.ptr(), plain.ptr());
-      run(cand_route, "kol_route", 128, 1, R, 1, lg_dev.ptr(), rb_dev.ptr(), cand.ptr());
+      l0::Module cand_route(ctx, kernels::path(kernels::experts::fp4_route_select()));
+      run(plain_route, "experts_step_fp4_route", 128, 1, R, 1, lg_dev.ptr(), rb_dev.ptr(), plain.ptr());
+      run(cand_route, "experts_step_fp4_route", 128, 1, R, 1, lg_dev.ptr(), rb_dev.ptr(), cand.ptr());
       same(read(plain, uint32_t{}), read(cand, uint32_t{}));
     }
     // The controllers' GEMVs on the DPAS: each row of the 8-row build is the one-row build's bits (down: the cat rows
     // into the rank, bf16 out; up: the rank into the forget and gain rows, fp32 out).
     for (const uint32_t R : {8u, 12u, 16u}) {   // 12, 16: row steps of several requests
-      constexpr uint32_t rank = ink::D::controller_rank;
+      constexpr uint32_t rank = kernels::InklingDesc::controller_rank;
       std::vector<uint16_t> dw(rank * 2 * H), uw(2 * H * rank), cx(R * 2 * H), lx(R * rank);
       for (auto* v : {&dw, &uw, &cx, &lx})
         for (auto& x : *v) x = common::f32_to_bf16(next(.5f));
@@ -593,17 +600,17 @@ int main(int argc, char** argv) {
       const auto* gain = static_cast<const uint16_t*>(uw_dev.ptr()) + size_t(H) * rank;
       l0::Mem down_r(ctx, l0::MemKind::Device, R * rank * 2), down_1(ctx, l0::MemKind::Device, R * rank * 2);
       l0::Mem up_r(ctx, l0::MemKind::Device, 2 * R * H * 4), up_1(ctx, l0::MemKind::Device, 2 * R * H * 4);
-      l0::Module dn8(ctx, kernels::path(ink::controller(R, true))), dn1(ctx, kernels::path(ink::controller(1, true)));
-      l0::Module up8(ctx, kernels::path(ink::controller(R, false))), up1(ctx, kernels::path(ink::controller(1, false)));
-      const uint32_t dg = ink::kControllerDown.cols * ink::kControllerDown.ksplit, dx = rank / ink::kControllerDown.cols;
+      l0::Module dn8(ctx, kernels::path(kernels::linear::controller(R, true))), dn1(ctx, kernels::path(kernels::linear::controller(1, true)));
+      l0::Module up8(ctx, kernels::path(kernels::linear::controller(R, false))), up1(ctx, kernels::path(kernels::linear::controller(1, false)));
+      const uint32_t dg = kernels::linear::kControllerDown.cols * kernels::linear::kControllerDown.ksplit, dx = rank / kernels::linear::kControllerDown.cols;
       const void* none = nullptr;
-      run(dn8, "gemv_bf16", dg, dx, 1, 1, dw_dev.ptr(), none, none, none, none, none, cx_dev.ptr(), down_r.ptr());
-      run(up8, "gemv_bf16", 64, H / 64, 1, 2, uw_dev.ptr(), none, none, gain, none, none, lx_dev.ptr(), up_r.ptr());
+      run(dn8, "linear_step_bf16", dg, dx, 1, 1, dw_dev.ptr(), none, none, none, none, none, cx_dev.ptr(), down_r.ptr());
+      run(up8, "linear_step_bf16", 64, H / 64, 1, 2, uw_dev.ptr(), none, none, gain, none, none, lx_dev.ptr(), up_r.ptr());
       std::vector<float> up_rows(2 * R * H);
       for (uint32_t r = 0; r < R; ++r) {
-        run(dn1, "gemv_bf16", dg, dx, 1, 1, dw_dev.ptr(), none, none, none, none, none,
+        run(dn1, "linear_step_bf16", dg, dx, 1, 1, dw_dev.ptr(), none, none, none, none, none,
             static_cast<const uint16_t*>(cx_dev.ptr()) + size_t(r) * 2 * H, static_cast<uint16_t*>(down_1.ptr()) + r * rank);
-        run(up1, "gemv_bf16", 64, H / 64, 1, 2, uw_dev.ptr(), none, none, gain, none, none,
+        run(up1, "linear_step_bf16", 64, H / 64, 1, 2, uw_dev.ptr(), none, none, gain, none, none,
             static_cast<const uint16_t*>(lx_dev.ptr()) + size_t(r) * rank, up_1.ptr());
         const auto one = read(up_1, float{});
         for (uint32_t g = 0; g < 2; ++g)
@@ -613,14 +620,14 @@ int main(int argc, char** argv) {
       const auto up8_bits = read(up_r, float{});
       for (size_t i = 0; i < up_rows.size(); ++i) CHECK_EQ(bits(up8_bits[i]), bits(up_rows[i]));
     }
-    // A controller as one launch (ink_controller) at each row count and stream count the build holds that kernel for,
+    // A controller as one launch (residual_conv_mix_controller) at each row count and stream count the build holds that kernel for,
     // against its four launches (the mix and its A row, the down and the up projection, the blend and its norm): the
     // normed rows' bits at 1 / 3 / 5 states, a shared and a per-stream query.
     for (uint32_t R = 1; R <= 16; ++R)
       for (const uint32_t ss : {3u, 1u}) {
-        const auto one_name = ink::controller_one(R, ss);
+        const auto one_name = kernels::residual::conv_mix_one(R, ss);
         if (!std::filesystem::exists(kernels::path(one_name))) continue;
-        constexpr uint32_t rank = ink::D::controller_rank, C = 5;
+        constexpr uint32_t rank = kernels::InklingDesc::controller_rank, C = 5;
         std::vector<l0::Mem> dw, fw_, gw;
         for (uint32_t i = 0; i < ss; ++i) {
           std::vector<uint16_t> d(rank * 2 * H), f(H * rank), g_(H * rank);
@@ -636,9 +643,9 @@ int main(int argc, char** argv) {
         l0::Mem omixed(ctx, l0::MemKind::Device, ss * R * H * 4), ocat(ctx, l0::MemKind::Device, ss * R * 2 * H * 2);
         l0::Mem olow(ctx, l0::MemKind::Device, ss * R * rank * 2), ofg(ctx, l0::MemKind::Device, 2 * ss * R * H * 4);
         l0::Mem four(ctx, l0::MemKind::Device, ss * R * H * 2), one(ctx, l0::MemKind::Device, ss * R * H * 2);
-        l0::Module dn(ctx, kernels::path(ink::controller(R, true))), up(ctx, kernels::path(ink::controller(R, false)));
+        l0::Module dn(ctx, kernels::path(kernels::linear::controller(R, true))), up(ctx, kernels::path(kernels::linear::controller(R, false)));
         l0::Module one_module(ctx, kernels::path(one_name));
-        const uint32_t dg = ink::kControllerDown.cols * ink::kControllerDown.ksplit, dx = rank / ink::kControllerDown.cols;
+        const uint32_t dg = kernels::linear::kControllerDown.cols * kernels::linear::kControllerDown.ksplit, dx = rank / kernels::linear::kControllerDown.cols;
         const void* none = nullptr;
         const auto of = [&](const std::vector<l0::Mem>& w, uint32_t i) -> const void* { return i < ss ? w[i].ptr() : nullptr; };
         const void* n1 = ss > 1 ? g1.ptr() : nullptr, *n2 = ss > 1 ? g2.ptr() : nullptr;
@@ -646,14 +653,14 @@ int main(int argc, char** argv) {
           for (const uint32_t shared : {0u, 1u}) {
             list.fill(four.ptr(), 0xA5A5A5A5u, four.size());
             list.fill(one.ptr(), 0xA5A5A5A5u, one.size());
-            run(split_glue, "ink_fused_mix_cat", fw, 1, R, ss, ost.ptr(), ola.ptr(), oqu.ptr(), ome.ptr(), omixed.ptr(),
+            run(split_glue, "residual_conv_mix_fused_mix_cat", fw, 1, R, ss, ost.ptr(), ola.ptr(), oqu.ptr(), ome.ptr(), omixed.ptr(),
                 ocat.ptr(), states, R, shared, eps);
-            run(dn, "gemv_bf16", dg, dx, ss, 1, of(dw, 0), of(dw, 1), of(dw, 2), none, none, none, ocat.ptr(), olow.ptr());
-            run(up, "gemv_bf16", 64, H / 64, ss, 2, of(fw_, 0), of(fw_, 1), of(fw_, 2), of(gw, 0), of(gw, 1), of(gw, 2),
+            run(dn, "linear_step_bf16", dg, dx, ss, 1, of(dw, 0), of(dw, 1), of(dw, 2), none, none, none, ocat.ptr(), olow.ptr());
+            run(up, "linear_step_bf16", 64, H / 64, ss, 2, of(fw_, 0), of(fw_, 1), of(fw_, 2), of(gw, 0), of(gw, 1), of(gw, 2),
                 olow.ptr(), ofg.ptr());
-            run(split_glue, "ink_fused_blend_norm", fw, 1, R, ss, omixed.ptr(), ome.ptr(), ofg.ptr(), four.ptr(), R, ss,
+            run(split_glue, "residual_conv_mix_fused_blend_norm", fw, 1, R, ss, omixed.ptr(), ome.ptr(), ofg.ptr(), four.ptr(), R, ss,
                 eps, g0.ptr(), n1, n2);
-            run(one_module, "ink_controller", fw, 1, R, ss, ost.ptr(), ola.ptr(), oqu.ptr(), ome.ptr(), one.ptr(), states,
+            run(one_module, "residual_conv_mix_controller", fw, 1, R, ss, ost.ptr(), ola.ptr(), oqu.ptr(), ome.ptr(), one.ptr(), states,
                 shared, eps, of(dw, 0), of(dw, 1), of(dw, 2), of(fw_, 0), of(fw_, 1), of(fw_, 2), of(gw, 0), of(gw, 1),
                 of(gw, 2), g0.ptr(), n1, n2);
             const auto got = read(one, uint16_t{});
@@ -665,5 +672,5 @@ int main(int argc, char** argv) {
       }
   }
 
-  std::puts("Inkling GPU depth mix, controller blend, short convolution, KV, relative attention and routing match host bits. Expert unions (2, 12 and 16 rows) match per-row bits. Split mixes and norms match the one-work-group kernels' bits. The candidate-ranked routing matches kol_route's bits. The controllers' verify rows (8, 12 and 16) match the one-row GEMVs' bits.");
+  std::puts("Inkling GPU depth mix, controller blend, short convolution, KV, relative attention and routing match host bits. Expert unions (2, 12 and 16 rows) match per-row bits. Split mixes and norms match the one-work-group kernels' bits. The candidate-ranked routing matches experts_step_fp4_route's bits. The controllers' verify rows (8, 12 and 16) match the one-row GEMVs' bits.");
 }

@@ -5,7 +5,7 @@
 //
 // One FA layer's cache of random values at each depth (bf16, or int8 rows + fp16 scales), the identity page table, a
 // Control at pos = depth - 1 (the plain step, M = 1). Per round, each arm is ONE list of `calls` launches of
-// attn_decode_v2[_kv8] (the kernel the paging changed; the reduce is the same binary's, unchanged): the contiguous
+// attention_step_walk[_kv8] (the kernel the paging changed; the reduce is the same binary's, unchanged): the contiguous
 // binary over the cache, then the `_PG2048` binary over the cache and the table, the arms' order alternating by round.
 // Printed per depth: the median us a launch of each arm and paged / contiguous, and whether the two arms' partials
 // (attn_part) are bitwise equal.
@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -26,8 +27,8 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/buffer_sizes.h"
-#include "runtime/control.h"
+#include "mqb/blocks/control.h"
+#include "mqb/mnemosyne/kv_form.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -68,21 +69,22 @@ int main(int argc, char** argv) {
   l0::Queue q(ctx);
   l0::Fence fence(q);
   l0::CmdList imm = l0::CmdList::immediate(ctx);
-  const std::string v = kv8 ? kernels::attn_v2_kv8_variant(1, kTgt) : kernels::attn_v2_variant(1, kTgt);
+  const std::string v = kv8 ? kernels::attention::attn_v2_kv8_variant(1, kTgt) : kernels::attention::attn_v2_variant(1,
+      kTgt);
   l0::Module mc(ctx, kernels::path(v)), mp(ctx, kernels::path(kernels::kv_paged(v)));
-  const char* entry = kv8 ? "attn_decode_v2_kv8" : "attn_decode_v2";
+  const char* entry = kv8 ? "attention_step_walk_kv8" : "attention_step_walk";
   std::printf("probe_kv_paged_attn: %s, M = 1, %u launches a list, %u rounds (median), arms alternating\n",
               kv8 ? "int8" : "bf16", calls, rounds);
   std::printf("| depth | contiguous us | paged us | paged / contiguous | partials |\n");
   std::mt19937 rng(7);
   for (uint32_t depth : depths) {
-    const uint32_t len = runtime::kv_pages(depth) * runtime::kKvPage;
+    const uint32_t len = mqb::mnemosyne::kv_pages(depth) * mqb::mnemosyne::kKvPage;
     const size_t rows = size_t(len) * kKvH * kHD * (kv8 ? 1 : 2), scales = kv8 ? size_t(len) * kKvH * 2 : 0;
     l0::Mem k(ctx, l0::MemKind::Device, rows + scales), vv(ctx, l0::MemKind::Device, rows + scales);
     l0::Mem aq(ctx, l0::MemKind::Device, size_t(kQH) * kHD * 4);
     l0::Mem pa(ctx, l0::MemKind::Device, size_t(kQH) * kTgt * kPart * 4), pb(ctx, l0::MemKind::Device, pa.size());
-    l0::Mem ctrl(ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-    l0::Mem pages(ctx, l0::MemKind::Device, size_t(len / runtime::kKvPage) * 4);
+    l0::Mem ctrl(ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+    l0::Mem pages(ctx, l0::MemKind::Device, size_t(len / mqb::mnemosyne::kKvPage) * 4);
     {   // random K / V (bf16 in [-1, 1), or int8 rows with fp16 scales of 1/64), q in [-1, 1)
       std::uniform_int_distribution<uint32_t> u(0, 0xFFFFFFFFu);
       std::vector<uint8_t> h(size_t(64) << 20);
@@ -101,13 +103,13 @@ int main(int argc, char** argv) {
       std::vector<float> qh(size_t(kQH) * kHD);
       for (float& x : qh) x = float(int(u(rng) % 2001) - 1000) / 1000.0f;
       imm.copy(aq.ptr(), qh.data(), qh.size() * 4);
-      std::vector<uint32_t> id(len / runtime::kKvPage);
+      std::vector<uint32_t> id(len / mqb::mnemosyne::kKvPage);
       for (uint32_t p = 0; p < id.size(); ++p) id[p] = p;
       imm.copy(pages.ptr(), id.data(), id.size() * 4);
       imm.fill(pa.ptr(), 0u, pa.size());
       imm.fill(pb.ptr(), 0u, pb.size());
-      auto* c = ctrl.as<runtime::Control>();
-      *c = runtime::Control{};
+      auto* c = ctrl.as<mqb::blocks::Control>();
+      *c = mqb::blocks::Control{};
       c->pos = depth - 1;
       c->n_active = 1;
     }

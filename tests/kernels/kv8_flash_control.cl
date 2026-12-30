@@ -1,5 +1,5 @@
 // Frozen pre-optimization flash kernel from ba99cb9f, test-only.
-// Compare every output bit when changing operand loads in src/kernels/kv8.cl.
+// Compare every output bit when changing operand loads in src/kernels/attention/cache_int8.cl.
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
@@ -18,14 +18,14 @@ inline float kv8_f16f(ushort h) {
 }
 
 // ---------------------------------------------------------------------------
-// pf_flash_attn_kv8 - pf_flash_attn.cl (its header is the contract: 8 query rows per
+// attention_prompt_kv8 - attention/prompt.cl (its header is the contract: 8 query rows per
 // sub-group, S in DPAS A layout, online softmax, O / l into pf_o), reading the int8 cache.
 //
-//   pf_flash_attn_kv8(Q, Kc, Ks, Vc, Vs, O, pos, C, rows)
-//     Q   bf16 [C][24][256]          rotated q (attn_prep_kv8 PF = 1)
+//   attention_prompt_kv8(Q, Kc, Ks, Vc, Vs, O, pos, C, rows)
+//     Q   bf16 [C][24][256]          rotated q (attention_step_prep_kv8 PF = 1)
 //     Kc  int8 [depth][4][256], Ks fp16 bits [depth][4]   one layer's K rows and scales
 //     Vc  int8 [depth][4][256], Vs fp16 bits [depth][4]
-//     O   fp32 [24][rows][256]       still in the rotated basis: pf_attn_gate_kv8 un-rotates
+//     O   fp32 [24][rows][256]       still in the rotated basis: attention_prompt_gate_kv8 un-rotates
 //
 // K^T operand: lane l = key t0 + 16 b + l, its 16 dims 16 kk .. 16 kk + 15 as 8 bf16 pairs
 //   (low half = even dim) - the layout the transposed 32-bit 2D read gives the bf16 kernel -
@@ -65,7 +65,7 @@ inline uint kv8_bf(char c) { return as_uint((float)c) >> 16; }
 
 __attribute__((reqd_work_group_size(SG * SGS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void pf_flash_attn_kv8(__global const ushort* restrict Q,
+__kernel void attention_prompt_kv8(__global const ushort* restrict Q,
                                 __global const char* restrict Kc,
                                 __global const ushort* restrict Ks,
                                 __global const char* restrict Vc,

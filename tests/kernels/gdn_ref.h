@@ -1,16 +1,16 @@
 #pragma once
-// CPU reference for src/kernels/gdn_step.cl - one GDN layer's decode step:
+// CPU reference for src/kernels/delta/step.cl - one GDN layer's decode step:
 // depthwise conv1d update + SiLU, l2norm, and the gated delta-rule recurrence.
 //
 // This is not "the same maths": it is **the same op chain in the same order**,
 // including every bf16 rounding and every reduction tree, so the device can be
 // held to a few ulp rather than to a hand-waved tolerance. Every block below
-// has a twin in gdn_step.cl and the two must be edited together. The maths
+// has a twin in delta/step.cl and the two must be edited together. The maths
 // itself is docs/03-models.md, "Layer math"
 // (the GDN block), which wins over any other text.
 //
 // ---------------------------------------------------------------------------
-// The tile mapping (stated identically in gdn_step.cl)
+// The tile mapping (stated identically in delta/step.cl)
 // ---------------------------------------------------------------------------
 // The kernel's grid is (48 heads, 4 chunks); work-group `(h, c)` owns state
 // columns `[32c, 32c+32)` of head `h` and is 256 work-items = **16 subgroups of
@@ -57,7 +57,7 @@
 //   * `a`/`b` are rounded to bf16 (they are the a‖b linear's outputs) and β, g
 //     are computed from them in fp32 - the reference's `.float()` path;
 //   * the recurrence is pure fp32 and rounds nothing;
-//   * `gdn_o` is written fp32: `prep_gated_head` does that rounding.
+//   * `gdn_o` is written fp32: `residual_step_gated_head` does that rounding.
 //
 // `1.0f / sqrt(x)` rather than `rsqrt(x)`, and explicit `fma`, are the same two
 // spellings prep_ref.h pins, for the same reason (docs/12-kernels.md,
@@ -75,12 +75,12 @@
 
 namespace gdn_ref {
 
-// The device dimensions this kernel is compiled for (mirrors gdn_step.cl).
+// The device dimensions this kernel is compiled for (mirrors delta/step.cl).
 constexpr uint32_t kHeads = 48;          // v-heads = work-groups in x
 constexpr uint32_t kChunks = 4;          // state-column chunks = work-groups in y
 constexpr uint32_t kDim = 128;           // head dim, k and v alike
 constexpr uint32_t kQkvzN = 16384;       // qkv‖z row width (z at 10240, not read here)
-constexpr uint32_t kQkvzS = 1;           // qkv‖z split-K slices; gdn_step.cl guards this
+constexpr uint32_t kQkvzS = 1;           // qkv‖z split-K slices; delta/step.cl guards this
 constexpr uint32_t kConvRows = 10240;    // the qkv channels the depthwise conv covers
 constexpr uint32_t kConvTaps = 4;
 constexpr uint32_t kQOff = 0, kKOff = 2048, kVOff = 4096;   // flat qkv channel bases
@@ -95,7 +95,7 @@ constexpr uint32_t kBands = 16, kBandK = 8;       // the kv/o tree: 16 bands of 
 inline float f32(uint16_t h) { return common::bf16_to_f32(h); }
 inline uint16_t rne(float f) { return common::f32_to_bf16(f); }
 
-// silu(x) = x / (1 + exp(-x)) - plain `exp`, matching gdn_step.cl's plain `exp`.
+// silu(x) = x / (1 + exp(-x)) - plain `exp`, matching delta/step.cl's plain `exp`.
 inline float silu_f32(float x) { return x / (1.0f + std::exp(-x)); }
 // torch's softplus threshold, spelled identically on both sides: above 20 the
 // function is its own argument to far more than fp32 can hold.
@@ -129,13 +129,13 @@ inline void step(uint32_t pos, uint32_t n_act, uint32_t M, const float* qkvz, co
       win[3 - j] = p < 0 ? 0.0f : f32(ring[size_t(uint64_t(p) % kRing) * kConvRows + ch]);
     }
     for (uint32_t m = 0; m < n_act; ++m) {
-      // Slice kQkvzS - 1 == 0; at S = 1 there is nothing to sum (gdn_step.cl: raw_b).
+      // Slice kQkvzS - 1 == 0; at S = 1 there is nothing to sum (delta/step.cl: raw_b).
       const uint16_t raw_b = rne(qkvz[(size_t(kQkvzS - 1) * M + m) * kQkvzN + ch]);
       ring[size_t((pos + m) % kRing) * kConvRows + ch] = raw_b;
       win[3] = f32(raw_b);
       float acc = 0.0f;
       for (uint32_t t = 0; t < kConvTaps; ++t) acc = std::fma(w[t], win[t], acc);   // t ascending
-      xb[size_t(m) * kConvRows + ch] = rne(silu_f32(acc));         // gdn_step.cl: xs[which][m][i]
+      xb[size_t(m) * kConvRows + ch] = rne(silu_f32(acc));         // delta/step.cl: xs[which][m][i]
       win[0] = win[1];
       win[1] = win[2];
       win[2] = win[3];
@@ -152,8 +152,8 @@ inline void step(uint32_t pos, uint32_t n_act, uint32_t M, const float* qkvz, co
 
     for (uint32_t m = 0; m < n_act; ++m) {
       // Head scalars, fp32 from the a‖b linear's bf16 outputs.
-      const uint16_t a_b = rne(ab[size_t(m) * kAbStride + h]);          // gdn_step.cl: a_b
-      const uint16_t b_b = rne(ab[size_t(m) * kAbStride + kBOff + h]);  // gdn_step.cl: b_b
+      const uint16_t a_b = rne(ab[size_t(m) * kAbStride + h]);          // delta/step.cl: a_b
+      const uint16_t b_b = rne(ab[size_t(m) * kAbStride + kBOff + h]);  // delta/step.cl: b_b
       const float g = negA * softplus_f32(f32(a_b) + dt_bias);     // negA = -exp(A_log), baked
       const float beta = 1.0f / (1.0f + std::exp(-f32(b_b)));
       const float decay = std::exp(g);
@@ -177,8 +177,8 @@ inline void step(uint32_t pos, uint32_t n_act, uint32_t M, const float* qkvz, co
       const float inv_q = 1.0f / std::sqrt(rq[0] + 1e-6f);
       const float inv_k = 1.0f / std::sqrt(rk[0] + 1e-6f);
       for (uint32_t i = 0; i < kDim; ++i) {
-        qf[i] = f32(rne(f32(qb[i]) * inv_q)) * kQScale;   // gdn_step.cl: qf_s, scaled after the round
-        kf[i] = f32(rne(f32(kb[i]) * inv_k));             // gdn_step.cl: kf_s, not scaled
+        qf[i] = f32(rne(f32(qb[i]) * inv_q)) * kQScale;   // delta/step.cl: qf_s, scaled after the round
+        kf[i] = f32(rne(f32(kb[i]) * inv_k));             // delta/step.cl: kf_s, not scaled
       }
 
       // The recurrence, pure fp32 (docs/03-models.md): decay, contract, delta,

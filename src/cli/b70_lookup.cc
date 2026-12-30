@@ -10,9 +10,10 @@
 #include <print>
 #include <string>
 
-#include "loader/snapshot.h"
-#include "server/session_record.h"
-#include "server/session_store_build.h"
+#include "mqb/loader/snapshot.h"
+#include "mqb/loader/snapshot_layout.h"
+#include "mqb/speculation/sessions/session_record.h"
+#include "mqb/speculation/sessions/session_store_build.h"
 #include "tokenizer/tokenizer.h"
 
 namespace {
@@ -31,7 +32,7 @@ void usage() {
 }
 
 int status(const std::string& dir) {
-  const server::SessionStoreStatus s = server::session_store_status(dir);
+  const mqb::speculation::SessionStoreStatus s = mqb::speculation::session_store_status(dir);
   std::print(stderr, "session store: {} (vocabulary {})\n", dir, dir.substr(dir.size() - 17, 16));
   std::print(stderr, "recordings: {:d} sessions, {:d} ids, {:.1f} MB (days {} .. {})\n", s.sessions,
              s.recording_ids, s.recording_bytes / 1e6, day_date(s.oldest_day), day_date(s.newest_day));
@@ -62,34 +63,34 @@ int main(int argc, char** argv) {
   const std::string model = argv[1];
   const std::string cmd = argc >= 3 ? argv[2] : "status";
   try {
-    const std::string snap = loader::resolve_snapshot(model);
-    const std::string vid = server::SessionRecord::vocab_id(snap + "tokenizer.json");
-    const std::string dir = server::SessionRecord::store_dir(vid);
+    const std::string snap = mqb::loader::resolve_snapshot(model);
+    const std::string vid = mqb::speculation::SessionRecord::vocab_id(mqb::loader::tokenizer_file(snap));
+    const std::string dir = mqb::speculation::SessionRecord::store_dir(vid);
     if (cmd == "status") return status(dir);
     if (cmd == "add-tree" && argc == 4) {
-      const server::SessionDirectory directory(vid, "b70-lookup add-tree");
-      server::store_add_tree(dir, argv[3]);
+      const mqb::speculation::SessionDirectory directory(vid, "b70-lookup add-tree");
+      mqb::speculation::store_add_tree(dir, argv[3]);
       std::print(stderr, "named tree {}\n", argv[3]);
       return 0;
     }
     if (cmd == "drop-tree" && argc == 4) {
-      server::store_drop_tree(dir, argv[3]);
+      mqb::speculation::store_drop_tree(dir, argv[3]);
       std::print(stderr, "dropped tree {}\n", argv[3]);
       return 0;
     }
     if (cmd == "rebuild") {
       uint32_t k = 12;
-      const server::SessionStoreStatus before = server::session_store_status(dir);
+      const mqb::speculation::SessionStoreStatus before = mqb::speculation::session_store_status(dir);
       if (before.has_store) k = before.store.k;
-      tok::Tokenizer tok(snap + "tokenizer.json");
-      const server::SessionStoreStats s =
-          server::session_store_build(dir, k, [&tok](const std::string& text) { return tok.encode(text, false, /*replace_invalid_utf8=*/true); });
+      tok::Tokenizer tok(mqb::loader::tokenizer_file(snap));
+      const mqb::speculation::SessionStoreStats s =
+          mqb::speculation::session_store_build(dir, k, [&tok](const std::string& text) { return tok.encode(text, false, /*replace_invalid_utf8=*/true); });
       std::print(stderr, "built {}: {:d} ids, {:d} buckets, k {:d}, {:d} documents, {:d} dropped entries\n",
                  dir + "store.ngs", s.id_words, s.bucket_count, s.k, s.docs, s.dropped);
       return 0;
     }
     if (cmd == "forget") {
-      server::store_forget(dir);
+      mqb::speculation::store_forget(dir);
       std::print(stderr, "forgot {}\n", dir);
       return 0;
     }

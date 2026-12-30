@@ -1,37 +1,37 @@
 #pragma once
-// CPU twin of DFlash drafter kernels (src/kernels/dflash/df_*.cl) - the same op chains in the same orders,
+// CPU twin of DFlash drafter kernels (src/kernels/drafter/) - the same op chains in the same orders,
 // every function with a twin in a kernel; edit the two together. The semantics are tools/oracle/dflash_ref.py's (the
 // reference gate); tests/kernels/dflash_ref_test.cc holds this twin to that reference's own outputs
-// (tests/loader/dflash_ref_fixture.safetensors, tools/oracle/dflash_fixture.py) in fp32 mode, and the kernels to
+// (tests/kernels/dflash_ref_fixture.safetensors, tools/oracle/dflash_fixture.py) in fp32 mode, and the kernels to
 // this twin (tests/kernels/dflash_kernels_test.cc on the card).
 //
-//   norm()          df_norm: Σx² as WG lanes (i = lane, lane + WG, ... ascending) then a pairwise tree, rstd =
+//   norm()          drafter_prep_norm: Σx² as WG lanes (i = lane, lane + WG, ... ascending) then a pairwise tree, rstd =
 //                   1 / sqrt(Σ / H + eps), h = (x · rstd) · w in fp32, x = bf16(h)
-//   conv()          df_conv_prep / df_conv_add: out[r] = (base[0] + co[r][0][g]) x[r] + (base[1] + co[r][1][g]) x[r-1]
+//   conv()          drafter_prep_conv / drafter_prep_conv_add: out[r] = (base[0] + co[r][0][g]) x[r] + (base[1] + co[r][1][g]) x[r-1]
 //                   (the second term only for r >= 1: one row of look-back inside the block), g = i / group
-//   head_prep()     df_qkv_prep / df_ctx_store: a head's RMSNorm over head_dim (Σ² by a pairwise tree over the
+//   head_prep()     drafter_prep_qkv / drafter_prep_context_store: a head's RMSNorm over head_dim (Σ² by a pairwise tree over the
 //                   head_dim lanes) then neox RoPE from the table: y·cos - y'·sin (first half), y·cos + y'·sin
-//   attention()     df_attn_part + df_attn_reduce: context keys in TGT blocks of PB ring offsets (offset t of block
+//   attention()     drafter_attn_part + drafter_attn_reduce: context keys in TGT blocks of PB ring offsets (offset t of block
 //                   b is position p - RING + b·PB + t, visible to row r iff >= 0 and >= p + r - (WIN - 1)), each
 //                   block's (m, l, acc) in ascending t; the reduce merges blocks ascending, then the block's own
 //                   rows 0..K (non-causal), and divides once; every exp is attn_exp (df_exp), so it is bitwise
-//   silu_mul()      df_silu_mul: g / (1 + exp(-g)) · u
-//   bridge_*()      ds_bridge.cl (DSpine's code bridge): bridge_in (rms, bf16(x / (rms + eps))), bridge_codes (L2 to
+//   silu_mul()      drafter_prep_silu_mul: g / (1 + exp(-g)) · u
+//   bridge_*()      drafter/dspine_bridge.cl (DSpine's code bridge): bridge_in (rms, bf16(x / (rms + eps))), bridge_codes (L2 to
 //                   sqrt(code)), bridge_message (the gated message from row t - 1, row 0 from TSV), bridge_out
 //                   (resid + rms · delta, then norm())
-//   topk()          df_topk_stage1/2: the TOPK largest (value desc, then index asc) over indices < used, NaN never
+//   topk()          drafter_topk_stage1/2: the TOPK largest (value desc, then index asc) over indices < used, NaN never
 //                   selected; values then · out_mult and, with a softcap, tanh(v / cap) · cap
-//   select()        df_select: the walk - S[c] = unary[c] + Σ_r (pred[prev][r] · hid[r]) · succ[cand c][r] with the
+//   select()        drafter_select: the walk - S[c] = unary[c] + Σ_r (pred[prev][r] · hid[r]) · succ[cand c][r] with the
 //                   rank summed in TOPK x QS lane slices then the QS partials ascending; argmax (ties: lower c) or
 //                   Gumbel-argmax: x = S / T - log(-log1p(-u)), u = murmur3(seed, p + j + 2^30, cand id) in fp32
-//   dspine_scores() df_select's DSPINE build: S[c] = unary[c] + rms · Σ_r sigmoid(q + G[prev] + bias)[r] · V[prev][r]
+//   dspine_scores() drafter_select's DSPINE build: S[c] = unary[c] + rms · Σ_r sigmoid(q + G[prev] + bias)[r] · V[prev][r]
 //                   · TG[cand c][r], the rank in TOPK x QS lane slices as select(); the pick is choose()'s
-//   gemv_*()        the reused GEMVs' arithmetic: gemv_i8w (Σ q·x ascending, then · s), gemv_bf16 (Σ w·x
+//   linear_step_int4_*()        the reused GEMVs' arithmetic: linear_step_int8 (Σ q·x ascending, then · s), linear_step_bf16 (Σ w·x
 //                   ascending; KSPLIT slices merged by the fixed pairwise tree), gemv_int4 (int4 g64 arm:
-//                   gemv.cl at S 1 - per 64-k group eight 8-k dots summed in order, the group's sum x its f16 scale,
+//                   linear/step_int4.cl at S 1 - per 64-k group eight 8-k dots summed in order, the group's sum x its f16 scale,
 //                   groups ascending)
 //
-// draft() chains them in the capture's order (runtime/dflash/dflash_capture.cc) over host copies of the weights in
+// draft() chains them in the capture's order (mqb/speculation/kinds/dflash) over host copies of the weights in
 // their device forms; with Numerics::Reference every activation stays fp32 and the GEMVs are fp32 dot products over
 // the widened bf16 weights - dflash_ref.py's arithmetic up to summation order and the attention's exp (attn_exp, within
 // 2 fp32 ulps of torch's).
@@ -47,8 +47,9 @@
 #include <vector>
 
 #include "common/bf16.h"
-#include "kernels/dflash_dims.h"
-#include "loader/lm_head_int8.h"
+#include "kernels/drafter/kernels.h"
+#include "kernels/drafter/dims.h"
+#include "mqb/loader/forms/int8_rows.h"
 
 // No fma contraction in the twin. clang honours the ISO pragma; g++ does not know it (an
 // error under -Werror=unknown-pragmas) and needs none: the tree builds in ISO mode
@@ -69,7 +70,7 @@ inline float rf(float f) { return bf(rne(f)); }
 constexpr uint32_t kNoIdx = 0x7FFFFFFFu;
 constexpr uint32_t kDraftNoiseSalt = 1u << 30;
 
-// attn_exp - df_attn.cl's df_exp, the attention's softmax exp: Cephes' expf (n = rint(x · log2 e), a
+// attn_exp - drafter/attn.cl's df_exp, the attention's softmax exp: Cephes' expf (n = rint(x · log2 e), a
 // two-constant Cody-Waite reduction, a degree-5 polynomial, the 2^n scale by the exponent field) from + - · only, so
 // the kernel and this twin are bitwise. The device's `exp` is not libm's (they differ by 1-2 fp32 ulps on about half
 // of the arguments), and an attention output that cancels toward 0 would carry that into tens of bf16 ulps. Domain: the
@@ -94,10 +95,10 @@ inline float attn_exp(float x) {
   return y * scale;
 }
 
-// The work-group sizes the kernels reduce with (src/kernels/dflash/*.cl), which fix the summation trees.
+// The work-group sizes the kernels reduce with (src/kernels/drafter/), which fix the summation trees.
 constexpr uint32_t kNormWg = 256;
 
-// Σ x² as df_norm forms it: lane l sums x[i]^2 for i = l, l + wg, ... ascending, then strides wg/2 .. 1.
+// Σ x² as drafter_prep_norm forms it: lane l sums x[i]^2 for i = l, l + wg, ... ascending, then strides wg/2 .. 1.
 inline float wg_sumsq(const float* x, uint32_t n, uint32_t wg) {
   std::vector<float> s(wg, 0.0f);
   for (uint32_t l = 0; l < wg; ++l) {
@@ -110,7 +111,7 @@ inline float wg_sumsq(const float* x, uint32_t n, uint32_t wg) {
   return s[0];
 }
 
-// df_norm, one row.
+// drafter_prep_norm, one row.
 inline void norm(const float* src, const float* w, uint32_t H, float eps, float* h, uint16_t* x) {
   const float ss = wg_sumsq(src, H, kNormWg);
   const float rstd = 1.0f / std::sqrt(ss / float(H) + eps);
@@ -121,22 +122,22 @@ inline void norm(const float* src, const float* w, uint32_t H, float eps, float*
   }
 }
 
-// The DSpine code bridge (ds_bridge.cl), one row each except bridge_message. Σx² as wg_sumsq; sigmoid through
+// The DSpine code bridge (drafter/dspine_bridge.cl), one row each except bridge_message. Σx² as wg_sumsq; sigmoid through
 // silu_exp's exp (the device's exp is within a bf16 ulp of it).
-// ds_bridge_in: rms = sqrt(max(Σx² / H, FLT_MIN)), xn = bf16(x / (rms + beps)); returns rms.
+// drafter_dspine_bridge_in: rms = sqrt(max(Σx² / H, FLT_MIN)), xn = bf16(x / (rms + beps)); returns rms.
 inline float bridge_in(const float* x, uint32_t H, float beps, uint16_t* xn) {
   const float rms = std::sqrt(std::max(wg_sumsq(x, H, kNormWg) / float(H), 1.17549435e-38f));
   const float d = rms + beps;
   for (uint32_t i = 0; i < H; ++i) xn[i] = rne(x[i] / d);
   return rms;
 }
-// ds_codes: codes = bf16(sqrt(code) · p / (||p|| + beps)).
+// drafter_dspine_bridge_codes: codes = bf16(sqrt(code) · p / (||p|| + beps)).
 inline void bridge_codes(const float* p, uint32_t code, float beps, uint16_t* codes) {
   const float d = std::sqrt(wg_sumsq(p, code, kNormWg)) + beps;
   const float scale = std::sqrt(float(code));
   for (uint32_t i = 0; i < code; ++i) codes[i] = rne(scale * p[i] / d);
 }
-// ds_message over rows [0, rows): packed [rows][3 rank] (q | s | v), tsv_anchor the anchor's TSV row (s | v), msg
+// drafter_dspine_bridge_message over rows [0, rows): packed [rows][3 rank] (q | s | v), tsv_anchor the anchor's TSV row (s | v), msg
 // [rows][rank]; row 0 zero, row t >= 1 bf16(sigmoid((q[t] + s[t - 1]) + bias) · v[t - 1]) on bf16-rounded packed.
 inline float (*sigmoid_exp)(float) = [](float x) { return std::exp(x); };
 inline void bridge_message(const float* packed, const uint16_t* tsv_anchor, const float* bias, uint32_t rows,
@@ -153,7 +154,7 @@ inline void bridge_message(const float* packed, const uint16_t* tsv_anchor, cons
       out[t, j] = rne(g * v);
     }
 }
-// ds_bridge_out, row r: resid += rms · delta (r >= 1), then df_norm with the next norm's weight.
+// drafter_dspine_bridge_out, row r: resid += rms · delta (r >= 1), then drafter_prep_norm with the next norm's weight.
 inline void bridge_out(float* resid, const float* delta, float rms, uint32_t r, const float* w, uint32_t H, float eps,
                        float* h, uint16_t* x) {
   if (r != 0)
@@ -161,7 +162,7 @@ inline void bridge_out(float* resid, const float* delta, float rms, uint32_t r, 
   norm(resid, w, H, eps, h, x);
 }
 
-// df_conv_prep / df_conv_add on rows [0, rows): co row r holds [side][tap][groups]; `co_side` points at side s of row
+// drafter_prep_conv / drafter_prep_conv_add on rows [0, rows): co row r holds [side][tap][groups]; `co_side` points at side s of row
 // 0 (co + s · taps · groups) and rows are `co_stride` floats apart; base is [tap][H] for that side.
 inline void conv(const float* src, const float* co_side, uint32_t co_stride, const float* base, uint32_t rows,
                  uint32_t H, uint32_t group, uint32_t taps, float* out) {
@@ -223,10 +224,10 @@ struct AttnDims {
   uint32_t g() const { return NH / NKV; }
 };
 
-// df_attn_part + df_attn_reduce for one layer. q [M][NH][HD], kb / vb [M][NKV][HD] (fp32), ring_k / ring_v
+// drafter_attn_part + drafter_attn_reduce for one layer. q [M][NH][HD], kb / vb [M][NKV][HD] (fp32), ring_k / ring_v
 // [RING][NKV][HD] (floats - the device's bf16 rows widened), anchor position p, K drafts (rows 0..K valid; rows past K
 // are zero). Output out [M][NH·HD] fp32 (the kernel rounds it to bf16).
-// df_attn_dpas.cl's order for a block's partial (dpas_ks > 0: its KS). q and p as three bf16
+// drafter/attn_dpas.cl's order for a block's partial (dpas_ks > 0: its KS). q and p as three bf16
 // terms (hi, mid, lo); a DPAS step sums its 16 products exactly (in double here) and adds them to the fp32 accumulator
 // once, the terms in the order hi, mid, lo; a dot product walks the dim atoms ascending, P V the slice's key atoms;
 // l is each lane's (key mod 16) sum over the slice's atoms, the lanes then summed in order, and the KS slices' l and
@@ -238,8 +239,8 @@ inline void split3_f(float x, float t[3]) {
   t[1] = common::bf16_to_f32(common::f32_to_bf16(r1));
   t[2] = common::bf16_to_f32(common::f32_to_bf16(r1 - t[1]));
 }
-// q's device image for the DPAS part's ring forms: the fp32 rows [M][NH][HD], then df_qkv_prep's split of them
-// (df_prep.cl: bf16 hi, mid, lo [M / 8][NH][HD / 16][3][8][16]) - the floats a q buffer is uploaded from.
+// q's device image for the DPAS part's ring forms: the fp32 rows [M][NH][HD], then drafter_prep_qkv's split of them
+// (drafter/prep.cl: bf16 hi, mid, lo [M / 8][NH][HD / 16][3][8][16]) - the floats a q buffer is uploaded from.
 inline std::vector<float> q_image(const std::vector<float>& q, uint32_t M, uint32_t NH, uint32_t HD) {
   std::vector<uint16_t> split(q.size() * 3);
   const std::mdspan qv(q.data(), M, NH, HD);
@@ -477,7 +478,7 @@ inline uint32_t choose(const float* s, const uint32_t* cand, uint32_t k, float T
   return best;
 }
 
-// df_select's edge score for one (row, predecessor id) over the TOPK candidates: P[r] = pred[prev][r] · hid[r],
+// drafter_select's edge score for one (row, predecessor id) over the TOPK candidates: P[r] = pred[prev][r] · hid[r],
 // S[c] = unary[c] + Σ_q (Σ_{r in slice q} P[r] · succ[cand c][r]) with QS slices of rank / QS, ascending.
 inline void edge_scores(const uint16_t* pred, const uint16_t* succ, uint32_t rank, uint32_t qs, uint32_t prev,
                         const float* hid, const uint32_t* cand, const float* unary, uint32_t k, float* s) {
@@ -496,7 +497,7 @@ inline void edge_scores(const uint16_t* pred, const uint16_t* succ, uint32_t ran
   }
 }
 
-// df_select's DSPINE build, one row: m[r] = sigmoid((bf16(q[r]) + G[prev][r]) + bias[r]) · V[prev][r] (G | V = TSV's
+// drafter_select's DSPINE build, one row: m[r] = sigmoid((bf16(q[r]) + G[prev][r]) + bias[r]) · V[prev][r] (G | V = TSV's
 // row), S[c] = unary[c] + rms · Σ_q (Σ_{r in slice q} m[r] · TG[cand c][r]) with QS slices of rank / QS, ascending.
 inline void dspine_scores(const uint16_t* tsv, const uint16_t* tg, uint32_t rank, uint32_t qs, uint32_t prev,
                           const float* q, const float* bias, float rms, const uint32_t* cand, const float* unary,
@@ -521,7 +522,7 @@ inline void dspine_scores(const uint16_t* tsv, const uint16_t* tg, uint32_t rank
 // --- the reused GEMVs' arithmetic (x bf16 [M][K] row-major, weights in the device forms) -----------------------------
 // The loader's int8 order: k-major at an output head's width, n-major for the drafter's linears.
 inline size_t i8_index(uint32_t K, uint32_t N, uint32_t k, uint32_t n) {
-  return loader::int8_tiled_index(K, N, k, n);
+  return mqb::loader::int8_tiled_index(K, N, k, n);
 }
 inline size_t bf16_tiled_index(uint32_t K, uint32_t k, uint32_t n) {
   return ((size_t(n / 16) * (K / 8) + k / 8) * 8 + k % 8) * 16 + n % 16;
@@ -615,8 +616,8 @@ inline void gemv_bf16(const uint16_t* w, uint32_t K, uint32_t N, uint32_t ksplit
   });
 }
 
-// gemv.cl (int4 g64, LAYOUT 1 or 0 - the same sums), ascending slices folded in the consumer: qweight [K/8][N] (word (r, n)
-// holds k = 8r .. 8r + 7, k = 8r lowest) and f16 scales [K/64][N] - loader::rtn_int4_g64's output.
+// linear/step_int4.cl (int4 g64, LAYOUT 1 or 0 - the same sums), ascending slices folded in the consumer: qweight [K/8][N] (word (r, n)
+// holds k = 8r .. 8r + 7, k = 8r lowest) and f16 scales [K/64][N] - mqb::loader::rtn_int4_g64's output.
 inline void gemv_int4(const uint32_t* qw, const uint16_t* scales, uint32_t K, uint32_t N, const uint16_t* x,
                       uint32_t M, float* out, uint32_t slices = 1, bool contracted = false) {
   std::vector<float> xf(size_t(M) * K);
@@ -660,7 +661,7 @@ struct Dims {
   float eps = 1e-6f, in_scale = 1.0f, out_mult = 1.0f, softcap = 0.0f, scale = 0.0f;
   double theta = 1e6;
   bool causal = false;
-  uint32_t attn_ks = 0;   // 0 the scalar attention part; > 0 df_attn_dpas.cl's order at that KS (Engine)
+  uint32_t attn_ks = 0;   // 0 the scalar attention part; > 0 drafter/attn_dpas.cl's order at that KS (Engine)
   // DSpine: the code bridge after every layer (code width, rank, its eps) and the serial walk over the head's top 16
   bool dspine = false;
   uint32_t code = 0;
@@ -756,7 +757,7 @@ inline void project(const Weights& w, Numerics nm, const uint16_t* taps, uint32_
   for (uint32_t l = 0; l < d.layers; ++l) {
     std::vector<float> qkv(size_t(n) * d.qkvn());
     w.layers[l].qkv.apply(x.data(), h.data(), n, qkv.data(),
-                          kernels::dflash::int4_slices(d.H, 2 * d.kvn()));   // the k||v rows are the q||k||v rows [qn, qkvn)
+                          kernels::drafter::int4_slices(d.H, 2 * d.kvn()));   // the k||v rows are the q||k||v rows [qn, qkvn)
     for (uint32_t r = 0; r < n; ++r) {
       const uint32_t pos = pos0 + r, slot = pos % d.ring;
       for (uint32_t kh = 0; kh < d.NKV; ++kh) {
@@ -873,11 +874,11 @@ inline DraftOut draft(const Weights& w, Numerics nm, const Ring& ring, const std
     } else {
       for (size_t i = 0; i < resid.size(); ++i) resid[i] = resid[i] + dn[i];
     }
-    if (d.dspine) {   // ds_bridge.cl's chain on resid's raw rows
+    if (d.dspine) {   // drafter/dspine_bridge.cl's chain on resid's raw rows
       const uint32_t C = d.code, R3 = 3 * d.rank;
       std::vector<uint16_t> xn(size_t(M) * H), codes(size_t(M) * C), msg(size_t(M) * d.rank);
       for (uint32_t r = 0; r < M; ++r) rms[r] = bridge_in(&resid[size_t(r) * H], H, d.beps, &xn[size_t(r) * H]);
-      if (l + 1 == d.layers) {   // ds_base: the raw rows x the final norm's weight (Reference: fp32)
+      if (l + 1 == d.layers) {   // drafter_dspine_bridge_base: the raw rows x the final norm's weight (Reference: fp32)
         raw.resize(size_t(M) * H);
         for (uint32_t r = 0; r < M; ++r)
           for (uint32_t i = 0; i < H; ++i) {
@@ -929,7 +930,7 @@ inline DraftOut draft(const Weights& w, Numerics nm, const Ring& ring, const std
       cid[i] = c[i].i;
       un[i] = c[i].v;
     }
-    if (d.dspine) {   // the base logits: the candidates' head rows against raw x norm_w (df_rerank's order)
+    if (d.dspine) {   // the base logits: the candidates' head rows against raw x norm_w (drafter_rerank's order)
       for (uint32_t i = 0; i < d.topk; ++i) {
         const float* xr = &raw[size_t(1 + j) * H];
         float v = 0.0f;
