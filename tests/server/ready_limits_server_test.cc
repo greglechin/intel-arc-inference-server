@@ -277,7 +277,7 @@ void case_timeout(bool replica) {
 // not), while the request ahead of it still runs; the request after them gets its turn.
 void case_timeout_in_queue() {
   Fixture f(false, 4, false, 0.3);
-  f.slow(500);   // the first request holds the engine for a step past every deadline
+  f.slow(2000);   // the first request holds the engine for a step past every deadline
   std::atomic<bool> first_done{false}, late_before_first{false};
   std::thread first([&] {
     auto client = f.client();
