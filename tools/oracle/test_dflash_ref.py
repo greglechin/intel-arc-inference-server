@@ -294,6 +294,26 @@ def test_full_attention_layer():
     print("full-attention layer sees position 0 at p = 12; all-sliding (window 4) does not")
 
 
+def test_no_rope_layer():
+    """A full-attention layer without RoPE reads its context as a set, one with it does not: the drafts under a permuted
+    context. A tensor the forward does not read is refused."""
+    base = dict(v2_dict(window=None, layers=1), layer_types=["full_attention"])
+    taps = random_taps(make(base), 9)
+    order = torch.randperm(9, generator=torch.Generator().manual_seed(3))
+    for no_rope in ([0], []):
+        d = make(dict(base, no_rope_layers=no_rope))
+        assert d.cfg.no_rope == no_rope and d.cfg.windows == [None]
+        a, b = (d.draft_block(17, 9, 7, d.context_kv(t, torch.arange(9))).hidden for t in (taps, {i: x[order] for i, x in taps.items()}))
+        assert torch.allclose(a, b, atol=1e-5) == bool(no_rope), no_rope
+    t, e, h = random_tensors(d.cfg)
+    try:
+        ref.Drafter(d.cfg, dict(t, **{"layers.0.extra.weight": e}), e, h)
+        raise AssertionError("an unread tensor passed")
+    except ValueError as x:
+        assert "does not read" in str(x)
+    print("a layer without RoPE: the context is a set")
+
+
 def test_block_attention_causality():
     for mk in (lambda causal: make(v2_dict(causal=causal)),
                lambda causal: make(v1_dict(is_causal=causal))):
@@ -744,7 +764,7 @@ def test_inkling_form():
 
 
 TESTS = [test_real_configs, test_shapes_and_determinism, test_tap_offset_at_api, test_context_kv_and_rope,
-         test_context_window, test_full_attention_layer, test_block_attention_causality, test_conv_lookback, test_v2_layer_wiring,
+         test_context_window, test_full_attention_layer, test_no_rope_layer, test_block_attention_causality, test_conv_lookback, test_v2_layer_wiring,
          test_short_K, test_score_edges_and_anchor, test_walk_tie_rule, test_gumbel, test_d2t,
          test_mask_embedding_and_scale, test_dequant_pack_quantized, test_read_gptq_drafter, test_load_from_files,
          test_inkling_form, test_real_checkpoint]

@@ -38,8 +38,8 @@ struct Card {
   l0::CmdList cc = l0::CmdList::immediate_async(ctx), bcs = l0::CmdList::immediate_copy(ctx);
   l0::Mem flags{ctx, l0::MemKind::Device, 4096}, out{ctx, l0::MemKind::Device, kBlock}, in{ctx, l0::MemKind::Device, kBlock};
   l0::Mem word_out{ctx, l0::MemKind::Device, 64}, ts{ctx, l0::MemKind::Host, 4096};
-  l0::Module noop{ctx, kernels::path("noop")};
-  l0::Kernel k{noop, "noop"};
+  l0::Module noop{ctx, kernels::path("support_noop")};
+  l0::Kernel k{noop, "support_noop"};
   double us = 0;
   uint64_t mask = ctx.props().timestampValidBits >= 64 ? ~0ull : (1ull << ctx.props().timestampValidBits) - 1;
   explicit Card(l0::Context& c) : ctx(c) {

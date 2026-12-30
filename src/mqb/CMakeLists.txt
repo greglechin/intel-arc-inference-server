@@ -1,0 +1,13 @@
+# The components every model shares, one folder each.
+add_subdirectory(berghain)
+add_subdirectory(blocks)
+add_subdirectory(chat)
+add_subdirectory(engine)
+add_subdirectory(experts)
+add_subdirectory(loader)
+add_subdirectory(media_tower)
+add_subdirectory(mnemosyne)
+add_subdirectory(prefill)
+add_subdirectory(scheduler)
+add_subdirectory(serve)
+add_subdirectory(speculation)

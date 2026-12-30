@@ -12,7 +12,7 @@ dequantises it:
                 the bf16 values rounded once to bf16 (cpu_bf16.py: the test machine's CPU has no bf16 units)
   --dtype f32   every weight upcast to f32, f32 throughout (the f32 judges' arithmetic, transformers' code)
   --exact-dequant  the int4 linears' weights (q - 8) x scale kept in f32, NOT rounded to bf16 (every oracle rounds
-                them once; the engine's kernels never do: gemv.cl accumulates (q - 8) x and scales in fp32). With
+                them once; the engine's kernels never do: linear/step_int4.cl accumulates (q - 8) x and scales in fp32). With
                 --dtype bf16 the activations stay bf16: such a linear is the fp32 GEMM of the bf16 input and the f32
                 weight, rounded once to bf16 - the engine's arithmetic. The output files are <label>.<dtype>x.
   --pfi8        (--dtype f32) the l0-int8 prompt pass as qwen_forced.py --pfi8-re simulates it: the MLP's gate / up /

@@ -1,7 +1,7 @@
 // Host only: b70-serve --metrics (server/metrics.h). The Prometheus text itself - HELP / TYPE lines, cumulative
 // buckets ending in +Inf with _count and _sum, vLLM's bucket bounds, label escaping - and what requests through the
 // server record over HTTP, on the one-request server (tests/server/mock.h MockEngine with MTP bursts, StateMockEngine with
-// the prefix cache) and under the scheduler (MockBatchEngine: two slots on one KV page pool, DFlash-like drafts): a
+// the prefix cache) and on two places of one KV page pool with drafts: a
 // request ended by EOS, one by max_tokens, one whose client hung up, a prefix cache hit and the speculative counters;
 // without the flag there is no route.
 #include <atomic>
@@ -18,6 +18,8 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "embeds/test_data.h"
+#include "mqb/chat/dialects/qwen_xml.h"
 #include "server/engine_slots.h"
 #include "server/metrics.h"
 #include "server/mock.h"
@@ -185,6 +187,7 @@ std::string s(const char* name) { return std::string(name) + kL + "}"; }
 
 server::Options options(bool metrics) {
   server::Options o;
+  o.chat_format = &mqb::chat::qwen_xml();
   o.host = "127.0.0.1";
   o.port = 0;
   o.served_model = "mock-model";
@@ -203,7 +206,7 @@ void test_serial_spec() {
   server::Options o = options(true);
   o.parallel_desc = "1 card";
   EngineSlots srv_slots(engine);
-  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
+  server::Server srv({tok, tmpl}, o, srv_slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   engine.script = tok.encode("a b c d e f");
@@ -239,18 +242,9 @@ void test_serial_spec() {
   std::printf("serial, MTP: stop and length, %g drafts of 3 ids, one kept each\n", drafts);
 }
 
-struct MallocAlloc : server::HostAlloc {
+struct MallocAlloc : mqb::mnemosyne::HostAlloc {
   void* alloc(size_t n) override { return std::malloc(n); }
   void free(void* p, size_t) override { std::free(p); }
-};
-
-// StateMockEngine, slow enough to hang up on.
-struct SlowState : StateMockEngine {
-  std::atomic<int> step_us{0};
-  uint32_t step(const server::Sampling& s) override {
-    if (step_us != 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us.load()));
-    return StateMockEngine::step(s);
-  }
 };
 
 // The one-request server with the prefix cache: a second turn is a hit; a client that hangs up mid-decode is an abort,
@@ -258,14 +252,14 @@ struct SlowState : StateMockEngine {
 void test_serial_prefix_and_cancel() {
   MockTok tok;
   MockTemplate tmpl;
-  SlowState engine;
+  StateMockEngine engine;
   for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
   MallocAlloc alloc;
   server::Options o = options(true);
   o.prefix_cache_bytes = size_t(1) << 20;
   o.prefix_alloc = &alloc;
-  EngineSlots srv_slots(engine, /*hooked=*/true);
-  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
+  EngineSlots srv_slots(engine);
+  server::Server srv({tok, tmpl}, o, srv_slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   const json first = h.chat("one two three four five six seven eight nine", 4);
@@ -287,8 +281,8 @@ void test_serial_prefix_and_cancel() {
   });
   CHECK_EQ(running, 1.0);
   CHECK(kv > 0 && kv < 0.1);   // a few positions of 1024
-  t = h.once(reason("abort"), 1.0);
-  CHECK_EQ(value(t, s("vllm:kv_cache_usage_perc")), 0.0);
+  (void)h.once(reason("abort"), 1.0);
+  t = h.once(s("vllm:kv_cache_usage_perc"), 0.0);   // the pages go back behind the count
   CHECK_EQ(value(t, s("vllm:e2e_request_latency_seconds_count")), 3.0);
   CHECK(value(t, s("vllm:generation_tokens_total")) < 8 + 100);   // it stopped long before its 900
 
@@ -304,19 +298,20 @@ void test_serial_prefix_and_cancel() {
               cached, kv);
 }
 
-// Under the scheduler: two slots on one KV page pool, DFlash-like drafts (MockBatchEngine's spec mode); two
-// requests at once, then one whose client hangs up.
+// Two places on one KV page pool, with drafts: two requests at once, then one whose client hangs up.
 void test_scheduler() {
   MockTok tok;
-  for (int i = 0; i < 24; ++i) (void)tok.id_of("w" + std::to_string(i));   // the batch engine's words, 1000..1023
   MockTemplate tmpl;
-  StateMockEngine unused;   // only its properties are read
-  MockBatchEngine batch(2);
-  batch.spec = 7;
-  batch.pool = 128;   // pages of 4 positions
+  StateMockEngine e[2];
+  for (StateMockEngine& x : e) {
+    x.mtp = 7;
+    for (int i = 0; i < 24; ++i) x.words.push_back(tok.id_of("w" + std::to_string(i)));
+  }
+  EngineSlots slots{{&e[0], &e[1]}};
+  slots.copy().page_total = 256;   // pages of 4 positions
   server::Options o = options(true);
   o.parallel_desc = "1 card, 2 requests on one KV page pool";
-  server::Server srv({tok, tmpl, unused}, o, &batch);
+  server::Server srv({tok, tmpl}, o, slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   json a, b;
@@ -337,7 +332,7 @@ void test_scheduler() {
   CHECK_EQ(value(t, s("vllm:kv_cache_usage_perc")), 0.0);
   CHECK(t.find("mode=\"1 card\"") != std::string::npos);
 
-  batch.step_us = 2000;
+  e[0].step_us = e[1].step_us = 2000;
   double running = 0, kv = 0;
   h.hang_up("write forever", 900, 4, [&] {
     const std::string during = h.get("/metrics");
@@ -346,9 +341,9 @@ void test_scheduler() {
   });
   CHECK_EQ(running, 1.0);
   CHECK(kv > 0 && kv <= 1);
-  t = h.once(reason("abort"), 1.0);
+  (void)h.once(reason("abort"), 1.0);
+  t = h.once(s("vllm:kv_cache_usage_perc"), 0.0);   // the pages go back behind the count
   CHECK_EQ(value(t, s("vllm:num_requests_running")), 0.0);
-  CHECK_EQ(value(t, s("vllm:kv_cache_usage_perc")), 0.0);
   srv.stop();
   std::printf("scheduler: 2 requests at once, %g drafts; a hang-up is an abort (kv %.3f of the pool while it ran)\n",
               drafts, kv);
@@ -359,7 +354,7 @@ void test_off() {
   MockTemplate tmpl;
   MockEngine engine;
   EngineSlots srv_slots(engine);
-  server::Server srv({tok, tmpl, engine}, options(false), &srv_slots);
+  server::Server srv({tok, tmpl}, options(false), srv_slots);
   CHECK(srv.start());
   Http h{srv.bound_port()};
   int status = 0;

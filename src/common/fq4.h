@@ -9,7 +9,7 @@
 // Muse Glimmer 1.5's quantised forms (meta-models/Muse-Glimmer-1.5-30B-INT4): the packed int4 weights, the per-token
 // int8 activations and the 4-bit K/V of the global layers. These are the host references the loader and the kernels
 // are held to; tools/oracle/muse_ref.py states the same arithmetic in torch (quant_act_int8, qdq_fq4,
-// qdq_k_interleaved, dequant_fq4), and tests/loader/muse_fq4_fixture_test.cc holds the two to each other bit for bit.
+// qdq_k_interleaved, dequant_fq4), and tests/model/muse15/muse_fq4_fixture_test.cc holds the two to each other bit for bit.
 // Every step is a single fp32 operation in the oracle's order: no fused multiply-add (an ISO C++ build does not
 // contract them).
 namespace common {

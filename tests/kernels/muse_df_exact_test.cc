@@ -1,24 +1,24 @@
 // Muse Glimmer 1.5's drafter (DFlash 2) kernels on one card, each against what it is defined to produce:
 //
-//   muse_df_embed         (muse_df_embed, muse_df_embed_TP) row 0 is the anchor's embedding row as the release stores
+//   embedding_int4_offset         (embedding_int4_offset, embedding_int4_offset_TP) row 0 is the anchor's embedding row as the release stores
 //                         it, bf16((q + offset) x scale) widened (common::Fq4Packed::bf16_at), rows 1..15 the mask row
-//   muse_df_tap_copy      a residual row into its tap slot, nothing else written
-//   muse_df_bf16_to_f32   every bf16 word widened
-//   muse_df_mail_sum      two cards' o_proj / down rows: each rounds its own to bf16, sends it as packed pairs
-//                         (src/kernels/tp_mail.h's words: the bits inverted, 0 empty) and both hold
+//   embedding_int4_offset_tap_copy      a residual row into its tap slot, nothing else written
+//   embedding_int4_offset_bf16_to_f32   every bf16 word widened
+//   embedding_int4_offset_mail_sum      two cards' o_proj / down rows: each rounds its own to bf16, sends it as packed pairs
+//                         (src/kernels/cards/mail.h's words: the bits inverted, 0 empty) and both hold
 //                         bf16(card 0's) + bf16(card 1's) in fp32. Run as card 0 and as card 1 with the host as the
 //                         peer: the row, the words sent, the box left empty, the counters, a clean state
-//   muse_df_topk_send     card 1's 15 x 16 (id, value) pairs as words in card 0's box
-//   muse_df_topk_merge    card 0's pairs merged with them: the larger value first, an equal value to the lower id,
+//   embedding_int4_offset_topk_send     card 1's 15 x 16 (id, value) pairs as words in card 0's box
+//   embedding_int4_offset_topk_merge    card 0's pairs merged with them: the larger value first, an equal value to the lower id,
 //                         padding (no id, -inf) last
-//   df_topk_stage1/2      (muse_df_topk, muse_df_topk_B0, muse_df_topk_B101024) the 16 best of a row by the same
+//   drafter_topk_stage1/2      (drafter_topk, drafter_topk_B0, drafter_topk_B101024) the 16 best of a row by the same
 //                         order, NaN never, the id offset by the half's first id, padding not offset
-//   df_select             (muse_df_select_M16) the selector walk over 15 draft rows: scores, picks (greedy: the lowest
+//   drafter_select             (drafter_select_H6656_M16) the selector walk over 15 draft rows: scores, picks (greedy: the lowest
 //                         candidate among the largest, NaN never), the readback's rows 0..7 and 8..14, the drafts in
 //                         the control block. Sampled picks are checked where the draw decides them.
-//   df_norm               (muse_df_prep_M16, muse_df_prep_M16_TP) (x * rstd) * w in fp32 and its bf16 copy
+//   drafter_prep_norm               (drafter_prep_H6656_M16, drafter_prep_H6656_M16_TP) (x * rstd) * w in fp32 and its bf16 copy
 //
-// Every comparison is bit for bit. Where a kernel sums in an order of its own (df_norm's squares, df_select's rank),
+// Every comparison is bit for bit. Where a kernel sums in an order of its own (drafter_prep_norm's squares, drafter_select's rank),
 // the inputs are on a grid (muse_kref.h), so the sum has one value in any order.
 #include <algorithm>
 #include <cmath>
@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/kernels.h"
 #include "muse_kref.h"
 
 namespace {
@@ -41,7 +42,7 @@ constexpr uint32_t kNoIdx = 0x7FFFFFFFu;
 constexpr float kInf = std::numeric_limits<float>::infinity();
 enum : uint32_t { kStateWords = 8 };
 
-// tp_mail.h's word of a 32-bit value: its bits inverted; the one value whose inverse is 0 goes as two canonical NaNs.
+// cards/mail.h's word of a 32-bit value: its bits inverted; the one value whose inverse is 0 goes as two canonical NaNs.
 uint32_t mail_u32(uint32_t v) { return v == ~0u ? ~0x7FC07FC0u : ~v; }
 uint32_t mail_pair(uint16_t even, uint16_t odd) { return mail_u32(uint32_t(even) | (uint32_t(odd) << 16)); }
 bool is_nan16(uint16_t b) { return (b & 0x7F80) == 0x7F80 && (b & 0x7F) != 0; }
@@ -66,7 +67,7 @@ size_t float_diffs(const std::vector<float>& got, const std::vector<float>& want
   return n;
 }
 
-// --- muse_df_embed ------------------------------------------------------------------------------------------------
+// --- embedding_int4_offset ------------------------------------------------------------------------------------------------
 
 void df_embed(Dev& dev, Tally& t, const char* bin) {
   constexpr uint32_t kTokens = 64;   // the kernel has no vocabulary bound: a table of 64 rows, ids 0, 1 and the last
@@ -94,7 +95,7 @@ void df_embed(Dev& dev, Tally& t, const char* bin) {
   mask[3] = -0.0f;
   const common::Fq4Packed emb{H, kTokens, codes.data(), sc.data(), of.data()};
   l0::Module mod(dev.ctx, kernels::path(bin));
-  l0::Kernel k = mod.kernel("muse_df_embed");
+  l0::Kernel k = mod.kernel("embedding_int4_offset");
   k.group_size(256);
   void* d_ctrl = dev.filled(256 * 4);
   void* d_resid = dev.alloc(size_t(kRows + 1) * H * 4);
@@ -113,7 +114,7 @@ void df_embed(Dev& dev, Tally& t, const char* bin) {
     std::vector<float> want(size_t(kRows) * H);
     for (uint32_t c = 0; c < H; ++c) want[c] = bf16_to_f32(emb.bf16_at(id, c));
     for (uint32_t r = 1; r < kRows; ++r) std::copy(mask.begin(), mask.end(), want.begin() + size_t(r) * H);
-    const std::string what = std::string(bin) + " muse_df_embed, id " + std::to_string(id);
+    const std::string what = std::string(bin) + " embedding_int4_offset, id " + std::to_string(id);
     same(t, dev.down<float>(d_resid, size_t(kRows) * H), want, what);
     untouched(t, dev.down<uint8_t>(d_resid, size_t(kRows + 1) * H * 4), size_t(kRows) * H * 4, size_t(H) * 4, 0xA5,
               what);
@@ -124,10 +125,10 @@ void df_embed(Dev& dev, Tally& t, const char* bin) {
 // --- the two copies -----------------------------------------------------------------------------------------------
 
 void df_copies(Dev& dev, Tally& t) {
-  l0::Module mod(dev.ctx, kernels::path("muse_df_embed"));
+  l0::Module mod(dev.ctx, kernels::path("embedding_int4_offset"));
   std::mt19937 rng(12);
   {
-    l0::Kernel k = mod.kernel("muse_df_tap_copy");
+    l0::Kernel k = mod.kernel("embedding_int4_offset_tap_copy");
     k.group_size(256);
     struct Case {
       uint32_t rows, tap, taps, row0;
@@ -148,11 +149,11 @@ void df_copies(Dev& dev, Tally& t) {
       k.arg(4, c.row0);
       dev.run(k, (H + 255) / 256, c.rows);
       same(t, dev.down<uint16_t>(d_dst, dst_words), want,
-           "muse_df_tap_copy, " + std::to_string(c.rows) + " rows into tap " + std::to_string(c.tap));
+           "embedding_int4_offset_tap_copy, " + std::to_string(c.rows) + " rows into tap " + std::to_string(c.tap));
     }
   }
   {
-    l0::Kernel k = mod.kernel("muse_df_bf16_to_f32");
+    l0::Kernel k = mod.kernel("embedding_int4_offset_bf16_to_f32");
     k.group_size(256);
     struct Case {
       uint32_t rows, N, n_off, ld;
@@ -177,13 +178,13 @@ void df_copies(Dev& dev, Tally& t) {
       std::vector<uint32_t> got = dev.down<uint32_t>(d_dst, n);
       for (size_t i = 0; i < size_t(c.rows) * c.N; ++i)
         if (is_nan16(uint16_t(want[i] >> 16)) && std::isnan(from_bits(got[i]))) got[i] = want[i];
-      same(t, got, want, "muse_df_bf16_to_f32, " + std::to_string(c.rows) + " rows of " + std::to_string(c.N));
+      same(t, got, want, "embedding_int4_offset_bf16_to_f32, " + std::to_string(c.rows) + " rows of " + std::to_string(c.N));
     }
   }
   dev.release();
 }
 
-// --- muse_df_mail_sum ---------------------------------------------------------------------------------------------
+// --- embedding_int4_offset_mail_sum ---------------------------------------------------------------------------------------------
 
 // One pair of an edge row: the card's own two values and the peer's.
 struct Edge {
@@ -210,9 +211,9 @@ static_assert(kNEdges <= G, "an edge a work-group");
 
 // `row`: the kernel that takes a row a work-group (skipped where the build does not hold it).
 void df_mail_sum(Dev& dev, Tally& t, uint32_t rank, bool row = false) {
-  const std::string bin = row ? "muse_df_sum_row_TP" : "muse_df_embed_TP", entry = row ? "muse_df_sum_row" : "muse_df_mail_sum";
+  const std::string bin = row ? "embedding_int4_offset_sum_row_TP" : "embedding_int4_offset_TP", entry = row ? "embedding_int4_offset_sum_row" : "embedding_int4_offset_mail_sum";
   if (row && !std::filesystem::exists(kernels::path(bin))) return;
-  constexpr uint32_t kSlotWords = kRows * (H / 2), kBoxWords = 2 * kSlotWords;   // runtime::muse::MuseDFlash's box
+  constexpr uint32_t kSlotWords = kRows * (H / 2), kBoxWords = 2 * kSlotWords;   // model::muse::MuseDFlash's box
   l0::Module mod(dev.ctx, kernels::path(bin));
   l0::Kernel k = mod.kernel(entry.c_str());
   k.group_size(row ? H / 8 : 128);
@@ -333,7 +334,7 @@ struct Cand {
   float v;
   uint32_t id;
 };
-// df_topk.cl's order: a larger value wins, an equal value goes to the lower id.
+// drafter/topk.cl's order: a larger value wins, an equal value goes to the lower id.
 bool better(const Cand& a, const Cand& b) { return a.v > b.v || (a.v == b.v && a.id < b.id); }
 
 // Row j's 16 pairs of each card: sorted lists with ties inside and across the cards, short lists, empty ones.
@@ -358,8 +359,8 @@ void topk_lists(std::mt19937& rng, uint32_t j, uint32_t base, std::vector<Cand>&
 
 void df_topk_cross(Dev& dev, Tally& t) {
   constexpr uint32_t kBox = 2 * kDraftRows * 32;   // two slots of 15 rows x (16 ids + 16 values)
-  l0::Module mod(dev.ctx, kernels::path("muse_df_embed_TP"));
-  l0::Kernel ks = mod.kernel("muse_df_topk_send"), km = mod.kernel("muse_df_topk_merge");
+  l0::Module mod(dev.ctx, kernels::path("embedding_int4_offset_TP"));
+  l0::Kernel ks = mod.kernel("embedding_int4_offset_topk_send"), km = mod.kernel("embedding_int4_offset_topk_merge");
   ks.group_size(16);
   km.group_size(16);
   void* d_box0 = dev.filled(kBox * 4);          // card 0's box, as card 1 writes it
@@ -409,9 +410,9 @@ void df_topk_cross(Dev& dev, Tally& t) {
         sent_want[at + 16] = mail_u32(bits(u1[j * kTopK + i]));
       }
     const std::vector<uint32_t> sent = dev.down<uint32_t>(d_box0, kBox);
-    same(t, sent, sent_want, "muse_df_topk_send " + what + ": the words in card 0's box");
+    same(t, sent, sent_want, "embedding_int4_offset_topk_send " + what + ": the words in card 0's box");
     same(t, dev.down<uint32_t>(d_ctr1, kDraftRows), std::vector<uint32_t>(kDraftRows, call),
-         "muse_df_topk_send " + what + ": the call counters");
+         "embedding_int4_offset_topk_send " + what + ": the call counters");
     // card 0 merges what arrived: this call's slot of the words the send kernel wrote
     std::vector<uint32_t> box(kBox, 0);
     std::copy(sent.begin() + size_t(slot) * kDraftRows * 32, sent.begin() + size_t(slot + 1) * kDraftRows * 32,
@@ -426,20 +427,20 @@ void df_topk_cross(Dev& dev, Tally& t) {
     km.arg_ptr(4, d_state);
     km.arg(5, uint32_t(1) << 10);
     dev.run(km, kDraftRows);
-    same(t, dev.down<uint32_t>(d_c, c0.size()), want_c, "muse_df_topk_merge " + what + ": the ids");
-    same(t, dev.down<float>(d_u, u0.size()), want_u, "muse_df_topk_merge " + what + ": the values");
+    same(t, dev.down<uint32_t>(d_c, c0.size()), want_c, "embedding_int4_offset_topk_merge " + what + ": the ids");
+    same(t, dev.down<float>(d_u, u0.size()), want_u, "embedding_int4_offset_topk_merge " + what + ": the values");
     same(t, dev.down<uint32_t>(d_box, kBox), std::vector<uint32_t>(kBox, 0),
-         "muse_df_topk_merge " + what + ": the box left empty");
+         "embedding_int4_offset_topk_merge " + what + ": the box left empty");
     same(t, dev.down<uint32_t>(d_state, kStateWords), std::vector<uint32_t>(kStateWords, 0),
-         "muse_df_topk_merge " + what + ": the state");
+         "embedding_int4_offset_topk_merge " + what + ": the state");
     same(t, dev.down<uint32_t>(d_ctr0, kDraftRows), std::vector<uint32_t>(kDraftRows, call),
-         "muse_df_topk_merge " + what + ": the call counters");
+         "embedding_int4_offset_topk_merge " + what + ": the call counters");
   }
   dev.release();
 }
 
-// df_topk at Muse's builds: N rows of the head a draft row, the ids offset by `base`. With `first` (skipped where the
-// build does not hold it) its df_candidate_select1 does the first stage: chunks of at least 16 candidates.
+// drafter_topk at Muse's builds: N rows of the head a draft row, the ids offset by `base`. With `first` (skipped where the
+// build does not hold it) its drafter_candidate_select1 does the first stage: chunks of at least 16 candidates.
 void df_topk(Dev& dev, Tally& t, const char* bin, uint32_t N, uint32_t base, const char* first = nullptr) {
   if (first && !std::filesystem::exists(kernels::path(first))) return;
   const uint32_t chunks = (N + 4095) / 4096, R = kDraftRows;
@@ -468,7 +469,7 @@ void df_topk(Dev& dev, Tally& t, const char* bin, uint32_t N, uint32_t base, con
   row(8)[4096 * 2 + 256 * 7 + 4] = 20.0f;
   l0::Module mod(dev.ctx, kernels::path(bin));
   l0::Module mod1(dev.ctx, kernels::path(first ? first : bin));
-  l0::Kernel k1 = mod1.kernel(first ? "df_candidate_select1" : "df_topk_stage1"), k2 = mod.kernel("df_topk_stage2");
+  l0::Kernel k1 = mod1.kernel(first ? "drafter_candidate_select1" : "drafter_topk_stage1"), k2 = mod.kernel("drafter_topk_stage2");
   void* d_part = dev.filled(size_t(R) * chunks * kTopK * 8);
   void* d_c = dev.filled(R * kTopK * 4, 0xA5);
   void* d_u = dev.filled(R * kTopK * 4, 0xA5);
@@ -503,10 +504,10 @@ void df_topk(Dev& dev, Tally& t, const char* bin, uint32_t N, uint32_t base, con
   dev.release();
 }
 
-// --- df_select at 16 rows -------------------------------------------------------------------------------------------
+// --- drafter_select at 16 rows -------------------------------------------------------------------------------------------
 
 // The draw's uniform for (seed, position, id): MurmurHash3's 32-bit hash of the four words, the high and low halves
-// of the hash as an fp32 in (0, 1) (df_select.cl's keying).
+// of the hash as an fp32 in (0, 1) (drafter/select.cl's keying).
 uint32_t rotl32(uint32_t v, int s) { return (v << s) | (v >> (32 - s)); }
 float draw_uniform(uint32_t seed_lo, uint32_t seed_hi, uint32_t pos, uint32_t key) {
   uint32_t h = 0;
@@ -529,7 +530,7 @@ float draw_uniform(uint32_t seed_lo, uint32_t seed_hi, uint32_t pos, uint32_t ke
 
 void df_select(Dev& dev, Tally& t) {
   constexpr uint32_t V = kVocab, RK = 256, kPool = 40, kPos = 3000, kAnchor = 101023;
-  // the readback's words (runtime/dflash/dflash_control.h): rows 0..7, then rows 8..14 in its extension
+  // the readback's words (mqb/speculation/dflash/dflash_control.h): rows 0..7, then rows 8..14 in its extension
   constexpr uint32_t kOutWords = 804 + 15 * 256 + 15;
   auto ids_at = [](uint32_t j) { return j < 8 ? 4 + j : 404 + (j - 8); };
   auto chosen_at = [](uint32_t j) { return j < 8 ? 12 + j : 412 + (j - 8); };
@@ -585,8 +586,8 @@ void df_select(Dev& dev, Tally& t) {
   }
   // row 14 follows a pick that has no codebook row (row 13's): its predecessor term is 0 too
 
-  l0::Module mod(dev.ctx, kernels::path("muse_df_select_M16"));
-  l0::Kernel k = mod.kernel("df_select");
+  l0::Module mod(dev.ctx, kernels::path("drafter_select_H6656_M16"));
+  l0::Kernel k = mod.kernel("drafter_select");
   k.group_size(256);
   void* d_ctrl = dev.filled(256 * 4);
   void* d_dctl = dev.filled(16 * 4);
@@ -620,7 +621,7 @@ void df_select(Dev& dev, Tally& t) {
   for (const Run run : {Run{15, 0.0f}, Run{9, 0.0f}, Run{1, 0.0f}, Run{40, 0.0f}, Run{15, 0.7f}}) {
     const uint32_t K = std::min(run.k_asked, kDraftRows);   // the block has 15 draft rows
     const std::string what =
-        "df_select at 16 rows, K " + std::to_string(run.k_asked) + ", T " + std::to_string(run.T);
+        "drafter_select at 16 rows, K " + std::to_string(run.k_asked) + ", T " + std::to_string(run.T);
     std::vector<uint32_t> ctrl(256, 0), dctl(16, 0);
     ctrl[0] = kPos;
     ctrl[32] = kAnchor;
@@ -702,7 +703,7 @@ void df_select(Dev& dev, Tally& t) {
   dev.release();
 }
 
-// --- df_norm at Muse's width --------------------------------------------------------------------------------------
+// --- drafter_prep_norm at Muse's width --------------------------------------------------------------------------------------
 
 void df_norm(Dev& dev, Tally& t, const char* bin) {
   constexpr float kEps = 1e-5f;
@@ -719,7 +720,7 @@ void df_norm(Dev& dev, Tally& t, const char* bin) {
   std::vector<float> w(H);
   for (auto& v : w) v = nd(rng);
   l0::Module mod(dev.ctx, kernels::path(bin));
-  l0::Kernel k = mod.kernel("df_norm");
+  l0::Kernel k = mod.kernel("drafter_prep_norm");
   k.group_size(256);
   void* d_h = dev.filled(size_t(kRows + 1) * H * 4, 0xA5);
   void* d_x = dev.filled(size_t(kRows + 1) * H * 2, 0xA5);
@@ -741,7 +742,7 @@ void df_norm(Dev& dev, Tally& t, const char* bin) {
       want_x[size_t(r) * H + c] = f32_to_bf16(v);
     }
   }
-  const std::string what = std::string(bin) + " df_norm";
+  const std::string what = std::string(bin) + " drafter_prep_norm";
   t.fail(what + ": the test's rows are on a grid", off_grid, kRows);
   same(t, dev.down<float>(d_h, want_h.size()), want_h, what + ": h");
   same(t, dev.down<uint16_t>(d_x, want_x.size()), want_x, what + ": its bf16 copy");
@@ -754,19 +755,19 @@ void df_norm(Dev& dev, Tally& t, const char* bin) {
 int main() {
   Dev dev;
   Tally t;
-  df_embed(dev, t, "muse_df_embed");
-  df_embed(dev, t, "muse_df_embed_TP");
+  df_embed(dev, t, "embedding_int4_offset");
+  df_embed(dev, t, "embedding_int4_offset_TP");
   df_copies(dev, t);
   for (uint32_t rank = 0; rank < 2; ++rank) df_mail_sum(dev, t, rank);
   for (uint32_t rank = 0; rank < 2; ++rank) df_mail_sum(dev, t, rank, /*row=*/true);
   df_topk_cross(dev, t);
-  df_topk(dev, t, "muse_df_topk", kVocab, 0);
-  df_topk(dev, t, "muse_df_topk_B0", kVocab / 2, 0);
-  df_topk(dev, t, "muse_df_topk_B101024", kVocab / 2, kVocab / 2);
-  df_topk(dev, t, "muse_df_topk", kVocab, 0, "muse_df_top16");
-  df_topk(dev, t, "muse_df_topk_B101024", kVocab / 2, kVocab / 2, "muse_df_top16_TP");
+  df_topk(dev, t, "drafter_topk", kVocab, 0);
+  df_topk(dev, t, "drafter_topk_B0", kVocab / 2, 0);
+  df_topk(dev, t, "drafter_topk_B101024", kVocab / 2, kVocab / 2);
+  df_topk(dev, t, "drafter_topk", kVocab, 0, "drafter_candidate_top16");
+  df_topk(dev, t, "drafter_topk_B101024", kVocab / 2, kVocab / 2, "drafter_candidate_top16_TP");
   df_select(dev, t);
-  df_norm(dev, t, "muse_df_prep_M16");
-  df_norm(dev, t, "muse_df_prep_M16_TP");
+  df_norm(dev, t, "drafter_prep_H6656_M16");
+  df_norm(dev, t, "drafter_prep_H6656_M16_TP");
   return finish(t, "muse_df_exact_test");
 }

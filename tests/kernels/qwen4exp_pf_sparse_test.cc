@@ -1,4 +1,4 @@
-// q4_pf_attn.cl's sparse flash (q4_pf_sparse_attn_Q<q>KV<kv>, its _KV8, _KV8_I8SQ and _KV8_I8S builds) at every head form whose
+// sparse_attention/prompt.cl's sparse flash (sparse_attention_prompt_Q<q>KV<kv>, its _KV8, _KV8_I8SQ and _KV8_I8S builds) at every head form whose
 // binaries are built (Flash-Next's 24 / 2, a shape set's, a tensor-parallel card's) - synthetic inputs, no
 // checkpoint; exits 77 (SKIP) without a GPU. Rows at positions 2051 and 30000, each over its own q4ref::qsa_select list:
 //   R   the bf16 build against the walk in fp64 (s = q.k / 16, softmax, P V), cosine >= 0.99999 per row and head;
@@ -26,7 +26,8 @@
 #include "common/bf16.h"
 #include "common/kv8.h"
 #include "kernels/kernels.h"
-#include "kernels/qwen4exp_kernels.h"
+#include "kernels/shapes.h"
+#include "kernels/sparse_attention/kernels.h"
 #include "kernels/qwen4exp_ref.h"
 #include "kernels/shape_suffix.h"
 #include "l0/cmdlist.h"
@@ -39,7 +40,6 @@
 #include "l0/queue.h"
 
 namespace {
-namespace qk = kernels::qwen4exp;
 namespace qr = q4ref;
 namespace kv8 = common::kv8;
 constexpr uint32_t HD = 256;
@@ -86,7 +86,7 @@ struct Dev {
 
 l0::Kernel bound(l0::Module& m, uint32_t wg, const std::vector<const l0::Mem*>& ptrs, uint32_t C,
                  const std::vector<const l0::Mem*>& tail) {
-  l0::Kernel k = m.kernel("q4_pf_sparse_attn");
+  l0::Kernel k = m.kernel("sparse_attention_prompt");
   k.group_size(wg);
   uint32_t i = 0;
   for (const l0::Mem* p : ptrs) k.arg_ptr(i++, p->ptr());   // Q, Kc, Vc, lists, O
@@ -99,7 +99,7 @@ l0::Kernel bound(l0::Module& m, uint32_t wg, const std::vector<const l0::Mem*>& 
 l0::Kernel bound_other(l0::Module& m, const std::vector<const l0::Mem*>& ptrs, uint32_t C,
                        const std::vector<const l0::Mem*>& tail) {
   try {
-    return bound(m, qk::kPfSparseWg, ptrs, C, tail);
+    return bound(m, kernels::sparse_attention::kPfSparseWg, ptrs, C, tail);
   } catch (const l0::Error&) {
     return bound(m, 16, ptrs, C, tail);
   }
@@ -133,7 +133,7 @@ bool is_i8s(const char* kind) { return std::strcmp(kind, "_KV8_I8S") == 0; }
 struct Case {
   uint32_t qh, kvh, pos, C, depth, cache_rows;
   std::vector<uint16_t> qb;    // bf16 q [C][qh][256]
-  std::vector<int8_t> q8;      // its int8 rows and fp32 scales [C][qh] (kv8.cl's writer under KV8_I8S: s = amax / 127)
+  std::vector<int8_t> q8;      // its int8 rows and fp32 scales [C][qh] (attention/cache_int8.cl's writer under KV8_I8S: s = amax / 127)
   std::vector<float> qs;
   std::vector<uint16_t> kb, vb;  // bf16 cache [cache_rows][kvh][256]
   std::vector<int8_t> k8, v8;  // its int8 rows (kv8::encode) and fp16 scales
@@ -178,17 +178,17 @@ struct Case {
       lists = *given;
       return;
     }
-    lists.assign(size_t(C) * qk::kListRow, 0);
+    lists.assign(size_t(C) * kernels::sparse_attention::kListRow, 0);
     std::mt19937 g(seed + 3);
     std::uniform_real_distribution<float> u(0.f, 4.f);
-    std::vector<float> s(depth / qk::kBlock + 1);
+    std::vector<float> s(depth / kernels::sparse_attention::kBlock + 1);
     for (float& x : s) x = u(g);
     for (uint32_t m = 0; m < C; ++m) {
       if (own)
         for (float& x : s) x = u(g);
       const qr::Selection sel = qr::qsa_select(s.data(), pos + m);
-      std::copy(sel.list.begin(), sel.list.end(), lists.begin() + size_t(m) * qk::kListRow);
-      lists[size_t(m) * qk::kListRow + qk::kCountWord] = sel.count();
+      std::copy(sel.list.begin(), sel.list.end(), lists.begin() + size_t(m) * kernels::sparse_attention::kListRow);
+      lists[size_t(m) * kernels::sparse_attention::kListRow + kernels::sparse_attention::kCountWord] = sel.count();
     }
   }
 };
@@ -213,8 +213,8 @@ struct Bufs {
 // O of row m, head h in fp64 over the row's list (bf16 cache)
 std::vector<double> row_fp64(const Case& c, uint32_t m, uint32_t h) {
   const uint32_t j = h / (c.qh / c.kvh);
-  const uint32_t* list = &c.lists[size_t(m) * qk::kListRow];
-  const uint32_t n = list[qk::kCountWord];
+  const uint32_t* list = &c.lists[size_t(m) * kernels::sparse_attention::kListRow];
+  const uint32_t n = list[kernels::sparse_attention::kCountWord];
   const uint16_t* q = &c.qb[(size_t(m) * c.qh + h) * HD];
   std::vector<double> s(n), o(HD, 0.0);
   double mx = -INFINITY, sum = 0.0;
@@ -245,9 +245,9 @@ double cosine(const std::vector<double>& a, const float* b) {
 }
 
 void correctness(Dev& dv, const Form& f, const std::string& against) {
-  const uint32_t wg = qk::kPfSparseWg;
+  const uint32_t wg = kernels::sparse_attention::kPfSparseWg;
   for (const char* kind : kKinds) {
-    const std::string v = "q4_pf_sparse_attn_" + f.tag + kind;
+    const std::string v = "sparse_attention_prompt_" + f.tag + kind;
     if (!exists(kernels::path(v))) continue;
     const bool kv8 = kind[0] != '\0', i8s = is_i8s(kind), paged = exists(kernels::path(kernels::kv_paged(v)));
     const bool other = !against.empty() && exists(against + "/" + v + ".bin");
@@ -317,17 +317,17 @@ struct Captured {
 };
 Captured load_lists(const std::string& file, uint32_t chunk_pos) {
   std::ifstream in(file, std::ios::binary);
-  std::vector<uint32_t> all(size_t(4096) * qk::kListRow);
+  std::vector<uint32_t> all(size_t(4096) * kernels::sparse_attention::kListRow);
   in.read(reinterpret_cast<char*>(all.data()), std::streamsize(all.size() * 4));
   if (!in) {
-    std::printf("FAIL %s: not 4096 rows of %u words\n", file.c_str(), qk::kListRow);
+    std::printf("FAIL %s: not 4096 rows of %u words\n", file.c_str(), kernels::sparse_attention::kListRow);
     std::exit(1);
   }
   Captured cap;
   const uint32_t first = chunk_pos >= 2051 ? 0 : 2051 - chunk_pos;
   cap.pos = chunk_pos + first;
   cap.C = 4096 - first;
-  cap.lists.assign(all.begin() + std::ptrdiff_t(first) * qk::kListRow, all.end());
+  cap.lists.assign(all.begin() + std::ptrdiff_t(first) * kernels::sparse_attention::kListRow, all.end());
   return cap;
 }
 // the launch's gathered bytes (every listed entry's K and V rows, each kv head) and the distinct cache bytes it touches
@@ -336,9 +336,9 @@ void report_bytes(const Case& c, bool kv8, double us) {
   double listed = 0;
   std::vector<uint8_t> seen(c.cache_rows, 0);
   for (uint32_t m = 0; m < c.C; ++m) {
-    const uint32_t* l = &c.lists[size_t(m) * qk::kListRow];
-    listed += l[qk::kCountWord];
-    for (uint32_t i = 0; i < l[qk::kCountWord]; ++i) seen[l[i]] = 1;
+    const uint32_t* l = &c.lists[size_t(m) * kernels::sparse_attention::kListRow];
+    listed += l[kernels::sparse_attention::kCountWord];
+    for (uint32_t i = 0; i < l[kernels::sparse_attention::kCountWord]; ++i) seen[l[i]] = 1;
   }
   double distinct = 0;
   for (uint8_t x : seen) distinct += x;
@@ -358,13 +358,13 @@ void report_props(l0::Kernel& k, uint32_t groups) {
 }
 
 void bench(Dev& dv, const Form& f, const std::string& against, const Captured* cap) {
-  const uint32_t wg = qk::kPfSparseWg, C = cap ? cap->C : 2048;
+  const uint32_t wg = kernels::sparse_attention::kPfSparseWg, C = cap ? cap->C : 2048;
   const std::array<uint32_t, 3> g{C, f.kvh, 1};
   for (const bool own : {false, true}) {
     if (cap && own) break;
     const Case c = cap ? Case(f.qh, f.kvh, cap->pos, C, 31, false, &cap->lists) : Case(f.qh, f.kvh, 2051, C, 31, own);
     for (const char* kind : kKinds) {
-      const std::string v = "q4_pf_sparse_attn_" + f.tag + kind;
+      const std::string v = "sparse_attention_prompt_" + f.tag + kind;
       if (!exists(kernels::path(v))) continue;
       const bool kv8 = kind[0] != '\0', other = !against.empty() && exists(against + "/" + v + ".bin");
       Bufs b(dv, c, kv8, is_i8s(kind));
@@ -426,7 +426,7 @@ int main(int argc, char** argv) {
   Captured cap;
   if (!lists_file.empty()) cap = load_lists(lists_file, chunk_pos);
   std::vector<Form> forms;
-  for (const qk::Q4Shapes* sh : {&qk::kFlashNext, &qk::kQwen4Moe}) {
+  for (const kernels::ShapeSet* sh : {&kernels::kFlashNext, &kernels::kQwen4Moe}) {
     forms.push_back({"Q" + std::to_string(sh->q_heads) + "KV" + std::to_string(sh->kv_heads), sh->q_heads, sh->kv_heads});
     forms.push_back({"Q" + std::to_string(sh->q_heads / 2) + "KV" + std::to_string(sh->kv_heads / 2), sh->q_heads / 2,
                      sh->kv_heads / 2});
@@ -434,7 +434,7 @@ int main(int argc, char** argv) {
   Dev dv;
   uint32_t ran = 0;
   for (const Form& f : forms) {
-    if (!exists(kernels::path("q4_pf_sparse_attn_" + f.tag))) {
+    if (!exists(kernels::path("sparse_attention_prompt_" + f.tag))) {
       std::printf("%s: not built, skipped\n", f.tag.c_str());
       continue;
     }
@@ -443,7 +443,7 @@ int main(int argc, char** argv) {
     else correctness(dv, f, against);
   }
   if (ran == 0) {
-    std::printf("SKIP: no q4_pf_sparse_attn binary built\n");
+    std::printf("SKIP: no sparse_attention_prompt binary built\n");
     return 77;
   }
   if (failures) {

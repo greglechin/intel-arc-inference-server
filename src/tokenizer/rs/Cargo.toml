@@ -11,6 +11,11 @@ crate-type = ["staticlib"]
 # = the reference's `tokenizers` Python package version. Default features keep `onig` - the regex engine the Python
 # wheels use - so the pre-tokenizer runs the same code path as the dumps.
 tokenizers = "=0.22.2"
+# A tekken.json is read by src/tekken.rs, on the pattern engine and the threads of `tokenizers`.
+ahash = "0.8"
+base64 = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 lto = "thin"

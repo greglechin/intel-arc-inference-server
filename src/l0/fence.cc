@@ -15,6 +15,7 @@ Fence::~Fence() {
 bool Fence::wait_for(uint64_t timeout_ns) {
   if (common::round_parts) common::round_parts->waiting();
   common::beside_wait();
+  if (common::round_parts) common::round_parts->beside_done();
   const ze_result_t r = wait_in_pieces(timeout_ns, [&](uint64_t t) { return zeFenceHostSynchronize(f_, t); });
   overdue_.waited("zeFenceHostSynchronize", timeout_ns, r);
   if (r == ZE_RESULT_NOT_READY) return false;
@@ -28,8 +29,8 @@ bool Fence::wait_for(uint64_t timeout_ns) {
 void Fence::wait() {
   if (common::round_parts) common::round_parts->waiting();
   common::beside_wait();
-  const ze_result_t r = wait_in_pieces(UINT64_MAX, [&](uint64_t t) { return zeFenceHostSynchronize(f_, t); });
-  check(r, "zeFenceHostSynchronize");
+  if (common::round_parts) common::round_parts->beside_done();
+  wait_to_end("zeFenceHostSynchronize", [&](uint64_t t) { return zeFenceHostSynchronize(f_, t); });
   ended();
   ZE_CHECK(zeFenceReset(f_));
   if (common::round_parts) common::round_parts->waited();

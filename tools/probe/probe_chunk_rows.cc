@@ -1,9 +1,9 @@
 // probe_chunk_rows - is the PRODUCTION prefill linear path cheaper per row at a 4096-row chunk than at two
 // 2048-row chunks? Qwen3.8's five int4 linear shapes, each through
-//   h8    pf_quant_had_K<K> once, then per 1024-column slab pf_requant_rot_L<l> + pf_gemm_i8
-//         (gate||up: pf_gemm_i8_SILU into the bf16 x row) - runtime/prefill/int8.cc's walk
-//   bf16  per slab pf_dequant_slab_K<K>_N<N>_L<l> + pf_gemm (gemm_l0 / gemm_l0_silu) -
-//         runtime/prefill/linear_l0.cc's walk
+//   h8    linear_prompt_int8_quant_K<K> once, then per 1024-column slab linear_prompt_int8_requant_L<l> + linear_prompt_int8
+//         (gate||up: linear_prompt_int8_SILU into the bf16 x row) - mqb/prefill/int8.cc's walk
+//   bf16  per slab linear_unpack_int4_1024_K<K>_N<N>_L<l> + linear_prompt_bf16 (gemm_l0 / gemm_l0_silu) -
+//         model/qwen38/linear_l0.cc's walk
 // at M = 4096 (one call) against M = 2048 twice (rows 0..2047, then 2048..4095), the
 // production kernels and launch shapes, replicated here only because linear_i8 / linear_l0
 // refuse M above PrefillScratch::kC.
@@ -32,23 +32,23 @@
 #include <string>
 #include <vector>
 
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gemm_l0.h"
-#include "runtime/prefill/int8_signs.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/int8_signs.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::GemmBatch;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::GemmBatch;
+using mqb::prefill::PtrArg;
 
-constexpr uint32_t kNs = kernels::kPfSlabWidth;
+constexpr uint32_t kNs = kernels::linear::kPfSlabWidth;
 constexpr uint32_t kBig = 4096, kSmall = 2048;
 
 struct Shape {
@@ -58,7 +58,7 @@ struct Shape {
   bool silu;
 };
 // Qwen3.8 (64 layers: 48 GDN + 16 full attention): the production slab rows of
-// src/kernels/prefill/CMakeLists.txt (PF_SLAB_ROWS) with their layouts.
+// src/kernels/linear/CMakeLists.txt (PF_SLAB_ROWS) with their layouts.
 const Shape kShapes[] = {
     {"gu", "gate||up (SiLU epilogue)", 5120, 34816, 0, 64, true},
     {"down", "down", 17408, 5120, 0, 64, false},
@@ -100,7 +100,7 @@ struct Result {
   double h8_lo, h8_hi, bf_lo, bf_hi;
 };
 
-Result run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefill::KernelCache& kc,
+Result run_shape(l0::Context& ctx, mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc,
                  const Shape& sh, int rounds, std::mt19937& rng) {
   const uint32_t K = sh.K, N = sh.N;
   // --- data ---------------------------------------------------------------
@@ -128,8 +128,8 @@ Result run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefi
     std::uniform_real_distribution<float> u(0.5f, 2.0f);
     for (uint32_t n = 0; n < N; ++n) { ws[n] = u(rng) / 127.0f; inv[n] = 1.0f / ws[n]; }
   }
-  const std::vector<float> sgn = runtime::prefill::int8_signs(K);
-  const std::vector<uint32_t> bits = runtime::prefill::int8_sign_bits(K);
+  const std::vector<float> sgn = mqb::prefill::int8_signs(K);
+  const std::vector<uint32_t> bits = mqb::prefill::int8_sign_bits(K);
 
   l0::Mem dw(ctx, l0::MemKind::Device, w.size() * 4);
   l0::Mem dsc(ctx, l0::MemKind::Device, std::max<size_t>(sc.size() * 2, 64));
@@ -154,10 +154,10 @@ Result run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefi
   uint64_t* stamp = ts.as<uint64_t>();
 
   const void* scales = sh.layout == 0 ? dsc.ptr() : nullptr;
-  l0::Kernel& quant = kc(kernels::pf_quant_had_variant(K), "pf_quant_had");
-  l0::Kernel& requant = kc(kernels::pf_requant_rot_variant(sh.layout), "pf_requant_rot");
-  l0::Kernel& gemm8 = kc(kernels::pf_gemm_i8_variant(sh.silu), "pf_gemm_i8");
-  l0::Kernel& dq = kc(kernels::pf_dequant_slab_variant(K, N, sh.layout), "pf_dequant_slab");
+  l0::Kernel& quant = kc(kernels::linear::pf_quant_had_variant(K), "linear_prompt_int8_quant");
+  l0::Kernel& requant = kc(kernels::linear::pf_requant_rot_variant(sh.layout), "linear_prompt_int8_requant");
+  l0::Kernel& gemm8 = kc(kernels::linear::pf_gemm_i8_variant(sh.silu), "linear_prompt_int8");
+  l0::Kernel& dq = kc(kernels::linear::pf_dequant_slab_variant(K, N, sh.layout), "linear_unpack_int4_1024");
 
   // the output's row r: element offset of row r (fp32 [M][N] or bf16 [M][N/2])
   auto out_row = [&](l0::Mem& o, uint32_t r) -> char* {
@@ -177,7 +177,7 @@ Result run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefi
                  PtrArg(w8.ptr()), arg_val(n0), arg_val(N), arg_val(K), arg_val(kNs)});
       void* c = sh.silu ? static_cast<void*>(reinterpret_cast<uint16_t*>(ob) + n0 / 2)
                         : static_cast<void*>(reinterpret_cast<float*>(ob) + n0);
-      cx.launch(gemm8, M / 256, kNs / kernels::kPfGemmI8WgN, 1,
+      cx.launch(gemm8, M / 256, kNs / kernels::linear::kPfGemmI8WgN, 1,
                 {PtrArg(xq.ptr()), PtrArg(xs.ptr()), PtrArg(w8.ptr()), PtrArg(dws.as<float>() + n0),
                  PtrArg(c), arg_val(M), arg_val(K), arg_val(kNs), arg_val(ldxq), arg_val(kNs),
                  arg_val(ldc)});
@@ -192,11 +192,11 @@ Result run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefi
                 {PtrArg(dw.ptr()), PtrArg(scales), PtrArg(slab.ptr()), arg_val(n0)});
       if (sh.silu) {
         const GemmBatch b{M, K, kNs, 1, K, kNs, 0, 0, 0, 0};
-        runtime::prefill::gemm_l0_silu(cx, kc, b, xa, slab.as<uint16_t>(),
+        mqb::prefill::gemm_l0_silu(cx, kc, b, xa, slab.as<uint16_t>(),
                                        reinterpret_cast<uint16_t*>(ob) + n0 / 2, N / 2);
       } else {
         const GemmBatch b{M, K, kNs, 1, K, kNs, N, 0, 0, 0};
-        runtime::prefill::gemm_l0(cx, kc, b, xa, slab.as<uint16_t>(),
+        mqb::prefill::gemm_l0(cx, kc, b, xa, slab.as<uint16_t>(),
                                   reinterpret_cast<float*>(ob) + n0, false);
       }
     }
@@ -276,8 +276,8 @@ int main(int argc, char** argv) {
     std::printf("# probe_chunk_rows (wide-chunk probe): production prefill linears, M = 4096 vs 2 x 2048\n");
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n\n", mask ? mask : "(unset)",
                 ctx.name().c_str(), rounds);
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kc(ctx);
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kc(ctx);
     std::mt19937 rng(5);
     std::printf("## checks\n\n| shape | check | result |\n|---|---|---|\n");
     std::vector<std::pair<const Shape*, Result>> rows;

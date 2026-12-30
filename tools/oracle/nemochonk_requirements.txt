@@ -1,0 +1,6 @@
+# The environment of nemochonk_fork_probe.py: Python 3.12 and the makers' code at its commit,
+# https://github.com/mistral/Mistral5-NemoChonk-Preview 16916ca8d880553d3fa46e40715654c1b6d2f2c3, its vllm/ folder linked into
+# site-packages (no build: its kernels are for CUDA) and its requirements/common.txt installed. nemochonk_ref.py itself needs
+# torch, numpy and safetensors alone.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch

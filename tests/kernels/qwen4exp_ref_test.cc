@@ -36,9 +36,9 @@
 #include "common/repack.h"
 #include "kernels/qwen4exp_fixture.h"
 #include "kernels/qwen4exp_ref.h"
-#include "loader/qwen4exp_ple_hash.h"
-#include "loader/qwen4exp_repack.h"
-#include "model/qwen4exp.h"
+#include "model/flash_next/ngram/hash.h"
+#include "model/qwen4/qwen4exp.h"
+#include "model/qwen4/tensors.h"
 
 namespace {
 
@@ -71,7 +71,7 @@ std::vector<float> one_plus(const std::vector<uint16_t>& w) {
 }
 
 // --- (a) ------------------------------------------------------------------------------------------------------------
-// The fixture's weights: down||inject [324][10240] and up [10240][320] (torch's [out][in]), in gemv_bf16 tiles
+// The fixture's weights: down||inject [324][10240] and up [10240][320] (torch's [out][in]), in linear_step_bf16 tiles
 // for this file's GEMVs ({K, N}: element (k, n) = W[n][k]).
 struct HcWeights {
   std::vector<uint16_t> down_tiles, up_tiles;   // {10240, 336} (rows 324.. zero), {320, 10240}
@@ -90,7 +90,7 @@ HcWeights hc_weights() {
   h.w = one_plus(qr::fixture_bf16(false, 1, qr::kHcN, 1, 0.125f, 0.5f));
   return h;
 }
-// A {K, N} tiled GEMV row, one ascending fp32 chain per column (gemv_bf16's KSPLIT 1 order).
+// A {K, N} tiled GEMV row, one ascending fp32 chain per column (linear_step_bf16's KSPLIT 1 order).
 std::vector<float> gemv(const std::vector<uint16_t>& tiles, uint32_t K, uint32_t N, const uint16_t* x) {
   std::vector<float> o(N);
   for (uint32_t n = 0; n < N; ++n) {
@@ -199,7 +199,7 @@ void test_fused_order() {
       }
       ref_H.push_back(H);
     }
-    // the fused order (runtime/qwen4exp/qwen4exp_capture.cc's walk): each combine_norm folds the PENDING y of the
+    // the fused order (model/qwen4/record.cc's walk): each combine_norm folds the PENDING y of the
     // block before, then norms; the PLE layer materialises (_Y_NN) first and its attn side folds nothing (_X)
     std::vector<uint16_t> G(qr::kHcN), xn(qr::kHcN), pend_y;
     float pend_inj[4] = {};
@@ -247,16 +247,16 @@ void test_ple() {
   const std::array<uint64_t, 3> mult = {fx::kPleMult[0], fx::kPleMult[1], fx::kPleMult[2]};
   const std::vector<uint64_t> sizes(std::begin(fx::kPleSizes), std::end(fx::kPleSizes)),
       offs(std::begin(fx::kPleOffsets), std::end(fx::kPleOffsets));
-  CHECK(sizes == loader::q4_ple_primes(20000000, 16, 0));
-  CHECK(offs == loader::q4_ple_offsets(sizes));
-  CHECK(mult == loader::q4_ple_multipliers(248320, 3, 0, 1234));
+  CHECK(sizes == model::qwen4::q4_ple_primes(20000000, 16, 0));
+  CHECK(offs == model::qwen4::q4_ple_offsets(sizes));
+  CHECK(mult == model::qwen4::q4_ple_multipliers(248320, 3, 0, 1234));
   const std::vector<uint64_t> want = qr::hex64(fx::kPleIds);
   CHECK_EQ(want.size(), size_t(fx::kPleSeqN) * 16);
   for (uint32_t p = 0; p < fx::kPleSeqN; ++p) {
-    const loader::Q4PleHistory h = qr::ple_history(p, [](uint32_t q) { return fx::kPleSeq[q]; });
-    const loader::Q4PleHistory l = loader::q4_ple_history(fx::kPleSeq, p, qr::kPleEos);
+    const model::qwen4::Q4PleHistory h = qr::ple_history(p, [](uint32_t q) { return fx::kPleSeq[q]; });
+    const model::qwen4::Q4PleHistory l = model::qwen4::q4_ple_history(fx::kPleSeq, p, qr::kPleEos);
     CHECK(h.t0 == l.t0 && h.t1 == l.t1 && h.t2 == l.t2);
-    const std::array<uint64_t, 16> ids = loader::q4_ple_ids(h.t0, h.t1, h.t2, mult, sizes, offs);
+    const std::array<uint64_t, 16> ids = model::qwen4::q4_ple_ids(h.t0, h.t1, h.t2, mult, sizes, offs);
     for (uint32_t k = 0; k < 16; ++k) CHECK_EQ(ids[k], want[size_t(p) * 16 + k]);
   }
   // the block, position by position through the 16-row ring
@@ -310,7 +310,7 @@ void test_indexer() {
                            wk = one_plus(qr::fixture_bf16(false, 31, 128, 4, 0.125f, 0.5f));
   const std::vector<uint16_t> cos = qr::hex16(fx::kIdxCos), sin = qr::hex16(fx::kIdxSin), qw = qr::hex16(fx::kIdxQ);
   const model::Qwen4ExpDesc& d = model::qwen4exp();
-  const std::vector<float> table = loader::q4_rope_table(d, 9216);
+  const std::vector<float> table = model::qwen4::q4_rope_table(d, 9216);
   uint32_t rope_diff = 0;
   for (uint32_t i = 0; i < fx::kIdxPosN; ++i) {
     std::vector<float> row(640, 0.0f);
@@ -334,12 +334,12 @@ void test_indexer() {
   }
   CHECK(rope_diff == 0);
   // the 8-slot tail ring - rows in launches of 1 and of 4; a completing row forms its block's key
-  // from this launch's rows directly and the older rows from the ring (q4_qsa_prep's rule) - every key equals the
+  // from this launch's rows directly and the older rows from the ring (sparse_attention_select_prep's rule) - every key equals the
   // one formed from all raw keys.
   const uint32_t P = 41;
   std::vector<std::vector<uint16_t>> raw(P);
   for (uint32_t p = 0; p < P; ++p) raw[p] = qr::fixture_bf16(false, 34, 128, 4, 0.125f, 2.0f, p * 128);
-  const std::vector<float> table0 = loader::q4_rope_table(d, 256);
+  const std::vector<float> table0 = model::qwen4::q4_rope_table(d, 256);
   std::vector<std::vector<uint16_t>> want((P + 1) / 4, std::vector<uint16_t>(128));
   for (uint32_t b = 0; b < want.size(); ++b) {
     const uint16_t* r4[4] = {raw[4 * b].data(), raw[4 * b + 1].data(), raw[4 * b + 2].data(), raw[4 * b + 3].data()};
@@ -440,7 +440,7 @@ void test_select() {
 
 // --- (e)-(g) --------------------------------------------------------------------------------------------------------
 // The int3 routed experts' tiles and rotation: repack_int3_layout1_cols over a GPTQ 3-bit stream (codes crossing words)
-// gives, through int3_layout1_word (q4_exp3.h's synthesis), layout 1's int4 tile of the same codes + 4 - every word,
+// gives, through int3_layout1_word (experts/int3.h's synthesis), layout 1's int4 tile of the same codes + 4 - every word,
 // the scales in place; hadamard128 of a unit vector is 1 / sqrt(128) everywhere, and the rotation twice is the identity
 // to the two bf16 roundings.
 void test_int3_tiles_rotation() {

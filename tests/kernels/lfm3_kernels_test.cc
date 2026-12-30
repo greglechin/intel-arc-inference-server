@@ -1,9 +1,9 @@
 // lfm3_kernels_test - LFM3's prompt-pass kernels (d1-Omni-2B's text model) on the card against their host twins
 // (tests/kernels/lfm3_ref.h):
-//   1. the norm and the sandwich at hidden 2048, eps 1e-5: pf_res_fold (SP0, _Z) + kol_norm_finish + kol_post_add,
+//   1. the norm and the sandwich at hidden 2048, eps 1e-5: residual_prompt_fold (SP0, _Z) + residual_step_window_norm + residual_step_window_post_add,
 //      residual, x, a and every chunk sum bit-exact;
-//   2. the short convolution (lfm3_short_conv) over 300 rows: bit-exact;
-//   3. the attention prep (kol_attn_prep LFM3) over 37 rows, both RoPE tables (full: zero-tail partial at theta 1e6;
+//   2. the short convolution (residual_short_conv) over 300 rows: bit-exact;
+//   3. the attention prep (residual_step_window_prep LFM3) over 37 rows, both RoPE tables (full: zero-tail partial at theta 1e6;
 //      sliding: whole head at 1e4) at positions to 4130: q (bf16), k, v bit-exact; the gate within one bf16 ulp
 //      (OpenCL's `exp` is not the host's), the count printed;
 //   4. the flash attention over the pass's own rows against fp64 (cosine >= 0.99999 a row and head): the full layer's
@@ -11,24 +11,24 @@
 //      forms (P hi + lo, one bf16 P; their cosine against the 8-row form printed), and the window of 256 over 1000
 //      rows (the 8-row and the query-in-the-lane forms); the mask by its effect: a question's rows bitwise unchanged
 //      when another question's K / V change, a state row changed; replay bitwise;
-//   5. the slot head: pf_gemm_T1 of 5 rows against a [vocab][2048] table (the tied embedding's layout), every logit
+//   5. the slot head: linear_prompt_bf16_T1 of 5 rows against a [vocab][2048] table (the tied embedding's layout), every logit
 //      within cosine 0.99999 of fp64 per row;
 //   6. the fused norms, at 1 and 4 sub-groups a 1024-block: W8A8's ending in the rotation and quantisation,
-//      pf_res_norm_quant (layer 0's norm) against pf_res_fold + kol_norm_finish + pf_quant_had and
-//      pf_sandwich_norm_quant against pf_res_fold _Z + kol_post_add + kol_norm_finish + pf_quant_had (residual, int8
-//      rows and row scales bit-exact); pf_sandwich_norm against pf_res_fold _Z + kol_post_add + kol_norm_finish
+//      residual_prompt_fold_norm_quant (layer 0's norm) against residual_prompt_fold + residual_step_window_norm + linear_prompt_int8_quant and
+//      residual_prompt_sandwich_norm_quant against residual_prompt_fold _Z + residual_step_window_post_add + residual_step_window_norm + linear_prompt_int8_quant (residual, int8
+//      rows and row scales bit-exact); residual_prompt_sandwich_norm against residual_prompt_fold _Z + residual_step_window_post_add + residual_step_window_norm
 //      (residual and x bit-exact).
-//   7. W8A8's conv ending in out_proj's quantiser: lfm3_short_conv_quant (1 and 4 sub-groups a 1024-block) against
-//      lfm3_short_conv + pf_quant_had over 300 rows, int8 rows and row scales bit-exact.
+//   7. W8A8's conv ending in out_proj's quantiser: residual_short_conv_quant (1 and 4 sub-groups a 1024-block) against
+//      residual_short_conv + linear_prompt_int8_quant over 300 rows, int8 rows and row scales bit-exact.
 // d1-Omni-2B's audio encoder and downsampler (tests/kernels/lfm3_ref.h's audio twins; the SiLU through the table the
-// card writes, pf_silu_table, itself held to the host's SiLU within one bf16 ulp):
-//   8. the 3x3 stride-2 convolutions (lfm3_audio_conv): conv_in over 128 mel bins (SiLU) and the depthwise ones over
+// card writes, linear_prompt_silu_table, itself held to the host's SiLU within one bf16 ulp):
+//   8. the 3x3 stride-2 convolutions (media_audio_conv): conv_in over 128 mel bins (SiLU) and the depthwise ones over
 //      64 and 32 bins, at 1, 7, 8, 999 and 2,100 input rows, bit-exact; at 2,100 rows two chunks (the second from its
 //      halo row) give the whole run's bytes;
-//   9. vis_epi's bias + SiLU form over 37 rows x 256 columns, and the short convolution at 768 channels and 3 taps
+//   9. media_epilogue's bias + SiLU form over 37 rows x 256 columns, and the short convolution at 768 channels and 3 taps
 //      over 300 rows: bit-exact;
-//  10. the attention prep at head 96 (kol_attn_prep LFM2) over 1, 125 and 7,500 rows: q, k, v bit-exact;
-//  11. the window of 32 at head 96 (kol_pf_flash_attn LFM2) over 1, 31, 32, 33, 125 and 7,500 rows against fp64
+//  10. the attention prep at head 96 (residual_step_window_prep LFM2) over 1, 125 and 7,500 rows: q, k, v bit-exact;
+//  11. the window of 32 at head 96 (attention_prompt_window LFM2) over 1, 31, 32, 33, 125 and 7,500 rows against fp64
 //      (cosine >= 0.99999 a row and head; the walk's dot order and the card's `exp` have no host copy); bitwise: a
 //      clip's first rows whatever its length, replay, and the window by its effect (a changed key moves the 32 rows
 //      that see it and no other).
@@ -37,8 +37,8 @@
 // --bench-flash: the `set` forms at 1k / 4k / 16k rows (1 and 16 questions) and the sliding forms, interleaved after a
 // warm-up.
 // --bench-prep: the attention prep (bf16 store in) at 200 / 1k / 4k / 16k rows against its byte floor at 600 GB/s.
-// --bench-linears: the bf16 layer linears over their whole N (the pass's gemm_l0 / gemm_l0_silu) as pf_gemm_small
-// against pf_gemm at 64 to 1024 rows, interleaved after a warm-up.
+// --bench-linears: the bf16 layer linears over their whole N (the pass's gemm_l0 / gemm_l0_silu) as linear_prompt_bf16_short
+// against linear_prompt_bf16 at 64 to 1024 rows, interleaved after a warm-up.
 // --bench-audio: 8-11's kernels at a downsampler chunk of 2,048 frames and at 125 / 750 / 7,500 rows (10 / 60 / 600 s
 // of audio), the median of five rounds of twenty launches after a warm-up.
 #include <algorithm>
@@ -52,36 +52,39 @@
 #include <vector>
 
 #include "check.h"
-#include "kernels/lfm3_kernels.h"
+#include "kernels/attention/kernels.h"
+#include "kernels/linear/kernels.h"
+#include "kernels/media/kernels.h"
+#include "kernels/residual/kernels.h"
+#include "kernels/shapes.h"
 #include "kernels/lfm3_ref.h"
 #include "kernels/prep_ref.h"
-#include "kernels/vision/vision_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/memory.h"
-#include "model/lfm3.h"
-#include "runtime/control.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gemm.h"
-#include "runtime/prefill/gemm_l0.h"
-#include "runtime/prefill/int8_signs.h"
-#include "runtime/prefill/kernels.h"
+#include "model/d1/lfm3.h"
+#include "mqb/blocks/control.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/gemm.h"
+#include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/int8_signs.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-namespace kl = kernels::lfm3;
 namespace lr = lfm3_ref;
 using lr::f32;
 using lr::rf;
 using lr::rne;
-using runtime::prefill::arg_val;
-using runtime::prefill::KernelArg;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::KernelArg;
+using mqb::prefill::PtrArg;
 
-constexpr uint32_t H = kl::kHidden, HD = kl::kHd, QH = kl::kQHeads, KVH = kl::kKvHeads, QN = QH * HD, KVN = KVH * HD,
-                   G = kl::kG, M = kl::kRows;
-static_assert(H == lr::kHidden && QH == lr::kQHeads && KVH == lr::kKvHeads && kl::kQkvN == lr::kQkvN &&
-                  kl::kQkvLd == lr::kQkvLd && G == lr::kG,
+constexpr uint32_t H = kernels::window_text::kHidden, HD = kernels::window_text::kHd, QH =
+    kernels::window_text::kQHeads, KVH = kernels::window_text::kKvHeads, QN = QH * HD, KVN = KVH * HD,
+                   G = kernels::window_text::kG, M = kernels::window_text::kRows;
+static_assert(H == lr::kHidden && QH == lr::kQHeads && KVH == lr::kKvHeads && kernels::window_text::kQkvN == lr::kQkvN &&
+                  kernels::window_text::kQkvLd == lr::kQkvLd && G == lr::kG,
               "kernels::lfm3 and lfm3_ref disagree");
 
 struct Rng {
@@ -107,7 +110,7 @@ std::vector<float> rf32(size_t n, float lo, float hi, uint64_t seed) {
   for (float& e : v) e = r.uni(lo, hi);
   return v;
 }
-// the W8A8 GEMM's bf16 store of fp32 sums (pf_gemm_i8_B16): rne of each
+// the W8A8 GEMM's bf16 store of fp32 sums (linear_prompt_int8_B16): rne of each
 std::vector<uint16_t> to_bf16(const std::vector<float>& v) {
   std::vector<uint16_t> o(v.size());
   for (size_t i = 0; i < v.size(); ++i) o[i] = rne(v[i]);
@@ -117,7 +120,8 @@ std::vector<uint16_t> to_bf16(const std::vector<float>& v) {
 std::vector<float> tap_major(const std::vector<float>& t) {
   std::vector<float> o(t.size());
   for (uint32_t c = 0; c < H; ++c)
-    for (uint32_t k = 0; k < kl::kTaps; ++k) o[size_t(k) * H + c] = t[size_t(c) * kl::kTaps + k];
+    for (uint32_t k = 0; k < kernels::window_text::kTaps; ++k) o[size_t(k) * H + c] =
+        t[size_t(c) * kernels::window_text::kTaps + k];
   return o;
 }
 double cosine16(const std::vector<double>& a, const uint16_t* b) {
@@ -134,8 +138,8 @@ double cosine16(const std::vector<double>& a, const uint16_t* b) {
 struct Dev {
   l0::Context ctx{0};
   l0::CmdList imm = l0::CmdList::immediate(ctx);
-  runtime::prefill::Context cx{ctx};
-  runtime::prefill::KernelCache kc{ctx};
+  mqb::prefill::Context cx{ctx};
+  mqb::prefill::KernelCache kc{ctx};
   template <class T>
   l0::Mem up(const std::vector<T>& v) {
     l0::Mem m(ctx, l0::MemKind::Device, std::max<size_t>(v.size() * sizeof(T), 4));
@@ -173,9 +177,9 @@ void norms(Dev& dv) {
   }
   l0::Mem dr = dv.up(resid), dp = dv.up(part), dw = dv.up(w), dw2 = dv.up(w2), ss = dv.zeros(size_t(G) * M * 4),
           xn = dv.zeros(size_t(C) * H * 2), a = dv.zeros(size_t(C) * H * 2), sa = dv.zeros(size_t(G) * M * 4);
-  dv.go(kl::fold_variant(false), "pf_res_fold", G, C, 1,
+  dv.go(kernels::residual::window_fold_variant(false), "residual_prompt_fold", G, C, 1,
         {PtrArg(dp.ptr()), PtrArg(dr.ptr()), PtrArg(ss.ptr()), arg_val(M)});
-  dv.go(kl::norm_variant(), "kol_norm_finish", kl::kNormW, C, 1,
+  dv.go(kernels::residual::window_norm_variant(), "residual_step_window_norm", kernels::window_text::kNormW, C, 1,
         {PtrArg(ss.ptr()), PtrArg(dr.ptr()), PtrArg(dw.ptr()), PtrArg(xn.ptr())});
   std::vector<uint16_t> r_ref = resid, x_ref(size_t(C) * H);
   std::vector<float> s_ref(size_t(G) * M, 0.0f), s_c(size_t(G) * C);
@@ -184,10 +188,10 @@ void norms(Dev& dv) {
     for (uint32_t m = 0; m < C; ++m) s_ref[size_t(g) * M + m] = s_c[size_t(g) * C + m];
   lr::norm_finish(s_ref.data(), r_ref.data(), w.data(), x_ref.data(), C, M);
   CHECK(dv.rd<uint16_t>(xn, size_t(C) * H) == x_ref);
-  // the sandwich: the mixer's slice -> a, Σa²; kol_post_add -> resid, Σ resid²
-  dv.go(kl::fold_variant(true), "pf_res_fold", G, C, 1,
+  // the sandwich: the mixer's slice -> a, Σa²; residual_step_window_post_add -> resid, Σ resid²
+  dv.go(kernels::residual::window_fold_variant(true), "residual_prompt_fold", G, C, 1,
         {PtrArg(dp.ptr()), PtrArg(a.ptr()), PtrArg(sa.ptr()), arg_val(M)});
-  dv.go(kl::post_add_variant(), "kol_post_add", G, C, 1,
+  dv.go(kernels::residual::window_post_add_variant(), "residual_step_window_post_add", G, C, 1,
         {PtrArg(sa.ptr()), PtrArg(a.ptr()), PtrArg(dw2.ptr()), PtrArg(dr.ptr()), PtrArg(ss.ptr())});
   std::vector<uint16_t> a_ref(size_t(C) * H);
   for (size_t i = 0; i < a_ref.size(); ++i) a_ref[i] = rne(part[i]);
@@ -211,7 +215,7 @@ void norms(Dev& dv) {
 void conv(Dev& dv) {
   const uint32_t C = 300;
   const std::vector<float> part = rf32(size_t(C) * 3 * H, -2.f, 2.f, 20);
-  std::vector<float> taps = rf32(size_t(H) * kl::kTaps, -0.6f, 0.6f, 21);
+  std::vector<float> taps = rf32(size_t(H) * kernels::window_text::kTaps, -0.6f, 0.6f, 21);
   for (float& t : taps) t = rf(t);
   l0::Mem dp = dv.up(part), dt = dv.up(tap_major(taps)), y = dv.zeros(size_t(C) * H * 2);
   std::vector<uint16_t> want(size_t(C) * H);
@@ -219,7 +223,7 @@ void conv(Dev& dv) {
   l0::Mem dpb = dv.up(to_bf16(part));
   for (bool b16 : {false, true}) {   // over the fp32 sums, and over the W8A8 GEMM's bf16 store of them
     dv.imm.fill(y.ptr(), 0u, y.size());
-    dv.go(kl::conv_variant(b16), "lfm3_short_conv", H / kl::kConvWg, C, 1,
+    dv.go(kernels::residual::short_conv_variant(b16), "residual_short_conv", H / kernels::window_text::kConvWg, C, 1,
           {PtrArg((b16 ? dpb : dp).ptr()), PtrArg(dt.ptr()), PtrArg(y.ptr()), arg_val(C)});
     CHECK(dv.rd<uint16_t>(y, size_t(C) * H) == want);
   }
@@ -231,7 +235,7 @@ void conv(Dev& dv) {
 void attn_prep(Dev& dv) {
   const uint32_t C = 37;
   const model::Lfm3Desc d;
-  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
   std::vector<float> qkn(2 * HD);
   for (uint32_t i = 0; i < 2 * HD; ++i) qkn[i] = rf(0.8f + float(i % 13) * 0.03f);
   l0::Mem dq = dv.up(qkn);
@@ -241,12 +245,12 @@ void attn_prep(Dev& dv) {
       const std::vector<float> rope = model::lfm3_rope_table(d, sliding, pos + C);
       l0::Mem drope = dv.up(rope);
       std::memset(ctrl.ptr(), 0, ctrl.size());
-      ctrl.as<runtime::Control>()->pos = pos;
-      ctrl.as<runtime::Control>()->n_active = C;
-      const std::vector<float> part = rf32(size_t(C) * kl::kQkvLd, -1.f, 1.f, 30 + pos + sliding);
+      ctrl.as<mqb::blocks::Control>()->pos = pos;
+      ctrl.as<mqb::blocks::Control>()->n_active = C;
+      const std::vector<float> part = rf32(size_t(C) * kernels::window_text::kQkvLd, -1.f, 1.f, 30 + pos + sliding);
       l0::Mem dp = dv.up(part), aq = dv.zeros(size_t(C) * QN * 2), kc = dv.zeros(size_t(pos + C) * KVN * 2),
               vc = dv.zeros(size_t(pos + C) * KVN * 2), gt = dv.zeros(size_t(C) * QH * 4);
-      dv.go(kl::attn_prep_variant(false), "kol_attn_prep", 1, C, 1,
+      dv.go(kernels::residual::window_prep_variant(false), "residual_step_window_prep", 1, C, 1,
             {PtrArg(ctrl.ptr()), PtrArg(dp.ptr()), PtrArg(dq.ptr()), PtrArg(drope.ptr()), PtrArg(aq.ptr()),
              PtrArg(kc.ptr()), PtrArg(vc.ptr()), PtrArg(gt.ptr())});
       const std::vector<uint16_t> q = dv.rd<uint16_t>(aq, size_t(C) * QN);
@@ -256,7 +260,7 @@ void attn_prep(Dev& dv) {
       {   // over the W8A8 GEMM's bf16 store of the sums: every output the fp32 form's bytes
         l0::Mem dpb = dv.up(to_bf16(part)), aq2 = dv.zeros(aq.size()), kc2 = dv.zeros(kc.size()),
                 vc2 = dv.zeros(vc.size()), gt2 = dv.zeros(gt.size());
-        dv.go(kl::attn_prep_variant(true), "kol_attn_prep", 1, C, 1,
+        dv.go(kernels::residual::window_prep_variant(true), "residual_step_window_prep", 1, C, 1,
               {PtrArg(ctrl.ptr()), PtrArg(dpb.ptr()), PtrArg(dq.ptr()), PtrArg(drope.ptr()), PtrArg(aq2.ptr()),
                PtrArg(kc2.ptr()), PtrArg(vc2.ptr()), PtrArg(gt2.ptr())});
         CHECK(dv.rd<uint16_t>(aq2, size_t(C) * QN) == q);
@@ -308,15 +312,18 @@ struct Form {
 };
 std::vector<Form> forms(bool sliding) {
   if (sliding)
-    return {{kl::flash_variant(true), kl::kRpw, "window 256, 8-row"},
-            {kl::flash_window_variant(), kl::kSetRpw, "window 256, query in the lane"}};
-  return {{kl::flash_variant(false), kl::kRpw, "set, 8-row"},
-          {kl::flash_set_variant(false), kl::kSetRpw, "set, query in the lane"},
-          {kl::flash_set_variant(true), kl::kSetRpw, "set, query in the lane, one bf16 P"}};
+    return {{kernels::attention::window_flash_variant(true), kernels::window_text::kRpw, "window 256, 8-row"},
+            {kernels::attention::window_flash_rows_variant(), kernels::window_text::kSetRpw,
+                "window 256, query in the lane"}};
+  return {{kernels::attention::window_flash_variant(false), kernels::window_text::kRpw, "set, 8-row"},
+          {kernels::attention::window_flash_set_variant(false), kernels::window_text::kSetRpw, "set, query in the lane"},
+          {kernels::attention::window_flash_set_variant(true), kernels::window_text::kSetRpw,
+              "set, query in the lane, one bf16 P"}};
 }
 void run_flash(Dev& dv, const Form& f, uint32_t C, uint32_t S, l0::Mem& q, l0::Mem& k, l0::Mem& v, l0::Mem& o,
                l0::Mem& span, l0::Mem& gate) {
-  dv.cx.launch(dv.kc(f.variant, "kol_pf_flash_attn"), (C + f.rpw - 1) / f.rpw, KVH, QH / KVH / kl::kHpw,
+  dv.cx.launch(dv.kc(f.variant, "attention_prompt_window"), (C + f.rpw - 1) / f.rpw, KVH,
+      QH / KVH / kernels::window_text::kHpw,
                {PtrArg(q.ptr()), PtrArg(k.ptr()), PtrArg(v.ptr()), PtrArg(o.ptr()), arg_val(0u), arg_val(C),
                 arg_val(S), PtrArg(span.ptr()), PtrArg(gate.ptr())});
 }
@@ -353,7 +360,8 @@ void flash(Dev& dv) {
       for (uint32_t t = 0; t < C; t += (t < 16 || t + 16 > C) ? 1 : 7)
         for (uint32_t h = 0; h < QH; h += 5) {
           const std::vector<double> want = lr::attention(q.data(), kf.data(), vf.data(), C, t, h, c.sliding,
-                                                         kl::kWindow, c.lay.S, c.lay.span.data(), gate[t * QH + h]);
+                                                         kernels::window_text::kWindow, c.lay.S, c.lay.span.data(),
+                                                             gate[t * QH + h]);
           cw = std::min(cw, cosine16(want, o.data() + (size_t(t) * QH + h) * HD));
         }
       worst = std::min(worst, cw);
@@ -408,8 +416,8 @@ void head(Dev& dv) {
   const uint32_t V = 4096, R = 5;   // a [V][2048] table as the tied embedding lies; 5 slot rows
   const std::vector<uint16_t> e = rbf16(size_t(V) * H, -0.05f, 0.05f, 60), x = rbf16(size_t(256) * H, -2.f, 2.f, 61);
   l0::Mem de = dv.up(e), dx = dv.up(x), lg = dv.zeros(size_t(256) * V * 4);
-  const runtime::prefill::GemmBatch gb{R, H, V, 1, H, H, V, 0, 0, 0};
-  runtime::prefill::gemm_l0(dv.cx, dv.kc, gb, dx.as<uint16_t>(), de.as<uint16_t>(), lg.as<float>(), true);
+  const mqb::prefill::GemmBatch gb{R, H, V, 1, H, H, V, 0, 0, 0};
+  mqb::prefill::gemm_l0(dv.cx, dv.kc, gb, dx.as<uint16_t>(), de.as<uint16_t>(), lg.as<float>(), true);
   dv.cx.wait();
   const std::vector<float> got = dv.rd<float>(lg, size_t(R) * V);
   double worst = 1.0;
@@ -426,7 +434,7 @@ void head(Dev& dv) {
     worst = std::min(worst, ab / std::sqrt(aa * bb));
   }
   CHECK(worst >= 0.99999);
-  std::printf("5. slot head: pf_gemm_T1 of %u rows against a [%u][2048] table, worst row cosine %.8f vs fp64\n", R, V,
+  std::printf("5. slot head: linear_prompt_bf16_T1 of %u rows against a [%u][2048] table, worst row cosine %.8f vs fp64\n", R, V,
               worst);
 }
 
@@ -448,7 +456,7 @@ struct NormQuant {
         dpb(dv.zeros(size_t(rows) * H * 2)),
         dwp(dv.zeros(H * 4)),
         dwn(dv.zeros(H * 4)),
-        sgn(dv.up(runtime::prefill::int8_signs(H))),
+        sgn(dv.up(mqb::prefill::int8_signs(H))),
         resid(dv.up(resid0)),
         ss(dv.zeros(size_t(G) * M * 4)),
         sa(dv.zeros(size_t(G) * M * 4)),
@@ -478,30 +486,31 @@ struct NormQuant {
     };
     if (had_sg != 0) {
       if (form == 0)
-        go(kl::norm_quant_variant(false, had_sg), "pf_res_norm_quant", 1,
+        go(kernels::residual::window_norm_quant_variant(false, had_sg), "residual_prompt_fold_norm_quant", 1,
            {PtrArg(dp.ptr()), PtrArg(resid.ptr()), PtrArg(dwn.ptr()), PtrArg(sgn.ptr()), PtrArg(xq.ptr()),
             PtrArg(xs.ptr()), arg_val(M)});
       else if (form == 1)
-        go(kl::norm_quant_variant(true, had_sg), "pf_sandwich_norm_quant", 1,
+        go(kernels::residual::window_norm_quant_variant(true, had_sg), "residual_prompt_sandwich_norm_quant", 1,
            {PtrArg(dpb.ptr()), PtrArg(resid.ptr()), PtrArg(dwp.ptr()), PtrArg(dwn.ptr()), PtrArg(sgn.ptr()),
             PtrArg(xq.ptr()), PtrArg(xs.ptr())});
       else
-        go(kl::sandwich_variant(had_sg, form == 3), "pf_sandwich_norm", 1,
+        go(kernels::residual::sandwich_norm_variant(had_sg, form == 3), "residual_prompt_sandwich_norm", 1,
            {PtrArg((form == 3 ? dpb : dp).ptr()), PtrArg(resid.ptr()), PtrArg(dwp.ptr()), PtrArg(dwn.ptr()), PtrArg(x.ptr())});
       return;
     }
     if (form != 0) {
-      go(kl::fold_variant(true), "pf_res_fold", G, {PtrArg(dp.ptr()), PtrArg(a.ptr()), PtrArg(sa.ptr()), arg_val(M)});
-      go(kl::post_add_variant(), "kol_post_add", G,
+      go(kernels::residual::window_fold_variant(true), "residual_prompt_fold", G, {PtrArg(dp.ptr()), PtrArg(a.ptr()),
+          PtrArg(sa.ptr()), arg_val(M)});
+      go(kernels::residual::window_post_add_variant(), "residual_step_window_post_add", G,
          {PtrArg(sa.ptr()), PtrArg(a.ptr()), PtrArg(dwp.ptr()), PtrArg(resid.ptr()), PtrArg(ss.ptr())});
     } else {
-      go(kl::fold_variant(false), "pf_res_fold", G,
+      go(kernels::residual::window_fold_variant(false), "residual_prompt_fold", G,
          {PtrArg(dp.ptr()), PtrArg(resid.ptr()), PtrArg(ss.ptr()), arg_val(M)});
     }
-    go(kl::norm_variant(), "kol_norm_finish", kl::kNormW,
+    go(kernels::residual::window_norm_variant(), "residual_step_window_norm", kernels::window_text::kNormW,
        {PtrArg(ss.ptr()), PtrArg(resid.ptr()), PtrArg(dwn.ptr()), PtrArg(x.ptr())});
     if (form < 2)
-      dv.cx.launch(dv.kc(kl::quant_variant(H), "pf_quant_had"), C, 1, 1,
+      dv.cx.launch(dv.kc(kernels::linear::quant_fma_variant(H), "linear_prompt_int8_quant"), C, 1, 1,
                    {PtrArg(x.ptr()), PtrArg(sgn.ptr()), PtrArg(xq.ptr()), PtrArg(xs.ptr()), arg_val(H)});
   }
 };
@@ -544,7 +553,7 @@ void norm_quant(Dev& dv) {
 }
 
 // ---- 7. W8A8's conv ending in out_proj's quantiser ----------------------------------------------------------
-// The short convolution into out_proj's operand: over C rows of in_proj's bf16 store, the conv + pf_quant_had
+// The short convolution into out_proj's operand: over C rows of in_proj's bf16 store, the conv + linear_prompt_int8_quant
 // (had_sg 0) or the fused launch at had_sg sub-groups a 1024-block, into xq / xs.
 struct ConvQuant {
   uint32_t C;
@@ -552,24 +561,25 @@ struct ConvQuant {
   ConvQuant(Dev& dv, uint32_t rows)
       : C(rows),
         part(dv.up(rbf16(size_t(rows) * 3 * H, -2.f, 2.f, 80))),
-        taps(dv.zeros(size_t(H) * kl::kTaps * 4)),
-        sgn(dv.up(runtime::prefill::int8_signs(H))),
+        taps(dv.zeros(size_t(H) * kernels::window_text::kTaps * 4)),
+        sgn(dv.up(mqb::prefill::int8_signs(H))),
         y(dv.zeros(size_t(rows) * H * 2)),
         xq(dv.zeros(size_t(rows) * H)),
         xs(dv.zeros(size_t(rows) * 4)) {
-    std::vector<float> t = rf32(size_t(H) * kl::kTaps, -0.6f, 0.6f, 81);
+    std::vector<float> t = rf32(size_t(H) * kernels::window_text::kTaps, -0.6f, 0.6f, 81);
     for (float& e : t) e = rf(e);
     dv.imm.copy(taps.ptr(), t.data(), t.size() * 4);
   }
   void walk(Dev& dv, unsigned had_sg) {
     if (had_sg != 0) {
-      dv.cx.launch(dv.kc(kl::conv_quant_variant(had_sg), "lfm3_short_conv_quant"), 1, C, 1,
+      dv.cx.launch(dv.kc(kernels::residual::short_conv_quant_variant(had_sg), "residual_short_conv_quant"), 1, C, 1,
                    {PtrArg(part.ptr()), PtrArg(taps.ptr()), PtrArg(sgn.ptr()), PtrArg(xq.ptr()), PtrArg(xs.ptr())});
       return;
     }
-    dv.cx.launch(dv.kc(kl::conv_variant(true), "lfm3_short_conv"), H / kl::kConvWg, C, 1,
+    dv.cx.launch(dv.kc(kernels::residual::short_conv_variant(true), "residual_short_conv"),
+        H / kernels::window_text::kConvWg, C, 1,
                  {PtrArg(part.ptr()), PtrArg(taps.ptr()), PtrArg(y.ptr()), arg_val(C)});
-    dv.cx.launch(dv.kc(kl::quant_variant(H), "pf_quant_had"), C, 1, 1,
+    dv.cx.launch(dv.kc(kernels::linear::quant_fma_variant(H), "linear_prompt_int8_quant"), C, 1, 1,
                  {PtrArg(y.ptr()), PtrArg(sgn.ptr()), PtrArg(xq.ptr()), PtrArg(xs.ptr()), arg_val(H)});
   }
 };
@@ -713,7 +723,7 @@ int bench_flash(Dev& dv) {
     for (uint32_t r = 0; r < ROUNDS; ++r)
       for (size_t i = 0; i < ws.size(); ++i) t[i].push_back(timed(ws[i]));
     double pairs = 0;
-    for (uint32_t r = 0; r < C; ++r) pairs += std::min(r + 1, kl::kWindow);
+    for (uint32_t r = 0; r < C; ++r) pairs += std::min(r + 1, kernels::window_text::kWindow);
     for (size_t i = 0; i < ws.size(); ++i) {
       std::sort(t[i].begin(), t[i].end());
       const double tf = 4.0 * QN * pairs / t[i][ROUNDS / 2] * 1e-6;
@@ -730,18 +740,19 @@ int bench_prep(Dev& dv) {
   const uint32_t N = 20, ROUNDS = 5;
   const model::Lfm3Desc d;
   l0::Mem dq = dv.up(std::vector<float>(2 * HD, 1.0f));
-  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
   std::printf("| rows | us a layer | byte floor us | %% of floor |\n|---|---|---|---|\n");
   for (uint32_t C : {200u, 1024u, 4096u, 16384u}) {
     std::memset(ctrl.ptr(), 0, ctrl.size());
-    ctrl.as<runtime::Control>()->n_active = C;
-    l0::Mem drope = dv.up(model::lfm3_rope_table(d, true, C)), dp = dv.up(rbf16(size_t(C) * kl::kQkvLd, -1.f, 1.f, 90)),
+    ctrl.as<mqb::blocks::Control>()->n_active = C;
+    l0::Mem drope = dv.up(model::lfm3_rope_table(d, true, C)), dp =
+        dv.up(rbf16(size_t(C) * kernels::window_text::kQkvLd, -1.f, 1.f, 90)),
             aq = dv.zeros(size_t(C) * QN * 2), kc = dv.zeros(size_t(C) * KVN * 2), vc = dv.zeros(size_t(C) * KVN * 2),
             gt = dv.zeros(size_t(C) * QH * 4);
     auto timed = [&] {
       const auto t0 = std::chrono::steady_clock::now();
       for (uint32_t i = 0; i < N; ++i)
-        dv.cx.launch(dv.kc(kl::attn_prep_variant(true), "kol_attn_prep"), 1, C, 1,
+        dv.cx.launch(dv.kc(kernels::residual::window_prep_variant(true), "residual_step_window_prep"), 1, C, 1,
                      {PtrArg(ctrl.ptr()), PtrArg(dp.ptr()), PtrArg(dq.ptr()), PtrArg(drope.ptr()), PtrArg(aq.ptr()),
                       PtrArg(kc.ptr()), PtrArg(vc.ptr()), PtrArg(gt.ptr())});
       dv.cx.wait();
@@ -751,14 +762,14 @@ int bench_prep(Dev& dv) {
     std::vector<double> t;
     for (uint32_t r = 0; r < ROUNDS; ++r) t.push_back(timed());
     std::sort(t.begin(), t.end());
-    const double fl = double(C) * (kl::kQkvLd * 2 + QN * 2 + 2 * KVN * 2 + QH * 4) / 600e3;
+    const double fl = double(C) * (kernels::window_text::kQkvLd * 2 + QN * 2 + 2 * KVN * 2 + QH * 4) / 600e3;
     std::printf("| %u | %.1f | %.1f | %.0f %% |\n", C, t[ROUNDS / 2], fl, fl / t[ROUNDS / 2] * 100);
   }
   return 0;
 }
 
 // --bench-linears: each bf16 layer linear of the pass (K -> its ld, gate||up with the SiLU epilogue) at C rows as
-// pf_gemm_small (pf_small_tile's tile) and as pf_gemm (small_max 0), the median of five rounds of twenty launches
+// linear_prompt_bf16_short (pf_small_tile's tile) and as linear_prompt_bf16 (small_max 0), the median of five rounds of twenty launches
 // after a warm-up, interleaved. The two forms are bitwise the same (pf_gemm_test), so the faster one is the pick.
 int bench_linears(Dev& dv) {
   const uint32_t N = 20, ROUNDS = 5;
@@ -767,36 +778,36 @@ int bench_linears(Dev& dv) {
     uint32_t K, ld;
     bool silu;
   };
-  const Shape shapes[] = {{"conv in_proj", H, 6144, false},     {"q||k||v||gate", H, kl::kQkvLd, false},
+  const Shape shapes[] = {{"conv in_proj", H, 6144, false},     {"q||k||v||gate", H, kernels::window_text::kQkvLd, false},
                           {"out_proj / o_proj", H, H, false},   {"gate||up", H, 15360, true},
                           {"down", 7680, H, false}};
-  std::printf("| rows | linear | pf_gemm_small us | pf_gemm us | pf_gemm / small |\n|---|---|---|---|---|\n");
+  std::printf("| rows | linear | linear_prompt_bf16_short us | linear_prompt_bf16 us | linear_prompt_bf16 / small |\n|---|---|---|---|---|\n");
   for (uint32_t C : {64u, 128u, 200u, 256u, 384u, 512u, 768u, 1024u}) {
-    const uint32_t Cp = runtime::prefill::pad256(C);
+    const uint32_t Cp = mqb::prefill::pad256(C);
     for (const Shape& sh : shapes) {
       l0::Mem a = dv.up(rbf16(size_t(Cp) * sh.K, -1.f, 1.f, 80)), w = dv.up(rbf16(size_t(sh.K) * sh.ld, -.05f, .05f, 81)),
               out = dv.zeros(size_t(Cp) * sh.ld * 4);
-      const runtime::prefill::GemmBatch gb{C, sh.K, sh.ld, 1, sh.K, sh.ld, sh.silu ? 0 : sh.ld, 0, 0, 0};
+      const mqb::prefill::GemmBatch gb{C, sh.K, sh.ld, 1, sh.K, sh.ld, sh.silu ? 0 : sh.ld, 0, 0, 0};
       auto timed = [&](uint32_t small_max) {
         const auto t0 = std::chrono::steady_clock::now();
         for (uint32_t i = 0; i < N; ++i) {
           if (sh.silu)
-            runtime::prefill::gemm_l0_silu(dv.cx, dv.kc, gb, a.as<uint16_t>(), w.as<uint16_t>(), out.as<uint16_t>(),
+            mqb::prefill::gemm_l0_silu(dv.cx, dv.kc, gb, a.as<uint16_t>(), w.as<uint16_t>(), out.as<uint16_t>(),
                                            sh.ld / 2, false, small_max);
           else
-            runtime::prefill::gemm_l0(dv.cx, dv.kc, gb, a.as<uint16_t>(), w.as<uint16_t>(), out.as<float>(), false,
+            mqb::prefill::gemm_l0(dv.cx, dv.kc, gb, a.as<uint16_t>(), w.as<uint16_t>(), out.as<float>(), false,
                                       false, false, small_max);
         }
         dv.cx.wait();
         return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / N;
       };
       for (int r = 0; r < 3; ++r) {
-        timed(runtime::prefill::kPfSmallMaxRows);
+        timed(mqb::prefill::kPfSmallMaxRows);
         timed(0);
       }
       std::vector<double> ts, tg;
       for (uint32_t r = 0; r < ROUNDS; ++r) {
-        ts.push_back(timed(runtime::prefill::kPfSmallMaxRows));
+        ts.push_back(timed(mqb::prefill::kPfSmallMaxRows));
         tg.push_back(timed(0));
       }
       std::sort(ts.begin(), ts.end());
@@ -809,15 +820,14 @@ int bench_linears(Dev& dv) {
 }
 
 // ---- 8-11. d1-Omni-2B's audio encoder and downsampler ---------------------------------------------
-namespace ka = kl::audio;
 namespace la = lr::audio;
-static_assert(ka::kHidden == la::kHidden && ka::kHd == la::kHd && ka::kQHeads == la::kQHeads &&
-                  ka::kKvHeads == la::kKvHeads && ka::kQkvN == la::kQkvN && ka::kTaps == la::kTaps &&
-                  ka::kWindow == la::kWindow,
-              "kernels::lfm3::audio and lfm3_ref::audio disagree");
-constexpr uint32_t AQN = ka::kQHeads * ka::kHd, AKVN = ka::kKvHeads * ka::kHd;
+static_assert(kernels::window_audio::kHidden == la::kHidden && kernels::window_audio::kHd == la::kHd && kernels::window_audio::kQHeads == la::kQHeads &&
+                  kernels::window_audio::kKvHeads == la::kKvHeads && kernels::window_audio::kQkvN == la::kQkvN && kernels::window_audio::kTaps == la::kTaps &&
+                  kernels::window_audio::kWindow == la::kWindow,
+              "kernels::window_audio and lfm3_ref::audio disagree");
+constexpr uint32_t AQN = kernels::window_audio::kQHeads * kernels::window_audio::kHd, AKVN = kernels::window_audio::kKvHeads * kernels::window_audio::kHd;
 
-// The SiLU table the card writes (pf_silu_table): entry h = rne(h / (1 + exp(-h))) by the card's `exp`.
+// The SiLU table the card writes (linear_prompt_silu_table): entry h = rne(h / (1 + exp(-h))) by the card's `exp`.
 std::vector<uint16_t> silu_table(Dev& dv) {
   const uint16_t* t = dv.kc.silu_table(dv.cx);
   dv.cx.wait();
@@ -835,19 +845,19 @@ std::vector<uint16_t> silu_table(Dev& dv) {
   return sig;
 }
 
-// lfm3_audio_conv of `rows` output rows from the clip's row t0, `in` holding the clip's input rows from in0
+// media_audio_conv of `rows` output rows from the clip's row t0, `in` holding the clip's input rows from in0
 std::vector<uint16_t> run_audio_conv(Dev& dv, bool dw, const std::vector<uint16_t>& in, l0::Mem& taps, l0::Mem& bias,
                                      uint32_t rows, uint32_t t0, uint32_t in0, uint32_t T, uint32_t F) {
-  const size_t n = size_t(rows) * (F / 2) * ka::kConvCh;
+  const size_t n = size_t(rows) * (F / 2) * kernels::window_audio::kConvCh;
   l0::Mem di = dv.up(in), out = dv.zeros(n * 2);
-  dv.go(ka::conv_variant(dw), "lfm3_audio_conv", F / 2, rows, 1,
+  dv.go(kernels::media::audio_conv_variant(dw), "media_audio_conv", F / 2, rows, 1,
         {PtrArg(di.ptr()), PtrArg(taps.ptr()), PtrArg(bias.ptr()), PtrArg(out.ptr()), arg_val(t0), arg_val(in0),
          arg_val(T), arg_val(F)});
   return dv.rd<uint16_t>(out, n);
 }
 
 void audio_conv(Dev& dv, const std::vector<uint16_t>& silu) {
-  const uint32_t CH = ka::kConvCh;
+  const uint32_t CH = kernels::window_audio::kConvCh;
   std::vector<float> taps = rf32(size_t(9) * CH, -0.6f, 0.6f, 100), bias = rf32(CH, -0.5f, 0.5f, 101);
   for (float& t : taps) t = rf(t);
   for (float& b : bias) b = rf(b);
@@ -856,7 +866,7 @@ void audio_conv(Dev& dv, const std::vector<uint16_t>& silu) {
     bool dw;
     uint32_t F;
   };
-  for (const Form f : {Form{false, ka::kMel}, Form{true, ka::kMel / 2}, Form{true, ka::kMel / 4}})
+  for (const Form f : {Form{false, kernels::window_audio::kMel}, Form{true, kernels::window_audio::kMel / 2}, Form{true, kernels::window_audio::kMel / 4}})
     for (uint32_t T : {1u, 7u, 8u, 999u, 2100u}) {
       const uint32_t in_ch = f.dw ? CH : 1, To = (T + 1) / 2;
       const size_t in_row = size_t(f.F) * in_ch, out_row = size_t(f.F / 2) * CH;
@@ -882,54 +892,54 @@ void audio_conv(Dev& dv, const std::vector<uint16_t>& silu) {
 
 void audio_epi_conv(Dev& dv, const std::vector<uint16_t>& silu) {
   {
-    const uint32_t R = 37, N = ka::kConvCh, LDC = 512, LDY = 256;
+    const uint32_t R = 37, N = kernels::window_audio::kConvCh, LDC = 512, LDY = 256;
     const std::vector<float> c = rf32(size_t(R) * LDC, -4.f, 4.f, 120);
     const std::vector<uint16_t> bias = rbf16(N, -1.f, 1.f, 121);
     l0::Mem dc = dv.up(c), db = dv.up(bias), y = dv.zeros(size_t(R) * LDY * 2);
-    dv.go(kernels::vision::epi_variant(kernels::vision::Epi::BiasSilu), "vis_epi", R, 1, 1,
+    dv.go(kernels::media::epi_variant(kernels::media::Epi::BiasSilu), "media_epilogue", R, 1, 1,
           {PtrArg(dc.ptr()), arg_val(LDC), PtrArg(db.ptr()), PtrArg(y.ptr()), arg_val(LDY), arg_val(N)});
     std::vector<uint16_t> want(size_t(R) * LDY, 0);
     la::epi_bias_silu(c.data(), LDC, bias.data(), want.data(), LDY, N, R, silu.data());
     CHECK(dv.rd<uint16_t>(y, size_t(R) * LDY) == want);
   }
-  const uint32_t C = 300, K = ka::kHidden, T = ka::kTaps;
+  const uint32_t C = 300, K = kernels::window_audio::kHidden, T = kernels::window_audio::kTaps;
   const std::vector<float> part = rf32(size_t(C) * 3 * K, -2.f, 2.f, 122);
   std::vector<float> taps = rf32(size_t(K) * T, -0.6f, 0.6f, 123), tm(size_t(K) * T);
   for (float& t : taps) t = rf(t);
   for (uint32_t c = 0; c < K; ++c)
     for (uint32_t k = 0; k < T; ++k) tm[size_t(k) * K + c] = taps[size_t(c) * T + k];
   l0::Mem dp = dv.up(part), dt = dv.up(tm), y = dv.zeros(size_t(C) * K * 2);
-  dv.go(ka::short_conv_variant(), "lfm3_short_conv", K / kl::kConvWg, C, 1,
+  dv.go(kernels::residual::audio_short_conv_variant(), "residual_short_conv", K / kernels::window_text::kConvWg, C, 1,
         {PtrArg(dp.ptr()), PtrArg(dt.ptr()), PtrArg(y.ptr()), arg_val(C)});
   std::vector<uint16_t> want(size_t(C) * K);
   lr::short_conv(part.data(), taps.data(), want.data(), C, K, T);
   CHECK(dv.rd<uint16_t>(y, size_t(C) * K) == want);
-  std::printf("9. vis_epi bias + SiLU over 37 rows x 256 columns; short convolution at %u channels, %u taps over %u "
+  std::printf("9. media_epilogue bias + SiLU over 37 rows x 256 columns; short convolution at %u channels, %u taps over %u "
               "rows: bit-exact\n", K, T, C);
 }
 
 // The encoder's RoPE table, [rows][2][48]: the whole head of 96 at theta 1e6, cos / sin rounded to bf16.
 std::vector<float> audio_rope(uint32_t rows) {
   model::Lfm3Desc d;
-  d.head_dim = ka::kHd;
+  d.head_dim = kernels::window_audio::kHd;
   d.sliding_theta = 1e6;
   return model::lfm3_rope_table(d, true, rows);
 }
 
 void audio_attn_prep(Dev& dv) {
-  const uint32_t HDA = ka::kHd;
-  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  const uint32_t HDA = kernels::window_audio::kHd;
+  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
   std::vector<float> qkn(2 * HDA);
   for (uint32_t i = 0; i < 2 * HDA; ++i) qkn[i] = rf(0.8f + float(i % 13) * 0.03f);
   l0::Mem dq = dv.up(qkn);
   for (uint32_t C : {1u, 125u, 7500u}) {
     const std::vector<float> rope = audio_rope(C);
     std::memset(ctrl.ptr(), 0, ctrl.size());
-    ctrl.as<runtime::Control>()->n_active = C;
-    const std::vector<float> part = rf32(size_t(C) * ka::kQkvN, -1.f, 1.f, 130 + C);
+    ctrl.as<mqb::blocks::Control>()->n_active = C;
+    const std::vector<float> part = rf32(size_t(C) * kernels::window_audio::kQkvN, -1.f, 1.f, 130 + C);
     l0::Mem dp = dv.up(part), drope = dv.up(rope), aq = dv.zeros(size_t(C) * AQN * 2),
             kc = dv.zeros(size_t(C) * AKVN * 2), vc = dv.zeros(size_t(C) * AKVN * 2);
-    dv.go(ka::attn_prep_variant(), "kol_attn_prep", 1, C, 1,
+    dv.go(kernels::residual::audio_prep_variant(), "residual_step_window_prep", 1, C, 1,
           {PtrArg(ctrl.ptr()), PtrArg(dp.ptr()), PtrArg(dq.ptr()), PtrArg(drope.ptr()), PtrArg(aq.ptr()),
            PtrArg(kc.ptr()), PtrArg(vc.ptr())});
     const std::vector<uint16_t> q = dv.rd<uint16_t>(aq, size_t(C) * AQN), k = dv.rd<uint16_t>(kc, size_t(C) * AKVN),
@@ -953,14 +963,14 @@ std::vector<uint16_t> run_audio_flash(Dev& dv, uint32_t C, const std::vector<uin
   };
   l0::Mem dq = dv.up(first(q, AQN)), dk = dv.up(first(k, AKVN)), dvv = dv.up(first(v, AKVN)),
           out = dv.zeros(size_t(C) * AQN * 2);
-  dv.go(ka::flash_variant(), "kol_pf_flash_attn", (C + ka::kRpw - 1) / ka::kRpw, ka::kKvHeads,
-        ka::kQHeads / ka::kKvHeads / ka::kHpw,
+  dv.go(kernels::attention::audio_flash_variant(), "attention_prompt_window", (C + kernels::window_audio::kRpw - 1) / kernels::window_audio::kRpw, kernels::window_audio::kKvHeads,
+        kernels::window_audio::kQHeads / kernels::window_audio::kKvHeads / kernels::window_audio::kHpw,
         {PtrArg(dq.ptr()), PtrArg(dk.ptr()), PtrArg(dvv.ptr()), PtrArg(out.ptr()), arg_val(0u), arg_val(C)});
   return dv.rd<uint16_t>(out, size_t(C) * AQN);
 }
 
 void audio_flash(Dev& dv) {
-  const uint32_t Cmax = 7500, W = ka::kWindow, HDA = ka::kHd, QHA = ka::kQHeads;
+  const uint32_t Cmax = 7500, W = kernels::window_audio::kWindow, HDA = kernels::window_audio::kHd, QHA = kernels::window_audio::kQHeads;
   const std::vector<uint16_t> kf = rbf16(size_t(Cmax) * AKVN, -1.f, 1.f, 140),
                               vf = rbf16(size_t(Cmax) * AKVN, -1.f, 1.f, 141);
   std::vector<float> q = rf32(size_t(Cmax) * AQN, -1.f, 1.f, 142);
@@ -975,7 +985,7 @@ void audio_flash(Dev& dv) {
     for (uint32_t t = 0; t < C; t += (t < 2 * W || t + 2 * W > C) ? 1 : 61)
       for (uint32_t h = 0; h < QHA; ++h) {
         const std::vector<double> want =
-            lr::attention(q.data(), kf.data(), vf.data(), C, t, h, true, W, 0, nullptr, 1.0f, QHA, ka::kKvHeads, HDA);
+            lr::attention(q.data(), kf.data(), vf.data(), C, t, h, true, W, 0, nullptr, 1.0f, QHA, kernels::window_audio::kKvHeads, HDA);
         worst = std::min(worst, cosine16(want, o.data() + (size_t(t) * QHA + h) * HDA));
       }
   }
@@ -999,7 +1009,7 @@ void audio_flash(Dev& dv) {
 
 // --bench-audio: each audio kernel, the median of five rounds of twenty launches after a warm-up.
 int bench_audio(Dev& dv) {
-  const uint32_t N = 20, ROUNDS = 5, CH = ka::kConvCh, K = ka::kHidden;
+  const uint32_t N = 20, ROUNDS = 5, CH = kernels::window_audio::kConvCh, K = kernels::window_audio::kHidden;
   auto timed = [&](const std::function<void()>& launch) {
     auto once = [&] {
       const auto t0 = std::chrono::steady_clock::now();
@@ -1017,13 +1027,13 @@ int bench_audio(Dev& dv) {
   {   // one downsampler chunk: 2,048 frames -> 1,024 -> 512 -> 256 rows
     l0::Mem dt = dv.up(rf32(size_t(9) * CH, -0.6f, 0.6f, 150)), db = dv.up(rf32(CH, -0.5f, 0.5f, 151)),
             y = dv.zeros(size_t(512) * 32 * CH * 2);
-    uint32_t T = 2048, F = ka::kMel;
+    uint32_t T = 2048, F = kernels::window_audio::kMel;
     std::vector<l0::Mem> maps;   // the features, then each convolution's map
     maps.push_back(dv.up(rbf16(size_t(T) * F, -2.f, 2.f, 152)));
     for (int stage = 0; stage < 3; ++stage) {
       maps.push_back(dv.zeros(size_t(T / 2) * (F / 2) * CH * 2));
       const double us = timed([&] {
-        dv.cx.launch(dv.kc(ka::conv_variant(stage != 0), "lfm3_audio_conv"), F / 2, T / 2, 1,
+        dv.cx.launch(dv.kc(kernels::media::audio_conv_variant(stage != 0), "media_audio_conv"), F / 2, T / 2, 1,
                      {PtrArg(maps[stage].ptr()), PtrArg(dt.ptr()), PtrArg(db.ptr()), PtrArg(maps[stage + 1].ptr()),
                       arg_val(0u), arg_val(0u), arg_val(T), arg_val(F)});
       });
@@ -1034,32 +1044,32 @@ int bench_audio(Dev& dv) {
     }
     l0::Mem c = dv.up(rf32(size_t(512) * 32 * CH, -4.f, 4.f, 153)), bb = dv.up(rbf16(CH, -1.f, 1.f, 154));
     for (uint32_t rows : {512u * 32u, 256u * 16u})   // lin_mid, lin_end
-      std::printf("| vis_epi bias + SiLU | %u | %.1f |\n", rows, timed([&] {
-        dv.cx.launch(dv.kc(kernels::vision::epi_variant(kernels::vision::Epi::BiasSilu), "vis_epi"), rows, 1, 1,
+      std::printf("| media_epilogue bias + SiLU | %u | %.1f |\n", rows, timed([&] {
+        dv.cx.launch(dv.kc(kernels::media::epi_variant(kernels::media::Epi::BiasSilu), "media_epilogue"), rows, 1, 1,
                      {PtrArg(c.ptr()), arg_val(CH), PtrArg(bb.ptr()), PtrArg(y.ptr()), arg_val(CH), arg_val(CH)});
       }));
   }
-  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-  l0::Mem dqn = dv.up(std::vector<float>(2 * ka::kHd, 1.0f)),
-          dtap = dv.up(rf32(size_t(ka::kTaps) * K, -0.6f, 0.6f, 155));
+  l0::Mem ctrl(dv.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+  l0::Mem dqn = dv.up(std::vector<float>(2 * kernels::window_audio::kHd, 1.0f)),
+          dtap = dv.up(rf32(size_t(kernels::window_audio::kTaps) * K, -0.6f, 0.6f, 155));
   for (uint32_t C : {125u, 750u, 7500u}) {
     std::memset(ctrl.ptr(), 0, ctrl.size());
-    ctrl.as<runtime::Control>()->n_active = C;
+    ctrl.as<mqb::blocks::Control>()->n_active = C;
     l0::Mem part = dv.up(rf32(size_t(C) * 3 * K, -1.f, 1.f, 156)), y = dv.zeros(size_t(C) * K * 2),
             drope = dv.up(audio_rope(C)), aq = dv.zeros(size_t(C) * AQN * 2), kc = dv.zeros(size_t(C) * AKVN * 2),
             vc = dv.zeros(size_t(C) * AKVN * 2), out = dv.zeros(size_t(C) * AQN * 2);
     std::printf("| short conv, 3 taps | %u | %.1f |\n", C, timed([&] {
-      dv.cx.launch(dv.kc(ka::short_conv_variant(), "lfm3_short_conv"), K / kl::kConvWg, C, 1,
+      dv.cx.launch(dv.kc(kernels::residual::audio_short_conv_variant(), "residual_short_conv"), K / kernels::window_text::kConvWg, C, 1,
                    {PtrArg(part.ptr()), PtrArg(dtap.ptr()), PtrArg(y.ptr()), arg_val(C)});
     }));
     std::printf("| attention prep | %u | %.1f |\n", C, timed([&] {
-      dv.cx.launch(dv.kc(ka::attn_prep_variant(), "kol_attn_prep"), 1, C, 1,
+      dv.cx.launch(dv.kc(kernels::residual::audio_prep_variant(), "residual_step_window_prep"), 1, C, 1,
                    {PtrArg(ctrl.ptr()), PtrArg(part.ptr()), PtrArg(dqn.ptr()), PtrArg(drope.ptr()), PtrArg(aq.ptr()),
                     PtrArg(kc.ptr()), PtrArg(vc.ptr())});
     }));
     std::printf("| window flash | %u | %.1f |\n", C, timed([&] {
-      dv.cx.launch(dv.kc(ka::flash_variant(), "kol_pf_flash_attn"), (C + ka::kRpw - 1) / ka::kRpw, ka::kKvHeads,
-                   ka::kQHeads / ka::kKvHeads / ka::kHpw,
+      dv.cx.launch(dv.kc(kernels::attention::audio_flash_variant(), "attention_prompt_window"), (C + kernels::window_audio::kRpw - 1) / kernels::window_audio::kRpw, kernels::window_audio::kKvHeads,
+                   kernels::window_audio::kQHeads / kernels::window_audio::kKvHeads / kernels::window_audio::kHpw,
                    {PtrArg(aq.ptr()), PtrArg(kc.ptr()), PtrArg(vc.ptr()), PtrArg(out.ptr()), arg_val(0u), arg_val(C)});
     }));
   }

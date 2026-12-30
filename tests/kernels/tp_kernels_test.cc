@@ -1,17 +1,14 @@
-// tp.cl's crossing on the two cards against prep_res_fold - no checkpoint.
+// cards/step.cl's crossing on the two cards against the host's sums - no checkpoint. 300 replays a case (the counters advance in
+// the kernels; slots alternate).
 //
-//   slices  one-card partials P [4][1][5120] (fp32, random) and a residual row; card r holds slices 2 r, 2 r + 1. Each
-//           card's list: the residual restored, tp_send (its two slices into the other card's landing), tp_res_fold.
-//           Both cards' residual and sums of squares must be BITWISE prep_res_fold_M1_K5120_SP4_G20's on card 0 over
-//           all of P - after every one of 300 replays (the counters advance in the kernels; slots alternate).
 //   folded  card r holds four slices of its own; both cards' residuals bitwise equal and equal to the host's
 //           rne(r + rne((0 + a) + b)), a / b the cards' slice sums in slice order.
 //   wide    the folded form at 16 rows on the landing laid out for 32 rows with its bf16 wire (the 16-row lists'
 //           _MR32_BF16 build, a work-group and a flag a chunk for all rows): both cards' residuals and sums of squares
 //           bitwise the host's rne(r + rne((0 + bf16(a)) + bf16(b))) and the fold's tree over each chunk row's 256
 //           squares.
-//   draft   the DFlash drafter's crossing (TP_SUM: tp_send, then tp_sum's fp32 sum into slice 0 of the output and zeros
-//           in slices 1..3) at 16 and 32 rows on the 32-row landing: the production build's flag a chunk (tp_send grid
+//   draft   the DFlash drafter's crossing (TP_SUM: cards_step_send, then cards_step_sum's fp32 sum into slice 0 of the output and zeros
+//           in slices 1..3) at 16 and 32 rows on the 32-row landing: the production build's flag a chunk (cards_step_send grid
 //           (FOLD_G, 1), TP_CHUNK_FLAG) and its twin with a flag a row (_RF, grid (FOLD_G, M)) each replayed 300 times;
 //           both cards' outputs bitwise each other, the host's (0 + a) + b and the twin's, every counter at the call.
 //   tp_kernels_test bench-draft   the draft case's two forms timed: a list a card of 10 crossings (a DSpine draft's)
@@ -34,8 +31,8 @@
 
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/cards/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/tp_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -43,10 +40,10 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/tp_protocol.h"
+#include "mqb/fiber/tp_protocol.h"
 
 namespace {
-using runtime::tp::Layout;
+using mqb::fiber::tp::Layout;
 constexpr uint32_t K = 5120, G = 20, kReplays = 300;
 
 struct Side {
@@ -59,7 +56,7 @@ struct Side {
         land(c, l0::MemKind::Device, L.total_bytes(), 4096),
         send_ctr(c, l0::MemKind::Device, L.counter_bytes()),
         fold_ctr(c, l0::MemKind::Device, L.counter_bytes()),
-        state(c, l0::MemKind::Shared, runtime::tp::kStateWords * 4),
+        state(c, l0::MemKind::Shared, mqb::fiber::tp::kStateWords * 4),
         own(c, l0::MemKind::Device, size_t(L.mrows) * K * 4),
         queue(c),
         fence(queue),
@@ -79,19 +76,19 @@ struct Side {
   std::unique_ptr<l0::CmdList> list;
 };
 
-void build(Side& s, Side& peer, uint32_t rank, uint32_t s_loc, bool folded, uint32_t M = 1,
-           uint32_t mrows = runtime::tp::kMRows, bool wire_bf16 = false) {
+void build(Side& s, Side& peer, uint32_t rank, uint32_t s_loc, uint32_t M = 1,
+           uint32_t mrows = mqb::fiber::tp::kMRows, bool wire_bf16 = false) {
   s.mod = std::make_unique<l0::Module>(
-      s.ctx, kernels::path(kernels::tp_cross_variant(M, K, G, s_loc, folded, rank, mrows, wire_bf16)));
-  s.send = std::make_unique<l0::Kernel>(*s.mod, "tp_send");
-  s.fold = std::make_unique<l0::Kernel>(*s.mod, "tp_res_fold");
+      s.ctx, kernels::path(kernels::cards::tp_cross_variant(M, K, G, s_loc, rank, mrows, wire_bf16)));
+  s.send = std::make_unique<l0::Kernel>(*s.mod, "cards_step_send");
+  s.fold = std::make_unique<l0::Kernel>(*s.mod, "cards_step_fold");
   s.send->group_size(256);
   s.fold->group_size(256);
   s.send->arg_ptr(0, s.partials.ptr());
   s.send->arg_ptr(1, peer.land.ptr());
   s.send->arg_ptr(2, s.send_ctr.ptr());
   s.send->arg_ptr(3, s.own.ptr());
-  s.fold->arg_ptr(0, folded ? s.own.ptr() : s.partials.ptr());
+  s.fold->arg_ptr(0, s.own.ptr());
   s.fold->arg_ptr(1, s.land.ptr());
   s.fold->arg_ptr(2, s.resid.ptr());
   s.fold->arg_ptr(3, s.sumsq.ptr());
@@ -119,17 +116,17 @@ void replay(Side& a, Side& b) {
     CHECK(a.fence.wait_for(uint64_t(20) * 1000000000ull));
     CHECK(b.fence.wait_for(uint64_t(20) * 1000000000ull));
   }
-  for (Side* s : {&a, &b}) CHECK_EQ(s->state.as<uint32_t>()[runtime::tp::kStatus], 0u);
+  for (Side* s : {&a, &b}) CHECK_EQ(s->state.as<uint32_t>()[mqb::fiber::tp::kStatus], 0u);
 }
 
 // `stress <seconds> [pairs]`: how often the folded crossing goes stale, as the verify lists run it. Each arm is a list a
-// card of `pairs` tp_send + tp_res_fold, the pairs' M cycling through 1..8 in a fixed mixed order (verify lists of
+// card of `pairs` cards_step_send + cards_step_fold, the pairs' M cycling through 1..8 in a fixed mixed order (verify lists of
 // every K: the per-row counters levelled, the grid and so the work-groups' cores changing between calls), replayed on
 // both cards; arms take turns, a list each, until `seconds` pass. Arms: the trailers packed 16 to a line (the _T1
 // binaries, the layout that lost stamps) or the production layout (one 64-byte line a trailer); alone, or beside a
 // second queue of 32 MiB copies on each card (memory traffic and other work on the cores, as in serving). The wide arms
 // run the 16- and 32-row lists' crossing instead: the _MR32_BF16 builds on the landing laid out for 32 rows, a flag a
-// chunk for all rows (tp.cl TP_CHUNK_FLAG), M 16 / 32 in a fixed mixed order. A failed list is printed with its state
+// chunk for all rows (cards/step.cl TP_CHUNK_FLAG), M 16 / 32 in a fixed mixed order. A failed list is printed with its state
 // words and the arm reset (landing, counters, state on both cards).
 constexpr uint32_t kStressM[16] = {8, 3, 8, 1, 6, 8, 2, 5, 8, 4, 7, 8, 1, 8, 6, 2};
 constexpr uint32_t kStressWideM[16] = {16, 32, 16, 16, 32, 32, 16, 32, 16, 16, 16, 32, 32, 16, 32, 16};
@@ -144,7 +141,7 @@ struct StressArm {
           land(c, l0::MemKind::Device, land_bytes(stride, mrows), 4096),
           send_ctr(c, l0::MemKind::Device, size_t(G) * mrows * 4),
           fold_ctr(c, l0::MemKind::Device, size_t(G) * mrows * 4),
-          state(c, l0::MemKind::Shared, runtime::tp::kStateWords * 4),
+          state(c, l0::MemKind::Shared, mqb::fiber::tp::kStateWords * 4),
           own(c, l0::MemKind::Device, size_t(mrows) * K * 4),
           load_src(c, l0::MemKind::Device, size_t(32) << 20),
           load_dst(c, l0::MemKind::Device, size_t(32) << 20),
@@ -175,20 +172,21 @@ struct StressArm {
   StressArm(l0::Context& c0, l0::Context& c1, uint32_t stride, bool load, uint32_t pairs, bool wide = false)
       : load(load),
         wide(wide),
-        sides{std::make_unique<SSide>(c0, stride, 0u, wide ? kernels::kTpWideMRows : runtime::tp::kMRows),
-              std::make_unique<SSide>(c1, stride, 1u, wide ? kernels::kTpWideMRows : runtime::tp::kMRows)} {
+        sides{std::make_unique<SSide>(c0, stride, 0u, wide ? kernels::cards::kTpWideMRows : mqb::fiber::tp::kMRows),
+              std::make_unique<SSide>(c1, stride, 1u, wide ? kernels::cards::kTpWideMRows : mqb::fiber::tp::kMRows)} {
     const std::vector<uint32_t> ms =
         wide ? std::vector<uint32_t>{16, 32} : std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 7, 8};
     for (uint32_t r = 0; r < 2; ++r) {
       SSide& s = *sides[r];
       SSide& peer = *sides[1 - r];
       for (uint32_t M : ms) {
-        const std::string v = wide ? kernels::tp_cross_variant(M, K, G, 4, true, r, kernels::kTpWideMRows, true)
-                                   : kernels::tp_cross_variant(M, K, G, 4, true, r);
+        const std::string v = wide ? kernels::cards::tp_cross_variant(M, K, G, 4, r,
+            kernels::cards::kTpWideMRows, true)
+                                   : kernels::cards::tp_cross_variant(M, K, G, 4, r);
         s.mod[M - 1] = std::make_unique<l0::Module>(
             s.ctx, kernels::path(stride == 1 ? v.substr(0, v.size() - 3) + "_T1" + v.substr(v.size() - 3) : v));
-        l0::Kernel& snd = *(s.send[M - 1] = std::make_unique<l0::Kernel>(*s.mod[M - 1], "tp_send"));
-        l0::Kernel& fld = *(s.fold[M - 1] = std::make_unique<l0::Kernel>(*s.mod[M - 1], "tp_res_fold"));
+        l0::Kernel& snd = *(s.send[M - 1] = std::make_unique<l0::Kernel>(*s.mod[M - 1], "cards_step_send"));
+        l0::Kernel& fld = *(s.fold[M - 1] = std::make_unique<l0::Kernel>(*s.mod[M - 1], "cards_step_fold"));
         snd.group_size(256);
         fld.group_size(256);
         snd.arg_ptr(0, s.partials.ptr());
@@ -216,14 +214,14 @@ struct StressArm {
     }
     reset();
   }
-  // The landing at a trailer stride: data, trailers, page, flags, page (runtime::tp::Layout's at kTrailerStride).
+  // The landing at a trailer stride: data, trailers, page, flags, page (mqb::fiber::tp::Layout's at kTrailerStride).
   static size_t land_bytes(uint32_t stride, uint32_t mrows) {
     const Layout L{K, 1, G, mrows};
-    const size_t flag_base = runtime::tp::round_up(runtime::tp::kSlots * L.data_words() +
-                                                   size_t(runtime::tp::kSlots) * L.chunks() * stride,
-                                                   runtime::tp::kPageWords);
-    return runtime::tp::round_up(flag_base + size_t(runtime::tp::kSlots) * L.chunks() * runtime::tp::kFlagStride,
-                                 runtime::tp::kPageWords) * 4;
+    const size_t flag_base = mqb::fiber::tp::round_up(mqb::fiber::tp::kSlots * L.data_words() +
+                                                   size_t(mqb::fiber::tp::kSlots) * L.chunks() * stride,
+                                                   mqb::fiber::tp::kPageWords);
+    return mqb::fiber::tp::round_up(flag_base + size_t(mqb::fiber::tp::kSlots) * L.chunks() * mqb::fiber::tp::kFlagStride,
+                                 mqb::fiber::tp::kPageWords) * 4;
   }
   void reset() {
     for (auto& s : sides) {
@@ -244,7 +242,7 @@ struct StressArm {
     bool ok = true;
     for (uint32_t r = 0; r < 2; ++r) {
       const uint32_t* w = sides[r]->state.as<uint32_t>();
-      if (w[runtime::tp::kStatus] == 0u) continue;
+      if (w[mqb::fiber::tp::kStatus] == 0u) continue;
       ok = false;
       const std::string late = w[6] == 0u ? "-" : w[6] == ~0u ? "never (lost)" : std::to_string(w[6] - 1u) + " loads";
       std::printf("FAIL %s list %llu card %u: status %u (1 timeout, 2 stale), call %u, chunk %u (g %u, m %u), flag %u, "
@@ -256,14 +254,14 @@ struct StressArm {
     if (!ok) reset();
     return ok;
   }
-  uint32_t mrows() const { return wide ? kernels::kTpWideMRows : runtime::tp::kMRows; }
+  uint32_t mrows() const { return wide ? kernels::cards::kTpWideMRows : mqb::fiber::tp::kMRows; }
   bool load, wide;
   std::unique_ptr<SSide> sides[2];
   uint64_t lists = 0, fails = 0;
 };
 
-// The drafter's crossing (tp.cl TP_SUM at 4 slices on the 32-row landing): card r's partials [4][M][K], tp_send (the
-// slices summed into `own`, pushed to the peer) and tp_sum (card 0's part + card 1's into `out` slice 0, zeros in
+// The drafter's crossing (cards/step.cl TP_SUM at 4 slices on the 32-row landing): card r's partials [4][M][K], cards_step_send (the
+// slices summed into `own`, pushed to the peer) and cards_step_sum (card 0's part + card 1's into `out` slice 0, zeros in
 // slices 1..3). `rf`: the twin with a flag a row (_RF), else the production build with a flag a chunk.
 struct DraftSide {
   static constexpr uint32_t kS = 4;
@@ -275,8 +273,8 @@ struct DraftSide {
         land(c, l0::MemKind::Device, layout().total_bytes(), 4096),
         send_ctr(c, l0::MemKind::Device, layout().counter_bytes()),
         fold_ctr(c, l0::MemKind::Device, layout().counter_bytes()),
-        state(c, l0::MemKind::Shared, runtime::tp::kStateWords * 4),
-        own(c, l0::MemKind::Device, size_t(kernels::kTpWideMRows) * K * 4),
+        state(c, l0::MemKind::Shared, mqb::fiber::tp::kStateWords * 4),
+        own(c, l0::MemKind::Device, size_t(kernels::cards::kTpWideMRows) * K * 4),
         queue(c),
         fence(queue),
         imm(l0::CmdList::immediate(c)) {
@@ -286,16 +284,16 @@ struct DraftSide {
     imm.fill(out.ptr(), 0xFFu, out.size());
     std::memset(state.ptr(), 0, state.size());
   }
-  static Layout layout() { return Layout{K, 1, G, kernels::kTpWideMRows, true}; }
+  static Layout layout() { return Layout{K, 1, G, kernels::cards::kTpWideMRows, true}; }
   static std::string variant(uint32_t M, uint32_t rank, bool rf) {
-    return "tp_cross_M" + std::to_string(M) + "_K5120_G20_S4_F_R" + std::to_string(rank) + "_sum_MR32" +
+    return "cards_step_M" + std::to_string(M) + "_K5120_G20_S4_F_R" + std::to_string(rank) + "_sum_MR32" +
            (rf ? "_RF" : "");
   }
   // a list of `pairs` crossings into `peer`'s landing
   void build(DraftSide& peer, uint32_t rank, bool rf, uint32_t pairs) {
     mod = std::make_unique<l0::Module>(ctx, kernels::path(variant(M, rank, rf)));
-    send = std::make_unique<l0::Kernel>(*mod, "tp_send");
-    sum = std::make_unique<l0::Kernel>(*mod, "tp_sum");
+    send = std::make_unique<l0::Kernel>(*mod, "cards_step_send");
+    sum = std::make_unique<l0::Kernel>(*mod, "cards_step_sum");
     send->group_size(256);
     sum->group_size(256);
     send->arg_ptr(0, partials.ptr());
@@ -372,8 +370,8 @@ void check_draft(l0::Context& d0, l0::Context& d1, std::mt19937& rng) {
       b.build(a, 1, rf, 1);
       for (uint32_t i = 0; i < kReplays; ++i) run_pair(a, b);
       for (DraftSide* s : {&a, &b}) {
-        CHECK_EQ(s->state.as<uint32_t>()[runtime::tp::kStatus], 0u);
-        std::vector<uint32_t> got(n), sc(G * kernels::kTpWideMRows), fc(G * kernels::kTpWideMRows);
+        CHECK_EQ(s->state.as<uint32_t>()[mqb::fiber::tp::kStatus], 0u);
+        std::vector<uint32_t> got(n), sc(G * kernels::cards::kTpWideMRows), fc(G * kernels::cards::kTpWideMRows);
         s->imm.copy(got.data(), s->out.ptr(), n * 4);
         s->imm.copy(sc.data(), s->send_ctr.ptr(), sc.size() * 4);
         s->imm.copy(fc.data(), s->fold_ctr.ptr(), fc.size() * 4);
@@ -416,9 +414,9 @@ int bench_draft(l0::Context& d0, l0::Context& d1) {
       for (uint32_t f = 0; f < 2; ++f) t[f].push_back(lists(f));
     for (auto& v : t) std::sort(v.begin(), v.end());
     for (uint32_t f = 0; f < 2; ++f)
-      for (uint32_t r = 0; r < 2; ++r) CHECK_EQ(arm[f][r]->state.as<uint32_t>()[runtime::tp::kStatus], 0u);
-    std::printf("bench-draft %u rows: A (a flag a row) %.2f us, B (a flag a chunk) %.2f us a crossing (tp_send + "
-                "tp_sum, both cards, %u a list)\n", M, t[0][kRounds / 2], t[1][kRounds / 2], kPairs);
+      for (uint32_t r = 0; r < 2; ++r) CHECK_EQ(arm[f][r]->state.as<uint32_t>()[mqb::fiber::tp::kStatus], 0u);
+    std::printf("bench-draft %u rows: A (a flag a row) %.2f us, B (a flag a chunk) %.2f us a crossing (cards_step_send + "
+                "cards_step_sum, both cards, %u a list)\n", M, t[0][kRounds / 2], t[1][kRounds / 2], kPairs);
   }
   return 0;
 }
@@ -426,10 +424,10 @@ int bench_draft(l0::Context& d0, l0::Context& d1) {
 int stress(l0::Context& d0, l0::Context& d1, double seconds, uint32_t pairs) {
   std::vector<std::unique_ptr<StressArm>> arms;
   const char* names[] = {"packed", "packed+load", "production", "production+load", "wide", "wide+load"};
-  for (uint32_t stride : {1u, runtime::tp::kTrailerStride})
+  for (uint32_t stride : {1u, mqb::fiber::tp::kTrailerStride})
     for (bool load : {false, true}) arms.push_back(std::make_unique<StressArm>(d0, d1, stride, load, pairs));
   for (bool load : {false, true})
-    arms.push_back(std::make_unique<StressArm>(d0, d1, runtime::tp::kTrailerStride, load, pairs, true));
+    arms.push_back(std::make_unique<StressArm>(d0, d1, mqb::fiber::tp::kTrailerStride, load, pairs, true));
   const auto t0 = std::chrono::steady_clock::now();
   while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds)
     for (size_t i = 0; i < arms.size(); ++i) {
@@ -467,43 +465,6 @@ int main(int argc, char** argv) {
   std::vector<uint16_t> resid(K);
   for (uint16_t& r : resid) r = common::f32_to_bf16(nd(rng) * 20.f);
 
-  // --- slices: bitwise prep_res_fold over the one-card slices --------------------------------------------------------
-  {
-    std::vector<float> P(size_t(4) * K);
-    for (float& p : P) p = nd(rng);
-    Side ref(d0, Layout{K, 2, G}, 4);
-    ref.imm.copy(ref.partials.ptr(), P.data(), P.size() * 4);
-    ref.imm.copy(ref.resid.ptr(), resid.data(), K * 2);
-    {
-      l0::Module m(d0, kernels::path(kernels::prep_res_fold_variant(1, K, 4, G)));
-      l0::Kernel k(m, "prep_res_fold");
-      k.group_size(256);
-      k.arg_ptr(0, ref.partials.ptr());
-      k.arg_ptr(1, ref.resid.ptr());
-      k.arg_ptr(2, ref.sumsq.ptr());
-      l0::CmdList l = l0::CmdList::regular(d0);
-      l.launch(k, G, 1);
-      l.close();
-      ref.queue.execute(l, &ref.fence);
-      ref.fence.wait();
-    }
-    const std::vector<uint16_t> want_r = read<uint16_t>(ref, ref.resid, K);
-    const std::vector<float> want_s = read<float>(ref, ref.sumsq, G);
-    const Layout L{K, 2, G};
-    Side a(d0, L, 2), b(d1, L, 2);
-    a.imm.copy(a.partials.ptr(), P.data(), size_t(2) * K * 4);
-    b.imm.copy(b.partials.ptr(), P.data() + size_t(2) * K, size_t(2) * K * 4);
-    for (Side* s : {&a, &b}) s->imm.copy(s->resid0.ptr(), resid.data(), K * 2);
-    build(a, b, 0, 2, false);
-    build(b, a, 1, 2, false);
-    replay(a, b);
-    for (Side* s : {&a, &b}) {
-      CHECK(read<uint16_t>(*s, s->resid, K) == want_r);
-      const std::vector<float> got = read<float>(*s, s->sumsq, G);
-      CHECK(std::memcmp(got.data(), want_s.data(), G * 4) == 0);
-    }
-    std::printf("slices: %u replays, both cards' residual and sums of squares bitwise prep_res_fold SP4's\n", kReplays);
-  }
   // --- folded: both cards equal, the host's two-row sum ------------------------------------------------------------
   {
     std::vector<float> P(size_t(8) * K);
@@ -513,8 +474,8 @@ int main(int argc, char** argv) {
     a.imm.copy(a.partials.ptr(), P.data(), size_t(4) * K * 4);
     b.imm.copy(b.partials.ptr(), P.data() + size_t(4) * K, size_t(4) * K * 4);
     for (Side* s : {&a, &b}) s->imm.copy(s->resid0.ptr(), resid.data(), K * 2);
-    build(a, b, 0, 4, true);
-    build(b, a, 1, 4, true);
+    build(a, b, 0, 4);
+    build(b, a, 1, 4);
     replay(a, b);
     const std::vector<uint16_t> ra = read<uint16_t>(a, a.resid, K), rb = read<uint16_t>(b, b.resid, K);
     CHECK(ra == rb);
@@ -537,13 +498,13 @@ int main(int argc, char** argv) {
     for (float& p : P) p = nd(rng);
     std::vector<uint16_t> r16(size_t(M) * K);
     for (uint16_t& r : r16) r = common::f32_to_bf16(nd(rng) * 20.f);
-    const Layout L{K, 1, G, kernels::kTpWideMRows};
+    const Layout L{K, 1, G, kernels::cards::kTpWideMRows};
     Side a(d0, L, 4, M), b(d1, L, 4, M);
     a.imm.copy(a.partials.ptr(), P.data(), size_t(4) * M * K * 4);
     b.imm.copy(b.partials.ptr(), P.data() + size_t(4) * M * K, size_t(4) * M * K * 4);
     for (Side* s : {&a, &b}) s->imm.copy(s->resid0.ptr(), r16.data(), r16.size() * 2);
-    build(a, b, 0, 4, true, M, L.mrows, true);
-    build(b, a, 1, 4, true, M, L.mrows, true);
+    build(a, b, 0, 4, M, L.mrows, true);
+    build(b, a, 1, 4, M, L.mrows, true);
     replay(a, b);
     std::vector<uint16_t> want(size_t(M) * K);
     std::vector<float> want_s(size_t(G) * M);

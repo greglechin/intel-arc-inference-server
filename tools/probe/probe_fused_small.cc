@@ -1,10 +1,10 @@
 // probe_fused_small - a short prefill chunk's int4 linears read straight from the int4
-// weights (pf_gemm_q4.cl, no bf16 slab) against the slab walk. Qwen3.8's five int4 linear shapes at
+// weights (linear/prompt_int4.cl, no bf16 slab) against the slab walk. Qwen3.8's five int4 linear shapes at
 // M rows, each through
-//   l0_now  runtime/prefill/linear_l0.cc's walk as built: per 1024-column slab pf_dequant_slab, then
-//           gemm_l0 (pf_small_tile's pf_gemm_small up to 1024 rows, pf_gemm above) - the control
+//   l0_now  model/qwen38/linear_l0.cc's walk as built: per 1024-column slab linear_unpack_int4_1024, then
+//           gemm_l0 (pf_small_tile's linear_prompt_bf16_short up to 1024 rows, linear_prompt_bf16 above) - the control
 //   dq      the walk's dequants alone (every slab)
-//   qXbYsZ  pf_gemm_q4_A<X>_B<Y>_S<Z>_L<layout>: X 8-row blocks x Y 16-column atoms a sub-group, Z
+//   qXbYsZ  linear_prompt_int4_A<X>_B<Y>_S<Z>_L<layout>: X 8-row blocks x Y 16-column atoms a sub-group, Z
 //           sub-groups a work-group, ONE launch over the linear's whole N, rows padded to 8 X only
 // gate||up runs its SiLU epilogue (bf16 x), as the engine does. Synthetic weights have the real
 // shapes and, by default, independent allocations for every layer. --weights resident reproduces
@@ -44,22 +44,21 @@
 #include <utility>
 #include <vector>
 
-#include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gemm_l0.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 
-constexpr uint32_t kNs = kernels::kPfSlabWidth;
+constexpr uint32_t kNs = kernels::linear::kPfSlabWidth;
 constexpr uint32_t kMaxRows = 1024;
 
 struct Shape {
@@ -144,7 +143,7 @@ double median(std::vector<double> v) {
 // arm name -> rows -> median ms (one shape)
 using Table = std::map<std::string, std::map<uint32_t, double>>;
 
-Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefill::KernelCache& kc,
+Table run_shape(l0::Context& ctx, mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc,
                 const Shape& sh, const std::vector<uint32_t>& rows, const std::vector<Q4>& q4s, int rounds,
                 std::mt19937& rng, size_t& checks, bool layers, bool negative) {
   const uint32_t K = sh.K, N = sh.N;
@@ -203,7 +202,7 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   l0::Mem ts(ctx, l0::MemKind::Host, 64);
   uint64_t* stamp = ts.as<uint64_t>();
 
-  l0::Kernel& dq = kc(kernels::pf_dequant_slab_variant(K, N, sh.layout), "pf_dequant_slab");
+  l0::Kernel& dq = kc(kernels::linear::pf_dequant_slab_variant(K, N, sh.layout), "linear_unpack_int4_1024");
   auto deq = [&](uint32_t n0, size_t layer) {
     const auto& dw = bank[layer];
     cx.launch(dq, kNs / 16, K / 64, 1,
@@ -214,12 +213,12 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
     for (uint32_t n0 = 0; n0 < N; n0 += kNs) {
       deq(n0, layer);
       if (silu) {
-        const runtime::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, 0, 0, 0, 0};
-        runtime::prefill::gemm_l0_silu(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(),
+        const mqb::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, 0, 0, 0, 0};
+        mqb::prefill::gemm_l0_silu(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(),
                                        o.as<uint16_t>() + n0 / 2, N / 2);
       } else {
-        const runtime::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, N, 0, 0, 0};
-        runtime::prefill::gemm_l0(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(), o.as<float>() + n0, false);
+        const mqb::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, N, 0, 0, 0};
+        mqb::prefill::gemm_l0(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(), o.as<float>() + n0, false);
       }
     }
   };
@@ -228,18 +227,18 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
     const uint32_t Mt = pad_to(M, v.rows());
     const uint32_t ldc = silu ? N / 2 : N;
     auto launch = [&](const std::string& variant) {
-      l0::Kernel& g = kc(variant, "pf_gemm_q4");
+      l0::Kernel& g = kc(variant, "linear_prompt_int4");
       cx.launch(g, N / v.cols(), Mt / v.rows(), 1,   // columns first
                 {PtrArg(dx.ptr()), PtrArg(dw.words.ptr()), PtrArg(dw.scale_ptr()), PtrArg(o.ptr()), arg_val(Mt), arg_val(K),
                  arg_val(N), arg_val(K), arg_val(ldc)});
     };
     if (v.slm) {
-      launch(kernels::pf_gemm_q4_slm_variant(v.na, v.sn));
+      launch(kernels::linear::pf_gemm_q4_slm_variant(v.na, v.sn));
     } else if (v.split) {
-      launch(kernels::pf_gemm_q4_split_variant(v.na, v.sn, false));
-      launch(kernels::pf_gemm_q4_split_variant(v.na, v.sn, true));
+      launch(kernels::linear::pf_gemm_q4_split_variant(v.na, v.sn, false));
+      launch(kernels::linear::pf_gemm_q4_split_variant(v.na, v.sn, true));
     } else {
-      launch(kernels::pf_gemm_q4_variant(v.na, v.nb, v.sn, sh.layout, silu));
+      launch(kernels::linear::pf_gemm_q4_variant(v.na, v.nb, v.sn, sh.layout, silu));
     }
   };
   auto timed = [&](const std::function<void()>& launches) {
@@ -478,25 +477,25 @@ int main(int argc, char** argv) {
                 weights.c_str());
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n\n", mask ? mask : "(unset)",
                 ctx.name().c_str(), rounds);
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kc(ctx);
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kc(ctx);
     std::vector<Q4> built;
     for (const Q4& v : q4s) {
       try {
         if (v.slm) {
-          kc(kernels::pf_gemm_q4_slm_variant(v.na, v.sn), "pf_gemm_q4");
+          kc(kernels::linear::pf_gemm_q4_slm_variant(v.na, v.sn), "linear_prompt_int4");
           built.push_back(v);
           continue;
         }
         if (v.split) {
-          kc(kernels::pf_gemm_q4_split_variant(v.na, v.sn, false), "pf_gemm_q4");
-          kc(kernels::pf_gemm_q4_split_variant(v.na, v.sn, true), "pf_gemm_q4");
+          kc(kernels::linear::pf_gemm_q4_split_variant(v.na, v.sn, false), "linear_prompt_int4");
+          kc(kernels::linear::pf_gemm_q4_split_variant(v.na, v.sn, true), "linear_prompt_int4");
           built.push_back(v);
           continue;
         }
-        kc(kernels::pf_gemm_q4_variant(v.na, v.nb, v.sn, 0, false), "pf_gemm_q4");
-        kc(kernels::pf_gemm_q4_variant(v.na, v.nb, v.sn, 1, false), "pf_gemm_q4");
-        if (v.nb % 2 == 0) kc(kernels::pf_gemm_q4_variant(v.na, v.nb, v.sn, 0, true), "pf_gemm_q4");
+        kc(kernels::linear::pf_gemm_q4_variant(v.na, v.nb, v.sn, 0, false), "linear_prompt_int4");
+        kc(kernels::linear::pf_gemm_q4_variant(v.na, v.nb, v.sn, 1, false), "linear_prompt_int4");
+        if (v.nb % 2 == 0) kc(kernels::linear::pf_gemm_q4_variant(v.na, v.nb, v.sn, 0, true), "linear_prompt_int4");
         built.push_back(v);
       } catch (const std::exception&) {
         if (!q4_s.empty()) throw;

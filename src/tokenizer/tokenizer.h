@@ -13,7 +13,7 @@ namespace tok {
 
 class Tokenizer {
  public:
-  explicit Tokenizer(const std::string& tokenizer_json_path);
+  explicit Tokenizer(const std::string& path);   // a tokenizer.json or a tekken.json (b70_tok_new)
   ~Tokenizer();
   Tokenizer(const Tokenizer&) = delete("owns the loaded tokenizer; pass it by reference");
   Tokenizer& operator=(const Tokenizer&) = delete("owns the loaded tokenizer; pass it by reference");
@@ -42,11 +42,10 @@ class Tokenizer {
   // Every encode on one thread from here on: the reference a long text's encode in pieces is tested against.
   void serial();
   bool byte_level() const;   // b70_tok_byte_level
+  uint32_t leading_specials() const;   // b70_tok_leading_specials
 
  private:
   b70_tok* h_ = nullptr;
 };
-
-std::string default_tokenizer_json();
 
 }  // namespace tok

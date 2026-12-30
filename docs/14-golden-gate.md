@@ -21,21 +21,23 @@ loader, every kernel, the recorded command list and the decode loop. The referen
 implementation of each layer, on the same checkpoint. `tools/oracle/` produces the reference files
 ([its README](../tools/oracle/README.md)).
 
-For Qwen3.8-27B the prompts are English prose, Python source and Chinese text with emoji
-(`tests/golden/prompts/{prose,code,cjk}.ids`), 32 generated tokens each. All 93 rows the reference determines match exactly.
+Qwen3.8-27B, Muse Glimmer 1.5 and Inkling 2 Mini share one test, `family_judge_test`: it reads each prompt with the prompt
+pass, feeds the reference's tokens one at a time and holds every row of scores against the reference's row of the same
+context. It runs on one card (`_1_`) and on two (`_2_`). For Qwen3.8-27B the prompts are English prose, Python source,
+Chinese text with emoji and a prompt of 2,820 tokens (`tests/golden/prompts/{prose,code,cjk,long}.ids`).
 
 | Test | Covers |
 |---|---|
-| `golden_gate_test` | decode, Qwen3.8-27B with the bf16 output head |
-| `golden_gate_i8head_test`, `golden_gate_kv8_test` | the int8 output head, the int8 KV cache |
-| `prefill_gate_l0_test`, `prefill_gate_int8_test` | the bf16 and int8 prompt passes, at several chunk widths |
-| `prefill_gate_long_test`, `prefill_gate_long_int8_test` | a prompt of 2,820 tokens |
+| `family_judge_<model>_<cards>_l0_test` | the bf16 prompt pass and the decode behind it |
+| `family_judge_<model>_<cards>_int8_test` | the int8 prompt pass |
+| `family_judge_qwen38_<cards>_kv8_test` | the bf16 prompt pass over the int8 KV cache |
+| `family_answer_qwen4_<cards>_<pass>_test` | a text decode wrote against the same text read by the prompt pass, both against fp32 |
 | `qwen4exp_golden_test` | Qwen4-35B-A3B and Qwen3.8-Flash-Next, with the experts the router selects |
 | `inkling2_golden_test` | Inkling 2 Mini |
 
 ### Tied rows
 
-The reference's scores have bf16 precision, so two tokens can share the highest score exactly. Such a row is undetermined:
+`qwen4exp_golden_test` and `inkling2_golden_test` compare tokens. The reference's scores have bf16 precision, so two tokens can share the highest score exactly. Such a row is undetermined:
 the engine's token must be one of the tied tokens. Every other row must match exactly. The test computes the ties from the
 reference's scores and prints them.
 
@@ -50,8 +52,8 @@ result: only token equality does.
 ## Repeatability
 
 `replay_determinism_test` replays the recorded decode step from the same state several times and compares token ids, every
-layer's hidden state and every buffer byte for byte. `prefill_determinism_test` does the same for the prompt pass at
-several chunk widths.
+layer's hidden state and every buffer byte for byte. `family_copy_test` reads each prompt twice, the second time in two
+calls, and holds the texts equal.
 
 ## Speculative decoding
 
@@ -59,16 +61,15 @@ Every verified row must have the bits of the plain step at the same position, so
 drafter. The `verify_rows_bitwise_*` tests compare the rows of every list width with the plain step, per model, drafter and
 number of requests, on one card and under `tp`.
 
-A drafter that proposes nonsense leaves the output correct and only makes it slower. The acceptance tests
-(`inkling2_accept_test`, `inkling2_dflash_accept_test`, `qwen4_moe_dflash_test`, `qwen4exp_dflash_seqs_test`) therefore
-fail when too few drafts are kept.
+A drafter that proposes nonsense leaves the output correct and only makes it slower. `family_drafts_test`
+therefore compares the drafts the cards make over a text with those of the drafter's reference run, and fails when fewer are
+kept.
 
 ## The float32 judge
 
 Two correct bf16 implementations of a sum can differ in the last bit, and greedy decoding then picks another token where
 two candidates are almost equal. Where a mode runs another kernel than plain decoding does, both are compared with a
-float32 run of the original model on exactly the same context (`tests/golden/forced_judge.h`,
-`tests/server/spec_judge.h`). The mode passes when one of these holds:
+float32 run of the original model on exactly the same context (`tests/golden/forced_judge.h`). The mode passes when one of these holds:
 
 - its output is identical to plain decoding;
 - it disagrees with the float32 model on no more rows than plain decoding does;
@@ -92,8 +93,7 @@ out with `B70_DUMP_FORCED`, run `tools/oracle/qwen_forced.py` on them, and pass 
 
 ```sh
 ctest --test-dir build --output-on-failure -LE checkpoint     # everything that needs no model files
-ctest --test-dir build --output-on-failure -R golden_gate_test
-./build/tests/golden_gate_test <reference dir> tests/golden/prompts <snapshot>   # the full diagnostic log
+ctest --test-dir build --output-on-failure -R family_judge_qwen38
 ```
 
 A test whose model or reference files are missing exits with 77, which `ctest` reports as skipped. A skipped test is not a

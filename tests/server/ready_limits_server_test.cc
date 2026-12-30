@@ -1,5 +1,5 @@
 // What a Kubernetes deployment reads from b70-serve, over HTTP on mock engines, on the one-request server (one engine) and
-// on the scheduler path (server::Scheduler over a cli::ReplicaEngine of two mock cards):
+// on the scheduler path (two copies of the model):
 //   - GET /ready: 503 {"status":"loading"} from the LoadingListener, 200 once the Server has the port, 503
 //     {"status":"full"} while the queue would refuse the next request (GET /health stays 200 then);
 //   - --max-queued-requests: the request above the limit gets 429 with Retry-After, an OpenAI error on the OpenAI
@@ -23,7 +23,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
-#include "cli/replica_engine.h"
+#include "mqb/chat/dialects/qwen_xml.h"
 #include "server/anthropic.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
@@ -33,35 +33,22 @@ namespace {
 
 using json = nlohmann::json;
 
-// A mock card whose steps can be slow (to hold its slot) - StateMockEngine otherwise.
-struct Card : StateMockEngine {
-  std::atomic<int> step_us{0};
-  uint32_t step(const server::Sampling& s) override {
-    if (step_us != 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us.load()));
-    return StateMockEngine::step(s);
-  }
-};
-
-// One server over a mock: the one-request one (MockEngine) or, `replica`, the scheduler over two Cards (two slots).
+// One server over a mock: one copy of one request (MockEngine) or, `replica`, two copies of one request each.
 struct Fixture {
   Fixture(bool replica, size_t queue, bool limited, double timeout_s) {
-    for (Card* c : {&c0, &c1})
+    for (StateMockEngine* c : {&c0, &c1})
       for (int i = 0; i < 24; ++i) c->words.push_back(tok.id_of("w" + std::to_string(i)));
     for (int i = 0; i < 400; ++i) engine.script.push_back(tok.id_of("w" + std::to_string(i % 24)));
+    options.chat_format = &mqb::chat::qwen_xml();
     options.host = "127.0.0.1";
     options.port = 0;
     options.served_model = "mock-model";
+    options.started = R"({"model":"mock"})";   // GET /v1/status answers it as `start`
     options.eos_ids = {248046};
     options.queue_depth = queue;
     options.queue_full_429 = limited;
     options.request_timeout_s = timeout_s;
-    if (replica) {
-      batch = std::make_unique<cli::ReplicaEngine>(std::vector<cli::ReplicaEngine::Card>{{&c0, 8}, {&c1, 8}}, false,
-                                                   true);
-      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, batch.get());
-    } else {
-      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, &slots);
-    }
+    server = std::make_unique<::server::Server>(::server::Deps{tok, tmpl}, options, replica ? two : slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
@@ -71,8 +58,7 @@ struct Fixture {
     return c;
   }
   void slow(int step_ms) {
-    engine.step_ms = step_ms;
-    c0.step_us = c1.step_us = step_ms * 1000;
+    engine.step_us = c0.step_us = c1.step_us = step_ms * 1000;
   }
   // GET /v1/status until it shows `running` and `waiting` (requests sent from other threads have arrived)
   void wait_status(int running, int waiting) {
@@ -81,6 +67,7 @@ struct Fixture {
       const auto r = c.Get("/v1/status");
       CHECK(r);
       const json j = json::parse(r->body);
+      CHECK_EQ(j.at("start").at("model").get<std::string>(), std::string("mock"));
       if (j.at("running") == running && j.at("waiting") == waiting) return;
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -91,10 +78,10 @@ struct Fixture {
   MockTemplate tmpl;
   MockEngine engine;
   EngineSlots slots{engine};
-  Card c0, c1;
-  server::Options options;
-  std::unique_ptr<cli::ReplicaEngine> batch;
-  std::unique_ptr<server::Server> server;
+  StateMockEngine c0, c1;
+  EngineSlots two{{&c0}, {&c1}};
+  ::server::Options options;
+  std::unique_ptr<::server::Server> server;
 };
 
 const json kMessages = json::array({{{"role", "user"}, {"content", "What is the capital of France?"}}});
@@ -195,7 +182,7 @@ void check_full(Fixture& f) {
   CHECK_EQ(body.at("error").at("type"), json("rate_limit_error"));
 }
 
-// /ready through the load and the queue's states, and the 429 at the limit - `replica`: two running, one waiting.
+// /ready through the load and the queue's states, and the 429 at the limit: one running and one waiting a copy.
 void case_ready_and_limit(bool replica) {
   Fixture f(replica, 1, true, 0);
   if (!replica) {   // the LoadingListener on a port of its own, before the Server
@@ -225,18 +212,18 @@ void case_ready_and_limit(bool replica) {
   const int running = replica ? 2 : 1;
   std::vector<std::thread> held;
   std::atomic<int> ok{0};
-  for (int i = 0; i < running + 1; ++i) {
+  for (int i = 0; i < 2 * running; ++i) {
     held.emplace_back([&f, &ok] {
       auto client = f.client();
       const auto r = client.Post("/v1/chat/completions", chat(60).dump(), "application/json");
       CHECK(r);
       if (r->status == 200) ++ok;
     });
-    f.wait_status(std::min(i + 1, running), i + 1 > running ? 1 : 0);
+    f.wait_status(std::min(i + 1, running), std::max(0, i + 1 - running));
   }
   check_full(f);
   for (std::thread& t : held) t.join();
-  CHECK_EQ(ok.load(), running + 1);
+  CHECK_EQ(ok.load(), 2 * running);
   ready = c.Get("/ready");
   CHECK(ready);
   CHECK_EQ(ready->status, 200);

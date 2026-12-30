@@ -1,5 +1,5 @@
-// attn_v2_test - for decode attention v2 (src/kernels/attn_v2.cl)
-// against v1 (attn.cl's attn_decode + attn_reduce, M = 1).
+// attn_v2_test - for decode attention v2 (src/kernels/attention/step_walk.cl)
+// against v1 (attention/step.cl's attention_step + attention_step_reduce, M = 1).
 //
 //   attn_v2_test [<dump dir>]
 //
@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -41,14 +42,14 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/buffers.h"
-#include "runtime/control.h"
+#include "model/qwen38/buffers.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 constexpr uint32_t kQH = 24, kKvH = 4, kHD = 256, kRow = kQH * kHD;   // 6144
 constexpr uint32_t kWG = 256, kPart = 258;
-constexpr uint32_t kTgt = runtime::DecodeScratch::kAttnV2Blocks;
-constexpr uint32_t kBlock = runtime::DecodeScratch::kAttnBlock;
+constexpr uint32_t kTgt = model::q38::DecodeScratch::kAttnV2Blocks;
+constexpr uint32_t kBlock = model::q38::DecodeScratch::kAttnBlock;
 
 float bf16f(uint16_t h) {
   uint32_t u = uint32_t(h) << 16;
@@ -70,7 +71,7 @@ struct Rig {
   l0::Queue q{ctx};
   l0::Fence fence{q};
   l0::CmdList imm = l0::CmdList::immediate(ctx);
-  l0::Mem ctrl{ctx, l0::MemKind::Shared, sizeof(runtime::Control)};
+  l0::Mem ctrl{ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)};
   l0::Mem kk, vv, aq, ag, part1, part2, out;
   l0::Module m1dec, m1red;
   std::vector<std::unique_ptr<l0::Module>> m2;
@@ -83,10 +84,10 @@ struct Rig {
         part1(c, l0::MemKind::Device, size_t(kQH) * (L / kBlock) * kPart * 4),
         part2(c, l0::MemKind::Device, size_t(kQH) * kTgt * 4 * kPart * 4),
         out(c, l0::MemKind::Device, size_t(4) * kRow * 2),
-        m1dec(c, kernels::path(kernels::attn_decode_variant(1, L, kBlock))),
-        m1red(c, kernels::path(kernels::attn_reduce_variant(1, L, kBlock))) {
+        m1dec(c, kernels::path(kernels::attention::attn_decode_variant(1, L, kBlock))),
+        m1red(c, kernels::path(kernels::attention::attn_reduce_variant(1, L, kBlock))) {
     for (uint32_t M = 1; M <= 4; ++M)
-      m2.push_back(std::make_unique<l0::Module>(c, kernels::path(kernels::attn_v2_variant(M, kTgt))));
+      m2.push_back(std::make_unique<l0::Module>(c, kernels::path(kernels::attention::attn_v2_variant(M, kTgt))));
   }
   void upload(void* dev, const void* host, size_t bytes) {
     constexpr size_t kChunk = 64ul << 20;
@@ -101,12 +102,12 @@ struct Rig {
   }
   // v2 == false: v1 at M = 1. Returns attn_out [M][6144].
   std::vector<uint16_t> run(bool v2, uint32_t M, uint32_t pos) {
-    auto* c = ctrl.as<runtime::Control>();
-    *c = runtime::Control{};
+    auto* c = ctrl.as<mqb::blocks::Control>();
+    *c = mqb::blocks::Control{};
     c->pos = pos;
     c->n_active = M;
-    l0::Kernel dec(v2 ? *m2[M - 1] : m1dec, v2 ? "attn_decode_v2" : "attn_decode");
-    l0::Kernel red(v2 ? *m2[M - 1] : m1red, v2 ? "attn_reduce_v2" : "attn_reduce");
+    l0::Kernel dec(v2 ? *m2[M - 1] : m1dec, v2 ? "attention_step_walk" : "attention_step");
+    l0::Kernel red(v2 ? *m2[M - 1] : m1red, v2 ? "attention_step_walk_reduce" : "attention_step_reduce");
     l0::Mem& part = v2 ? part2 : part1;
     dec.group_size(kWG);
     dec.arg_ptr(0, ctrl.ptr());

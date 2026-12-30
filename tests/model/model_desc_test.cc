@@ -1,4 +1,4 @@
-// the model descriptor, and a real Qwen3.8 export's config.json held to it (tests/loader/ct/). Host-only (no device, no
+// the model descriptor, and a real Qwen3.8 export's config.json held to it (tests/model/qwen38/). Host-only (no device, no
 // checkpoint).
 #include <cstdio>
 #include <stdexcept>
@@ -6,13 +6,14 @@
 #include <vector>
 #include "check.h"
 #include "common/json.h"
-#include "loader/small_layout.h"
-#include "model/model_desc.h"
+#include "embeds/test_data.h"
+#include "mqb/blocks/delta_block.h"
+#include "model/qwen38/desc.h"
 
 namespace {
 
-using model::LayerKind;
-using model::LinearId;
+using mqb::blocks::LayerKind;
+using mqb::blocks::LinearId;
 using model::ModelDesc;
 
 // Layer-kind counts and the FA pattern, from the descriptor's own layer list.
@@ -54,11 +55,11 @@ void check_layers(const ModelDesc& d) {
   // a||b in the checkpoint's form. Bf16 is the table row itself (nothing about
   // a bf16 a||b moved); the int4 row keeps its contract - K hidden, the same two parts, the
   // same padded N (ab_out / AB_STRIDE) - as an S 1 GEMV writing ab_out directly.
-  CHECK(&d.ab(model::WeightKind::Bf16) == &d.linear(LinearId::AB));
-  CHECK(d.linear(LinearId::AB).kind == model::WeightKind::Bf16);
-  const model::FusedLinear& ab4 = d.ab(model::WeightKind::Int4);
-  CHECK(ab4.id == LinearId::AB && ab4.kind == model::WeightKind::Int4 &&
-        ab4.fuse == model::Fuse::Concat);
+  CHECK(&d.ab(mqb::blocks::WeightKind::Bf16) == &d.linear(LinearId::AB));
+  CHECK(d.linear(LinearId::AB).kind == mqb::blocks::WeightKind::Bf16);
+  const mqb::blocks::FusedLinear& ab4 = d.ab(mqb::blocks::WeightKind::Int4);
+  CHECK(ab4.id == LinearId::AB && ab4.kind == mqb::blocks::WeightKind::Int4 &&
+        ab4.fuse == mqb::blocks::Fuse::Concat);
   CHECK(ab4.parts == d.linear(LinearId::AB).parts);
   CHECK_EQ(ab4.pad_n, d.gdn_ab_n());
   CHECK_EQ(ab4.shape.K, d.hidden);
@@ -67,7 +68,7 @@ void check_layers(const ModelDesc& d) {
   CHECK_EQ(ab4.shape.layout, uint32_t(1));
   bool int8_refused = false;
   try {
-    (void)d.ab(model::WeightKind::Int8);
+    (void)d.ab(mqb::blocks::WeightKind::Int8);
   } catch (const std::invalid_argument&) {
     int8_refused = true;
   }
@@ -82,34 +83,14 @@ void check_layers(const ModelDesc& d) {
   CHECK_EQ(d.shape(LinearId::OProj).N, d.hidden);
   CHECK_EQ(d.shape(LinearId::LmHead).K, d.hidden);
   CHECK_EQ(d.shape(LinearId::LmHead).N, model::Qwen35::kVocab);
-  for (model::WeightKind k :
-       {model::WeightKind::Bf16, model::WeightKind::Int4, model::WeightKind::Int8})
+  for (mqb::blocks::WeightKind k :
+       {mqb::blocks::WeightKind::Bf16, mqb::blocks::WeightKind::Int4, mqb::blocks::WeightKind::Int8})
     CHECK_EQ(d.lm_head(k).shape.K, d.hidden);
-  // The small-tensor tables follow the shapes and tile the descriptor's blocks.
-  const loader::SmallLayout sl = d.small_layout();
-  CHECK_EQ(sl.norms_off_post, size_t(d.hidden) * 4);
-  CHECK_EQ(sl.gdn_off_nega, size_t(d.gdn_conv_dim()) * 4 * 4);
-  CHECK_EQ(sl.final_norm_bytes, size_t(d.hidden) * 4);
-  for (const model::LayerDesc& ld : {layers[0], layers[3]}) {
-    size_t norms_b = 0, kind_b = 0;
-    for (const auto& t : ld.small_tensors)
-      (t.block == model::SmallBlock::Norms ? norms_b : kind_b) +=
-          size_t(t.elems) * (t.bake == model::SmallBake::PlainBf16 ? 2 : 4);
-    CHECK_EQ(norms_b, sl.norms_block_bytes);
-    CHECK_EQ(kind_b, ld.kind == LayerKind::FA ? loader::kFaBlockBytes : sl.gdn_block_bytes);
-  }
-  CHECK_EQ(layers[0].small_tensors[0].elems, d.hidden);
-  CHECK_EQ(layers[0].small_tensors[1].offset, uint32_t(sl.norms_off_post));
-  CHECK_EQ(layers[0].small_tensors[2].elems, d.gdn_conv_dim() * 4u);   // conv1d [C][1][4]
-  CHECK_EQ(layers[0].small_tensors[3].elems, d.gdn_v_heads);            // A_log
-  CHECK_EQ(layers[0].small_tensors[3].offset, uint32_t(sl.gdn_off_nega));
-  CHECK_EQ(layers[0].small_tensors[4].elems, d.gdn_v_heads);            // dt_bias
-  CHECK_EQ(layers[0].small_tensors[4].offset, uint32_t(sl.gdn_off_dtbias));
-  CHECK_EQ(layers[0].small_tensors[5].offset, uint32_t(sl.gdn_off_gated_norm));
-  CHECK_EQ(layers[3].small_tensors[0].elems, d.hidden);
+  // The small weights follow the shapes.
+  CHECK_EQ(d.delta_block().decay, size_t(d.gdn_conv_dim()) * 4 * 4);
   // Every shape is kernel-legal: N%64, K%64, S | K/64; and the
   // 1024-column slab / 1024-blocked Hadamard alignment holds.
-  for (size_t i = 0; i < model::kLinearCount; ++i) {
+  for (size_t i = 0; i < mqb::blocks::kLinearCount; ++i) {
     const auto& s = d.shape(static_cast<LinearId>(i));
     CHECK_EQ(s.N % 64, uint32_t(0));
     CHECK_EQ(s.K % 64, uint32_t(0));
@@ -136,17 +117,6 @@ void check_qwen38_shapes(const ModelDesc& d) {
   CHECK_EQ(d.fa_gqa(), uint32_t(6));
   CHECK(!d.tied_embeddings);
   CHECK_EQ(d.mtp_intermediate, uint32_t(17408));
-  CHECK_EQ(d.mtp_checkpoint_bytes(), size_t(849398784));    // docs/03-models.md: 0.849 GB
-  CHECK_EQ(d.mtp_checkpoint_tensors(), size_t(15));
-  const loader::SmallLayout sl = d.small_layout();
-  const loader::SmallLayout& q = loader::kQwen38Small;
-  CHECK_EQ(sl.norms_off_post, q.norms_off_post);
-  CHECK_EQ(sl.norms_block_bytes, q.norms_block_bytes);
-  CHECK_EQ(sl.gdn_off_nega, q.gdn_off_nega);
-  CHECK_EQ(sl.gdn_off_dtbias, q.gdn_off_dtbias);
-  CHECK_EQ(sl.gdn_off_gated_norm, q.gdn_off_gated_norm);
-  CHECK_EQ(sl.gdn_block_bytes, q.gdn_block_bytes);
-  CHECK_EQ(sl.final_norm_bytes, q.final_norm_bytes);
   // The kernel-name suffixes are empty: every Qwen3.8 binary keeps its name.
   CHECK_EQ(d.hidden_suffix(), std::string());
   CHECK_EQ(d.gdn_suffix(), std::string());
@@ -170,46 +140,15 @@ int main() {
   CHECK_EQ(q.shape(LinearId::GateUp).S, uint32_t(8));
   CHECK_EQ(q.shape(LinearId::Down).K, uint32_t(17408));
   CHECK_EQ(q.shape(LinearId::Down).S, uint32_t(4));
-  CHECK(&model::desc_for_architecture("Qwen3_5ForConditionalGeneration") == &q);
 
-  CHECK_EQ(q.doc_w, 15.519e9);
   CHECK_EQ(q.vocab_used, model::Qwen35::kVocabUsed);
 
   // The FFN's partials for the next residual fold: the dense down's S.
   CHECK_EQ(q.ffn_fold_s(), uint32_t(4));
-  model::require_loadable(q);
-  // Ornith 1.5 35B-A3B (the Qwen3.5 MoE) is refused by name, with the one line b70-serve / b70-decode print.
-  bool moe_refused = false;
-  try {
-    model::desc_for_architecture("Qwen3_5MoeForConditionalGeneration");
-  } catch (const std::runtime_error& e) {
-    moe_refused = std::string(e.what()) == model::kQwen35MoeRefusal;
-  }
-  CHECK(moe_refused);
-
-  // An unknown architecture throws, naming it and the supported one.
-  bool threw = false;
-  try {
-    model::desc_for_architecture("LlamaForCausalLM");
-  } catch (const std::runtime_error& e) {
-    const std::string w = e.what();
-    threw = w.find("LlamaForCausalLM") != std::string::npos &&
-            w.find("Qwen3_5ForConditionalGeneration") != std::string::npos;
-  }
-  CHECK(threw);
-  // Agnes 3.0 Flash's architecture is refused by name.
-  bool agnes_refused = false;
-  try {
-    model::desc_for_architecture("AgnesForConditionalGeneration");
-  } catch (const std::runtime_error& e) {
-    const std::string w = e.what();
-    agnes_refused = w.find("Agnes 3.0 Flash") != std::string::npos && w.find("not supported") != std::string::npos;
-  }
-  CHECK(agnes_refused);
 
   // config.json: a real export passes; one GDN width off is refused naming the key and both values.
   static constexpr char kConfig[] = {
-#embed "../loader/ct/redhatai-qwen3.8-27b-int4.config.json" suffix(, 0)
+#embed "qwen38/config.json" suffix(, 0)
   };
   std::string config = kConfig;
   model::check_qwen38_config(q, common::json::parse(config));

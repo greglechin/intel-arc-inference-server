@@ -1,7 +1,7 @@
 // Inkling's int8 cache kernels against src/common/kv8.h at head_dim 128.
 //   * the writer: the fused prep's INK_KV8 build stores encode_n<128> of exactly the bf16 rows the default build
 //     stores, and q rotated by rotate_q_n<128> of the default build's q - bitwise;
-//   * the readers: kol_attn's KV8 decode (M 1 and 8) and kol_pf_attn's KV8 prompt flash over a cache encoded by
+//   * the readers: attention_step_window's KV8 decode (M 1 and 8) and attention_prompt_window's KV8 prompt flash over a cache encoded by
 //     kv8.h, against a double-precision twin on the same codes (relative bias, per-token sink, un-rotation, gate);
 //     the flash also bitwise across a split of its rows.
 // inkling2_kv8_test [BASELINE_KERNEL_DIR]: the readers also run from another build's binaries (an earlier reader form)
@@ -18,17 +18,18 @@
 #include "check.h"
 #include "common/bf16.h"
 #include "common/kv8.h"
-#include "kernels/inkling2_kernels.h"
+#include "kernels/attention/kernels.h"
+#include "kernels/kernels.h"
+#include "kernels/shapes.h"
 #include "l0/cmdlist.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
-#include "runtime/control.h"
+#include "mqb/blocks/control.h"
 
 namespace {
-namespace ink = kernels::inkling2;
 namespace kv8 = common::kv8;
-using D = ink::D;
+using D = kernels::InklingDesc;
 constexpr uint32_t HD = D::head_dim, KV = D::kv_heads, Q = D::q_heads, KW = D::kv_n, REL = D::relative_dim,
                    EXT = D::relative_extent;
 
@@ -148,7 +149,7 @@ int main(int argc, char** argv) {
     fill(kt, 37, 7, 1 / 16.f); fill(vt, 41, 9, 1 / 16.f); fill(kd, 43, 5, 1 / 32.f); fill(vd, 47, 7, 1 / 32.f);
     for (auto& x : qs) x += 1.f;
     for (auto& x : rs) x += 1.f;
-    std::vector<runtime::Control> control(1);
+    std::vector<mqb::blocks::Control> control(1);
     control[0].pos = pos;
     control[0].n_active = M;
     auto ctrl = upload(control);
@@ -160,8 +161,8 @@ int main(int argc, char** argv) {
     auto q0 = upload(q), r0 = upload(rel);
     std::vector<uint16_t> c16(size_t(rows) * KW);
     auto ck16 = upload(c16), cv16 = upload(c16);
-    l0::Module plain(ctx, kernels::path(std::string(ink::kPrep) + "_FUSED"));
-    auto prep = plain.kernel("ink_qkv_prep");
+    l0::Module plain(ctx, kernels::path(std::string(kernels::attention::kPrepRelative) + "_FUSED"));
+    auto prep = plain.kernel("attention_prep_relative_qkv");
     prep.group_size(HD);
     args(prep, q0.ptr(), r0.ptr(), qsd.ptr(), rsd.ptr(), kdv.ptr(), vdv.ptr(), khd.ptr(), vhd.ptr(), ktd.ptr(),
          vtd.ptr(), kpd.ptr(), vpd.ptr(), ck16.ptr(), cv16.ptr(), ctrl.ptr(), ring, eps, clip, r_clip, floor, alpha);
@@ -171,8 +172,8 @@ int main(int argc, char** argv) {
     std::vector<int8_t> c8(size_t(rows) * KW);
     std::vector<uint16_t> s8(size_t(rows) * KV);
     auto ck8 = upload(c8), cv8 = upload(c8), ks8 = upload(s8), vs8 = upload(s8);
-    l0::Module int8(ctx, kernels::path(std::string(ink::kPrep) + "_FUSED_KV8"));
-    auto prep8 = int8.kernel("ink_qkv_prep");
+    l0::Module int8(ctx, kernels::path(std::string(kernels::attention::kPrepRelative) + "_FUSED_KV8"));
+    auto prep8 = int8.kernel("attention_prep_relative_qkv");
     prep8.group_size(HD);
     args(prep8, q8.ptr(), r8.ptr(), qsd.ptr(), rsd.ptr(), kdv.ptr(), vdv.ptr(), khd.ptr(), vhd.ptr(), ktd.ptr(),
          vtd.ptr(), kpd.ptr(), vpd.ptr(), ck8.ptr(), cv8.ptr(), ks8.ptr(), vs8.ptr(), ctrl.ptr(), ring, eps, clip,
@@ -223,20 +224,20 @@ int main(int argc, char** argv) {
     return base ? baseline + "/" + name + ".bin" : kernels::path(name);
   };
   for (const uint32_t M : {1u, 8u}) {
-    std::vector<runtime::Control> control(1);
+    std::vector<mqb::blocks::Control> control(1);
     control[0].pos = pos;
     control[0].n_active = M;
     auto ctrl = upload(control);
-    std::vector<float> parts(size_t(Q) * ink::kPartitions * M * (HD + 2));
+    std::vector<float> parts(size_t(Q) * kernels::attention::kWindowPartitions * M * (HD + 2));
     std::vector<uint16_t> out(M * D::q_n);
     auto pd = upload(parts), od = upload(out);
     const auto run_decode = [&](bool base) {
-      l0::Module attn(ctx, bin(ink::attn(M, false) + "_KV8", base));
-      auto decode = attn.kernel("kol_attn_decode");
+      l0::Module attn(ctx, bin(kernels::attention::step_window(M, false) + "_KV8", base));
+      auto decode = attn.kernel("attention_step_window");
       decode.group_size(HD);
       args(decode, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ksd.ptr(), vsd.ptr(), pd.ptr(), rd.ptr(), td.ptr());
-      list.launch(decode, KV, ink::kPartitions);
-      auto reduce = attn.kernel("kol_attn_reduce");
+      list.launch(decode, KV, kernels::attention::kWindowPartitions);
+      auto reduce = attn.kernel("attention_step_window_reduce");
       reduce.group_size(HD);
       args(reduce, ctrl.ptr(), pd.ptr(), od.ptr(), sd.ptr(), gd.ptr());
       list.launch(reduce, Q, M);
@@ -247,15 +248,15 @@ int main(int argc, char** argv) {
     out = run_decode(false);
     if (!baseline.empty()) CHECK(run_decode(true) == out);
     if (M > 1) {   // a deep verify's attention, the split prompt flash on Control (32 spans), matches too
-      l0::Module verify(ctx, kernels::path(ink::prefill_attn(false) + "_KV8_PAIR_VERIFY"));
-      auto flash = verify.kernel("kol_pf_flash_attn");
-      flash.group_size(ink::kPrefillAttnGroup);
+      l0::Module verify(ctx, kernels::path(kernels::attention::prompt_window(false) + "_KV8_PAIR_VERIFY"));
+      auto flash = verify.kernel("attention_prompt_window");
+      flash.group_size(kernels::attention::kPromptWindowGroup);
       args(flash, qd.ptr(), kc.ptr(), vc.ptr(), ksd.ptr(), vsd.ptr(), od.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(),
            gd.ptr(), pd.ptr());
-      list.launch(flash, 1, KV, ink::kPartitions);
-      auto merge = verify.kernel("kol_pf_flash_merge");
+      list.launch(flash, 1, KV, kernels::attention::kWindowPartitions);
+      auto merge = verify.kernel("attention_prompt_window_merge");
       merge.group_size(HD);
-      args(merge, pd.ptr(), od.ptr(), ctrl.ptr(), ink::kPartitions, sd.ptr(), gd.ptr());
+      args(merge, pd.ptr(), od.ptr(), ctrl.ptr(), kernels::attention::kWindowPartitions, sd.ptr(), gd.ptr());
       list.launch(merge, Q, M);
       std::vector<uint16_t> got(out.size());
       download(got, od);
@@ -280,10 +281,11 @@ int main(int argc, char** argv) {
   {
     std::vector<uint16_t> all(C * D::q_n), split(all.size());
     auto od = upload(all);
-    l0::Module module(ctx, kernels::path(ink::prefill_attn(false) + "_KV8"));
+    l0::Module module(ctx, kernels::path(kernels::attention::prompt_window(false) + "_KV8"));
     std::unique_ptr<l0::Module> base_module;
-    if (!baseline.empty()) base_module = std::make_unique<l0::Module>(ctx, bin(ink::prefill_attn(false) + "_KV8", true));
-    auto kernel = module.kernel("kol_pf_flash_attn");
+    if (!baseline.empty()) base_module = std::make_unique<l0::Module>(ctx,
+        bin(kernels::attention::prompt_window(false) + "_KV8", true));
+    auto kernel = module.kernel("attention_prompt_window");
     kernel.group_size(16);
     const auto launch = [&](l0::Kernel& k, uint32_t first, uint32_t n) {
       args(k, static_cast<float*>(qd.ptr()) + first * D::q_n, kc.ptr(), vc.ptr(), ksd.ptr(), vsd.ptr(),
@@ -303,9 +305,9 @@ int main(int argc, char** argv) {
     // The bound PAIR form (16 rows of a head on two sub-groups, a kv head's q heads a work-group, P s_v as one bf16 P):
     // against the twin below, bitwise across a split.
     {
-      l0::Module pair_module(ctx, kernels::path(ink::prefill_attn(false) + "_KV8_PAIR"));
-      auto pair = pair_module.kernel("kol_pf_flash_attn");
-      pair.group_size(ink::kPrefillAttnGroup);
+      l0::Module pair_module(ctx, kernels::path(kernels::attention::prompt_window(false) + "_KV8_PAIR"));
+      auto pair = pair_module.kernel("attention_prompt_window");
+      pair.group_size(kernels::attention::kPromptWindowGroup);
       const auto run_pair = [&](uint32_t first, uint32_t n) {
         args(pair, static_cast<float*>(qd.ptr()) + first * D::q_n, kc.ptr(), vc.ptr(), ksd.ptr(), vsd.ptr(),
              static_cast<uint16_t*>(od.ptr()) + first * D::q_n, pos + first, n,
@@ -323,7 +325,7 @@ int main(int argc, char** argv) {
     }
     std::puts("Inkling int8 cache prompt flash: the PAIR form is bitwise across a split");
     if (base_module) {
-      auto base_kernel = base_module->kernel("kol_pf_flash_attn");
+      auto base_kernel = base_module->kernel("attention_prompt_window");
       base_kernel.group_size(16);
       launch(base_kernel, 0, C);
       std::vector<uint16_t> base(all.size());
@@ -344,9 +346,9 @@ int main(int argc, char** argv) {
     // The int8 prompt pass's form (KV8_I8S): int8 scores from q quantised per row and head (amax / 127 over the bf16
     // q), against the twin on that q8 x s; bitwise across a split.
     {
-      l0::Module i8s_module(ctx, kernels::path(ink::prefill_attn(false) + "_KV8_I8S_PAIR"));
-      auto i8s = i8s_module.kernel("kol_pf_flash_attn");
-      i8s.group_size(ink::kPrefillAttnGroup);
+      l0::Module i8s_module(ctx, kernels::path(kernels::attention::prompt_window(false) + "_KV8_I8S_PAIR"));
+      auto i8s = i8s_module.kernel("attention_prompt_window");
+      i8s.group_size(kernels::attention::kPromptWindowGroup);
       const auto run_i8s = [&](uint32_t first, uint32_t n) {
         args(i8s, static_cast<float*>(qd.ptr()) + first * D::q_n, kc.ptr(), vc.ptr(), ksd.ptr(), vsd.ptr(),
              static_cast<uint16_t*>(od.ptr()) + first * D::q_n, pos + first, n,

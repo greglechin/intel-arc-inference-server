@@ -10,7 +10,7 @@
 #ifndef KV8_PROBE_KIND
 #define KV8_PROBE_KIND 0
 #endif
-// The model's dimensions (model::Qwen35; FA heads as attn.cl bakes them).
+// The model's dimensions (model::Qwen35; FA heads as attention/step.cl bakes them).
 #define Q_HEADS 24
 #define KV_HEADS 4
 #define GQA 6
@@ -85,19 +85,19 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 
 #if KV8_DEC
 // ---------------------------------------------------------------------------
-// attn_decode_v2_kv8 / attn_reduce_v2_kv8 - attn_v2.cl's pair (its header is the
+// attention_step_walk_kv8 / attention_step_walk_reduce_kv8 - attention/step_walk.cl's pair (its header is the
 // contract: per-row stride ppw(L), grid (4, TGT), partials [24][TGT][M][258], verify rows
 // bitwise the M = 1 steps), with the loads replaced and the reduce's un-rotation added.
 //
-//   attn_decode_v2_kv8(ctrl, attn_q, kv_k, k_scale, kv_v, v_scale, attn_part)
-//   attn_reduce_v2_kv8(ctrl, attn_part, attn_gate, attn_out)
+//   attention_step_walk_kv8(ctrl, attn_q, kv_k, k_scale, kv_v, v_scale, attn_part)
+//   attention_step_walk_reduce_kv8(ctrl, attn_part, attn_gate, attn_out)
 //
 // K: sub-group s owns position p; lane l's 16 elements are dims l + 16 t (two uchar8
-//    sub-group block reads, attn_v2.cl's order), dequantised as float(q8) * f16f(scale[p]).
+//    sub-group block reads, attention/step_walk.cl's order), dequantised as float(q8) * f16f(scale[p]).
 // V: work-item d's 16 values of the wave, dim d of positions p0 .. p0 + 15, plain loads
 //    (lanes read 16 consecutive bytes), zero past `last` (the 2D read's surface height in
 //    the bf16 kernel), dequantised the same way.
-// The online softmax and its orders are attn_v2.cl's, unchanged.
+// The online softmax and its orders are attention/step_walk.cl's, unchanged.
 // ---------------------------------------------------------------------------
 #ifndef M
 #define M 1
@@ -123,7 +123,7 @@ inline float kv8_unrotate(float y, uint i, __local float* buf) {
 #define PER_LANE 16
 #define PART 258
 #define NPR (M * GQA)
-#define SSCALE 0.0625f       /* attn_v2's EXP2 = 0 form: exp and 1/16 */
+#define SSCALE 0.0625f       /* attention_step_walk's EXP2 = 0 form: exp and 1/16 */
 #define EXPF(x) exp(x)
 
 inline uint v2_ppw(uint len) {
@@ -173,7 +173,7 @@ inline void load_v8(__global const char* restrict kv_v, __global const ushort* r
 
 __attribute__((reqd_work_group_size(KV8_WG, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
+__kernel void attention_step_walk_kv8(__global const uint* restrict ctrl,
                                  __global const float* restrict attn_q,
 #ifndef BATCH_ROWS
                                  __global const char* restrict kv_k,
@@ -213,7 +213,7 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
   const bool live1 = msplit < n_act && blk * s1 < pos + n_act;
   if (!live0 && !live1) return;
 #else
-  uint rp[M], rs[M], rb[M];   // attn_v2.cl's BATCH_ROWS build, line for line
+  uint rp[M], rs[M], rb[M];   // attention/step_walk.cl's BATCH_ROWS build, line for line
   bool live = false;
   for (uint m = 0; m < M; ++m) {
     rp[m] = m < n_act ? rows[m * BROW_WORDS + BROW_POS] : 0u;
@@ -336,10 +336,10 @@ __kernel void attn_decode_v2_kv8(__global const uint* restrict ctrl,
   }
 }
 
-// attn_reduce_v2's merge, then o = acc / sm un-rotated across the work-group (work-item
-// d = dim d), then attn.cl's gated chain on the un-rotated value.
+// attention_step_walk_reduce's merge, then o = acc / sm un-rotated across the work-group (work-item
+// d = dim d), then attention/step.cl's gated chain on the un-rotated value.
 __attribute__((reqd_work_group_size(KV8_WG, 1, 1)))
-__kernel void attn_reduce_v2_kv8(__global const uint* restrict ctrl,
+__kernel void attention_step_walk_reduce_kv8(__global const uint* restrict ctrl,
                                  __global const float* restrict attn_part,
                                  __global const float* restrict attn_gate,
                                  __global ushort* restrict attn_out

@@ -1,11 +1,11 @@
-// Inkling's int8 prompt pass with its operands from fp32 (runtime/prefill/fp32_operands.h: ink_mix, ink_ctrl,
+// Inkling's int8 prompt pass with its operands from fp32 (mqb/prefill/fp32_operands.h: ink_mix, ink_ctrl,
 // ink_wo), against the CPU reference of the rotation and quantisation (tests/kernels/rotq_ref.h: signs D_K, H_256,
 // 1 / 16; one scale a row, or a 64-k group's):
-//   - ink_int8.cl's quantisers over fp32 rows (`_F32`, K 1536 / 2304 / 3072): every word and scale the reference's;
+//   - linear/prompt_int8_rot256.cl's quantisers over fp32 rows (`_F32`, K 1536 / 2304 / 3072): every word and scale the reference's;
 //     rows of bf16 values give the bf16 form's bytes (one scale a row);
-//   - the prompt glue's `_Q` / `_Q64` builds (one card's and a tp card's): ink_depth_mix_norm (three streams),
-//     ink_norm, ink_post_mix_norm write the bf16 form's rows bitwise, and their int8 rows and scales are the
-//     reference's of the fp32 row the `_DUMP` build dumps (whose rounding is the bf16 row); ink_prefill_controller's
+//   - the prompt glue's `_Q` / `_Q64` builds (one card's and a tp card's): residual_conv_mix_depth_norm (three streams),
+//     residual_conv_mix_norm, residual_conv_mix_post_norm write the bf16 form's rows bitwise, and their int8 rows and scales are the
+//     reference's of the fp32 row the `_DUMP` build dumps (whose rounding is the bf16 row); residual_conv_mix_prompt_controller's
 //     int8 rows likewise, its bf16 rows the rounding of that fp32 row (its mixes stay fp32: they may part from the bf16
 //     form's rows - counted and printed, within 2 bf16 ulp);
 //   - the prompt flash's `_F32` forms (one card and tp, window and full, the bf16 and the int8 cache's int8-score
@@ -21,8 +21,10 @@
 
 #include "check.h"
 #include "common/bf16.h"
-#include "kernels/inkling2_kernels.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
+#include "kernels/residual/kernels.h"
+#include "kernels/shapes.h"
 #include "l0/cmdlist.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
@@ -30,8 +32,7 @@
 #include "rotq_ref.h"
 
 namespace {
-namespace ink = kernels::inkling2;
-using D = ink::D;
+using D = kernels::InklingDesc;
 using common::bf16_to_f32;
 using common::f32_to_bf16;
 constexpr uint32_t H = D::hidden;
@@ -92,7 +93,7 @@ int main() {
     list.launch(k, gx, gy, gz);
   };
 
-  // 1. ink_int8.cl's quantisers over fp32 rows
+  // 1. linear/prompt_int8_rot256.cl's quantisers over fp32 rows
   for (const uint32_t K : {1536u, 2304u, 3072u}) {
     constexpr uint32_t M = 37;
     std::vector<float> x(size_t(M) * K), xb(x.size());
@@ -104,17 +105,17 @@ int main() {
     for (size_t i = 0; i < x.size(); ++i) xw[i] = f32_to_bf16(x[i]);
     auto xd = upload(x), xbd = upload(xb), xwd = upload(xw);
     l0::Mem q(ctx, l0::MemKind::Device, size_t(M) * K), sc(ctx, l0::MemKind::Device, size_t(M) * (K / 64) * 4);
-    l0::Module f32m(ctx, kernels::path("ink_int8_K" + std::to_string(K) + "_F32"));
-    l0::Module bf16m(ctx, kernels::path("ink_int8_K" + std::to_string(K)));
+    l0::Module f32m(ctx, kernels::path("linear_prompt_int8_rot256_K" + std::to_string(K) + "_F32"));
+    l0::Module bf16m(ctx, kernels::path("linear_prompt_int8_rot256_K" + std::to_string(K)));
     for (const bool grouped : {false, true}) {
-      const char* entry = grouped ? "ink_quant_rot_g64" : "ink_quant_rot";
+      const char* entry = grouped ? "linear_prompt_int8_rot256_quant_g64" : "linear_prompt_int8_rot256_quant";
       const size_t ns = size_t(M) * (grouped ? K / 64 : 1);
       std::vector<int8_t> wq;
       std::vector<float> ws;
       reference(x.data(), M, K, grouped, wq, ws);
       run(f32m, entry, 16 * K / 256, M, 1, 1, xd.ptr(), q.ptr(), sc.ptr());
       const size_t bad = differ(read(q, int8_t{}, wq.size()), read(sc, 0.f, ns), wq, ws);
-      std::printf("ink_int8_K%u_F32 %s: %zu of %zu words / scales differ from rotq_ref\n", K, entry, bad,
+      std::printf("linear_prompt_int8_rot256_K%u_F32 %s: %zu of %zu words / scales differ from rotq_ref\n", K, entry, bad,
                   wq.size() + ns);
       CHECK_EQ(bad, 0u);
       if (!grouped) {   // bf16 values as fp32: the bf16 form's bytes
@@ -129,7 +130,8 @@ int main() {
   }
 
   // 2. the prompt glue's `_Q` / `_Q64` builds, one card's and a tp card's
-  for (const std::string& base : {std::string(ink::kPrefillGlue), std::string(ink::kTpPrefillGlue)}) {
+  for (const std::string& base : {std::string(kernels::residual::kConvMixPrompt),
+      std::string(kernels::residual::kTpConvMixPrompt)}) {
     constexpr uint32_t rows = 37, count = 3;
     const float eps = 1e-6f;
     const auto values = [&](size_t n, float scale) {
@@ -184,33 +186,33 @@ int main() {
       if (bf16_same) CHECK_EQ(moved, 0u);
       else CHECK(worst <= 2);
     };
-    // ink_depth_mix_norm, three streams (grid: streams, rows)
-    run(plain, "ink_depth_mix_norm", 128, 3, rows, 1, bank.ptr(), query.ptr(), want.ptr(), count, rows, eps, g0.ptr(),
+    // residual_conv_mix_depth_norm, three streams (grid: streams, rows)
+    run(plain, "residual_conv_mix_depth_norm", 128, 3, rows, 1, bank.ptr(), query.ptr(), want.ptr(), count, rows, eps, g0.ptr(),
         g1.ptr(), g2.ptr(), last.ptr(), 0u);
-    run(qm, "ink_depth_mix_norm", 144, 3, rows, 1, bank.ptr(), query.ptr(), got.ptr(), count, rows, eps, g0.ptr(),
+    run(qm, "residual_conv_mix_depth_norm", 144, 3, rows, 1, bank.ptr(), query.ptr(), got.ptr(), count, rows, eps, g0.ptr(),
         g1.ptr(), g2.ptr(), last.ptr(), 0u, xq.ptr(), xs.ptr());
-    run(qd, "ink_depth_mix_norm", 144, 3, rows, 1, bank.ptr(), query.ptr(), got.ptr(), count, rows, eps, g0.ptr(),
+    run(qd, "residual_conv_mix_depth_norm", 144, 3, rows, 1, bank.ptr(), query.ptr(), got.ptr(), count, rows, eps, g0.ptr(),
         g1.ptr(), g2.ptr(), last.ptr(), 0u, xq2.ptr(), xs2.ptr(), dump.ptr());
-    check("ink_depth_mix_norm _Q", 3, false, true);
-    // ink_norm, a weighted norm (layer 0's)
-    run(plain, "ink_norm", 128, rows, 1, 1, raw.ptr(), nullptr, g0.ptr(), want.ptr(), eps);
-    run(qm, "ink_norm", 144, rows, 1, 1, raw.ptr(), nullptr, g0.ptr(), got.ptr(), eps, xq.ptr(), xs.ptr());
-    run(qd, "ink_norm", 144, rows, 1, 1, raw.ptr(), nullptr, g0.ptr(), got.ptr(), eps, xq2.ptr(), xs2.ptr(),
+    check("residual_conv_mix_depth_norm _Q", 3, false, true);
+    // residual_conv_mix_norm, a weighted norm (layer 0's)
+    run(plain, "residual_conv_mix_norm", 128, rows, 1, 1, raw.ptr(), nullptr, g0.ptr(), want.ptr(), eps);
+    run(qm, "residual_conv_mix_norm", 144, rows, 1, 1, raw.ptr(), nullptr, g0.ptr(), got.ptr(), eps, xq.ptr(), xs.ptr());
+    run(qd, "residual_conv_mix_norm", 144, rows, 1, 1, raw.ptr(), nullptr, g0.ptr(), got.ptr(), eps, xq2.ptr(), xs2.ptr(),
         dump.ptr());
-    check("ink_norm _Q", 1, false, true);
-    // ink_post_mix_norm over the attention residual, one scale a row and a 64-k group's
+    check("residual_conv_mix_norm _Q", 1, false, true);
+    // residual_conv_mix_post_norm over the attention residual, one scale a row and a 64-k group's
     for (const bool grouped : {false, true}) {
       l0::Module& a = grouped ? q64 : qm;
       l0::Module& b = grouped ? q64d : qd;
-      run(plain, "ink_post_mix_norm", 128, rows, 1, 1, bank.ptr(), last.ptr(), query.ptr(), want.ptr(), g0.ptr(),
+      run(plain, "residual_conv_mix_post_norm", 128, rows, 1, 1, bank.ptr(), last.ptr(), query.ptr(), want.ptr(), g0.ptr(),
           count, rows, eps, raw.ptr(), hist.ptr(), taps.ptr(), nullptr, 0u);
-      run(a, "ink_post_mix_norm", 144, rows, 1, 1, bank.ptr(), last.ptr(), query.ptr(), got.ptr(), g0.ptr(), count,
+      run(a, "residual_conv_mix_post_norm", 144, rows, 1, 1, bank.ptr(), last.ptr(), query.ptr(), got.ptr(), g0.ptr(), count,
           rows, eps, raw.ptr(), hist.ptr(), taps.ptr(), nullptr, 0u, xq.ptr(), xs.ptr());
-      run(b, "ink_post_mix_norm", 144, rows, 1, 1, bank.ptr(), last.ptr(), query.ptr(), got.ptr(), g0.ptr(), count,
+      run(b, "residual_conv_mix_post_norm", 144, rows, 1, 1, bank.ptr(), last.ptr(), query.ptr(), got.ptr(), g0.ptr(), count,
           rows, eps, raw.ptr(), hist.ptr(), taps.ptr(), nullptr, 0u, xq2.ptr(), xs2.ptr(), dump.ptr());
-      check(grouped ? "ink_post_mix_norm _Q64" : "ink_post_mix_norm _Q", 1, grouped, true);
+      check(grouped ? "residual_conv_mix_post_norm _Q64" : "residual_conv_mix_post_norm _Q", 1, grouped, true);
     }
-    // ink_prefill_controller, three streams, from ink_mix_cat's mixes (bf16 rows, and the same values as fp32 in
+    // residual_conv_mix_prompt_controller, three streams, from residual_conv_mix_cat's mixes (bf16 rows, and the same values as fp32 in
     // the `_Q` builds)
     {
       std::vector<uint16_t> rank(3 * size_t(rows) * 64), fw(6 * size_t(H) * 64), msg(words), mix_b(words);
@@ -227,15 +229,15 @@ int main() {
         l0::Module& a = grouped ? q64 : qm;
         l0::Module& b = grouped ? q64d : qd;
         auto mb = upload(mix_b), mf = upload(mix_f), mf2 = upload(mix_f);
-        run(plain, "ink_prefill_controller", 128, (rows + 7) / 8, 3, 1, rk.ptr(), mb.ptr(), md.ptr(), want.ptr(), w0,
+        run(plain, "residual_conv_mix_prompt_controller", 128, (rows + 7) / 8, 3, 1, rk.ptr(), mb.ptr(), md.ptr(), want.ptr(), w0,
             w0 + wn, w0 + 2 * wn, w0 + 3 * wn, w0 + 4 * wn, w0 + 5 * wn, g0.ptr(), g1.ptr(), g2.ptr(), rows, eps, 0u);
-        run(a, "ink_prefill_controller", 128, (rows + 7) / 8, 3, 1, rk.ptr(), mf.ptr(), md.ptr(), got.ptr(), w0,
+        run(a, "residual_conv_mix_prompt_controller", 128, (rows + 7) / 8, 3, 1, rk.ptr(), mf.ptr(), md.ptr(), got.ptr(), w0,
             w0 + wn, w0 + 2 * wn, w0 + 3 * wn, w0 + 4 * wn, w0 + 5 * wn, g0.ptr(), g1.ptr(), g2.ptr(), rows, eps, 0u,
             xq.ptr(), xs.ptr());
-        run(b, "ink_prefill_controller", 128, (rows + 7) / 8, 3, 1, rk.ptr(), mf2.ptr(), md.ptr(), got.ptr(), w0,
+        run(b, "residual_conv_mix_prompt_controller", 128, (rows + 7) / 8, 3, 1, rk.ptr(), mf2.ptr(), md.ptr(), got.ptr(), w0,
             w0 + wn, w0 + 2 * wn, w0 + 3 * wn, w0 + 4 * wn, w0 + 5 * wn, g0.ptr(), g1.ptr(), g2.ptr(), rows, eps, 0u,
             xq2.ptr(), xs2.ptr(), dump.ptr());
-        check(grouped ? "ink_prefill_controller _Q64" : "ink_prefill_controller _Q", 3, grouped, false);
+        check(grouped ? "residual_conv_mix_prompt_controller _Q64" : "residual_conv_mix_prompt_controller _Q", 3, grouped, false);
       }
     }
   }
@@ -256,7 +258,7 @@ int main() {
       auto qd = upload(q), gd = upload(gate), rd = upload(rel), td = upload(table), sd = upload(sink);
       l0::Mem ob(ctx, l0::MemKind::Device, q.size() * 2), of(ctx, l0::MemKind::Device, q.size() * 4);
       for (const auto& [local, kv8] : {std::pair{true, false}, {false, false}, {false, true}}) {
-        const uint32_t cache = local ? ink::kWindowRing : depth;
+        const uint32_t cache = local ? kernels::attention::kWindowRing : depth;
         l0::Mem kc(ctx, l0::MemKind::Device, size_t(cache) * kvn * (kv8 ? 1 : 2)), vc(ctx, l0::MemKind::Device, kc.size());
         l0::Mem ks(ctx, l0::MemKind::Device, size_t(cache) * kvh * 2), vs(ctx, l0::MemKind::Device, ks.size());
         if (kv8) {
@@ -276,16 +278,19 @@ int main() {
           for (auto& v : c) v = f32_to_bf16(.5f * g(rng));
           list.copy(vc.ptr(), c.data(), c.size() * 2);
         }
-        const std::string stem = (tp ? ink::tp_prefill_attn(local) : ink::prefill_attn(local)) +
+        const std::string stem = (tp ?
+            kernels::attention::tp_prompt_window(local) : kernels::attention::prompt_window(local)) +
                                  (kv8 ? "_KV8_I8S_PAIR" : "_PAIR");
         for (const bool f32 : {false, true}) {
           l0::Module m(ctx, kernels::path(stem + (f32 ? "_F32" : "")));
           void* out = f32 ? of.ptr() : ob.ptr();
           if (kv8)
-            run(m, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (rows + 15) / 16, kvh, 1, qd.ptr(), kc.ptr(), vc.ptr(),
+            run(m, "attention_prompt_window", kernels::attention::kPromptWindowGroup, (rows + 15) / 16, kvh, 1,
+                qd.ptr(), kc.ptr(), vc.ptr(),
                 ks.ptr(), vs.ptr(), out, pos, rows, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr());
           else
-            run(m, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (rows + 15) / 16, kvh, 1, qd.ptr(), kc.ptr(), vc.ptr(),
+            run(m, "attention_prompt_window", kernels::attention::kPromptWindowGroup, (rows + 15) / 16, kvh, 1,
+                qd.ptr(), kc.ptr(), vc.ptr(),
                 out, pos, rows, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr());
         }
         const auto b = read(ob, uint16_t{}, q.size());

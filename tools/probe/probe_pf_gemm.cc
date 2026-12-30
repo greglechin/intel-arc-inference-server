@@ -4,7 +4,7 @@
 // discarded warm-up.
 //
 // The OpenCL kernel is launched through the raw L0 immediate list
-// (`runtime::prefill::Context::launch`).
+// (`mqb::prefill::Context::launch`).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -24,12 +24,12 @@
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
-#include "runtime/prefill/context.h"
+#include "mqb/prefill/context.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 
 constexpr int kReplays = 8;
 constexpr int kDropped = 3;
@@ -147,7 +147,7 @@ struct Timed {
   double tflops = 0.0;
 };
 
-Timed time_pf(runtime::prefill::Context& cx, l0::Kernel& k, uint32_t M, uint32_t K, uint32_t N,
+Timed time_pf(mqb::prefill::Context& cx, l0::Kernel& k, uint32_t M, uint32_t K, uint32_t N,
              const void* A, const void* B, void* C) {
   const uint32_t gx = M / 256, gy = N / 256;
   auto once = [&] {
@@ -179,7 +179,7 @@ struct CellResult {
   Ratio ratio;
 };
 
-CellResult run_cell(l0::Context& l0ctx, runtime::prefill::Context& cx, l0::Kernel& kpf,
+CellResult run_cell(l0::Context& l0ctx, mqb::prefill::Context& cx, l0::Kernel& kpf,
                     const Shape& shape, uint32_t M) {
   const size_t a_n = size_t(M) * shape.K;
   const size_t b_n = size_t(shape.K) * shape.N;
@@ -226,16 +226,16 @@ CellResult run_cell(l0::Context& l0ctx, runtime::prefill::Context& cx, l0::Kerne
 
 int main() {
   try {
-    std::printf("# P-A: pf_gemm_bf16 (our OpenCL C DPAS GEMM) vs the sampled host reference\n");
+    std::printf("# P-A: linear_prompt_bf16_bf16 (our OpenCL C DPAS GEMM) vs the sampled host reference\n");
     std::printf("# ZE_AFFINITY_MASK=%s\n", env_or_unset("ZE_AFFINITY_MASK"));
     std::printf("# %d replays, discard first %d, median of last %d; %d enqueues/replay; "
                 "one discarded warm-up.\n",
                 kReplays, kDropped, kReplays - kDropped, kEnqueues);
     l0::Context l0ctx(0);
     std::printf("# L0 device: %s\n", l0ctx.name().c_str());
-    runtime::prefill::Context cx(l0ctx);
-    l0::Module mod(l0ctx, kernels::path("pf_gemm_bf16"));
-    l0::Kernel kpf = mod.kernel("pf_gemm_bf16");
+    mqb::prefill::Context cx(l0ctx);
+    l0::Module mod(l0ctx, kernels::path("linear_prompt_bf16_bf16"));
+    l0::Kernel kpf = mod.kernel("linear_prompt_bf16_bf16");
 
     std::printf("\n| shape | K×N | M | pf ms | pf TFLOP/s | max ratio (bar %.0f) | determinism |\n",
                 kBar);

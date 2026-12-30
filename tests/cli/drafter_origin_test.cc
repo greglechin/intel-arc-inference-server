@@ -1,5 +1,5 @@
 // cli::drafter_origin: the release a drafter was made from (its dflash_recipe.json's `source` and `made`, or a release's
-// own HF cache path) and the one line that names a newer drafter for an outdated one (kOutdated).
+// own HF cache path) and the one line that names a newer drafter for an outdated one (the model's settings, a drafter's `outdated`).
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -12,7 +12,7 @@ namespace fs = std::filesystem;
 namespace o = cli::drafter_origin;
 
 int main() {
-  const std::string q4 = "Qwen4-35B-A3B";
+  const model::Settings& q4 = model::kQwen4;
   const std::string newer =
       "drafter: an older export (made from RadixArk's drafter); the long-context one: hf download "
       "urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound";
@@ -31,7 +31,7 @@ int main() {
       "/c/models--urakozz--Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound/snapshots/1/");
   CHECK_EQ(o::describe(radix), std::string(", made from RadixArk/Qwen4-35B-A3B-Dflash2 on 2026-12-06"));
   CHECK_EQ(o::warning(q4, radix), newer);
-  CHECK_EQ(o::warning("Qwen3.8-Flash-Next", radix), std::string());   // the table is per model
+  CHECK_EQ(o::warning(model::kFlashNext, radix), std::string());   // each model names its own
 
   // the export made from incoai's: no warning
   const o::Origin incoai =

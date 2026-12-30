@@ -6,7 +6,7 @@
     drafter_replay.py draft --kind dflash2|dspine --drafter D --target T --dumps DIR --out OUT.safetensors
                             [--tensors EXPORT] [--device xpu] [--batch 64] [--tables F]
     drafter_replay.py walk OUT.safetensors [...] [--md table.md] [--policy chain7:36.0,tree7:36.5,tree15:42.0]
-    drafter_replay.py fit OUT.safetensors [...]
+    drafter_replay.py fit OUT.safetensors [...]          (a block drafter's)
     drafter_replay.py walk OUT.safetensors [...] --rows 1:28.1,2:27.9,...,8:29.8,16:35.5 --draft 7:4.6,15:4.9
 
 **The texts.** A dump (probe_dflash_iter --engine-taps --generate T, one a prompt of a list) holds the prompt and the
@@ -23,6 +23,9 @@ DSpine: the exact refined logits, dspine_ref.py's `table`). DFlash 2 drafts a bl
 weights (an int4 export dequantised exactly), the target's bf16 head in fp32; DSpine a block of 16 (15 rows) in its
 reference rounding (bf16), the head's bf16 logits.
 
+The dumps of Mistral 5 Nano are nemochonk_ref.py's (`texts --dumps`); its MTP layer's recorded steps (nemochonk_mtp.py `rounds`)
+are read by walk beside a drafter's: every node there has the candidates of a pass of its own.
+
 **walk.** From the first id of the continuation each round takes the anchor at p, keeps the drafts the text agrees
 with and moves p by the kept count + 1 (the target's own id), the last round cut at the text's end; ids a round =
 the continuation's ids / rounds. Arms:
@@ -33,7 +36,7 @@ the continuation's ids / rounds. Arms:
 Per category (the dump name's part before '/') and overall.
 
 A text recorded with its request's `seed` (muse_dflash_test --record) was drawn with position-keyed noise
-(server::draw: the largest log p + g, g from the key, the position and the id), and its chain is the drafter's walk under
+(mqb::speculation::draw: the largest log p + g, g from the key, the position and the id), and its chain is the drafter's walk under
 the same noise. There a row's scores are S / T + g before the softmax, as the walk reads them; --noise off leaves g out.
 --sharp B multiplies them (one value, or greedy:B,sampled:B by the file name's part); `fit` finds B. --starts N walks each
 text from its first N positions and takes them together.
@@ -98,45 +101,30 @@ def dump_meta(path: str) -> dict:
 
 
 class DFlash2:
-    """quantize/dflash/model.py's batched DFlash 2 forward in fp32, then dflash_ref's head, top 16, edges and walk."""
+    """dflash_ref.py's drafter in fp32, a block an anchor over one context, then its head, top candidates, edges and walk."""
 
     def __init__(self, drafter_dir: str, target_dir: str, device: str, head: torch.Tensor, embed: torch.Tensor):
-        M = _load("dflash_model", os.path.join(_HERE, "..", "quantize", "dflash", "model.py"))
-        self.ref, self.dev = M.ref, torch.device(device)
-        self.m = M.load(drafter_dir, dtype=torch.float32).to(self.dev)
-        self.c = c = self.m.dflash
+        ref = _load("dflash_ref", os.path.join(_HERE, "dflash_ref.py"))
+        self.d, self.dev = ref.load_drafter(drafter_dir, embed=embed, lm_head=head), torch.device(device)
+        self.c = c = self.d.cfg
         if c.version != 2 or c.final_logit_softcapping > 0:
             raise ValueError("DFlash 2 without a softcap")
-        self.head, self.embed = head.to(self.dev).float(), embed                  # fp32 like the forward
-        self.mask = self.ref.read_mask_embedding(drafter_dir, c.mask_token_id)
+        self.linear, self.head = ref.linear, head.to(self.dev).float()            # the head on the device, in fp32
         self.rows = c.block_size - 1
 
     def draft(self, ids: torch.Tensor, taps: torch.Tensor, anchors: list[int]):
-        c, dev, T = self.c, self.dev, self.c.block_size
-        N, A = int(anchors[-1]), len(anchors)
-        kpos = torch.arange(N)
-        block = torch.tensor([[int(ids[p])] + [c.mask_token_id] * (T - 1) for p in anchors]).view(-1)
-        emb = self.embed[block].float()
-        if self.mask is not None:
-            emb[block == c.mask_token_id] = self.mask.float()
-        emb = emb * c.input_embedding_scale
-        qpos = torch.tensor([p + j for p in anchors for j in range(T)])
-        x = {"taps": taps[:N].float()[None].to(dev), "embeds": emb[None].to(dev), "qpos": qpos[None].to(dev),
-             "kpos": kpos[None].to(dev), "q_rope": rope_table(qpos, c.head_dim, c.rope_theta)[None].to(dev),
-             "k_rope": rope_table(kpos, c.head_dim, c.rope_theta)[None].to(dev)}
-        ctx = self.m.encoder(x["taps"])
-        h = x["embeds"]
-        for layer in self.m.layers:
-            h = layer(h, ctx=ctx, qpos=x["qpos"], kpos=x["kpos"], q_rope=x["q_rope"], k_rope=x["k_rope"])
-        h = self.m.norm(h).view(A, T, -1)[:, 1:]                                 # [A, 7, H]
+        c, dev, N, A = self.c, self.dev, int(anchors[-1]), len(anchors)
+        ctx = self.d.context_kv(dict(zip(c.target_layer_ids, taps[:N].chunk(len(c.target_layer_ids), -1))), range(N))
+        h = torch.stack([self.d.forward_block(self.d.embed_block(int(ids[p]), self.rows), p, ctx)[1:] for p in anchors])
+        hid = self.linear(h, self.d.w["candidate_selector.hidden_projection.weight"]).to(dev)   # [A, rows, r]
+        h = h.to(dev)
         logits = h.reshape(-1, h.shape[-1]) @ self.head.t()
         k = c.selector_top_k
         val, cand = topk_desc(logits, k)
         unary = (val * c.output_multiplier).view(A, self.rows, k)
         cand = cand.view(A, self.rows, k)
-        hid = self.m.candidate_selector(h)                                        # [A, 7, r]
-        pred = self.m.candidate_selector.predecessor_codebook
-        succ = self.m.candidate_selector.successor_codebook
+        pred = self.d.w["candidate_selector.predecessor_codebook"].to(dev)
+        succ = self.d.w["candidate_selector.successor_codebook"].to(dev)
         anchor_ids = torch.tensor([int(ids[p]) for p in anchors], device=dev)
         prev = torch.cat([anchor_ids[:, None, None].expand(A, 1, k), cand[:, :-1]], 1)
         P = pred[prev].float() * hid[:, :, None, :]
@@ -164,13 +152,6 @@ class DSpine:
         kv = self.d.context(taps[: int(anchors[-1])])
         o = self.d.draft(kv, anchors, [int(ids[p]) for p in anchors], self.rows + 1)
         return o["chain"], o["cand"], o["table"]
-
-
-def rope_table(pos: torch.Tensor, head_dim: int, theta: float) -> torch.Tensor:
-    """model.py's RoPE input: [N, head_dim] cos | sin in float64, kept float32 as int32 bits (calib.py's rope_table)."""
-    inv = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float64) / head_dim))
-    ang = pos.to(torch.float64)[:, None] * inv[None]
-    return torch.cat([ang.cos(), ang.sin()], -1).float().view(torch.int32)
 
 
 def topk_desc(logits: torch.Tensor, k: int):
@@ -206,14 +187,16 @@ def run_draft(a) -> None:
     if not dumps:
         raise SystemExit(f"no *.taps.safetensors in {a.dumps}")
     R = _load("dspine_ref", os.path.join(_HERE, "dspine_ref.py"))
-    head = R.target_rows(a.target, "lm_head.weight")
-    embed = R.target_rows(a.target, "embed_tokens.weight")
+    mistral = os.path.exists(os.path.join(a.target, "tekken.json"))   # a release in Mistral's own names
+    head = R.target_rows(a.target, "output.weight" if mistral else "lm_head.weight")
+    embed = R.target_rows(a.target, "tok_embeddings.weight" if mistral else "embed_tokens.weight")
     if a.kind == "dflash2":
         d = DFlash2(a.drafter, a.target, a.device, head, embed)
         layers = d.c.target_layer_ids
+        mode = d.c.tap_mode or ""
     else:
         d = DSpine(a.drafter, a.target, a.device, head, embed, a.tensors, a.tables)
-        layers = d.d.c.taps
+        layers, mode = d.d.c.taps, ""
     out = {}
     meta = {"kind": a.kind, "drafter": a.drafter, "tensors": a.tensors or "", "rows": str(d.rows)}
     for path in dumps:
@@ -221,12 +204,16 @@ def run_draft(a) -> None:
         if md["tap_from"] != 0:
             raise SystemExit(f"{path}: taps from {md['tap_from']}")
         with safe_open(path, framework="pt", device="cpu") as f:
+            if f.metadata().get("tap_mode", "") != mode:
+                raise SystemExit(f"{path}: taps of mode {f.metadata().get('tap_mode', '')!r}, the drafter reads {mode!r}")
             have = [int(i) for i in f.metadata()["layers"].split(",")]
             if have != list(layers):
                 raise SystemExit(f"{path}: taps of layers {have}, the drafter reads {list(layers)}")
             ids = f.get_tensor("ids").long()
             taps = torch.cat([f.get_tensor(f"tap.L{i}") for i in layers], -1)
-        ps = list(range(md["n_prompt"], md["n"] - 1))
+        ps = list(range(md["n_prompt"], min(md["n"], md["n_prompt"] + a.most) - 1))
+        md["n"] = ps[-1] + 2
+        ids = ids[:md["n"]]
         chains, cands, tables = [], [], []
         for b in range(0, len(ps), a.batch):
             ch, ca, ta = d.draft(ids, taps, ps[b:b + a.batch])
@@ -246,18 +233,33 @@ def run_draft(a) -> None:
 # ------------------------------------------------------------------------------------------------------- walk
 
 
+def children(cand, logp, path: tuple[int, ...]) -> tuple[list, list]:
+    """The ids and log-probabilities a node's children have, by the node's path of candidate indices. A block drafter's depend
+    on the row and the last pick; a recursive proposer (nemochonk_mtp.py `rounds`: cand is a dict of its steps) has run its next
+    step behind its likeliest few nodes alone, the others are leaves."""
+    if isinstance(cand, dict):
+        ids, lp = cand.get(len(path) + 1), logp.get(len(path) + 1)
+        for c in path:
+            if ids is None or c >= len(ids):
+                return [], []
+            ids, lp = ids[c], lp[c]
+        return (ids, lp) if ids is not None else ([], [])
+    j = len(path)
+    return cand[j], logp[j][path[-1] if path else 0]
+
+
 def best_first(cand, logp, nodes: int, depth: int) -> dict:
     """`nodes` nodes (at most `depth` deep) best-first by cumulative log-probability: {path key: its log-probability}.
     cand [n][K] ids, logp [n][sender][cand]; ties to the lower (score, row, candidate index)."""
-    heap = [(-logp[0][0][c], 0, c, (c,)) for c in range(len(cand[0]))]
+    heap = [(-p, 0, c, (c,)) for c, p in enumerate(children(cand, logp, ())[1])]
     heapq.heapify(heap)
     picked = {}
     while heap and len(picked) < nodes:
         s, j, c, key = heapq.heappop(heap)
         picked[key] = -s
         if j + 1 < depth:
-            for c2 in range(len(cand[j + 1])):
-                heapq.heappush(heap, (s - logp[j + 1][c][c2], j + 1, c2, key + (c2,)))
+            for c2, p in enumerate(children(cand, logp, key)[1]):
+                heapq.heappush(heap, (s - p, j + 1, c2, key + (c2,)))
     return picked
 
 
@@ -266,7 +268,7 @@ def tree_kept(cand, logp, text: list[int], nodes: int, depth: int, picked: dict 
     text's path. text the ids after p."""
     path = []
     for j in range(min(depth, len(text))):
-        hit = [c for c in range(len(cand[j])) if cand[j][c] == text[j]]
+        hit = [c for c, i in enumerate(children(cand, logp, tuple(path))[0]) if i == text[j]]
         if not hit:
             break
         path.append(hit[0])
@@ -281,7 +283,7 @@ def tree_kept(cand, logp, text: list[int], nodes: int, depth: int, picked: dict 
 
 
 def noise_uniform(key: int, pos: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-    """server::noise_uniform at the positions `pos` (broadcast against `ids`), float64."""
+    """mqb::speculation::noise_uniform at the positions `pos` (broadcast against `ids`), float64."""
     M = 0xFFFFFFFF
 
     def rotl(x, r):
@@ -351,6 +353,13 @@ def texts(path: str, a):
         if name in os.path.basename(path):
             sharp = float(v)
     for t, key, md in recorded(path):
+        if key + ".cand1" in t:   # a recursive proposer: its chain is the likeliest child of the likeliest child
+            steps = range(1, block_rows(path) + 1)
+            cand, logp = ({s: t[f"{key}.{n}{s}"].tolist() for s in steps} for n in ("cand", "logp"))
+            chain = torch.stack([t[f"{key}.cand{s}"].flatten(1)[:, 0] for s in steps], 1).tolist()
+            at = lambda d: [{s: v[a] for s, v in d.items()} for a in range(len(chain))]
+            yield md["name"].split("/")[0], t[key + ".ids"].tolist(), chain, at(cand), at(logp), md["n_prompt"], md["n"]
+            continue
         logp = torch.log_softmax(sharp * row_scores(t, key, md, a.noise == "on"), -1).tolist()
         yield (md["name"].split("/")[0], t[key + ".ids"].tolist(), t[key + ".chain"].tolist(), t[key + ".cand"].tolist(),
                logp, md["n_prompt"], md["n"])
@@ -672,6 +681,7 @@ def main() -> None:
     d.add_argument("--out", required=True)
     d.add_argument("--device", default="cpu")
     d.add_argument("--batch", type=int, default=64)
+    d.add_argument("--most", type=int, default=1 << 30, help="ids of each continuation")
     d.add_argument("--tables", default=None, help="DSpine: TG / TSV cache file")
     w = sub.add_parser("walk")
     w.add_argument("files", nargs="+")

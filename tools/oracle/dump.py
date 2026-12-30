@@ -248,7 +248,7 @@ def check_quant_config(snapshot: str) -> int:
     spelling of false - and it is proven here the way the C++ loader proves it,
     from the shipped tensors: a permutation needs a `g_idx` to carry it, so no
     `g_idx` anywhere means there is nothing an unstated `desc_act: true` could
-    have meant. Keep this check in step with src/loader/quant.cc; the two are
+    have meant. Keep this check in step with src/mqb/loader/encodings/gptq.cc; the two are
     graded against each other by the golden gate and by nothing else.
 
     It is deliberately NOT a full mirror. `extra_config`'s per-module rules are

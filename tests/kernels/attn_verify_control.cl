@@ -1,42 +1,42 @@
-// attn_verify_control.cl: a frozen copy of src/kernels/attn_verify_dpas.cl
+// attn_verify_control.cl: a frozen copy of src/kernels/attention/rows.cl
 // for tests/kernels/attn_verify_bitwise_test.cc's comparisons. Its code never changes; never bound by the engine.
-// attn_verify_dpas.cl - the verify step's attention on DPAS, in v2's blocking and partials.
+// attention/rows.cl - the verify step's attention on DPAS, in v2's blocking and partials.
 //
-// `attn_verify_dpas` (bf16 KV) / `attn_verify_dpas_kv8` (int8 KV, KV8 = 1) replace attn_v2.cl's
-// `attn_decode_v2` / kv8.cl's `attn_decode_v2_kv8` in an M >= 2 verify list when the capture's rule
-// (src/runtime/verify_attn.h) says so. They read the same attn_q and KV cache and write the SAME
-// partials, so the reduce is the existing `attn_reduce_v2` (`attn_reduce_v2_kv8`) of the
-// `attn_v2_M<M>_T32[_KV8]` binary - no new reduce:
+// `attention_rows` (bf16 KV) / `attention_rows_kv8` (int8 KV, KV8 = 1) replace attention/step_walk.cl's
+// `attention_step_walk` / attention/cache_int8.cl's `attention_step_walk_kv8` in an M >= 2 verify list when the capture's rule
+// (src/model/qwen38/verify_attn.h) says so. They read the same attn_q and KV cache and write the SAME
+// partials, so the reduce is the existing `attention_step_walk_reduce` (`attention_step_walk_reduce_kv8`) of the
+// `attention_step_walk_M<M>_T32[_KV8]` binary - no new reduce:
 //
-//   attn_verify_dpas(ctrl, attn_q, kv_k, kv_v, attn_part)                         grid (4, TGT)
-//   attn_verify_dpas_kv8(ctrl, attn_q, kv_k, k_scale, kv_v, v_scale, attn_part)   grid (4, TGT)
-//     attn_part fp32 [24][TGT][M][258] {mx (natural log), sm, acc[256]} - attn_v2.cl's meaning
+//   attention_rows(ctrl, attn_q, kv_k, kv_v, attn_part)                         grid (4, TGT)
+//   attention_rows_kv8(ctrl, attn_q, kv_k, k_scale, kv_v, v_scale, attn_part)   grid (4, TGT)
+//     attn_part fp32 [24][TGT][M][258] {mx (natural log), sm, acc[256]} - attention/step_walk.cl's meaning
 //
 // ---------------------------------------------------------------------------------------------
-// v2's blocking, exactly (attn_v2.cl's header, change 1)
+// v2's blocking, exactly (attention/step_walk.cl's header, change 1)
 // ---------------------------------------------------------------------------------------------
 // Row m of a launch at pos attends to keys [0, pos + m]. Its stride is ppw(pos + m + 1); the rows
 // of one launch have at most two strides: rows [0, msplit) at s0 and [msplit, n_act) at s1. For
 // row group g (stride s, keys [0, end), end = pos + its last row + 1) work-group (j, blk) walks
-// positions [blk s, min((blk + 1) s, end)) - the positions attn_decode_v2 walks for those rows - and
-// writes the partial of (q head, blk, m) for every row of the group. attn_reduce_v2 reads row m's
+// positions [blk s, min((blk + 1) s, end)) - the positions attention_step_walk walks for those rows - and
+// writes the partial of (q head, blk, m) for every row of the group. attention_step_walk_reduce reads row m's
 // nb = (pos + m) / ppw(pos + m + 1) + 1 blocks, each of which starts at or before pos + m.
 //
 // ---------------------------------------------------------------------------------------------
 // Inside a work-group
 // ---------------------------------------------------------------------------------------------
 // The 6 x M (q head, row) pairs of kv head j are the DPAS A rows, 8 to a row block (rb):
-//   PACK_H = 1 (`h`, pf_flash_attn's packing): one q head's rows m = 8 i .. 8 i + 7 per row block,
+//   PACK_H = 1 (`h`, attention_prompt's packing): one q head's rows m = 8 i .. 8 i + 7 per row block,
 //              RB = 6 ceil(M / 8) blocks (A rows past M are empty);
 //   PACK_H = 0 (`g`): the pairs p = qhl M + m packed 8 to a block, RB = ceil(6 M / 8).
 // Sub-group s: slice k = s / (RB DS), row block rb = (s / DS) % RB, dim half ds = s % DS, where
 // DS = 256 / DSPLIT sub-groups share a row block's scores and own DSPLIT output dims each.
 // A walk's tiles are KT keys anchored at the block start: tile i = [bstart + i KT, + KT) (KT divides
 // 64, so a tile never crosses the block's end); slice k takes tiles i = k, k + KS, k + 2 KS, ...
-// Per tile (pf_flash_attn.cl's idioms):
+// Per tile (attention/prompt.cl's idioms):
 //   S (8 rows x 16 keys per key atom) = sum over 16 dim atoms of DPAS(q atom, K^T atom): q from SLM
 //     (bf16, staged once), K^T by the transposed 32-bit 2D block read (bf16) or one 16-byte load of
-//     the key's int8 row as exact bf16 pairs (KV8, pf_flash_attn_kv8's form), surface height `end`;
+//     the key's int8 row as exact bf16 pairs (KV8, attention_prompt_kv8's form), surface height `end`;
 //   QSPLIT = 1: q = hi + lo, hi = rne_bf16(q), lo = rne_bf16(q - hi), two DPAS per atom (hi first) -
 //     ~16 significant bits of q, against fp32 q in v2; QSPLIT = 0: hi alone (prefill's rounding);
 //   s = S * 1/16 (KV8: (S * k_scale) * 1/16); a row's keys past its bound pos + m, and every key of a
@@ -53,7 +53,7 @@
 //     cancel in the merge, so a row's error grows to 1 - cos ~2e-5 against fp64 (v2: ~1e-8), and over
 //     16 FA layers that moves a DFlash verify row's logits by up to 9 and its argmax off the f32 top.
 //     Random-data tests (cos ~0.99999 either way) cannot see it.
-// The KS slices of a row block merge in SLM in slice order 0, 1, ..., KS - 1 (attn_reduce_v2's
+// The KS slices of a row block merge in SLM in slice order 0, 1, ..., KS - 1 (attention_step_walk_reduce's
 // formulas: nmx = max; a = exp(m_a - nmx), b = exp(m_b - nmx); sm = fma(sm_a, a, sm_b b),
 // acc = fma(acc_a, a, acc_b b); both -INF: unchanged), the last slice writing the partial.
 //
@@ -94,38 +94,38 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 
 #ifndef M
-#error "attn_verify_dpas: M must be defined"
+#error "attention_rows: M must be defined"
 #endif
 #ifndef CTRL_POS
-#error "attn_verify_dpas: CTRL_POS must be defined (src/kernels/CMakeLists.txt)"
+#error "attention_rows: CTRL_POS must be defined (src/kernels/CMakeLists.txt)"
 #endif
 #ifndef CTRL_NACT
-#error "attn_verify_dpas: CTRL_NACT must be defined (src/kernels/CMakeLists.txt)"
+#error "attention_rows: CTRL_NACT must be defined (src/kernels/CMakeLists.txt)"
 #endif
 #ifndef TGT
-#error "attn_verify_dpas: TGT must be defined (runtime::DecodeScratch::kAttnV2Blocks)"
+#error "attention_rows: TGT must be defined (runtime::DecodeScratch::kAttnV2Blocks)"
 #endif
 #if !defined(KT) || !defined(PACK_H) || !defined(KS) || !defined(DSPLIT) || !defined(QSPLIT) || !defined(PSPLIT) || \
     !defined(KV8)
-#error "attn_verify_dpas: KT, PACK_H, KS, DSPLIT, QSPLIT, PSPLIT and KV8 must all be defined"
+#error "attention_rows: KT, PACK_H, KS, DSPLIT, QSPLIT, PSPLIT and KV8 must all be defined"
 #endif
 #ifndef EAGER
 #define EAGER 0
 #endif
 #ifdef FA_Q_HEADS
-#error "attn_verify_dpas: Qwen3.8's 24 / 4 heads only; other heads keep attn_v2"
+#error "attention_rows: Qwen3.8's 24 / 4 heads only; other heads keep attention_step_walk"
 #endif
 #if !((M >= 2 && M <= 8) || M == 16)
-#error "attn_verify_dpas: M is 2..8 (16 for the probe's record)"
+#error "attention_rows: M is 2..8 (16 for the probe's record)"
 #endif
 #if KT != 32 && KT != 64
-#error "attn_verify_dpas: KT is 32 or 64"
+#error "attention_rows: KT is 32 or 64"
 #endif
 #if KS != 1 && KS != 2 && KS != 4 && KS != 8
-#error "attn_verify_dpas: KS is 1, 2, 4 or 8"
+#error "attention_rows: KS is 1, 2, 4 or 8"
 #endif
 #if DSPLIT != 256 && DSPLIT != 128
-#error "attn_verify_dpas: DSPLIT is 256 or 128"
+#error "attention_rows: DSPLIT is 256 or 128"
 #endif
 
 #define Q_HEADS 24
@@ -138,7 +138,7 @@
 #define NKA (KT / 16)                 /* key atoms per tile */
 #define DS (HD / DSPLIT)              /* sub-groups sharing a row block */
 #define NDD (DSPLIT / 16)             /* dim atoms a sub-group owns */
-#define SSCALE 0.0625f                /* attn_v2's form: exp and 1/16 */
+#define SSCALE 0.0625f                /* attention_step_walk's form: exp and 1/16 */
 #if PACK_H
 #define MB ((M + 7) / 8)
 #define RB (GQA * MB)
@@ -148,12 +148,12 @@
 #define NSG (RB * DS * KS)
 #define WG (SG * NSG)
 #if WG > 1024
-#error "attn_verify_dpas: more than 1024 lanes a work-group (RB x DS x KS sub-groups of 16)"
+#error "attention_rows: more than 1024 lanes a work-group (RB x DS x KS sub-groups of 16)"
 #endif
 #define QS_BYTES (RB * NDA * 128 * 2 * (1 + QSPLIT))
 #define MERGE_BYTES (KS > 1 ? RB * 8 * HD * 4 + RB * DS * 8 * 2 * 4 : 0)
 #if QS_BYTES + MERGE_BYTES > 131072
-#error "attn_verify_dpas: SLM over 128 KB (q staging + slice merge)"
+#error "attention_rows: SLM over 128 KB (q staging + slice merge)"
 #endif
 
 inline float bf16f(ushort h) { return as_float(((uint)h) << 16); }
@@ -163,7 +163,7 @@ inline ushort rne_bf16(float f) {
   return (ushort)((u + rounding) >> 16);
 }
 #if KV8
-// kv8.cl's binary16 -> fp32, op for op (src/common/kv8.h f16f).
+// attention/cache_int8.cl's binary16 -> fp32, op for op (src/common/kv8.h f16f).
 inline float kv8_f16f(ushort h) {
   const uint e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
   const float v = e == 0u ? (float)m * 5.9604644775390625e-08f
@@ -198,7 +198,7 @@ inline void row_of(uint rb, uint r, uint* qhl, uint* m, bool* ok) {
 inline ushort q_hi(float q) { return rne_bf16(q); }
 inline ushort q_lo(float q) { return rne_bf16(q - bf16f(rne_bf16(q))); }
 
-// The slice merge / attn_reduce_v2's block merge, one value: (ma, sa, aa) <- (ma, sa, aa) + (mb, sb, ab).
+// The slice merge / attention_step_walk_reduce's block merge, one value: (ma, sa, aa) <- (ma, sa, aa) + (mb, sb, ab).
 inline void merge1(float* ma, float* sa, float* aa, float mb, float sb, float ab) {
   const float nmx = fmax(*ma, mb);
   if (nmx > -INFINITY) {
@@ -212,10 +212,10 @@ inline void merge1(float* ma, float* sa, float* aa, float mb, float sb, float ab
 #if KV8
 #define KV_ARGS __global const char* restrict kv_k, __global const ushort* restrict k_scale, \
                 __global const char* restrict kv_v, __global const ushort* restrict v_scale
-#define ENTRY attn_verify_dpas_kv8
+#define ENTRY attention_rows_kv8
 #else
 #define KV_ARGS __global const ushort* restrict kv_k, __global const ushort* restrict kv_v
-#define ENTRY attn_verify_dpas
+#define ENTRY attention_rows
 #endif
 
 #if EAGER

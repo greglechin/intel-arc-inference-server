@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The routed experts' work in a prompt pass's MoE GEMMs, from the counts B70_MOE_COUNTS=<file> recorded.
 
-Each record (qwen4exp_prefill.cc's MoeCounts) is one MoE block of one walk: u32 {layer, the walk's first position, its
+Each record (model/qwen4/prompt.cc's MoeCounts) is one MoE block of one walk: u32 {layer, the walk's first position, its
 rows, experts} and each routed expert's rows. Per walk (its records grouped by first position and rows), per layer and
-summed over the layers, this prints what the grouped GEMMs (pf_moe_q4gemm) get from the sort (pf_moe_sort_mw):
+summed over the layers, this prints what the grouped GEMMs (experts_prompt_int4) get from the sort (experts_prompt_sort):
   distinct   experts with at least one row
   hist       experts by their rows: 1-8, 9-16, 17-32, 33-64, 65-128, 129-256, past 256
   tiles      sum of ceil(rows / TM) - the DPAS work, padding included; fill = the rows over tiles x TM
@@ -26,7 +26,7 @@ import struct
 import sys
 from collections import OrderedDict
 
-TM, MI = 32, 64   # pf_moe_sort_mw_E256_T8's tile rows and item rows (src/kernels/prefill/CMakeLists.txt)
+TM, MI = 32, 64   # experts_prompt_sort_E256_T8's tile rows and item rows (src/kernels/experts/CMakeLists.txt)
 BUCKETS = [(1, 8), (9, 16), (17, 32), (33, 64), (65, 128), (129, 256), (257, 1 << 31)]
 
 

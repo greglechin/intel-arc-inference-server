@@ -21,6 +21,12 @@ inline uint32_t parse_prefill_chunk(const std::string& v) {
   return uint32_t(rows);
 }
 
+// The refusal of a width past the widest chunk the model's prompt pass takes (the runtime's planners say the same).
+inline std::string chunk_too_wide(uint32_t asked, uint32_t widest) {
+  return "--prefill-chunk " + std::to_string(asked) + ": this model's prompt pass takes at most " +
+         std::to_string(widest) + " rows";
+}
+
 // The width asked: 0 when the flag is absent or auto.
 inline uint32_t prefill_chunk_asked(const flags::Arg<std::string>& a) { return a.given ? parse_prefill_chunk(a.value) : 0; }
 

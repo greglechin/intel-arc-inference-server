@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """the Qwen vision tower on the CPU, as transformers runs it for the checkpoint: the reference the card's vision tower
-(src/runtime/vision, tests/runtime/qwen4_vision_test.cc) is held to. Qwen3.8-27B, Qwen3.8-Flash-Next and
+(src/model/qwen_vision/tower.cc, tests/model/qwen_vision/qwen4_vision_test.cc) is held to. Qwen3.8-27B, Qwen3.8-Flash-Next and
 Qwen4-35B-A3B ship this tower; only the merger's output width differs (5,120, 2,560 and 2,048).
 
     qwen4_vision_ref.py --weights <snapshot dir | visual.safetensors> --config <snapshot dir | config.json>

@@ -2,14 +2,14 @@
 the int8 roundings an engine variant applies, so a judged miss is a kernel error and not the
 variant's quantisation. Both are the engine's rules, op for op where an op decides a code:
 
-* `int8_rows(w)` - the int8 output head (`--lm-head int8`): loader/lm_head_int8.cc's
+* `int8_rows(w)` - the int8 output head (`--lm-head int8`): mqb/loader/forms/int8_rows.cc's
   quantise_row_int8 per vocab row - s = max|w| / 127 in fp32 (0 -> the row is zeros),
   q = clamp(nearbyint(w / s), -127, 127) with an fp32 division, round half to even. The head is
-  then (x . q) s (gemv_i8w.cl). Returns (q int8 [N][K], s fp32 [N]).
+  then (x . q) s (linear/step_int8.cl). Returns (q int8 [N][K], s fp32 [N]).
 
 * `fq_x(x)` / `fq_w(w)` - h8 prefill linears (`--prefill-backend l0-int8`,
-  src/kernels/prefill/pf_int8.cl): R_K = D_K blockdiag(H_1024) / 32, D_K the mt19937(K) signs of
-  runtime/prefill/int8_signs.h (bit 1 of each 32-bit output -> -1), H the natural-order Sylvester
+  src/kernels/linear/prompt_int8.cl): R_K = D_K blockdiag(H_1024) / 32, D_K the mt19937(K) signs of
+  mqb/prefill/int8_signs.h (bit 1 of each 32-bit output -> -1), H the natural-order Sylvester
   Hadamard. Activations: x R per row, s_x = max|x R| / 127, q = sat_rte((x R) * (1 / s_x)).
   Weights (per output column n over K): R^T w, s_w = max|R^T w| / 127 (1 for an all-zero column),
   q = sat_rte((R^T w) * (1 / s_w)). The int8 GEMM is (q_x . q_w) s_x s_w; here both sides are
@@ -20,7 +20,7 @@ variant's quantisation. Both are the engine's rules, op for op where an op decid
   on a rounding boundary.
 
 * `kv8_encode(x)` / `kv8_dequant(q, s16)` / `kv8_fq(x)` - Qwen3.8's int8 KV cache (`--kv-cache int8`,
-  rotkv: src/common/kv8.h, which src/kernels/kv8.cl repeats bitwise): per (position, kv
+  rotkv: src/common/kv8.h, which src/kernels/attention/cache_int8.cl repeats bitwise): per (position, kv
   head) row of 256, y = s (.) FWHT(x) / 16 (fp32, stages h = 1..128 ascending), s16 = f16_rne(amax /
   127), q = clamp(rint(y / f16f(s16)), +-127) (0 for a zero scale), deq = q f16f(s16). Bitwise kv8.h:
   every op is one fp32 rounding in kv8.h's order (tests/common/kv8_sim_test.cc holds the codes, the
@@ -64,7 +64,7 @@ def mt19937_u32(seed: int, n: int) -> list:
 
 
 def int8_signs(K: int) -> torch.Tensor:
-    """runtime/prefill/int8_signs.h: one mt19937 seeded with K, (rng() & 1) -> -1, else +1."""
+    """mqb/prefill/int8_signs.h: one mt19937 seeded with K, (rng() & 1) -> -1, else +1."""
     if K not in _SIGNS:
         _SIGNS[K] = torch.tensor([-1.0 if (v & 1) else 1.0 for v in mt19937_u32(K, K)], dtype=torch.float32)
     return _SIGNS[K]
@@ -81,10 +81,10 @@ def hadamard(n: int = 1024) -> torch.Tensor:
 
 
 def fwht_blocks(v: torch.Tensor) -> torch.Tensor:
-    """tests/prefill/pf_int8_test.cc's fwht_blocks, vectorised: the canonical Sylvester FWHT per
+    """tests/kernels/prefill/pf_int8_test.cc's fwht_blocks, vectorised: the canonical Sylvester FWHT per
     1024-block, stages h = 1, 2, ..., 512 ascending, (a + c, a - c), unnormalised, fp32 - the
     same op per element in the same order, so bitwise that host reference (which pf_int8_test
-    holds bitwise to pf_quant_had / pf_requant_rot on the card)."""
+    holds bitwise to linear_prompt_int8_quant / linear_prompt_int8_requant on the card)."""
     shp = v.shape
     K = shp[-1]
     r = v.reshape(-1, K // 1024, 1024)
@@ -157,8 +157,8 @@ def fq_x(x: torch.Tensor, moe: bool = False) -> torch.Tensor:
 
 
 def fq_w(w: torch.Tensor, moe: bool = False) -> torch.Tensor:
-    """A weight [N][K] (torch Linear layout: row n = output column n over K), as pf_requant_rot's
-    per-column int8 of R^T w with pf_colmax_rot's scales, de-quantised, original basis."""
+    """A weight [N][K] (torch Linear layout: row n = output column n over K), as linear_prompt_int8_requant's
+    per-column int8 of R^T w with linear_prompt_int8_colmax's scales, de-quantised, original basis."""
     K = w.shape[-1]
     assert K % 1024 == 0, f"K = {K} is not whole 1024-k rotation blocks"
     wmode = SIM_W_MOE if moe else SIM_W
@@ -175,7 +175,7 @@ def fq_w(w: torch.Tensor, moe: bool = False) -> torch.Tensor:
 
 
 def int8_rows(w: torch.Tensor):
-    """loader/lm_head_int8.cc quantise_row_int8 over each row of w [N][K] (bf16 values)."""
+    """mqb/loader/forms/int8_rows.cc quantise_row_int8 over each row of w [N][K] (bf16 values)."""
     w32 = w.float()
     s = w32.abs().amax(-1) / 127.0
     safe = torch.where(s == 0, torch.ones_like(s), s)
@@ -185,7 +185,7 @@ def int8_rows(w: torch.Tensor):
 
 
 def int8_head_weight(w: torch.Tensor) -> torch.Tensor:
-    """The int8 head as an f32 weight, q x s per row (gemv_i8w's (x . q) s up to one f32 rounding)."""
+    """The int8 head as an f32 weight, q x s per row (linear_step_int8's (x . q) s up to one f32 rounding)."""
     q, s = int8_rows(w)
     return q.float() * s[:, None]
 
@@ -193,7 +193,7 @@ def int8_head_weight(w: torch.Tensor) -> torch.Tensor:
 def int8_g32_weight(w: torch.Tensor) -> torch.Tensor:
     """A hyper-connection mixer linear as the engine holds it (loader::quantise_int8_g32_tiled), as an f32 weight:
     per output row and 32 k, s = f16_rne(max|w| / 127) (subnormals kept), q = clamp(rint(w / s), +-127) (0 for a
-    zero scale), w = q x s - q4_hc.cl's per-group sums times the scale, up to the f32 summation order."""
+    zero scale), w = q x s - residual/hyper.cl's per-group sums times the scale, up to the f32 summation order."""
     N, K = w.shape
     g = w.float().reshape(N, K // 32, 32)
     s = (g.abs().amax(-1, keepdim=True) / 127.0).to(torch.float16).float()

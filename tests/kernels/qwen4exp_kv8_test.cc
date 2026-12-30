@@ -1,16 +1,16 @@
 // Qwen3.8-Flash-Next's int8 KV cache kernels on the card against src/common/kv8.h (the rotkv
 // scheme at head_dim 256) - no checkpoint, synthetic inputs; exits 77 (SKIP) without a GPU.
-//   1. the writers: kv8.cl's attn_prep_kv8 at 24 / 2 heads (decode, M 1) stores encode() of exactly the bf16 K / V rows
-//      attn_prep_M1_Q24KV2 stores and q = rotate() of its fp32 q, the gate the same bits; the prompt pass's
-//      (pf_attn_prep_kv8_Q24KV2 against pf_attn_prep_q16_Q24KV2, 37 rows) the same K / V codes and scales, its q at
+//   1. the writers: attention/cache_int8.cl's attention_step_prep_kv8 at 24 / 2 heads (decode, M 1) stores encode() of exactly the bf16 K / V rows
+//      attention_step_prep_M1_Q24KV2 stores and q = rotate() of its fp32 q, the gate the same bits; the prompt pass's
+//      (attention_prompt_prep_kv8_Q24KV2 against attention_prompt_prep_q16_Q24KV2, 37 rows) the same K / V codes and scales, its q at
 //      cosine >= 0.99999 against rotate(rne(q)) (the bf16 writer keeps only rne(q)); the _KVO build's K / V the full
 //      build's;
-//   2. the decode reader: q4_qsa_attn_M1_T32_KV8 + its reduce over a cache encoded by kv8.h and a rotated q, against a
+//   2. the decode reader: sparse_attention_step_M1_T32_KV8 + its reduce over a cache encoded by kv8.h and a rotated q, against a
 //      double twin on the same codes (scores, softmax, P V in the rotated basis, un-rotation, x rne(sigmoid(gate))) at
 //      cosine >= 0.99999 (bar), at p 1, 2050, 2051, 9000, 131072; the cosine against the bf16 cache's fp64
 //      result printed (what the codes cost);
-//   3. the prompt pass's readers: pf_flash_attn_kv8_Q24KV2 (the dense rows) and q4_pf_sparse_attn_Q24KV2_KV8 against the
-//      same twin in the rotated basis (cosine >= 0.99999); pf_attn_gate_kv8_Q24KV2 within one bf16 ulp of
+//   3. the prompt pass's readers: attention_prompt_kv8_Q24KV2 (the dense rows) and sparse_attention_prompt_Q24KV2_KV8 against the
+//      same twin in the rotated basis (cosine >= 0.99999); attention_prompt_gate_kv8_Q24KV2 within one bf16 ulp of
 //      rne(rne(unrotate(o)) x sigmoid(gate)) (kv8.h's unrotate: the device's op order).
 //   4. the M-RoPE writers (_MR, what an engine loaded with the vision tower binds): every one built at every head form
 //      (24 / 4, 12 / 2, 24 / 2, 12 / 1, 16 / 2, 8 / 1) - decode at M 1..8, 16, 32 (bf16 and int8 KV, paged), the prompt
@@ -18,19 +18,19 @@
 //      every output byte: at identity positions the plain binary's bits; at shifted positions (decode's
 //      Control::rope_shift -37, the prompt pass's rpos p - 37 on every axis) and the prompt pass's 3D positions (an
 //      8 x 8 grid's (t, h, w) over 64 of 80 rows, the text after it at p + shift) the plain binary's bits over a rope
-//      table whose row p holds, for frequency i, the row of p's position on axis mrope_axis(i) (mrope.h): the same
+//      table whose row p holds, for frequency i, the row of p's position on axis mrope_axis(i) (attention/mrope.h): the same
 //      cos / sin values, so the same bits. With --mr <names>: every _MR writer the build makes (tests/CMakeLists.txt);
 //      one of them missing, or with no run here, fails.
 // qwen4exp_kv8_test --bench: the readers' device time, int8 against bf16 on the same lists (decode: attention + reduce
 // at p 131072, 2049 listed; prompt: the sparse flash over 64 rows of 2048..2051 listed at pos 131072) - lists of 50
 // launches, a warm-up, then 3 rounds A / B interleaved; the median round in us a launch.
-// qwen4exp_kv8_test --prep-against <kernel dir>: the prompt pass's writers over the int8 cache (pf_attn_prep_kv8_<form>,
-// its int8-q and paged builds) and the bf16 cache (pf_attn_prep_q16_<form>, paged) and the gate
-// (pf_attn_gate_kv8_<form>) at every head form built (Qwen3.8's 24 / 4 and its tp card's 12 / 2, 24 / 2, 12 / 1, 16 / 2,
+// qwen4exp_kv8_test --prep-against <kernel dir>: the prompt pass's writers over the int8 cache (attention_prompt_prep_kv8_<form>,
+// its int8-q and paged builds) and the bf16 cache (attention_prompt_prep_q16_<form>, paged) and the gate
+// (attention_prompt_gate_kv8_<form>) at every head form built (Qwen3.8's 24 / 4 and its tp card's 12 / 2, 24 / 2, 12 / 1, 16 / 2,
 // 8 / 1), 4096 rows at pos 0 (the paged builds over the two pages swapped), BITWISE the same-named binary of that
 // directory (another tree's) on every output byte, then timed interleaved with it (lists of 20 launches, a warm-up,
 // 3 rounds; the median in us a launch).
-// qwen4exp_kv8_test --decode-against <kernel dir>: the decode reader (q4_qsa_attn_M<M>_T32<heads>[_KV8] + its reduce),
+// qwen4exp_kv8_test --decode-against <kernel dir>: the decode reader (sparse_attention_step_M<M>_T32<heads>[_KV8] + its reduce),
 // int8 and bf16 cache, at Qwen3.8-Flash-Next's and Qwen4-35B-A3B's heads, one card and a tp card, M 1 / 2 / 4 / 8 /
 // 16 (the forms built in both trees), each row's list at p 131072 + m (2049..2052 listed), BITWISE the same-named
 // binary of that directory on the partials and the output, then timed interleaved with it (lists of 50 launches, a
@@ -52,9 +52,11 @@
 
 #include "common/bf16.h"
 #include "common/kv8.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
-#include "kernels/qwen4exp_kernels.h"
+#include "kernels/lists.h"
+#include "kernels/shapes.h"
+#include "kernels/sparse_attention/kernels.h"
 #include "kernels/qwen4exp_pf_ref.h"
 #include "kernels/qwen4exp_ref.h"
 #include "l0/cmdlist.h"
@@ -64,17 +66,17 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/control.h"
+#include "mqb/blocks/control.h"
 
 namespace {
-namespace qk = kernels::qwen4exp;
 namespace qr = q4ref;
 namespace qp = q4pf;
 namespace kv8 = common::kv8;
 using qr::f32;
 using qr::rf;
 using qr::rne;
-constexpr uint32_t HD = qk::kHd, QH = qk::kQHeads, KVH = qk::kKvHeads, QN = QH * HD, KVN = KVH * HD, QKVN = qk::kQkvgN;
+constexpr uint32_t HD = kernels::kFlashNext.head_dim, QH = kernels::kFlashNext.q_heads, KVH =
+    kernels::kFlashNext.kv_heads, QN = QH * HD, KVN = KVH * HD, QKVN = kernels::kFlashNext.qkvg_n();
 int failures = 0;
 
 void check(bool ok, const char* what) {
@@ -144,11 +146,11 @@ struct Dev {
 
 struct Ctl {
   l0::Mem m;
-  explicit Ctl(l0::Context& ctx) : m(ctx, l0::MemKind::Shared, sizeof(runtime::Control)) {}
+  explicit Ctl(l0::Context& ctx) : m(ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)) {}
   void at(uint32_t pos, uint32_t n) {
     std::memset(m.ptr(), 0, m.size());
-    m.as<runtime::Control>()->pos = pos;
-    m.as<runtime::Control>()->n_active = n;
+    m.as<mqb::blocks::Control>()->pos = pos;
+    m.as<mqb::blocks::Control>()->n_active = n;
   }
 };
 
@@ -251,9 +253,9 @@ void writers(Dev& dv) {
             k1 = dv.zeros(size_t(max_len) * KVN), v1 = dv.zeros(size_t(max_len) * KVN), ks = dv.zeros(size_t(max_len) * KVH * 2),
             vs = dv.zeros(size_t(max_len) * KVH * 2);
     ctl.at(pos, 1);
-    const std::string bv = qk::attn_prep_q4_variant(1, 2);
-    dv.go(bv, "attn_prep", 256, QH + KVH, 1, 1, {ctl.m, pb, sb, rb, q0, g0, k0, v0});
-    dv.go(qk::kv8_variant(bv), "attn_prep_kv8", 256, QH + KVH, 1, 1, {ctl.m, pb, sb, rb, q1, g1, k1, v1, ks, vs});
+    const std::string bv = kernels::attention::attn_prep_shape_variant(1, 2);
+    dv.go(bv, "attention_step_prep", 256, QH + KVH, 1, 1, {ctl.m, pb, sb, rb, q0, g0, k0, v0});
+    dv.go(kernels::kv8_variant(bv), "attention_step_prep_kv8", 256, QH + KVH, 1, 1, {ctl.m, pb, sb, rb, q1, g1, k1, v1, ks, vs});
     const std::vector<float> qa = dv.rd<float>(q0, QN), qb = dv.rd<float>(q1, QN);
     std::vector<float> want(QN);
     for (uint32_t h = 0; h < QH; ++h) kv8::rotate(&qa[size_t(h) * HD], &want[size_t(h) * HD]);
@@ -272,7 +274,7 @@ void writers(Dev& dv) {
       }
     }
     check(kv_ok, "decode writer: K / V codes or scales are not encode(the bf16 writer's rows)");
-    std::printf("1. decode writer (attn_prep_M1_Q24KV2_KV8): q = rotate(q), the gate, K / V = encode(bf16 rows) - %s\n",
+    std::printf("1. decode writer (attention_step_prep_M1_Q24KV2_KV8): q = rotate(q), the gate, K / V = encode(bf16 rows) - %s\n",
                 kv_ok ? "bitwise" : "DIFFERS");
   }
   // the prompt pass, C rows at pos
@@ -284,10 +286,13 @@ void writers(Dev& dv) {
             vs = dv.zeros(size_t(max_len) * KVH * 2), k2 = dv.zeros(size_t(max_len) * KVN), v2 = dv.zeros(size_t(max_len) * KVN),
             ks2 = dv.zeros(size_t(max_len) * KVH * 2), vs2 = dv.zeros(size_t(max_len) * KVH * 2);
     ctl.at(pos, C);
-    const std::string bv = qk::pf_attn_prep_q4_variant(), kv = qk::kv8_variant(bv);
-    dv.go(bv, "pf_attn_prep", kernels::kPfPrepWg, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q0, nullptr, k0, v0});
-    dv.go(kv, "attn_prep_kv8", kernels::kPfPrepWg, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q1, nullptr, k1, v1, ks, vs});
-    dv.go(qk::kv8_variant(kernels::kv_only(bv)), "attn_prep_kv8", kernels::kPfPrepWg, KVH, C, 1, {ctl.m, pb, sb, rb, q1, nullptr, k2, v2, ks2, vs2});
+    const std::string bv = kernels::attention::pf_attn_prep_shape_variant(), kv = kernels::kv8_variant(bv);
+    dv.go(bv, "attention_prompt_prep", kernels::attention::kPfPrepWg, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q0, nullptr,
+        k0, v0});
+    dv.go(kv, "attention_step_prep_kv8", kernels::attention::kPfPrepWg, QH + KVH, C, 1, {ctl.m, pb, sb, rb, q1,
+        nullptr, k1, v1, ks, vs});
+    dv.go(kernels::kv8_variant(kernels::attention::kv_only(bv)), "attention_step_prep_kv8",
+        kernels::attention::kPfPrepWg, KVH, C, 1, {ctl.m, pb, sb, rb, q1, nullptr, k2, v2, ks2, vs2});
     bool kv_ok = true;
     for (int which = 0; which < 2; ++which) {
       const std::vector<uint16_t> rows = dv.rd<uint16_t>(which ? v0 : k0, size_t(C) * KVN, size_t(pos) * KVN * 2);
@@ -317,7 +322,7 @@ void writers(Dev& dv) {
       worst = std::min(worst, cosine(want, got, HD));
     }
     check(worst >= 0.99999, "prompt writer: q below cosine 0.99999 against rotate(rne(q))");
-    std::printf("1. prompt writer (pf_attn_prep_kv8_Q24KV2, %u rows; _KVO): K / V = encode(bf16 rows) %s; q against "
+    std::printf("1. prompt writer (attention_prompt_prep_kv8_Q24KV2, %u rows; _KVO): K / V = encode(bf16 rows) %s; q against "
                 "rotate(rne(q)) worst cosine %.7f (the bf16 writer keeps rne(q), this one rne(rotate(q)))\n", C,
                 kv_ok ? "bitwise" : "DIFFERS", worst);
   }
@@ -343,20 +348,22 @@ void decode_reader(Dev& dv) {
   std::vector<float> qrot(QN);
   for (uint32_t h = 0; h < QH; ++h) kv8::rotate(&q[size_t(h) * HD], &qrot[size_t(h) * HD]);
   l0::Mem k8 = dv.up(c.k), v8 = dv.up(c.v), ks = dv.up(c.ks), vs = dv.up(c.vs), qb = dv.up(qrot), gb = dv.up(gate),
-          part = dv.zeros(size_t(QH) * qk::kAttnTgt * qk::kAttnPart * 4), ob = dv.zeros(QN * 2);
+          part = dv.zeros(size_t(QH) * kernels::sparse_attention::kAttnTgt * kernels::sparse_attention::kAttnPart * 4),
+              ob = dv.zeros(QN * 2);
   const std::vector<float> scores = rnd(32769, 0.f, 4.f, 25);
-  const std::string v = qk::kv8_variant(qk::qsa_attn_variant(1));
+  const std::string v = kernels::kv8_variant(kernels::sparse_attention::qsa_attn_variant(1));
   Ctl ctl(dv.ctx);
   double worst = 1.0, vs_bf16 = 1.0;
   for (uint32_t p : {1u, 2050u, 2051u, 9000u, 131072u}) {
     const qr::Selection sel = qr::qsa_select(scores.data(), p);
-    std::vector<uint32_t> row(qk::kListRow, 0);
+    std::vector<uint32_t> row(kernels::sparse_attention::kListRow, 0);
     std::copy(sel.list.begin(), sel.list.end(), row.begin());
-    row[qk::kCountWord] = sel.count();
+    row[kernels::sparse_attention::kCountWord] = sel.count();
     l0::Mem lb = dv.up(row);
     ctl.at(p, 1);
-    dv.go(v, "q4_qsa_attn", qk::kAttnWg, KVH, qk::kAttnTgt, 1, {ctl.m, qb, k8, v8, lb, part, ks, vs});
-    dv.go(v, "q4_qsa_reduce", qk::kAttnWg, QH, 1, 1, {ctl.m, part, gb, lb, ob});
+    dv.go(v, "sparse_attention_step", kernels::sparse_attention::kAttnWg, KVH, kernels::sparse_attention::kAttnTgt, 1,
+        {ctl.m, qb, k8, v8, lb, part, ks, vs});
+    dv.go(v, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, QH, 1, 1, {ctl.m, part, gb, lb, ob});
     const std::vector<uint16_t> o = dv.rd<uint16_t>(ob, QN);
     double w = 1.0;
     for (uint32_t h = 0; h < QH; ++h) {
@@ -408,14 +415,16 @@ void prompt_readers(Dev& dv) {
     }
   }
   const std::vector<float> gate = rnd(size_t(kC) * QKVN, -4.f, 4.f, 34);
-  l0::Mem dq = dv.up(qb), O = dv.zeros(size_t(QH) * kC * HD * 4), lists = dv.zeros(size_t(kC) * qk::kListRow * 4),
+  l0::Mem dq = dv.up(qb), O = dv.zeros(size_t(QH) * kC * HD * 4), lists =
+      dv.zeros(size_t(kC) * kernels::sparse_attention::kListRow * 4),
           dgate = dv.up(gate), out = dv.zeros(size_t(kC) * QN * 2);
   double worst_dense = 1.0, worst_sparse = 1.0;
   int gate_ulps = 0;
   for (const uint32_t pos : {0u, 2000u}) {   // the dense rows
     const uint32_t nd = qp::dense_rows(pos, kC);
-    dv.go(qk::kv8_variant(qk::pf_flash_q4_variant()), "pf_flash_attn_kv8", 16 * (qk::kPfFlashRpw / 8) * qk::kPfFlashHpw,
-          (nd + qk::kPfFlashRpw - 1) / qk::kPfFlashRpw, KVH, QH / KVH / qk::kPfFlashHpw,
+    dv.go(kernels::kv8_variant(kernels::attention::pf_flash_shape_variant()), "attention_prompt_kv8", 16 * (kernels::attention::kPfFlashRpw / 8) * kernels::attention::kPfFlashHpw,
+          (nd + kernels::attention::kPfFlashRpw - 1) / kernels::attention::kPfFlashRpw, KVH,
+              QH / KVH / kernels::attention::kPfFlashHpw,
           {dq, k8, ks, v8, vs, O, pos, nd, kC});
     const std::vector<float> o = dv.rd<float>(O, size_t(QH) * kC * HD);
     for (uint32_t r : {0u, 1u, 7u, 23u, nd / 2, nd - 1}) {
@@ -431,7 +440,7 @@ void prompt_readers(Dev& dv) {
   struct Case { uint32_t pos, C; };
   for (const Case cs : {Case{2048, 64}, Case{4096, 64}, Case{30000, 64}, Case{131072, 64}}) {   // the sparse rows
     const uint32_t r0 = qp::dense_rows(cs.pos, cs.C);
-    std::vector<uint32_t> lh(size_t(cs.C) * qk::kListRow, 0), counts(cs.C, 0);
+    std::vector<uint32_t> lh(size_t(cs.C) * kernels::sparse_attention::kListRow, 0), counts(cs.C, 0);
     std::mt19937 g(110 + cs.pos);
     std::uniform_real_distribution<float> u(0.f, 4.f);
     for (uint32_t m = r0; m < cs.C; ++m) {
@@ -439,21 +448,24 @@ void prompt_readers(Dev& dv) {
       std::vector<float> s(n);
       for (float& x : s) x = rf(u(g));
       const qr::Selection sel = qr::qsa_select(s.data(), p);
-      std::copy(sel.list.begin(), sel.list.end(), lh.begin() + size_t(m) * qk::kListRow);
-      lh[size_t(m) * qk::kListRow + qk::kCountWord] = counts[m] = sel.count();
+      std::copy(sel.list.begin(), sel.list.end(), lh.begin() + size_t(m) * kernels::sparse_attention::kListRow);
+      lh[size_t(m) * kernels::sparse_attention::kListRow + kernels::sparse_attention::kCountWord] = counts[m] = sel.count();
     }
     dv.imm.copy(lists.ptr(), lh.data(), lh.size() * 4);
-    dv.go(qk::kv8_variant(qk::pf_sparse_attn_variant()), "q4_pf_sparse_attn", qk::kPfSparseWg, cs.C - r0, KVH, 1,
+    dv.go(kernels::kv8_variant(kernels::sparse_attention::pf_sparse_attn_variant()), "sparse_attention_prompt",
+        kernels::sparse_attention::kPfSparseWg, cs.C - r0, KVH, 1,
           {dq, k8, v8, lists, O, r0, kC, ks, vs});
     const std::vector<float> o = dv.rd<float>(O, size_t(QH) * kC * HD);
     for (uint32_t m = r0; m < cs.C; m += 3)
       for (uint32_t h = 0; h < QH; ++h) {
         const std::vector<double> want =
-            attn64(qf.data() + size_t(m) * QN, c.kd, c.vd, lh.data() + size_t(m) * qk::kListRow, counts[m], h);
+            attn64(qf.data() + size_t(m) * QN, c.kd, c.vd, lh.data() + size_t(m) * kernels::sparse_attention::kListRow,
+                counts[m], h);
         worst_sparse = std::min(worst_sparse, cosine(want.data(), o.data() + (size_t(h) * kC + m) * HD, HD));
       }
     if (cs.pos == 4096) {   // the gate over the sparse O: un-rotation first
-      dv.go(qk::kv8_variant(qk::pf_gate_q4_variant()), "pf_attn_gate_kv8", kernels::kPfGateWg, QH, cs.C, 1,
+      dv.go(kernels::kv8_variant(kernels::attention::pf_gate_shape_variant()), "attention_prompt_gate_kv8",
+          kernels::attention::kPfGateWg, QH, cs.C, 1,
             {O, dgate, out, uint32_t(kC * HD)});
       const std::vector<uint16_t> gt = dv.rd<uint16_t>(out, size_t(cs.C) * QN);
       for (uint32_t m = r0; m < cs.C; ++m)
@@ -471,8 +483,8 @@ void prompt_readers(Dev& dv) {
   }
   check(worst_dense >= 0.99999, "the dense rows' int8 flash below cosine 0.99999");
   check(worst_sparse >= 0.99999, "the sparse rows' int8 flash below cosine 0.99999");
-  check(gate_ulps <= 1, "pf_attn_gate_kv8 further than one bf16 ulp");
-  std::printf("3. prompt pass: dense flash (pf_flash_attn_kv8_Q24KV2) worst %.7f, sparse (q4_pf_sparse_attn_Q24KV2_KV8) "
+  check(gate_ulps <= 1, "attention_prompt_gate_kv8 further than one bf16 ulp");
+  std::printf("3. prompt pass: dense flash (attention_prompt_kv8_Q24KV2) worst %.7f, sparse (sparse_attention_prompt_Q24KV2_KV8) "
               "worst %.7f (bar 0.99999); the gate within %d bf16 ulp\n", worst_dense, worst_sparse, gate_ulps);
 }
 
@@ -521,34 +533,37 @@ int bench(Dev& dv) {
   Ctl ctl(dv.ctx);
   // decode
   const qr::Selection sel = qr::qsa_select(scores.data(), pos);
-  std::vector<uint32_t> row(qk::kListRow, 0);
+  std::vector<uint32_t> row(kernels::sparse_attention::kListRow, 0);
   std::copy(sel.list.begin(), sel.list.end(), row.begin());
-  row[qk::kCountWord] = sel.count();
+  row[kernels::sparse_attention::kCountWord] = sel.count();
   l0::Mem lb = dv.up(row), q = dv.up(rnd(QN, -2.f, 2.f, 44)), g = dv.up(rnd(QN, -4.f, 4.f, 45)),
-          part = dv.zeros(size_t(QH) * qk::kAttnTgt * qk::kAttnPart * 4), ob = dv.zeros(QN * 2);
+          part = dv.zeros(size_t(QH) * kernels::sparse_attention::kAttnTgt * kernels::sparse_attention::kAttnPart * 4),
+              ob = dv.zeros(QN * 2);
   ctl.at(pos, 1);
-  l0::Module mb(dv.ctx, kernels::path(qk::qsa_attn_variant(1))),
-      m8(dv.ctx, kernels::path(qk::kv8_variant(qk::qsa_attn_variant(1))));
-  l0::Kernel ab = bound(mb, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, K, V, lb, part}),
-             rb = bound(mb, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part, g, lb, ob}),
-             a8 = bound(m8, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, k8, v8, lb, part, ks, vs}),
-             r8 = bound(m8, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part, g, lb, ob});
-  const std::array<uint32_t, 3> ga{KVH, qk::kAttnTgt, 1}, gr{QH, 1, 1};
+  l0::Module mb(dv.ctx, kernels::path(kernels::sparse_attention::qsa_attn_variant(1))),
+      m8(dv.ctx, kernels::path(kernels::kv8_variant(kernels::sparse_attention::qsa_attn_variant(1))));
+  l0::Kernel ab = bound(mb, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {ctl.m, q, K, V, lb, part}),
+             rb = bound(mb, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {ctl.m, part, g, lb, ob}),
+             a8 = bound(m8, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {ctl.m, q, k8, v8, lb, part,
+                 ks, vs}),
+             r8 = bound(m8, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {ctl.m, part, g, lb, ob});
+  const std::array<uint32_t, 3> ga{KVH, kernels::sparse_attention::kAttnTgt, 1}, gr{QH, 1, 1};
   // prompt: 64 sparse rows
   constexpr uint32_t kC = 64;
-  std::vector<uint32_t> lh(size_t(kC) * qk::kListRow, 0);
+  std::vector<uint32_t> lh(size_t(kC) * kernels::sparse_attention::kListRow, 0);
   for (uint32_t m = 0; m < kC; ++m) {
     const qr::Selection s2 = qr::qsa_select(scores.data(), pos + m);
-    std::copy(s2.list.begin(), s2.list.end(), lh.begin() + size_t(m) * qk::kListRow);
-    lh[size_t(m) * qk::kListRow + qk::kCountWord] = s2.count();
+    std::copy(s2.list.begin(), s2.list.end(), lh.begin() + size_t(m) * kernels::sparse_attention::kListRow);
+    lh[size_t(m) * kernels::sparse_attention::kListRow + kernels::sparse_attention::kCountWord] = s2.count();
   }
   std::vector<uint16_t> qh(size_t(kC) * QN);
   for (size_t i = 0; i < qh.size(); ++i) qh[i] = rne(float(int(i % 37) - 18) / 16.f);
   l0::Mem lists = dv.up(lh), Q = dv.up(qh), O = dv.zeros(size_t(QH) * kC * HD * 4);
-  l0::Module sb(dv.ctx, kernels::path(qk::pf_sparse_attn_variant())),
-      s8(dv.ctx, kernels::path(qk::kv8_variant(qk::pf_sparse_attn_variant())));
-  l0::Kernel pb = bound(sb, "q4_pf_sparse_attn", qk::kPfSparseWg, {Q, K, V, lists, O, 0u, kC}),
-             p8 = bound(s8, "q4_pf_sparse_attn", qk::kPfSparseWg, {Q, k8, v8, lists, O, 0u, kC, ks, vs});
+  l0::Module sb(dv.ctx, kernels::path(kernels::sparse_attention::pf_sparse_attn_variant())),
+      s8(dv.ctx, kernels::path(kernels::kv8_variant(kernels::sparse_attention::pf_sparse_attn_variant())));
+  l0::Kernel pb = bound(sb, "sparse_attention_prompt", kernels::sparse_attention::kPfSparseWg, {Q, K, V, lists, O, 0u, kC}),
+             p8 = bound(s8, "sparse_attention_prompt", kernels::sparse_attention::kPfSparseWg, {Q, k8, v8, lists, O,
+                 0u, kC, ks, vs});
   const std::array<uint32_t, 3> gp{kC, KVH, 1};
   for (int warm = 0; warm < 2; ++warm) {
     timed(dv, {{&ab, ga}, {&rb, gr}}, 50);
@@ -588,45 +603,51 @@ int decode_against(Dev& dv, const std::string& dir) {
   const std::vector<float> scores = rnd(pos / 4 + 1024, 0.f, 4.f, 43);
   int ran = 0;
   struct Form {
-    const qk::Q4Shapes* sh;
+    const kernels::ShapeSet* sh;
     uint32_t m;
     bool tp, i8;
   };
   std::vector<Form> forms;
   for (const bool i8 : {true, false})
-    for (const qk::Q4Shapes* sh : {&qk::kFlashNext, &qk::kQwen4Moe})
+    for (const kernels::ShapeSet* sh : {&kernels::kFlashNext, &kernels::kQwen4Moe})
       for (const uint32_t m : {1u, 2u, 4u, 8u, 16u})
         for (const bool tp : {false, true}) forms.push_back(Form{sh, m, tp, i8});
   for (const Form& f : forms) {
-    const std::string v0 = f.tp ? qk::tp_qsa_attn_variant(f.m, *f.sh) : qk::qsa_attn_variant(f.m, *f.sh);
-    const std::string v = f.i8 ? qk::list_kv8_variant(v0) : v0;
+    const std::string v0 = f.tp ? kernels::sparse_attention::tp_qsa_attn_variant(f.m,
+        *f.sh) : kernels::sparse_attention::qsa_attn_variant(f.m, *f.sh);
+    const std::string v = f.i8 ? kernels::list_kv8_variant(v0) : v0;
     if (!exists(kernels::path(v)) || !exists(dir + "/" + v + ".bin")) {
       std::printf("%s: not built here or there, skipped\n", v.c_str());
       continue;
     }
     ++ran;
     const uint32_t qh = f.tp ? f.sh->q_heads / 2 : f.sh->q_heads, kvh = f.tp ? f.sh->kv_heads / 2 : f.sh->kv_heads;
-    std::vector<uint32_t> lh(size_t(f.m) * qk::kListRow, 0);
+    std::vector<uint32_t> lh(size_t(f.m) * kernels::sparse_attention::kListRow, 0);
     for (uint32_t m = 0; m < f.m; ++m) {
       const qr::Selection s = qr::qsa_select(scores.data(), pos + m);
-      std::copy(s.list.begin(), s.list.end(), lh.begin() + size_t(m) * qk::kListRow);
-      lh[size_t(m) * qk::kListRow + qk::kCountWord] = s.count();
+      std::copy(s.list.begin(), s.list.end(), lh.begin() + size_t(m) * kernels::sparse_attention::kListRow);
+      lh[size_t(m) * kernels::sparse_attention::kListRow + kernels::sparse_attention::kCountWord] = s.count();
     }
     Ctl ctl(dv.ctx);
     ctl.at(pos, f.m);
     l0::Mem lb = dv.up(lh), q = dv.up(rnd(size_t(f.m) * qh * HD, -2.f, 2.f, 44)),
             g = dv.up(rnd(size_t(f.m) * qh * HD, -4.f, 4.f, 45));
-    const size_t pn = size_t(qh) * qk::kAttnTgt * f.m * qk::kAttnPart * 4, on = size_t(f.m) * qh * HD * 2;
+    const size_t pn =
+        size_t(qh) * kernels::sparse_attention::kAttnTgt * f.m * kernels::sparse_attention::kAttnPart * 4, on =
+            size_t(f.m) * qh * HD * 2;
     l0::Mem part[2] = {dv.zeros(pn), dv.zeros(pn)}, out[2] = {dv.zeros(on), dv.zeros(on)};
     l0::Module ma(dv.ctx, dir + "/" + v + ".bin"), mb(dv.ctx, kernels::path(v));
     std::vector<l0::Kernel> at, rd;
     for (int a = 0; a < 2; ++a) {
       l0::Module& m = a == 0 ? ma : mb;
-      if (f.i8) at.push_back(bound(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, k8, v8, lb, part[a], ks, vs}));
-      else at.push_back(bound(m, "q4_qsa_attn", qk::kAttnWg, {ctl.m, q, K, V, lb, part[a]}));
-      rd.push_back(bound(m, "q4_qsa_reduce", qk::kAttnWg, {ctl.m, part[a], g, lb, out[a]}));
+      if (f.i8) at.push_back(bound(m, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {ctl.m, q, k8, v8,
+          lb, part[a], ks, vs}));
+      else at.push_back(bound(m, "sparse_attention_step", kernels::sparse_attention::kAttnWg, {ctl.m, q, K, V, lb,
+          part[a]}));
+      rd.push_back(bound(m, "sparse_attention_step_reduce", kernels::sparse_attention::kAttnWg, {ctl.m, part[a], g, lb,
+          out[a]}));
     }
-    const std::array<uint32_t, 3> ga{kvh, qk::kAttnTgt, f.m}, gr{qh, f.m, 1};
+    const std::array<uint32_t, 3> ga{kvh, kernels::sparse_attention::kAttnTgt, f.m}, gr{qh, f.m, 1};
     for (int a = 0; a < 2; ++a) timed(dv, {{&at[a], ga}, {&rd[a], gr}}, 1);
     size_t differ = 0;
     for (const auto* x : {part, out}) {
@@ -657,7 +678,7 @@ int decode_against(Dev& dv, const std::string& dir) {
 }
 
 // ---- 4. the M-RoPE writers ------------------------------------------------------------------------------------------
-// the axis (0 t, 1 h, 2 w) frequency i reads (mrope.h, MROPE_H_END 33, MROPE_W_END 30)
+// the axis (0 t, 1 h, 2 w) frequency i reads (attention/mrope.h, MROPE_H_END 33, MROPE_W_END 30)
 uint32_t mrope_axis(uint32_t i) { return i % 3 == 1 && i < 33 ? 1 : i % 3 == 2 && i < 30 ? 2 : 0; }
 
 // `rope` with rows [lo, lo + n) holding, for frequency i, the row of that token's position on its axis: pos3 is
@@ -755,9 +776,11 @@ void mrope_writers(Dev& dv, const std::set<std::string>& mr_built) {
     for (const uint32_t M : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u, 32u})
       for (bool kv8 : {false, true})
         for (bool paged : {false, true}) {
-          std::string plain = kv8 ? kernels::attn_prep_kv8_variant(M, qh, kvh) : kernels::attn_prep_variant(M, qh, kvh);
+          std::string plain = kv8 ? kernels::attention::attn_prep_kv8_variant(M, qh,
+              kvh) : kernels::attention::attn_prep_variant(M, qh, kvh);
           std::string mr =
-              kv8 ? kernels::attn_prep_kv8_variant(M, qh, kvh, true) : kernels::attn_prep_variant(M, qh, kvh, true);
+              kv8 ? kernels::attention::attn_prep_kv8_variant(M, qh, kvh,
+                  true) : kernels::attention::attn_prep_variant(M, qh, kvh, true);
           if (paged) {
             plain = kernels::kv_paged(plain);
             mr = kernels::kv_paged(mr);
@@ -768,25 +791,27 @@ void mrope_writers(Dev& dv, const std::set<std::string>& mr_built) {
               kv8 ? std::vector<size_t>{qf, qf, kv16, kv16, sc, sc} : std::vector<size_t>{qf, qf, kv16, kv16};
           for (const int32_t shift : {0, -37}) {
             ctl.at(pos, M);
-            ctl.m.as<runtime::Control>()->rope_shift = shift;
-            compare(plain, mr, kv8 ? "attn_prep_kv8" : "attn_prep", 256, {qh + kvh, M, 1}, outs,
+            ctl.m.as<mqb::blocks::Control>()->rope_shift = shift;
+            compare(plain, mr, kv8 ? "attention_step_prep_kv8" : "attention_step_prep", 256, {qh + kvh, M, 1}, outs,
                     size_t(8) * M * qkvn, false, paged, nullptr, shift ? rb_dshift : rb,
                     shift ? "shift -37" : "identity");
           }
         }
     // the prompt pass's writers: C rows at pos, the positions a last argument
-    const std::string w8 = kernels::pf_attn_prep_kv8_variant(qh, kvh),
-                      w8mr = kernels::pf_attn_prep_kv8_variant(qh, kvh, true);
+    const std::string w8 = kernels::attention::pf_attn_prep_kv8_variant(qh, kvh),
+                      w8mr = kernels::attention::pf_attn_prep_kv8_variant(qh, kvh, true);
     enum Kind { kQ16, kKv8, kI8s };
     struct Pf {
       Kind kind;
       std::string plain, mr;
     };
     const std::vector<Pf> pf{
-        {kQ16, kernels::pf_attn_prep_q16_variant(qh, kvh), kernels::pf_attn_prep_q16_variant(qh, kvh, true)},
+        {kQ16, kernels::attention::pf_attn_prep_q16_variant(qh, kvh), kernels::attention::pf_attn_prep_q16_variant(qh,
+            kvh, true)},
         {kKv8, w8, w8mr},
         {kI8s, w8 + "_I8S", w8mr + "_I8S"},   // either name order of the int8-q builds
-        {kI8s, kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh), kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh, true)}};
+        {kI8s, kernels::attention::pf_attn_prep_kv8_i8s_variant(qh, kvh),
+            kernels::attention::pf_attn_prep_kv8_i8s_variant(qh, kvh, true)}};
     const size_t qb = size_t(C) * qh * HD * 4, qs = size_t(C) * qh * 4;
     for (const Pf& w : pf)
       for (bool paged : {false, true}) {
@@ -801,7 +826,8 @@ void mrope_writers(Dev& dv, const std::set<std::string>& mr_built) {
         for (const auto& [rp, prb, what] : {std::tuple{&rp_ident, &rb, "identity"},
                                             std::tuple{&rp_shift, &rb_shift, "shift -37"},
                                             std::tuple{&rp_grid, &rb_grid, "3D"}})
-          compare(plain, mr, w.kind == kQ16 ? "pf_attn_prep" : "attn_prep_kv8", kernels::kPfPrepWg, {qh + kvh, C, 1},
+          compare(plain, mr, w.kind == kQ16 ? "attention_prompt_prep" : "attention_step_prep_kv8",
+              kernels::attention::kPfPrepWg, {qh + kvh, C, 1},
                   outs, size_t(C) * qkvn, true, paged, rp, *prb, what);
       }
   }
@@ -832,16 +858,17 @@ int prep_against(Dev& dv, const std::string& dir) {
       }
     l0::Mem pb = dv.up(rnd(size_t(C) * qkvn, -3.f, 3.f, 61)), sb = dv.up(rnd(2 * HD, -0.5f, 0.5f, 62)),
             rb = dv.up(rope), ob = dv.up(rnd(size_t(qh) * C * HD, -2.f, 2.f, 63));
-    const std::string w8 = kernels::pf_attn_prep_kv8_variant(qh, kvh), w16 = kernels::pf_attn_prep_q16_variant(qh, kvh);
+    const std::string w8 = kernels::attention::pf_attn_prep_kv8_variant(qh, kvh), w16 =
+        kernels::attention::pf_attn_prep_q16_variant(qh, kvh);
     // the writers over the int8 cache (plain, int8 q in either name order, paged), over the
     // bf16 cache (plain, paged), and the gate
     enum Kind { kKv8, kI8s, kKv8Pg, kI8sPg, kQ16, kQ16Pg, kGate };
     const std::vector<std::pair<Kind, std::string>> bins{
-        {kKv8, w8}, {kI8s, w8 + "_I8S"}, {kI8s, kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh)},
+        {kKv8, w8}, {kI8s, w8 + "_I8S"}, {kI8s, kernels::attention::pf_attn_prep_kv8_i8s_variant(qh, kvh)},
         {kKv8Pg, kernels::kv_paged(w8)},
         {kI8sPg, kernels::kv_paged(w8 + "_I8S")},
-        {kI8sPg, kernels::kv_paged(kernels::pf_attn_prep_kv8_i8s_variant(qh, kvh))}, {kQ16, w16},
-        {kQ16Pg, kernels::kv_paged(w16)}, {kGate, kernels::pf_attn_gate_kv8_variant(qh, kvh)}};
+        {kI8sPg, kernels::kv_paged(kernels::attention::pf_attn_prep_kv8_i8s_variant(qh, kvh))}, {kQ16, w16},
+        {kQ16Pg, kernels::kv_paged(w16)}, {kGate, kernels::attention::pf_attn_gate_kv8_variant(qh, kvh)}};
     for (const auto& [kind, v] : bins) {
       if (!exists(kernels::path(v)) || !exists(dir + "/" + v + ".bin")) {
         std::printf("%s: not built here or there, skipped\n", v.c_str());
@@ -862,20 +889,20 @@ int prep_against(Dev& dv, const std::string& dir) {
         const l0::Mem* x = &o[size_t(a) * kOut];
         const uint32_t wg = 0;   // each tree's own
         switch (kind) {
-          case kGate: ks.push_back(bound(m, "pf_attn_gate_kv8", wg, {ob, pb, x[0], C * HD})); break;
-          case kKv8: ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4]})); break;
+          case kGate: ks.push_back(bound(m, "attention_prompt_gate_kv8", wg, {ob, pb, x[0], C * HD})); break;
+          case kKv8: ks.push_back(bound(m, "attention_step_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4]})); break;
           case kI8s:
-            ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5]}));
+            ks.push_back(bound(m, "attention_step_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5]}));
             break;
           case kKv8Pg:
-            ks.push_back(bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], pg}));
+            ks.push_back(bound(m, "attention_step_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], pg}));
             break;
           case kI8sPg:
             ks.push_back(
-                bound(m, "attn_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5], pg}));
+                bound(m, "attention_step_prep_kv8", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], x[3], x[4], x[5], pg}));
             break;
-          case kQ16: ks.push_back(bound(m, "pf_attn_prep", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2]})); break;
-          case kQ16Pg: ks.push_back(bound(m, "pf_attn_prep", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], pg})); break;
+          case kQ16: ks.push_back(bound(m, "attention_prompt_prep", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2]})); break;
+          case kQ16Pg: ks.push_back(bound(m, "attention_prompt_prep", wg, {ctl.m, pb, sb, rb, x[0], nullptr, x[1], x[2], pg})); break;
         }
       }
       const std::array<uint32_t, 3> g{kind == kGate ? qh : qh + kvh, C, 1};

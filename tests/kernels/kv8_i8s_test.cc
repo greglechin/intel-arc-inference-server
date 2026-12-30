@@ -1,10 +1,10 @@
-// kv8_i8s_test - (the int8 prompt pass): kv8.cl's KV8_I8S binaries, int8 attention scores on the int8 KV cache, no
+// kv8_i8s_test - (the int8 prompt pass): attention/cache_int8.cl's KV8_I8S binaries, int8 attention scores on the int8 KV cache, no
 // checkpoint.
 //
-//   W   the writer pf_attn_prep_kv8_I8S, BITWISE: q8 and its fp32 scale against common::kv8::quantise_q over
+//   W   the writer attention_prompt_prep_kv8_I8S, BITWISE: q8 and its fp32 scale against common::kv8::quantise_q over
 //       kv8_ref::prep's bf16 rotated q; the int8 K / V rows and fp16 scales against kv8_ref (what the bf16-q
 //       writer stores, kv8_kernels_test), rows outside the chunk keep their canary.
-//   S   the pair pf_flash_attn_kv8_raw_pair_I8S (with its kv8_widen) BITWISE pf_flash_attn_kv8_raw_pair, every pf_o
+//   S   the pair attention_prompt_kv8_raw_pair_I8S (with its attention_cache_widen) BITWISE attention_prompt_kv8_raw_pair, every pf_o
 //       word, on q scales that are powers of two: q8 * 2^-e is exact in bf16 and every partial dot is an exact
 //       integer times 2^-e, so the bf16 DPAS sum and (int32 dot * 2^-e) are one value - only the score's product
 //       order (dot * s_q, then * s_k, then the 1/16 log2 e) and the q scale's row and head can differ. The I8S
@@ -30,11 +30,11 @@
 #include "check.h"
 #include "common/bf16.h"
 #include "common/kv8.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
 #include "kv8_ref.h"
+#include "mqb/blocks/control.h"
 #include "prefill/pf_harness.h"
-#include "runtime/control.h"
 
 namespace {
 
@@ -43,7 +43,7 @@ using kv8_ref::kHD;
 using kv8_ref::kKvH;
 using kv8_ref::kQH;
 constexpr uint32_t kQkvN = attn_ref::kQkvN, kRow = kQH * kHD, kKvRow = kKvH * kHD, kPage = kernels::kKvPage;
-constexpr float kScoreScale = (1.0f / 16.0f) * 1.44269504088896340736f;   // kv8.cl SCORE_SCALE (EXP2 = 1)
+constexpr float kScoreScale = (1.0f / 16.0f) * 1.44269504088896340736f;   // attention/cache_int8.cl SCORE_SCALE (EXP2 = 1)
 
 bool have(const std::string& variant) { return std::ifstream(kernels::path(variant)).good(); }
 
@@ -87,13 +87,13 @@ bool part_w(pf_harness::Dev& d) {
     want_qs[r] = kv8::quantise_q(y, &want_q8[r * kHD]);
   }
 
-  l0::Module mod(d.ctx, kernels::path(kernels::pf_attn_prep_kv8_i8s_variant()));
-  l0::Kernel k = mod.kernel("attn_prep_kv8");
-  k.group_size(kernels::kPfPrepWg);
-  l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-  *ctrl.as<runtime::Control>() = runtime::Control{};
-  ctrl.as<runtime::Control>()->pos = pos;
-  ctrl.as<runtime::Control>()->n_active = C;
+  l0::Module mod(d.ctx, kernels::path(kernels::attention::pf_attn_prep_kv8_i8s_variant()));
+  l0::Kernel k = mod.kernel("attention_step_prep_kv8");
+  k.group_size(kernels::attention::kPfPrepWg);
+  l0::Mem ctrl(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+  *ctrl.as<mqb::blocks::Control>() = mqb::blocks::Control{};
+  ctrl.as<mqb::blocks::Control>()->pos = pos;
+  ctrl.as<mqb::blocks::Control>()->n_active = C;
   l0::Mem dp = pf_harness::upload(d.ctx, d.imm, partials);
   l0::Mem dfa = pf_harness::upload(d.ctx, d.imm, fa_small);
   l0::Mem drope = pf_harness::upload(d.ctx, d.imm, rope);
@@ -134,7 +134,7 @@ bool part_w(pf_harness::Dev& d) {
       bad += gks[row] != (written ? c.ks[row] : uint16_t(0xBEEF));
       bad += gvs[row] != (written ? c.vs[row] : uint16_t(0xBEEF));
     }
-  std::printf("W pf_attn_prep_kv8_I8S C %u pos %u: %zu mismatches (q8, q scales, K / V rows and scales, canaries) "
+  std::printf("W attention_prompt_prep_kv8_I8S C %u pos %u: %zu mismatches (q8, q scales, K / V rows and scales, canaries) "
               "-- %s\n", C, pos, bad, bad ? "FAIL" : "PASS");
   return bad == 0;
 }
@@ -173,20 +173,20 @@ struct Kernels {
   l0::Kernel def_widen, def_pair, widen, pair;
   std::unique_ptr<l0::Kernel> widen_pg, pair_pg;
   explicit Kernels(pf_harness::Dev& d)
-      : def(d.ctx, kernels::path(kernels::pf_flash_attn_kv8_raw_pair_variant())),
-        i8s(d.ctx, kernels::path(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant())),
-        def_widen(def.kernel("kv8_widen")), def_pair(def.kernel("pf_flash_attn_kv8")),
-        widen(i8s.kernel("kv8_widen")), pair(i8s.kernel("pf_flash_attn_kv8")) {
-    const std::string pg = kernels::kv_paged(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant());
+      : def(d.ctx, kernels::path(kernels::attention::pf_flash_attn_kv8_raw_pair_variant())),
+        i8s(d.ctx, kernels::path(kernels::attention::pf_flash_attn_kv8_raw_pair_i8s_variant())),
+        def_widen(def.kernel("attention_cache_widen")), def_pair(def.kernel("attention_prompt_kv8")),
+        widen(i8s.kernel("attention_cache_widen")), pair(i8s.kernel("attention_prompt_kv8")) {
+    const std::string pg = kernels::kv_paged(kernels::attention::pf_flash_attn_kv8_raw_pair_i8s_variant());
     if (have(pg)) {
       i8s_pg = std::make_unique<l0::Module>(d.ctx, kernels::path(pg));
-      widen_pg = std::make_unique<l0::Kernel>(i8s_pg->kernel("kv8_widen"));
-      pair_pg = std::make_unique<l0::Kernel>(i8s_pg->kernel("pf_flash_attn_kv8"));
+      widen_pg = std::make_unique<l0::Kernel>(i8s_pg->kernel("attention_cache_widen"));
+      pair_pg = std::make_unique<l0::Kernel>(i8s_pg->kernel("attention_prompt_kv8"));
     }
     for (l0::Kernel* w : {&def_widen, &widen, widen_pg.get()})
       if (w) w->group_size(256);
     for (l0::Kernel* p : {&def_pair, &pair, pair_pg.get()})
-      if (p) p->group_size(kernels::kPfFlashPairHeads * 32);
+      if (p) p->group_size(kernels::attention::kPfFlashPairHeads * 32);
   }
 };
 
@@ -222,8 +222,8 @@ std::vector<float> attend(pf_harness::Dev& d, l0::Kernel& widen, l0::Kernel& pai
   pair.arg(a++, s.C);
   pair.arg(a++, rows);
   if (pages) pair.arg_ptr(a++, pages->ptr());
-  run3(d, pair, (s.C + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows, kKvH,
-       kQH / kKvH / kernels::kPfFlashPairHeads);
+  run3(d, pair, (s.C + kernels::attention::kPfFlashPairRows - 1u) / kernels::attention::kPfFlashPairRows, kKvH,
+       kQH / kKvH / kernels::attention::kPfFlashPairHeads);
   std::vector<float> out(o.size() / 4);
   pf_harness::download(d.imm, out, o);
   if (scratch_out) {
@@ -363,13 +363,13 @@ size_t part_d(pf_harness::Dev& d, Kernels& kn, const Shape& s) {
   return bad;
 }
 
-// T: the tensor-parallel card's 12 / 2 heads - the I8S pair (pf_flash_attn_kv8_raw_pair_I8S_Q12KV2) BITWISE the card's
-// raw flash (pf_flash_attn_kv8_raw_Q12KV2, the 8-row form the pair is bitwise) on power-of-two q scales, as S.
+// T: the tensor-parallel card's 12 / 2 heads - the I8S pair (attention_prompt_kv8_raw_pair_I8S_Q12KV2) BITWISE the card's
+// raw flash (attention_prompt_kv8_raw_Q12KV2, the 8-row form the pair is bitwise) on power-of-two q scales, as S.
 size_t part_tp(pf_harness::Dev& d, const Shape& s) {
   constexpr uint32_t qh = 12, kvh = 2, kvrow = kvh * kHD;
   const uint32_t depth = s.pos + s.C, rows = (s.C + 255u) & ~255u, count = depth * kvrow;
-  l0::Module rm(d.ctx, kernels::path(kernels::pf_flash_attn_kv8_raw_variant(qh, kvh)));
-  l0::Module im(d.ctx, kernels::path(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(qh, kvh)));
+  l0::Module rm(d.ctx, kernels::path(kernels::attention::pf_flash_attn_kv8_raw_variant(qh, kvh)));
+  l0::Module im(d.ctx, kernels::path(kernels::attention::pf_flash_attn_kv8_raw_pair_i8s_variant(qh, kvh)));
   std::mt19937 rng(s.pos * 5 + s.C);
   std::vector<int8_t> k(size_t(depth) * kvrow), v(k.size()), q8(size_t(s.C) * qh * kHD);
   for (size_t i = 0; i < k.size(); ++i) {
@@ -398,7 +398,7 @@ size_t part_tp(pf_harness::Dev& d, const Shape& s) {
     l0::Mem raw(d.ctx, l0::MemKind::Device, 2 * plane * 2);
     uint16_t* kr = raw.as<uint16_t>();
     uint16_t* vr = kr + plane;
-    l0::Kernel w = m.kernel("kv8_widen");
+    l0::Kernel w = m.kernel("attention_cache_widen");
     w.group_size(256);
     w.arg_ptr(0, dk.ptr());
     w.arg_ptr(1, dv.ptr());
@@ -408,7 +408,7 @@ size_t part_tp(pf_harness::Dev& d, const Shape& s) {
     d.run(w, (count + 4095u) / 4096u, 1);
     l0::Mem o(d.ctx, l0::MemKind::Device, size_t(qh) * rows * kHD * 4);
     d.imm.fill(o.ptr(), 0x3F123456u, o.size());
-    l0::Kernel f = m.kernel("pf_flash_attn_kv8");
+    l0::Kernel f = m.kernel("attention_prompt_kv8");
     uint32_t a = 0;
     f.arg_ptr(a++, i8s ? dq8.ptr() : dqb.ptr());
     if (i8s) f.arg_ptr(a++, dqs.ptr());
@@ -421,9 +421,9 @@ size_t part_tp(pf_harness::Dev& d, const Shape& s) {
     f.arg(a++, s.C);
     f.arg(a++, rows);
     if (i8s) {
-      f.group_size(kernels::kPfFlashPairHeads * 32);
-      run3(d, f, (s.C + kernels::kPfFlashPairRows - 1u) / kernels::kPfFlashPairRows, kvh,
-           qh / kvh / kernels::kPfFlashPairHeads);
+      f.group_size(kernels::attention::kPfFlashPairHeads * 32);
+      run3(d, f, (s.C + kernels::attention::kPfFlashPairRows - 1u) / kernels::attention::kPfFlashPairRows, kvh,
+           qh / kvh / kernels::attention::kPfFlashPairHeads);
     } else {
       f.group_size(96);
       run3(d, f, (s.C + 7u) / 8u, kvh, 1);
@@ -442,7 +442,7 @@ size_t part_tp(pf_harness::Dev& d, const Shape& s) {
 }  // namespace
 
 int main() {
-  if (!have(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant())) {
+  if (!have(kernels::attention::pf_flash_attn_kv8_raw_pair_i8s_variant())) {
     std::puts("SKIP: the KV8_I8S binaries are not built (B70_KV8 off)");
     return 77;
   }
@@ -454,7 +454,7 @@ int main() {
                          Shape{30963, 37}, Shape{62952, 2048}})
     bad += part_sp(d, kn, s);
   for (const Shape& s : {Shape{0, 64}, Shape{777, 300}, Shape{4000, 129}}) bad += part_d(d, kn, s);
-  if (have(kernels::pf_flash_attn_kv8_raw_pair_i8s_variant(12, 2)))
+  if (have(kernels::attention::pf_flash_attn_kv8_raw_pair_i8s_variant(12, 2)))
     for (const Shape& s : {Shape{0, 9}, Shape{777, 300}, Shape{30963, 2048}}) bad += part_tp(d, s);
   else
     std::puts("T: the tensor-parallel binaries are not built (B70_TP off), skipped");

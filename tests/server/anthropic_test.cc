@@ -27,8 +27,9 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "model/qwen4/chat_qwen4.h"
+#include "mqb/chat/dialects/qwen_xml.h"
 #include "server/anthropic.h"
-#include "server/chat_qwen4.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
@@ -123,13 +124,13 @@ void case_golden(Golden& g) {
                                restorer(signer, fingerprint, dropped));
     CHECK(r.chat && r.messages_api);
     std::vector<std::string> images;
-    const std::vector<server::PromptPiece> pieces =
-        server::qwen4_prompt(r.messages, r.tools, server::qwen4_controls(r.template_kwargs, r.reasoning_effort),
+    const std::vector<mqb::chat::PromptPiece> pieces =
+        model::qwen4::qwen4_prompt(r.messages, r.tools, model::qwen4::qwen4_controls(r.template_kwargs, r.reasoning_effort),
                              &images, &r.reasoning_ids);
     std::string prompt = fields_line(r, dropped);
     for (const std::string& url : images) prompt += std::format("image: {} bytes of URL\n", url.size());
     prompt += "---\n";
-    for (const server::PromptPiece& p : pieces) {
+    for (const mqb::chat::PromptPiece& p : pieces) {
       if (p.ids.empty()) {
         prompt += p.text;
         continue;
@@ -142,18 +143,18 @@ void case_golden(Golden& g) {
 
     // the scripted output as the reply and as the stream
     const json& out = c.at("output");
-    server::ParsedOutput parsed;
-    std::vector<server::Delta> deltas;
+    mqb::chat::ParsedOutput parsed;
+    std::vector<mqb::chat::Delta> deltas;
     for (const json& d : out.at("deltas")) {
-      server::Delta delta;
+      mqb::chat::Delta delta;
       const std::string kind = d.at("kind");
       if (kind == "call") {
-        delta.kind = server::Delta::Call;
+        delta.kind = mqb::chat::Delta::Call;
         delta.call = {d.at("id").get<std::string>(), d.at("name").get<std::string>(), ojson::parse(d.at("arguments").dump())};
         delta.index = static_cast<uint32_t>(parsed.tool_calls.size());
         parsed.tool_calls.push_back(delta.call);
       } else {
-        delta.kind = kind == "reasoning" ? server::Delta::Reasoning : server::Delta::Content;
+        delta.kind = kind == "reasoning" ? mqb::chat::Delta::Reasoning : mqb::chat::Delta::Content;
         delta.text = d.at("text").get<std::string>();
         (kind == "reasoning" ? parsed.reasoning : parsed.content) += delta.text;
       }
@@ -170,16 +171,16 @@ void case_golden(Golden& g) {
     const auto out_ids = out.at("out_ids").get<std::vector<uint32_t>>();
     // the server signs the ids before the close of the reasoning: the scripted reasoning_ids are those
     std::vector<uint32_t> reasoning_ids;
-    for (const server::Delta& d : deltas)
+    for (const mqb::chat::Delta& d : deltas)
       if (!d.reasoning_ids.empty()) reasoning_ids = d.reasoning_ids;
     const std::string signature =
         parsed.reasoning.empty() ? std::string() : signer.sign(fingerprint, reasoning_ids, parsed.reasoning);
     // the reply's blocks, as the server keeps them: a run of deltas of one kind is one block
     std::vector<server::ReplyBlock> blocks;
-    for (const server::Delta& d : deltas) {
-      if (d.kind == server::Delta::Call || blocks.empty() || blocks.back().kind != d.kind)
-        blocks.push_back({d.kind, "", d.kind == server::Delta::Reasoning ? signature : std::string(), d.call});
-      if (d.kind != server::Delta::Call) blocks.back().text += d.text;
+    for (const mqb::chat::Delta& d : deltas) {
+      if (d.kind == mqb::chat::Delta::Call || blocks.empty() || blocks.back().kind != d.kind)
+        blocks.push_back({d.kind, "", d.kind == mqb::chat::Delta::Reasoning ? signature : std::string(), d.call});
+      if (d.kind != mqb::chat::Delta::Call) blocks.back().text += d.text;
     }
     const std::string body = server::message_body("msg_golden", r.model, blocks, r.thinking_omitted, stop, usage);
     g.check(name + ".reply.json", ojson::parse(body).dump(2) + "\n");
@@ -189,7 +190,7 @@ void case_golden(Golden& g) {
                                     return signer.sign(fingerprint, ids, text);
                                   });
     std::string events = stream.start();
-    for (const server::Delta& d : deltas) events += stream.delta(d);
+    for (const mqb::chat::Delta& d : deltas) events += stream.delta(d);
     events += stream.end(stop, usage, out_ids);
     g.check(name + ".stream.txt", events);
 
@@ -345,12 +346,13 @@ struct ReasoningTemplate : MockTemplate {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& thinking_dir = "") : options(make_options(thinking_dir)), server({tok, tmpl, engine}, options, &slots) {
+  explicit Fixture(const std::string& thinking_dir = "") : options(make_options(thinking_dir)), server({tok, tmpl}, options, slots) {
     CHECK(server.start());
   }
   ~Fixture() { server.stop(); }
-  static server::Options make_options(const std::string& thinking_dir) {
-    server::Options o;
+  static ::server::Options make_options(const std::string& thinking_dir) {
+    ::server::Options o;
+    o.chat_format = &mqb::chat::qwen_xml();
     o.host = "127.0.0.1";
     o.port = 0;
     o.served_model = "mock-model";
@@ -363,8 +365,8 @@ struct Fixture {
   ReasoningTemplate tmpl;
   MockEngine engine;
   EngineSlots slots{engine};
-  server::Options options;
-  server::Server server;
+  ::server::Options options;
+  ::server::Server server;
   std::vector<uint32_t> tool_script;
 };
 

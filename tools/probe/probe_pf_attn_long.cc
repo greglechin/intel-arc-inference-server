@@ -1,14 +1,14 @@
 // probe_pf_attn_long - the full-chunk prefill attention deep in the cache: the RPW 8 binary against
-// pf_flash_attn.cl's PAIR form, bitwise and timed on the production shapes.
+// attention/prompt.cl's PAIR form, bitwise and timed on the production shapes.
 //
 //   probe_pf_attn_long <pos> <C> [--kv8] [--arms <name>[,...]] [--rounds N] [--sub R]
 //
 // Inputs: Q bf16 [C][q-heads][256] N(0,1), K / V bf16 [pos + C][kv-heads][256] N(0,1) (one layer's cache).
 // --kv8 (Qwen3.8's heads): the int8 KV cache's whole-chunk flash over the widened rows instead - K / V are int8 values
-// in [-127, 127] as bf16 (kv8_widen's output), K / V scales fp16 in [1, 100] / 4096; the control is
-// pf_flash_attn_kv8_raw, the arms kv8.cl's KV8_PAIR form (`pfal_kv8_H<hpw>`, and the production
-// pf_flash_attn_kv8_raw_pair by its name).
-// The control is the RPW 8 binary (pf_flash_attn, grid (ceil(C / 8), kv-heads, 1)). Each arm writes O into its own buffer; every word of rows < C
+// in [-127, 127] as bf16 (attention_cache_widen's output), K / V scales fp16 in [1, 100] / 4096; the control is
+// attention_prompt_kv8_raw, the arms attention/cache_int8.cl's KV8_PAIR form (`pfal_kv8_H<hpw>`, and the production
+// attention_prompt_kv8_raw_pair by its name).
+// The control is the RPW 8 binary (attention_prompt, grid (ceil(C / 8), kv-heads, 1)). Each arm writes O into its own buffer; every word of rows < C
 // is compared with the control's (the count of differing words and the largest ulp distance are printed).
 // Timing: L0 kernel timestamps, a 5-round warm-up, then N rounds interleaving the control and every arm; the
 // headline is the median paired ratio arm / control. PROBE-ONLY: no runtime path binds an arm.
@@ -31,18 +31,18 @@
 
 #include "common/bf16.h"
 #include "common/kv8.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 
 constexpr uint32_t kHD = 256;
 constexpr double kPeakTflops = 183.45;
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
     const uint32_t qh = 24, kvh = 4, gqa = qh / kvh;
     const uint32_t depth = pos + C, rows = (C + 255) / 256 * 256;
     if (arms_arg.empty())
-      arms_arg = kv8 ? "pfal_kv8_H1,pfal_kv8_H2,pfal_kv8_H3,pfal_kv8_H6,pf_flash_attn_kv8_raw_pair"
+      arms_arg = kv8 ? "pfal_kv8_H1,pfal_kv8_H2,pfal_kv8_H3,pfal_kv8_H6,attention_prompt_kv8_raw_pair"
                      : "pfal_H1,pfal_H2,pfal_H3,pfal_H6";
 
     l0::Context ctx(0);
@@ -115,8 +115,8 @@ int main(int argc, char** argv) {
     h.shrink_to_fit();
     const size_t o_elems = size_t(qh) * rows * kHD;
 
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kc(ctx);
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kc(ctx);
     struct Path {
       std::string name;
       l0::Kernel* k;
@@ -126,8 +126,9 @@ int main(int argc, char** argv) {
       std::vector<double> ms, ratio;
     };
     std::vector<Path> paths;
-    const char* fn = kv8 ? "pf_flash_attn_kv8" : "pf_flash_attn";
-    const std::string ctl = kv8 ? kernels::pf_flash_attn_kv8_raw_variant(qh, kvh) : kernels::pf_flash_attn_variant(qh, kvh);
+    const char* fn = kv8 ? "attention_prompt_kv8" : "attention_prompt";
+    const std::string ctl = kv8 ? kernels::attention::pf_flash_attn_kv8_raw_variant(qh,
+        kvh) : kernels::attention::pf_flash_attn_variant(qh, kvh);
     paths.push_back({ctl, &kc(ctl, fn), (C + 7u) / 8u, 1, 8, nullptr, {}, {}, {}});
     for (size_t st = 0; st <= arms_arg.size();) {
       const size_t e = std::min(arms_arg.find(',', st), arms_arg.size());
@@ -137,7 +138,7 @@ int main(int argc, char** argv) {
         std::printf("%s: NO BINARY\n", nm.c_str());
         continue;
       }
-      const uint32_t hpw = nm.find("_H") == std::string::npos ? kernels::kPfFlashPairHeads
+      const uint32_t hpw = nm.find("_H") == std::string::npos ? kernels::attention::kPfFlashPairHeads
                                                               : uint32_t(std::stoul(nm.substr(nm.find("_H") + 2)));
       const uint32_t rpw = nm.rfind("pfaw", 0) == 0 || nm.rfind("pfas_wide", 0) == 0 ? 32u : 16u;
       paths.push_back({nm, &kc(nm, fn), (C + rpw - 1u) / rpw, gqa / hpw, rpw, nullptr, {}, {}, {}});

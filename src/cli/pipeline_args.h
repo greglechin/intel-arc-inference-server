@@ -23,8 +23,8 @@
 #include "cli/flags.h"
 #include "cli/pcie_link.h"
 
-#include "runtime/buffer_sizes.h"
-#include "runtime/prefill_backend.h"
+#include "mqb/mnemosyne/kv_form.h"
+#include "mqb/prefill/prefill_backend.h"
 
 namespace cli {
 
@@ -56,29 +56,6 @@ inline void parse_parallel(const std::string& v, PipelineArgs& a) {
   a.mode = flags::parse_enum<Parallel>("--parallel", v);
 }
 
-// --parallel tp's refusals that need no device. What does not run under tensor parallel is refused
-// by name, with the plan that builds it (or why not).
-struct TpContext {
-  // A drafter the caller does not serve under TP: b70-decode's --spec dflash (b70-serve
-  // --parallel tp serves the split drafter, with prompt lookup inside it).
-  bool dflash = false;
-  bool profile = false;        // --profile
-};
-inline void check_tp(const PipelineArgs& a, const TpContext& c) {
-  if (!a.tp()) return;
-  if (c.dflash)
-    throw std::runtime_error("b70-decode --parallel tp drafts with the MTP head only - b70-serve --parallel tp --spec "
-                             "dflash serves the drafter split over both cards");
-  if (c.profile) throw std::runtime_error("--profile instruments one device's list; it has no --parallel tp");
-}
-// b70-serve --parallel tp's model, by config.json's architecture before any device (Qwen3.8 only: its per-card
-// descriptor is the one built, model::tp_card_desc).
-inline void check_tp_model(const std::string& architecture, const std::string& model) {
-  if (architecture == "Qwen3_5ForConditionalGeneration") return;
-  throw std::runtime_error("--parallel tp does not run this model: " +
-                           (model.empty() ? std::string("this checkpoint (no readable config.json)") : model) +
-                           " runs --parallel auto or 1");
-}
 // Two cards visible, before anything is loaded (peer access both ways is checked on the opened devices).
 inline void require_two_devices_for_tp(uint32_t gpus) {
   if (gpus < 2)
@@ -94,7 +71,11 @@ inline void require_not_four_for_tp(uint32_t gpus) {
 
 // Four cards make two pairs behind one router, any other count one; a request count splits over the pairs.
 inline uint32_t pair_count(uint32_t cards) { return cards == 4 ? 2u : 1u; }
-inline uint32_t per_pair_requests(uint32_t n, uint32_t pairs) { return (n + pairs - 1) / pairs; }
+// The requests of card (or pair) `i` of `cards` when `n` are split over them: the first ones take the odd ones
+// (5 over 2: 3 and 2).
+constexpr uint32_t card_requests(uint32_t n, uint32_t cards, uint32_t i) { return (n + cards - 1 - i) / cards; }
+// What the fullest pair holds: the first one's.
+inline uint32_t per_pair_requests(uint32_t n, uint32_t pairs) { return card_requests(n, pairs, 0); }
 
 // --parallel replica-tp: four visible cards, before anything is loaded.
 inline void require_four_devices_for_pairs(uint32_t cards) {
@@ -104,19 +85,6 @@ inline void require_four_devices_for_pairs(uint32_t cards) {
 }
 
 // --parallel replica's refusals that need no device.
-// The architectures (config.json's architectures[0]) with sequence slots - several requests on one card - and with
-// a replica engine: runtime::Engine's models, one engine per card.
-inline bool slots_architecture(const std::string& architecture) {
-  return architecture == "Qwen3_5ForConditionalGeneration";   // Qwen3.8 (model::qwen38)
-}
-inline bool replica_architecture(const std::string& architecture) { return slots_architecture(architecture); }
-// `model` names the checkpoint in the refusal ("" when its config.json could not be read).
-inline void check_replica_model(const std::string& architecture, const std::string& model) {
-  if (replica_architecture(architecture)) return;
-  throw std::runtime_error("--parallel replica does not run this model: " +
-                           (model.empty() ? std::string("this checkpoint (no readable config.json)") : model) +
-                           " has no replica engine - --parallel auto, 1 or tp");
-}
 // b70-decode runs one sequence: two requests at once is the server's.
 inline void refuse_replica_in_decode(const PipelineArgs& a) {
   if (a.replica())
@@ -132,12 +100,11 @@ inline void require_two_devices_for_replica(uint32_t gpus) {
 }
 
 // --max-num-seqs N (vLLM's flag, the same meaning): how many requests run at once - the user's
-// choice, and the context follows (the KV page pool, shared by the requests: cli::settle_pool). N = 1 (the default): one slot.
-// N > 1: two cards run tp, one card its slots; replica, each card its slots (card 0 the odd one), only when asked; at most kSlotsPerCard slots a card. Several slots a card are Qwen3.8's
-// (b70_serve.cc refuses the others by config.json). --parallel tp takes up to kTpSlots: one model copy over
-// both cards, the requests on one KV page pool split by heads over them (Qwen3.8).
-inline constexpr uint32_t kSlotsPerCard = runtime::SlotDims::kMaxSeqs;
-inline constexpr uint32_t kTpSlots = runtime::SlotDims::kMaxTpSeqs;
+// choice, and the context follows (the KV page pool, shared by the requests). N = 1 (the default): one slot.
+// N > 1: two cards run tp, one card its slots; replica, each card its slots (card 0 the odd one), only when asked; at most kSlotsPerCard slots a card. --parallel tp takes up to kTpSlots: one model
+// copy over both cards, the requests on one KV page pool split by heads over them.
+inline constexpr uint32_t kSlotsPerCard = mqb::mnemosyne::SlotDims::kMaxSeqs;
+inline constexpr uint32_t kTpSlots = mqb::mnemosyne::SlotDims::kMaxTpSeqs;
 inline void check_slot_limit(const PipelineArgs& a, uint32_t n, uint32_t cards) {
   if (a.mode == Parallel::ReplicaTp) {
     if (n > 2 * kTpSlots)

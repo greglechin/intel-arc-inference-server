@@ -1,7 +1,7 @@
 #pragma once
 // the TP all-reduce's crossing protocol, as host code over 32-bit words - the mirror of
-// tools/probe/probe_tp.cl's tp_send / tp_wait (line for line) and the CPU-sum step probe_tp's host thread runs for
-// routes (H) host-bar and (H') host-read. tests/runtime/tp_crossing_protocol_test.cc runs it on host threads (two
+// tools/probe/probe_tp.cl's cards_step_send / tp_wait (line for line) and the CPU-sum step probe_tp's host thread runs for
+// routes (H) host-bar and (H') host-read. tests/mqb/fiber/tp_crossing_protocol_test.cc runs it on host threads (two
 // "cards" and the CPU); probe_tp uses cpu_sum_chunk itself on the GPU machine, with an sfence for the write-combined BAR.
 // A change to one side is a change to both: probe_tp.cl's header points here.
 //
@@ -103,7 +103,7 @@ inline float gen(uint32_t n, uint32_t rank, uint32_t e) {
   return bits_to_float((gen_bits(n, rank, e) & 0x007FFFFFu) | 0x3F800000u) - 1.5f;
 }
 // A card's folded row at call n: its S split-K slices summed in slice order, then the call's term - probe_tp.cl's
-// tp_send (fp32 adds only, no contraction possible).
+// cards_step_send (fp32 adds only, no contraction possible).
 inline float fold(const float* P, uint32_t S, uint32_t words, uint32_t e, uint32_t n, uint32_t rank) {
   float v = P[e];
   for (uint32_t s = 1; s < S; ++s) v += P[size_t(s) * words + e];
@@ -129,7 +129,7 @@ inline uint32_t load_rlx(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC
 inline void store_rel(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 inline void store_rlx(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
 
-// tp_send for one chunk: `src` is chunk j's `chunk` words; `ctr` the chunk's counter.
+// cards_step_send for one chunk: `src` is chunk j's `chunk` words; `ctr` the chunk's counter.
 // `fence` orders the data and trailer before the flag (the kernel's system-scope release fence; on the CPU into a
 // write-combined BAR mapping it must be an sfence).
 template <class Fence>

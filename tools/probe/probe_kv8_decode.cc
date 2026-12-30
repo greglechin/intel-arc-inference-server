@@ -11,7 +11,7 @@
 //                                 int8 when the binary's name holds "KV8" or "kv8", else bf16;
 //                                 @dec: the decode launches only, @red: the reduces only;
 //                                 `+<v2 binary>` takes the reduce from that binary, and a decode
-//                                 binary named *verify_dpas* / *vdpas* binds attn_verify_dpas[_kv8] at its
+//                                 binary named *verify_dpas* / *vdpas* binds attention_rows[_kv8] at its
 //                                 own reqd_work_group_size (the verify list's pair)
 //                                 `:x<N>` issues the decode launch N times a layer (a 32- / 64-row
 //                                 list's chunks of the 16-row line), `=<repeat binary>` takes launches 2..N from
@@ -55,7 +55,7 @@
 #include "l0/module.h"
 #include "l0/queue.h"
 #include <level_zero/ze_api.h>
-#include "runtime/control.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -196,7 +196,7 @@ int main(int argc, char** argv) {
       const std::vector<char> b = slurp(std::string(dump) + "/" + name, kv16_bytes);
       for (uint32_t l = 0; l < kLayers; ++l) imm.copy((name[3] == 'k' ? k16 : v16)[l]->ptr(), b.data(), kv16_bytes);
     }
-  l0::Mem control(ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+  l0::Mem control(ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
   // a *ROWS* binary's row table (BATCH_ROWS: 8 words a row, pos 0 / kv base 1 / slot 4): one slot at kv base 0, row m at
   // depth + m - the plain decode's rows
   l0::Mem rows(ctx, l0::MemKind::Shared, size_t(M) * 8 * 4);
@@ -224,9 +224,9 @@ int main(int argc, char** argv) {
     arm.kernels.reserve((arm.reps + 1) * kLayers);
     if (events) arm.ev.reserve(size_t(arm.reps) * kLayers);
     arm.list = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx));
-    const std::string dn = arm.dpas ? (arm.kv8 ? "attn_verify_dpas_kv8" : "attn_verify_dpas")
-                                    : (arm.kv8 ? "attn_decode_v2_kv8" : "attn_decode_v2");
-    const std::string rn = arm.kv8 ? "attn_reduce_v2_kv8" : "attn_reduce_v2";
+    const std::string dn = arm.dpas ? (arm.kv8 ? "attention_rows_kv8" : "attention_rows")
+                                    : (arm.kv8 ? "attention_step_walk_kv8" : "attention_step_walk");
+    const std::string rn = arm.kv8 ? "attention_step_walk_reduce_kv8" : "attention_step_walk_reduce";
     for (uint32_t l0i = 0; l0i < kLayers; ++l0i) {
       const uint32_t l = one_cache ? 0u : l0i;
       for (uint32_t r = 0; arm.dec && r < arm.reps; ++r) {
@@ -280,8 +280,8 @@ int main(int argc, char** argv) {
   };
   std::printf("probe_kv8_decode: M %u capacity %u, %u layers per list, %zu arms\n", M, capacity, kLayers, arms.size());
   for (const uint32_t depth : depths) {
-    auto* c = control.as<runtime::Control>();
-    *c = runtime::Control{};
+    auto* c = control.as<mqb::blocks::Control>();
+    *c = mqb::blocks::Control{};
     c->pos = depth;
     c->n_active = M;
     auto* rw = rows.as<uint32_t>();

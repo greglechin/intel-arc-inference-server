@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inkling 2 Mini's vision tower kernels (src/kernels/vision/*.cl, the Inkling builds) on the CPU through PoCL, against
+"""Inkling 2 Mini's vision tower kernels (src/kernels/media/*.cl, the Inkling builds) on the CPU through PoCL, against
 transformers' own steps. The sibling of vision_pocl.py, which does the same for the Qwen tower; this file imports that
 one's helpers.
 
@@ -16,32 +16,32 @@ Two phases, because the references need torch and the kernels need an OpenCL CPU
        docker run --rm -v <repo>:/repo:ro -v <work dir>:/work vis-pocl \\
            python3 /repo/tools/probe/inkling_vision_pocl.py run --repo /repo --work /work [--cases small,tall,wide]
 
-A third command, `tower`, runs the whole tower on the CPU the way runtime::vision::InklingTower lays it out - the
-weights transposed and zero-padded for pf_gemm (q, k, v stacked into one Linear; the patch embed's K 1,200 padded to
+A third command, `tower`, runs the whole tower on the CPU the way model::inkling2 lays it out - the
+weights transposed and zero-padded for linear_prompt_bf16 (q, k, v stacked into one Linear; the patch embed's K 1,200 padded to
 1,216), the class token's row in front of the patches, the GEMMs in 2,048-row chunks (`--chunk`) over padded buffers at
 their pitches, the projector reading the patch rows from row 1 - with these kernels and numpy matmuls standing in for
-pf_gemm, and prints the gap to the oracle's bf16 and fp32 runs that tests/runtime/inkling_vision_test.cc judges:
+linear_prompt_bf16, and prints the gap to the oracle's bf16 and fp32 runs that tests/model/inkling2/inkling_vision_test.cc judges:
 
        docker run --rm -v <repo>:/repo:ro -v <oracle dir>:/oracle:ro -v <visual.safetensors dir>:/w:ro vis-pocl \\
            python3 /repo/tools/probe/inkling_vision_pocl.py tower --repo /repo --oracle /oracle \\
            --weights /w/inkling_visual.safetensors [--cases small,tall] [--chunk 2048]
 
-`run` builds every source with the same options and -D defines as src/kernels/vision/CMakeLists.txt gives its binary
+`run` builds every source with the same options and -D defines as src/kernels/media/CMakeLists.txt gives its binary
 (the defines are read from that file; -cl-intel-256-GRF-per-thread is ocloc's and is left out), launches it on the
 reference's inputs and prints, per kernel and case: elements, the share bit-equal to the reference, the largest
 bf16-ulp distance, the largest absolute error, and that error relative to the reference's largest value. Exit 1 if a
-kernel is over its bar. The GEMM is not here (pf_gemm is DPAS): the fp32 sums a GEMM leaves in C are made in torch from
+kernel is over its bar. The GEMM is not here (linear_prompt_bf16 is DPAS): the fp32 sums a GEMM leaves in C are made in torch from
 the bf16 operands, so each kernel sees the inputs it gets on the card. The bars are vision_pocl.py's: 1 bf16 ulp (the
 embed's two roundings: 2) over the elements at least 1% of the largest, every element also within 2^-7 of the largest;
 the attention is held to an fp32 sdpa on the same bf16 q, k, v at 1 ulp and to torch's bf16 sdpa (which rounds its
 softmax weights to bf16) at 4.
 
-The tower launches vis_flash_attn_hd64, the matrix-engine attention (vis_flash_attn.cl with HD=64), which uses Intel's
+The tower launches media_flash_attn_hd64, the matrix-engine attention (media/flash_attn.cl with HD=64), which uses Intel's
 2D block reads and matrix multiply-add: like vision_pocl.py, `run` and `tower` put tools/probe/intel_matrix_emu.h in
 front of its source. Both phases run it on q, k, v in buffers of pad256(seq) rows whose rows from seq on hold NaN or
 infinity (uninitialised memory in the tower), with the output's rows from seq on a sentinel that must stay untouched,
-and judge it as vision_pocl.py does (vis_attn_hd64, the plain kernel, stays as its reference: `tower --attn
-vis_attn_hd64` walks that one). It proves the layout, the masking and the logic, not the card's bits.
+and judge it as vision_pocl.py does (media_attn_hd64, the plain kernel, stays as its reference: `tower --attn
+media_attn_hd64` walks that one). It proves the layout, the masking and the logic, not the card's bits.
 """
 import argparse
 import importlib.util
@@ -122,7 +122,7 @@ def make_refs(args):
         pixels = patches.reshape(rows * cols, 2, 2, 20, 20, 3).transpose(2, 3).reshape(rows * cols, 40, 40, 3)
         with torch.no_grad():
             e_out = emb(pixels, grid, patch_index)              # the class row and the patch rows, before ln_pre
-            # the patch embed's fp32 sums (what pf_gemm leaves in C)
+            # the patch embed's fp32 sums (what linear_prompt_bf16 leaves in C)
             save(d, "embed_c.npy", patches.float() @ emb.patch_embedding.weight.float().T)
             save(d, "embed_x.npy", e_out)
             ln_pre = model.pre_layernorm(e_out)
@@ -260,35 +260,35 @@ def run_kernels(args):
         print(f"  inv_freq: model's table vs the host formula: max |diff| {float(np.abs(inv - host_inv).max()):.3g}, "
               f"{int((inv != host_inv).sum())} of {inv.size} differ")
 
-        # vis_embed_pos_halfpix: two chunks, the second starting mid-image; rows 1 .. n (row 0 is the host's class row)
+        # media_embed_halfpix: two chunks, the second starting mid-image; rows 1 .. n (row 0 is the host's class row)
         c = L("embed_c.npy")
         ref = L("embed_x.npy")
         x = np.zeros((seq, H), np.uint16)
         xb = buf(x)
         for lo, hi in ((0, n // 2), (n // 2, n)):
-            prog("vis_embed_pos_halfpix").vis_embed_pos(q, ((hi - lo) * 128,), (128,), buf(c[lo:hi]), np.uint32(H), buf(zero[:H]),
+            prog("media_embed_halfpix").media_embed(q, ((hi - lo) * 128,), (128,), buf(c[lo:hi]), np.uint32(H), buf(zero[:H]),
                                                          buf(L("w_pos.npy")), xb, np.uint32(lo), np.uint32(h), np.uint32(w))
-        report("vis_embed_pos_halfpix", case, fetch(xb, x)[1:], ref[1:], 2)
+        report("media_embed_halfpix", case, fetch(xb, x)[1:], ref[1:], 2)
 
-        # vis_ln_1024: ln_pre on the embeddings, and block 0's ln_1
-        for tag, xin, w_, b_, yref in (("vis_ln_1024 (ln_pre)", "embed_x.npy", "w_lnp_w.npy", "w_lnp_b.npy", "lnp_y.npy"),
-                                       ("vis_ln_1024 (ln_1)", "ln_x.npy", "w_ln_w.npy", "w_ln_b.npy", "ln_y.npy")):
+        # media_layer_norm_1024: ln_pre on the embeddings, and block 0's ln_1
+        for tag, xin, w_, b_, yref in (("media_layer_norm_1024 (ln_pre)", "embed_x.npy", "w_lnp_w.npy", "w_lnp_b.npy", "lnp_y.npy"),
+                                       ("media_layer_norm_1024 (ln_1)", "ln_x.npy", "w_ln_w.npy", "w_ln_b.npy", "ln_y.npy")):
             xi = L(xin)
             yb = buf(np.zeros_like(xi))
-            prog("vis_ln_1024").vis_ln(q, (seq * 128,), (128,), buf(xi), buf(L(w_)), buf(L(b_)), yb)
+            prog("media_layer_norm_1024").media_layer_norm(q, (seq * 128,), (128,), buf(xi), buf(L(w_)), buf(L(b_)), yb)
             report(tag, case, fetch(yb, xi), L(yref), 1)
 
-        # vis_qkv_pairs: bias + pairwise rope + head-major, planes padded to the tower's 256-row multiple, two chunks
+        # media_qkv_pairs: bias + pairwise rope + head-major, planes padded to the tower's 256-row multiple, two chunks
         cq = L("qkv_c.npy")
         ref = L("qkv_y.npy")
         rows_cap = (seq + 255) // 256 * 256
         yb = buf(np.zeros((3, HEADS, rows_cap, HD), np.uint16))
         for lo, hi in ((0, seq // 2), (seq // 2, seq)):
-            prog("vis_qkv_pairs").vis_qkv(q, ((hi - lo) * 128,), (128,), buf(cq[lo:hi]), np.uint32(3 * H), buf(L("w_qkv_b.npy")),
+            prog("media_qkv_pairs").media_qkv(q, ((hi - lo) * 128,), (128,), buf(cq[lo:hi]), np.uint32(3 * H), buf(L("w_qkv_b.npy")),
                                            buf(inv), yb, np.uint32(lo), np.uint32(rows_cap), np.uint32(h), np.uint32(w))
         got = fetch(yb, np.zeros((3, HEADS, rows_cap, HD), np.uint16))[:, :, :seq]
         for i, name in enumerate("qkv"):
-            report(f"vis_qkv_pairs ({name})", case, got[i], ref[i], 1)
+            report(f"media_qkv_pairs ({name})", case, got[i], ref[i], 1)
 
         # the attention kernels on the reference's own q, k, v (rope's one-ulp noise is not in it): one segment, the class
         # token first. The rows from seq to rows_cap hold NaN or infinity, as uninitialised memory may, and the output's
@@ -308,22 +308,22 @@ def run_kernels(args):
             assert (out[seq:] == vp.SENTINEL).all(), f"{name} wrote past the segment"
             return out[:seq]
 
-        plain = attend("vis_attn_hd64", "vis_attn_hd", (seq + 63) // 64 * 64, 64)
-        report("vis_attn_hd64 vs sdpa fp32", case, plain, a32, 1)
+        plain = attend("media_attn_hd64", "media_attn_hd", (seq + 63) // 64 * 64, 64)
+        report("media_attn_hd64 vs sdpa fp32", case, plain, a32, 1)
         report("(sdpa bf16 vs fp32)", case, a16, a32, 8)
-        report("vis_attn_hd64 vs sdpa bf16", case, plain, a16, 4)
-        got = attend("vis_flash_attn_hd64", "vis_flash_attn", (seq + wg_rows - 1) // wg_rows * 16 * nsg, 16 * nsg)
+        report("media_attn_hd64 vs sdpa bf16", case, plain, a16, 4)
+        got = attend("media_flash_attn_hd64", "media_flash_attn", (seq + wg_rows - 1) // wg_rows * 16 * nsg, 16 * nsg)
         report("flash_hd64 vs sdpa fp32", case, got, a32, vp.FLASH_FP32, mean=True)
         report("flash_hd64 vs sdpa bf16", case, got, a16, vp.FLASH_BF16, mean=True)
-        report("flash_hd64 vs vis_attn_hd64", case, got, plain, vp.FLASH_REF, mean=True)
+        report("flash_hd64 vs media_attn_hd64", case, got, plain, vp.FLASH_REF, mean=True)
 
-        # vis_epi: the layer-scaled residuals, exact gelu, plain bias
+        # media_epilogue: the layer-scaled residuals, exact gelu, plain bias
         for kernel, cname, bname, yref, ncols, y0, gamma in (
-                ("vis_epi_resid_scaled (attn)", "proj_c.npy", "w_proj_b.npy", "proj_y1.npy", H, "ln_x.npy", "w_g1.npy"),
-                ("vis_epi_gelu_erf (c_fc)", "fc1_c.npy", "w_fc1_b.npy", "fc1_y.npy", MLP, None, None),
-                ("vis_epi_resid_scaled (mlp)", "fc2_c.npy", "w_fc2_b.npy", "fc2_y.npy", H, "proj_y1.npy", "w_g2.npy"),
-                ("vis_epi_gelu_erf (proj_in)", "mfc1_c.npy", None, "mfc1_y.npy", PROJ, None, None),
-                ("vis_epi_bias (proj_out)", "mfc2_c.npy", None, "mfc2_y.npy", OUT, None, None)):
+                ("media_epilogue_resid_scaled (attn)", "proj_c.npy", "w_proj_b.npy", "proj_y1.npy", H, "ln_x.npy", "w_g1.npy"),
+                ("media_epilogue_gelu_erf (c_fc)", "fc1_c.npy", "w_fc1_b.npy", "fc1_y.npy", MLP, None, None),
+                ("media_epilogue_resid_scaled (mlp)", "fc2_c.npy", "w_fc2_b.npy", "fc2_y.npy", H, "proj_y1.npy", "w_g2.npy"),
+                ("media_epilogue_gelu_erf (proj_in)", "mfc1_c.npy", None, "mfc1_y.npy", PROJ, None, None),
+                ("media_epilogue_bias (proj_out)", "mfc2_c.npy", None, "mfc2_y.npy", OUT, None, None)):
             cc = L(cname)
             ref = L(yref)
             y = L(y0).copy() if y0 else np.zeros(ref.shape, np.uint16)
@@ -331,7 +331,7 @@ def run_kernels(args):
             name = kernel.split(" ")[0]
             bias = buf(L(bname)) if bname else buf(zero)
             extra = (buf(L(gamma)),) if gamma else ()
-            prog(name).vis_epi(q, (cc.shape[0] * 256,), (256,), buf(cc), np.uint32(ncols), bias, yb, np.uint32(ncols),
+            prog(name).media_epilogue(q, (cc.shape[0] * 256,), (256,), buf(cc), np.uint32(ncols), bias, yb, np.uint32(ncols),
                                np.uint32(ncols), *extra)
             report(kernel, case, fetch(yb, y), ref, 1)
     if bad:
@@ -340,7 +340,7 @@ def run_kernels(args):
 
 
 def run_tower(args):
-    """InklingTower::Device::run's walk (src/runtime/vision/inkling_tower.cc), step for step, on the CPU."""
+    """InklingTower::Device::run's walk (src/model/inkling2/tower.cc), step for step, on the CPU."""
     cl, ctx, q, prog = make_programs(args)
     mf = cl.mem_flags
     flash = vp.flash_shape(args.repo)
@@ -387,7 +387,7 @@ def run_tower(args):
     def B(a):
         return cl.Buffer(ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a))
 
-    def gemm(A, rows, K, Wm, Np):     # the fp32 sums pf_gemm leaves in C: [rows][Np] (rows past `rows` are never read)
+    def gemm(A, rows, K, Wm, Np):     # the fp32 sums linear_prompt_bf16 leaves in C: [rows][Np] (rows past `rows` are never read)
         return (bf16_to_f32(A[:rows, :K]) @ bf16_to_f32(Wm)).astype(np.float32)
 
     for case in args.cases.split(","):
@@ -424,45 +424,45 @@ def run_tower(args):
             stage = np.zeros((r, PDK), np.uint16)
             stage[:, :PD] = patches[r0:r0 + r]
             c = gemm(stage, r, PDK, pe_w, n_h)
-            launch("vis_embed_pos_halfpix", "vis_embed_pos", (r * 128,), (128,), B(c), np.uint32(n_h), B(zero[:H]), B(pos), xnb,
+            launch("media_embed_halfpix", "media_embed", (r * 128,), (128,), B(c), np.uint32(n_h), B(zero[:H]), B(pos), xnb,
                    np.uint32(r0), np.uint32(h), np.uint32(w))
-        launch("vis_ln_1024", "vis_ln", (seq * 128,), (128,), xnb, B(lnp_w), B(lnp_b), xb)
+        launch("media_layer_norm_1024", "media_layer_norm", (seq * 128,), (128,), xnb, B(lnp_w), B(lnp_b), xb)
         scale_log2 = np.float32(np.float32(HD ** -0.5) * np.float32(1.4426950408889634))
 
         def norm(src, dst, wv, bv):
-            launch("vis_ln_1024", "vis_ln", (seq * 128,), (128,), src, B(wv), B(bv), dst)
+            launch("media_layer_norm_1024", "media_layer_norm", (seq * 128,), (128,), src, B(wv), B(bv), dst)
 
         def epi(kernel, c, r, ncols, bias, y, ldy, ldc, gamma=None):
             extra = (B(gamma),) if gamma is not None else ()
-            launch(kernel, "vis_epi", (r * 256,), (256,), B(c), np.uint32(ldc), B(bias), y, np.uint32(ldy), np.uint32(ncols), *extra)
+            launch(kernel, "media_epilogue", (r * 256,), (256,), B(c), np.uint32(ldc), B(bias), y, np.uint32(ldy), np.uint32(ncols), *extra)
 
         for l, b in enumerate(blocks):
             norm(xb, xnb, b["ln1w"], b["ln1b"])
             for r0 in range(0, seq, ch):
                 r = min(ch, seq - r0)
                 c = gemm(dev_get(xnb, xn)[r0:r0 + r], r, H, b["qkvw"], n_qkv)
-                launch("vis_qkv_pairs", "vis_qkv", (r * 128,), (128,), B(c), np.uint32(n_qkv), B(b["qkvb"]), invb, qkvb_,
+                launch("media_qkv_pairs", "media_qkv", (r * 128,), (128,), B(c), np.uint32(n_qkv), B(b["qkvb"]), invb, qkvb_,
                        np.uint32(r0), np.uint32(rows_cap), np.uint32(h), np.uint32(w))
-            if args.attn == "vis_attn_hd64":
+            if args.attn == "media_attn_hd64":
                 grid, local = (((seq + 63) // 64) * 64, HEADS), (64, 1)
-                entry = "vis_attn_hd"
+                entry = "media_attn_hd"
             else:
                 grid, local = ((seq + flash[1] - 1) // flash[1] * 16 * flash[0], HEADS), (16 * flash[0], 1)
-                entry = "vis_flash_attn"
+                entry = "media_flash_attn"
             launch(args.attn, entry, grid, local, qkvb_, xnb, np.uint32(0), np.uint32(seq), np.uint32(rows_cap), scale_log2)
             for r0 in range(0, seq, ch):
                 r = min(ch, seq - r0)
                 c = gemm(dev_get(xnb, xn)[r0:r0 + r], r, H, b["projw"], n_h)
-                epi("vis_epi_resid_scaled", c, r, H, b["projb"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h, b["g1"])
+                epi("media_epilogue_resid_scaled", c, r, H, b["projb"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h, b["g1"])
             norm(xb, xnb, b["ln2w"], b["ln2b"])
             for r0 in range(0, seq, ch):
                 r = min(ch, seq - r0)
                 c = gemm(dev_get(xnb, xn)[r0:r0 + r], r, H, b["fc1w"], n_mlp)
                 actb = B(np.zeros((ch, MLP), np.uint16))
-                epi("vis_epi_gelu_erf", c, r, MLP, b["fc1b"], actb, MLP, n_mlp)
+                epi("media_epilogue_gelu_erf", c, r, MLP, b["fc1b"], actb, MLP, n_mlp)
                 act = dev_get(actb, np.zeros((ch, MLP), np.uint16))
                 c2 = gemm(act, r, MLP, b["fc2w"], n_h)
-                epi("vis_epi_resid_scaled", c2, r, H, b["fc2b"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h, b["g2"])
+                epi("media_epilogue_resid_scaled", c2, r, H, b["fc2b"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h, b["g2"])
             if args.verbose:
                 print(f"  {case}: block {l} done", flush=True)
         xh = dev_get(xb, x)
@@ -474,11 +474,11 @@ def run_tower(args):
             a = xh[H + m0 * MW:H + (m0 + r) * MW].reshape(r, MW)
             c = gemm(a, r, MW, m1, n_proj)
             actb = B(np.zeros((ch, PROJ), np.uint16))
-            epi("vis_epi_gelu_erf", c, r, PROJ, zero, actb, PROJ, n_proj)
+            epi("media_epilogue_gelu_erf", c, r, PROJ, zero, actb, PROJ, n_proj)
             act = dev_get(actb, np.zeros((ch, PROJ), np.uint16))
             c2 = gemm(act, r, PROJ, m2, n_out)
             fb = B(np.zeros((ch, OUT), np.uint16))
-            epi("vis_epi_bias", c2, r, OUT, zero, fb, OUT, n_out)
+            epi("media_epilogue_bias", c2, r, OUT, zero, fb, OUT, n_out)
             out[m0:m0 + r] = dev_get(fb, np.zeros((ch, OUT), np.uint16))[:r]
 
         if args.dump:
@@ -521,8 +521,8 @@ def main():
     t.add_argument("--weights", required=True)
     t.add_argument("--cases", default="small")
     t.add_argument("--chunk", type=int, default=2048, help="GEMM rows a chunk (the tower's is 2048)")
-    t.add_argument("--attn", default="vis_flash_attn_hd64", choices=["vis_flash_attn_hd64", "vis_attn_hd64"],
-                   help="the attention kernel the walk launches (the tower's is vis_flash_attn_hd64)")
+    t.add_argument("--attn", default="media_flash_attn_hd64", choices=["media_flash_attn_hd64", "media_attn_hd64"],
+                   help="the attention kernel the walk launches (the tower's is media_flash_attn_hd64)")
     t.add_argument("--verbose", action="store_true")
     t.add_argument("--dump", help="a directory to write each case's final hidden rows and features to (.npy, bf16 words)")
     args = ap.parse_args()

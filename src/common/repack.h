@@ -31,7 +31,7 @@ inline void repack_int4_layout1(const uint32_t* qweight, const uint16_t* scales,
 
 // a gemv's tiles from the [n_tile][k] order above (k inner: one sub-group's slab of K contiguous) to
 // [k][n_tile] (GEMV_KMAJOR), so a launch's sub-groups read neighbouring tiles at each k step. tile_bytes is 544
-// for int4 layout 1 (k = 64-K group), 256 for gemv_i8w (k = 16-K step) and gemv_bf16 (k = 8-K step).
+// for int4 layout 1 (k = 64-K group), 256 for linear_step_int8 (k = 16-K step) and linear_step_bf16 (k = 8-K step).
 // `block` B > 1 (K-blocked form, the kernels' GEMV_KMAJOR_B): B consecutive k steps of a tile kept
 // together, the B-step blocks in k-major order - (k, nt) at ((k / B) n_tiles + nt) B + k % B; 1 is plain k-major.
 inline void tiles_k_major(const void* src, size_t n_tiles, size_t k_steps, size_t tile_bytes, void* dst,
@@ -118,7 +118,7 @@ inline void repack_int4_layout1_cols(uint32_t K, uint32_t N_total,
     }
 }
 
-// int3 layout 1 (loader/qwen4exp_layout.h kQ4Tile3U32: Qwen3.8-Flash-Next's int3 routed experts): per (n_tile of 16,
+// int3 layout 1 (model/qwen4/layout.h kQ4Tile3U32: Qwen3.8-Flash-Next's int3 routed experts): per (n_tile of 16,
 // k_group of 64) one 104-u32 tile, ordered as layout 1's. A part's qweight is GPTQ's 3-bit stream along K: code k of a
 // column at bits 3k .. 3k + 2 of its words [K * 3 / 32] (crossing a word where it falls so). Lane l's (column
 // 16 n_tile + l's) 64 codes of the group as a 2-bit plane, words [w][l] w < 4 - code 16 w + 8 s + i's low two bits at
@@ -163,7 +163,7 @@ inline uint32_t int3_layout1_word(const uint32_t* tile, uint32_t lane, uint32_t 
 
 // int8 (the W8A16 g64 export): GPTQ's 8-bit qweight [K/4][N] - code k of a column in byte k % 4 of word k / 4, stored
 // as q + 128 (the symmetric zero point 128: the weight is (code - 128) x scale), f16 scales [K/64][N] as int4's.
-// Layout 0 (the dense linears, gemv.cl / gemm_sm.cl LAYOUT 4): the qweight [K/4][N_total] and the scales
+// Layout 0 (the dense linears, linear/step_int4.cl / linear/rows.cl LAYOUT 4): the qweight [K/4][N_total] and the scales
 // [K/64][N_total] through the column map, as repack_int4_layout0_cols - 16 words a k-group instead of 8.
 inline void repack_int8_layout0_cols(uint32_t K, uint32_t N_total, const std::vector<ColSource>& cols,
                                      uint32_t* qweight_out, uint16_t* scales_out) {
@@ -178,7 +178,7 @@ inline void repack_int8_layout0_cols(uint32_t K, uint32_t N_total, const std::ve
       scales_out[size_t(g) * N_total + n] = c.scales[size_t(g) * c.n_part + c.n];
     }
 }
-// Layout 1 (the experts, loader/qwen4exp_layout.h kQ4Tile8U32): per (n_tile of 16, k_group of 64) one 264-u32 tile,
+// Layout 1 (the experts, model/qwen4/layout.h kQ4Tile8U32): per (n_tile of 16, k_group of 64) one 264-u32 tile,
 // ordered as layout 1's - 256 u32 codes [word j][lane l] = qweight word 16 g + j of column 16 n_tile + l (its k
 // 64 g + 4 j .. 64 g + 4 j + 3, low byte first), then the 16 f16 scales two a word (even lane in the low half).
 inline constexpr uint32_t kInt8TileU32 = 264;

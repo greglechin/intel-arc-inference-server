@@ -24,8 +24,8 @@ int main() {
   l0::Context ctx(0);
   l0::Queue q(ctx);
   l0::Fence fence(q);
-  l0::Module mod(ctx, kernels::path("noop"));
-  l0::Kernel k = mod.kernel("noop");
+  l0::Module mod(ctx, kernels::path("support_noop"));
+  l0::Kernel k = mod.kernel("support_noop");
 
   l0::Mem a(ctx, l0::MemKind::Shared, 64);
   l0::Mem b(ctx, l0::MemKind::Shared, 64);

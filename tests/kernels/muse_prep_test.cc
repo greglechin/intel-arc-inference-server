@@ -1,4 +1,4 @@
-// muse_prep.cl on the card against its chains on the host (the qat recipe of tools/oracle/muse_ref.py), one row at
+// residual/step_fp32.cl on the card against its chains on the host (the qat recipe of tools/oracle/muse_ref.py), one row at
 // the real widths. The host repeats each kernel's sums in its order (a work-item's elements ascending, then the
 // work-group's pairwise tree), so every kernel without a transcendental is held bit for bit: the embedding, the norm
 // and its int8 activation, q|k|v|g's head norms, query scale, RoPE and - on a global layer - common/fq4.h's 4-bit K/V
@@ -49,7 +49,7 @@ float rstd_of(const std::vector<float>& x, uint32_t wg, float eps) {
   for (size_t i = 0; i < x.size(); ++i) sq[i] = x[i] * x[i];
   return 1.0f / std::sqrt(wg_sum(sq, wg) / float(x.size()) + eps);
 }
-// muse_post_a / muse_post_h's sum order: per 256-wide work-group, 16-lane pairwise tree then 16-subgroup pairwise tree,
+// residual_step_fp32_post_a / residual_step_fp32_post_h's sum order: per 256-wide work-group, 16-lane pairwise tree then 16-subgroup pairwise tree,
 // then the G work-group sums added ascending.
 float rstd_wg256(const std::vector<float>& x, float eps) {
   const uint32_t G = uint32_t(x.size()) / 256;
@@ -172,7 +172,7 @@ int main() {
   void* d_ctrl = dev.up(ctrl);
 
   for (int sliding = 1; sliding >= 0; --sliding) {
-    const std::string bin = sliding ? "muse_prep_M1_W2048_R8192" : "muse_prep_M1_W0";
+    const std::string bin = sliding ? "residual_step_fp32_M1_W2048_R8192" : "residual_step_fp32_M1_W0";
     l0::Module mod(dev.ctx, kernels::path(bin));
 
     if (sliding) {
@@ -193,7 +193,7 @@ int main() {
       std::vector<uint16_t> want(H);
       for (uint32_t k = 0; k < H; ++k) want[k] = f32_to_bf16(e[k] * r);
       void* d_h = dev.zeros(H * 2);
-      l0::Kernel k = mod.kernel("muse_embed");
+      l0::Kernel k = mod.kernel("residual_step_fp32_embed");
       k.group_size(WG);
       k.arg_ptr(0, dev.up(std::vector<uint32_t>{id}));
       k.arg_ptr(1, dev.up(codes));
@@ -213,7 +213,7 @@ int main() {
       const float r = rstd_of(x, WG, RMS_EPS);
       for (uint32_t k = 0; k < H; ++k) x[k] = rf(x[k] * r * g[k]);
       void* d_xq = dev.zeros(H * 2);
-      l0::Kernel k = mod.kernel("muse_norm_q");
+      l0::Kernel k = mod.kernel("residual_step_fp32_norm_quant");
       k.group_size(WG);
       k.arg_ptr(0, dev.up(h));
       k.arg_ptr(1, dev.up(g));
@@ -277,7 +277,7 @@ int main() {
       void* d_v = dev.zeros(sliding ? kv_rows * KVN * 2 : kv_rows * KVH * 16 * 4);
       void* d_so = sliding ? nullptr : dev.zeros(kv_rows * KVH * 8 * 4);
       void* d_g = dev.zeros(QN * 2);
-      l0::Kernel k = mod.kernel("muse_attn_prep");
+      l0::Kernel k = mod.kernel("residual_step_fp32_prep");
       k.group_size(HD);
       k.arg_ptr(0, d_ctrl);
       k.arg_ptr(1, dev.up(part));
@@ -324,10 +324,10 @@ int main() {
         }
         same16(uk, wk, "k (packed 4-bit)");
         same16(uv, wv, "v (packed 4-bit)");
-        // Also verify muse_kv_widen reproduces the exact same bf16 row on the card.
+        // Also verify residual_step_fp32_kv_widen reproduces the exact same bf16 row on the card.
         void* d_wk = dev.zeros(kv_rows * KVN * 2);
         void* d_wv = dev.zeros(kv_rows * KVN * 2);
-        l0::Kernel wd = mod.kernel("muse_kv_widen");
+        l0::Kernel wd = mod.kernel("residual_step_fp32_kv_widen");
         wd.group_size(256);
         wd.arg_ptr(0, d_k);
         wd.arg_ptr(1, d_v);
@@ -353,7 +353,7 @@ int main() {
       void* d_xq = dev.zeros(QN * 2);
       void* d_o = dev.up(o);
       void* d_g = dev.up(g);
-      l0::Kernel k = mod.kernel("muse_gate_q");
+      l0::Kernel k = mod.kernel("residual_step_fp32_gate_quant");
       k.group_size(WG);
       k.arg_ptr(0, d_o);
       k.arg_ptr(1, d_g);
@@ -363,11 +363,11 @@ int main() {
       near_q(got_g, quant(y), "gate_q");
       void* d_sig = dev.zeros(65536 * 2);
       void* d_xq_t = dev.zeros(QN * 2);
-      l0::Kernel ks = mod.kernel("muse_sig_table");
+      l0::Kernel ks = mod.kernel("residual_step_fp32_sigmoid_table");
       ks.group_size(256);
       ks.arg_ptr(0, d_sig);
       dev.run(ks, 256, 1);
-      l0::Kernel kt = mod.kernel("muse_gate_q_tab");
+      l0::Kernel kt = mod.kernel("residual_step_fp32_gate_quant_tab");
       kt.group_size(WG);
       kt.arg_ptr(0, d_o);
       kt.arg_ptr(1, d_g);
@@ -394,7 +394,7 @@ int main() {
       for (uint32_t k = 0; k < H; ++k) z[k] = rf(hn[k] * rh * next[k]);
       void* d_h = dev.up(h);
       void* d_xq = dev.zeros(H * 2);
-      l0::Kernel k = mod.kernel("muse_post_add_q");
+      l0::Kernel k = mod.kernel("residual_step_fp32_post_add_quant");
       k.group_size(WG);
       k.arg_ptr(0, dev.up(part));
       k.arg(1, ns);
@@ -426,14 +426,14 @@ int main() {
       void* d_part2 = dev.up(part);
       void* d_post2 = dev.up(post);
       void* d_next2 = dev.up(next);
-      l0::Kernel ka = mod.kernel("muse_post_a");
+      l0::Kernel ka = mod.kernel("residual_step_fp32_post_a");
       ka.group_size(256);
       ka.arg_ptr(0, d_part2);
       ka.arg(1, ns);
       ka.arg_ptr(2, d_pa);
       ka.arg_ptr(3, d_ssa);
       dev.run(ka, PG, 1);
-      l0::Kernel kh = mod.kernel("muse_post_h");
+      l0::Kernel kh = mod.kernel("residual_step_fp32_post_h");
       kh.group_size(256);
       kh.arg_ptr(0, d_pa);
       kh.arg_ptr(1, d_ssa);
@@ -445,7 +445,7 @@ int main() {
       kh.arg_ptr(7, d_mh);
       kh.arg_ptr(8, d_mn);
       dev.run(kh, PG, 1);
-      l0::Kernel kn = mod.kernel("muse_post_norm_q");
+      l0::Kernel kn = mod.kernel("residual_step_fp32_post_norm_quant");
       kn.group_size(256);
       kn.arg_ptr(0, d_h2);
       kn.arg_ptr(1, d_next2);
@@ -469,7 +469,7 @@ int main() {
       }
       void* d_xq = dev.zeros(I * 2);
       void* d_part = dev.up(part);
-      l0::Kernel k = mod.kernel("muse_swiglu_q");
+      l0::Kernel k = mod.kernel("residual_step_fp32_swiglu_quant");
       k.group_size(WG);
       k.arg_ptr(0, d_part);
       k.arg(1, ns);
@@ -480,14 +480,14 @@ int main() {
       void* d_h = dev.zeros(I * 2);
       void* d_am = dev.zeros((I / 256) * 4);
       void* d_xq2 = dev.zeros(I * 2);
-      l0::Kernel kh = mod.kernel("muse_swiglu_h");
+      l0::Kernel kh = mod.kernel("residual_step_fp32_swiglu_h");
       kh.group_size(256);
       kh.arg_ptr(0, d_part);
       kh.arg(1, ns);
       kh.arg_ptr(2, d_h);
       kh.arg_ptr(3, d_am);
       dev.run(kh, I / 256, 1);
-      l0::Kernel kq = mod.kernel("muse_quant_row");
+      l0::Kernel kq = mod.kernel("residual_step_fp32_quant_row");
       kq.group_size(256);
       kq.arg_ptr(0, d_h);
       kq.arg_ptr(1, d_am);
@@ -506,11 +506,11 @@ int main() {
       k.arg(1, uint32_t(1));
       k.arg_ptr(2, d_x1);
       dev.run(k, 1, 1);
-      l0::Kernel kst = mod.kernel("muse_silu_table");
+      l0::Kernel kst = mod.kernel("residual_step_fp32_silu_table");
       kst.group_size(256);
       kst.arg_ptr(0, d_st);
       dev.run(kst, 256, 1);
-      l0::Kernel ksw = mod.kernel("muse_swiglu_q_tab");
+      l0::Kernel ksw = mod.kernel("residual_step_fp32_swiglu_quant_tab");
       ksw.group_size(WG);
       ksw.arg_ptr(0, d_p1);
       ksw.arg_ptr(1, d_st);
@@ -519,7 +519,7 @@ int main() {
       same16(dev.down<uint16_t>(d_x1t, I), dev.down<uint16_t>(d_x1, I), "swiglu_q_tab (against swiglu_q)");
       // Single-WG decode SwiGLU at ns = 1: bit for bit against swiglu_q
       void* d_x1sg = dev.zeros(I * 2);
-      l0::Kernel ksg = mod.kernel("muse_swiglu_q_sg");
+      l0::Kernel ksg = mod.kernel("residual_step_fp32_swiglu_quant_sg");
       ksg.group_size(1024);
       ksg.arg_ptr(0, d_p1);
       ksg.arg_ptr(1, d_x1sg);
@@ -531,7 +531,7 @@ int main() {
     {
       const std::vector<float> part = normal(size_t(ns) * V, 40.0f);
       void* d_l = dev.zeros(size_t(V) * 4);
-      l0::Kernel k = mod.kernel("muse_head");
+      l0::Kernel k = mod.kernel("residual_step_fp32_head");
       k.group_size(256);
       k.arg_ptr(0, dev.up(part));
       k.arg(1, ns);
@@ -547,7 +547,7 @@ int main() {
       if (worst > 1e-6) ++bad;
     }
 
-    // --- direct on-the-fly FQ4 prefill GEMM: bit-for-bit against muse_dequant + pf_gemm_T0_B16
+    // --- direct on-the-fly FQ4 prefill GEMM: bit-for-bit against residual_step_fp32_dequant + linear_prompt_bf16_T0_B16
     {
       const uint32_t M = 256, K = 512, N = 512;
       const std::vector<uint16_t> a = bf(normal(size_t(M) * K, 1.0f));
@@ -566,7 +566,7 @@ int main() {
       void* d_w = dev.zeros(size_t(K) * N * 2);
       void* d_ref = dev.zeros(size_t(M) * N * 2);
       void* d_got = dev.zeros(size_t(M) * N * 2);
-      l0::Kernel kd = mod.kernel("muse_dequant");
+      l0::Kernel kd = mod.kernel("residual_step_fp32_dequant");
       kd.group_size(256);
       kd.arg_ptr(0, d_c);
       kd.arg_ptr(1, d_s);
@@ -575,8 +575,8 @@ int main() {
       kd.arg(4, K);
       kd.arg(5, N);
       dev.run(kd, N / 256, K / 8);
-      l0::Module gmod(dev.ctx, kernels::path("pf_gemm_T0_B16"));
-      l0::Kernel gr = gmod.kernel("pf_gemm");
+      l0::Module gmod(dev.ctx, kernels::path("linear_prompt_bf16_T0_B16"));
+      l0::Kernel gr = gmod.kernel("linear_prompt_bf16");
       gr.group_size(512);
       gr.arg_ptr(0, d_a);
       gr.arg_ptr(1, d_w);
@@ -591,8 +591,8 @@ int main() {
       gr.arg(10, uint64_t(0));
       gr.arg(11, uint64_t(0));
       dev.run(gr, M / 256, N / 256);
-      l0::Module qmod(dev.ctx, kernels::path("muse_pf_gemm_fq4_A8_B1_S4"));
-      l0::Kernel gq = qmod.kernel("muse_pf_gemm_fq4");
+      l0::Module qmod(dev.ctx, kernels::path("linear_prompt_int4_offset_A8_B1_S4"));
+      l0::Kernel gq = qmod.kernel("linear_prompt_int4_offset");
       gq.group_size(64);
       gq.arg_ptr(0, d_a);
       gq.arg_ptr(1, d_c);
@@ -606,12 +606,12 @@ int main() {
       gq.arg(9, N);
       dev.run(gq, M / 64, N / 64);
       same16(dev.down<uint16_t>(d_got, size_t(M) * N), dev.down<uint16_t>(d_ref, size_t(M) * N),
-             "pf_gemm_fq4 (against dequant + pf_gemm_T0_B16)");
+             "pf_gemm_fq4 (against dequant + linear_prompt_bf16_T0_B16)");
     }
 
-    // --- fused OUT_I8=1 prep (muse_prep_M4096_I8) + native group-256 W4A8 GEMM (muse_pf_gemm_w4a8_RG8)
+    // --- fused OUT_I8=1 prep (residual_step_fp32_M4096_I8) + native group-256 W4A8 GEMM (linear_prompt_int8_int4_offset_RG8)
     {
-      l0::Module i8mod(dev.ctx, kernels::path("muse_prep_M4096_I8"));
+      l0::Module i8mod(dev.ctx, kernels::path("residual_step_fp32_M4096_I8"));
       const uint32_t C = 5, Mp = 256;
       const std::vector<uint16_t> h = bf(normal(size_t(C) * H, 1.0f));
       std::vector<float> gn = normal(H, 1.0f);
@@ -619,7 +619,7 @@ int main() {
       void* d_xq = dev.zeros(size_t(Mp) * H);
       void* d_xs = dev.zeros(size_t(Mp) * 4);
       void* d_xsum = dev.zeros(size_t(H / 256) * Mp * 4);
-      l0::Kernel kn = i8mod.kernel("muse_norm_q");
+      l0::Kernel kn = i8mod.kernel("residual_step_fp32_norm_quant");
       kn.group_size(512);
       kn.arg_ptr(0, dev.up(h));
       kn.arg_ptr(1, dev.up(gn));
@@ -654,14 +654,14 @@ int main() {
           if (gsum[size_t(g) * Mp + m] != float(sum)) ++diff_sum;
         }
       }
-      std::printf("muse_norm_q (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", diff_q, diff_s, diff_sum);
+      std::printf("residual_step_fp32_norm_quant (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", diff_q, diff_s, diff_sum);
       bad += diff_q + diff_s + diff_sum;
 
-      // Exact bit-for-bit LUT checks for OUT_I8=1 muse_gate_q_tab and muse_swiglu_q_tab.
+      // Exact bit-for-bit LUT checks for OUT_I8=1 residual_step_fp32_gate_quant_tab and residual_step_fp32_swiglu_quant_tab.
       {
         void* d_sig = dev.zeros(65536 * 2);
         void* d_silu = dev.zeros(65536 * 4);
-        l0::Kernel ksig = mod.kernel("muse_sig_table"), ksilu = mod.kernel("muse_silu_table");
+        l0::Kernel ksig = mod.kernel("residual_step_fp32_sigmoid_table"), ksilu = mod.kernel("residual_step_fp32_silu_table");
         ksig.group_size(256);
         ksig.arg_ptr(0, d_sig);
         dev.run(ksig, 256, 1);
@@ -677,7 +677,7 @@ int main() {
         void* d_gq = dev.zeros(size_t(Mp) * QN);
         void* d_gs = dev.zeros(size_t(Mp) * 4);
         void* d_gsum = dev.zeros(size_t(QN / 256) * Mp * 4);
-        l0::Kernel kg = i8mod.kernel("muse_gate_q_tab");
+        l0::Kernel kg = i8mod.kernel("residual_step_fp32_gate_quant_tab");
         kg.group_size(512);
         kg.arg_ptr(0, dev.up(o_in));
         kg.arg_ptr(1, dev.up(g_in));
@@ -708,7 +708,7 @@ int main() {
             if (got_gsum[size_t(g) * Mp + m] != float(s)) ++gdsum;
           }
         }
-        std::printf("muse_gate_q_tab (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", gdq, gds, gdsum);
+        std::printf("residual_step_fp32_gate_quant_tab (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", gdq, gds, gdsum);
         bad += gdq + gds + gdsum;
 
         // swiglu_q_tab (OUT_I8)
@@ -716,7 +716,7 @@ int main() {
         void* d_sq = dev.zeros(size_t(Mp) * I);
         void* d_ss = dev.zeros(size_t(Mp) * 4);
         void* d_ssum = dev.zeros(size_t(I / 256) * Mp * 4);
-        l0::Kernel ksw = i8mod.kernel("muse_swiglu_q_tab");
+        l0::Kernel ksw = i8mod.kernel("residual_step_fp32_swiglu_quant_tab");
         ksw.group_size(512);
         ksw.arg_ptr(0, dev.up(p_in));
         ksw.arg_ptr(1, d_silu);
@@ -749,7 +749,7 @@ int main() {
             if (got_ssum[size_t(g) * Mp + m] != float(s)) ++sdsum;
           }
         }
-        std::printf("muse_swiglu_q_tab (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", sdq, sds, sdsum);
+        std::printf("residual_step_fp32_swiglu_quant_tab (OUT_I8): diff_q=%zu diff_s=%zu diff_sum=%zu\n", sdq, sds, sdsum);
         bad += sdq + sds + sdsum;
       }
 
@@ -776,8 +776,8 @@ int main() {
         of[i] = common::f32_to_f16_rne(uo(rng));
       }
       void* d_out = dev.zeros(size_t(M) * N * 2);
-      l0::Module wmod(dev.ctx, kernels::path("muse_pf_gemm_w4a8_RG8"));
-      l0::Kernel gw = wmod.kernel("muse_pf_gemm_w4a8");
+      l0::Module wmod(dev.ctx, kernels::path("linear_prompt_int8_int4_offset_RG8"));
+      l0::Kernel gw = wmod.kernel("linear_prompt_int8_int4_offset");
       gw.group_size(512);
       gw.arg_ptr(0, dev.up(xq));
       gw.arg_ptr(1, dev.up(xs));

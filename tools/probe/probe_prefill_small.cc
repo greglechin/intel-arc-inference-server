@@ -4,15 +4,15 @@
 // Two batteries in ONE run, so the comparison between them is free of any
 // session-to-session drift:
 //
-//   1. **decode-S**: the production `src/kernels/prep.cl` source compiled at
-//      M = 2048, folding decode's split-K (`prep_silu_mul` at SILU_S = 8,
-//      `prep_res_fold` at SP4). These are probe-only binaries; no runtime
+//   1. **decode-S**: the production `src/kernels/residual/step.cl` source compiled at
+//      M = 2048, folding decode's split-K (`residual_step_silu_mul` at SILU_S = 8,
+//      `residual_step_fold` at SP4). These are probe-only binaries; no runtime
 //      variant helper names them. The
 //      prefill path runs S = 1, so those two rows
 //      carry 8x and 4x the traffic prefill generates.
 //   2. **prefill S=1**: the PRODUCTION prefill binaries from
-//      src/kernels/prefill/, at runtime `M` -- the same objects
-//      tests/prefill/pf_*_test.cc grade bit-for-bit against decode at M = 1.
+//      src/kernels/, at runtime `M` -- the same objects
+//      tests/kernels/prefill/pf_*_test.cc grade bit-for-bit against decode at M = 1.
 //      No M appears in their names or on their command lines; `m_count` is a
 //      kernel argument.
 //
@@ -32,8 +32,12 @@
 #include <string>
 #include <vector>
 
+#include "kernels/attention/kernels.h"
+#include "kernels/delta/kernels.h"
+#include "kernels/embedding/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/linear/kernels.h"
+#include "kernels/residual/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/event.h"
@@ -52,7 +56,7 @@ constexpr uint32_t kHidden = 5120;
 constexpr uint32_t kIntermediate = 17408;
 constexpr uint32_t kGateUp = 34816;
 constexpr uint32_t kGatedOut = 6144;
-constexpr uint32_t kQkvN = 14336;      // attn_prep's q||gate||k||v row
+constexpr uint32_t kQkvN = 14336;      // attention_step_prep's q||gate||k||v row
 constexpr uint32_t kQHeads = 24, kKvHeads = 4, kHeadDim = 256;
 constexpr uint32_t kAbN = 128;         // a||b, zero-padded from 96
 constexpr uint32_t kFoldGroups = 20;
@@ -245,29 +249,30 @@ int main() {
     // layer + the final one; 64 MLPs; 48 GDN gated heads and a||b projections;
     // 16 attention preps; one embedding gather.
     const Case decode_cases[] = {
-        {"prep_res_fold (SP4)", "pfs_res_fold_sp4_M2048", "prep_res_fold", Kind::ResFold, false,
+        {"residual_step_fold (SP4)", "pfs_res_fold_sp4_M2048", "residual_step_fold", Kind::ResFold, false,
          256, kFoldGroups, kM, 129, b_res_fold_s8},
-        {"prep_norm_finish", "pfs_norm_finish_M2048", "prep_norm_finish", Kind::NormFinish, false,
+        {"residual_step_norm", "pfs_norm_finish_M2048", "residual_step_norm", Kind::NormFinish, false,
          256, kFoldGroups, kM, 129, b_norm_finish},
-        {"prep_silu_mul (S8)", "pfs_silu_mul_M2048", "prep_silu_mul", Kind::Silu, false,
+        {"residual_step_silu_mul (S8)", "pfs_silu_mul_M2048", "residual_step_silu_mul", Kind::Silu, false,
          256, 68, kM, 64, b_silu_s8},
-        {"prep_gated_head", "pfs_gated_head_M2048", "prep_gated_head", Kind::GatedHead, false,
+        {"residual_step_gated_head", "pfs_gated_head_M2048", "residual_step_gated_head", Kind::GatedHead, false,
          128, 48, kM, 48, b_gated},
     };
     const Case prefill_cases[] = {
-        {"pf_silu_mul", kernels::pf_silu_mul_variant(17408), "pf_silu_mul", Kind::Silu, true,
+        {"residual_prompt_silu_mul", kernels::residual::pf_silu_mul_variant(17408), "residual_prompt_silu_mul",
+            Kind::Silu, true,
          256, 5, kM, 64, b_silu_s1},
-        {"pf_res_fold (SP1)", kernels::pf_res_fold_variant(kHidden, 1, kFoldGroups),
-         "pf_res_fold", Kind::ResFold, true, 256, kFoldGroups, kM, 129, b_res_fold_s1},
-        {"pf_norm_finish", kernels::pf_norm_finish_variant(kHidden, kFoldGroups, kFoldGroups),
-         "pf_norm_finish", Kind::NormFinish, true, 256, kFoldGroups, kM, 129, b_norm_finish},
-        {"pf_gated_head", kernels::pf_gated_head_variant(), "pf_gated_head", Kind::GatedHead, true,
+        {"residual_prompt_fold (SP1)", kernels::residual::pf_res_fold_variant(kHidden, 1, kFoldGroups),
+         "residual_prompt_fold", Kind::ResFold, true, 256, kFoldGroups, kM, 129, b_res_fold_s1},
+        {"residual_prompt_norm", kernels::residual::pf_norm_finish_variant(kHidden, kFoldGroups, kFoldGroups),
+         "residual_prompt_norm", Kind::NormFinish, true, 256, kFoldGroups, kM, 129, b_norm_finish},
+        {"delta_prompt_head", kernels::delta::pf_gated_head_variant(), "delta_prompt_head", Kind::GatedHead, true,
          128, 48, kM, 48, b_gated},
-        {"pf_attn_prep", kernels::pf_attn_prep_variant(), "pf_attn_prep", Kind::AttnPrep, false,
-         kernels::kPfPrepWg, kQHeads + kKvHeads, kM, 16, b_attn_prep},
-        {"pf_ab_proj", kernels::pf_ab_proj_variant(), "pf_ab_proj", Kind::AbProj, true,
+        {"attention_prompt_prep", kernels::attention::pf_attn_prep_variant(), "attention_prompt_prep", Kind::AttnPrep, false,
+         kernels::attention::kPfPrepWg, kQHeads + kKvHeads, kM, 16, b_attn_prep},
+        {"linear_prompt_rows_bf16", kernels::linear::pf_ab_proj_variant(), "linear_prompt_rows_bf16", Kind::AbProj, true,
          256, kAbN / 16, (kM + 7) / 8, 48, b_ab},
-        {"pf_embed_gather", kernels::pf_embed_gather_variant(), "pf_embed_gather", Kind::Embed,
+        {"embedding_prompt", kernels::embedding::pf_embed_gather_variant(), "embedding_prompt", Kind::Embed,
          true, 256, 1, kM, 1, b_embed},
     };
 
@@ -278,12 +283,12 @@ int main() {
     std::printf("# GB/s is the row's own bytes over its own time; the device measures "
                 "%.0f GB/s (docs/01-hardware.md).\n", kDeviceBw / 1e9);
     run_battery("decode-S battery (the wrong one, kept as the control)",
-                "prep.cl's production source at M=2048 and DECODE's split-K: prep_silu_mul folds "
-                "SILU_S=8, prep_res_fold SP4. Probe-only binaries; no runtime helper names them.",
+                "residual/step.cl's production source at M=2048 and DECODE's split-K: residual_step_silu_mul folds "
+                "SILU_S=8, residual_step_fold SP4. Probe-only binaries; no runtime helper names them.",
                 decode_cases, sizeof(decode_cases) / sizeof(Case), ctx, queue, fence, event, b);
     run_battery("prefill S=1 battery (the production binaries)",
-                "src/kernels/prefill/'s runtime-M binaries -- the objects "
-                "tests/prefill/pf_*_test.cc grade bit-for-bit against decode at M=1. No M in any "
+                "src/kernels/'s runtime-M binaries -- the objects "
+                "tests/kernels/prefill/pf_*_test.cc grade bit-for-bit against decode at M=1. No M in any "
                 "name or on any command line; m_count is a kernel argument.",
                 prefill_cases, sizeof(prefill_cases) / sizeof(Case), ctx, queue, fence, event, b);
     return 0;

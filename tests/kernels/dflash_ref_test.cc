@@ -1,5 +1,5 @@
 // host: the DFlash host twin (tests/kernels/dflash_ref.h) against tools/oracle/dflash_ref.py - the
-// reference the reference gate is measured against - on its own outputs (tests/loader/dflash_ref_fixture.safetensors, written
+// reference the reference gate is measured against - on its own outputs (tests/kernels/dflash_ref_fixture.safetensors, written
 // by tools/oracle/dflash_fixture.py: a tiny random DFlash 2 drafter and the same weights as a v1 drafter).
 //
 //   1. The context projection (Reference numerics): fc -> hidden_norm, per layer k (k_norm, RoPE) and v at every
@@ -16,7 +16,7 @@
 //   4. The pieces: the window bound per row (a key at p + r - WIN is invisible, at p + r - WIN + 1 visible), the conv's
 //      look-back (row 0 never reads row -1; row r reads r - 1 only), top-k's tie / NaN / mask rules, murmur3 against
 //      dflash_ref's values, the walk's tie rule, the attention's exp (attn_exp = df_exp: within 2 fp32 ulps).
-//   5. The walk on the host (runtime/dflash/pair_scores.h), which a drafter over two cards takes beside draft trees.
+//   5. The walk on the host (mqb/speculation/dflash/pair_scores.h), which a drafter over two cards takes beside draft trees.
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -31,11 +31,11 @@
 #include "check.h"
 #include "kernels/dflash_fixture_io.h"
 #include "kernels/dflash_ref.h"
-#include "runtime/dflash/pair_scores.h"
+#include "mqb/speculation/dflash/pair_scores.h"
 
 namespace {
 
-std::string g_fixture = "tests/loader/dflash_ref_fixture.safetensors";
+std::string g_fixture = "tests/kernels/dflash_ref_fixture.safetensors";
 
 float maxabs(const std::vector<float>& v) {
   float m = 0;
@@ -207,9 +207,9 @@ void test_pieces() {
   std::printf("pieces: window per row, conv look-back, top-k ties / NaN / mask, murmur3 keying, walk ties\n");
 }
 
-// runtime::dflash::walk_rows against the reference's walk: the ids, their places and the scores, greedy and with noise.
+// mqb::speculation::dflash::walk_rows against the reference's walk: the ids, their places and the scores, greedy and with noise.
 void test_host_walk() {
-  constexpr uint32_t kVocab = 600, kRank = 64, kK = 7, C = runtime::dflash::DFlashDraftOut::kTopK;
+  constexpr uint32_t kVocab = 600, kRank = 64, kK = 7, C = mqb::speculation::dflash::DFlashDraftOut::kTopK;
   std::mt19937 rng(3);
   std::normal_distribution<float> x;
   const auto bf16 = [](float v) { return uint16_t(std::bit_cast<uint32_t>(v) >> 16); };
@@ -226,8 +226,8 @@ void test_host_walk() {
     const uint32_t k = 1 + round % kK, anchor = uint32_t(rng() % kVocab), pos = 5000 + round;
     const float T = round % 2 ? 0.8f : 0.0f;
     const uint64_t seed = uint64_t(rng()) << 32 | rng();
-    runtime::dflash::DFlashDraftOut o{};
-    runtime::dflash::walk_rows({pred.data(), succ.data(), hid.data(), kVocab, kRank, 0.0f}, cand.data(), unary.data(), k,
+    mqb::speculation::dflash::DFlashDraftOut o{};
+    mqb::speculation::dflash::walk_rows({pred.data(), succ.data(), hid.data(), kVocab, kRank, 0.0f}, cand.data(), unary.data(), k,
                                pos, anchor, T, seed, o);
     CHECK(o.k == k && o.anchor == anchor && o.pos == pos);
     uint32_t from = anchor;

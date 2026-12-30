@@ -16,7 +16,7 @@ API built for long coding-agent sessions.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-dark.png">
-  <img src="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-light.png" width="900" alt="Writing and prompt speeds of Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 on two Arc Pro B70">
+  <img src="https://github.com/urakozz/intel-arc-inference-server/releases/latest/download/speeds-light.png" width="900" alt="Writing and prompt speeds of Muse Glimmer 1.5, Qwen4-35B-A3B and Qwen3.8-Flash-Next on two Arc Pro B70">
 </picture>
 
 <sub>Speeds of the latest release, [how they are measured](#performance)</sub>
@@ -28,14 +28,14 @@ API built for long coding-agent sessions.
 ## Highlights
 
 - **Fast writing, on by default.** Every generating model drafts ahead with its MTP head or a DFlash 2 drafter. Qwen4-35B-A3B
-  writes code at **393 t/s** on a single card. Qwen3.8-27B can also take Tencent's DSpine drafter, which guesses up to
+  writes code at **403 t/s** on a single card. Qwen3.8-27B can also take Tencent's DSpine drafter, which guesses up to
   15 tokens at a time: JSON at **230 t/s** and file edits at 212 t/s on one card.
-  Qwen3.8-Flash-Next writes code at **335 t/s** on two cards.
-- **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **20,797 t/s** on two cards, a 4k prompt at 12,891 t/s on one card.
-- **Long context on modest hardware.** Qwen3.8-27B's full 262k tokens on one 32 GB card, Qwen4-35B-A3B's 524k, and
-  1M tokens on two cards.
+  Qwen3.8-Flash-Next writes code at **348 t/s** on two cards.
+- **Fast prompts.** Qwen4-35B-A3B reads a 32k prompt at **20,677 t/s** on two cards, a 4k prompt at 12,923 t/s on one card.
+- **Long context on modest hardware.** On one 32 GB card, Muse Glimmer 1.5 and Qwen4-35B-A3B take 1M tokens and
+  Qwen3.8-27B its full 262k.
 - **Several requests at once.** A coding agent and its subagents share the cards: 16 requests on Qwen4-35B-A3B write
-  **830 t/s** in total on two cards, 8 write 617 t/s on one card, and 16 on Muse Glimmer 1.5 30B write 536 t/s on two cards.
+  **876 t/s** in total on two cards, 8 write 638 t/s on one card, and 16 on Muse Glimmer 1.5 30B write 529 t/s on two cards.
 - **One choice to make.** You pick how many requests run at once; the engine sizes context, cards and caches from
   that, and tells you at startup if something does not fit.
 
@@ -51,9 +51,9 @@ fast a prompt is read: 4k / 32k.
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **One card** | **335** | **393** | 369 | 511 | 237 | 280 | 187 | 316 | 442 | 12,891 (4k, int8) |
-| Two cards, `tp` | 409 | 459 | 446 | 681 | 284 | 365 | 208 | 364 | 523 | 20,797 (32k, int8) |
-| Two cards, `tp`, high precision (W8A16) | 311 | 347 | 337 | 478 | 240 | 282 | 168 | 279 | 407 | 16,746 (32k, int8) |
+| **One card** | **344** | **403** | 369 | 520 | 250 | 304 | 184 | 323 | 455 | 12,923 (4k, int8) |
+| Two cards, `tp` | 424 | 489 | 455 | 649 | 314 | 370 | 232 | 403 | 559 | 20,677 (32k, int8) |
+| Two cards, `tp`, high precision (W8A16) | 339 | 374 | 354 | 519 | 267 | 320 | 188 | 307 | 446 | 19,246 (32k, int8) |
 
 The high-precision row runs [Qwen4-35B-A3B-W8A16](https://huggingface.co/urakozz/Qwen4-35B-A3B-W8A16-g64-AutoRound-GPTQ)
 (61 GB, every quantised weight int8, two cards only). It stays closer to the bf16 original than the int4 export: KL
@@ -63,7 +63,7 @@ divergence 0.020 against 0.083, and the same top token 97.0 % of the time agains
 
 | Setup | Score | Code | File edits | JSON | Reasoning | Summaries | Prose | Chat | Math | Prompt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Two cards, `tp`** | **271** | **335** | 335 | 349 | 198 | 228 | 151 | 211 | 332 | 8,705 (32k, int8) |
+| **Two cards, `tp`** | **280** | **348** | 335 | 359 | 200 | 237 | 162 | 193 | 344 | 8,876 (32k, int8) |
 
 <details>
 <summary><b>Several requests at once</b></summary>
@@ -74,19 +74,19 @@ alone, for scale.
 
 | Model | Setup | 1 request | 8 requests | 16 requests |
 |---|---|---:|---:|---:|
-| Qwen4-35B-A3B | One card | 309 | 617 | - |
-| Qwen4-35B-A3B | Two cards, `tp` | 375 | 774 | 830 |
-| Qwen4-35B-A3B | Two cards, `replica` (a model copy per card) | 277 | 802 | - |
-| Qwen4-35B-A3B, high precision (W8A16) | Two cards, `tp` | 276 | 520 | - |
-| Qwen3.8-Flash-Next | Two cards, `tp` | 232 | 420 | 460 |
-| Qwen3.8-27B | One card | 130 | 335 | - |
-| Qwen3.8-27B | Two cards, `tp` | 183 | 438 | 484 |
-| Qwen3.8-27B | Two cards, `replica` (a model copy per card) | - | - | 452 |
-| Muse Glimmer 1.5 30B | One card | 127 | 315 | - |
-| Muse Glimmer 1.5 30B | Two cards, `tp` | 185 | 477 | 536 |
-| Inkling 2 Mini | One card | 164 | 236 | - |
-| Inkling 2 Mini | Two cards, `tp` | 219 | 357 | 394 |
-| Inkling 2 Mini | Two cards, `replica` (a model copy per card) | - | - | 395 |
+| Muse Glimmer 1.5 30B | One card | 126 | 322 | - |
+| Muse Glimmer 1.5 30B | Two cards, `tp` | 193 | 470 | 529 |
+| Qwen4-35B-A3B | One card | 320 | 638 | - |
+| Qwen4-35B-A3B | Two cards, `tp` | 395 | 797 | 876 |
+| Qwen4-35B-A3B | Two cards, `replica` (a model copy per card) | 313 | 910 | - |
+| Qwen4-35B-A3B, high precision (W8A16) | Two cards, `tp` | 319 | 612 | - |
+| Qwen3.8-Flash-Next | Two cards, `tp` | 226 | 395 | 435 |
+| Qwen3.8-27B | One card | 135 | 353 | - |
+| Qwen3.8-27B | Two cards, `tp` | 195 | 477 | 522 |
+| Qwen3.8-27B | Two cards, `replica` (a model copy per card) | - | - | 623 |
+| Inkling 2 Mini | One card | 176 | 240 | - |
+| Inkling 2 Mini | Two cards, `tp` | 255 | 390 | 412 |
+| Inkling 2 Mini | Two cards, `replica` (a model copy per card) | - | - | 446 |
 
 </details>
 
@@ -94,21 +94,21 @@ alone, for scale.
 
 | Model | Setup | Score | Code | Prose | Prompt |
 |---|---|---:|---:|---:|---:|
-| Inkling 2 Mini | one card | 191 | 216 | 131 | 6,068 (4k, int8) |
-| Inkling 2 Mini | two cards, `tp` | 249 | 276 | 171 | 10,732 (4k, int8) |
-| Inkling 2 Mini | one card, DSpark drafter | 141 | 152 | 93 | 6,068 (4k, int8) |
-| Inkling 2 Mini | two cards, `tp`, DSpark drafter | 187 | 207 | 115 | 10,732 (4k, int8) |
-| Muse Glimmer 1.5 30B | one card | 174 | 201 | 69 | 3,805 (4k, int8) |
-| Muse Glimmer 1.5 30B | two cards, `tp` | 261 | 300 | 106 | 5,976 (4k, int8) |
-| Qwen3.8-27B | one card | 136 | 162 | 78 | 3,415 (4k, int8) |
-| Qwen3.8-27B | one card, DSpine drafter | 142 | 168 | 58 | 3,415 (4k, int8) |
-| Qwen3.8-27B | two cards, `tp` | 210 | 256 | 112 | 6,517 (4k, int8) |
+| Muse Glimmer 1.5 30B | one card | 172 | 198 | 69 | 3,722 (4k, int8) |
+| Muse Glimmer 1.5 30B | two cards, `tp` | 265 | 309 | 103 | 6,876 (4k, int8) |
+| Inkling 2 Mini | one card | 207 | 234 | 131 | 6,274 (4k, int8) |
+| Inkling 2 Mini | two cards, `tp` | 287 | 329 | 184 | 11,023 (4k, int8) |
+| Inkling 2 Mini | one card, DSpark drafter | 141 | 152 | 93 | 6,274 (4k, int8) |
+| Inkling 2 Mini | two cards, `tp`, DSpark drafter | 187 | 207 | 115 | 11,023 (4k, int8) |
+| Qwen3.8-27B | one card | 140 | 166 | 79 | 3,535 (4k, int8) |
+| Qwen3.8-27B | one card, DSpine drafter | 142 | 168 | 58 | 3,535 (4k, int8) |
+| Qwen3.8-27B | two cards, `tp` | 209 | 253 | 116 | 6,508 (4k, int8) |
 
 Inkling 2 Mini's own DSpark drafter (`--spec mtp`) is slower than DFlash 2 in every category, so DFlash 2 is the
 default when it is downloaded.
 
-DSpine pays off on structured output: on one card Qwen3.8-27B writes JSON at 230 t/s with it against 180 with DFlash 2,
-and file edits at 212 against 150, but plain prose is slower with it, so DFlash 2 stays the default.
+DSpine pays off on structured output: on one card Qwen3.8-27B writes JSON at 230 t/s with it against 186 with DFlash 2,
+and file edits at 212 against 156, but plain prose is slower with it, so DFlash 2 stays the default.
 
 Prompt speeds use the faster int8 prompt pass (`--prefill-backend l0-int8`). More numbers:
 [docs/benchmarks.md](docs/benchmarks.md)
@@ -132,21 +132,21 @@ releases, and d1-Omni-2B its own release or our W8A8 export for the faster pass.
 
 | Model | Type | Cards | Context | Drafter |
 |---|---|---|---|---|
-| [**Qwen4-35B-A3B**](https://huggingface.co/urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ) | MoE, 256 experts | 1 or 2 | 262k, 524k with int8 KV, 1M on two cards | [DFlash 2](https://huggingface.co/urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound) |
-| [**Qwen3.8-Flash-Next**](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ) | MoE, 512 experts | 2 | 64k, up to 262k | [DFlash 2](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound) |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | dense | 1, 2 or 4 | 1M | [DFlash 2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) |
+| [**Qwen4-35B-A3B**](https://huggingface.co/urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ) | MoE, 256 experts | 1 or 2 | 1M | [DFlash 2](https://huggingface.co/urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound) |
+| [**Qwen3.8-Flash-Next**](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ) | MoE, 512 experts | 2 | 262k | [DFlash 2](https://huggingface.co/urakozz/Qwen3.8-Flash-Next-DFlash2-W4A16-g64-AutoRound) |
 | [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | looped MoE | 1 or 2 | 1M on two cards | [DFlash 2](https://huggingface.co/urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound) |
 | [Qwen3.8-27B](https://huggingface.co/urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ) | dense | 1 or 2 | 262k | [DFlash 2](https://huggingface.co/urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound), or [DSpine](https://huggingface.co/urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound) |
-| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | dense | 1 or 2 | 1M | [DFlash 2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) |
 | [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) | dense, answers in one pass, no generation | 1 | 64k | none |
 | [d1-2B](https://huggingface.co/LiquidAI/d1-2B) | the same text model, bf16 pass only | 1 | 64k | none |
 
 Qwen3.8-Flash-Next needs 64 GB of RAM and a fast NVMe for its n-gram table (128 GB of RAM to hold it in memory with
 `--n-gram-location ram`).
 
-Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini, Muse Glimmer 1.5 and Qwen3.8-27B read images in chat requests with
-`--vision on` (their vision tower on card 0; see [images](docs/17-running-models.md#images),
+Muse Glimmer 1.5, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini and Qwen3.8-27B read images in chat requests with
+`--vision on` (their vision tower on one of the cards; see [images](docs/17-running-models.md#images),
 [Inkling 2 Mini's](docs/17-running-models.md#images-inkling-2-mini) and
-[Muse Glimmer 1.5's](docs/17-running-models.md#muse-glimmer-15)); d1 reads text only.
+[Muse Glimmer 1.5's](docs/17-running-models.md#muse-glimmer-15)); d1-Omni-2B reads sound, and neither d1 model reads images.
 
 This model also works: [Hemmingway 1.5](https://huggingface.co/michmill/Hemmingway-1.5-W4A16-g64), a fine-tune of
 Qwen3.8-27B for writing prose, quantised for this engine by [@michmill1970](https://github.com/michmill1970). It runs
@@ -161,7 +161,7 @@ You need Linux with the `xe` kernel driver. Two cards also need peer-to-peer bet
 and GuC firmware 70.83.0 or newer on the cards ([how to check and update](docs/guc-firmware.md)).
 
 ```sh
-docker pull urakozz/intel-arc-inference-server:1.15.0
+docker pull urakozz/intel-arc-inference-server:2.0.0
 ```
 
 The image runs on the Arc Pro B70 and B65. The Arc Pro B60 is another die and takes its own build: the image
@@ -175,6 +175,10 @@ The image runs on the Arc Pro B70 and B65. The Arc Pro B60 is another die and ta
 The engine never downloads models. Fetch the one you want into the Hugging Face cache once:
 
 ```sh
+# Muse Glimmer 1.5 30B (15 GB) and its drafter
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant
+
 # Qwen4-35B-A3B (43 GB) and its drafter
 hf download urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 hf download urakozz/Qwen4-35B-A3B-DFlash2-W4A16-g64-AutoRound
@@ -196,10 +200,6 @@ hf download urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound
 # optional: the DSpine drafter for JSON and file edits on one card
 hf download urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound
 
-# Muse Glimmer 1.5 30B (15 GB) and its drafter
-hf download meta-models/Muse-Glimmer-1.5-30B-INT4
-hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant
-
 # d1-Omni-2B (4 GB) and our W8A8 export for the faster pass
 hf download LiquidAI/d1-Omni-2B
 hf download urakozz/d1-Omni-2B-W8A8-AutoRound
@@ -215,15 +215,15 @@ repository and on every GitHub release:
 
 ```sh
 curl -LO https://raw.githubusercontent.com/urakozz/intel-arc-inference-server/main/cosign.pub
-cosign verify --key cosign.pub urakozz/intel-arc-inference-server:1.15.0
+cosign verify --key cosign.pub urakozz/intel-arc-inference-server:2.0.0
 ```
 
 `cosign verify` lists the checks it made and exits non-zero when no valid signature matches the key. To read the SBOM
 or the provenance:
 
 ```sh
-docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.15.0 --format '{{ json .SBOM.SPDX }}'
-docker buildx imagetools inspect urakozz/intel-arc-inference-server:1.15.0 --format '{{ json .Provenance.SLSA }}'
+docker buildx imagetools inspect urakozz/intel-arc-inference-server:2.0.0 --format '{{ json .SBOM.SPDX }}'
+docker buildx imagetools inspect urakozz/intel-arc-inference-server:2.0.0 --format '{{ json .Provenance.SLSA }}'
 ```
 
 </details>
@@ -237,14 +237,14 @@ both to a stick formatted exFAT or ext4 (FAT32 stops at 4 GB a file). A tar file
 links, which exFAT cannot hold:
 
 ```sh
-docker save urakozz/intel-arc-inference-server:1.15.0 | gzip > /media/usb/b70-serve-1.15.0.tar.gz
+docker save urakozz/intel-arc-inference-server:2.0.0 | gzip > /media/usb/b70-serve-2.0.0.tar.gz
 tar -C ~/.cache/huggingface -cf /media/usb/hf-models.tar hub/models--urakozz--Qwen4-35B-A3B-*
 ```
 
 On the offline machine:
 
 ```sh
-docker load -i /media/usb/b70-serve-1.15.0.tar.gz
+docker load -i /media/usb/b70-serve-2.0.0.tar.gz
 mkdir -p ~/.cache/huggingface && tar -C ~/.cache/huggingface -xf /media/usb/hf-models.tar
 ```
 
@@ -272,8 +272,8 @@ sudo apt install libze1=1.34.0-1~26.04~ppa1 libze-intel-gpu1=26.44.40734.11-1~26
 ```
 
 ```sh
-tar -xzf intel-inference-server-1.15.0-linux-x86_64.tar.gz
-./intel-inference-server-1.15.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
+tar -xzf intel-inference-server-2.0.0-linux-x86_64.tar.gz
+./intel-inference-server-2.0.0/bin/b70-serve urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ
 ```
 
 </details>
@@ -299,7 +299,7 @@ ctest --test-dir build
 
 ```sh
 B70="docker run --rm --device /dev/dri --group-add $(getent group render | cut -d: -f3) \
-    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:1.15.0"
+    -v $HOME/.cache/huggingface:/root/.cache/huggingface -p 8000:8000 urakozz/intel-arc-inference-server:2.0.0"
 
 $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --prefix-split-last
 ```
@@ -319,12 +319,17 @@ turn then hits the prefix cache exactly where it changed. Leave it off for bench
 ```sh
 # With two cards in the machine every model but d1 runs on both; --parallel 1 keeps it on one
 
-# Qwen4-35B-A3B on one card, 262k context
+# Muse Glimmer 1.5, 1M context
+$B70 meta-models/Muse-Glimmer-1.5-30B-INT4 --prefix-split-last
+#   --prefill-backend l0-int8  the faster prompt pass
+#   --vision on                images
+
+# Qwen4-35B-A3B on one card, 1M context
 $B70 urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ --parallel 1 --prefix-split-last
-#   --kv-cache int8            524k context
+#   --kv-cache int8            less memory a token of context
 #   --prefill-backend l0-int8  the faster prompt pass
 
-# Qwen3.8-Flash-Next on two cards, 64k context (--max-len 131072 or 262144 for more)
+# Qwen3.8-Flash-Next on two cards, 262k context
 $B70 urakozz/Qwen3.8-Flash-Next-int3-experts-g64-GPTQ --prefix-split-last
 
 # Inkling 2 Mini
@@ -337,11 +342,6 @@ $B70 urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel 1 --prefix-split-la
     --spec dflash --draft-model urakozz/Qwen3.8-27B-DSpine-b16-W4A16-g64-AutoRound
 # Qwen3.8-27B, full 262k context on one 32 GB card
 $B70 urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ --parallel 1 --spec mtp --kv-cache int8 --prefix-split-last
-
-# Muse Glimmer 1.5, 1M context
-$B70 meta-models/Muse-Glimmer-1.5-30B-INT4 --prefix-split-last
-#   --prefill-backend l0-int8  the faster prompt pass
-#   --vision on                images
 
 # d1-Omni-2B on one card, the W8A8 pass; it answers d1's requests on POST /v1/decisions
 $B70 LiquidAI/d1-Omni-2B --prefill-backend l0-int8

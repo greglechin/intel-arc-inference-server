@@ -1,23 +1,23 @@
 #pragma once
-// CPU reference for prefill MoE block - src/kernels/prefill/pf_moe.cl and
-// pf_moe_gemm.cl - every function with a twin in a kernel; the two must be edited
+// CPU reference for prefill MoE block - src/kernels/experts/prompt.cl and
+// experts/prompt_bf16.cl - every function with a twin in a kernel; the two must be edited
 // together. Built on tests/kernels/moe_ref.h (decode reference), which it
 // includes and does not change: the route row, the shape, rne / f32 and the decode
 // combine are moe_ref's, so "prefill and decode combine by one rule" is a comparison
 // between two functions of this directory (pf_moe_ref_test.cc), not a claim.
 //
 //   tmax()          the padded tile count of a C-row chunk (the formula
-//                   runtime::qwen4exp::pf_tiles computes for the host)
+//                   model::qwen4::pf_tiles computes for the host)
 //   sort()          pf_moe_sort: per-expert counts, the TM-padded tile table, the sorted
 //                   rows (expert-major, ascending token within an expert, the shared expert
 //                   last with its C tokens in order), pair_row, the header
-//   gather()        pf_moe_gather / _i8: row r of the sorted A operand
-//   dequant_block() pf_moe_dequant_*: one layout-1 int4 block as bf16 [K][N]
+//   gather()        experts_prompt_gather / _i8: row r of the sorted A operand
+//   dequant_block() experts_prompt_dequant_*: one layout-1 int4 block as bf16 [K][N]
 //   gemm_rows()     the grouped GEMM's arithmetic for ONE row against one expert block,
 //                   fp32 in ascending k (the device's DPAS order differs: a tolerance)
-//   grouped()       pf_moe_gemm's tile walk over the tile table: f(block, row) for every
+//   grouped()       experts_prompt_bf16's tile walk over the tile table: f(block, row) for every
 //                   row of every live tile in [b0, b1)
-//   combine_token() pf_moe_combine for one token and column: moe_down's epilogue over the
+//   combine_token() experts_prompt_combine for one token and column: experts_step_down's epilogue over the
 //                   sorted rows pair_row names
 #include <algorithm>
 #include <cstddef>
@@ -27,7 +27,7 @@
 #include <vector>
 
 #include "common/bf16.h"
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/experts/kernels.h"
 #include "moe_ref.h"
 
 namespace pf_moe_ref {
@@ -35,9 +35,8 @@ namespace pf_moe_ref {
 using moe_ref::f32;
 using moe_ref::rne;
 using moe_ref::Shape;
-namespace k = kernels::pf_moe;
-constexpr uint32_t kTm = k::kTileM;
-constexpr uint32_t kNone = k::kNone;
+constexpr uint32_t kTm = kernels::experts::pf_moe::kTileM;
+constexpr uint32_t kNone = kernels::experts::pf_moe::kNone;
 
 // Σ_e ceil(c_e / TM) <= (C x top_k + experts x (TM - 1)) / TM, plus the shared expert's
 // ceil(C / TM) tiles.
@@ -46,15 +45,15 @@ inline uint32_t tmax(const Shape& s, uint32_t C) {
 }
 
 struct Sorted {
-  std::vector<uint32_t> hdr;        // k::hdr_words(experts)
+  std::vector<uint32_t> hdr;        // kernels::experts::pf_moe::hdr_words(experts)
   std::vector<uint32_t> tiles;      // [tmax][2]: (block, first row); padding (kNone, 0)
   std::vector<uint32_t> row_tok;    // [tmax x TM]: the token of each sorted row, kNone for
                                     // padding; rows past hdr[kHdrRows] are kNone here and
                                     // untouched on the device
   std::vector<uint32_t> pair_row;   // [C][top_k]: the sorted row of (token, slot)
-  uint32_t tiles_used() const { return hdr[k::kHdrTiles]; }
-  uint32_t rows_used() const { return hdr[k::kHdrRows]; }
-  uint32_t shared_row() const { return hdr[k::kHdrSharedRow]; }
+  uint32_t tiles_used() const { return hdr[kernels::experts::pf_moe::kHdrTiles]; }
+  uint32_t rows_used() const { return hdr[kernels::experts::pf_moe::kHdrRows]; }
+  uint32_t shared_row() const { return hdr[kernels::experts::pf_moe::kHdrSharedRow]; }
 };
 
 // pf_moe_sort over the route rows [C][moe_ref::kWords] (ids at kIds; ids past the last
@@ -71,7 +70,7 @@ inline Sorted sort(const uint32_t* route, uint32_t C, const Shape& s) {
   for (uint32_t e = 0; e < E; ++e) toff[e + 1] = toff[e] + (cnt[e] + kTm - 1) / kTm;
   const uint32_t ts = toff[E], st = (C + kTm - 1) / kTm, ntiles = ts + st, rs = ts * kTm;
   Sorted o;
-  o.hdr.assign(k::hdr_words(E), 0);
+  o.hdr.assign(kernels::experts::pf_moe::hdr_words(E), 0);
   o.tiles.assign(size_t(T) * 2, 0);
   o.row_tok.assign(size_t(T) * kTm, kNone);
   o.pair_row.assign(size_t(C) * K, kNone);
@@ -97,16 +96,16 @@ inline Sorted sort(const uint32_t* route, uint32_t C, const Shape& s) {
     o.tiles[2 * (ts + i) + 1] = rs + i * kTm;
   }
   for (uint32_t i = 0; i < st * kTm; ++i) o.row_tok[rs + i] = i < C ? i : kNone;
-  o.hdr[k::kHdrTiles] = ntiles;
-  o.hdr[k::kHdrSharedRow] = rs;
-  o.hdr[k::kHdrRows] = ntiles * kTm;
-  o.hdr[k::kHdrC] = C;
-  for (uint32_t e = 0; e < E; ++e) o.hdr[k::kHdrCount + e] = cnt[e];
-  o.hdr[k::kHdrCount + E] = C;
+  o.hdr[kernels::experts::pf_moe::kHdrTiles] = ntiles;
+  o.hdr[kernels::experts::pf_moe::kHdrSharedRow] = rs;
+  o.hdr[kernels::experts::pf_moe::kHdrRows] = ntiles * kTm;
+  o.hdr[kernels::experts::pf_moe::kHdrC] = C;
+  for (uint32_t e = 0; e < E; ++e) o.hdr[kernels::experts::pf_moe::kHdrCount + e] = cnt[e];
+  o.hdr[kernels::experts::pf_moe::kHdrCount + E] = C;
   return o;
 }
 
-// pf_moe_sort_mw.cl's work items: each block's tiles `mi` rows at a time, (block, first row, rows, 0), in tile-table
+// experts/prompt_sort.cl's work items: each block's tiles `mi` rows at a time, (block, first row, rows, 0), in tile-table
 // order, NONE to (C top_k + experts (mi - 1)) / mi + ceil(C / mi).
 inline uint32_t items_bound(const Shape& s, uint32_t C, uint32_t mi) {
   return (C * s.top_k + s.experts * (mi - 1)) / mi + (C + mi - 1) / mi;
@@ -124,7 +123,7 @@ inline std::vector<uint32_t> items(const Sorted& st, const Shape& s, uint32_t C,
   return it;
 }
 
-// pf_moe_sort_mw.cl's walk: per block of `tb` tokens the experts' counts, a prefix over the
+// experts/prompt_sort.cl's walk: per block of `tb` tokens the experts' counts, a prefix over the
 // blocks per expert (an expert's first row of each block), then each block's pairs scattered in ascending (token,
 // slot) order. pf_moe_ref_test holds it equal to sort() - the reason the kernel is bitwise the one-work-group sort.
 inline Sorted sort_blocked(const uint32_t* route, uint32_t C, const Shape& s, uint32_t tb = 64) {
@@ -165,13 +164,13 @@ inline Sorted sort_blocked(const uint32_t* route, uint32_t C, const Shape& s, ui
 template <class T>
 std::vector<T> gather(const Sorted& st, const T* x, uint32_t width) {
   std::vector<T> g(size_t(st.rows_used()) * width, T(0));
-  const std::mdspan xs(x, st.hdr[k::kHdrC], width), gs(g.data(), st.rows_used(), width);
+  const std::mdspan xs(x, st.hdr[kernels::experts::pf_moe::kHdrC], width), gs(g.data(), st.rows_used(), width);
   for (uint32_t r = 0; r < st.rows_used(); ++r)
     if (st.row_tok[r] != kNone) std::copy_n(&xs[st.row_tok[r], 0], width, &gs[r, 0]);
   return g;
 }
 
-// One layout-1 int4 block (K x N, the loader's expert layout) as bf16 [K][N]: pf_dequant_slab's
+// One layout-1 int4 block (K x N, the loader's expert layout) as bf16 [K][N]: linear_unpack_int4_1024's
 // rne((q - 8) x scale).
 inline std::vector<uint16_t> dequant_block(const uint32_t* blk, uint32_t K, uint32_t N) {
   std::vector<uint16_t> out_data(size_t(K) * N);
@@ -215,7 +214,7 @@ inline std::vector<uint16_t> silu_row(const std::vector<float>& gu, uint32_t int
   return h;
 }
 
-// pf_moe_gemm's walk: every row of every live tile whose block is in [b0, b1), in tile
+// experts_prompt_bf16's walk: every row of every live tile whose block is in [b0, b1), in tile
 // order, f(block, row). The device runs the same (tile, row) set, each work-group one tile.
 template <class F>
 void grouped(const Sorted& st, uint32_t b0, uint32_t b1, F f) {
@@ -227,7 +226,7 @@ void grouped(const Sorted& st, uint32_t b0, uint32_t b1, F f) {
   }
 }
 
-// pf_moe_combine for token t, column n: y the bf16 [rows][hidden] down outputs (rne'd),
+// experts_prompt_combine for token t, column n: y the bf16 [rows][hidden] down outputs (rne'd),
 // `route` the token's route row, resid the column's residual in.
 inline uint16_t combine_token(const Sorted& st, const uint32_t* route_row, const uint16_t* y,
                               uint32_t hidden, const Shape& s, uint32_t t, uint32_t n,

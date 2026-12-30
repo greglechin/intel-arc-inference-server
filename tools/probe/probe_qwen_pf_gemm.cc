@@ -1,14 +1,14 @@
 // probe_qwen_pf_gemm - Qwen3.8's bf16 prefill linears (the `l0` slab walk: per 1024-column slab
-// pf_dequant_slab, then pf_gemm) at a full chunk, against candidate arms built from the same sources
+// linear_unpack_int4_1024, then linear_prompt_bf16) at a full chunk, against candidate arms built from the same sources
 // with one define each. 
 //
 // The walk is probe_prefill_split's (the distinct-layer walk: one live allocation of independent
 // synthetic weights per layer of each of the five int4 linear families, visited in ascending order).
 // Arms per family and row count:
-//   ctl        the production walk (pf_dequant_slab + gemm_l0 / gemm_l0_silu)
+//   ctl        the production walk (linear_unpack_int4_1024 + gemm_l0 / gemm_l0_silu)
 //   ctl_dq     its dequants alone          ctl_gemm   its GEMMs alone
-//   bs_dq      pf_dequant_slab BLOCK_STORE=1 alone (2D block stores, the same values)
-//   r1_gemm    pf_gemm RASTER=1 alone (the work-group order N-fastest, the same tiles)
+//   bs_dq      linear_unpack_int4_1024 BLOCK_STORE=1 alone (2D block stores, the same values)
+//   r1_gemm    linear_prompt_bf16 RASTER=1 alone (the work-group order N-fastest, the same tiles)
 //   new        bs_dq + r1_gemm as a walk
 // --gemm picks the GEMM arms by tag (qpg_gemm_T0[_SILU]_<TAG> binaries: r1); --no-dq drops bs_dq / new / ctl_dq.
 // Checks before any timing, layer 0 at every row count: every slab of bs_dq equals ctl_dq's byte for
@@ -37,22 +37,22 @@
 #include <string>
 #include <vector>
 
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gemm_l0.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::pad256;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::pad256;
+using mqb::prefill::PtrArg;
 
-constexpr uint32_t kNs = kernels::kPfSlabWidth;
+constexpr uint32_t kNs = kernels::linear::kPfSlabWidth;
 constexpr uint32_t kMaxRows = 4096;
 constexpr double kPeak = 183.45;   // TFLOP/s, bf16 DPAS (probe_dpas_rate)
 
@@ -105,7 +105,7 @@ std::string slab_name(const char* stem, const Shape& sh) {
 
 using Table = std::map<std::string, std::map<uint32_t, double>>;   // arm -> rows -> median GPU ms
 
-Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefill::KernelCache& kc, const Shape& sh,
+Table run_shape(l0::Context& ctx, mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc, const Shape& sh,
                 const std::vector<uint32_t>& rows, const std::vector<std::string>& garms, bool with_dq, int rounds,
                 std::mt19937& rng) {
   const uint32_t K = sh.K, N = sh.N;
@@ -142,13 +142,13 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   l0::Mem ts(ctx, l0::MemKind::Host, 64);
   uint64_t* stamp = ts.as<uint64_t>();
 
-  l0::Kernel& dq = kc(kernels::pf_dequant_slab_variant(K, N, sh.layout), "pf_dequant_slab");
-  l0::Kernel& dq_bs = kc(slab_name("qpg_dqbs", sh), "pf_dequant_slab");
+  l0::Kernel& dq = kc(kernels::linear::pf_dequant_slab_variant(K, N, sh.layout), "linear_unpack_int4_1024");
+  l0::Kernel& dq_bs = kc(slab_name("qpg_dqbs", sh), "linear_unpack_int4_1024");
   std::map<std::string, l0::Kernel*> gk;
   for (const std::string& a : garms) {
     std::string up = a;
     for (char& c : up) c = char(std::toupper(c));
-    gk[a] = &kc(std::string(sh.silu ? "qpg_gemm_T0_SILU_" : "qpg_gemm_T0_") + up, "pf_gemm");
+    gk[a] = &kc(std::string(sh.silu ? "qpg_gemm_T0_SILU_" : "qpg_gemm_T0_") + up, "linear_prompt_bf16");
   }
 
   auto deq = [&](l0::Kernel& k, uint32_t n0, uint32_t l, l0::Mem& s) {
@@ -157,12 +157,12 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   };
   auto gemm_ctl = [&](uint32_t M, uint32_t n0, l0::Mem& o) {
     if (sh.silu) {
-      const runtime::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, 0, 0, 0, 0};
-      runtime::prefill::gemm_l0_silu(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(), o.as<uint16_t>() + n0 / 2,
+      const mqb::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, 0, 0, 0, 0};
+      mqb::prefill::gemm_l0_silu(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(), o.as<uint16_t>() + n0 / 2,
                                      N / 2);
     } else {
-      const runtime::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, N, 0, 0, 0};
-      runtime::prefill::gemm_l0(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(), o.as<float>() + n0, false);
+      const mqb::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, N, 0, 0, 0};
+      mqb::prefill::gemm_l0(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(), o.as<float>() + n0, false);
     }
   };
   auto gemm_v = [&](l0::Kernel& g, uint32_t M, uint32_t n0, l0::Mem& o) {
@@ -325,8 +325,8 @@ int main(int argc, char** argv) {
     std::printf("# probe_qwen_pf_gemm: synthetic distinct-layer weights at Qwen3.8's shapes\n");
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n", mask ? mask : "(unset)", ctx.name().c_str(),
                 rounds);
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kc(ctx);
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kc(ctx);
     std::mt19937 rng(11);
     Table sum;
     for (const Shape& sh : kShapes) {

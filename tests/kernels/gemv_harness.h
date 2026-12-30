@@ -11,6 +11,7 @@
 #include "common/bf16.h"
 #include "common/int4.h"
 #include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -21,11 +22,11 @@
 #include <chrono>
 
 // `variant`, when set, names the compiled binary to load INSTEAD of
-// `kernels::gemv_variant(M, K, N, S, L)`. It exists for one caller -
+// `kernels::linear::gemv_variant(M, K, N, S, L)`. It exists for one caller -
 // tools/probe/probe_gemv.cc's `--loads` battery, whose kernels are built from
 // tools/probe/probe_gemv_loads.cl and are named `pgl_<tag>_M1_K…_N…_S…_L…`.
-// The entry point is still `gemv` and the four arguments and the grid are
-// still gemv.cl's, which is the whole reason the override is one string and
+// The entry point is still `linear_step_int4` and the four arguments and the grid are
+// still linear/step_int4.cl's, which is the whole reason the override is one string and
 // not a second harness. Left null (every other caller), nothing changes.
 struct GemvCase { uint32_t M, K, N, S, L; const char* variant = nullptr; uint32_t wg = 0; };   // wg: 0 the default
 struct GemvResult { std::vector<float> out; double us_per_launch = 0; size_t weight_bytes = 0; };
@@ -84,10 +85,10 @@ inline GemvResult run_gemv(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
   l0::Mem obuf(ctx, l0::MemKind::Device, out_n * 4);
 
   l0::Module mod(ctx, kernels::path(c.variant ? std::string(c.variant)
-                                              : kernels::gemv_variant(c.M, c.K, c.N, c.S, c.L)));
-  l0::Kernel k = mod.kernel("gemv");
-  // A named override is a probe build at gemv's 64 work-items; the engine's binary takes its shape's.
-  k.group_size(c.wg ? c.wg : c.variant ? 64 : kernels::gemv_wg_size(c.K, c.N, c.S, c.L, c.M));
+                                              : kernels::linear::gemv_variant(c.M, c.K, c.N, c.S, c.L)));
+  l0::Kernel k = mod.kernel("linear_step_int4");
+  // A named override is a probe build at linear_step_int4's 64 work-items; the engine's binary takes its shape's.
+  k.group_size(c.wg ? c.wg : c.variant ? 64 : kernels::linear::gemv_wg_size(c.K, c.N, c.S, c.L, c.M));
   auto bind = [&](int i) {
     k.arg_ptr(0, wbufs[i].ptr());
     k.arg_ptr(1, sbufs[i].ptr());
@@ -124,15 +125,15 @@ inline GemvResult run_gemv(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
 // no `partials` buffer and no separate scales buffer: this kernel's split-K, if
 // its tiling has one, is merged inside the work-group, so `out` is final.
 // `t` is that tiling (COLS_PER_WG, KSPLIT) and it picks the compiled variant,
-// the work-group size and the grid together (kernels::gemv_bf16_variant). The
+// the work-group size and the grid together (kernels::linear::gemv_bf16_variant). The
 // default is the unsplit 64-column build.
 inline GemvResult run_gemv_bf16(l0::Context& ctx, l0::Queue& q, l0::Fence& fence,
                                 const common::Bf16Tiled& w, const std::vector<uint16_t>& x,
                                 uint32_t M, int timed_launches,
-                                kernels::GemvBf16Tiling t = {kernels::kGemvBf16Cols, 1}, uint32_t rowg = 0,
+                                kernels::linear::GemvBf16Tiling t = {kernels::linear::kGemvBf16Cols, 1}, uint32_t rowg = 0,
                                 const std::string& variant = {}) {
   // rowg > 0: the ROWG build at M rows a group, rowg groups - x and the output hold M x rowg rows; `variant` names
-  // its binary where it is not kernels::gemv_bf16_variant's.
+  // its binary where it is not kernels::linear::gemv_bf16_variant's.
   const uint32_t rows = rowg ? M * rowg : M;
   GemvResult r;
   r.weight_bytes = w.bytes();
@@ -146,8 +147,9 @@ inline GemvResult run_gemv_bf16(l0::Context& ctx, l0::Queue& q, l0::Fence& fence
   l0::Mem xbuf(ctx, l0::MemKind::Device, x.size() * 2);
   imm.copy(xbuf.ptr(), x.data(), x.size() * 2);
   l0::Mem obuf(ctx, l0::MemKind::Device, size_t(rows) * w.N * 4);
-  l0::Module mod(ctx, kernels::path(variant.empty() ? kernels::gemv_bf16_variant(M, w.K, w.N, t, rowg > 0) : variant));
-  l0::Kernel k = mod.kernel("gemv_bf16");
+  l0::Module mod(ctx, kernels::path(variant.empty() ? kernels::linear::gemv_bf16_variant(M, w.K, w.N, t,
+      rowg > 0) : variant));
+  l0::Kernel k = mod.kernel("linear_step_bf16");
   // The work-group is one lane per column per K slice, which is the kernel's
   // reqd_work_group_size; the grid stays N / cols work-groups.
   k.group_size(t.cols * t.ksplit);

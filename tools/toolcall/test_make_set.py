@@ -1,5 +1,5 @@
-"""make_set.py --from: the re-tokenised set's template variables and key order; --lang de:
-Kolibri-1's German set - the German table, key-sorted renders, thinking off.
+"""make_set.py --from: the re-tokenised set's template variables and key order; --lang de: the German
+table, thinking off.
 
     python3 tools/toolcall/test_make_set.py     (pytest also collects it, where installed)
 
@@ -70,13 +70,12 @@ def keys_sorted(x):
     return True
 
 
-def test_sorted_and_recorded():
+def test_kwargs_recorded():
     kw = {"enable_thinking_extra": 1}
-    tok, out = run("kolibri1", dict(kw))
+    tok, out = run("inkling2_loop", dict(kw))
     assert len(tok.calls) == 2
     for c in tok.calls:
         assert c["kwargs"] == kw
-        assert keys_sorted(c["msgs"]) and keys_sorted(c["tools"])
     for n in ("t1_a", "t2_b"):
         sc = json.load(open(os.path.join(out, f"{n}.json"), encoding="utf-8"))
         assert sc["chat_template_kwargs"] == kw
@@ -94,16 +93,15 @@ def test_qwen_path_unchanged():
     assert "chat_template_kwargs" not in json.load(open(os.path.join(out, "t1_a.json"), encoding="utf-8"))
 
 
-def test_german_set_for_kolibri():
+def test_german_set():
     corpus = make_set.scan_repo()
     out = tempfile.TemporaryDirectory()
     _TMP.append(out)
     tok = FakeTok()
-    man = make_set.build_set("unused", out.name, "de", tok=tok, mtype="kolibri1", corpus=corpus)
+    man = make_set.build_set("unused", out.name, "de", tok=tok, mtype="qwen3_5", corpus=corpus)
     assert len(man) == 36 and len(tok.calls) == 36
     for c in tok.calls:
         assert c["enable_thinking"] is False and c["kwargs"] == {}
-        assert keys_sorted(c["msgs"]) and keys_sorted(c["tools"])   # b70-serve's render order
         assert c["msgs"][0]["content"] == make_set.SYSTEM_DE
     # Every user turn is the German table's, none the English one's.
     de = [v for k, v in make_set.TEXT["de"].items() if k != "system"]

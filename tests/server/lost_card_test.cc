@@ -1,5 +1,5 @@
 // The end of a server whose card is gone: the one-request server on one mock card and the scheduler's over two
-// (cli::ReplicaEngine), each step waiting on a real l0::Fence over driver calls replaced here, in a child process.
+// (two copies of the model), each step waiting on a real l0::Fence over driver calls replaced here, in a child process.
 //   lost   the fence wait returns ZE_RESULT_ERROR_DEVICE_LOST while one request runs, one streams and others wait: every
 //          client gets the error, the log names the card, its PCI address and the remedy, the exit code is 1
 //   stuck  the wait never ends: the first request fails, the second ends the process
@@ -24,10 +24,10 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
-#include "cli/replica_engine.h"
 #include "common/card_fault.h"
 #include "l0/error.h"
 #include "l0/fence.h"
+#include "mqb/chat/dialects/qwen_xml.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
@@ -79,11 +79,11 @@ double seconds_since(Clock::time_point t) { return std::chrono::duration<double>
 struct Card : StateMockEngine {
   alignas(l0::Queue) unsigned char no_queue[sizeof(l0::Queue)] = {};   // Fence only reads its null handle
   l0::Fence fence{reinterpret_cast<l0::Queue&>(no_queue)};
-  uint32_t step(const server::Sampling& s) override {
+  void step_begins() override {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (g_mode == Mode::Full) ZE_CHECK(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY);
     if (!fence.wait_for(30'000'000'000)) throw std::runtime_error("the step did not finish within 30 s");
-    return StateMockEngine::step(s);
+    StateMockEngine::step_begins();
   }
 };
 
@@ -95,20 +95,14 @@ struct Card : StateMockEngine {
   for (Card* c : {&c0, &c1})
     for (int i = 0; i < 24; ++i) c->words.push_back(tok.id_of("w" + std::to_string(i)));
   server::Options options;
+  options.chat_format = &mqb::chat::qwen_xml();
   options.host = "127.0.0.1";
   options.port = 0;
   options.served_model = "mock-model";
   options.eos_ids = {248046};
   options.queue_depth = 8;
-  EngineSlots slots(c0);
-  std::unique_ptr<cli::ReplicaEngine> engine;
-  std::unique_ptr<server::Server> server;
-  if (two) {
-    engine = std::make_unique<cli::ReplicaEngine>(std::vector<cli::ReplicaEngine::Card>{{&c0, 8}, {&c1, 8}}, false, true);
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, engine.get());
-  } else {
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, &slots);
-  }
+  EngineSlots one(c0), both{{&c0}, {&c1}};
+  const auto server = std::make_unique<server::Server>(server::Deps{tok, tmpl}, options, two ? both : one);
   std::thread([&] {
     int port = 0;
     while ((port = server->bound_port()) <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));

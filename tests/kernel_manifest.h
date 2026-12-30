@@ -9,7 +9,7 @@
 #include "check.h"
 #include "kernels/kernels.h"
 
-inline bool kernel_declared(const std::string& variant) {
+inline const std::set<std::string>& kernel_manifest() {
   static const std::set<std::string> names = [] {
     std::ifstream f(kernels::kernel_dir() + "/../kernel_manifest.txt");
     CHECK(f.good());
@@ -18,5 +18,7 @@ inline bool kernel_declared(const std::string& variant) {
     CHECK(!s.empty());
     return s;
   }();
-  return names.contains(variant);
+  return names;
 }
+
+inline bool kernel_declared(const std::string& variant) { return kernel_manifest().contains(variant); }

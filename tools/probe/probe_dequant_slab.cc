@@ -24,7 +24,7 @@
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
-#include "runtime/prefill/context.h"
+#include "mqb/prefill/context.h"
 
 namespace {
 
@@ -79,7 +79,7 @@ std::vector<Slab> plan_slabs(uint32_t N, uint32_t ns) {
 
 int main() {
   l0::Context ctx(0);
-  runtime::prefill::Context cx(ctx);
+  mqb::prefill::Context cx(ctx);
   std::printf("# P-slab: does an L2-sized dequant slab keep the write out of DRAM? "
               "(measured, iterate-grade)\n");
   std::printf("# L0 device: %s\n", ctx.name().c_str());
@@ -105,9 +105,9 @@ int main() {
   }
 
   // The production dequant, and the probe's slab kernel at every width used.
-  l0::Module prod_mod(ctx, kernels::path("pf_dequant_tile_K" + std::to_string(kK) + "_N" +
+  l0::Module prod_mod(ctx, kernels::path("linear_unpack_int4_tile_K" + std::to_string(kK) + "_N" +
                                          std::to_string(kN) + "_L0_T0"));
-  l0::Kernel prod = prod_mod.kernel("pf_dequant_tile");
+  l0::Kernel prod = prod_mod.kernel("linear_unpack_int4_tile");
   // l0::Module is neither copyable nor movable, so these are held by pointer
   // rather than by value in a vector that would have to move them.
   const uint32_t kWidths[] = {1024, 2048, 4096, kN};
@@ -119,7 +119,7 @@ int main() {
         ctx, kernels::path("pds_K" + std::to_string(kK) + "_N" + std::to_string(kN) + "_NS" +
                            std::to_string(ns))));
     slab_ks.push_back(
-        std::make_unique<l0::Kernel>(slab_mods.back()->kernel("pf_dequant_slab")));
+        std::make_unique<l0::Kernel>(slab_mods.back()->kernel("linear_unpack_int4_1024")));
   }
   auto kernel_for = [&](uint32_t ns) -> l0::Kernel& {
     for (size_t i = 0; i < kNumWidths; ++i)
@@ -152,7 +152,7 @@ int main() {
 
   std::printf("\n## controls (measured, iterate-grade)\n");
   std::printf("| control | ms | rate | reference |\n|---|---:|---:|---|\n");
-  std::printf("| C1 full dequant, production pf_dequant_tile | %.3f | %.1f GB/s r+w, %.1f r+2w | "
+  std::printf("| C1 full dequant, production linear_unpack_int4_tile | %.3f | %.1f GB/s r+w, %.1f r+2w | "
               "P3 measured 1.539 ms / 293.1 / 524.7 |\n",
               t_dq_full, gbps(read_bytes + kScratchBytes, t_dq_full),
               gbps(read_bytes + 2 * kScratchBytes, t_dq_full));

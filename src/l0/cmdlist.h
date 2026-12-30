@@ -7,6 +7,7 @@
 namespace l0 {
 class Kernel;
 class Event;
+class Launches;
 
 // immediate(): synchronous appends, used for uploads and tests. immediate_async():
 // in-order submission with one host wait, used for prompt passes and overlap.
@@ -18,20 +19,25 @@ class Event;
 class CmdList {
  public:
   static CmdList immediate(Context& ctx, uint32_t ordinal = 0);
-  static CmdList immediate_async(Context& ctx, uint32_t ordinal = 0);
+  static CmdList immediate_async(Context& ctx, uint32_t ordinal = 0, uint32_t index = 0);
+  // An asynchronous immediate list that keeps its order as regular_grouped() does: a barrier ahead of every command
+  // but inside a group(), whose commands run side by side.
+  static CmdList immediate_async_grouped(Context& ctx);
   static CmdList regular(Context& ctx, uint32_t ordinal = 0);
   static CmdList regular_grouped(Context& ctx, uint32_t ordinal = 0);
   // An asynchronous in-order immediate list on the device's copy-only engine (the compute
   // ordinal on a device without one): its copies run beside the compute lists, and
-  // host_synchronize() waits for every one appended so far.
-  static CmdList immediate_copy(Context& ctx);
+  // host_synchronize() waits for every one appended so far. `nth`: on that one of the device's copy-only engines
+  // (Context::copy_engines, counted around), so that two lists' copies need not wait for each other.
+  static CmdList immediate_copy(Context& ctx, uint32_t nth = 0);
   ~CmdList();
   CmdList(CmdList&& o) noexcept;
   CmdList(const CmdList&) = delete("owns a Level Zero handle it destroys; move it");
   CmdList& operator=(const CmdList&) = delete("owns a Level Zero handle it destroys; move it");
 
-  void copy(void* dst, const void* src, size_t bytes);
-  void fill(void* dst, uint32_t pattern, size_t bytes);
+  // `signal`, when given, is signalled once the copy (its last part) or the fill has ended.
+  void copy(void* dst, const void* src, size_t bytes, ze_event_handle_t signal = nullptr);
+  void fill(void* dst, uint32_t pattern, size_t bytes, ze_event_handle_t signal = nullptr);
   // Appends a launch with gx*gy*gz work-groups; the kernel's group size must
   // already be set (Kernel::group_size). `signal`, when given, is signalled by
   // the device at this kernel's completion and carries its timestamps; it
@@ -39,6 +45,14 @@ class CmdList {
   // the same commands in the same order as an unprofiled one.
   void launch(Kernel& k, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1,
               Event* signal = nullptr);
+  // From here on every launch without a `signal` of its own signals an event of `into`, which outlives the list and
+  // holds what each launch was (null: none again).
+  void profile(Launches* into) { launches_ = into; }
+  // The event a profile gives a launch of `k` that its caller appends to handle() itself; null: none.
+  Event* event_of(const Kernel& k);
+  // The launches from here on belong to layer `l` of the model (Launches::kNone: to none): their label's first word.
+  // Without a profile it does nothing.
+  void layer(uint32_t l);
   // (pipeline parallel), the cross-device hand-off on regular lists:
   // barrier_signal appends a barrier that signals `e` once every earlier command of this
   // list has completed; wait_event makes every later command of this list wait until `e`
@@ -52,11 +66,17 @@ class CmdList {
   // list it only calls `fn`.
   template <class F>
   void group(F&& fn) {
+    open_group();
+    fn();
+    close_group();
+  }
+  void open_group() {
     if (grouped_ && pending_) barrier();
     in_group_ = grouped_;
-    fn();
-    in_group_ = false;
   }
+  void close_group() { in_group_ = false; }
+  // Ahead of a command its caller appends to handle() itself: it keeps the list's order as the functions here do.
+  void before() { order(); }
   void close();
   void host_synchronize();
   // An immediate list's wait with a bound: true once every appended command completed, false when `timeout_ns`
@@ -81,5 +101,6 @@ class CmdList {
   bool grouped_ = false;
   bool in_group_ = false;
   bool pending_ = false;   // a command (or the list's start) since the last barrier
+  Launches* launches_ = nullptr;   // a profile's
 };
 }  // namespace l0

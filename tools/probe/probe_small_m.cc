@@ -1,5 +1,5 @@
 // probe_small_m - Qwen3.8's decode linears at M = 1..16 rows through
-// the production kernels (gemv / gemv_i8w / gemv_bf16) and through stand-in small-M DPAS GEMMs
+// the production kernels (linear_step_int4 / linear_step_int8 / linear_step_bf16) and through stand-in small-M DPAS GEMMs
 // (tools/probe/probe_small_m.cl), on one card.
 //
 //   probe_small_m check    [--shape all] [--m 1,2,4,8,16] [arm filters]
@@ -7,17 +7,17 @@
 //                          [--splitk grid|wg] [--wg 2x8|8x4] [--deq shift|magic] [--prefetch K]
 //                          [--grf 128|256] [--s N] [--rounds 5] [--launches 40]
 //   probe_small_m levers   [--shape all] [--orient wB,wA] [--rounds 5]
-//   probe_small_m numerics <snapshot> [--shape all] [--trials 1000]
-//   probe_small_m prod     [--shape all] [--m 1,2,4,8,16] [--rounds 5]   (production gemm_sm + levers;
+//   probe_small_m prod     [--shape all] [--m 1,2,4,8,16] [--rounds 5]   (production linear_rows + levers;
 //                          Qwen3.8's shapes, the token sum over them; --m 32,64: probe builds, 128 and
 //                          256 GRF, property R against M = 16 and N2 on random rows; the psm_v2 arms
-//                          at 32 / 64 rows - property R against gemm_sm at 16 rows over --trials trials, N2 on
+//                          at 32 / 64 rows - property R against linear_rows at 16 rows over --trials trials, N2 on
 //                          the first, the device's work-group / SLM limits and each arm's spill, the int4 token sum;
 //                          [--v2 label,...]: only those psm_v2 arms, A2D arms among them - swap_a2d,
 //                          swap_a2d_pf1, swap_a2d_pf2, rc32_a2d_pf1_g256 and the 64-row ablation swap_a2d_nodq)
 //   probe_small_m m1       [--shape all|<model>] [--rounds 5]   (every model's one-row linears that have a
-//                          kSmallMTuning row: gemv / gemv_i8w at M = 1 against the row's gemm_sm at M = 1, interleaved;
+//                          kSmallMTuning row: linear_step_int4 / linear_step_int8 at M = 1 against the row's linear_rows at M = 1, interleaved;
 //                          us a launch, the ratio and its range a shape, the layer-weighted sum a model)
+//   (the controls are built at 1 and 16 rows)
 //   (every mode: [--device 0]; the card is whatever ZE_AFFINITY_MASK leaves at index 0)
 //
 // check:    every built variant of the selected shapes and M against the fp64 reference
@@ -35,12 +35,6 @@
 //           a time (in-work-group split-K 2x8 / 8x4, magic dequant, prefetch 1 / 2 / 3 groups,
 //           256 GRF), the S sweep, and the 2x8 work-group shape at M = 2 / 4 / 16 (8x4 at 16)
 //           against the base at that M; interleaved pairs with the control at M = 1.
-// numerics: an engine on the snapshot (int8 head, max_len 4096); real rows read back from its
-//           decode scratch after a prefill (the final-norm hidden for the K = 5120 linears and
-//           the head, layer 63's attention output for K = 6144, and layer 63's silu(gate) x up
-//           computed on the host from those rows for down); layer 62's (qkv||z, out_proj) and
-//           63's weights straight from the loaded model. N2 against the fp64 reference and
-//           against gemv at the same M, real and random rows; property R over `trials` trials.
 //
 // Any timed arm whose binary carries a GRF mode other than its name says (the zebin's
 // .ze_info `grf_count`) is refused before it runs.
@@ -68,6 +62,7 @@
 #include "gemm_sm_levers.h"
 #include "gemm_sm_ref.h"
 #include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -75,9 +70,7 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "loader/loader.h"
-#include "runtime/buffers.h"
-#include "runtime/engine.h"
+#include "model/qwen38/buffers.h"
 
 namespace {
 
@@ -92,17 +85,17 @@ struct Shape {
   uint32_t K, N, S, L, layers;
   uint32_t kind;
   uint32_t layer;   // numerics: the checkpoint layer the real weights come from
-  model::LinearId id;
+  mqb::blocks::LinearId id;
 };
 const Shape kShapes[] = {
-    {"qkvz", "qkv‖z", 5120, 16384, 1, 1, 48, 0, 62, model::LinearId::QkvZ},
-    {"out", "out_proj", 6144, 5120, 4, 0, 48, 0, 62, model::LinearId::OutProj},
-    {"qkv", "q‖k‖v", 5120, 14336, 2, 0, 16, 0, 63, model::LinearId::Qkv},
-    {"o", "o_proj", 6144, 5120, 4, 0, 16, 0, 63, model::LinearId::OProj},
-    {"gateup", "gate‖up", 5120, 34816, 8, 0, 64, 0, 63, model::LinearId::GateUp},
-    {"down", "down", 17408, 5120, 4, 0, 64, 0, 63, model::LinearId::Down},
-    {"head", "lm_head int8", 5120, 248320, 1, 2, 1, 2, loader::kTopLevel, model::LinearId::LmHead},
-    {"ab", "a‖b bf16", 5120, 128, 1, 0, 48, 3, 62, model::LinearId::AB},
+    {"qkvz", "qkv‖z", 5120, 16384, 1, 1, 48, 0, 62, mqb::blocks::LinearId::QkvZ},
+    {"out", "out_proj", 6144, 5120, 4, 0, 48, 0, 62, mqb::blocks::LinearId::OutProj},
+    {"qkv", "q‖k‖v", 5120, 14336, 2, 0, 16, 0, 63, mqb::blocks::LinearId::Qkv},
+    {"o", "o_proj", 6144, 5120, 4, 0, 16, 0, 63, mqb::blocks::LinearId::OProj},
+    {"gateup", "gate‖up", 5120, 34816, 8, 0, 64, 0, 63, mqb::blocks::LinearId::GateUp},
+    {"down", "down", 17408, 5120, 4, 0, 64, 0, 63, mqb::blocks::LinearId::Down},
+    {"head", "lm_head int8", 5120, 248320, 1, 2, 1, 2, 65535, mqb::blocks::LinearId::LmHead},
+    {"ab", "a‖b bf16", 5120, 128, 1, 0, 48, 3, 62, mqb::blocks::LinearId::AB},
 };
 
 // --- arms -----------------------------------------------------------------------------
@@ -127,14 +120,14 @@ std::string arm_name(const Arm& a, const Shape& s, uint32_t M) {
 }
 std::string ctl_name(const Shape& s, uint32_t M) {
   if (s.kind == 2)
-    return M == 16 ? "psm_ctl_gemv_i8w_M16_K5120_N248320" : kernels::gemv_i8w_variant(M, s.K, s.N);
+    return M == 16 ? "psm_ctl_gemv_i8w_M16_K5120_N248320" : kernels::linear::gemv_i8w_variant(M, s.K, s.N);
   if (s.kind == 3)
     return M == 16 ? "psm_ctl_gemv_bf16_M16_K5120_N128_C16_S16"
-                   : kernels::gemv_bf16_variant(M, s.K, s.N, {16, 16});
+                   : kernels::linear::gemv_bf16_variant(M, s.K, s.N, {16, 16});
   if (M == 16)
     return "psm_ctl_gemv_M16_K" + std::to_string(s.K) + "_N" + std::to_string(s.N) + "_S" +
            std::to_string(s.S) + "_L" + std::to_string(s.L);
-  return kernels::gemv_variant(M, s.K, s.N, s.S, s.L);
+  return kernels::linear::gemv_variant(M, s.K, s.N, s.S, s.L);
 }
 Arm lever_arm(char o, const std::string& tag) {
   Arm a;
@@ -256,15 +249,15 @@ std::unique_ptr<Launch> make_control(l0::Context& ctx, const Shape& s, uint32_t 
   L->M = M;
   L->mod = std::make_unique<l0::Module>(ctx, kernels::path(L->name));
   if (s.kind == 0) {
-    L->k = std::make_unique<l0::Kernel>(*L->mod, "gemv");
-    L->k->group_size(M == 16 ? 64 : kernels::gemv_wg_size(s.K, s.N, s.S, s.L, M));   // a K-split cell (_KS / _KO)
+    L->k = std::make_unique<l0::Kernel>(*L->mod, "linear_step_int4");
+    L->k->group_size(M == 16 ? 64 : kernels::linear::gemv_wg_size(s.K, s.N, s.S, s.L, M));   // a K-split cell (_KS / _KO)
     L->gx = s.N / 64; L->gy = s.S; L->S = s.S;
   } else if (s.kind == 2) {
-    L->k = std::make_unique<l0::Kernel>(*L->mod, "gemv_i8w");
+    L->k = std::make_unique<l0::Kernel>(*L->mod, "linear_step_int8");
     L->k->group_size(64);
     L->gx = s.N / 64;
   } else {
-    L->k = std::make_unique<l0::Kernel>(*L->mod, "gemv_bf16");
+    L->k = std::make_unique<l0::Kernel>(*L->mod, "linear_step_bf16");
     L->k->group_size(16 * 16);
     L->gx = s.N / 16;
   }
@@ -389,12 +382,12 @@ gemm_sm::N2 n2_windows(const std::vector<float>& got, const std::vector<double>&
 struct Opts {
   std::string mode, snapshot;
   std::vector<std::string> shapes;
-  std::vector<uint32_t> ms = {1, 2, 4, 8, 16};
+  std::vector<uint32_t> ms = {1, 16};
   std::vector<char> types = {'b', 'i'}, orients = {'B', 'A'};
   std::string splitk = "grid", wgshape = "2x8", deq = "shift";
   uint32_t prefetch = 0, grf = 128, s = 0, rounds = 5, launches = 40, device = 0, trials = 1000;
   std::vector<std::string> v2;   // prod: the psm_v2 arms by label (empty: twelve)
-  std::vector<std::string> wide; // prod: the gemm_sm_wide.cl arms by label (64 rows)
+  std::vector<std::string> wide; // prod: the linear/rows_wide.cl arms by label (64 rows)
 };
 std::vector<std::string> split(const std::string& s) {
   std::vector<std::string> v;
@@ -725,6 +718,10 @@ int run_shapes(l0::Context& ctx, const Opts& o) {
                 s.name, s.K, s.N, s.layers, in.wbytes / 1e6, in.w.size(), nl);
     auto ctl1 = make_timed(ctx, make_control(ctx, s, 1), in, nl);
     for (uint32_t M : o.ms) {
+      if (!file_exists(kernels::path(ctl_name(s, M)))) {
+        std::printf("| control | %u | NO BINARY %s |\n", M, ctl_name(s, M).c_str());
+        continue;
+      }
       std::unique_ptr<Timed> ctlM;
       if (M != 1) ctlM = make_timed(ctx, make_control(ctx, s, M), in, nl);
       Timed* cM = M == 1 ? ctl1.get() : ctlM.get();
@@ -844,68 +841,69 @@ int run_levers(l0::Context& ctx, const Opts& o) {
 }
 
 // ================================ prod ============================================
-// The production gemm_sm rows (kernels::kSmallMTuning) and their alternates (gemm_sm_levers.h) per Qwen3.8
-// shape at each M >= 2 of --m, interleaved with the production gemv at M = 1 and at M, and
-// the GEMM sum of a token through the production rows against gemv's at M = 1.
-std::unique_ptr<Launch> make_prod(l0::Context& ctx, const kernels::SmallMTuning& t, uint32_t M) {
+// The production linear_rows rows (kernels::linear::kSmallMTuning) and their alternates (gemm_sm_levers.h) per Qwen3.8
+// shape at each M >= 2 of --m, interleaved with the production linear_step_int4 at M = 1 and at M, and
+// the GEMM sum of a token through the production rows against linear_step_int4's at M = 1.
+std::unique_ptr<Launch> make_prod(l0::Context& ctx, const kernels::linear::SmallMTuning& t, uint32_t M) {
   auto L = std::make_unique<Launch>();
-  L->name = kernels::gemm_sm_variant(M, t);
+  L->name = kernels::linear::gemm_sm_variant(M, t);
   L->M = M;
   L->mod = std::make_unique<l0::Module>(ctx, kernels::path(L->name));
-  L->k = std::make_unique<l0::Kernel>(*L->mod, kernels::gemm_sm_entry(M, t));   // gemm_sm_wide past 16
-  L->k->group_size(kernels::gemm_sm_wg_size(M, t));
-  L->gx = t.N / kernels::gemm_sm_cols(M, t);
-  L->gy = kernels::gemm_sm_grid_y(t);
-  L->S = kernels::gemm_sm_out_s(t);
+  L->k = std::make_unique<l0::Kernel>(*L->mod, kernels::linear::gemm_sm_entry(M, t));   // linear_rows_wide past 16
+  L->k->group_size(kernels::linear::gemm_sm_wg_size(M, t));
+  L->gx = t.N / kernels::linear::gemm_sm_cols(M, t);
+  L->gy = kernels::linear::gemm_sm_grid_y(t);
+  L->S = kernels::linear::gemm_sm_out_s(t);
   return L;
 }
 // ================================ m1 ==============================================
-// The one-row lists' linears of every model whose verify lists bind gemm_sm (the shapes with a kSmallMTuning row),
-// gemv / gemv_i8w at M = 1 against the row's gemm_sm at M = 1. `key` is the model, `layers` the launches a token.
+// The one-row lists' linears of every model whose verify lists bind linear_rows (the shapes with a kSmallMTuning row),
+// linear_step_int4 / linear_step_int8 at M = 1 against the row's linear_rows at M = 1. `key` is the model, `layers` the launches a token.
 const Shape kM1Shapes[] = {
-    {"qwen38", "qkv||z", 5120, 16384, 1, 1, 48, 0, 0, model::LinearId::QkvZ},
-    {"qwen38", "out_proj / o_proj", 6144, 5120, 4, 0, 64, 0, 0, model::LinearId::OutProj},
-    {"qwen38", "q||k||v", 5120, 14336, 2, 0, 16, 0, 0, model::LinearId::Qkv},
-    {"qwen38", "gate||up", 5120, 34816, 8, 0, 64, 0, 0, model::LinearId::GateUp},
-    {"qwen38", "down", 17408, 5120, 4, 0, 64, 0, 0, model::LinearId::Down},
-    {"qwen38", "int8 head", 5120, 248320, 1, 2, 1, 2, 0, model::LinearId::LmHead},
-    {"qwen38tp", "qkv||z (card)", 5120, 8192, 1, 1, 48, 0, 0, model::LinearId::QkvZ},
-    {"qwen38tp", "q||k||v (card)", 5120, 7168, 2, 0, 16, 0, 0, model::LinearId::Qkv},
-    {"qwen38tp", "gate||up (card)", 5120, 17408, 8, 0, 64, 0, 0, model::LinearId::GateUp},
-    {"qwen38tp", "out_proj / o_proj (card)", 3072, 5120, 4, 0, 64, 0, 0, model::LinearId::OutProj},
-    {"qwen38tp", "down (card)", 8704, 5120, 4, 0, 64, 0, 0, model::LinearId::Down},
-    {"qwen38tp", "int8 head half", 5120, 124160, 1, 2, 1, 2, 0, model::LinearId::LmHead},
-    {"qwen4", "GDN qkv||z", 2048, 12288, 1, 0, 30, 0, 0, model::LinearId::QkvZ},
-    {"qwen4", "out_proj / o_proj", 4096, 2048, 8, 0, 40, 0, 0, model::LinearId::OutProj},
-    {"qwen4", "QSA q||gate||k||v", 2048, 9216, 2, 0, 10, 0, 0, model::LinearId::Qkv},
-    {"qwen4", "int8 head", 2048, 248320, 1, 2, 1, 2, 0, model::LinearId::LmHead},
-    {"flashnext", "GDN qkv||z", 2560, 16384, 1, 0, 36, 0, 0, model::LinearId::QkvZ},
-    {"flashnext", "QSA q||gate||k||v", 2560, 13312, 2, 0, 12, 0, 0, model::LinearId::Qkv},
-    {"flashnext", "out_proj / o_proj", 6144, 2560, 8, 0, 48, 0, 0, model::LinearId::OutProj},
-    {"flashnext", "int8 head", 2560, 248320, 1, 2, 1, 2, 0, model::LinearId::LmHead},
-    {"inkling", "int8 2304 x 3072", 2304, 3072, 1, 2, 48, 2, 0, model::LinearId::Qkv},
-    {"inkling", "int8 2304 x 1024", 2304, 1024, 1, 2, 48, 2, 0, model::LinearId::Qkv},
-    {"inkling", "int8 2304 x 384", 2304, 384, 1, 2, 48, 2, 0, model::LinearId::Qkv},
-    {"inkling", "int8 2304 x 64", 2304, 64, 1, 2, 48, 2, 0, model::LinearId::Qkv},
-    {"inkling", "o_proj", 3072, 2304, 1, 2, 48, 2, 0, model::LinearId::OProj},
-    {"inkling", "int8 head", 2304, 200064, 1, 2, 1, 2, 0, model::LinearId::LmHead},
-    {"inklingtp", "o_proj (card)", 1536, 2304, 1, 2, 48, 2, 0, model::LinearId::OProj},
+    {"qwen38", "qkv||z", 5120, 16384, 1, 1, 48, 0, 0, mqb::blocks::LinearId::QkvZ},
+    {"qwen38", "out_proj / o_proj", 6144, 5120, 4, 0, 64, 0, 0, mqb::blocks::LinearId::OutProj},
+    {"qwen38", "q||k||v", 5120, 14336, 2, 0, 16, 0, 0, mqb::blocks::LinearId::Qkv},
+    {"qwen38", "gate||up", 5120, 34816, 8, 0, 64, 0, 0, mqb::blocks::LinearId::GateUp},
+    {"qwen38", "down", 17408, 5120, 4, 0, 64, 0, 0, mqb::blocks::LinearId::Down},
+    {"qwen38", "int8 head", 5120, 248320, 1, 2, 1, 2, 0, mqb::blocks::LinearId::LmHead},
+    {"qwen38tp", "qkv||z (card)", 5120, 8192, 1, 1, 48, 0, 0, mqb::blocks::LinearId::QkvZ},
+    {"qwen38tp", "q||k||v (card)", 5120, 7168, 2, 0, 16, 0, 0, mqb::blocks::LinearId::Qkv},
+    {"qwen38tp", "gate||up (card)", 5120, 17408, 8, 0, 64, 0, 0, mqb::blocks::LinearId::GateUp},
+    {"qwen38tp", "out_proj / o_proj (card)", 3072, 5120, 4, 0, 64, 0, 0, mqb::blocks::LinearId::OutProj},
+    {"qwen38tp", "down (card)", 8704, 5120, 4, 0, 64, 0, 0, mqb::blocks::LinearId::Down},
+    {"qwen38tp", "int8 head half", 5120, 124160, 1, 2, 1, 2, 0, mqb::blocks::LinearId::LmHead},
+    {"qwen4", "GDN qkv||z", 2048, 12288, 1, 0, 30, 0, 0, mqb::blocks::LinearId::QkvZ},
+    {"qwen4", "out_proj / o_proj", 4096, 2048, 8, 0, 40, 0, 0, mqb::blocks::LinearId::OutProj},
+    {"qwen4", "QSA q||gate||k||v", 2048, 9216, 2, 0, 10, 0, 0, mqb::blocks::LinearId::Qkv},
+    {"qwen4", "int8 head", 2048, 248320, 1, 2, 1, 2, 0, mqb::blocks::LinearId::LmHead},
+    {"flashnext", "GDN qkv||z", 2560, 16384, 1, 0, 36, 0, 0, mqb::blocks::LinearId::QkvZ},
+    {"flashnext", "QSA q||gate||k||v", 2560, 13312, 2, 0, 12, 0, 0, mqb::blocks::LinearId::Qkv},
+    {"flashnext", "out_proj / o_proj", 6144, 2560, 8, 0, 48, 0, 0, mqb::blocks::LinearId::OutProj},
+    {"flashnext", "int8 head", 2560, 248320, 1, 2, 1, 2, 0, mqb::blocks::LinearId::LmHead},
+    {"inkling", "int8 2304 x 3072", 2304, 3072, 1, 2, 48, 2, 0, mqb::blocks::LinearId::Qkv},
+    {"inkling", "int8 2304 x 1024", 2304, 1024, 1, 2, 48, 2, 0, mqb::blocks::LinearId::Qkv},
+    {"inkling", "int8 2304 x 384", 2304, 384, 1, 2, 48, 2, 0, mqb::blocks::LinearId::Qkv},
+    {"inkling", "int8 2304 x 64", 2304, 64, 1, 2, 48, 2, 0, mqb::blocks::LinearId::Qkv},
+    {"inkling", "o_proj", 3072, 2304, 1, 2, 48, 2, 0, mqb::blocks::LinearId::OProj},
+    {"inkling", "int8 head", 2304, 200064, 1, 2, 1, 2, 0, mqb::blocks::LinearId::LmHead},
+    {"inklingtp", "o_proj (card)", 1536, 2304, 1, 2, 48, 2, 0, mqb::blocks::LinearId::OProj},
 };
 int run_m1(l0::Context& ctx, const Opts& o) {
   l0::Queue q(ctx);
   l0::Fence f(q);
   box_line();
-  std::printf("m1: gemv at M = 1 against the shape's gemm_sm row at M = 1, %u rounds interleaved after 3 warm-up "
-              "executions\n\n| model | shape | K x N | gemv us | gemm_sm us | gemm_sm / gemv (range) |\n"
+  std::printf("m1: linear_step_int4 at M = 1 against the shape's linear_rows row at M = 1, %u rounds interleaved after 3 warm-up "
+              "executions\n\n| model | shape | K x N | linear_step_int4 us | linear_rows us | linear_rows / linear_step_int4 (range) |\n"
               "|---|---|---|---|---|---|\n", o.rounds);
-  std::map<std::string, std::pair<double, double>> sum;   // [model] (gemv, gemm_sm) us a token
+  std::map<std::string, std::pair<double, double>> sum;   // [model] (linear_step_int4, linear_rows) us a token
   for (const Shape& s : kM1Shapes) {
     bool any = o.shapes.empty();
     for (auto& k : o.shapes) any |= k == "all" || k == s.key;
     if (!any) continue;
-    const kernels::SmallMTuning* t = kernels::small_m_tuning(s.K, s.N, s.kind == 2 ? 1 : s.S, s.kind == 2 ? 2 : s.L);
+    const kernels::linear::SmallMTuning* t = kernels::linear::small_m_tuning(s.K, s.N, s.kind == 2 ? 1 : s.S, s.kind ==
+        2 ? 2 : s.L);
     if (!t) { std::printf("| %s | %s | no kSmallMTuning row |\n", s.key, s.name); continue; }
-    const std::string pn = kernels::gemm_sm_variant(1, *t), cn = ctl_name(s, 1);
+    const std::string pn = kernels::linear::gemm_sm_variant(1, *t), cn = ctl_name(s, 1);
     if (!file_exists(kernels::path(pn)) || !file_exists(kernels::path(cn))) {
       std::printf("| %s | %s | NO BINARY: %s |\n", s.key, s.name,
                   (file_exists(kernels::path(pn)) ? cn : pn).c_str());
@@ -927,7 +925,7 @@ int run_m1(l0::Context& ctx, const Opts& o) {
                 median(ratios(*p, *c)), range_str(ratios(*p, *c)).c_str());
     std::fflush(stdout);
   }
-  std::printf("\n| model | gemv sum us | gemm_sm sum us | x |\n|---|---|---|---|\n");
+  std::printf("\n| model | linear_step_int4 sum us | linear_rows sum us | x |\n|---|---|---|---|\n");
   for (auto& [m, v] : sum) std::printf("| %s | %.1f | %.1f | %.4f |\n", m.c_str(), v.first, v.second, v.second / v.first);
   return 0;
 }
@@ -935,7 +933,7 @@ int run_m1(l0::Context& ctx, const Opts& o) {
 // the production row at M (both GRF modes) on M random rows: rows 0..15 bitwise the M = 16 build's from
 // the same first 16 rows (property R across M and the GRF boundary; the other rows are absent there), and N2
 // against fp64 on the first 512 columns of every row. Uses copy 0 of the timing inputs.
-bool deep_numerics(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const Inputs& in, const kernels::SmallMTuning& t,
+bool deep_numerics(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const Inputs& in, const kernels::linear::SmallMTuning& t,
                    uint32_t M) {
   const Shape& s = *in.sh;
   const std::vector<uint16_t> x = random_rows(M, s.K, 991 + M + s.N);
@@ -963,11 +961,11 @@ bool deep_numerics(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const Inputs& i
   }
   bool ok = true;
   for (bool g256 : {false, true}) {
-    kernels::SmallMTuning g = t;
+    kernels::linear::SmallMTuning g = t;
     g.grf256 = g256;
     g.g256_from = 0;
-    g.wide_32 = g.wide_64 = kernels::kWideNone;   // gemm_sm's row (production binds gemm_sm_wide past 16)
-    const std::string n = kernels::gemm_sm_variant(M, g);
+    g.wide_32 = g.wide_64 = kernels::linear::kWideNone;   // linear_rows's row (production binds linear_rows_wide past 16)
+    const std::string n = kernels::linear::gemm_sm_variant(M, g);
     if (!file_exists(kernels::path(n))) continue;
     auto L = make_prod(ctx, g, M);
     std::vector<float> pm;
@@ -991,7 +989,7 @@ struct V2Arm {
   bool g256 = false;
   bool a2d = false;   // the A operands by 2D block reads
   bool nodq = false;  // the dequant ablation (wrong output: timed only, never checked or ranked)
-  std::string wide;   // a gemm_sm_wide.cl arm by its label (tools/probe/CMakeLists.txt's psm_wide_*)
+  std::string wide;   // a linear/rows_wide.cl arm by its label (tools/probe/CMakeLists.txt's psm_wide_*)
   uint32_t rc(uint32_t M) const {
     if (!wide.empty()) return wide.rfind("rc32", 0) == 0 ? 32 : wide.rfind("rc16", 0) == 0 ? 16 : M;
     return base == "rc16" ? 16 : base == "rc32" ? 32 : M;
@@ -1022,29 +1020,29 @@ std::vector<V2Arm> v2_arms(const std::vector<std::string>& pick) {
     if (std::find(pick.begin(), pick.end(), a.label()) != pick.end()) out.push_back(a);
   return out;
 }
-std::string v2_name(const V2Arm& a, const kernels::SmallMTuning& t, uint32_t M) {
+std::string v2_name(const V2Arm& a, const kernels::linear::SmallMTuning& t, uint32_t M) {
   return (a.wide.empty() ? "psm_v2_" + a.label() : "psm_wide_" + a.wide) + "_M" + std::to_string(M) + "_K" + std::to_string(t.K) + "_N" + std::to_string(t.N) +
-         "_S" + std::to_string(kernels::gemm_sm_out_s(t)) + "_L" + std::to_string(t.layout);
+         "_S" + std::to_string(kernels::linear::gemm_sm_out_s(t)) + "_L" + std::to_string(t.layout);
 }
-// A wide arm's column sub-groups a work-group: its label's _n<NSGN>, else gemm_sm's (4, or 2 under wg).
-uint32_t wide_nsg(const V2Arm& a, const kernels::SmallMTuning& t) {
+// A wide arm's column sub-groups a work-group: its label's _n<NSGN>, else linear_rows's (4, or 2 under wg).
+uint32_t wide_nsg(const V2Arm& a, const kernels::linear::SmallMTuning& t) {
   const size_t p = a.wide.find("_n");
   return p != std::string::npos ? uint32_t(std::stoul(a.wide.substr(p + 2))) : t.wg ? 2 : 4;
 }
-uint32_t v2_wg(const V2Arm& a, const kernels::SmallMTuning& t, uint32_t M) {
+uint32_t v2_wg(const V2Arm& a, const kernels::linear::SmallMTuning& t, uint32_t M) {
   if (!a.wide.empty()) return 16 * wide_nsg(a, t) * (t.wg ? 8 : 1) * (M / a.rc(M));
-  return kernels::gemm_sm_wg_size(t) * (M / a.rc(M));
+  return kernels::linear::gemm_sm_wg_size(t) * (M / a.rc(M));
 }
-std::unique_ptr<Launch> make_v2(l0::Context& ctx, const V2Arm& a, const kernels::SmallMTuning& t, uint32_t M) {
+std::unique_ptr<Launch> make_v2(l0::Context& ctx, const V2Arm& a, const kernels::linear::SmallMTuning& t, uint32_t M) {
   auto L = std::make_unique<Launch>();
   L->name = v2_name(a, t, M);
   L->M = M;
   L->mod = std::make_unique<l0::Module>(ctx, kernels::path(L->name));
-  L->k = std::make_unique<l0::Kernel>(*L->mod, a.wide.empty() ? "psm_v2" : "gemm_sm_wide");
+  L->k = std::make_unique<l0::Kernel>(*L->mod, a.wide.empty() ? "psm_v2" : "linear_rows_wide");
   L->k->group_size(v2_wg(a, t, M));
-  L->gx = a.wide.empty() ? t.N / kernels::gemm_sm_cols(t) : t.N / (16 * wide_nsg(a, t));
-  L->gy = kernels::gemm_sm_grid_y(t);
-  L->S = kernels::gemm_sm_out_s(t);
+  L->gx = a.wide.empty() ? t.N / kernels::linear::gemm_sm_cols(t) : t.N / (16 * wide_nsg(a, t));
+  L->gy = kernels::linear::gemm_sm_grid_y(t);
+  L->S = kernels::linear::gemm_sm_out_s(t);
   return L;
 }
 // The device's limits a v2 work-group must fit (read from the device).
@@ -1093,10 +1091,10 @@ std::vector<float> run_partials(l0::Context& ctx, l0::Queue& q, l0::Fence& f, La
   imm.copy(p.data(), in.out->ptr(), p.size() * 4);
   return p;
 }
-// Property R of every v2 arm at M against the production gemm_sm row at 16 rows: over `trials` sets of M random rows,
-// row 16 c + m of the arm (every slice) bitwise row m of gemm_sm run on rows 16 c .. 16 c + 15. N2 against fp64 on
+// Property R of every v2 arm at M against the production linear_rows row at 16 rows: over `trials` sets of M random rows,
+// row 16 c + m of the arm (every slice) bitwise row m of linear_rows run on rows 16 c .. 16 c + 15. N2 against fp64 on
 // the first trial (first 512 columns, every row). Arms are the launches given; returns false on any failure.
-bool v2_numerics(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const Inputs& in, const kernels::SmallMTuning& t,
+bool v2_numerics(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const Inputs& in, const kernels::linear::SmallMTuning& t,
                  uint32_t M, std::vector<std::unique_ptr<Launch>>& arms, uint32_t trials) {
   const Shape& s = *in.sh;
   auto L16 = make_prod(ctx, t, 16);
@@ -1153,7 +1151,7 @@ bool v2_numerics(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const Inputs& in,
   for (size_t a = 0; a < arms.size(); ++a) {
     const bool pass = acc[a].words == 0 && acc[a].e.pass();
     ok = ok && pass;
-    std::printf("| %s numerics | %u | R vs gemm_sm at 16 rows: %zu row-slices over %u trials, %zu words / %zu bits "
+    std::printf("| %s numerics | %u | R vs linear_rows at 16 rows: %zu row-slices over %u trials, %zu words / %zu bits "
                 "differ | N2 (trial 0) max ratio %.3g, min cos %.9f | %s |\n", arms[a]->name.c_str(), M, acc[a].rows,
                 trials, acc[a].words, acc[a].bits, acc[a].e.max_ratio, acc[a].e.min_cos, pass ? "pass" : "**FAIL**");
   }
@@ -1166,8 +1164,8 @@ int run_prod(l0::Context& ctx, const Opts& o) {
   l0::Fence f(q);
   box_line();
   std::vector<const Shape*> shapes = pick_shapes(o, false);
-  std::printf("prod: the production gemm_sm rows and their lever alternates, %u rounds interleaved after 3 warm-up "
-              "executions per list, with gemv at M = 1 and at M\n", o.rounds);
+  std::printf("prod: the production linear_rows rows and their lever alternates, %u rounds interleaved after 3 warm-up "
+              "executions per list, with linear_step_int4 at M = 1 and at M\n", o.rounds);
   std::map<std::string, std::map<uint32_t, double>> ctl, prod_us, best_us;
   std::map<std::string, std::map<std::string, std::map<uint32_t, double>>> v2_us;   // [arm][shape][M]
   std::vector<const Shape*> done;
@@ -1177,11 +1175,12 @@ int run_prod(l0::Context& ctx, const Opts& o) {
   for (const Shape* sp : shapes) {
     const Shape& s = *sp;
     const unsigned lay = s.kind == 2 ? 2 : s.L;
-    const kernels::SmallMTuning* t = kernels::small_m_tuning(s.K, s.N, s.kind == 2 ? 1 : s.S, lay);
+    const kernels::linear::SmallMTuning* t = kernels::linear::small_m_tuning(s.K, s.N, s.kind == 2 ? 1 : s.S, lay);
     if (!t) { std::printf("%s: no kSmallMTuning row\n", s.name); continue; }
-    std::vector<kernels::SmallMTuning> alts;
-    for (const kernels::SmallMTuning& a : gemm_sm::lever_rows())
-      if (a.K == s.K && a.N == s.N && a.layout == lay && kernels::gemm_sm_variant(8, a) != kernels::gemm_sm_variant(8, *t))
+    std::vector<kernels::linear::SmallMTuning> alts;
+    for (const kernels::linear::SmallMTuning& a : gemm_sm::lever_rows())
+      if (a.K == s.K && a.N == s.N && a.layout == lay && kernels::linear::gemm_sm_variant(8, a) !=
+          kernels::linear::gemm_sm_variant(8, *t))
         alts.push_back(a);
     Inputs in;
     in.sh = &s;
@@ -1189,14 +1188,14 @@ int run_prod(l0::Context& ctx, const Opts& o) {
     upload(ctx, in, true);
     set_rows(ctx, in, random_rows(kMaxM, s.K, 5 + s.K));
     const uint32_t nl = launches_for(s, o.launches);
-    std::printf("\n## %s - %u x %u, %u layers\n\n| kernel | M | us | / gemv M=1 (range) | / gemv M | / production (range) |\n"
+    std::printf("\n## %s - %u x %u, %u layers\n\n| kernel | M | us | / linear_step_int4 M=1 (range) | / linear_step_int4 M | / production (range) |\n"
                 "|---|---|---|---|---|---|\n", s.name, s.K, s.N, s.layers);
     auto ctl1 = make_timed(ctx, make_control(ctx, s, 1), in, nl);
     for (uint32_t M : o.ms) {
       std::unique_ptr<Timed> ctlM;
       if (file_exists(kernels::path(ctl_name(s, M)))) ctlM = make_timed(ctx, make_control(ctx, s, M), in, nl);
-      const bool prod256 = kernels::gemm_sm_variant(M, *t).find("_g256") != std::string::npos;   // g256_from
-      if (!grf_ok(kernels::gemm_sm_variant(M, *t), prod256)) continue;
+      const bool prod256 = kernels::linear::gemm_sm_variant(M, *t).find("_g256") != std::string::npos;   // g256_from
+      if (!grf_ok(kernels::linear::gemm_sm_variant(M, *t), prod256)) continue;
       auto pr = make_timed(ctx, make_prod(ctx, *t, M), in, nl);
       std::vector<std::unique_ptr<Timed>> al;
       // at 32 / 64 rows the production row's knobs at the other GRF mode is the one alternate (the other
@@ -1204,18 +1203,19 @@ int run_prod(l0::Context& ctx, const Opts& o) {
       if (M > 16) {
         if (!deep_numerics(ctx, q, f, in, *t, M)) deep_fail = true;
         set_rows(ctx, in, random_rows(kMaxM, s.K, 5 + s.K));
-        kernels::SmallMTuning g = *t;
+        kernels::linear::SmallMTuning g = *t;
         g.g256_from = 0;
-        g.wide_32 = g.wide_64 = kernels::kWideNone;   // gemm_sm's row
+        g.wide_32 = g.wide_64 = kernels::linear::kWideNone;   // linear_rows's row
         g.grf256 = !prod256;
-        const std::string n = kernels::gemm_sm_variant(M, g);
-        // a row on gemm_sm_wide has no gemm_sm alternate (it spills there; the psm_v2 arms are its controls)
-        if (kernels::gemm_sm_wide_arm(M, *t)) std::printf("| %s | %u | not timed (gemm_sm_wide row) |\n", n.c_str(), M);
+        const std::string n = kernels::linear::gemm_sm_variant(M, g);
+        // a row on linear_rows_wide has no linear_rows alternate (it spills there; the psm_v2 arms are its controls)
+        if (kernels::linear::gemm_sm_wide_arm(M, *t)) std::printf("| %s | %u | not timed (linear_rows_wide row) |\n",
+            n.c_str(), M);
         else if (!file_exists(kernels::path(n))) std::printf("| %s | %u | NO BINARY |\n", n.c_str(), M);
         else if (grf_ok(n, g.grf256)) al.push_back(make_timed(ctx, make_prod(ctx, g, M), in, nl));
       }
-      for (const auto& a : M > 16 ? std::vector<kernels::SmallMTuning>{} : alts) {
-        const std::string n = kernels::gemm_sm_variant(M, a);
+      for (const auto& a : M > 16 ? std::vector<kernels::linear::SmallMTuning>{} : alts) {
+        const std::string n = kernels::linear::gemm_sm_variant(M, a);
         if (!file_exists(kernels::path(n))) { std::printf("| %s | %u | NO BINARY |\n", n.c_str(), M); continue; }
         if (!grf_ok(n, a.grf256)) continue;
         al.push_back(make_timed(ctx, make_prod(ctx, a, M), in, nl));
@@ -1266,7 +1266,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
       double best = pu;
       auto vs_m = [&](const Timed& x) { return ctlM ? median(ratios(x, *ctlM)) : 0.0; };
       if (ctlM)
-        std::printf("| %s (gemv) | %u | %.1f | %.4f (%s) | 1 | - |\n", ctlM->L->name.c_str(), M, median(ctlM->us),
+        std::printf("| %s (linear_step_int4) | %u | %.1f | %.4f (%s) | 1 | - |\n", ctlM->L->name.c_str(), M, median(ctlM->us),
                     median(ratios(*ctlM, *ctl1)), range_str(ratios(*ctlM, *ctl1)).c_str());
       std::printf("| **%s** (production) | %u | %.1f | %.4f (%s) | %.4f | 1 |\n", pr->L->name.c_str(), M, pu,
                   median(ratios(*pr, *ctl1)), range_str(ratios(*pr, *ctl1)).c_str(), vs_m(*pr));
@@ -1285,7 +1285,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
     done.push_back(&s);
   }
   std::printf("\n## the GEMM sum of a token (layers x median us, the head once) - derived\n\n"
-              "| M | gemv M=1 sum us | production sum us | x gemv M=1 | best-of-alternates x gemv M=1 |\n|---|---|---|---|---|\n");
+              "| M | linear_step_int4 M=1 sum us | production sum us | x linear_step_int4 M=1 | best-of-alternates x linear_step_int4 M=1 |\n|---|---|---|---|---|\n");
   double base = 0;
   for (const Shape* s : done) base += s->layers * ctl[s->key][1];
   for (uint32_t M : o.ms) {
@@ -1310,7 +1310,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
                 (b - b16) / 1e3, flop_row * (M - 16) / ((b - b16) * 1e-6) / 1e12);
   }
   // a token's int4 linears (the head left out) through each v2 arm and through the best arm per shape,
-  // against the production gemm_sm at 16 rows and at M (gate G1 is on these sums).
+  // against the production linear_rows at 16 rows and at M (gate G1 is on these sums).
   if (!v2_us.empty()) {
     auto int4_sum = [&](const std::map<std::string, std::map<uint32_t, double>>& byS, uint32_t M, int* on) {
       double t = 0;
@@ -1327,7 +1327,7 @@ int run_prod(l0::Context& ctx, const Opts& o) {
                 "| arm | M | int4 sum ms |\n|---|---|---|\n");
     for (uint32_t M : o.ms) {
       const double p = int4_sum(prod_us, M, nullptr);
-      if (p > 0) std::printf("| gemm_sm (production row) | %u | %.2f |\n", M, p / 1e3);
+      if (p > 0) std::printf("| linear_rows (production row) | %u | %.2f |\n", M, p / 1e3);
     }
     std::map<std::string, std::map<uint32_t, double>> best_v2;
     std::map<std::string, std::map<uint32_t, std::string>> best_v2_arm;
@@ -1354,218 +1354,16 @@ int run_prod(l0::Context& ctx, const Opts& o) {
   return deep_fail ? 1 : 0;
 }
 
-// ================================ numerics ==================================================
-std::vector<uint32_t> read_ids(const std::string& p) {
-  std::vector<uint32_t> v;
-  FILE* f = std::fopen(p.c_str(), "r");
-  if (!f) return v;
-  unsigned x;
-  while (std::fscanf(f, "%u", &x) == 1) v.push_back(x);
-  std::fclose(f);
-  return v;
-}
-
-int run_numerics(l0::Context& ctx, const Opts& o) {
-  l0::Queue q(ctx);
-  l0::Fence f(q);
-  l0::CmdList imm = l0::CmdList::immediate(ctx);
-  const uint32_t max_len = 4096;
-  std::printf("loading %s (int8 head, max_len %u)\n", o.snapshot.c_str(), max_len);
-  runtime::Engine eng(ctx, loader::load(ctx, o.snapshot, max_len, false, loader::LmHeadForm::Int8), max_len);
-  // Real rows: two prompts of tests/golden/prompts/long32k.ids (cwd = the source tree), 16 greedy
-  // tokens each; after every token the final-norm hidden (x[0, 5120)) and layer 63's attention
-  // output (attn_out[0, 6144)).
-  std::vector<uint32_t> file = read_ids("tests/golden/prompts/long32k.ids");
-  if (file.size() < 3000) throw std::runtime_error("tests/golden/prompts/long32k.ids not found (cwd = source tree)");
-  std::vector<uint16_t> rows5120, rows6144;
-  runtime::DecodeBuffers& b = eng.buffers();
-  for (uint32_t p = 0; p < 2; ++p) {
-    eng.reset();
-    std::vector<uint32_t> ids(file.begin() + p * 1500, file.begin() + p * 1500 + 1024);
-    eng.prefill(ids);
-    for (uint32_t t = 0; t < 16; ++t) {
-      eng.generate(1);
-      std::vector<uint16_t> xr(5120), ar(6144);
-      imm.copy(xr.data(), b.x.ptr(), 5120 * 2);
-      imm.copy(ar.data(), b.attn_out.ptr(), 6144 * 2);
-      rows5120.insert(rows5120.end(), xr.begin(), xr.end());
-      rows6144.insert(rows6144.end(), ar.begin(), ar.end());
-    }
-  }
-  const uint32_t nreal = uint32_t(rows5120.size() / 5120);
-  std::printf("real rows: %u (final-norm hidden, K 5120) and %u (layer 63 attention output, K 6144)\n", nreal,
-              uint32_t(rows6144.size() / 6144));
-  // Real weights to the host (the device copies are bound straight from the model).
-  auto host_of = [&](const l0::Mem& m) {
-    std::vector<uint8_t> h(m.size());
-    imm.copy(h.data(), m.ptr(), m.size());
-    return h;
-  };
-  std::map<std::string, Inputs> ins;
-  auto get_inputs = [&](const Shape& s) -> Inputs& {
-    Inputs& in = ins[s.key];
-    if (in.sh) return in;
-    in.sh = &s;
-    const loader::DeviceWeight& dw = eng.model().linears.at({s.layer, s.id});
-    std::vector<uint8_t> h = host_of(dw.mem);
-    if (s.kind == 2) {
-      in.q8.assign(reinterpret_cast<int8_t*>(h.data()), reinterpret_cast<int8_t*>(h.data()) + size_t(s.K) * s.N);
-      std::vector<uint8_t> sc = host_of(*dw.scales);
-      in.colscale.assign(reinterpret_cast<float*>(sc.data()), reinterpret_cast<float*>(sc.data()) + s.N);
-    } else {
-      if (dw.shape.layout != s.L || dw.shape.S != s.S) throw std::runtime_error(std::string(s.key) + ": loaded {S, layout} differ from the probe's table");
-      in.words.assign(reinterpret_cast<uint32_t*>(h.data()), reinterpret_cast<uint32_t*>(h.data()) + h.size() / 4);
-      if (s.L == 0) {
-        std::vector<uint8_t> sc = host_of(*dw.scales);
-        in.scales16.assign(reinterpret_cast<uint16_t*>(sc.data()), reinterpret_cast<uint16_t*>(sc.data()) + sc.size() / 2);
-      }
-    }
-    upload(ctx, in, false);
-    return in;
-  };
-  // down's real rows: layer 63's gate||up on the K 5120 rows, then prep_silu_mul's rounding
-  // (interleaved 16-column blocks: g at (k/16)*32 + k%16, u at +16).
-  std::vector<uint16_t> rows17408;
-  {
-    const Shape& gu = kShapes[4];
-    Inputs& in = get_inputs(gu);
-    std::vector<double> r, bd;
-    std::vector<float> xf = gemm_sm::bf16_rows(rows5120);
-    std::vector<std::thread> th;
-    const uint32_t nt = 8;
-    std::vector<std::vector<double>> rr(nt), bb(nt);
-    for (uint32_t i = 0; i < nt; ++i)
-      th.emplace_back([&, i] { gemm_sm::ref(in.view(), xf, nreal, rr[i], bb[i], gu.N / nt * i, gu.N / nt * (i + 1)); });
-    for (auto& t : th) t.join();
-    rows17408.resize(size_t(nreal) * 17408);
-    for (uint32_t m = 0; m < nreal; ++m)
-      for (uint32_t k = 0; k < 17408; ++k) {
-        const uint32_t gf = (k / 16) * 32 + k % 16, uf = gf + 16;
-        const size_t gi = size_t(m) * gu.N + gf, ui = size_t(m) * gu.N + uf;
-        const double g = rr[gf / (gu.N / nt)][gi], u = rr[uf / (gu.N / nt)][ui];
-        const float gb = common::bf16_to_f32(common::f32_to_bf16(float(g)));
-        const float ub = common::bf16_to_f32(common::f32_to_bf16(float(u)));
-        const float sb = common::bf16_to_f32(common::f32_to_bf16(gb / (1.0f + std::exp(-gb))));
-        rows17408[size_t(m) * 17408 + k] = common::f32_to_bf16(sb * ub);
-      }
-  }
-  auto real_rows = [&](const Shape& s, uint32_t M, uint32_t off) {
-    const std::vector<uint16_t>& src = s.K == 5120 ? rows5120 : s.K == 6144 ? rows6144 : rows17408;
-    std::vector<uint16_t> x(size_t(M) * s.K);
-    for (uint32_t m = 0; m < M; ++m)
-      std::copy(src.begin() + size_t((m + off) % nreal) * s.K, src.begin() + size_t((m + off) % nreal + 1) * s.K,
-                x.begin() + size_t(m) * s.K);
-    return x;
-  };
-  bool all_ok = true;
-  for (const Shape* sp : pick_shapes(o, false)) {
-    const Shape& s = *sp;
-    Inputs& in = get_inputs(s);
-    const gemm_sm::WeightView v = in.view();
-    std::printf("\n## %s - %u x %u, layer %s\n\n| arm | M | rows | N2 vs fp64: max ratio | median | min cos | "
-                "N2 vs gemv: max ratio | result |\n|---|---|---|---|---|---|---|---|\n",
-                s.name, s.K, s.N, s.layer == loader::kTopLevel ? "head" : std::to_string(s.layer).c_str());
-    for (uint32_t M : o.ms)
-      for (int real = 1; real >= 0; --real) {
-        std::vector<uint16_t> x = real ? real_rows(s, M, 0) : random_rows(M, s.K, 31 + M);
-        std::vector<float> xf = gemm_sm::bf16_rows(x);
-        std::vector<double> R, B;
-        reference(v, xf, M, R, B);
-        set_rows(ctx, in, x);
-        std::unique_ptr<Launch> c = make_control(ctx, s, M);
-        std::vector<float> gv = run_once(ctx, q, f, *c, in);
-        gemm_sm::N2 ec = n2_windows(gv, R, B, M, s.N);
-        std::printf("| gemv (control) | %u | %s | %.3g | %.3g | %.9f | - | %s |\n", M, real ? "real" : "random",
-                    ec.max_ratio, ec.median_ratio, ec.min_cos, ec.pass() ? "pass" : "over");
-        std::vector<double> gvd(gv.begin(), gv.end());
-        std::vector<int8_t> qr;
-        std::vector<float> qs;
-        gemm_sm::quant_rows_i8(xf, M, s.K, qr, qs);
-        std::vector<double> RQ, BQ;
-        reference(v, gemm_sm::dequant_rows_i8(qr, qs, M, s.K), M, RQ, BQ);
-        for (char t : {'b', 'i'})
-          for (char r : {'B', 'A'}) {
-            Arm a; a.t = t; a.o = r;
-            std::unique_ptr<Launch> L = make_arm(ctx, s, a, M);
-            std::vector<float> got = run_once(ctx, q, f, *L, in);
-            gemm_sm::N2 e = n2_windows(got, R, B, M, s.N);
-            gemm_sm::N2 eg = n2_windows(got, gvd, B, M, s.N);
-            bool pass;
-            std::string res;
-            if (t == 'b') {
-              pass = e.pass() && eg.pass();
-              res = pass ? "N2 pass" : "**N2 FAIL**";
-            } else {
-              gemm_sm::N2 eq = n2_windows(got, RQ, BQ, M, s.N);
-              pass = eq.pass();
-              char buf[96];
-              std::snprintf(buf, sizeof buf, "kernel vs q-rows fp64 %s (%.3g); N2 vs bf16 rows: %s", pass ? "pass" : "**FAIL**",
-                            eq.max_ratio, e.pass() ? "pass" : "over (type rule)");
-              res = buf;
-            }
-            if (!pass) all_ok = false;
-            std::printf("| %s | %u | %s | %.3g | %.3g | %.9f | %.3g | %s |\n", a.label().c_str(), M, real ? "real" : "random",
-                        e.max_ratio, e.median_ratio, e.min_cos, eg.max_ratio, res.c_str());
-            std::fflush(stdout);
-          }
-      }
-    // Property R: `trials` trials over the four base arms - a random row kept, the others random
-    // (real or random rows alternating), at M = 16, 8, 4, 2 in turn; the kept row's partials bitwise
-    // equal to its run at M = 16 (and across M: the row placed at the same index).
-    for (char t : {'b', 'i'})
-      for (char r : {'B', 'A'}) {
-        Arm a; a.t = t; a.o = r;
-        std::map<uint32_t, std::unique_ptr<Launch>> Ls;
-        for (uint32_t M : {2u, 4u, 8u, 16u}) Ls[M] = make_arm(ctx, s, a, M);
-        std::mt19937 rng(1234 + s.N);
-        size_t diff = 0, cmp = 0;
-        for (uint32_t trial = 0; trial < o.trials; ++trial) {
-          const uint32_t M = trial % 4 == 0 ? 16 : trial % 4 == 1 ? 8 : trial % 4 == 2 ? 4 : 2;
-          const uint32_t keep = rng() % M;
-          // the reference: the kept row alone at index `keep` of an M = 16 run with zero rows elsewhere
-          std::vector<uint16_t> row = (trial % 2) ? real_rows(s, 1, rng() % nreal) : random_rows(1, s.K, rng());
-          std::vector<uint16_t> x16(size_t(16) * s.K, 0);
-          std::copy(row.begin(), row.end(), x16.begin() + size_t(keep) * s.K);
-          set_rows(ctx, in, x16);
-          std::vector<float> p16;
-          run_once(ctx, q, f, *Ls[16], in, &p16);
-          std::vector<uint16_t> xm = random_rows(M, s.K, rng());
-          std::copy(row.begin(), row.end(), xm.begin() + size_t(keep) * s.K);
-          set_rows(ctx, in, xm);
-          std::vector<float> pm;
-          run_once(ctx, q, f, *Ls[M], in, &pm);
-          for (uint32_t sl = 0; sl < Ls[M]->S; ++sl) {
-            ++cmp;
-            if (std::memcmp(&pm[(size_t(sl) * M + keep) * s.N], &p16[(size_t(sl) * 16 + keep) * s.N], s.N * 4)) ++diff;
-          }
-        }
-        std::printf("- property R, %s: %u trials (M 16/8/4/2, the kept row against itself at M = 16 among zero rows),"
-                    " %zu row-slices compared, %zu differ%s\n", a.label().c_str(), o.trials, cmp, diff,
-                    diff ? " **FAIL**" : "");
-        if (diff) all_ok = false;
-      }
-  }
-  std::printf("\nnumerics: %s\n", all_ok ? "PASS (bf16 arms: N2 and R; int arms: kernel vs its own rows and R)" : "**FAIL**");
-  return all_ok ? 0 : 1;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: probe_small_m check|shapes|levers|numerics <snapshot> [options] (see the header)\n");
+    std::fprintf(stderr, "usage: probe_small_m check|shapes|levers|prod|m1 [options] (see the header)\n");
     return 2;
   }
   Opts o;
   o.mode = argv[1];
-  int i = 2;
-  if (o.mode == "numerics") {
-    if (argc < 3) { std::fprintf(stderr, "numerics needs <snapshot>\n"); return 2; }
-    o.snapshot = argv[2];
-    i = 3;
-    o.ms = {1, 2, 4, 8, 16};
-  }
-  for (; i + 1 < argc; i += 2) {
+  for (int i = 2; i + 1 < argc; i += 2) {
     const std::string a = argv[i], v = argv[i + 1];
     if (a == "--shape") o.shapes = split(v);
     else if (a == "--m") { o.ms.clear(); for (auto& t : split(v)) o.ms.push_back(uint32_t(std::stoul(t))); }
@@ -1595,7 +1393,6 @@ int main(int argc, char** argv) {
   if (o.mode == "check") return run_check(ctx, o);
   if (o.mode == "shapes") return run_shapes(ctx, o);
   if (o.mode == "levers") return run_levers(ctx, o);
-  if (o.mode == "numerics") return run_numerics(ctx, o);
   if (o.mode == "prod") return run_prod(ctx, o);
   if (o.mode == "m1") return run_m1(ctx, o);
   std::fprintf(stderr, "unknown mode %s\n", o.mode.c_str());

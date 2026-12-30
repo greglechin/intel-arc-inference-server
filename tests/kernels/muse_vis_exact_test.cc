@@ -6,31 +6,31 @@
 // two stores is fp32), and the release's packed_quant_config.json rule for the tower's quantised linears. Each
 // section names what it follows:
 //
-//   muse_vis_dequant_q4      int4_affine, groups of 32 along K: bf16(q * scale + min), column 2j in the low nibble
-//   muse_vis_dequant_i8      int8_symmetric, groups of 32: bf16(w * scale)
-//   muse_vis_pos_embed       MuseGlimmerVisionPatchEmbedder.forward: the patch Linear's bf16 output plus the position
+//   media_tower_dequant_q4      int4_affine, groups of 32 along K: bf16(q * scale + min), column 2j in the low nibble
+//   media_tower_dequant_i8      int8_symmetric, groups of 32: bf16(w * scale)
+//   media_tower_pos_embed       MuseGlimmerVisionPatchEmbedder.forward: the patch Linear's bf16 output plus the position
 //                            table read through get_vision_interpolation_indices_and_weights(grid_thw[:, [0, 2, 1]],
 //                            bilinear, align_corners False, padding "zeros"): four taps times their fp32 weights,
 //                            summed in tap order, rounded to bf16, added in bf16
-//   muse_vis_gather          hidden_states[window_index] and hidden_states[argsort(window_index)], the index from
+//   media_tower_gather          hidden_states[window_index] and hidden_states[argsort(window_index)], the index from
 //                            get_vision_window_index (windows of 32 x 32 patches)
-//   muse_vis_qkv_rope        MuseGlimmerVisionAttention: q, k, v = Linear + bias in bf16; apply_rotary_pos_emb_vision
+//   media_tower_qkv_rope        MuseGlimmerVisionAttention: q, k, v = Linear + bias in bf16; apply_rotary_pos_emb_vision
 //                            in fp32 (q cos + rotate_half(q) sin), rounded once; the angles from
 //                            MuseGlimmerVisionRotaryEmbedding over position ids (w + 1, h + 1) in window order, their
 //                            cos and sin in fp32 as an fp32 run of the tower holds them (a bf16 run of transformers
 //                            rounds cos and sin to bf16 before the rotation; the kernel does not)
-//   muse_vis_pixel_shuffle   MuseGlimmerVisionModel.pixel_shuffle with get_vision_pixel_shuffle_index
-//   muse_vis_rms_norm        MuseGlimmerRMSNorm(with_scale False) on the projection's bf16 output: x * pow(mean(x^2) +
+//   media_tower_pixel_shuffle   MuseGlimmerVisionModel.pixel_shuffle with get_vision_pixel_shuffle_index
+//   media_tower_rms_norm        MuseGlimmerRMSNorm(with_scale False) on the projection's bf16 output: x * pow(mean(x^2) +
 //                            eps, -0.5) in fp32 (torch's pow at -0.5 is 1 / sqrt), rounded once
 //
 // and the shared kernels the tower and the text engine launch in builds no other kernel test loads:
 //
-//   vis_ln_1536              nn.LayerNorm(1536, eps 1e-5): ((x - mean) * rstd) * w + b in fp32, rounded once
-//   vis_epi_resid            the residual add after a Linear with a bias: bf16(y + bf16(C + bias))
-//   vis_epi_gelu_erf         nn.GELU() of a Linear's bf16 output: 0.5 h (1 + erf(h / sqrt 2)) in fp32, rounded once
-//   vis_flash_attn_hd96      the attention of one window or of the whole image: softmax(q k^T / sqrt 96) v
-//   muse_argmax_stage1_M1, muse_argmax_stage2, muse_argmax_stage2_W16   torch.argmax over 202,048 logits, 1 to 16 rows
-//   pf_gemm_T0_B16_RG8       the prompt pass's bf16 GEMM: bf16(sum_k A[m][k] B[k][n])
+//   media_layer_norm_1536              nn.LayerNorm(1536, eps 1e-5): ((x - mean) * rstd) * w + b in fp32, rounded once
+//   media_epilogue_resid            the residual add after a Linear with a bias: bf16(y + bf16(C + bias))
+//   media_epilogue_gelu_erf         nn.GELU() of a Linear's bf16 output: 0.5 h (1 + erf(h / sqrt 2)) in fp32, rounded once
+//   media_flash_attn_hd96      the attention of one window or of the whole image: softmax(q k^T / sqrt 96) v
+//   head_argmax_stage1_V202048_M1, head_argmax_stage2_V202048, head_argmax_stage2_V202048_W16   torch.argmax over 202,048 logits, 1 to 16 rows
+//   linear_prompt_bf16_T0_B16_RG8       the prompt pass's bf16 GEMM: bf16(sum_k A[m][k] B[k][n])
 //
 // Bytes are compared wherever the definition fixes them. Two things it does not fix are taken out of the result
 // (tests/kernels/muse_kref.h): a sum's order, by rows whose partial sums are exact in fp32, and the last units of cos,
@@ -41,7 +41,7 @@
 // back is IEEE's), which keeps a host compiler's fused multiply-add out of the reference.
 //
 // Two things here are the kernels' own contract, not the model's: the argmax of a row holding NaN (a NaN never wins;
-// torch.argmax would return it) and the layout the kernels read and write (stated in vis_muse.cl).
+// torch.argmax would return it) and the layout the kernels read and write (stated in media/tower_int4_int8.cl).
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/kernels.h"
 #include "kernels/muse_kref.h"
 
 namespace {
@@ -214,7 +215,7 @@ void dequant_q4(Dev& dev, l0::Module& mod, Tally& t, uint32_t N, uint32_t K, uin
       want[size_t(k) * ld_n + n_off + n] = f32_to_bf16(add(mul(q, f16_to_f32(sc[g])), f16_to_f32(mn[g])));
     }
   void* d_out = dev.filled(want.size() * 2, kFill);
-  l0::Kernel k = mod.kernel("muse_vis_dequant_q4");
+  l0::Kernel k = mod.kernel("media_tower_dequant_q4");
   k.group_size(16, 16, 1);
   k.arg_ptr(0, dev.up(packed));
   k.arg_ptr(1, dev.up(sc));
@@ -243,7 +244,7 @@ void dequant_i8(Dev& dev, l0::Module& mod, Tally& t, uint32_t N, uint32_t K, uin
       want[size_t(k) * ld_n + n_off + n] =
           f32_to_bf16(mul(float(w[size_t(n) * K + k]), f16_to_f32(sc[size_t(n) * (K / 32) + k / 32])));
   void* d_out = dev.filled(want.size() * 2, kFill);
-  l0::Kernel k = mod.kernel("muse_vis_dequant_i8");
+  l0::Kernel k = mod.kernel("media_tower_dequant_i8");
   k.group_size(16, 16, 1);
   k.arg_ptr(0, dev.up(w));
   k.arg_ptr(1, dev.up(sc));
@@ -287,7 +288,7 @@ void pos_embed(Dev& dev, l0::Module& mod, Tally& t, uint32_t grid_h, uint32_t gr
   void* d_idx = dev.up(idx);
   void* d_wt = dev.up(wt);
   void* d_c = dev.alloc(size_t(std::min(chunk, n)) * kVisH * 4);
-  l0::Kernel k = mod.kernel("muse_vis_pos_embed");
+  l0::Kernel k = mod.kernel("media_tower_pos_embed");
   k.group_size(256);
   for (uint32_t r0 = 0; r0 < n; r0 += chunk) {
     const uint32_t r = std::min(chunk, n - r0);
@@ -320,7 +321,7 @@ void gather(Dev& dev, l0::Module& mod, Tally& t, uint32_t grid_h, uint32_t grid_
   for (uint32_t r = 0; r < n; ++r)
     for (uint32_t c = 0; c < kVisH; ++c) src[size_t(r) * kVisH + c] = word(r, c);
   void* d_src = dev.up(src);
-  l0::Kernel k = mod.kernel("muse_vis_gather");
+  l0::Kernel k = mod.kernel("media_tower_gather");
   k.group_size(256);
   int pass = 0;
   const std::vector<uint32_t>* const orders[] = {&win, &rev};
@@ -359,7 +360,7 @@ void pixel_shuffle(Dev& dev, l0::Module& mod, Tally& t, uint32_t grid_h, uint32_
       for (uint32_t e = 0; e < 4; ++e)
         want[(size_t(tok) * kVisH + d) * 4 + e] = src[size_t(perm[size_t(tok) * 4 + e]) * kVisH + d];
   void* d_dst = dev.filled(want.size() * 2, kFill);
-  l0::Kernel k = mod.kernel("muse_vis_pixel_shuffle");
+  l0::Kernel k = mod.kernel("media_tower_pixel_shuffle");
   k.group_size(256);
   k.arg_ptr(0, dev.up(src));
   k.arg_ptr(1, d_dst);
@@ -395,7 +396,7 @@ void qkv_rope(Dev& dev, l0::Module& mod, Tally& t, uint32_t grid_h, uint32_t gri
   void* d_c = dev.alloc(size_t(std::min(chunk, n)) * qkv_n * 4);
   void* d_inv = dev.up(inv);
   void* d_pos = dev.up(pos_wh);
-  l0::Kernel k = mod.kernel("muse_vis_qkv_rope");
+  l0::Kernel k = mod.kernel("media_tower_qkv_rope");
   k.group_size(192);
   int pass = 0;
   const std::vector<uint16_t>* const biases[] = {&bias, &bias_zero};
@@ -502,7 +503,7 @@ void rms_norm(Dev& dev, l0::Module& mod, Tally& t) {
     }
     CHECK(exact);   // every row's sum of squares is free of the order
     void* d_out = dev.filled(want.size() * 2, kFill);
-    l0::Kernel k = mod.kernel("muse_vis_rms_norm");
+    l0::Kernel k = mod.kernel("media_tower_rms_norm");
     k.group_size(256);
     k.arg_ptr(0, dev.up(c));
     k.arg(1, n);
@@ -518,7 +519,7 @@ void rms_norm(Dev& dev, l0::Module& mod, Tally& t) {
 // nn.LayerNorm(1536, eps 1e-5) on rows k * 2^e whose k sum to 1536 * c, so the mean c * 2^e, every x - mean and the
 // sum of their squares are exact: the row's result does not depend on how the two sums are taken.
 void layer_norm(Dev& dev, Tally& t) {
-  l0::Module mod(dev.ctx, kernels::path("vis_ln_1536"));
+  l0::Module mod(dev.ctx, kernels::path("media_layer_norm_1536"));
   std::mt19937 rng(43);
   const uint32_t n = kVisH;
   const int kmax = 90;
@@ -564,14 +565,14 @@ void layer_norm(Dev& dev, Tally& t) {
           f32_to_bf16(add(mul(mul(dv[i], rstd), bf16_to_f32(w[i])), bf16_to_f32(b[i])));
   }
   void* d_y = dev.filled(want.size() * 2, kFill);
-  l0::Kernel k = mod.kernel("vis_ln");
+  l0::Kernel k = mod.kernel("media_layer_norm");
   k.group_size(128);
   k.arg_ptr(0, dev.up(x));
   k.arg_ptr(1, dev.up(w));
   k.arg_ptr(2, dev.up(b));
   k.arg_ptr(3, d_y);
   dev.run(k, R);
-  same(t, dev.down<uint16_t>(d_y, want.size()), want, "vis_ln_1536");
+  same(t, dev.down<uint16_t>(d_y, want.size()), want, "media_layer_norm_1536");
   dev.release();
 }
 
@@ -583,7 +584,7 @@ void epilogues(Dev& dev, Tally& t) {
   const uint32_t R = 9;
   {
     const uint32_t n = kVisH;
-    l0::Module mod(dev.ctx, kernels::path("vis_epi_resid"));
+    l0::Module mod(dev.ctx, kernels::path("media_epilogue_resid"));
     const std::vector<float> c = normal_f32(rng, size_t(R) * n, 2.0f);
     const std::vector<uint16_t> bias = normal_bf16(rng, n, 0.5f), y = normal_bf16(rng, size_t(R) * n, 3.0f);
     std::vector<uint16_t> want(size_t(R + 1) * n, kFill16);
@@ -594,7 +595,7 @@ void epilogues(Dev& dev, Tally& t) {
     std::vector<uint16_t> y0(want.size(), kFill16);
     std::copy(y.begin(), y.end(), y0.begin());
     void* d_y = dev.up(y0);
-    l0::Kernel k = mod.kernel("vis_epi");
+    l0::Kernel k = mod.kernel("media_epilogue");
     k.group_size(256);
     k.arg_ptr(0, dev.up(c));
     k.arg(1, n);
@@ -603,11 +604,11 @@ void epilogues(Dev& dev, Tally& t) {
     k.arg(4, n);
     k.arg(5, n);
     dev.run(k, R);
-    same(t, dev.down<uint16_t>(d_y, want.size()), want, "vis_epi_resid");
+    same(t, dev.down<uint16_t>(d_y, want.size()), want, "media_epilogue_resid");
     dev.release();
   }
   for (const uint32_t n : {8960u, 4096u}) {   // fc1's width and the adapter's
-    l0::Module mod(dev.ctx, kernels::path("vis_epi_gelu_erf"));
+    l0::Module mod(dev.ctx, kernels::path("media_epilogue_gelu_erf"));
     std::vector<float> c = normal_f32(rng, size_t(R) * n, 1.5f);
     for (uint32_t i = 0; i < n; ++i) {
       c[i] = 0.0f;                                      // row 0: the bias alone
@@ -616,7 +617,7 @@ void epilogues(Dev& dev, Tally& t) {
     std::vector<uint16_t> bias = normal_bf16(rng, n, 0.5f);
     if (n == 4096) std::fill(bias.begin(), bias.end(), uint16_t(0));   // the adapter's Linears have no bias
     void* d_y = dev.filled(size_t(R + 1) * n * 2, kFill);
-    l0::Kernel k = mod.kernel("vis_epi");
+    l0::Kernel k = mod.kernel("media_epilogue");
     k.group_size(256);
     k.arg_ptr(0, dev.up(c));
     k.arg(1, n);
@@ -626,7 +627,7 @@ void epilogues(Dev& dev, Tally& t) {
     k.arg(5, n);
     dev.run(k, R);
     const std::vector<uint16_t> got = dev.down<uint16_t>(d_y, size_t(R + 1) * n);
-    const std::string tag = "vis_epi_gelu_erf width " + std::to_string(n);
+    const std::string tag = "media_epilogue_gelu_erf width " + std::to_string(n);
     Interval iv;
     for (uint32_t r = 0; r < R; ++r)
       for (uint32_t i = 0; i < n; ++i) {
@@ -669,7 +670,7 @@ void put_code(std::vector<uint16_t>& qkv, size_t at, const Code& c, float mag) {
 }
 
 void flash_attn(Dev& dev, Tally& t, uint32_t grid_h, uint32_t grid_w) {
-  l0::Module mod(dev.ctx, kernels::path("vis_flash_attn_hd96"));
+  l0::Module mod(dev.ctx, kernels::path("media_flash_attn_hd96"));
   const uint32_t n = grid_h * grid_w, rows_total = (n + 255) / 256 * 256;
   const size_t plane = size_t(rows_total) * kVisHd;
   const float scale_log2 = float(1.0 / std::sqrt(double(kVisHd)) * 1.4426950408889634);
@@ -677,7 +678,7 @@ void flash_attn(Dev& dev, Tally& t, uint32_t grid_h, uint32_t grid_w) {
   std::vector<uint32_t> cu;
   window_index(grid_h, grid_w, kSide, &cu);
   const std::vector<uint32_t> whole = {0, n};
-  l0::Kernel k = mod.kernel("vis_flash_attn");
+  l0::Kernel k = mod.kernel("media_flash_attn");
   k.group_size(64);
   auto launch = [&](void* d_qkv, void* d_out, uint32_t seg0, uint32_t len) {
     k.arg_ptr(0, d_qkv);
@@ -760,7 +761,7 @@ void flash_attn(Dev& dev, Tally& t, uint32_t grid_h, uint32_t grid_w) {
 // ---------------------------------------------------------------------------------------------------------------
 // argmax over the text vocabulary
 
-// The first index of the largest value, a NaN never taken (argmax.cl's comparator; torch.argmax on rows without NaN).
+// The first index of the largest value, a NaN never taken (head/argmax.cl's comparator; torch.argmax on rows without NaN).
 uint32_t argmax_ref(const float* row, uint32_t n) {
   float bv = -std::numeric_limits<float>::infinity();
   uint32_t bi = 0x7FFFFFFFu;
@@ -800,10 +801,10 @@ void argmax(Dev& dev, Tally& t) {
   // rows 14 and 15 stay random
   void* d_logits = dev.alloc(size_t(kMax) * V * 4);
   void* d_part = dev.alloc(size_t(kMax) * groups * 2 * 4);
-  l0::Module m1(dev.ctx, kernels::path("muse_argmax_stage1_M1"));
-  l0::Module m2(dev.ctx, kernels::path("muse_argmax_stage2"));
-  l0::Module m2w(dev.ctx, kernels::path("muse_argmax_stage2_W16"));
-  l0::Kernel k1 = m1.kernel("argmax_stage1");
+  l0::Module m1(dev.ctx, kernels::path("head_argmax_stage1_V202048_M1"));
+  l0::Module m2(dev.ctx, kernels::path("head_argmax_stage2_V202048"));
+  l0::Module m2w(dev.ctx, kernels::path("head_argmax_stage2_V202048_W16"));
+  l0::Kernel k1 = m1.kernel("head_argmax_stage1");
   k1.group_size(256);
   for (const uint32_t M : {1u, 2u, 3u, 4u, 5u, 8u, 9u, 13u, 16u}) {
     // the list's first row is row 16 - M, so every row sits at several places
@@ -818,7 +819,7 @@ void argmax(Dev& dev, Tally& t) {
     k1.arg_ptr(0, d_logits);
     k1.arg_ptr(1, d_part);
     dev.run(k1, groups, M);
-    l0::Kernel k2 = (wide ? m2w : m2).kernel("argmax_stage2");
+    l0::Kernel k2 = (wide ? m2w : m2).kernel("head_argmax_stage2");
     k2.group_size(256);
     k2.arg_ptr(0, d_ctrl);
     k2.arg_ptr(1, d_part);
@@ -838,7 +839,7 @@ void argmax(Dev& dev, Tally& t) {
     k1.arg_ptr(0, d_logits);
     k1.arg_ptr(1, d_part);
     dev.run(k1, groups, 1);
-    l0::Kernel k2 = m2.kernel("argmax_stage2");
+    l0::Kernel k2 = m2.kernel("head_argmax_stage2");
     k2.group_size(256);
     k2.arg_ptr(0, d_ctrl);
     k2.arg_ptr(1, d_part);
@@ -857,7 +858,7 @@ void argmax(Dev& dev, Tally& t) {
 // below 2^24 and the fp32 result is the exact sum in any order; its bf16 rounding is the output. 9 row blocks of 256:
 // one more than a raster group of 8.
 void pf_gemm(Dev& dev, Tally& t) {
-  l0::Module mod(dev.ctx, kernels::path("pf_gemm_T0_B16_RG8"));
+  l0::Module mod(dev.ctx, kernels::path("linear_prompt_bf16_T0_B16_RG8"));
   std::mt19937 rng(59);
   const uint32_t M = 2304, K = 224, N = 768;
   std::uniform_int_distribution<int> d(-15, 15);
@@ -884,7 +885,7 @@ void pf_gemm(Dev& dev, Tally& t) {
       want[size_t(m) * N + n] = f32_to_bf16(std::ldexp(float(s), int(m % 9) - 4 - 3));
     }
   void* d_c = dev.filled(want.size() * 2, kFill);
-  l0::Kernel k = mod.kernel("pf_gemm");
+  l0::Kernel k = mod.kernel("linear_prompt_bf16");
   k.group_size(512);
   k.arg_ptr(0, dev.up(ab));
   k.arg_ptr(1, dev.up(bb));
@@ -899,7 +900,7 @@ void pf_gemm(Dev& dev, Tally& t) {
   k.arg(10, uint64_t(0));
   k.arg(11, uint64_t(0));
   dev.run(k, M / 256, N / 256);
-  same(t, dev.down<uint16_t>(d_c, want.size()), want, "pf_gemm_T0_B16_RG8");
+  same(t, dev.down<uint16_t>(d_c, want.size()), want, "linear_prompt_bf16_T0_B16_RG8");
   dev.release();
 }
 
@@ -909,7 +910,7 @@ int main() {
   Dev dev;
   Tally t;
   {
-    l0::Module mod(dev.ctx, kernels::path("vis_muse"));
+    l0::Module mod(dev.ctx, kernels::path("media_tower_int4_int8"));
     // a small matrix beside untouched columns, then the tower's shapes at the columns it writes: q | k | v into one
     // 4608-wide slab, proj, fc1 and fc2
     dequant_q4(dev, mod, t, 64, 96, 32, 160, 1);

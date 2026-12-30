@@ -61,7 +61,7 @@
 
 // --- one stanza per data type ----------------------------------------------
 // A_LOAD/B_LOAD/C_LOAD take a `__global const uint*` and produce the operand.
-#if DT == 1   // bf16_bf16_k16 -- the baseline, the builtin src/kernels/prefill/pf_gemm.cl uses
+#if DT == 1   // bf16_bf16_k16 -- the baseline, the builtin src/kernels/linear/prompt_bf16.cl uses
 #define TYPE_NAME "bf16_bf16_k16"
 #define KDEPTH 16
 #define A_T short8

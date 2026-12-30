@@ -1,4 +1,4 @@
-// probe_qsa_select - Qwen3.8-Flash-Next's prompt-pass QSA select (q4_qsa.cl q4_qsa_select at M rows a chunk): the
+// probe_qsa_select - Qwen3.8-Flash-Next's prompt-pass QSA select (sparse_attention/select.cl sparse_attention_select at M rows a chunk): the
 // production binary against builds with other defines (tools/probe/CMakeLists.txt PSEL_ARMS), on synthetic score rows
 // at a chunk's depths. A score is the indexer's form, ((relu(a0) + relu(a1)) + relu(a2) + relu(a3)) / sqrt(128) with
 // a_h normal; `--zeros F` makes a fraction F of the keys score +0 (every head negative). Gate before any time: every
@@ -19,18 +19,18 @@
 #include <string>
 #include <vector>
 
-#include "kernels/qwen4exp_kernels.h"
+#include "kernels/sparse_attention/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 constexpr uint32_t kListRow = 2064;
 // tools/probe/CMakeLists.txt PSEL_ARMS, in its order
 const char* const kArms[] = {"w1024", "w512"};
@@ -57,8 +57,8 @@ void download(l0::Context& ctx, void* dst, const void* src, size_t bytes) {
 
 int run(uint32_t M, uint32_t pos, uint32_t max_len, double zeros, int rounds) {
   l0::Context ctx(0);
-  runtime::prefill::Context cx(ctx);
-  runtime::prefill::KernelCache kc(ctx);
+  mqb::prefill::Context cx(ctx);
+  mqb::prefill::KernelCache kc(ctx);
   const uint32_t stride = max_len / 4;
   if ((pos + M) / 4 > stride) throw std::runtime_error("pos + M past max_len");
   std::printf("# probe_qsa_select: M %u rows at positions %u..%u (blocks %u..%u), stride %u, zeros %.2f, device %s\n", M,
@@ -89,10 +89,10 @@ int run(uint32_t M, uint32_t pos, uint32_t max_len, double zeros, int rounds) {
     std::string tag;
     l0::Kernel* k;
   };
-  std::vector<Built> arms = {{"prod", &kc(kernels::qwen4exp::pf_qsa_variant(M), "q4_qsa_select")}};
+  std::vector<Built> arms = {{"prod", &kc(kernels::sparse_attention::pf_qsa_variant(M), "sparse_attention_select")}};
   for (const char* t : kArms) {
     try {
-      arms.push_back({t, &kc(std::string("psel_") + t + "_M" + std::to_string(M), "q4_qsa_select")});
+      arms.push_back({t, &kc(std::string("psel_") + t + "_M" + std::to_string(M), "sparse_attention_select")});
     } catch (const std::exception& e) {
       std::printf("# %s: not built (%s), skipped\n", t, e.what());
     }

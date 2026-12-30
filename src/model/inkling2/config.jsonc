@@ -1,0 +1,199 @@
+// Inkling 2 Mini: what the engine is measured to run best with (model/settings.h reads this file at compile time).
+// A value by split stands under the number of cards that share one copy of the model: "1", "2", "4" or "8".
+{
+  "name": "Inkling 2 Mini",
+  "chat_format": "inkling2",
+
+  // The numbers of cards a copy of the model is split over: "1", it runs on one card; "2", on two (tp).
+  // `pairs_from`: four cards become two pairs from so many requests on (replica-tp).
+  // Two pairs from 3 requests on: a pair's page pool takes two requests or more.
+  "splits": { "1": {}, "2": { "pairs_from": 3 } },
+
+  // The requests at once a card.
+  "requests_a_card": 8,
+
+  // The image tower: a vision transformer over patches of 20 pixels behind a class token, and a projector.
+  "media": {
+    "image": { "patch": 20, "merge": 2, "layers": 23, "width": 1024, "heads": 16, "mlp": 4096, "positions": 32,
+               "projector": 4096, "norm": 0.00001, "theta": 10000 }
+  },
+
+  // The drafter with a checkpoint of its own: what that must say, field by field. Its taps count the 48 visits of the
+  // model's layers, and its mask is any id the tokenizer defines.
+  "drafters": [
+    { "kind": "dflash2", "hidden": 2304, "heads": [32, 8, 128], "inter": 6912, "taps": [5, 23, 41, 48], "block": 8,
+      "window": 2048, "window_at_most": true, "vocab": 201024, "live": 200058, "of_layers": 48, "softcap": 30,
+      // the checkpoints to download, the preferred first
+      "repos": ["urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound",
+                "incoai/Inkling-2-Mini-DFlash2"] }
+  ],
+
+  "experts": null,
+  "ngram": null,
+
+  "memory": {
+    // The weights' card memory with the driver's compression (true) or without.
+    // One card, with its drafter: 0.6 % slower without it at 4k, 0.4 % faster at 32k. Two cards: no pair timed.
+    "compression": {
+      "1": { "on": true,
+             "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-27" } },
+      "2": { "on": true, "source": { "basis": "estimate" } }
+    }
+  },
+
+  "prompt": {
+    // What the int8 prompt pass (--prefill-backend l0-int8) reads faster than the bf16 pass, and what it wrote wrong:
+    // the line a start with it prints (docs/benchmarks.md).
+    "int8": { "faster": "3 to 34 %",
+              "copies": "of 6,170 ids copied from a file into tool calls it got none wrong",
+              "cache": { "form": "int8", "reason": "its attention multiplies the int8 keys and values" } },
+
+    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "int8_bf16_rows": null,
+
+    // The glue of a chunk (depth mixes, norms, controllers, routes), each card over its run of the rows.
+    "row_split": {
+      // step: the controller kernel's 8-row groups. back: a row's convolutions read the three rows before it.
+      // last: the histories the next call starts from are a prompt's last three rows.
+      // min_rows: split chunks read 2.5 % faster at 4k, 4.6 % at 16k, 3.6 % at 64k; no pair timed at the threshold.
+      "2": { "l0": { "min_rows": 64, "source": { "basis": "estimate" } },
+             "l0_int8": { "min_rows": 64, "source": { "basis": "estimate" } },
+             "step": 8, "back": 3, "last": 3 }
+    },
+    // The exchange between the cards: two chunks in flight; the partial sums cross as int8 rows on the int8 pass.
+    // A compute list waits for a crossing on a word.
+    "exchange": {
+      "2": { "lanes": 2, "waits": "word", "sums_l0": "bf16", "sums_l0_int8": "int8",
+             "source": { "basis": "estimate" } }
+    },
+    // How a prompt is cut (mqb/prefill/cut.h): one walk of all its chunks, each beginning beside the end of the one
+    // before; the state is kept every 4,096 rows. margin: a next turn repeats a prompt up to its last message, the 2 ids
+    // of the open answer before its end. width: the prompt scratch of a start that is asked for no other.
+    "cut": {
+      "1": { "width": [{ "rows": 4096 }], "joined": true, "runs": 8, "block": 2048, "grid": 64, "stride": 4096,
+             "l0": { "multiple": 64, "margin": 8 },
+             "l0_int8": { "multiple": 64, "margin": 8 },
+             "source": { "basis": "estimate" } },
+      // rows: 2,048 up to 8k ids, so that several chunks are in flight; above, the scratch's own width reads faster.
+      // slack: up to 256 rows past a prompt's last whole chunk run inside it.
+      "2": { "width": [{ "rows": 4096 }],
+             "rows": [{ "from": 0, "rows": 2048 }, { "from": 8192, "rows": 16384 }], "slack": 256,
+             "joined": true, "runs": 16, "block": 2048, "grid": 64, "stride": 4096,
+             "l0": { "multiple": 64, "margin": 8 },
+             "l0_int8": { "multiple": 64, "margin": 8 },
+             "source": { "basis": "estimate" } }
+    }
+  },
+
+  "choices": {
+    // The numbers of requests at which the next round's draft is submitted behind a step's verify; null: at none.
+    "draft_behind_verify": {
+      // One card: 0.8 % faster at 2 requests, 1.0 % at 4, 0.8 % slower at 8.
+      "1": { "requests": { "least": 2, "most": 4 },
+             "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-26" } },
+      // Two cards: 3.2 % faster at 2 requests, 3.0 % at 8; a step of more than 8 requests drafts nothing.
+      "2": { "requests": { "least": 2, "most": 8 },
+             "source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-26" } }
+    },
+    // The share of its plain speed below which no request falls, averaged over its last rounds. The plain speed is what it
+    // would write without drafts beside the same requests. 1: nobody pays for the drafts of the others; lower: more text in
+    // total, and a request whose drafts are seldom kept writes that much slower; 0: nothing is held.
+    "plain_share": {
+      // One card: no pair timed, the value of two.
+      "1": { "share": 0.65, "source": { "basis": "estimate" } },
+      // Two cards: no pair timed on this model, the value Qwen4-35B-A3B and Muse Glimmer 1.5 are timed with.
+      "2": { "share": 0.65, "source": { "basis": "estimate" } }
+    },
+    // Whether a request's drafts may branch, several ids after one: the round then checks a tree of them.
+    // Every further row reads more experts: at most 2 % faster in a replay of recorded rounds, slower at 1 request.
+    "draft_trees": false
+  },
+
+  // Measured: a list's launches timed one by one at 4k, 32k and 128k on a B70 (driver 26.44.40734.11, 2026-12-28).
+  // The steps of 16 rows for several requests, the dflash2 passes and the calls of 4,096 rows are timed at 4k alone;
+  // the other calls are read off those by their rows. A step of more rows grows by context as one request's do, row for
+  // row.
+  "prices": {
+    "1": {
+      "depths": [4096, 32768, 131072],
+      "steps": [
+        { "rows": 1, "ms": [10.74, 12.54, 17.75], "kv8": [10.83, 12.27, 16.74], "basis": "measured" },
+        { "rows": 2, "ms": [12.6, 14.34, 19.82], "kv8": [12.62, 14.02, 18.6], "basis": "measured" },
+        { "rows": 3, "ms": [14.54, 16.37, 22.31], "kv8": [14.52, 16.26, 21.97], "basis": "measured" },
+        { "rows": 4, "ms": [16.12, 18.11, 23.72], "kv8": [16.11, 17.57, 22], "basis": "measured" },
+        { "rows": 5, "ms": [17.32, 19.41, 25.03], "kv8": [17.59, 18.85, 23.47], "basis": "measured" },
+        { "rows": 6, "ms": [18.72, 20.69, 26.22], "kv8": [18.87, 20.15, 24.66], "basis": "measured" },
+        { "rows": 7, "ms": [19.65, 21.83, 27.47], "kv8": [19.76, 21.28, 25.82], "basis": "measured" },
+        { "rows": 8, "ms": [20.67, 22.89, 28.38], "kv8": [20.8, 22.06, 26.53], "basis": "measured" },
+        { "rows": 16, "ms": [36, 40.44, 51.42] },
+        { "rows": 32, "ms": [72, 80.88, 102.84] },
+        { "rows": 16, "requests": 2, "ms": [39, 43.44, 54.42] },
+        { "rows": 16, "requests": 4, "ms": [44.2, 48.64, 59.62] },
+        { "rows": 16, "requests": 8, "ms": [47.2, 51.64, 62.62] }
+      ],
+      "passes": [
+        { "kind": "dflash2", "rows": 8, "ms": [1.9] }, { "kind": "dflash2", "rows": 16, "ms": [1.9] },
+        { "kind": "dflash2", "rows": 32, "ms": [2.3] }, { "kind": "dflash2", "rows": 64, "ms": [4.7] },
+        { "kind": "dspark", "rows": 8, "ms": [3.39, 3.83, 5.06], "basis": "measured" }
+      ],
+      "calls_l0": [
+        { "rows": 32, "ms": 79.3 }, { "rows": 64, "ms": 103 }, { "rows": 128, "ms": 203 }, { "rows": 256, "ms": 226 },
+        { "rows": 384, "ms": 247 }, { "rows": 512, "ms": 265 }, { "rows": 768, "ms": 300 },
+        { "rows": 1024, "ms": 337 }, { "rows": 1536, "ms": 443 }, { "rows": 2048, "ms": 512 },
+        { "rows": 3072, "ms": 690 }, { "rows": 4096, "ms": 842 }, { "rows": 6144, "ms": 1274 },
+        { "rows": 8192, "ms": 1616 }, { "rows": 16384, "ms": 3260 }
+      ],
+      "calls_l0_int8": [
+        { "rows": 32, "ms": 77.4 }, { "rows": 64, "ms": 96.3 }, { "rows": 128, "ms": 196 },
+        { "rows": 256, "ms": 221 }, { "rows": 384, "ms": 244 }, { "rows": 512, "ms": 250 },
+        { "rows": 768, "ms": 290 }, { "rows": 1024, "ms": 325 }, { "rows": 1536, "ms": 389 },
+        { "rows": 2048, "ms": 462 }, { "rows": 3072, "ms": 624 }, { "rows": 4096, "ms": 778 },
+        { "rows": 6144, "ms": 1186 }, { "rows": 8192, "ms": 1512 }, { "rows": 16384, "ms": 3089 }
+      ],
+      "calls_source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" },
+      "source": { "basis": "estimate" }
+    },
+    "2": {
+      "depths": [4096, 32768, 131072],
+      "steps": [
+        { "rows": 1, "ms": [8.23, 9.28, 12.17], "kv8": [8.3, 9.46, 13.11], "basis": "measured" },
+        { "rows": 2, "ms": [9.36, 10.59, 13.66], "kv8": [9.4, 10.52, 13.76], "basis": "measured" },
+        { "rows": 3, "ms": [10.61, 11.75, 14.48], "kv8": [10.63, 11.59, 14.45], "basis": "measured" },
+        { "rows": 4, "ms": [11.47, 12.88, 15.31], "kv8": [11.48, 12.72, 15.29], "basis": "measured" },
+        { "rows": 5, "ms": [12.26, 13.67, 16.2], "kv8": [12.3, 13.62, 16.15], "basis": "measured" },
+        { "rows": 6, "ms": [13.4, 14.44, 17.03], "kv8": [13.36, 14.5, 17.02], "basis": "measured" },
+        { "rows": 7, "ms": [13.96, 15.17, 17.82], "kv8": [13.99, 15.17, 17.73], "basis": "measured" },
+        { "rows": 8, "ms": [15, 15.96, 18.65], "kv8": [14.96, 16.03, 18.7], "basis": "measured" },
+        { "rows": 16, "ms": [23, 24.92, 30.3] },
+        { "rows": 32, "ms": [45, 48.84, 59.6] },
+        { "rows": 16, "requests": 2, "ms": [24.9, 26.82, 32.2] },
+        { "rows": 16, "requests": 4, "ms": [27.7, 29.62, 35] },
+        { "rows": 16, "requests": 8, "ms": [29.3, 31.22, 36.6] }
+      ],
+      "passes": [
+        { "kind": "dflash2", "rows": 8, "ms": [2.3] }, { "kind": "dflash2", "rows": 16, "ms": [2.3] },
+        { "kind": "dflash2", "rows": 32, "ms": [2.8] }, { "kind": "dflash2", "rows": 64, "ms": [5.3] },
+        { "kind": "dspark", "rows": 8, "ms": [2.46, 2.75, 3.38], "basis": "measured" }
+      ],
+      "calls_l0": [
+        { "rows": 32, "ms": 62.2 }, { "rows": 64, "ms": 65.8 }, { "rows": 128, "ms": 130 },
+        { "rows": 256, "ms": 146 }, { "rows": 384, "ms": 167 }, { "rows": 512, "ms": 175 },
+        { "rows": 768, "ms": 207 }, { "rows": 1024, "ms": 236 }, { "rows": 1536, "ms": 322 },
+        { "rows": 2048, "ms": 378 }, { "rows": 3072, "ms": 497 }, { "rows": 4096, "ms": 630 },
+        { "rows": 6144, "ms": 938 }, { "rows": 8192, "ms": 1088 }, { "rows": 16384, "ms": 2142 }
+      ],
+      "calls_l0_int8": [
+        { "rows": 32, "ms": 50.8 }, { "rows": 64, "ms": 56.0 }, { "rows": 128, "ms": 112 },
+        { "rows": 256, "ms": 124 }, { "rows": 384, "ms": 135 }, { "rows": 512, "ms": 148 },
+        { "rows": 768, "ms": 166 }, { "rows": 1024, "ms": 192 }, { "rows": 1536, "ms": 235 },
+        { "rows": 2048, "ms": 271 }, { "rows": 3072, "ms": 387 }, { "rows": 4096, "ms": 466 },
+        { "rows": 6144, "ms": 705 }, { "rows": 8192, "ms": 809 }, { "rows": 16384, "ms": 1637 }
+      ],
+      "calls_source": { "basis": "measured", "driver": "26.44.40734.11", "card": "B70", "date": "2026-12-29" },
+      "source": { "basis": "estimate" }
+    }
+  },
+
+  // The presence penalty of a sampled request that names none, against loops, with thinking off and on; `card`: the
+  // values are the model card's; false: the model card names none.
+  "sampling": { "presence": { "thinking_off": 0.5, "thinking_on": 0.5, "card": false } }
+}

@@ -2,14 +2,9 @@
 // b70-serve's reconfigure in place (POST /v1/control/reconfigure, server::Options::reconfigure): the settings that
 // change only how the loaded model runs, switched between requests without a reload; every other flag is refused as
 // needing a restart. A key is a flag of `Flags` (cli/flags.h) without "--", its value a string or a non-negative integer:
-//   spec           the proposer the server started with (mtp, dflash; auto when it started
-//                  with auto) or off - the MTP head / the DFlash drafter stays loaded while off
-//   spec-max       that proposer's K, 1 up to the K it started with (kept while off)
-//   host-experts   auto|gpu|cpu (Qwen3.8-Flash-Next, where the CPU route was built: started with auto or cpu)
-// (prefix-cache-gb, prefix-cache-disk-gb, prefill-chunk and spec-fixed-k are the server's own options: server::Server
-// switches them.)
-// The server's speculative options for "on" are the ones it started with (their K set to the current one); "off" is
-// server::Options' defaults - what b70-serve sets for --spec off.
+//   spec           what the server started with (mtp, dflash; auto when it started with auto) or off
+//   spec-max       its drafts a request a round, 1 up to what it started with (kept while off)
+// (prefix-cache-gb and prefix-cache-disk-gb are the server's own options: server::Server switches them.)
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -25,54 +20,34 @@ namespace cli {
 
 // What a b70-serve switches in place, as it started.
 struct InPlace {
-  std::string spec = "off";   // the proposer started (resolved: mtp, dflash), "off" none
+  std::string spec = "off";   // how it drafts (resolved: mtp, dflash, copies), "off" not
   bool spec_auto = false;     // it came from --spec auto
-  uint32_t spec_max = 0;      // its K at startup
-  // The adapter: the started proposer at K, or none (on == false).
-  std::function<void(uint32_t k, bool on)> set_proposer;
-  // --host-experts as started; set_host_experts empty: not switchable, host_experts_why says why.
-  std::string host_experts = "auto";
-  std::string host_experts_why;
-  std::function<void(const std::string&)> set_host_experts;
+  uint32_t spec_max = 0;      // its drafts at the start; 0: no drafter
+  // The copies draft with up to `k` ids, or not at all (on == false), and `opts` says so.
+  std::function<void(uint32_t k, bool on, server::Options& opts)> set{};
 };
 
 // Why a flag that is not switched in place needs a restart.
 inline std::string restart_reason(const std::string& key) {
   if (key == "kv-cache" || key == "max-len" || key == "max-num-seqs")
     return "needs a restart: it changes the memory plan";
-  if (key == "parallel" || key == "pipeline-split") return "needs a restart: it decides how the model sits on the cards";
+  if (key == "parallel") return "needs a restart: it decides how the model sits on the cards";
   if (key == "prefill-backend")
     return "needs a restart: the prompt pass's buffers (and with l0-int8 the KV cache's form) are planned at startup";
-  if (key == "draft-model" || key == "layers")
-    return "needs a restart: it changes what is loaded";
+  if (key == "prefill-chunk") return "needs a restart: the prompt pass's buffers are planned at startup";
+  if (key == "draft-model" || key == "host-experts") return "needs a restart: it changes what is loaded";
   return "needs a restart: it is read at startup only";
 }
 
-// The speculative fields of server::Options (the ones server::Reconfigure may change).
-inline void copy_spec(server::Options& to, const server::Options& from) {
-  to.spec_lookup = from.spec_lookup;
-  to.lookup_min_match = from.lookup_min_match;
-  to.lookup_history = from.lookup_history;
-  to.lookup_adaptive = from.lookup_adaptive;
-  to.spec_dflash_lookup = from.spec_dflash_lookup;
-  to.spec_dflash_first_match = from.spec_dflash_first_match;
-  to.spec_dflash_deal = from.spec_dflash_deal;
-  to.spec_mtp_lookup = from.spec_mtp_lookup;
-  to.mtp_auto = from.mtp_auto;
-  to.mtp_adaptive = from.mtp_adaptive;
-}
-
-// The server's reconfigure callback over `in` and the options the server `started` with.
+// The server's reconfigure callback over `in`.
 template <class Flags>
-server::Reconfigure reconfigure(InPlace in, const server::Options& started) {
+server::Reconfigure reconfigure(InPlace in) {
   struct State {
     InPlace in;
-    server::Options started;   // its speculative fields only: the whole options would hold the vision tower too
     bool on;
     uint32_t k;
   };
-  auto st = std::make_shared<State>(State{std::move(in), {}, false, 0});
-  copy_spec(st->started, started);
+  auto st = std::make_shared<State>(State{std::move(in), false, 0});
   st->on = st->in.spec != "off";
   st->k = st->in.spec_max;
   return [st](const nlohmann::json& settings, server::Options& opts) {
@@ -100,7 +75,7 @@ server::Reconfigure reconfigure(InPlace in, const server::Options& started) {
         const bool on = is_auto ? in.spec != "off" : value != "off";
         if (on && !is_auto && value != in.spec) {
           r.refused.push_back({key, "--spec " + value + " needs a restart: this server " +
-                                        (in.spec == "off" ? std::string("loaded no proposer; it stays off")
+                                        (in.spec == "off" ? std::string("drafts with nothing; it stays off")
                                                           : "switches between " + in.spec + " and off")});
           continue;
         }
@@ -115,8 +90,8 @@ server::Reconfigure reconfigure(InPlace in, const server::Options& started) {
           r.refused.push_back({key, e.what()});
           continue;
         }
-        if (in.spec == "off") {
-          r.refused.push_back({key, "this server started with no proposer (--spec off)"});
+        if (in.spec_max == 0) {
+          r.refused.push_back({key, "this server started without a drafter"});
           continue;
         }
         if (k == 0 || k > in.spec_max) {
@@ -127,32 +102,11 @@ server::Reconfigure reconfigure(InPlace in, const server::Options& started) {
         if (k != st->k) r.applied.push_back({key, std::to_string(st->k), std::to_string(k)});
         st->k = k;
         spec_changed = true;
-      } else if (key == "host-experts") {
-        if (value != "auto" && value != "gpu" && value != "cpu") {
-          r.refused.push_back({key, "--host-experts " + value + ": use auto, gpu or cpu"});
-          continue;
-        }
-        if (!in.set_host_experts) {
-          r.refused.push_back({key, in.host_experts_why});
-          continue;
-        }
-        if (value != in.host_experts) {
-          in.set_host_experts(value);
-          r.applied.push_back({key, in.host_experts, value});
-          in.host_experts = value;
-        }
       } else {
         r.refused.push_back({key, restart_reason(key)});
       }
     }
-    if (spec_changed) {
-      copy_spec(opts, st->on ? st->started : server::Options{});
-      if (st->on) {
-        if (opts.mtp_auto) opts.mtp_adaptive.max_k = st->k;
-        if (opts.spec_lookup) opts.lookup_adaptive.max_k = st->k;
-      }
-      st->in.set_proposer(st->k, st->on);
-    }
+    if (spec_changed) st->in.set(st->k, st->on, opts);
     return r;
   };
 }

@@ -1,6 +1,4 @@
-"""Write a SYNTHETIC capture file in probe_w4a8's format, for timing a shape no
-capture path reaches (probe_w4a8 --capture only knows gate||up, --capture-down
-only down).
+"""Write a synthetic input file for probe_w8a8: one prompt chunk's activations and one layer's int4 weights.
 
     python mk_capture.py <K> <N> <out.bin> [--seed 0]
 

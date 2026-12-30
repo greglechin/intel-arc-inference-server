@@ -214,6 +214,19 @@ inline double cos_dist_ratio(double a, double b) {
   return db > 0 ? da / db : (da > 0 ? INFINITY : 1.0);
 }
 
+// ---- the bar of a whole model's run ---------------------------------------------------------------------------------
+// What a model's rows are held to against fp32, the same for every model: an id that is not fp32's top lies at most
+// `most_ulp` bf16 ulp below it (plain bf16 runs miss by up to 31 at near-tie rows), and the median row's cosine distance
+// is at most kCosSlack times that of the reference's own further runs (none: it is printed). The mean, the worst row and
+// the number of other ids are printed: one near tie moves each of them alone.
+constexpr double kKeepUlp = 20.0;
+struct KeepBar {
+  double most_ulp = kKeepUlp;
+  bool holds(double worst_id_ulp, double median, const double* own_median) const {
+    return worst_id_ulp <= most_ulp && (!own_median || cos_dist_ratio(median, *own_median) <= kCosSlack);
+  }
+};
+
 struct NearMiss {
   uint32_t engine = 0, twin = 0;                    // rows the judge rejects of the path's id / the twin's argmax
   std::vector<std::pair<uint32_t, double>> extra;   // the path's extra misses: (row, ulp below the f32 top)

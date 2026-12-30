@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tools/probe/mk_offload_kernel.py: the expert kernels read through a pointer table.
 
-Writes tools/probe/probe_offload_moe.cl from src/kernels/qwen4exp/q4_moe.cl with EXACTLY the two expert-address
+Writes tools/probe/probe_offload_moe.cl from src/kernels/experts/step_table.cl with EXACTLY the two expert-address
 lines replaced by an indirection table:
 
     #define Q4_EXPERT_GU(base, id) ((base) + (size_t)(id) * UP_BLK_U32)
@@ -12,7 +12,7 @@ lines replaced by an indirection table:
 
 `base` is then the layer's u64 table: gate||up pointers [0, 512), down pointers [512, 1024) - the gate_up launch is
 bound at the table, the down launch at table + 512 entries. A pointer is a VRAM slot or a host-USM address; every
-other token of q4_moe.cl (the route, the work-group geometry, the arithmetic) is unchanged, so the probe's zero-copy
+other token of experts/step_table.cl (the route, the work-group geometry, the arithmetic) is unchanged, so the probe's zero-copy
 arm reads host USM exactly as the engine would.
 
     mk_offload_kernel.py           write the generated file
@@ -27,7 +27,7 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SRC = "src/kernels/qwen4exp/q4_moe.cl"
+SRC = "src/kernels/experts/step_table.cl"
 OUT = "tools/probe/probe_offload_moe.cl"
 
 LINES = {

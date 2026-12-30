@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """A verify list's (or the plain step's) device time against its bytes, kernel group by kernel group.
 
-Reads a profiled list's per-launch lines (tools/probe/qwen4_dflash_rounds ... --launches: "launch <M>-row <us> us
-d<dev> <layer> <entry> <variant>") of one card or a tp card and prints, per group, the bytes its launches move on one
-card, the floor, the measured ms, the floor as a share of the measured time and what the floor is; a group under 60 %
-is marked. Host gaps are the list's wall less its launches' sum, their floor the launches x --launch-us (a list of as
-many empty kernels replayed).
+Reads b70-decode <model> --profile --depth N (every chat model, one card or two: --device, the card) and prints, per
+group, the bytes the step's launches move on one card, the floor, the measured ms, the floor as a share of the measured
+time and what the floor is; a group under 60 % is marked. Host gaps are the step's wall less its launches' sum, their
+floor the launches x --launch-us (a list of as many empty kernels replayed). With --prompt it reads the same file's prompt
+pass.
 
 What a launch moves: every byte it must read or write once - its weights, tables, K and V and state, the rows it is
 given and the rows it leaves, the partial sums a split linear or attention writes and the next launch reads. A byte a
@@ -24,21 +24,18 @@ rows, 32.8, and of two requests' 8-row lists, 61) plus the shared expert (anothe
 an upper bound); a tp card reads each expert's half. Attention reads its selected positions' int8 K and V, each row its own list (--list positions, 2048); the rows of
 one request share the cache's --depth positions, so together they read at most those.
 
-The launch lines are the qwen4_exp engine's (Qwen4-35B-A3B, Qwen3.8-Flash-Next: qwen4_dflash_rounds --launches, or
-b70-decode with B70_Q4_PROFILE=R); its kernel names place each launch in a group. Qwen3.8-27B's lists (probe_dflash_iter
---verify-profile or probe_tp_rows_step --profile, with --launches) read the same way: its MLP, GDN and attention
-linears by shape and layer, the GDN state step, the full attention against --list positions of bf16 K and V, the
-norms / residual / SiLU launches as their own group. A full head's launch that a gate skips (the candidate pass ran in
-its place) moves nothing. Kernels whose names this file does not know are counted under "other" at their activations'
-bytes. Inkling 2 Mini's per-stage sums (its "decode profile" and "row step profile" lines) are read with --model
-inkling-2-mini.
+A launch's group comes from its kernel's name and the layer it ran in; Inkling 2 Mini's and Muse Glimmer 1.5's also from
+their place in the walk. A full head's launch that a gate skips (the candidate pass ran in its place) moves nothing.
+Kernels whose names this file does not know are counted under "other" at their activations' bytes.
+
+--recorded and --draft read a recorded list instead, "launch <binary> <kernel> <x>x<y>x<z> <us> <us nothing ran before
+it>" a line under one title line: --recorded a list of Muse Glimmer 1.5's (a step's, a prompt chunk's, its drafter's),
+--draft a DFlash drafter's list of the other models.
 
 usage: step_budget.py <profile.out> [--model qwen4-35b-a3b] [--device 0] [--wall ms] [--experts n] [--gbs 600] [--rows M]
                       [--requests N]   (several requests' row list, one per file: each request's own K, V and GDN state)
 
---prompt: the prompt pass instead, from b70-decode --bench --prefill-length 4096,32768 run with B70_PREFILL_PROFILE=2
-(one card: the per-launch trace after each "pp:" line or before it; a qwen4_exp tp pair: the "tp prompt profile" table
-of each card; Inkling 2 Mini, one card or tp: its "prompt profile" lines). Per kernel group it prints the FLOPs of the
+--prompt: the prompt pass instead, from b70-decode --profile (its "a prompt of N ids" tables, a card each). Per kernel group it prints the FLOPs of the
 launches the chunk walk makes (int ops on the int8 paths) against the card's matrix peak for the dtype they run (32
 Xe-cores x 2048 bf16 FLOP a clock x --ghz, twice that for int8), their bytes against --gbs, and the floor: launch kind
 by launch kind the larger of the two, summed over the group (the launches run one after the other). "bound by" names
@@ -57,11 +54,11 @@ rate where its kernels do. Host gaps are the wall less the kernels' sum, against
 run's wall carries its phase waits and events: pass the unprofiled run's rate (--tps 4096=10235,32768=9521, from a plain
 --bench) for the wall. A profile of "-" prints only the whole floor against --tps.
 
-usage: step_budget.py --prompt <bench.log> --model qwen4-35b-a3b [--tp] [--int8] [--tps N=t/s,...] [--ghz 2.8]
+usage: step_budget.py --prompt <profile.out> --model qwen4-35b-a3b [--tp] [--int8] [--tps N=t/s,...] [--ghz 2.8]
 
 d1-Omni-2B (--model d1-omni-2b): b70-decode <d1> --bench --prefill-length 200,1024,4096,16384 with
-B70_PREFILL_PROFILE=2 prints each length's launches by stage (one pass, one chunk); each linear shape is its own
-group, the int8 pass's rotation + quantisation of the linears no norm or conv feeds another, the norms as fused
+B70_PREFILL_PROFILE=2 prints each length's launches in their order (one pass, one chunk); each linear shape is its own
+group (reader_stages), the int8 pass's rotation + quantisation of the linears no norm or conv feeds another, the norms as fused
 sandwiches.
 
 --audio (with --prompt, d1-Omni-2B): the audio encoder instead, from b70-decode <d1> --bench --audio-seconds 10,60,600
@@ -74,17 +71,16 @@ bf16 half), the short conv, the attention prep, the window-32 attention, the res
 projector; the encode's wall is the unprofiled "encode ms" of the bench table, the host gaps its rest against
 launches x --launch-us.
 
---draft: the DFlash drafter's lists instead, from qwen4_dflash_rounds --launches ("launch draft <list> <us> us <layer>
-<entry> <variant>" and each list's "draft <list>: <ms> ms wall"): per list and kernel group its launches, bytes, floor
-at --gbs and measured ms. The widths come from the variant names: gemm_sm LAYOUT 1 int4 g64 (K N / 2 + an f16 scale a
+--draft: a DFlash drafter's recorded list instead (the form below): per kernel group its launches, bytes, floor
+at --gbs and measured ms. The widths come from the variant names: linear_rows LAYOUT 1 int4 g64 (K N / 2 + an f16 scale a
 64-k group), LAYOUT 3 the 2-bit candidate head (288-byte tiles a 16 x 64 block), the rows in and fp32 out; the
 candidates' top 64 reads the rows' logits; the rescore reads each candidate's int8 column in whole 256-byte
 [16 k][16 n] tiles (K x 16 bytes a candidate); the attention each request's window of bf16 K and V (R positions;
-a list named "N requests" reads N rings, else the variant's) and its partials, written by the part and read again by
-the reduce; DSpine's bridge linears (gemv_bf16) their bf16 weights; a tp card's all-reduces (tp_send / tp_sum)
---cross-us a crossing plus its rows' fp32 sums at --link-gbs. Qwen3.8-27B's tp drafter: tp_dflash_test <model> <drafter> cost <depth> with B70_TP_LAUNCHES.
+--requests N reads N rings, else the variant's) and its partials, written by the part and read again by
+the reduce; DSpine's bridge linears (linear_step_bf16) their bf16 weights; a tp card's all-reduces (cards_step_send / cards_step_sum)
+--cross-us a crossing plus its rows' fp32 sums at --link-gbs.
 
-usage: step_budget.py --draft <rounds.out> [--gbs 600]
+usage: step_budget.py --draft <launches.txt> [--requests N] [--gbs 600]
 
 --recorded (--model muse-glimmer-1.5): a file of one pass's or one list's launches in their order, a line each
   launch <variant> <entry> <x>x<y>x<z groups> <us it adds> <us nothing ran before it>
@@ -113,9 +109,9 @@ MODELS = {
                            vocab=200064, group=32),
 }
 HIDDEN = HC = LOW = INTER = HEAD_DIM = IDX_DIM = IDX_HEADS = TOPB = VOCAB = GROUP = TOP_K = 0
-SPLITS = {}   # a linear's columns -> the partial sums a column it writes (the _S<s> of the profile's gemm_sm launches)
+SPLITS = {}   # a linear's columns -> the partial sums a column it writes (the _S<s> of the profile's linear_rows launches)
 REQUESTS = 0  # --requests: the requests a several-requests row list steps (0: one list's own count, from the names)
-LIST = 2048   # the positions a QSA row attends (the 4k prompt: kernels::qwen4exp::kListMax's 2048 at most)
+LIST = 2048   # the positions a QSA row attends (the 4k prompt: kernels::sparse_attention::kListMax's 2048 at most)
 DEPTH = 4096  # the positions the indexer scores (the prompt's length)
 
 
@@ -151,50 +147,50 @@ def launch_bytes(entry, v, rows, tp, experts):
     M = num(r"_M(\d+)", v, rows)
     hcn = HC * HIDDEN
     normed = hcn * 2 * 3 * M + hcn * 4   # a hyper-connection fold with its norm: H in and out, xn out, the norm's weights
-    if entry.startswith("q4_hc_"):
-        if entry == "q4_hc_down_i8":
+    if entry.startswith("residual_hyper_"):
+        if entry == "residual_hyper_down_i8":
             n = num(r"_N(\d+)", v)
             return "HC", i8(hcn, n) + M * hcn * 2 + M * n * 4
-        if entry == "q4_hc_up_mix":
+        if entry == "residual_hyper_up_mix":
             return "HC", i8(LOW, hcn) + M * hcn * 2 + M * (LOW + 16) * 4 + M * HIDDEN * 2
         # combine + norm, by what it folds: a linear's fp32 partial sums, a bf16 row, the embedding (H not read), nothing
         src = num(r"_S(\d+)(?:_|$)", v, 0) * HIDDEN * 4 or (0 if re.search(r"_X(?:_|$)", v) else HIDDEN * 2)
         if re.search(r"_NN(?:_|$)", v):
             return "HC", M * (hcn * 2 * 2 + src)
         return "HC", normed + M * (src - (hcn * 2 if re.search(r"_[XE](?:_|$)", v) else 0))
-    if entry.startswith(("q4_moe_", "q4_route", "q4_rot_")):
+    if entry.startswith(("experts_step_table_", "experts_rotate_int3_")):
         inter, k = num(r"_I(\d+)", v, INTER), num(r"_T(\d+)_", v, TOP_K)
         x, h, part = M * HIDDEN * 2, M * (k + 1) * inter * 2, M * (k + 1) * HIDDEN * 4   # part: a row's expert sums, fp32
         tail = normed if "_HCT" in v else M * HIDDEN * 2   # y folded and normed in the same launch, or y
-        if entry in ("q4_moe_gate_up", "q4_moe_down"):
-            up = entry == "q4_moe_gate_up"
+        if entry in ("experts_step_table_gate_up", "experts_step_table_down"):
+            up = entry == "experts_step_table_gate_up"
             per = i4(HIDDEN, 2 * inter) if up else i4(inter, HIDDEN)
             routed = per
             if "_X3" in v:   # an int3 layer: the routed experts int3, the shared one int4
                 routed = i3(HIDDEN, 2 * inter) if up else i3(inter, HIDDEN)
             act = x * (2 if "_X3" in v else 1) + h if up else h + (part if tp or "_PL" in v else x)
             return "MoE (routed + shared)", experts * routed + per + act
-        if entry.startswith("q4_rot_x"):   # an int3 layer's input rotations: the rows in and out
+        if entry.startswith("experts_rotate_int3_x"):   # an int3 layer's input rotations: the rows in and out
             return "MoE (routed + shared)", M * HIDDEN * 2 * 2
-        if entry.startswith("q4_rot_"):    # its SwiGLU rows, the routed ones
+        if entry.startswith("experts_rotate_int3_"):    # its SwiGLU rows, the routed ones
             return "MoE (routed + shared)", M * k * inter * 2 * 2
-        if entry == "q4_route":
+        if entry == "experts_step_table_route":
             return "MoE (routed + shared)", M * (num(r"_N(\d+)", v, 0) * 4 + 128)
-        if entry == "q4_moe_finish":
+        if entry == "experts_step_table_finish":
             return "MoE (routed + shared)", part + tail
-        if entry == "q4_moe_finish_mail":
+        if entry == "experts_step_table_finish_mail":
             return "tp exchange", part + tail
         return "MoE (routed + shared)", M * 1024   # the plan
-    if entry in ("gemm_sm", "gemm_sm_wide", "gemv", "gemm_sm_i8w", "gemv_i8w", "gemv_bf16"):
+    if entry in ("linear_rows", "linear_rows_wide", "linear_step_int4", "linear_rows_int8", "linear_step_int8", "linear_step_bf16"):
         k, n = num(r"_K(\d+)", v), num(r"_N(\d+)", v)
         s = num(r"_S(\d+)_L", v, 1)
         if "_RG" in v:   # the row groups of a longer list in one launch
             M = rows
         if "_gate1" in v:
             return "head", 0.0
-        if entry in ("gemm_sm_i8w", "gemv_i8w"):
+        if entry in ("linear_rows_int8", "linear_step_int8"):
             w = i8(k, n, group_scales=False)
-        elif entry == "gemv_bf16":
+        elif entry == "linear_step_bf16":
             w = k * n * 2
         elif "_L3" in v:   # the 2-bit candidate head: 288-byte tiles a 16 x 64 block
             w = k * n * 288 / (16 * 64)
@@ -207,17 +203,17 @@ def launch_bytes(entry, v, rows, tp, experts):
             return "MLP linears", b   # Qwen3.8-27B: down (K the width or a tp card's half), gate||up
         if n == 5 * HIDDEN and HC > 1:
             return "PLE, taps", b
-        if entry == "gemv_bf16" and n in (272, 528):
+        if entry == "linear_step_bf16" and n in (272, 528):
             return "MoE (routed + shared)", b   # the router + the shared expert's gate (256 / 512 experts + 16)
         return "linear", b   # placed by its layer below
     # the GDN heads: the variant's GK<k>V<v> (Qwen3.8-27B's builds name none on one card: its 16 / 48); a RUNS<r> build
     # steps r requests in one launch, each its own state and its M rows
-    if entry in ("gdn_step", "gdn_rows_prep", "prep_gated_head"):
+    if entry in ("delta_step", "delta_rows_prep", "residual_step_gated_head"):
         gk, gv, runs = num(r"GK(\d+)", v, 16), num(r"V(\d+)", v, 48), num(r"_RUNS(\d+)", v, 1)
         qkv = ((2 * gk + gv) * 128 + 2 * gv) * 4   # a row's q, k, v and gates, fp32
-        if entry == "prep_gated_head":   # z and the step's output in, bf16 out
+        if entry == "residual_step_gated_head":   # z and the step's output in, bf16 out
             return "GDN core", M * gv * 128 * (4 + 4 + 2)
-        if entry == "gdn_rows_prep":
+        if entry == "delta_rows_prep":
             return "GDN core", rows * qkv * 2
         state, step = gv * 128 * 128 * 4 * 2, qkv + gv * 128 * 4
         if REQUESTS and ("_RUNS" in v or "_rows_" in v):   # the requests' states, not the list's room for them
@@ -225,70 +221,71 @@ def launch_bytes(entry, v, rows, tp, experts):
         return "GDN core", runs * (state + M * step)
     # Qwen3.8-27B's full attention (24 / 4 heads one card, Q12KV2 on a tp card): the cores read the depth's bf16 K and V
     # (--list: the positions) and leave each key block's {max, sum, 256 dims} fp32 a q head and row for the reduce
-    if entry.startswith(("attn_", "q4_qsa_")):
+    if entry.startswith(("attention_step", "attention_rows", "sparse_attention_s")) and "_fp32" not in entry and "_window" not in entry:
         q, kv = num(r"Q(\d+)", v, 24), num(r"KV(\d+)", v, 4)
         part = q * num(r"_T(\d+)", v, 8) * M * (HEAD_DIM + 2) * 4
         cols = 2 * (q + kv) * HEAD_DIM   # q, its gate, k and v
         core = "QSA core" if HC > 1 else "attention core"
         reqs = REQUESTS if REQUESTS and ("_ROWS" in v or "_RUNS" in v) else 1
-        if entry in ("attn_decode_v2", "attn_verify_dpas"):
+        if entry in ("attention_step_walk", "attention_rows", "attention_step_walk_kv8", "attention_rows_kv8"):
             if "_ROWS" in v:   # a row list reads each request's own K and V
                 part, M = part * rows / M, rows
-            return core, reqs * LIST * kv * HEAD_DIM * 2 * 2 + M * q * HEAD_DIM * 4 + part
-        if entry == "attn_verify_slice_merge":   # a tp card's split walk: the partial and two slices in, the partial out
+            kv_bytes = HEAD_DIM * 2 + 8 if entry.endswith("_kv8") else HEAD_DIM * 2 * 2   # int8 with an fp32 scale each, or bf16
+            return core, reqs * LIST * kv * kv_bytes + M * q * HEAD_DIM * 4 + part
+        if entry == "attention_rows_slice_merge":   # a tp card's split walk: the partial and two slices in, the partial out
             return core, 4 * part
-        if entry in ("attn_reduce_v2", "q4_qsa_reduce"):   # the partials and the gate in, bf16 out
+        if entry in ("attention_step_walk_reduce", "attention_step_walk_reduce_kv8", "sparse_attention_step_reduce"):   # the partials and the gate in, bf16 out
             return core, part + M * q * HEAD_DIM * (4 + 2)
-        if entry in ("attn_prep", "attn_prep_kv8"):   # the linear's partial sums in, q and the gate fp32 out, K and V
+        if entry in ("attention_step_prep", "attention_step_prep_kv8"):   # the linear's partial sums in, q and the gate fp32 out, K and V
             return core, M * (SPLITS.get(cols, 1) * cols * 4 + 2 * q * HEAD_DIM * 4 +
                               2 * kv * HEAD_DIM * (1 if entry.endswith("kv8") else 2))
-        if entry == "q4_qsa_attn":   # each row its own list of up to LIST positions: int8 K and V with their scales
+        if entry == "sparse_attention_step":   # each row its own list of up to LIST positions: int8 K and V with their scales
             return core, reqs * min(M / reqs * LIST, DEPTH) * kv * (HEAD_DIM * 2 + 4) + M * LIST * 4 + \
                 M * q * HEAD_DIM * 4 + part
         scores = M * DEPTH // 4 * 4   # a score a row and block of 4 positions
-        if entry == "q4_qsa_score":   # each request's int4 index keys of the depth once (a block of 4 positions: the
+        if entry == "sparse_attention_select_score":   # each request's int4 index keys of the depth once (a block of 4 positions: the
             # nibbles and an fp32 scale a 64-dim group); a RUNS build scores every request of the list (runs of 4 rows)
             reqs = (REQUESTS or rows // 4) if "_RUNS" in v else 1
             return core, reqs * DEPTH // 4 * (IDX_DIM // 2 + IDX_DIM // 64 * 4) + scores
-        if entry in ("q4_qsa_cand", "q4_qsa_select_cand", "q4_qsa_select"):
-            return core, scores + (0 if entry == "q4_qsa_cand" else M * LIST * 4)
+        if entry in ("sparse_attention_select_cand", "sparse_attention_select_from_cand", "sparse_attention_select"):
+            return core, scores + (0 if entry == "sparse_attention_select_cand" else M * LIST * 4)
         return core, M * (IDX_HEADS + 1) * IDX_DIM * (4 + 1)   # the indexer's queries and keys: fp32 in, nibbles out
-    if entry in ("tp_send", "tp_res_fold", "tp_sum"):
+    if entry in ("cards_step_send", "cards_step_fold", "cards_step_sum"):
         wire = 2 if "_BF16" in v else 4
-        if entry == "tp_send":   # the linear's partial sums in, their sum kept
+        if entry == "cards_step_send":   # the linear's partial sums in, their sum kept
             return "tp exchange", M * HIDDEN * 4 * (num(r"_S(\d+)", v, 1) + 1)
-        if entry == "tp_res_fold":   # the card's sum and the peer's, the residual in and out
+        if entry == "cards_step_fold":   # the card's sum and the peer's, the residual in and out
             return "tp exchange", M * HIDDEN * (4 + wire + 2 * 2)
         return "tp exchange", M * HIDDEN * (4 + wire) + (normed if "_HCT" in v else M * HIDDEN * 4)
-    if entry == "prep_res_fold":   # a linear's partial sums, the residual in and out
+    if entry == "residual_step_fold":   # a linear's partial sums, the residual in and out
         s = num(r"_SP(\d+)", v, 1)
         return "norms, residual, SiLU", M * HIDDEN * (s * 4 + (4 if s else 2))
-    if entry == "prep_norm_finish":
+    if entry == "residual_step_norm":
         return "norms, residual, SiLU", M * HIDDEN * 2 * 2 + HIDDEN * 4
-    if entry == "prep_silu_mul":   # gate||up's partial sums in, bf16 out
+    if entry == "residual_step_silu_mul":   # gate||up's partial sums in, bf16 out
         inter = num(r"_I(\d+)", v, INTER)
         return "norms, residual, SiLU", M * inter * (SPLITS.get(2 * inter, 1) * 2 * 4 + 2)
-    if entry == "df_candidate_select1":   # the candidate pass's rows of scores
+    if entry == "drafter_candidate_select1":   # the candidate pass's rows of scores
         return "head", num(r"_R(\d+)", v, M) * num(r"_N(\d+)", v, VOCAB) * 4
-    if entry == "head_cand_gather":   # the candidates' int8 columns, gathered into a small head
+    if entry == "head_candidates_gather":   # the candidates' int8 columns, gathered into a small head
         return "head", num(r"_NC(\d+)", v, 0) * num(r"_K(\d+)", v) * 2
-    if entry in ("head_cand_argmax", "df_candidate_stage2") or "argmax_stage2" in entry:
+    if entry in ("head_candidates_argmax", "drafter_candidate_stage2") or "head_argmax_stage2" in entry:
         return "head", M * 1024
     if "argmax" in entry:
         return "head", M * num(r"_N(\d+)", v, VOCAB) * 4
-    if entry == "embed_gather":
+    if entry == "embedding_step":
         return ("host tables (embed, n-gram)", M * HIDDEN * 2) if HC > 1 else ("PLE, taps", M * HIDDEN * 2 * 2)
-    if entry == "q4_ple_gather":   # e, bf16
+    if entry == "embedding_ngram_step_gather":   # e, bf16
         return "host tables (embed, n-gram)", M * HIDDEN * 2
-    if entry == "q4_ple_block":   # key || value fp32, H in and out, the conv ring's row; the norms and the conv's taps
+    if entry == "embedding_ngram_step_block":   # key || value fp32, H in and out, the conv ring's row; the norms and the conv's taps
         return "PLE, taps", M * ((hcn + HIDDEN) * 4 + hcn * 2 * 3) + hcn * 4 * 7
-    if entry == "q4_pf_ple_gate":   # the same block's first launch: H in, the gated and the normed rows out
+    if entry == "embedding_ngram_prompt_gate":   # the same block's first launch: H in, the gated and the normed rows out
         return "PLE, taps", M * ((hcn + HIDDEN) * 4 + hcn * 2 * 3) + hcn * 4 * 3
-    if entry == "q4_pf_ple_conv":
+    if entry == "embedding_ngram_prompt_conv":
         return "PLE, taps", M * hcn * 2 * 4 + hcn * 4 * 4
-    if entry == "q4_pf_ple_ring":
+    if entry == "embedding_ngram_prompt_ring":
         return "PLE, taps", M * hcn * 2 * 2
-    if entry == "tap_mean":
+    if entry == "drafter_tap_mean":
         return "PLE, taps", M * HIDDEN * 2 * (num(r"_HC(\d+)", v, 1) + 1)
     return "other", M * HIDDEN * 2 * 4
 
@@ -298,17 +295,17 @@ def off_card(entry, v, rows):
     M = num(r"_M(\d+)", v, rows)
     if v.endswith("_tp"):   # a linear that sends its rows' sums from its own launch
         return M * num(r"_N(\d+)", v) * 4, 1, 0
-    if entry == "tp_sum" and re.search(r"_W\d+", v):   # the sum after such a linear only waits
+    if entry == "cards_step_sum" and re.search(r"_W\d+", v):   # the sum after such a linear only waits
         return 0, 0, 0
-    if entry == "q4_moe_finish_mail":   # the routed and the shared experts' sums, fp32
+    if entry == "experts_step_table_finish_mail":   # the routed and the shared experts' sums, fp32
         return M * 2 * HIDDEN * 4, 1, 0
-    if entry in ("tp_send", "tp_sum"):
+    if entry in ("cards_step_send", "cards_step_sum"):
         return M * HIDDEN * (2 if "_BF16" in v else 4), 1, 0
-    if entry.startswith("q4_rot_h") and "_TP" in v:   # the 64 columns of the block that lies across the cut
+    if entry.startswith("experts_rotate_int3_h") and "_TP" in v:   # the 64 columns of the block that lies across the cut
         return M * TOP_K * 64 * 4, 1, 0
-    if entry == "embed_gather" and HC > 1:
+    if entry == "embedding_step" and HC > 1:
         return 0, 0, M * HIDDEN * 2
-    if entry == "q4_ple_gather":   # 16 int8 rows of hidden / 16 columns and their fp16 scales
+    if entry == "embedding_ngram_step_gather":   # 16 int8 rows of hidden / 16 columns and their fp16 scales
         return 0, 0, M * (HIDDEN + 16 * 2)
     return 0, 0, 0
 
@@ -347,6 +344,10 @@ def ink_visits():
     return out
 
 
+MIX_NORM = ("depth_norm", "post_norm", "fused_mix_norm")   # a controller's mix with its norm, over the kept states
+MIX_CAT = ("conv_mix_cat", "conv_mix_prompt_cat", "split_mix_cat", "fused_mix_cat")   # and beside the messages
+
+
 def ink_bytes(what, rows, reqs, depth, t, cand, full_head):
     """(group, bytes on the card, bytes over the link) of one launch of a decode stage; the experts' weights come from
     the profile. t: 2 for a tp card (half of the heads and of every expert); cand: the 2-bit candidate head ran."""
@@ -363,10 +364,10 @@ def ink_bytes(what, rows, reqs, depth, t, cand, full_head):
             return g, rows * k * inter * 2 + (F * k if "union" in entry or t == 2 else F * 2), 0
         if entry.endswith("finish"):
             return g, F * k + (F if t == 2 else F * 2), 0
-        if entry == "ink_post_conv":
+        if entry == "residual_conv_mix_post":
             return g, F * 3, 0
-        return g, (H * 128 * 2 + B if entry == "kol_route_logits" else 0) + rows * 128 * 4, 0
-    if entry == "ink_post_conv":
+        return g, (H * 128 * 2 + B if entry == "experts_step_fp4_route_logits" else 0) + rows * 128 * 4, 0
+    if entry == "residual_conv_mix_post":
         return "attention linears", F * 3 + H * 16, 0
     if stage == "qkv":   # q, its gate, k, v, the relative query and the sinks in one launch, int8
         n = (2 * 24 * dh + 2 * 8 * dh + 24 * 16) // t + 64
@@ -376,103 +377,140 @@ def ink_bytes(what, rows, reqs, depth, t, cand, full_head):
     if stage.startswith("attention"):
         window = "window" in stage
         part = rows * q * (17 if window else 32) * (dh + 2) * 4   # {max, sum, 128 dims} a head and key block
-        if entry == "ink_qkv_prep":
+        if entry == "attention_prep_relative_qkv":
             return "attention core", rows * (q * (dh + 16) * 4 * 2 + 2 * kv * dh * (4 + 2)), 0
         if entry.endswith(("reduce", "merge")):
             return "attention core", part + rows * q * dh * (4 + 2), 0
         return "attention core", reqs * min(depth, 1024 if window else depth) * kv * dh * 2 * 2 + part + \
             rows * q * dh * 4, 0
-    if entry == "tp_mail":
+    if entry == "cards_step_mail":
         return "tp exchange", F * 3, F
-    if entry == "tp_mail_conv":   # the crossing with the output convolution after it: the sums stay in registers
+    if entry == "cards_step_mail_conv":   # the crossing with the output convolution after it: the sums stay in registers
         return "tp exchange", F * 5 + H * 16, F
     if stage == "head":
         g = "head"
-        if entry == "gemm_sm":
+        if entry == "linear_rows":
             return g, H * 200064 * 288 / 1024 + B + rows * 200064 * 4, 0
-        if entry == "gemm_sm_i8w":
+        if entry == "linear_rows_int8":
             n = 512 if cand else full_head
             return g, H * n + B + rows * n * 4, 0
-        if entry == "head_cand_gather":
+        if entry == "head_candidates_gather":
             return g, 512 * H * 2, 0
-        return g, rows * 200064 * 4 if entry in ("df_candidate_select1", "argmax_stage1") else 0, 0
+        return g, rows * 200064 * 4 if entry in ("drafter_candidate_select1", "head_argmax_stage1") else 0, 0
     g = "glue (controllers, mixes, taps, norms)"
     qkv = 3 if stage == "controller qkv" else 1   # the attention's controllers are three streams, the experts' one
-    if entry == "gemv_bf16":   # a controller's down (2 H -> 64) or its two gates (64 -> 2 x H): the mean of the two
+    if entry == "linear_step_bf16":   # a controller's down (2 H -> 64) or its two gates (64 -> 2 x H): the mean of the two
         return g, qkv * (2 * H * 64 * 2 + rows * (2 * H * 2 + 64 * 4 + 64 * 2 + 2 * H * 4) / 2), 0
-    if entry == "gemv_i8w":
+    if entry == "linear_step_int8":
         return g, H * 64 + B, 0
-    if entry.endswith("mix_norm"):
+    if entry.endswith(MIX_NORM):
         return g, F * mean([a for _, c, a, _ in vis if not c] + [m for _, c, _, m in vis if not c]) + B, 0
-    if entry.endswith("mix_cat"):   # the states and the messages in; the mixed rows and the two normed halves out
+    if entry.endswith(MIX_CAT):   # the states and the messages in; the mixed rows and the two normed halves out
         return g, F * (mean([a if qkv == 3 else m for _, c, a, m in vis if c]) + qkv * 2) + qkv * 2 * B, 0
     if entry.endswith("blend_norm"):   # the mixed rows, the messages and the gates in
         return g, qkv * (F * 4 + B), 0
-    if entry == "ink_controller":   # a controller as one launch: the states and the messages in, the down's and the
+    if entry == "residual_conv_mix_controller":   # a controller as one launch: the states and the messages in, the down's and the
         # two gates' weights, the normed rows out
         return g, F * (mean([a if qkv == 3 else m for _, c, a, m in vis if c]) + qkv) + qkv * (4 * H * 64 * 2 + B), 0
     return g, F * 2, 0
 
 
+def step_launches(path, rows=None):
+    """b70-decode --profile's step: [(rows, us, card, layer, kernel, binary)], a launch each in its order, and its wall ms."""
+    launches, wall, step = [], None, False
+    with open(path) as f:
+        lines = f.read().splitlines()
+    for l in lines:
+        m = re.match(r"^launch (\d+)-row\s+([\d.]+) us\s+d(\d+) (\S+) (\S+) (\S+)", l)
+        if m:
+            launches.append((int(m.group(1)), float(m.group(2)), *m.groups()[2:]))
+        step = step or re.search(r", a (step|tree) of \d+ rows?, ", l, re.I) is not None   # behind the prompt's sums
+        m = re.match(r"^kernels .* the call ([\d.]+) us", l)
+        if m and step and wall is None:
+            wall = float(m.group(1)) / 1000
+    if not launches:
+        sys.exit("no launch lines (b70-decode <model> --profile)")
+    rows = rows or launches[0][0]
+    launches = [l for l in launches if l[0] == rows]
+    if not launches:
+        sys.exit(f"no {rows}-row launch lines")
+    return launches, wall
+
+
+def ink_stages(launches):
+    """What each launch of Inkling's step works on, as ink_bytes names it: "<stage> <kernel>"."""
+    out, part = [], "qkv"   # the half of a visit: the attention's, then the experts'
+    for _, _, _, layer, e, v in launches:
+        stage = ""
+        if layer == "--":
+            stage = "" if e.startswith(("residual_conv_mix", "drafter_dspark", "attention_prep_relative")) else "head"
+        elif e == "linear_rows_int8":
+            stage = "qkv" if "_QKV" in v else "o_proj"
+            part = "experts" if stage == "o_proj" else part
+        elif e.startswith(("attention_prep_relative_qkv", "attention_step_window")):
+            stage = "attention window" if "_W1024" in v else "attention full"
+        elif e.startswith("experts_step_fp4_"):
+            stage = "experts"
+            part = "qkv" if e.startswith("experts_step_fp4_down") else part
+        elif e == "linear_step_bf16" or e.endswith((*MIX_NORM, *MIX_CAT, "blend_norm")) or e == "residual_conv_mix_controller":
+            stage = f"controller {part}"
+        out.append(f"{stage} {e}".strip())
+    return out
+
+
 def inkling(a):
-    """Inkling 2 Mini's b70-decode --profile (one card): its per-stage sums ("Inkling decode profile: <M>-row target
-    ...", then "<ms> ms <n> launches  <stage> <entry>"), the experts' weights as the profile reports them."""
-    lines = open(a.profile).read().splitlines()
-    for i, l in enumerate(lines):
-        m = re.match(r"Inkling (?:decode profile: |row step profile: (\d+) requests, )(\d+)-row target at (\d+), "
-                     r"(\d+) launches, ([\d.]+) ms wall", l)
-        if not m or int(m.group(2)) != (a.rows or 8) or int(m.group(1) or 0) != (a.requests or 0):
+    """Inkling 2 Mini's step, from b70-decode --profile. The experts' weights: --experts distinct experts a visit (the
+    default: rows x top-k), fp4 with a scale byte 16 weights."""
+    launches, wall = step_launches(a.profile, a.rows)
+    mine = [l for l in launches if l[2] == a.device]
+    t = 2 if any(l[2] == "1" for l in launches) else 1
+    rows, reqs = launches[0][0], a.requests or 1
+    experts = a.experts if a.experts is not None else rows * PROMPT["inkling-2-mini"]["k"]
+    weights = experts * 2 * 2304 * PROMPT["inkling-2-mini"]["I"] // t * 0.53125   # the gate and the up; the down is half
+    stages = ink_stages(mine)
+    cand = "head linear_rows" in stages
+    us, by, n, floor = defaultdict(float), defaultdict(float), defaultdict(int), defaultdict(Floor)
+    mem = 0.0
+    for (_, x, _, _, e, _), what in zip(mine, stages):
+        g, b, link = ink_bytes(what, rows, reqs, a.depth, t, cand, 200064 // t)
+        if e.startswith("experts_step_fp4_gate_up"):
+            b += weights
+        elif e.startswith("experts_step_fp4_down"):
+            b += weights / 2
+        at = dict(bytes=b / (a.gbs * 1e6), link=link / (a.link_gbs * 1e6) + (a.cross_us / 1000 if link else 0))
+        mem += max(at.values())
+        floor[g].add(launches=a.launch_us / 1000, **at)
+        us[g] += x
+        by[g] += b
+        n[g] += 1
+    print(f"{a.profile} (inkling-2-mini): {rows}-row list at depth {a.depth}, {'tp card ' + a.device if t == 2 else 'one card'}, "
+          f"{experts:g} experts a visit, floor at {a.gbs:g} GB/s (attention: bf16 K and V of the window / the full depth)")
+    step_table(a, us, by, n, floor, sorted(us, key=lambda g: -us[g]), wall, mem)
+
+
+def step_table(a, us, by, n, floor, order, wall, mem):
+    print("| group | launches | MB a card | floor ms | measured ms | floor / measured | bound by |")
+    print("|---|---|---|---|---|---|---|")
+    fl_sum = 0.0
+    for g in order:
+        if g not in us:
             continue
-        reqs = int(m.group(1) or 1)
-        rows, depth, nl, wall = int(m.group(2)), int(m.group(3)), int(m.group(4)), float(m.group(5))
-        us, by, n, floor = defaultdict(float), defaultdict(float), defaultdict(int), defaultdict(Floor)
-        moe_mb, stages = 0.0, []
-        # one request's step prints its experts after the profile, a several-requests one just before it
-        for l2 in (lines[max(i - 2, 0):i] if a.requests else []) + lines[i + 1:]:
-            e = re.match(r"(?:Inkling|  ) ?%d-row (?:step )?experts fp[48]: .* ([\d.]+) MB (?:of weights )?read" % rows, l2)
-            if e:
-                moe_mb += float(e.group(1))
-                continue
-            t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(?:[\d.]+ ms idle before\s+)?(.+)$", l2)
-            if not t:
-                if l2.startswith(("Inkling decode profile", "Inkling draft profile", "Inkling row step profile",
-                                  "Inkling batched draft profile")):
-                    break
-                continue
-            stages.append((float(t.group(1)), int(t.group(2)), t.group(3)))
-        cand = any(what == "head gemm_sm" for _, _, what in stages)
-        mem = 0.0
-        for ms, cnt, what in stages:
-            g, b, link = ink_bytes(what, rows, reqs, depth, 2 if a.tp else 1, cand, 200064 // (2 if a.tp else 1))
-            if re.match(r"experts .*(gate_up|down)$", what):   # the profile's weights: two thirds the gate||up's
-                kind = what.rsplit("_", 1)[-1]
-                share = sum(c for _, c, w in stages if w.rsplit("_", 1)[-1] == kind and w.startswith("experts"))
-                b += moe_mb * 1e6 / (2 if a.tp else 1) * (2 / 3 if what.endswith("up") else 1 / 3) / share
-            t = dict(bytes=b / (a.gbs * 1e6), link=link / (a.link_gbs * 1e6) + (a.cross_us / 1000 if link else 0))
-            mem += cnt * max(t.values())
-            for _ in range(cnt):
-                floor[g].add(launches=a.launch_us / 1000, **t)
-            us[g] += ms * 1000
-            by[g] += b * cnt
-            n[g] += cnt
-        total = sum(us.values()) / 1000
-        print(f"{a.profile} (inkling-2-mini): {f'{reqs} requests, ' if a.requests else ''}{rows}-row target at depth {depth}, {'tp card' if a.tp else 'one card'}, floor at {a.gbs:g} GB/s "
-              f"(attention: bf16 K and V of the window / the full depth)")
-        print("| group | launches | MB | floor ms | measured ms | floor / measured | bound by |")
-        print("|---|---|---|---|---|---|---|")
-        for g in sorted(us, key=lambda g: -us[g]):
-            fl = floor[g].ms()
-            share = fl / (us[g] / 1000)
-            mark = " **under 60 %**" if share < 0.6 else ""
-            print(f"| {g} | {n[g]} | {by[g] / 1e6:.1f} | {fl:.3f} | {us[g] / 1000:.3f} | {share * 100:.0f} %{mark} | "
-                  f"{floor[g].bound()} |")
+        fl = floor[g].ms()
+        fl_sum += fl
+        share = fl / (us[g] / 1000)
+        mark = " **under 60 %**" if share < 0.6 else ""
+        print(f"| {g} | {n[g]} | {by[g] / 1e6:.1f} | {fl:.3f} | {us[g] / 1000:.3f} | {share * 100:.0f} %{mark} | "
+              f"{floor[g].bound()} |")
+    total, nl = sum(us.values()) / 1000, sum(n.values())
+    print(f"| launches (sum) | {nl} | {sum(by.values()) / 1e6:.1f} | {fl_sum:.3f} | {total:.3f} | "
+          f"{fl_sum / total * 100:.0f} % | |")
+    if wall is not None:
         gap_floor = nl * a.launch_us / 1000
         gaps = wall - total
+        mark = " **under 60 %**" if gaps > 0 and gap_floor / gaps < 0.6 else ""
         print(f"| host gaps (wall - sum) | | | {gap_floor:.3f} | {gaps:.3f} | "
-              f"{gap_floor / gaps * 100 if gaps > 0 else 100:.0f} % | launches |")
-        print(f"| wall | {nl} | | {mem + gap_floor:.3f} | {wall:.3f} | {(mem + gap_floor) / wall * 100:.0f} % | |")
-        return
-    sys.exit("no Inkling decode profile of that row count")
+              f"{gap_floor / gaps * 100 if gaps > 0 else 100:.0f} %{mark} | launches |")
+        print(f"| wall | | | {mem + gap_floor:.3f} | {wall:.3f} | {(mem + gap_floor) / wall * 100:.0f} % | |")
 
 
 # --prompt: each model's shapes (config.json). q4: a qwen4_exp model (GDN / QSA layers, top-k + shared experts, four
@@ -489,6 +527,7 @@ PROMPT = {
                            vocab=201024),
     "d1-omni-2b": dict(kind="lfm3", H=2048, layers=24, attn=11, conv=13, full=6, sliding=5, window=256, q=16, kv=4, hd=128,
                        qkvg=3088, inter=7680, vocab=128000, asked=52),
+    "muse-glimmer-1.5": dict(kind="muse"),
 }
 LFM3_LINEARS = {"conv_in": "conv in_proj (2048 -> 6144)", "qkvg": "q||k||v||gate (2048 -> 3088)",
                 "conv_out": "out_proj + o_proj (2048 -> 2048)", "o_proj": "out_proj + o_proj (2048 -> 2048)",
@@ -497,7 +536,7 @@ LFM3_STAGES = {"conv": "short conv", "attn_prep": "attention prep", "flash_full"
                "flash_sliding": "attention core (sliding 256)", "sandwich": "norms + sandwich", "norm": "norms + sandwich",
                "head": "head", "embed": "PLE, embed"}
 GROUPS = ["dense linears + HC GEMMs", "dense linears", *dict.fromkeys(LFM3_LINEARS.values()), "rotation + quantisation",
-          "experts", "MoE glue", "GDN core", "short conv", "attention prep", "attention core",
+          "unpacking the weights", "experts", "MoE glue", "GDN core", "short conv", "attention prep", "attention core",
           "attention core (full, set)", "attention core (sliding 256)", "QSA indexer + select", "HC combine + norm",
           "norms, residual, SiLU", "norms + sandwich", "tp sums", "glue (mixes, controllers, norms)", "n-gram block",
           "host tables (embed, n-gram)", "PLE, embed", "head", "other"]
@@ -543,6 +582,8 @@ def prompt_work(name, n, chunk, tp, int8, routed_bits=4, made=0.0, i8_sums=False
     controllers and the n-gram block, whose weights stay whole). made: the share of the linears' slabs the pass makes
     (the others were made at load); i8_sums: the two cards' halves cross as int8 rows"""
     m = PROMPT[name]
+    if m["kind"] == "muse":
+        return muse_prompt_work(n, chunk, tp, int8, made)
     t = 2 if tp else 1
     H, L, A = m["H"], m["layers"], m["attn"]
     chunks = -(-n // chunk)
@@ -657,7 +698,7 @@ def prompt_work(name, n, chunk, tp, int8, routed_bits=4, made=0.0, i8_sums=False
             two = tp and chunks >= 2
             add("experts", 0.0, "bf16", (r * k * (I * (4 + g8 if int8 else 4) + 64 * 4)) * 2 if two else
                 r * k * I * (4 + g8 if int8 else 4), link=r * k * 64 * 4 if tp and not two else 0)
-        rg = "dense linears + HC GEMMs" if tp else "MoE glue"   # a tp table names kernels only: the router is a pf_gemm
+        rg = "dense linears + HC GEMMs" if tp else "MoE glue"   # a tp table names kernels only: the router is a linear_prompt_bf16
         linear(rg, H, E + 16, L, "bf16", 2, B + (E + 16) * 4, nr)
         add("MoE glue", 0.0, "bf16", nr * L * ((E + 16) * 4 + 128) + r * 2 * (128 + k * 4))   # the route, the sort
         if x3 and not int8:
@@ -768,7 +809,7 @@ def prompt_work(name, n, chunk, tp, int8, routed_bits=4, made=0.0, i8_sums=False
         add("attention core (full, set)", 4 * q * hd * n * n * F, "bf16", F * per_row)
         add("attention core (sliding 256)", 4 * q * hd * span(n, m["window"]) * S, "bf16", S * per_row)
         add("PLE, embed", 0.0, "bf16", n * H * 2 * 2)
-        # the head at the bench's asked ids (cli/d1.h kAsked): their embedding rows gathered (read and written), read
+        # the head at the bench's asked ids (Routes::sample, 52 a row): their embedding rows gathered (read and written), read
         # by the GEMM, the slot's row in, fp32 logits out
         add("head", 2 * H * m["asked"], "bf16", m["asked"] * H * 2 * 3 + H * 2 + m["asked"] * 4)
     else:
@@ -833,57 +874,113 @@ def prompt_work(name, n, chunk, tp, int8, routed_bits=4, made=0.0, i8_sums=False
     return w
 
 
+def reader_stages(rows, audio):
+    """{(stage, entry): [launches, ms]} of a "per-launch trace: layer, kernel, binary, ms" (b70-decode's bench of a model
+    that does not write): an LFM layer runs its first linear, the conv or the attention, the linear out, a norm, gate||up
+    (the SiLU binaries), down and a norm, so a linear is told by what ran before it in its layer"""
+    attn = {layer for layer, kernel, _, _ in rows if kernel == "residual_step_window_prep"}
+    out, last, part, layers = {}, None, 0, False
+    for layer, kernel, binary, ms in rows:
+        if layer != last:
+            last, part = layer, 0
+        layers = layers or layer != "--"
+        fold = kernel.startswith(("residual_prompt_sandwich_norm", "residual_prompt_fold", "residual_prompt_fold_norm", "residual_step_window_norm"))
+        if fold:
+            stage = "fold" if audio else "sandwich"
+        elif layer == "--":
+            stage = ("proj" if layers else "ds_conv" if kernel == "media_audio_conv" else "ds_lin") if audio else \
+                "head" if layers else "embed"
+        elif kernel.startswith("residual_short_conv"):
+            stage = "conv"
+        elif kernel == "residual_step_window_prep":
+            stage = "attn_prep"
+        elif kernel == "attention_prompt_window":
+            stage = "flash" if audio else "flash_full" if int(layer[1:]) % 4 == 2 else "flash_sliding"
+        elif part == 0:
+            stage = "conv_in" if layer not in attn else "qkv" if audio else "qkvg"
+        elif part == 1:
+            stage = "o_proj" if layer in attn else "conv_out"
+        else:
+            stage = "w13" if "silu" in binary.lower() else "w2"
+        if fold:
+            part = 2
+        elif stage in ("conv", "flash", "flash_full", "flash_sliding"):
+            part = 1
+        e = out.setdefault((stage, kernel), [0, 0.0])
+        e[0] += 1
+        e[1] += ms
+    return out
+
+
+def reader_trace(lines, i):
+    """the launches from line i on, [(layer, kernel, binary, ms)], and the line behind them"""
+    rows = []
+    while i < len(lines):
+        t = re.match(r"^    (--|L\d+) (\S+) (\S+) ([\d.]+)$", lines[i])
+        if not t:
+            break
+        rows.append((t.group(1), t.group(2), t.group(3), float(t.group(4))))
+        i += 1
+    return rows, i
+
+
+PROMPT_MOE = ("experts_prompt_gather", "experts_prompt_combine", "experts_prompt_dequant_", "experts_prompt_bf16", "experts_prompt_int4",
+              "experts_prompt_int8", "experts_prompt_sort_")
+
+
 def prompt_group(model, stage, entry):
     kind = PROMPT[model]["kind"]
+    if kind == "muse":
+        return muse_prompt_group(entry)
     if kind == "lfm3":
-        if entry == "pf_quant_had":
+        if entry == "linear_prompt_int8_quant":
             return "rotation + quantisation"
         return LFM3_LINEARS.get(stage) or LFM3_STAGES.get(stage, "other")
     if kind == "ink":
         if stage.startswith(("fp4", "fp8")):
             return "experts"
-        if stage.startswith("linear") or entry in ("pf_gemm", "pf_gemm_i8", "pf_gemm_small", "ink_quant_rot") or \
-                entry.startswith("pf_ink_"):
+        if stage.startswith("linear") or entry in ("linear_prompt_bf16", "linear_prompt_int8", "linear_prompt_bf16_short", "linear_prompt_int8_rot256_quant") or \
+                entry in ("linear_unpack_tiles_1024", "linear_unpack_tail_1024"):
             return "dense linears"
-        if entry == "ink_qkv_prep":
+        if entry == "attention_prep_relative_qkv":
             return "attention prep"
-        if stage in ("window", "full") or entry.startswith("kol_pf_flash"):
+        if stage in ("window", "full") or entry.startswith("attention_prompt_window"):
             return "attention core"
-        if entry in ("kol_route", "kol_pf_gather", "pf_moe_hist", "pf_moe_scan", "pf_moe_scatter", "pf_moe_gather_i8g",
-                     "ink_prefill_moe_combine") or entry.startswith("pf_moe_"):
-            return "MoE glue" if not entry.startswith(("pf_moe_q4gemm", "pf_moe_w4a8", "pf_moe_i8_gu")) else "experts"
-        if "argmax" in entry or entry == "gemm_sm_i8w":
+        if entry in ("experts_step_fp4_route", "experts_prompt_fp4_gather", "experts_prompt_sort_hist", "experts_prompt_sort_scan", "experts_prompt_sort_scatter", "experts_prompt_int8_shared_gather",
+                     "experts_prompt_fp4_combine_conv") or entry.startswith(PROMPT_MOE) and entry != "experts_prompt_int8_shared_quant":
+            return "experts" if entry in ("experts_prompt_int4", "experts_prompt_int8_shared", "experts_prompt_int8_gate_up") else "MoE glue"
+        if "argmax" in entry or entry == "linear_rows_int8":
             return "head"
-        if entry.startswith("ink_embed"):
+        if entry == "residual_conv_mix_embed_norm":
             return "PLE, embed"
         return "glue (mixes, controllers, norms)"
-    if "argmax" in entry or stage == "head" or entry in ("gemv_i8w", "gemv_bf16", "q4_hc_down_i8", "q4_hc_up_mix"):
+    if "argmax" in entry or stage == "head" or entry in ("linear_step_int8", "linear_step_bf16", "residual_hyper_down_i8", "residual_hyper_up_mix"):
         return "head"
-    if entry.startswith(("pf_moe_q4gemm", "pf_moe_w4a8", "pf_moe_i8_gu", "pf_moe_i8_dn", "q4_rot_")):   # q4_rot_: int3 layers
+    if entry in ("experts_prompt_int4", "experts_prompt_int8_shared", "experts_prompt_int8_gate_up", "experts_prompt_int8_down") or entry.startswith("experts_rotate_int3_"):   # the rotations: int3 layers
         return "experts"
     if stage in ("moe_route", "moe_sort", "moe_gather", "moe_combine") or entry.startswith(
-            ("q4_route", "pf_moe_", "q4_pf_gather_routed", "q4_pf_moe_combine", "pf_quant_g64")):
+            ("experts_step_table_route", *PROMPT_MOE, "experts_prompt_table_gather_routed", "experts_prompt_table_combine", "experts_prompt_int8_shared_quant")):
         return "MoE glue"
-    if entry.startswith(("pf_gdn", "pf_gated_head")) or stage.startswith("gdn_") and entry != "pf_gemm":
+    if entry.startswith("delta_prompt_") or stage.startswith("gdn_") and entry != "linear_prompt_bf16":
         return "GDN core"
-    if entry.startswith("q4_qsa_"):
+    if entry.startswith("sparse_attention_s"):
         return "QSA indexer + select"
-    if entry.startswith("pf_tp_sum") or entry.startswith("pf_tp_pack") or stage == "" and entry == "pf_moe_i8_quant":
+    if entry in ("cards_prompt_int8_rows_sum", "cards_prompt_int8_rows_pack", "cards_prompt_fold_pack") or stage == "" and entry == "experts_prompt_int8_quant":
         return "tp sums"
-    if entry in ("attn_prep_kv8", "pf_attn_prep", "kv8_widen"):
+    if entry in ("attention_step_prep_kv8", "attention_prompt_prep", "attention_cache_widen"):
         return "attention prep"
-    if entry.startswith(("pf_flash_attn", "q4_pf_sparse_attn", "pf_attn", "attn_prep", "pf_softmax")):
+    if entry.startswith(("attention_prompt", "sparse_attention_prompt", "attention_step_prep")):
         return "attention core"
-    if entry.startswith(("q4_hc_combine_norm", "q4_hc_up_act", "q4_hc_up_fin")):
+    if entry.startswith(("residual_hyper_combine_norm", "residual_hyper_up_act", "residual_hyper_up_fin")):
         return "HC combine + norm"
-    if entry.startswith(("pf_embed_gather", "q4_pf_ple", "q4_ple")):
+    if entry.startswith(("embedding_prompt", "embedding_ngram_")):
         if kind != "q4":
             return "PLE, embed"
-        return "n-gram block" if entry.startswith("q4_pf") else "host tables (embed, n-gram)"
-    if entry.startswith(("pf_res_fold", "pf_tp_res_fold", "pf_res_norm", "pf_norm_finish", "pf_silu", "pf_rms")):
+        return "n-gram block" if entry.startswith("embedding_ngram_prompt") else "host tables (embed, n-gram)"
+    if entry.startswith(("residual_prompt_fold", "cards_prompt_fold", "residual_prompt_norm", "residual_prompt_silu_mul", "linear_prompt_silu_table")):
         return "norms, residual, SiLU"
-    if entry.startswith(("pf_gemm", "pf_dequant", "pf_int4_slab", "kol_pf_bf16_slab", "q4_hc_slab_i8",
-                         "q4_hc_up_slab_i8", "pf_quant_had", "pf_requant_rot", "pf_route_slab")):
+    if entry.startswith(("linear_prompt_bf16", "linear_prompt_int4", "linear_prompt_int8", "linear_unpack_int4", "linear_unpack_bf16", "residual_hyper_slab_i8",
+                         "residual_hyper_up_slab_i8", "linear_prompt_rows_bf16_wide_slab")):
         return "dense linears + HC GEMMs" if kind == "q4" else "dense linears"
     return "other"
 
@@ -903,6 +1000,11 @@ def prompt_blocks(path):
         m = re.match(r"^pp: (\d+) ids in ([\d.]+) ms .*?(\d+) L0\s+launches", l)
         if m:
             pps.append((int(m.group(1)), float(m.group(2)), int(m.group(3)), chunk))
+        if l.startswith("  per-launch trace: layer"):
+            rows, i = reader_trace(lines, i + 1)
+            if not (i < len(lines) and lines[i].startswith("audio: ")):   # an encode's trace is audio_blocks'
+                traces.append(reader_stages(rows, False))
+            continue
         if l.startswith("  per-launch trace"):
             each = {}
             i += 1
@@ -912,46 +1014,29 @@ def prompt_blocks(path):
                     break
                 each[(t.group(1), t.group(2))] = [int(t.group(3)), float(t.group(4))]
                 i += 1
-            if not (i < len(lines) and lines[i].startswith("audio: ")):   # an encode's trace is audio_blocks'
-                traces.append(each)
+            traces.append(each)
             continue
-        m = re.match(r"^tp prompt profile: (\d+) ids in ([\d.]+) ms; card 0 kernels [\d.]+ ms in (\d+) launches", l)
-        if m:
-            cards = [{}, {}]
+        m = re.match(r"^.+, a prompt of (\d+) ids in chunks of (\d+), card (\d+) of \d+$", l)
+        if m:   # b70-decode --profile: "us, launches, %, kernel binary", then the kernels' sum and the call's wall
+            each, wall, nl, table = {}, 0.0, 0, 0
             i += 1
             while i < len(lines):
-                t = re.match(r"^\s+([\d.]+)\s+[\d.]+ %\s+(\d+)\s+[\d.]+ ms \|\s+([\d.]+)\s+[\d.]+ %\s+(\d+)\s+[\d.]+ ms \| (\S+)",
-                             lines[i])
-                if not t:
-                    if lines[i].lstrip().startswith("card 0 ms"):
-                        i += 1
-                        continue
-                    break
-                cards[0][("", t.group(5))] = [int(t.group(2)), float(t.group(1))]
-                cards[1][("", t.group(5))] = [int(t.group(4)), float(t.group(3))]
+                t = re.match(r"^\s+([\d.]+)\s+([\d.]+)\s+[\d.]+  (\S+) \S+$", lines[i])
+                if lines[i].endswith("  layer"):
+                    table = 1
+                if t and not table:
+                    e = each.setdefault(("", t.group(3)), [0, 0.0])
+                    e[0] += round(float(t.group(2)))
+                    e[1] += float(t.group(1)) / 1000
+                w = re.match(r"^kernels [\d.]+ us in ([\d.]+) launches; the call ([\d.]+) us", lines[i])
                 i += 1
-            out[int(m.group(1))] = dict(ids=int(m.group(1)), wall=float(m.group(2)), launches=int(m.group(3)),
-                                        chunk=chunk, cards=cards)
-            continue
-        m = re.match(r"^Inkling (?:tp card (\d) )?prompt profile: (\d+) ids, (\d+) launches, ([\d.]+) ms wall", l)
-        if m:
-            each = {}
-            i += 1
-            while i < len(lines):
-                t = re.match(r"^\s+([\d.]+) ms\s+(\d+) launches\s+(?:[\d.]+ ms idle before\s+)?(.+)$", lines[i])
-                if not t:
+                if w:
+                    nl, wall = round(float(w.group(1))), float(w.group(2)) / 1000
                     break
-                parts = t.group(3).rsplit(" ", 1)
-                key = (parts[0], parts[1]) if len(parts) == 2 else ("", parts[0])
-                e = each.setdefault(key, [0, 0.0])
-                e[0] += int(t.group(2))
-                e[1] += float(t.group(1))
-                i += 1
-            ids, card = int(m.group(2)), int(m.group(1) or 0)
-            b = out.get(ids)
-            if b is None or card == 0:
-                b = out[ids] = dict(ids=ids, wall=float(m.group(4)), launches=int(m.group(3)), chunk=chunk, cards=[])
-            b["cards"].append(each)
+            ids, card = int(m.group(1)), int(m.group(3))
+            if card == 0:
+                out[ids] = dict(ids=ids, wall=wall, launches=nl, chunk=int(m.group(2)), cards=[])
+            out[ids]["cards"].append(each)
             continue
         i += 1
     for ids, _, _, ch in pps:   # a profile block comes before its pass's pp line, which names the chunk rows it walked
@@ -993,7 +1078,7 @@ def audio_work(n):
                                ("w13", H, 2 * I, L, True), ("w2", I, H, L, False)):
         add(g, 2 * n * k * c * cnt, cnt * (k * c * 2 + n * k * 2 + n * (c if silu else c * 4)))
     add("conv", 0.0, LC * n * (3 * H * 4 + H * 2))
-    add("attn_prep", 0.0, LA * n * (2 * H * 4 + H * 2 + 2 * (H // 2) * 2))
+    add("attention_step_prep", 0.0, LA * n * (2 * H * 4 + H * 2 + 2 * (H // 2) * 2))
     add("flash", 4 * 8 * 96 * span(n, 32) * LA, LA * n * (H * 2 + 2 * (H // 2) * 2 + H * 2))
     add("fold", 0.0, 2 * L * n * H * (4 + 2 + 2 + 2 + 2))   # partial in, residual in and out, the norm's in and out
     add("proj", 2 * n * (H * P + P * P),
@@ -1009,21 +1094,14 @@ def audio_blocks(path):
         t = re.match(r"^\| (\d+) \| (\d+) \| [\d.]+ \| ([\d.]+) \|", lines[i])
         if t:
             walls[int(t.group(1))] = float(t.group(3))
-        if lines[i].startswith("  per-launch trace"):
-            each = {}
-            i += 1
-            while i < len(lines):
-                t = re.match(r"^\s{4}(\S+)\s+(\S+)\s+(\d+)\s+([\d.]+)$", lines[i])
-                if not t:
-                    break
-                each[(t.group(1), t.group(2))] = [int(t.group(3)), float(t.group(4))]
-                i += 1
+        if lines[i].startswith("  per-launch trace: layer"):
+            rows, i = reader_trace(lines, i + 1)
             m = re.match(r"^audio: (\d+) s, (\d+) rows in ([\d.]+) ms .*?(\d+) L0 launches", lines[i]) \
                 if i < len(lines) else None
             if m:
                 s_ = int(m.group(1))
                 out.append(dict(seconds=s_, rows=int(m.group(2)), wall=walls.get(s_, float(m.group(3))),
-                                profiled=s_ not in walls, launches=int(m.group(4)), trace=each))
+                                profiled=s_ not in walls, launches=int(m.group(4)), trace=reader_stages(rows, True)))
             continue
         i += 1
     return out
@@ -1074,7 +1152,10 @@ def audio(a):
 def slabs_made(path, each, model, tp, int8):
     """the share of the linears' slabs the pass makes chunk by chunk: none where no launch makes them, else what the
     bytes kept at load (the profile's "resident ... slabs" line) leave"""
-    if not any(e.startswith(("pf_dequant_slab", "pf_int4_slab", "pf_requant_rot")) for _, e in each):
+    if PROMPT[model]["kind"] == "muse":   # four linears a layer, each launched once a chunk
+        count = lambda start: sum(nl for (_, e), (nl, _) in each.items() if e.startswith(start))
+        return count("residual_step_fp32_dequant") / max(count("linear_prompt_bf16"), 1)
+    if not any(e.startswith(("linear_unpack_int4", "linear_prompt_int8_requant")) for _, e in each):
         return 0.0
     kept = re.search(r"(?m)^prefill: resident (?:bf16|int8) \w+ slabs ([\d.]+)", open(path).read())
     m = PROMPT[model]
@@ -1106,7 +1187,7 @@ def prompt(a):
                 continue
             w = prompt_work(a.model, n, chunk, a.tp, a.int8, a.routed_bits,
                             slabs_made(a.profile, each, a.model, a.tp, a.int8),
-                            any(e.startswith("pf_tp_sum_i8") for _, e in each))
+                            any(e.startswith("cards_prompt_int8_rows_sum") for _, e in each))
             us, cnt = defaultdict(float), defaultdict(int)
             for (stage, entry), (nl, ms) in each.items():
                 g = prompt_group(a.model, stage, entry)
@@ -1149,10 +1230,10 @@ def draft_bytes(entry, v, reqs=None):
     variant's rings."""
     M = num(r"_M(\d+)", v) or num(r"_R(\d+)", v, 8)
     H = num(r"_H(\d+)", v, 2048)
-    if entry == "gemm_sm_rowsum":   # the 2-bit head past 8 rows: its rows' sums a 64-k group, read before the pass
+    if entry == "linear_rows_rowsum":   # the 2-bit head past 8 rows: its rows' sums a 64-k group, read before the pass
         k = num(r"_K(\d+)", v)
         return "candidate pass (2-bit head)", M * k * 2 + M * k // 64 * 4
-    if entry in ("gemm_sm", "gemm_sm_wide"):
+    if entry in ("linear_rows", "linear_rows_wide"):
         k, n, lay = num(r"_K(\d+)", v), num(r"_N(\d+)", v), num(r"_L(\d+)", v, 1)
         w = k * n * 288 / (16 * 64) if lay == 3 else k * n / 2 + k / 64 * n * 2
         b = w + M * k * 2 + M * n * 4
@@ -1161,21 +1242,21 @@ def draft_bytes(entry, v, reqs=None):
         if n == 256:
             return "rescore, top-16, selector", b
         return "layer linears", b
-    if entry in ("df_candidate_select1", "df_candidate_select2"):
+    if entry in ("drafter_candidate_select1", "drafter_candidate_select2"):
         n, c = num(r"_N(\d+)", v), num(r"_K(\d+)", v, 64)
         return "top-64", M * n * 4 if entry.endswith("1") else M * ((n + 4095) // 4096) * c * 8 + M * c * 4
-    if entry in ("df_rerank", "df_rerank_top", "df_rerank_merge", "df_select"):
-        if entry == "df_rerank":
+    if entry in ("drafter_rerank", "drafter_rerank_top", "drafter_rerank_merge", "drafter_select"):
+        if entry == "drafter_rerank":
             return "rescore, top-16, selector", M * num(r"_C(\d+)", v, 64) * (num(r"_K(\d+)", v) * 16 + 4)
-        if entry == "df_rerank_top":
+        if entry == "drafter_rerank_top":
             return "rescore, top-16, selector", M * num(r"_C(\d+)", v, 64) * 8 + M * 16 * 8
         return "rescore, top-16, selector", M * 16 * 8 * 2
-    if entry in ("df_attn_part", "df_attn_reduce"):
+    if entry in ("drafter_attn_part", "drafter_attn_reduce"):
         q, kv, d, r = num(r"Q(\d+)", v), num(r"KV(\d+)", v), num(r"_D(\d+)", v), num(r"_R(\d+)", v)
         # the partials {m, l, acc[D]} fp32 a q head, ring block of P positions and row: written by the part, read again
         # by the reduce
         parts = q * (r // num(r"_P(\d+)", v, 64)) * M * (d + 2) * 4
-        if entry == "df_attn_part":
+        if entry == "drafter_attn_part":
             # a request's own ring (its K and V, bf16): the batched forms (SEQS) bind four rings, eight at SEQS8 and M 64,
             # sixteen at SEQS16
             rings = 1
@@ -1184,64 +1265,61 @@ def draft_bytes(entry, v, reqs=None):
                 rings = min(reqs, rings) if reqs else rings
             return "attention + reduce", rings * r * kv * d * 2 * 2 + M * (q + 2 * kv) * d * 4 + parts
         return "attention + reduce", M * q * d * 4 * 2 + parts
-    if entry == "df_norm":
+    if entry == "drafter_prep_norm":
         return "norms", M * H * (4 + 4 + 2)
-    if entry == "gemv_bf16":   # DSpine's code bridge (a ROWG build's M is its group's rows; the weights read once)
+    if entry == "linear_step_bf16":   # DSpine's code bridge (a ROWG build's M is its group's rows; the weights read once)
         k, n = num(r"_K(\d+)", v), num(r"_N(\d+)", v)
         return "bridge linears (bf16)", k * n * 2 + M * k * 2 + M * n * 4
-    if entry in ("tp_send", "tp_sum"):   # a tp card's all-reduce: its rows' fp32 sums over the link (tp_send's bytes)
-        return "tp all-reduces", M * num(r"_K(\d+)", v) * 4 if entry == "tp_send" else 0
+    if entry in ("cards_step_send", "cards_step_sum"):   # a tp card's all-reduce: its rows' fp32 sums over the link (cards_step_send's bytes)
+        return "tp all-reduces", M * num(r"_K(\d+)", v) * 4 if entry == "cards_step_send" else 0
     I = num(r"_I(\d+)", v, 3 * H)
-    if entry == "df_silu_mul":
+    if entry == "drafter_prep_silu_mul":
         return "conv, q/k prep, SiLU, embed", M * I * 2 * 4 + M * I * 2
     return "conv, q/k prep, SiLU, embed", M * H * 4 * 3
 
 
+def read_recorded(path):
+    """(the file's title, its launches (binary, kernel, x, y, z, us, us nothing ran before it))"""
+    ls = []
+    for l in open(path):
+        w = l.split()
+        if w and w[0] == "launch":
+            ls.append((w[1], w[2], *map(int, re.split("[x,]", w[3])), float(w[4]), float(w[5])))
+    if not ls:
+        sys.exit(f"{path}: no launch lines")
+    return open(path).readline().strip(" #").strip(), ls
+
+
 def draft(a):
-    lines = open(a.profile).read().splitlines()
-    rx = re.compile(r"^launch draft (.+?)\s+([\d.]+) us\s+(\S+) (\S+) (\S+)$")
-    lists = {}
-    for l in lines:
-        m = rx.match(l)
-        if m:
-            lists.setdefault(m.group(1), []).append(m.groups()[1:])
-    if not lists:
-        sys.exit("no 'launch draft' lines (qwen4_dflash_rounds ... --launches)")
-    walls = {}
-    for l in lines:
-        m = re.match(r"^draft (.+?): ([\d.]+) ms wall", l)
-        if m:
-            walls[m.group(1)] = float(m.group(2))
+    """A drafter's recorded list (--requests: the requests it drafts for)."""
+    title, ls = read_recorded(a.profile)
     order = ["candidate pass (2-bit head)", "top-64", "rescore, top-16, selector", "attention + reduce",
              "layer linears", "bridge linears (bf16)", "tp all-reduces", "norms", "conv, q/k prep, SiLU, embed"]
-    print(f"{a.profile}: the drafter's lists, floor at {a.gbs:g} GB/s")
-    print("| list | group | launches | MB | floor ms | measured ms | floor / measured |")
-    print("|---|---|---|---|---|---|---|")
-    for name, ls in lists.items():
-        us, by, n = defaultdict(float), defaultdict(float), defaultdict(int)
-        reqs = num(r"^(\d+) requests", name)
-        for t, _, entry, v in ls:
-            g, b = draft_bytes(entry, v, reqs)
-            us[g] += float(t)
-            by[g] += b
-            n[g] += 1
-        fl_sum = 0.0
-        for g in order + sorted(set(us) - set(order)):
-            if g not in us:
-                continue
-            floor = by[g] / (a.gbs * 1e6)
-            if g == "tp all-reduces":   # a crossing's fixed cost each (the send's launches), the bytes at the link's rate
-                floor = sum(1 for _, _, e, _ in ls if e == "tp_send") * a.cross_us / 1000 + by[g] / (a.link_gbs * 1e6)
-            fl_sum += floor
-            print(f"| {name} | {g} | {n[g]} | {by[g] / 1e6:.1f} | {floor:.3f} | {us[g] / 1000:.3f} | "
-                  f"{floor / (us[g] / 1000) * 100:.0f} % |")
-        total = sum(us.values()) / 1000
-        print(f"| {name} | launches (sum) | {len(ls)} | {sum(by.values()) / 1e6:.1f} | {fl_sum:.3f} | {total:.3f} | "
-              f"{fl_sum / total * 100:.0f} % |")
-        if name in walls:
-            gap_floor = len(ls) * a.launch_us / 1000
-            print(f"| {name} | wall (host gaps {walls[name] - total:.3f}) | | | {fl_sum + gap_floor:.3f} | "
-                  f"{walls[name]:.3f} | {(fl_sum + gap_floor) / walls[name] * 100:.0f} % |")
+    us, by, n = defaultdict(float), defaultdict(float), defaultdict(int)
+    for v, entry, _, _, _, t, _ in ls:
+        g, b = draft_bytes(entry, v, a.requests)
+        us[g] += t
+        by[g] += b
+        n[g] += 1
+    print(f"{title}; the drafter's list, floor at {a.gbs:g} GB/s")
+    print("| group | launches | MB | floor ms | measured ms | floor / measured |")
+    print("|---|---|---|---|---|---|")
+    fl_sum = 0.0
+    for g in order:
+        if g not in us:
+            continue
+        floor = by[g] / (a.gbs * 1e6)
+        if g == "tp all-reduces":   # a crossing's fixed cost each (the send's launches), the bytes at the link's rate
+            floor = sum(l[1] == "cards_step_send" for l in ls) * a.cross_us / 1000 + by[g] / (a.link_gbs * 1e6)
+        fl_sum += floor
+        print(f"| {g} | {n[g]} | {by[g] / 1e6:.1f} | {floor:.3f} | {us[g] / 1000:.3f} | "
+              f"{floor / (us[g] / 1000) * 100:.0f} % |")
+    total, idle = sum(us.values()) / 1000, sum(l[6] for l in ls) / 1000
+    gap_floor = len(ls) * a.launch_us / 1000
+    print(f"| launches (sum) | {len(ls)} | {sum(by.values()) / 1e6:.1f} | {fl_sum:.3f} | {total:.3f} | "
+          f"{fl_sum / total * 100:.0f} % |")
+    print(f"| start to end (idle {idle:.3f}) | | | {fl_sum + gap_floor:.3f} | {total + idle:.3f} | "
+          f"{(fl_sum + gap_floor) / (total + idle) * 100:.0f} % |")
 
 
 MUSE = dict(H=6656, q=32, kv=2, hd=128, I=19968, V=202048, layers=52, window=2048, wgroup=256, kvgroup=32,
@@ -1253,8 +1331,9 @@ MUSE_GROUPS = ["linears q|k|v|g", "linears o_proj", "linears gate|up", "linears 
                "drafter top 16, selector", "other"]
 
 
-def muse_launches(ls, depth, reqs, at=0):
-    """(group, {dtype: FLOPs}, {memory: bytes}, crossings) of each launch (variant, entry, x, y, z) of a pass or list."""
+def muse_launches(ls, depth, reqs, at=0, list_rows=0):
+    """(group, {dtype: FLOPs}, {memory: bytes}, crossings) of each launch (variant, entry, x, y, z) of a pass or list. A
+    list of `list_rows` rows attends in launches of fewer: each reads the K and V of the requests its rows are of."""
     m, d = MUSE, MUSE["draft"]
     H, hd = m["H"], m["hd"]
     names = " ".join(v for v, *_ in ls)
@@ -1266,66 +1345,67 @@ def muse_launches(ls, depth, reqs, at=0):
     for v, e, x, y, z in ls:
         M = num(r"_M(\d+)", v, rows) or rows
         f, b, cross = {}, {}, 0
-        prompt = "_M4096_" in v or "_pf_" in v or v.startswith("pf_")
-        if e == "muse_embed":
+        prompt = "_M4096_" in v or "_prompt_" in v or v.startswith("linear_unpack_")
+        if e == "residual_step_fp32_embed":
             g, rows = "embedding, taps", y
             if prompt:
                 pos, C = pos + C, y
             b = dict(bytes=y * (i4k(H, 1) + H * 2))
-        elif e in ("muse_sm_fq4", "muse_sm_bf16") or e.startswith("muse_sm_fq4"):
+        elif e in ("linear_rows_int4_offset", "linear_rows_bf16"):
             col = 32 if "_C2" in v else 16
             n = x * col
-            if e == "muse_sm_bf16":
+            if e == "linear_rows_bf16":
                 k, g, w = H, "drafter convolutions (bf16 linears)", H * n * 2
             else:
                 k = H
                 if n == V:
                     g = "head"
-                elif prev in ("df_qkv_prep", "df_attn_part", "df_attn_reduce", "df_conv_prep", "df_silu_mul") or \
+                elif prev in ("drafter_prep_qkv", "drafter_attn_part", "drafter_attn_reduce", "drafter_prep_conv", "drafter_prep_silu_mul") or \
                         "drafter" in (out[-1][0] if out else ""):
                     g = "drafter linears"
-                    k = d["q"] // t * d["hd"] if prev == "df_attn_reduce" else d["I"] // t if prev == "df_silu_mul" else H
+                    k = d["q"] // t * d["hd"] if prev == "drafter_attn_reduce" else d["I"] // t if prev == "drafter_prep_silu_mul" else H
                 elif n == H:
-                    k, g = (I, "linears down") if prev == "muse_swiglu_q_sg" else (qn, "linears o_proj")
+                    k, g = (I, "linears down") if prev == "residual_step_fp32_swiglu_quant_sg" else (qn, "linears o_proj")
                 else:
                     g = "linears gate|up" if n == 2 * I else "linears q|k|v|g"
                 w = i4k(k, n)
             r = 32 if "_M32" in v else 8 if v.endswith("_M8") else min(rows, 16) or 16
             f = dict(bf16=2.0 * r * k * n)
             b = dict(bytes=w + r * (k * 2 + n * 4))
-        elif "pf_gemm" in e:
-            n = y * (64 if "fq4" in e else 256)
+        elif e.startswith("linear_prompt_"):
+            n = y * (64 if e == "linear_prompt_int4_offset" else 256)
             c = C
             if n == H:
-                k, g = (I, "linears down") if prev.startswith("muse_swiglu") else (qn, "linears o_proj")
+                k, g = (I, "linears down") if prev.startswith("residual_step_fp32_swiglu") else (qn, "linears o_proj")
             else:
                 k, g = H, "linears gate|up" if n == 2 * I else "linears q|k|v|g"
-            i8 = "w4a8" in e
+            i8 = e == "linear_prompt_int8_int4_offset"
             f = {"int8" if i8 else "bf16": 2.0 * c * k * n}
-            b = dict(bytes=(k * n * 2 if e == "pf_gemm" else i4k(k, n)) + c * (k * (1 if i8 else 2) + n * 2))
-        elif e == "muse_dequant":
+            b = dict(bytes=(k * n * 2 if e == "linear_prompt_bf16" else i4k(k, n)) + c * (k * (1 if i8 else 2) + n * 2))
+        elif e == "residual_step_fp32_dequant":
             g, b = "unpacking the weights", dict(bytes=i4k(y * 8, x * 256) + y * 8 * x * 256 * 2)
-        elif e.startswith("muse_attn_prep"):
+        elif e.startswith("residual_step_fp32_prep"):
             g, w = "attention prep", (2 * qn + 2 * kvn) * (2 if prompt else 4)
             b = dict(bytes=y * (w + 2 * qn * 2 + (kv4 if "_W0" in v else 2 * kvn * 2)))
-        elif e in ("muse_attn_decode", "muse_attn_decode_shared"):
+        elif e in ("attention_step_fp32", "attention_step_fp32_shared"):
             sl = "_W2048" in v
             n = min(depth, m["window"]) if sl else depth
             blocks = -(-n // 64) if sl else min(y, -(-n // 32))
             g = "attention, sliding" if sl else "attention, global"
             f = dict(bf16=M * n * (qn * 2 * 3))   # the scores, the values by a high and a low half of the weights
-            b = dict(bytes=reqs * n * (2 * kvn * 2 if sl else kv4) + M * qn * 2 + M * qn // hd * blocks * (hd + 2) * 4)
-        elif e.startswith("muse_attn_reduce"):
+            of = max(1, reqs * M / list_rows) if list_rows > M else reqs
+            b = dict(bytes=of * n * (2 * kvn * 2 if sl else kv4) + M * qn * 2 + M * qn // hd * blocks * (hd + 2) * 4)
+        elif e.startswith("attention_step_fp32_reduce"):
             sl = "_W2048" in v
             n = min(depth, m["window"]) if sl else depth
             blocks = -(-n // 64) if sl else min(256 * t, -(-n // 32))
             g, b = "attention reduce + gate", dict(bytes=M * (qn // hd * blocks * (hd + 2) * 4 + qn * 4))
-        elif e in ("muse_quant_row", "muse_gate_q_tab"):
+        elif e in ("residual_step_fp32_quant_row", "residual_step_fp32_gate_quant_tab"):
             c = y
-            g, b = "attention reduce + gate", dict(bytes=c * qn * (4 if e == "muse_quant_row" else 5 if "_I8" in v else 6))
-        elif e == "muse_kv_widen":
+            g, b = "attention reduce + gate", dict(bytes=c * qn * (4 if e == "residual_step_fp32_quant_row" else 5 if "_I8" in v else 6))
+        elif e == "residual_step_fp32_kv_widen":
             g, b = "K and V widened", dict(bytes=x * 16 * (kv4 + 2 * kvn * 2))
-        elif e == "muse_pf_flash_attn":
+        elif e == "attention_prompt_fp32":
             sl = "_W2048" in v
             c = x * 2
             p0 = pos + (0 if sl else sub)   # a global layer's rows go in several launches
@@ -1336,61 +1416,132 @@ def muse_launches(ls, depth, reqs, at=0):
             g = "attention, sliding" if sl else "attention, global"
             f = dict(bf16=keys * qn * 4.0)
             b = dict(bytes=n * 2 * kvn * 2 + c * qn * 4)
-        elif e.startswith("muse_post_a"):
+        elif e.startswith("residual_step_fp32_post_a"):
             if e.endswith("_tp") and not prompt:
                 g, b, cross = "tp exchange", dict(bytes=M * H * 6, link=M * H * 2), 1
-            elif e.startswith("muse_post_add"):
+            elif e.startswith("residual_step_fp32_post_add"):
                 g = "norms, residual"
                 b = dict(bytes=y * H * (2 * (2 if e.endswith("_tp") else 1) + 4 + (1 if "_I8" in v else 2)) + H * 8)
             else:
                 g, b = "norms, residual", dict(bytes=M * H * 6)
-        elif e == "muse_post_h":
+        elif e == "residual_step_fp32_post_h":
             g, b = "norms, residual", dict(bytes=M * H * 6 + H * 8)
-        elif e in ("muse_post_norm_q", "muse_norm_q"):
+        elif e.startswith("residual_step_fp32_post_") and e != "residual_step_fp32_post_norm_quant":   # the three phases in one launch
+            g, b = "norms, residual", dict(bytes=M * H * 10 + H * 12)
+            if e.endswith("_tp"):   # with the sum of the cards' halves: the peer's rows cross the link
+                g, b["link"], cross = "tp exchange", M * H * 2, 1
+        elif e in ("residual_step_fp32_post_norm_quant", "residual_step_fp32_norm_quant"):
             c = y if prompt else M
             g, b = "norms, residual", dict(bytes=c * H * (3 if "_I8" in v else 4) + H * 4)
-        elif e.startswith("muse_swiglu"):
+        elif e.startswith("residual_step_fp32_swiglu"):
             c = y
             g, b = "SwiGLU", dict(bytes=c * I * ((2 * 2 + (1 if "_I8" in v else 2)) if prompt else 10))
-        elif e == "muse_head" or "argmax" in e:
-            g, b = "head", dict(bytes=0 if "stage2" in e else y * V * (8 if e == "muse_head" else 4))
-        elif e in ("muse_df_tap_copy", "muse_df_embed"):
-            g, b = "embedding, taps", dict(bytes=y * H * (4 if e == "muse_df_tap_copy" else 6))
-        elif e == "muse_df_mail_sum":
+        elif e == "residual_step_fp32_head" or "argmax" in e:
+            g, b = "head", dict(bytes=0 if "stage2" in e else y * V * (8 if e == "residual_step_fp32_head" else 4))
+        elif e in ("embedding_int4_offset_tap_copy", "embedding_int4_offset"):
+            g, b = "embedding, taps", dict(bytes=y * H * (4 if e == "embedding_int4_offset_tap_copy" else 6))
+        elif e in ("embedding_int4_offset_mail_sum", "embedding_int4_offset_sum_row"):
             g, b, cross = "tp exchange", dict(bytes=y * H * 8, link=y * H * 2), 1
-        elif e in ("muse_df_topk_send", "muse_df_topk_merge"):
+        elif e in ("embedding_int4_offset_topk_send", "embedding_int4_offset_topk_merge"):
             g, b, cross = "tp exchange", dict(bytes=x * 16 * 8, link=x * 16 * 8), 1
-        elif e in ("df_attn_part", "df_attn_reduce", "df_qkv_prep"):
+        elif e in ("drafter_attn_part", "drafter_attn_reduce", "drafter_prep_qkv"):
             q, kv = d["q"] // t * d["hd"], d["kv"] // t * d["hd"]
             r = num(r"_M(\d+)", v, 16)
             parts = d["q"] // t * (d["ring"] // 64) * r * (d["hd"] + 2) * 4
             n = min(depth, d["ring"])
             g = "drafter attention"
-            b = dict(bytes=dict(df_attn_part=(z if z > 1 else 1) * n * kv * 4 + r * q * 6 + parts,
-                                df_attn_reduce=parts + r * (q * 4 + 2 * kv * 4 + q * 2),
-                                df_qkv_prep=r * ((q + 2 * kv) * 4 + q * 10 + 2 * kv * 4))[e])
-        elif e in ("df_norm", "df_conv_prep", "df_conv_add", "df_silu_mul"):
+            b = dict(bytes=dict(drafter_attn_part=(z if z > 1 else 1) * n * kv * 4 + r * q * 6 + parts,
+                                drafter_attn_reduce=parts + r * (q * 4 + 2 * kv * 4 + q * 2),
+                                drafter_prep_qkv=r * ((q + 2 * kv) * 4 + q * 10 + 2 * kv * 4))[e])
+        elif e in ("drafter_prep_norm", "drafter_prep_conv", "drafter_prep_conv_add", "drafter_prep_silu_mul"):
             r = y
             g = "drafter norms, glue"
-            b = dict(bytes=r * (d["I"] // t * 10 if e == "df_silu_mul" else H * (10 if e == "df_norm" else 8 if e == "df_conv_prep" else 12)))
-        elif e.startswith("df_topk") or e == "df_select":
-            g, b = "drafter top 16, selector", dict(bytes=y * V * 4 if e.endswith("stage1") else 0)
+            b = dict(bytes=r * (d["I"] // t * 10 if e == "drafter_prep_silu_mul" else H * (10 if e == "drafter_prep_norm" else 8 if e == "drafter_prep_conv" else 12)))
+        elif e.startswith(("drafter_topk", "drafter_candidate_select")) or e == "drafter_select":
+            g, b = "drafter top 16, selector", dict(bytes=y * V * 4 if e.endswith(("stage1", "select1")) else 0)
         else:
             g = "other"
-        if e.startswith("muse_") or e.startswith("df_") or "gemm" in e:
-            if e != "muse_dequant":
+        if e.startswith(("residual_step_fp32_", "attention_step_fp32", "attention_prompt_fp32", "embedding_int4_offset", "drafter_", "linear_rows", "linear_prompt_")):
+            if e != "residual_step_fp32_dequant":
                 prev = e
         out.append((g, f, b, cross))
     return out, t
 
 
+def muse_step(a):
+    """Muse Glimmer 1.5's step, from b70-decode --profile: the grids recorded() reads follow from the walk."""
+    lines, wall = step_launches(a.profile, a.rows)
+    mine = [l for l in lines if l[2] == a.device]
+    tp = any(l[2] == "1" for l in lines)
+    embeds = [l[4] == "residual_step_fp32_embed" for l in mine]
+    starts = [i for i, e in enumerate(embeds) if e and not (i and embeds[i - 1])]   # a list of 32 rows embeds in two launches
+    mine = mine[:starts[1]] if len(starts) > 1 else mine   # the steps ran lists of several row counts: the first one's
+    rows = sum(num(r"_M(\d+)", l[5], 1) for i, l in enumerate(mine) if embeds[i])
+    m, t = MUSE, 2 if tp else 1
+    linears = [2 * (m["q"] + m["kv"]) // t * m["hd"], m["H"], 2 * m["I"] // t, m["H"]]
+    ls, at, layer = [], 0, None
+    for _, us, _, lay, e, v in mine:
+        at, layer = (0, lay) if lay != layer else (at, layer)
+        x, y = 1, min(rows, num(r"_M(\d+)", v, rows))
+        if e.startswith("linear_rows"):
+            x = (m["V"] // t if lay == "--" else linears[at]) // (32 if "_C2" in v else 16)
+            at += 1
+        elif e.startswith("attention_step_fp32"):
+            y = num(r"_T(\d+)", v, 1)
+        ls.append((v + ("_TP" if tp else ""), e, x, y, 1, us, 0.0))
+    muse_table(a, f"{a.profile} (muse-glimmer-1.5): a {rows}-row list at depth {a.depth}", ls,
+               wall - sum(l[5] for l in ls) / 1000 if wall and len(starts) == 1 else None, rows)
+
+
+def muse_prompt_work(n, chunk, tp, int8, made):
+    """group -> Work of Muse Glimmer 1.5's n-row prompt pass on one card, from the launches its walk makes"""
+    m, t = MUSE, 2 if tp else 1
+    H, I, q, kv = m["H"], m["I"] // t, m["q"] // t * m["hd"], m["kv"] // t * m["hd"]
+    P, slide = "residual_step_fp32_M4096_" + ("I8_" if int8 else "") + ("_TP" if tp else ""), f"_W{m['window']}"
+    w = {}
+    for pos in range(0, n, chunk):
+        c = min(chunk, n - pos)
+        gemm = lambda cols: (P, "linear_prompt_int8_int4_offset" if int8 else "linear_prompt_bf16", c // 8, cols // 256, 1)
+        add = (P, "residual_step_fp32_post_add_quant" + ("_tp" if tp else ""), 1, c, 1)
+        ls = [(P, "residual_step_fp32_embed", 1, c, 1), (P, "residual_step_fp32_norm_quant", 1, c, 1)]
+        for layer in range(m["layers"]):
+            wide = layer % 4 == 3   # a layer in four attends every position
+            ls += [gemm(2 * (q + kv)), (P + ("_W0" if wide else slide), "residual_step_fp32_prep", 1, c, 1)]
+            ls += [(P, "residual_step_fp32_kv_widen", (pos + c) // 16, 1, 1)] if wide else []
+            ls += [(P + ("" if wide else slide), "attention_prompt_fp32", c // 2, 1, 1), (P, "residual_step_fp32_gate_quant_tab", 1, c, 1),
+                   gemm(H), add, gemm(2 * I), (P, "residual_step_fp32_swiglu_quant_tab", 1, c, 1), gemm(H), add]
+        for g, f, b, _ in muse_launches(ls, n, 1, pos)[0]:
+            w.setdefault(MUSE_PROMPT.get(g, g), Work()).kinds.append((f, b))
+        for k, cols in ((H, 2 * (q + kv)), (q, H), (H, 2 * I), (I, H)) if not int8 else ():
+            w.setdefault("unpacking the weights", Work()).kinds.append(
+                ({}, dict(bytes=m["layers"] * made * k * cols * (0.5 + 4 / m["wgroup"] + 2))))
+    w["head"] = Work()
+    w["head"].kinds.append(({"bf16": 2.0 * 8 * H * m["V"] // t}, dict(bytes=H * m["V"] // t * (0.5 + 4 / m["wgroup"]))))
+    return w
+
+
+MUSE_PROMPT = {"linears q|k|v|g": "dense linears", "linears o_proj": "dense linears", "linears gate|up": "dense linears",
+               "linears down": "dense linears", "attention, sliding": "attention core", "attention, global": "attention core"}
+
+
+def muse_prompt_group(entry):
+    for start, g in (("linear_prompt_bf16", "dense linears"), ("linear_prompt_int", "dense linears"), ("residual_step_fp32_dequant", "unpacking the weights"),
+                     ("attention_prompt_fp32", "attention core"), ("residual_step_fp32_prep", "attention prep"),
+                     ("residual_step_fp32_gate_quant", "attention reduce + gate"), ("residual_step_fp32_kv_widen", "K and V widened"),
+                     ("residual_step_fp32_swiglu", "SwiGLU"), ("residual_step_fp32_embed", "embedding, taps"), ("residual_step_fp32_norm", "norms, residual"),
+                     ("residual_step_fp32_post_", "norms, residual"), ("linear_rows", "head"), ("residual_step_fp32_head", "head"), ("head_argmax", "head"), ("cards_step_argmax", "head")):
+        if entry.startswith(start):
+            return g
+    return "other"
+
+
 def recorded(a):
-    ls = []
-    for l in open(a.profile):
-        w = l.split()
-        if w and w[0] == "launch":
-            ls.append((w[1], w[2], *map(int, re.split("[x,]", w[3])), float(w[4]), float(w[5])))
-    work, t = muse_launches([l[:5] for l in ls], a.depth, a.requests or 1, a.at)
+    title, ls = read_recorded(a.profile)
+    muse_table(a, title, ls, sum(l[6] for l in ls) / 1000)
+
+
+def muse_table(a, title, ls, idle, list_rows=0):
+    work, t = muse_launches([l[:5] for l in ls], a.depth, a.requests or 1, a.at, list_rows)
     peak = {"bf16": 32 * 2048 * a.ghz * 1e9, "int8": 2 * 32 * 2048 * a.ghz * 1e9}
     us, n, fl, fp, by = defaultdict(float), defaultdict(int), defaultdict(Floor), defaultdict(float), defaultdict(float)
     for (g, f, b, cross), l in zip(work, ls):
@@ -1400,8 +1551,8 @@ def recorded(a):
                   link=b.get("link", 0) / (a.link_gbs * 1e6) + cross * a.cross_us / 1000, launches=a.launch_us / 1000)
         fp[g] += sum(f.values())
         by[g] += b.get("bytes", 0)
-    total, idle = sum(us.values()) / 1000, sum(l[6] for l in ls) / 1000
-    print(f"{open(a.profile).readline().strip(' #').strip()}; {'a tp card' if t == 2 else 'one card'}")
+    total = sum(us.values()) / 1000
+    print(f"{title}; {'a tp card' if t == 2 else 'one card'}")
     print("| group | launches | GFLOP | MB | floor ms | measured ms | % of floor | over the floor, ms | bound by |")
     print("|---|---|---|---|---|---|---|---|---|")
     tot = 0.0
@@ -1413,17 +1564,19 @@ def recorded(a):
                   f"{ms - x:.2f} | {fl[g].bound()} |")
     print(f"| launches (sum) | {len(ls)} | {sum(fp.values()) / 1e9:,.0f} | {sum(by.values()) / 1e6:,.0f} | {tot:.2f} | {total:.2f} | "
           f"{tot / total * 100:.0f} % | {total - tot:.2f} | |")
-    print(f"| nothing ran on the card | | | | 0.00 | {idle:.2f} | | {idle:.2f} | |")
-    sent = sum(l[3] * MUSE["H"] * 2 for l in ls if l[1] == "muse_post_add_q_tp")
+    if idle is not None:
+        print(f"| nothing ran on the card | | | | 0.00 | {idle:.2f} | | {idle:.2f} | |")
+    sent = sum(l[3] * MUSE["H"] * 2 for l in ls if l[1] == "residual_step_fp32_post_add_quant_tp")
     if sent:
         print(f"| (beside the launches: rows to the other card) | | | {sent / 1e6:,.0f} | {sent / (a.link_gbs * 1e6):.2f} | | | | link |")
-    print(f"| start to end | | | | {tot:.2f} | {total + idle:.2f} | {tot / (total + idle) * 100:.0f} % | {total + idle - tot:.2f} | |")
+    if idle is not None:
+        print(f"| start to end | | | | {tot:.2f} | {total + idle:.2f} | {tot / (total + idle) * 100:.0f} % | {total + idle - tot:.2f} | |")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("profile")
-    ap.add_argument("--model", default="qwen4-35b-a3b", choices=sorted(set(MODELS) | set(PROMPT) | {"muse-glimmer-1.5"}))
+    ap.add_argument("--model", default="qwen4-35b-a3b", choices=sorted(set(MODELS) | set(PROMPT)))
     ap.add_argument("--device", default="0")
     ap.add_argument("--wall", type=float, help="the list's wall ms when the file has no wall line")
     ap.add_argument("--experts", type=float, help="distinct routed experts a layer")
@@ -1438,20 +1591,20 @@ def main():
                     help="--prompt: loads that hit the card's caches (measured ~3.0 TB/s in a gathered attention)")
     ap.add_argument("--launch-us", type=float, default=0.45,
                     help="a replayed list's launch with no work (measured 0.434-0.464 us)")
-    ap.add_argument("--tp", action="store_true", help="Inkling: the profile is a tp card's (half the bytes)")
+    ap.add_argument("--tp", action="store_true", help="--prompt: the profile is a tp card's")
     ap.add_argument("--rows", type=int, help="the list size to read when the file holds several (default: the first)")
     ap.add_argument("--requests", type=int, help="a several-requests row list: its requests (each its own K, V and state)")
-    ap.add_argument("--prompt", action="store_true", help="the prompt pass's profile (B70_PREFILL_PROFILE=2)")
+    ap.add_argument("--prompt", action="store_true", help="the prompt pass of the profile")
     ap.add_argument("--int8", action="store_true", help="--prompt: the run's --prefill-backend l0-int8")
     ap.add_argument("--tps", help="--prompt: the unprofiled run's rate a length, 4096=10235,32768=9521")
     ap.add_argument("--routed-bits", type=int, default=4, choices=(3, 4),
                     help="--prompt, qwen4_exp: the routed experts' bits (3: Flash-Next's int3 export)")
     ap.add_argument("--ghz", type=float, default=2.8, help="--prompt: the clock the matrix peak is taken at")
     ap.add_argument("--chunk", type=int, default=4096, help="--prompt with no profile: the chunk rows")
-    ap.add_argument("--draft", action="store_true", help="the DFlash drafter's lists (qwen4_dflash_rounds --launches)")
+    ap.add_argument("--draft", action="store_true", help="the profile is a recorded list of a DFlash drafter")
     ap.add_argument("--audio", action="store_true", help="--prompt: d1-Omni-2B's audio encoder (--audio-seconds runs)")
     ap.add_argument("--at", type=int, default=0, help="--recorded: the position of a prompt pass's first row")
-    ap.add_argument("--recorded", action="store_true", help="the profile is a file of launch lines (Muse Glimmer 1.5)")
+    ap.add_argument("--recorded", action="store_true", help="the profile is a recorded list of Muse Glimmer 1.5")
     a = ap.parse_args()
     if a.recorded:
         return recorded(a)
@@ -1463,35 +1616,25 @@ def main():
         return audio(a) if a.audio else prompt(a)
     if a.model == "inkling-2-mini":
         return inkling(a)
+    if a.model == "muse-glimmer-1.5":
+        return muse_step(a)
     model = use_model(a.model)
     global LIST, DEPTH, REQUESTS
     LIST, DEPTH, REQUESTS = a.list, a.depth, a.requests or 0
-    lines = open(a.profile).read().splitlines()
-    rx = re.compile(r"^launch (\d+)-row\s+([\d.]+) us\s+d(\d+) (\S+) (\S+) (\S+)")
-    launches = [m.groups() for m in map(rx.match, lines) if m]
-    if not launches:
-        sys.exit("no launch lines (run the probe with --launches)")
-    rows = a.rows or int(launches[0][0])
-    launches = [l for l in launches if int(l[0]) == rows]
-    if not launches:
-        sys.exit(f"no {rows}-row launch lines")
-    tp = any(l[2] == "1" for l in launches)
-    wall = a.wall
-    for l in lines:
-        m = re.match(r"^%d-row list: ([\d.]+) ms wall" % rows, l)
-        if m and wall is None:
-            wall = float(m.group(1))
+    launches, wall = step_launches(a.profile, a.rows)
+    rows, tp = launches[0][0], any(l[2] == "1" for l in launches)
+    wall = a.wall if a.wall is not None else wall
     if a.experts is not None:
         experts = a.experts
     elif a.model == "qwen4-35b-a3b":
-        experts = 32.8 if rows <= 8 else 61.0
+        experts = min(rows * model["top_k"], 32.8 if rows <= 8 else 61.0)
     else:
         experts = rows * model["top_k"]
     mine = [l for l in launches if l[2] == a.device]
-    qsa_layers = {l[3] for l in mine if l[4] == "q4_qsa_attn"}
-    attn_layers = {l[3] for l in mine if l[4] in ("attn_decode_v2", "attn_verify_dpas")}
+    qsa_layers = {l[3] for l in mine if l[4] == "sparse_attention_step"}
+    attn_layers = {l[3] for l in mine if l[4].removesuffix("_kv8") in ("attention_step_walk", "attention_rows")}
     for _, _, _, _, entry, v in mine:
-        if entry.startswith("gemm_sm"):
+        if entry.startswith("linear_rows"):
             SPLITS[num(r"_N(\d+)", v)] = num(r"_S(\d+)_L", v, 1)
     us, by, n, floor = defaultdict(float), defaultdict(float), defaultdict(int), defaultdict(Floor)
     mem = 0.0   # the floor of the bytes alone: the launches' own cost is the wall's row below
@@ -1512,33 +1655,12 @@ def main():
         us[g] += float(t)
         by[g] += b
         n[g] += 1
-    total = sum(us.values()) / 1000
     print(f"{a.profile} ({a.model}): {rows}-row list, {'tp card ' + a.device if tp else 'one card'}, {experts:g} routed experts a "
           f"layer, floor at {a.gbs:g} GB/s")
-    print(f"| group | launches | MB a card | floor ms | measured ms | floor / measured | bound by |")
-    print(f"|---|---|---|---|---|---|---|")
     order = ["MoE (routed + shared)", "HC", "MLP linears", "GDN linears", "GDN core", "QSA linears", "QSA core",
              "attention linears", "attention core", "head", "tp exchange", "norms, residual, SiLU", "PLE, taps",
              "host tables (embed, n-gram)"]
-    fl_sum = 0.0
-    for g in order + sorted(set(us) - set(order)):
-        if g not in us:
-            continue
-        fl = floor[g].ms()
-        fl_sum += fl
-        share = fl / (us[g] / 1000)
-        mark = " **under 60 %**" if share < 0.6 else ""
-        print(f"| {g} | {n[g]} | {by[g] / 1e6:.1f} | {fl:.3f} | {us[g] / 1000:.3f} | {share * 100:.0f} %{mark} | "
-              f"{floor[g].bound()} |")
-    print(f"| launches (sum) | {len(mine)} | {sum(by.values()) / 1e6:.1f} | {fl_sum:.3f} | {total:.3f} | "
-          f"{fl_sum / total * 100:.0f} % | |")
-    if wall is not None:
-        gap_floor = len(mine) * a.launch_us / 1000
-        gaps = wall - total
-        mark = " **under 60 %**" if gaps > 0 and gap_floor / gaps < 0.6 else ""
-        print(f"| host gaps (wall - sum) | | | {gap_floor:.3f} | {gaps:.3f} | "
-              f"{gap_floor / gaps * 100 if gaps > 0 else 100:.0f} %{mark} | launches |")
-        print(f"| wall | | | {mem + gap_floor:.3f} | {wall:.3f} | {(mem + gap_floor) / wall * 100:.0f} % | |")
+    step_table(a, us, by, n, floor, order + sorted(set(us) - set(order)), wall, mem)
 
 
 if __name__ == "__main__":

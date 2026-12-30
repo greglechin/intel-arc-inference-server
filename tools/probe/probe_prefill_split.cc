@@ -6,14 +6,14 @@
 // The distinct-layer walk (probe_fused_small --weights layers): each of Qwen3.8's five int4 linear
 // families gets one live allocation of independent synthetic weights per layer (the model's shapes
 // and footprint), visited in ascending order; families run one after another. Arms per family:
-//   l0          runtime/prefill/linear_l0.cc's walk at M rows: per 1024-column slab pf_dequant_slab,
-//               then gemm_l0 (pf_gemm above 1024 rows; gate||up with its SiLU epilogue)
+//   l0          model/qwen38/linear_l0.cc's walk at M rows: per 1024-column slab linear_unpack_int4_1024,
+//               then gemm_l0 (linear_prompt_bf16 above 1024 rows; gate||up with its SiLU epilogue)
 //   l0_dq       the walk's dequants alone
 //   l0_gemm     the walk's GEMMs alone (each slab reads the slab buffer as it stands)
-//   i8          runtime/prefill/int8.cc's walk: pf_quant_had once, then per slab (as many 1024-column slabs as
-//               the w8 scratch holds at K) pf_requant_rot and
-//               pf_gemm_i8 (plain, or gate||up's SiLU form), with each layer's own column scales
-//               (pf_colmax_rot + the host finish, as Int8State::compute_scales)
+//   i8          mqb/prefill/int8.cc's walk: linear_prompt_int8_quant once, then per slab (as many 1024-column slabs as
+//               the w8 scratch holds at K) linear_prompt_int8_requant and
+//               linear_prompt_int8 (plain, or gate||up's SiLU form), with each layer's own column scales
+//               (linear_prompt_int8_colmax + the host finish, as Int8State::compute_scales)
 //   i8_quant / i8_requant / i8_gemm   its three kernels alone
 // Sanity, before timing: layer 0's i8 output against l0's (the same linear, int8 vs bf16
 // arithmetic) must agree to a few per cent RMS - an int8 arm computing nothing would fail it.
@@ -43,24 +43,24 @@
 #include <vector>
 
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gemm_l0.h"
-#include "runtime/prefill/int8.h"
-#include "runtime/prefill/int8_signs.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/gemm_l0.h"
+#include "mqb/prefill/int8.h"
+#include "mqb/prefill/int8_signs.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::pad256;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::pad256;
+using mqb::prefill::PtrArg;
 
-constexpr uint32_t kNs = kernels::kPfSlabWidth;
+constexpr uint32_t kNs = kernels::linear::kPfSlabWidth;
 constexpr uint32_t kMaxRows = 4096;
 constexpr uint32_t kMaxK = 17408;
 constexpr uint32_t kRot = 1024;
@@ -122,8 +122,8 @@ double gflop(const Shape& sh, uint32_t M) { return 2.0 * M * double(sh.K) * sh.N
 // arm -> rows -> median whole-walk GPU ms
 using Table = std::map<std::string, std::map<uint32_t, double>>;
 
-Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefill::KernelCache& kc,
-                runtime::prefill::Int8State& q, const Shape& sh, const std::vector<uint32_t>& rows, int rounds,
+Table run_shape(l0::Context& ctx, mqb::prefill::Context& cx, mqb::prefill::KernelCache& kc,
+                mqb::prefill::Int8State& q, const Shape& sh, const std::vector<uint32_t>& rows, int rounds,
                 std::mt19937& rng) {
   const uint32_t K = sh.K, N = sh.N;
   const size_t w_u32 = sh.layout == 0 ? size_t(K / 8) * N : size_t(N / 16) * (K / 64) * 136;
@@ -141,7 +141,7 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   };
   const l0::Mem& bits = q.sign_bits(K);
   const l0::Mem& sgn = q.signs_f32(K);
-  l0::Kernel& colmax_k = kc(kernels::pf_requant_rot_variant(sh.layout), "pf_colmax_rot");
+  l0::Kernel& colmax_k = kc(kernels::linear::pf_requant_rot_variant(sh.layout), "linear_prompt_int8_colmax");
   std::vector<std::unique_ptr<Layer>> bank;
   l0::Mem colmax(ctx, l0::MemKind::Device, size_t(N) * 4);
   std::vector<uint32_t> zero(N, 0u), mx(N);
@@ -186,10 +186,10 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   l0::Mem ts(ctx, l0::MemKind::Host, 64);
   uint64_t* stamp = ts.as<uint64_t>();
 
-  l0::Kernel& dq = kc(kernels::pf_dequant_slab_variant(K, N, sh.layout), "pf_dequant_slab");
-  l0::Kernel& quant = kc(kernels::pf_quant_had_variant(K), "pf_quant_had");
-  l0::Kernel& requant = kc(kernels::pf_requant_rot_variant(sh.layout), "pf_requant_rot");
-  l0::Kernel& gemm8 = kc(kernels::pf_gemm_i8_variant(sh.silu), "pf_gemm_i8");
+  l0::Kernel& dq = kc(kernels::linear::pf_dequant_slab_variant(K, N, sh.layout), "linear_unpack_int4_1024");
+  l0::Kernel& quant = kc(kernels::linear::pf_quant_had_variant(K), "linear_prompt_int8_quant");
+  l0::Kernel& requant = kc(kernels::linear::pf_requant_rot_variant(sh.layout), "linear_prompt_int8_requant");
+  l0::Kernel& gemm8 = kc(kernels::linear::pf_gemm_i8_variant(sh.silu), "linear_prompt_int8");
   // int8.cc's slab: the whole 1024-column slabs the w8 scratch holds at this K
   const uint32_t ns8 = std::min(N, kMaxK / K * kNs);
   l0::Mem& w8 = q.w8_slab();
@@ -200,12 +200,12 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
   };
   auto gemm16 = [&](uint32_t M, uint32_t n0, l0::Mem& o) {
     if (sh.silu) {
-      const runtime::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, 0, 0, 0, 0};
-      runtime::prefill::gemm_l0_silu(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(),
+      const mqb::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, 0, 0, 0, 0};
+      mqb::prefill::gemm_l0_silu(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(),
                                      o.as<uint16_t>() + n0 / 2, N / 2);
     } else {
-      const runtime::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, N, 0, 0, 0};
-      runtime::prefill::gemm_l0(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(), o.as<float>() + n0, false);
+      const mqb::prefill::GemmBatch b{M, K, kNs, 1, K, kNs, N, 0, 0, 0};
+      mqb::prefill::gemm_l0(cx, kc, b, dx.as<uint16_t>(), slab.as<uint16_t>(), o.as<float>() + n0, false);
     }
   };
   auto q8 = [&](uint32_t M) {
@@ -222,7 +222,7 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
     const uint32_t Mp = pad256(M), wn = std::min(ns8, N - n0);
     void* c = sh.silu ? static_cast<void*>(o.as<uint16_t>() + n0 / 2) : static_cast<void*>(o.as<float>() + n0);
     const uint32_t ldc = sh.silu ? N / 2 : N;
-    cx.launch(gemm8, Mp / 256, wn / kernels::kPfGemmI8WgN, 1,
+    cx.launch(gemm8, Mp / 256, wn / kernels::linear::kPfGemmI8WgN, 1,
               {PtrArg(q.xq().ptr()), PtrArg(q.xs().ptr()), PtrArg(w8.ptr()),
                PtrArg(bank[l]->ws->as<float>() + n0), PtrArg(c), arg_val(Mp), arg_val(K), arg_val(wn),
                arg_val(K / 2), arg_val(wn), arg_val(ldc)});
@@ -241,12 +241,13 @@ Table run_shape(l0::Context& ctx, runtime::prefill::Context& cx, runtime::prefil
     }
   };
 
-  // --- reference binaries: when the kernel directory holds pf_quant_had_K<K>_REF / pf_requant_rot_L<l>_REF (another
+  // --- reference binaries: when the kernel directory holds linear_prompt_int8_quant_K<K>_REF / linear_prompt_int8_requant_L<l>_REF (another
   // build's binaries copied in under that name), layer 0's xq, xs and every w8 slab against theirs, every byte -------
-  const std::string qref = kernels::pf_quant_had_variant(K) + "_REF", rref = kernels::pf_requant_rot_variant(sh.layout) + "_REF";
+  const std::string qref = kernels::linear::pf_quant_had_variant(K) + "_REF", rref =
+      kernels::linear::pf_requant_rot_variant(sh.layout) + "_REF";
   if (std::ifstream(kernels::path(qref)).good() && std::ifstream(kernels::path(rref)).good()) {
-    l0::Kernel& quant_ref = kc(qref, "pf_quant_had");
-    l0::Kernel& requant_ref = kc(rref, "pf_requant_rot");
+    l0::Kernel& quant_ref = kc(qref, "linear_prompt_int8_quant");
+    l0::Kernel& requant_ref = kc(rref, "linear_prompt_int8_requant");
     const uint32_t M = kMaxRows;
     auto grab = [&](const l0::Mem& m, size_t n) {
       cx.wait();
@@ -400,9 +401,9 @@ int main(int argc, char** argv) {
     std::printf("# probe_prefill_split (3k): synthetic distinct-layer weights at Qwen3.8's shapes\n");
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n", mask ? mask : "(unset)", ctx.name().c_str(),
                 rounds);
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kc(ctx);
-    runtime::prefill::Int8State q(ctx, kMaxK, kMaxRows);
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kc(ctx);
+    mqb::prefill::Int8State q(ctx, kMaxK, kMaxRows);
     std::mt19937 rng(11);
     Table sum;
     std::map<uint32_t, double> fl;

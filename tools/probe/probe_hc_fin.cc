@@ -1,15 +1,15 @@
-// probe_hc_fin - Qwen3.8-Flash-Next's prompt up-mix GEMM with the fin in its epilogue (pf_gemm.cl HC_FIN: K 640 hi||lo
-// slab x N 10240, x bf16 [M][2560] out): the production binary (pf_gemm_T0_HCFIN, or _R with --raster) against builds
+// probe_hc_fin - Qwen3.8-Flash-Next's prompt up-mix GEMM with the fin in its epilogue (linear/prompt_bf16.cl HC_FIN: K 640 hi||lo
+// slab x N 10240, x bf16 [M][2560] out): the production binary (linear_prompt_bf16_T0_HCFIN, or _R with --raster) against builds
 // with other defines (tools/probe/CMakeLists.txt PHF_ARMS), on synthetic activations, slab and xn at the walk's shapes
 // (sums ~N(0, 2.5), the range the gate sees). Production and every HC_SIG arm read the loader's gate table
-// (loader::q4_hc_sig_table), first held word for word to the device's own (pf_hc_sig_table: sigmoid_t on the card) at
+// (model::qwen4::q4_hc_sig_table), first held word for word to the device's own (linear_prompt_sigmoid_table: sigmoid_t on the card) at
 // every non-NaN input; `inl` is the inline sigmoid form (HC_SIG 0). Gate before any time: every arm's x equals
 // production's as raw words. Timing: one launch a sample, `rounds` rounds over the arms in a rotating order after a
 // warm-up of each; medians. `one`: production on the hi slab alone (K 320, the a_j once) - not bitwise; it and production
 // are held to an fp64 reference of the exact weights (q x s) on 64 sampled rows: x words that differ, the error's RMS
 // and its largest value against x's RMS.
 //
-// --silu: the same question for the SiLU epilogue (pf_gemm_T0_SILU[_R], Qwen3.8-27B's MLP gate||up: K 5120, a
+// --silu: the same question for the SiLU epilogue (linear_prompt_bf16_T0_SILU[_R], Qwen3.8-27B's MLP gate||up: K 5120, a
 // 1024-column slab; the SiLU read from the table KernelCache::silu_table writes) against `inl` (phf_silu[_R], SILU_SIG
 // 0: the inline SiLU); bitwise gate.
 //
@@ -30,14 +30,14 @@
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "loader/qwen4exp_repack.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/kernels.h"
+#include "model/qwen4/tensors.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 constexpr uint32_t kLow = 320, kK = 2 * kLow, kHidden = 2560, kN = 4 * kHidden, kWgM = 128;
 // tools/probe/CMakeLists.txt PHF_ARMS: tag, raster, the gate table
 struct Arm {
@@ -57,8 +57,8 @@ void copy(l0::Context& ctx, void* dst, const void* src, size_t bytes) {
 
 int run(uint32_t M, bool raster, int rounds) {
   l0::Context ctx(0);
-  runtime::prefill::Context cx(ctx);
-  runtime::prefill::KernelCache kc(ctx);
+  mqb::prefill::Context cx(ctx);
+  mqb::prefill::KernelCache kc(ctx);
   std::printf("# probe_hc_fin: M %u, K %u, N %u, %s, device %s\n", M, kK, kN, raster ? "raster" : "plain",
               ctx.name().c_str());
   std::mt19937 rng(11);
@@ -91,11 +91,11 @@ int run(uint32_t M, bool raster, int rounds) {
     uint32_t K = kK;
     bool exact = true;   // gated: x equals production's word for word
   };
-  const char* prod = raster ? "pf_gemm_T0_HCFIN_R" : "pf_gemm_T0_HCFIN";
-  const std::vector<uint16_t> host = loader::q4_hc_sig_table();
+  const char* prod = raster ? "linear_prompt_bf16_T0_HCFIN_R" : "linear_prompt_bf16_T0_HCFIN";
+  const std::vector<uint16_t> host = model::qwen4::q4_hc_sig_table();
   {
     // the device's own table (sigmoid_t on the card) against the loader's: words that differ, NaN inputs apart
-    cx.launch(kc(prod, "pf_hc_sig_table"), 65536 / 256, 1, 1, {PtrArg(sig.ptr())});
+    cx.launch(kc(prod, "linear_prompt_sigmoid_table"), 65536 / 256, 1, 1, {PtrArg(sig.ptr())});
     cx.wait();
     std::vector<uint16_t> t(65536);
     copy(ctx, t.data(), sig.ptr(), t.size() * 2);
@@ -108,9 +108,9 @@ int run(uint32_t M, bool raster, int rounds) {
     if (bad) return 1;
     copy(ctx, sig.ptr(), host.data(), host.size() * 2);
   }
-  std::vector<Built> arms = {{"prod", &kc(prod, "pf_gemm"), true}, {"one", &kc(prod, "pf_gemm"), true, kLow, false}};
+  std::vector<Built> arms = {{"prod", &kc(prod, "linear_prompt_bf16"), true}, {"one", &kc(prod, "linear_prompt_bf16"), true, kLow, false}};
   for (const Arm& r : kArms)
-    if (r.raster == raster) arms.push_back({r.tag, &kc(std::string("phf_") + r.tag, "pf_gemm"), r.sig});
+    if (r.raster == raster) arms.push_back({r.tag, &kc(std::string("phf_") + r.tag, "linear_prompt_bf16"), r.sig});
   auto launch = [&](const Built& b) {
     const uint64_t z = 0;
     if (b.sig)
@@ -198,12 +198,12 @@ int run(uint32_t M, bool raster, int rounds) {
   return std::all_of(ok.begin(), ok.end(), [](bool b) { return b; }) ? 0 : 1;
 }
 
-// pf_gemm_T0_SILU against the inline arm (phf_silu / phf_silu_R) at M x 5120 x one 1024-column slab
+// linear_prompt_bf16_T0_SILU against the inline arm (phf_silu / phf_silu_R) at M x 5120 x one 1024-column slab
 int run_silu(uint32_t M, bool raster, int rounds) {
   constexpr uint32_t K = 5120, N = 1024, ldx = N / 2;
   l0::Context ctx(0);
-  runtime::prefill::Context cx(ctx);
-  runtime::prefill::KernelCache kc(ctx);
+  mqb::prefill::Context cx(ctx);
+  mqb::prefill::KernelCache kc(ctx);
   std::printf("# probe_hc_fin --silu: M %u, K %u, N %u, %s, device %s\n", M, K, N, raster ? "raster" : "plain",
               ctx.name().c_str());
   std::mt19937 rng(13);
@@ -216,8 +216,8 @@ int run_silu(uint32_t M, bool raster, int rounds) {
   copy(ctx, da.ptr(), a.data(), a.size() * 2);
   copy(ctx, db.ptr(), b.data(), b.size() * 2);
   uint64_t* stamp = ts.as<uint64_t>();
-  l0::Kernel& prod = kc(raster ? "pf_gemm_T0_SILU_R" : "pf_gemm_T0_SILU", "pf_gemm");
-  l0::Kernel& inl = kc(raster ? "phf_silu_R" : "phf_silu", "pf_gemm");
+  l0::Kernel& prod = kc(raster ? "linear_prompt_bf16_T0_SILU_R" : "linear_prompt_bf16_T0_SILU", "linear_prompt_bf16");
+  l0::Kernel& inl = kc(raster ? "phf_silu_R" : "phf_silu", "linear_prompt_bf16");
   const uint16_t* sig = kc.silu_table(cx);
   cx.wait();
   const uint64_t z = 0;

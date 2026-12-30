@@ -30,6 +30,7 @@ struct HostSwap {
 
 inline constexpr uint64_t kHostKept = uint64_t(8) << 30;
 inline constexpr uint64_t kHostLow = uint64_t(4) << 30;
+inline constexpr uint64_t kSwapSeen = uint64_t(16) << 20;   // moved between two looks: the machine swaps
 
 // MemTotal / MemAvailable from /proc/meminfo's text ("MemTotal:  131900000 kB").
 inline HostMemory parse_meminfo(const std::string& text) {
@@ -99,8 +100,8 @@ inline HostMemory under_cgroup(HostMemory m, uint64_t ours, const std::string& p
   }
 }
 
-// `ours`: bytes the process holds and may give back. A group that uses less was not charged with them (the kernel charges
-// locked pages, not the driver's buffers), so giving them back would not help it, and its limit is left out.
+// `ours`: bytes the process holds and may give back. A group that uses less was not charged with them (the kernel does not
+// charge the driver's buffers), so giving them back would not help it, and its limit is left out.
 inline HostMemory host_memory(uint64_t ours = 0, const std::string& proc = "/proc",
                               const std::string& cgroup = "/sys/fs/cgroup") {
   if (const HostMemory m = parse_meminfo(detail::text_of(proc + "/meminfo")); m.known)
@@ -126,7 +127,7 @@ inline HostSwap host_swap(const std::string& proc = "/proc") {
 class HostPressure {
  public:
   bool look(const HostMemory& m, const HostSwap& s) {
-    const bool swaps = seen_ && s.moved > last_ + (uint64_t(16) << 20);
+    const bool swaps = seen_ && s.moved > last_ + kSwapSeen;
     last_ = s.moved;
     seen_ = true;
     return m.known && (m.available < kHostLow || (swaps && m.available < kHostKept));

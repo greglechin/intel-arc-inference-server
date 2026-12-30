@@ -1,148 +1,105 @@
 #pragma once
-// Where a decode round's wall time goes (B70_STEP_LOG): one clock that always runs on exactly one part, so the parts
-// add up to the round whatever happens in between.
+// Where a round's wall time goes (B70_STEP_LOG): one clock that always runs on exactly one part, so the parts add up to
+// the round whatever happens in between.
 //
-// The scheduler begins a round and names its own parts (admissions, the prompt call, the drafts' count, the tokens
-// handed out); the code below it names the rest without knowing who measures: the engines say where a verify begins
-// (round_verify) and what is a deferred commit (RoundCommit), l0::Queue and l0::Fence say when lists are submitted and
-// waited for. All of them go through `round_parts`, a pointer of the calling thread: null (the default) is one test
-// and no clock read. A round belongs to one thread at a time; a card's own thread takes it over with RoundTimed.
-#include <algorithm>
+// The round (mqb/berghain/round.cc) names its parts; the l0 waits say when the host waits for a card in one of them, and
+// the layers below count what they did. All of it goes through `round_parts`, a pointer of the calling thread: null (the
+// default) is one test and no clock read.
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <format>
-#include <print>
-#include <span>
 #include <string>
-#include <string_view>
 
 namespace common {
 
 enum class RoundPart : uint8_t {
-  Grants,         // cancellations and admissions
-  Prompt,         // the prompt call beside the round, its snapshots
-  Choose,         // each request's K, the deal of the row budget, the KV pages the rows write
-  // the engine's step: a draft call and a verify call, each its host work before the submission, the submission, the
-  // wait for its fence, and the host work on what came back (between two passes of one call too)
-  DraftBuild, DraftSubmit, DraftWait, DraftRead,
-  VerifyBuild, VerifySubmit, VerifyWait, VerifyRead,
-  VerifyRows,     // the lists are on the cards and wait for the host: the n-gram rows still coming from the drive
-  Accept,         // the drafts kept or rejected (a sampled row's draw, and the logits only it reads)
-  Commit,         // the last round's deferred commits, and what they submit on their own
-  Streams,        // each kept id through its request's rules: policy, prefix cache, text, tool calls, the stream's queue
-  Ends,           // the requests that end (their snapshots) and the ids the server writes itself
-  Rest,           // everything else of the tick
+  Rest,     // everything else of the step
+  Prompt,   // the prompt call beside the round
+  Open,     // the draft that waits behind the last step is let go, or given up and made again
+  Offer,    // the draft pass is waited for, and what it drafted is read into trees
+  Cut,      // which drafts are verified, and their rows
+  Ask,      // what the next draft pass drafts; the draft pass itself where none waited behind the last step
+  Step,     // the verify: its tables and submission, the wait, its ids
+  Accept,   // the drafts kept or rejected, and what the texts take of them
+  Keep,     // what each request keeps
+  Learn,    // the odds, the times and the ledger
 };
-inline constexpr size_t kRoundParts = size_t(RoundPart::Rest) + 1;
+inline constexpr size_t kRoundParts = size_t(RoundPart::Learn) + 1;
+
+enum class RoundCount : uint8_t {
+  Passes,   // draft passes that ran
+  Again,    // of them those made anew because the draft that waited could not be used
+  Nodes,    // nodes of draft trees that were scored
+  Lists,    // lists recorded
+};
+inline constexpr size_t kRoundCounts = size_t(RoundCount::Lists) + 1;
 
 class RoundParts {
  public:
   using Clock = std::chrono::steady_clock;
 
-  // A round's first part: the clock goes on from the last round's end, or starts here when it stood still.
-  void begin(RoundPart p, Clock::time_point now = Clock::now()) {
-    if (!on_) {
-      clear(now);
-      on_ = true;
-    }
-    enter(p, now);
+  void begin() {
+    host_ = {}, wait_ = {}, count_ = {};
+    beside_ = 0;
+    part_ = RoundPart::Rest;
+    waits_ = false;
+    at_ = Clock::now();
   }
-  void enter(RoundPart p, Clock::time_point now = Clock::now()) {
-    ms_[size_t(part_)] += std::chrono::duration<double, std::milli>(now - at_).count();
+  void enter(RoundPart p) {
+    turn();
     part_ = p;
-    at_ = now;
+    waits_ = false;
   }
-  // No round follows this one directly (nothing decodes): the next begin() starts afresh.
-  void stop() { on_ = false; }
-  // The round's line, and the next round from here on.
-  std::string end(size_t requests, Clock::time_point now = Clock::now()) {
-    enter(RoundPart::Rest, now);
-    const auto ms = [&](RoundPart p) { return this->ms(p); };
-    using enum RoundPart;
-    std::string s = std::format(
-        "{:.3f} round {:.2f} ms {:d} requests | grants {:.2f} prompt {:.2f} choose {:.2f} | "
-        "draft {:d} waits: build {:.2f} submit {:.2f} wait {:.2f} read {:.2f} | "
-        "verify {:d} waits: build {:.2f} submit {:.2f} rows {:.2f} wait {:.2f} read {:.2f} | "
-        "accept {:.2f} commit {:.2f} streams {:.2f} ends {:.2f} rest {:.2f} | "
-        "drafts {:d} checked {:d} kept {:d} most {:d} planned {:d} trees {:d}",
-        std::chrono::duration<double>(start_.time_since_epoch()).count(), total_ms(), requests, ms(Grants), ms(Prompt),
-        ms(Choose), waits_[0], ms(DraftBuild), ms(DraftSubmit), ms(DraftWait), ms(DraftRead), waits_[1],
-        ms(VerifyBuild), ms(VerifySubmit), ms(VerifyRows), ms(VerifyWait), ms(VerifyRead), ms(Accept), ms(Commit),
-        ms(Streams), ms(Ends), ms(Rest), drafts_[0], drafts_[1], drafts_[2], drafts_[3],
-        planned_[0], planned_[1]);
-    clear(now);
-    return s;
-  }
-
-  // A request's drafts in the round: dealt to it, checked (after the cut) and kept; the line has their sums and the most
-  // one request had checked - with the requests what names the step's lists.
-  void drafts(uint32_t dealt, uint32_t checked, uint32_t kept) {
-    drafts_[0] += dealt;
-    drafts_[1] += checked;
-    drafts_[2] += kept;
-    drafts_[3] = std::max(drafts_[3], checked);
-  }
-
-  // The rows of the verify a round's planner chose, pending ids and drafts, and whether they are a list of draft trees.
-  void planned(uint32_t rows, bool trees) {
-    planned_[0] += rows;
-    planned_[1] += trees;
-  }
-
-  bool on() const { return on_; }
   RoundPart part() const { return part_; }
-  double ms(RoundPart p) const { return ms_[size_t(p)]; }
-  double total_ms() const { return std::chrono::duration<double, std::milli>(at_ - start_).count(); }
-  // times the host waited for the cards in the draft call (0) and the verify call (1): two cards' lists submitted
-  // together are one
-  uint32_t waits(size_t call) const { return waits_[call]; }
+  void count(RoundCount c, uint32_t n) { count_[size_t(c)] += n; }
 
-  // --- the engine's side: these count only inside the step (a commit or a snapshot outside it stays in its caller's
-  // part) ---
-  bool in_call() const { return part_ >= RoundPart::DraftBuild && part_ <= RoundPart::VerifyRows; }
-  bool in_step() const { return part_ >= RoundPart::DraftBuild && part_ <= RoundPart::Commit; }
-  void submitting(Clock::time_point now = Clock::now()) {
-    if (!in_call()) return;
-    if (part_ != call(kWait)) ++waits_[part_ >= RoundPart::VerifyBuild];
-    enter(call(kSubmit), now);
+  // The l0 side: the host waits for a card from here on, has done the work it had put off until then, waits no more.
+  void waiting() {
+    turn();
+    waits_ = true;
   }
-  // `now` on both sides of the wait: the cards run from the submission on
-  void waiting(Clock::time_point now = Clock::now()) {
-    if (in_call()) enter(call(kWait), now);
+  void beside_done() { beside_ += turn(); }
+  void waited() {
+    turn();
+    waits_ = false;
   }
-  // the verify's lists are submitted, the rows they read are still coming in: until the next wait for a fence
-  void rows(Clock::time_point now = Clock::now()) {
-    if (in_call() && part_ >= RoundPart::VerifyBuild) enter(RoundPart::VerifyRows, now);
-  }
-  void waited(Clock::time_point now = Clock::now()) {
-    if (in_call()) enter(call(kRead), now);
+
+  // The parts up to now, each as its host time, + its wait where it has one.
+  std::string line() {
+    turn();
+    constexpr std::array<const char*, kRoundParts> kNames{"rest", "prompt", "open", "offer", "cut",
+                                                          "ask",  "step",   "accept", "keep", "learn"};
+    std::string s;
+    double host = 0;
+    for (size_t p = 0; p < kRoundParts; ++p) {
+      host += host_[p];
+      if (host_[p] < 0.005 && wait_[p] < 0.005) continue;
+      s += std::format(" {} {:.2f}", kNames[p], host_[p]);
+      if (wait_[p] >= 0.005) s += std::format("+{:.2f}", wait_[p]);
+    }
+    return std::format("host {:.2f} ms, beside a wait {:.2f} |{} | {} draft passes ({} made again), {} nodes, {} lists recorded",
+                       host, beside_, s, of(RoundCount::Passes), of(RoundCount::Again), of(RoundCount::Nodes),
+                       of(RoundCount::Lists));
   }
 
  private:
-  static constexpr uint8_t kSubmit = 1, kWait = 2, kRead = 3;
-  RoundPart call(uint8_t step) const {   // that step of the draft or the verify call under way
-    const RoundPart first = part_ >= RoundPart::VerifyBuild ? RoundPart::VerifyBuild : RoundPart::DraftBuild;
-    return RoundPart(uint8_t(first) + step);
-  }
-  void clear(Clock::time_point now) {
-    ms_ = {};
-    waits_ = {};
-    drafts_ = {};
-    planned_ = {};
-    part_ = RoundPart::Rest;
-    start_ = at_ = now;
+  uint32_t of(RoundCount c) const { return count_[size_t(c)]; }
+  double turn() {   // what has passed goes to the part under way
+    const Clock::time_point now = Clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - at_).count();
+    (waits_ ? wait_ : host_)[size_t(part_)] += ms;
+    at_ = now;
+    return ms;
   }
 
-  std::array<double, kRoundParts> ms_{};
-  std::array<uint32_t, 2> waits_{};
-  std::array<uint32_t, 4> drafts_{};
-  std::array<uint32_t, 2> planned_{};
-  Clock::time_point start_{}, at_{};
+  std::array<double, kRoundParts> host_{}, wait_{};
+  std::array<uint32_t, kRoundCounts> count_{};
+  double beside_ = 0;
+  Clock::time_point at_{};
   RoundPart part_ = RoundPart::Rest;
-  bool on_ = false;
+  bool waits_ = false;
 };
 
 // The round the calling thread is timed in (null: none).
@@ -163,50 +120,8 @@ class RoundTimed {
 inline void round_part(RoundPart p) {
   if (round_parts) round_parts->enter(p);
 }
-// A verify call (or a plain step) begins.
-inline void round_verify() {
-  if (round_parts && round_parts->in_step()) round_parts->enter(RoundPart::VerifyBuild);
+inline void round_count(RoundCount c, uint32_t n = 1) {
+  if (round_parts) round_parts->count(c, n);
 }
-// The submitted verify's n-gram rows are waited for.
-inline void round_rows() {
-  if (round_parts) round_parts->rows();
-}
-// The verify's rows are read; the drafts are compared with them.
-inline void round_accept() {
-  if (round_parts && round_parts->in_call()) round_parts->enter(RoundPart::Accept);
-}
-
-// `record` records a command list a round needs and does not have: on the step log which requests it is for, why it is
-// recorded and how long that took.
-template <class F>
-void round_records(std::string_view why, std::span<const uint32_t> requests, F&& record) {
-  const auto t0 = RoundParts::Clock::now();
-  record();
-  if (!round_parts) return;
-  std::string of;
-  for (uint32_t q : requests) of += std::format(" {:d}", q);
-  std::print(stderr, "step log: {:.3f} list of requests{} recorded in {:.2f} ms: {}\n",
-             std::chrono::duration<double>(t0.time_since_epoch()).count(), of,
-             std::chrono::duration<double, std::milli>(RoundParts::Clock::now() - t0).count(), why);
-}
-
-// A deferred commit made inside the step: its scope is the commit part, then the part it interrupted goes on.
-class RoundCommit {
- public:
-  RoundCommit() : on_(round_parts && round_parts->in_step()) {
-    if (!on_) return;
-    was_ = round_parts->part();
-    round_parts->enter(RoundPart::Commit);
-  }
-  ~RoundCommit() {
-    if (on_) round_parts->enter(was_);
-  }
-  RoundCommit(const RoundCommit&) = delete("ends its part at its scope's end");
-  RoundCommit& operator=(const RoundCommit&) = delete("ends its part at its scope's end");
-
- private:
-  bool on_;
-  RoundPart was_ = RoundPart::Rest;
-};
 
 }  // namespace common

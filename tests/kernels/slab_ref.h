@@ -1,10 +1,10 @@
 #pragma once
 // CPU references for the shared prefill slab kernels, each with a twin on the device; edit the two together.
-//   dequant_slab()   src/kernels/prefill/slab_dequant_int4.cl (entry pf_int4_slab_dequant, binaries pf_int4_slab_K*_N*):
+//   dequant_slab()   src/kernels/linear/unpack_int4.cl (entry linear_unpack_int4, binaries linear_unpack_int4_K*_N*):
 //                    a layout-0 int4 linear's [K][ns] bf16 slab from column n0, the columns past N zero
-//   bf16_slab()      src/kernels/prefill/slab_bf16.cl (entry kol_pf_bf16_slab): a gemv_bf16-tiled bf16 linear's
+//   bf16_slab()      src/kernels/linear/unpack_bf16.cl (entry linear_unpack_bf16): a linear_step_bf16-tiled bf16 linear's
 //                    [K][ns] slab from column n0, the columns past N zero
-// Used by the Flash-Next and Kolibri-1 prefill kernel tests.
+// Used by the Flash-Next prefill kernel tests.
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -16,7 +16,7 @@ namespace slab_ref {
 
 using moe_ref::rne;
 
-// pf_int4_slab_dequant: columns [n0, n0 + ns) of a layout-0 K x N int4 linear (words
+// linear_unpack_int4: columns [n0, n0 + ns) of a layout-0 K x N int4 linear (words
 // [K/8][N] u32, scales [K/64][N] f16 bits) as bf16 [K][ns]; columns >= N are zero.
 inline std::vector<uint16_t> dequant_slab(const uint32_t* words, const uint16_t* scales, uint32_t K,
                                           uint32_t N, uint32_t n0, uint32_t ns) {
@@ -38,8 +38,8 @@ inline std::vector<uint16_t> dequant_slab(const uint32_t* words, const uint16_t*
   return out;
 }
 
-// kol_pf_bf16_slab: columns [n0, n0 + ns) of a gemv_bf16-tiled K x N linear as bf16 [K][ns]; c with
-// n0 + c >= N exact zeros (the slab / tail contract of pf_int4_slab_dequant).
+// linear_unpack_bf16: columns [n0, n0 + ns) of a linear_step_bf16-tiled K x N linear as bf16 [K][ns]; c with
+// n0 + c >= N exact zeros (the slab / tail contract of linear_unpack_int4).
 inline std::vector<uint16_t> bf16_slab(const uint16_t* tiles, uint32_t K, uint32_t N, uint32_t n0, uint32_t ns) {
   std::vector<uint16_t> out(size_t(K) * ns, 0);
   const uint32_t K8 = K / 8;

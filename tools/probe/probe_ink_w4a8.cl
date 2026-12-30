@@ -1,5 +1,5 @@
 // probe_ink_w4a8 - can int8 DPAS gain on Inkling's NVFP4 experts at all? The production prompt
-// expert GEMM (pf_moe_q4gemm.cl's MS 8 form: each 64-k group's B image decoded once a work-group into local memory,
+// expert GEMM (experts/prompt_int4.cl's MS 8 form: each 64-k group's B image decoded once a work-group into local memory,
 // three buffers, a split barrier) with the image in int8 and the A rows int8 (one fp32 scale a row):
 //
 //   ARM 1  exact: 2 x E2M1 is an integer in [-12, 12] (int8-exact); the E4M3 block scale is per 16 k, so each 32-k
@@ -10,7 +10,7 @@
 //   ARM 3  the int8 core alone (a ceiling): int32 sums over the whole K, one scale at the end.
 //
 // All arms end with y = (acc x row scale) x the expert's outer scale, fp32 stores a lane (OUT_F32's form).
-// pf_moe_q4gemm(items, A int8 [rows][K], xs [rows], W, out f32 [rows][N]); grid (N / 128, items), 256 work-items.
+// experts_prompt_int4(items, A int8 [rows][K], xs [rows], W, out f32 [rows][N]); grid (N / 128, items), 256 work-items.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
@@ -20,7 +20,7 @@
 #error "probe_ink_w4a8: K, N and ARM"
 #endif
 #define WFMT 1
-#include "expert_fp.h"
+#include "experts/fp4.h"
 #define SG 16
 #define NONE 0xFFFFFFFFu
 #define GROUP 64
@@ -38,7 +38,7 @@
 
 __attribute__((reqd_work_group_size(SG * WGN * MS, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void pf_moe_q4gemm(__global const uint* restrict items, __global const uchar* restrict A,
+__kernel void experts_prompt_int4(__global const uint* restrict items, __global const uchar* restrict A,
                             __global const float* restrict xs, __global const uint* restrict W,
                             __global float* restrict out) {
   const uint it = get_group_id(1);

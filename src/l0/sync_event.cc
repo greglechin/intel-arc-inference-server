@@ -57,13 +57,7 @@ Gate::Gate(const std::vector<Context*>& cards)
     lists_.push_back(CmdList::regular(*c));
     lists_.back().wait_event(e_.handle());
     lists_.back().close();
-    copies_.push_back(CmdList::immediate_copy(*c));
   }
-}
-
-void Gate::read(uint32_t card, void* host, const void* device, size_t bytes) {
-  copies_.at(card).copy(host, device, bytes);
-  copies_[card].host_synchronize();
 }
 
 SyncEventPool::SyncEventPool(Context& ctx, const std::vector<const Context*>& devices, uint32_t count) {
@@ -142,8 +136,9 @@ void rows_left(CmdList& copy, const SyncEventPool& pool, uint32_t card, uint32_t
   pool.arrive(copy.handle(), card, i);
 }
 void wait_rows(CmdList& list, const SyncEventPool& pool, uint32_t card, uint32_t i) {
-  if (pool.has_arrivals()) pool.await(list.handle(), card, i);
-  else list.wait_event(pool.handle(i));
+  if (!pool.has_arrivals()) return list.wait_event(pool.handle(i));
+  list.before();
+  pool.await(list.handle(), card, i);
 }
 bool SyncEventPool::release_arrivals(uint64_t timeout_ns) {
   if (!has_arrivals()) return true;

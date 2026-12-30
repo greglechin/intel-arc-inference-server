@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "model/model_desc.h"
+#include "model/qwen38/desc.h"
 
 namespace tp {
 
@@ -23,8 +23,8 @@ struct Gemv {
 struct Linear {
   const char* key;      // probe name: qkvz out qkv o gateup down head ab
   const char* name;
-  model::LinearId id;
-  model::WeightKind kind;
+  mqb::blocks::LinearId id;
+  mqb::blocks::WeightKind kind;
   Gemv one;             // the one-card shape (the descriptor's row)
   Gemv card;            // this rank's shape
   uint32_t layers;      // launches a token (1 for the head)
@@ -61,12 +61,12 @@ namespace detail {
 inline void need(bool ok, const model::ModelDesc& d, const std::string& what) {
   if (!ok) throw std::runtime_error("tp_shapes(" + d.name + "): " + what);
 }
-inline Gemv of(const model::GemvShape& s) { return {s.K, s.N, s.S, s.layout}; }
+inline Gemv of(const mqb::blocks::GemvShape& s) { return {s.K, s.N, s.S, s.layout}; }
 }  // namespace detail
 
 inline Shapes tp_shapes(const model::ModelDesc& d, uint32_t tp_rank, uint32_t tp_size) {
   using detail::need;
-  using model::LinearId;
+  using mqb::blocks::LinearId;
   need(tp_size >= 1, d, "tp_size must be >= 1");
   need(tp_rank < tp_size, d, "tp_rank " + std::to_string(tp_rank) + " >= tp_size " + std::to_string(tp_size));
   const uint32_t t = tp_size;
@@ -74,7 +74,7 @@ inline Shapes tp_shapes(const model::ModelDesc& d, uint32_t tp_rank, uint32_t tp
   need(d.fa_q_heads % t == 0 && d.fa_kv_heads % t == 0, d, "FA heads do not split evenly");
   need(d.intermediate % t == 0 && (d.intermediate / t) % 16 == 0, d,
        "the FFN width does not split into whole 16-column interleave blocks");
-  const model::FusedLinear& head = d.lm_head(model::WeightKind::Int8);
+  const mqb::blocks::FusedLinear& head = d.lm_head(mqb::blocks::WeightKind::Int8);
   need(head.shape.N % (t * 64) == 0, d, "the head's rows do not split into whole 64-column tiles");
 
   Shapes s;
@@ -97,7 +97,7 @@ inline Shapes tp_shapes(const model::ModelDesc& d, uint32_t tp_rank, uint32_t tp
   const uint32_t head_n = head.shape.N / t;
   s.vocab_offset = tp_rank * head_n;
 
-  auto add = [&](const char* key, const char* name, LinearId id, model::WeightKind kind, const model::GemvShape& one,
+  auto add = [&](const char* key, const char* name, LinearId id, mqb::blocks::WeightKind kind, const mqb::blocks::GemvShape& one,
                  Gemv card, uint32_t layers, bool rowp, uint32_t real_n) {
     need(card.K % 64 == 0 && (card.K / 64) % card.S == 0, d,
          std::string(key) + ": K " + std::to_string(card.K) + " is not S " + std::to_string(card.S) +
@@ -114,22 +114,22 @@ inline Shapes tp_shapes(const model::ModelDesc& d, uint32_t tp_rank, uint32_t tp
   const uint32_t qkvz_n = s.qkvz_parts.q + s.qkvz_parts.k + s.qkvz_parts.v + s.qkvz_parts.z;
   const uint32_t qkv_n = s.qkv_parts.q + s.qkv_parts.k + s.qkv_parts.v;
   // column-parallel: N per card from the card's heads; row-parallel: K per card, S kept (whole groups checked)
-  add("qkvz", "qkv‖z", LinearId::QkvZ, model::WeightKind::Int4, qkvz, {qkvz.K, qkvz_n, qkvz.S, qkvz.layout},
+  add("qkvz", "qkv‖z", LinearId::QkvZ, mqb::blocks::WeightKind::Int4, qkvz, {qkvz.K, qkvz_n, qkvz.S, qkvz.layout},
       d.gdn_layers, false, qkvz_n);
-  add("out", "out_proj", LinearId::OutProj, model::WeightKind::Int4, out, {out.K / t, out.N, out.S, out.layout},
+  add("out", "out_proj", LinearId::OutProj, mqb::blocks::WeightKind::Int4, out, {out.K / t, out.N, out.S, out.layout},
       d.gdn_layers, t > 1, out.N);
-  add("qkv", "q‖k‖v", LinearId::Qkv, model::WeightKind::Int4, qkv, {qkv.K, qkv_n, qkv.S, qkv.layout}, d.fa_layers,
+  add("qkv", "q‖k‖v", LinearId::Qkv, mqb::blocks::WeightKind::Int4, qkv, {qkv.K, qkv_n, qkv.S, qkv.layout}, d.fa_layers,
       false, qkv_n);
-  add("o", "o_proj", LinearId::OProj, model::WeightKind::Int4, o, {o.K / t, o.N, o.S, o.layout}, d.fa_layers, t > 1,
+  add("o", "o_proj", LinearId::OProj, mqb::blocks::WeightKind::Int4, o, {o.K / t, o.N, o.S, o.layout}, d.fa_layers, t > 1,
       o.N);
-  add("gateup", "gate‖up", LinearId::GateUp, model::WeightKind::Int4, gu, {gu.K, 2 * s.ffn_card, gu.S, gu.layout},
+  add("gateup", "gate‖up", LinearId::GateUp, mqb::blocks::WeightKind::Int4, gu, {gu.K, 2 * s.ffn_card, gu.S, gu.layout},
       d.layers, false, 2 * s.ffn_card);
-  add("down", "down", LinearId::Down, model::WeightKind::Int4, dn, {s.ffn_card, dn.N, dn.S, dn.layout}, d.layers,
+  add("down", "down", LinearId::Down, mqb::blocks::WeightKind::Int4, dn, {s.ffn_card, dn.N, dn.S, dn.layout}, d.layers,
       t > 1, dn.N);
-  add("head", "lm_head int8", LinearId::LmHead, model::WeightKind::Int8, head.shape,
+  add("head", "lm_head int8", LinearId::LmHead, mqb::blocks::WeightKind::Int8, head.shape,
       {head.shape.K, head_n, 1, head.shape.layout}, 1, false, head_n);
   // a‖b: 2 x v-heads per card, zero-padded to the bf16 GEMV's tile (the one-card padded width)
-  add("ab", "a‖b bf16", LinearId::AB, model::WeightKind::Bf16, ab, {ab.K, ab.N, ab.S, ab.layout}, d.gdn_layers,
+  add("ab", "a‖b bf16", LinearId::AB, mqb::blocks::WeightKind::Bf16, ab, {ab.K, ab.N, ab.S, ab.layout}, d.gdn_layers,
       false, 2 * s.gdn_v_heads_card);
   if (t == 1)
     for (Linear& l : s.linears) l.row_parallel = false;

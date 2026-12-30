@@ -1,25 +1,25 @@
 #pragma once
 // CPU twins of LFM3's prompt-pass kernels (d1-Omni-2B's text model) - the same op chains in the same orders as
-// src/kernels/lfm3/lfm3_conv.cl and kol_prep.cl's LFM3 builds; edit the two together. The model's chains are
+// src/kernels/residual/short_conv.cl and residual/step_window.cl's LFM3 builds; edit the two together. The model's chains are
 // tools/oracle/d1_ref.py's (`D1Text`), op for op, but for the short convolution: the twin is the GPU form LFM3 serves
 // with (transformers' integrations/lfm3.py `_prefill`), d1_ref the CPU form (`F.conv1d`), a last-bit apart.
 //
-//   norm_finish()   kol_norm_finish at eps 1e-5: rstd from pf_res_fold's chunk sums, x̂ rounded, × the plain w
-//   post_add()      kol_post_add at eps 1e-5: the sandwich's post norm of the sub-block's own row, the residual add,
+//   norm_finish()   residual_step_window_norm at eps 1e-5: rstd from residual_prompt_fold's chunk sums, x̂ rounded, × the plain w
+//   post_add()      residual_step_window_post_add at eps 1e-5: the sandwich's post norm of the sub-block's own row, the residual add,
 //                   the new residual's chunk sums
-//   short_conv()    lfm3_short_conv: B x, the 7 taps oldest first (products rounded to fp32, then added), C x conv
-//   attn_prep()     kol_attn_prep LFM3: the per-head norm of q and k, RoPE with one rounding from the layer kind's
+//   short_conv()    residual_short_conv: B x, the 7 taps oldest first (products rounded to fp32, then added), C x conv
+//   attention_step_prep()     residual_step_window_prep LFM3: the per-head norm of q and k, RoPE with one rounding from the layer kind's
 //                   table, v, the head gate rne(sigmoid(rne(x)))
 //
-// d1-Omni-2B's audio encoder and downsampler (namespace audio; src/kernels/lfm3/lfm3_audio_conv.cl, vis_epi.cl's SiLU
-// form, kol_prep.cl's LFM2 build; short_conv() and attention() above take its shapes as arguments):
-//   audio::conv()           lfm3_audio_conv: the 3x3 stride-2 taps (mel outer, time inner, products rounded to fp32,
+// d1-Omni-2B's audio encoder and downsampler (namespace audio; src/kernels/media/audio_conv.cl, media/epilogue.cl's SiLU
+// form, residual/step_window.cl's LFM2 build; short_conv() and attention() above take its shapes as arguments):
+//   audio::conv()           media_audio_conv: the 3x3 stride-2 taps (mel outer, time inner, products rounded to fp32,
 //                           then added), + bias, one rounding, the SiLU when given its table
-//   audio::epi_bias_silu()  vis_epi EPI 5: rne(C + bias), then the SiLU
-//   audio::attn_prep()      kol_attn_prep LFM2: the per-head norm over 96 dims, RoPE with three roundings, v
+//   audio::epi_bias_silu()  media_epilogue EPI 5: rne(C + bias), then the SiLU
+//   audio::attn_prep()      residual_step_window_prep LFM2: the per-head norm over 96 dims, RoPE with three roundings, v
 //
 // Not bit-exact between these and the device: `exp` (the gate's sigmoid: OpenCL's ulp bound). The audio twins take
-// the SiLU as the table the card writes itself (pf_gemm.cl's pf_silu_table: rne(h / (1 + exp(-h))) of every bf16 h),
+// the SiLU as the table the card writes itself (linear/prompt_bf16.cl's linear_prompt_silu_table: rne(h / (1 + exp(-h))) of every bf16 h),
 // so they are bit-exact.
 #include <algorithm>
 #include <cmath>

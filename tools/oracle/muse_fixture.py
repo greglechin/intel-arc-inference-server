@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""Write tests/loader/muse_fq4_fixture.safetensors: muse_ref.py's own quantisers on hash-seeded inputs, which
-common/fq4.h has to reproduce bit for bit (tests/loader/muse_fq4_fixture_test.cc). No checkpoint, seconds.
+"""Write tests/model/muse15/muse_fq4_fixture.safetensors: muse_ref.py's own quantisers on hash-seeded inputs, which
+common/fq4.h has to reproduce bit for bit (tests/model/muse15/muse_fq4_fixture_test.cc). No checkpoint, seconds.
 
     python -m tools.oracle.muse_fixture [OUT]
 
