@@ -377,12 +377,18 @@ bool Round::decode(std::span<const Writing> writing, Planner::Mode mode, bool he
 
   round_part(RoundPart::Ask);
   // The next round's draft behind this verify, for the requests as they stand if each keeps all its rows: asked only
-  // where a source's draft can wait at this many requests.
+  // where a source's draft can wait at this many requests, and where a list takes them all then. Near the end of a
+  // request's pages none may: the next round finds its lists by the pages it holds.
   const auto waits = [&](const SourceFacts& f) {
     return f.held_passes != 0 && s.requests >= f.behind_least && s.requests <= f.behind_most;
   };
   if (!parted_ && mode == Planner::Mode::Draft && std::ranges::any_of(book_.sources(), waits)) {
-    Planner::Ask next = planner_.ask(askers(writing, true), s, drafters_);
+    const std::span<const Planner::Asker> then = askers(writing, true);
+    const std::vector<uint32_t> one(then.size(), 1);
+    std::vector<uint32_t> room;
+    for (const Planner::Asker& a : then) room.push_back(a.room);
+    Planner::Ask next;
+    if (book_.list(s, false, one, room).list >= 0) next = planner_.ask(then, s, drafters_);
     if (next.source >= 0) {
       const SourceFacts& f = book_.sources()[size_t(next.source)];
       if (waits(f) && next.passes.size() <= f.held_passes && drafters_.draft_behind(uint32_t(next.source), next.asks))

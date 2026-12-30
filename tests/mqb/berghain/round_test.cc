@@ -277,6 +277,30 @@ void test_behind() {
   CHECK_EQ(d.behind, d.went + d.dropped);
 }
 
+// Two requests whose shared list gives each four rows, at the end of their pages: the next round's draft is asked for
+// behind a verify that may leave a request less room than its share. It is not asked for then; the rounds go on.
+void test_behind_ends() {
+  Fake f(2);
+  f.drafters.q = {0.9, 0.9};
+  f.drafters.facts_.pop_back();
+  f.drafters.facts_[0].behind_least = f.drafters.facts_[0].behind_most = 2;
+  f.cards.facts_.lists.clear();
+  for (uint32_t rows = 1; rows <= 4; ++rows)
+    f.cards.facts_.lists.push_back({.rows = rows, .most = 1, .ms = fake::over_depth(rows, 1, 6 + 0.45 * rows)});
+  f.cards.facts_.lists.push_back({.rows = 8, .least = 2, .most = 2, .deal = {4, 4}, .padded = true,
+                                  .ms = fake::over_depth(8, 2, 9.6)});
+  Serve s(f, {.copies = false, .plain_share = fake::kShare});
+  for (uint32_t r = 0; r < 2; ++r) {
+    f.cards.of[r].limit = 1000 + 7 * r;
+    s.jobs.push_back({.request = r, .ids = 1000 + 7 * r});
+  }
+  s.run([] { return false; });
+  for (const fake::Job& j : s.jobs) CHECK_EQ(j.out.size(), size_t(j.ids));
+  std::printf("behind the verify, to the end of the pages: %u drafts waited there, %u ran\n", f.drafters.behind,
+              f.drafters.went);
+  CHECK(f.drafters.went > 100);
+}
+
 // A list's first call takes ten times its later ones: every round runs the lists it runs where the first call takes no
 // longer, so no request leaves its drafts for it.
 void test_first_calls() {
@@ -481,6 +505,7 @@ int main() {
   test_slow_calls();
   test_sampled();
   test_behind();
+  test_behind_ends();
   test_first_calls();
   test_failed();
   test_refused();
