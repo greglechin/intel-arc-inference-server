@@ -607,6 +607,9 @@ A request that read entries from disk logs `prefix: read N entries (X MB) back f
   whichever model wrote them. `auto` takes half of the filesystem's free space, at most 64 GiB; `--prefix-cache-disk-gb
   N` gives it more. The RAM tier limits how much of a session comes back at once: size `--prefix-cache-gb` for the
   longest session to restore whole.
+- **A RAM tier smaller than the conversations in use.** An idle conversation's entries leave RAM only once their files
+  are complete. Where the drive falls behind, the end of a conversation may not be stored, and its next turn is read
+  from an earlier point.
 - **What survives a restart.** Every complete entry written by the same model files, `--kv-cache`, drafter,
   `--prefill-backend`, card layout, vision settings and engine build. A server started with another of them keeps its
   entries in another subdirectory of `DIR`, so neither an upgrade nor a settings change needs a cleanup: files no server
