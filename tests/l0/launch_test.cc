@@ -1,4 +1,4 @@
-// Loads noop.bin, records one launch in a regular list, executes it twice
+// Loads support_noop.bin, records one launch in a regular list, executes it twice
 // (replay), and checks the write happened. This is the smallest replay.
 // Then the grouped list (l0::CmdList::regular_grouped, no in-order flag): a fill, a launch over the filled word and a
 // copy back run in that order (the barriers it puts between them), and a group's two launches both write.
@@ -20,8 +20,8 @@ int main() {
   l0::Context ctx(0);
   l0::Queue q(ctx);
   l0::Fence fence(q);
-  l0::Module mod(ctx, kernels::path("noop"));
-  l0::Kernel k = mod.kernel("noop");
+  l0::Module mod(ctx, kernels::path("support_noop"));
+  l0::Kernel k = mod.kernel("support_noop");
 
   l0::Mem out(ctx, l0::MemKind::Shared, 64);
   out.as<uint32_t>()[0] = 0;
@@ -40,7 +40,7 @@ int main() {
   }
   {
     l0::Mem a(ctx, l0::MemKind::Device, 64), b(ctx, l0::MemKind::Device, 64), back(ctx, l0::MemKind::Shared, 128);
-    l0::Kernel ka = mod.kernel("noop"), kb = mod.kernel("noop");
+    l0::Kernel ka = mod.kernel("support_noop"), kb = mod.kernel("support_noop");
     ka.arg_ptr(0, a.ptr());
     kb.arg_ptr(0, b.ptr());
     ka.group_size(16);
@@ -65,12 +65,12 @@ int main() {
     }
   }
   {   // one binary, two holders: one module, each kernel its own arguments; freed with the last holder
-    const std::string path = kernels::path("noop");
+    const std::string path = kernels::path("support_noop");
     std::shared_ptr<l0::Module> first = ctx.module(path), second = ctx.module(path);
     CHECK(first == second);
     l0::Mem a(ctx, l0::MemKind::Shared, 64), b(ctx, l0::MemKind::Shared, 64);
     a.as<uint32_t>()[0] = b.as<uint32_t>()[0] = 0;
-    l0::Kernel ka = first->kernel("noop"), kb = second->kernel("noop");
+    l0::Kernel ka = first->kernel("support_noop"), kb = second->kernel("support_noop");
     ka.arg_ptr(0, a.ptr());
     kb.arg_ptr(0, b.ptr());
     ka.group_size(16);

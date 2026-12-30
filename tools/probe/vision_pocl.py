@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""the vision tower's new kernels (src/kernels/vision/*.cl) on the CPU through PoCL, against transformers' own steps.
+"""the vision tower's new kernels (src/kernels/media/*.cl) on the CPU through PoCL, against transformers' own steps.
 
 Two phases, because the references need torch and the kernels need an OpenCL CPU runtime:
 
@@ -20,33 +20,33 @@ Two phases, because the references need torch and the kernels need an OpenCL CPU
        docker run --rm -v <repo>:/repo:ro -v <work dir>:/work vis-pocl \\
            python3 /repo/tools/probe/vision_pocl.py run --repo /repo --work /work [--cases small,tall,wide] [--attn-heads 16]
 
-A third command, `tower`, runs the whole tower on the CPU the way runtime::vision::VisionTower lays it out - the
-weights transposed and zero-padded for pf_gemm, the GEMMs in 2,048-row chunks (`--chunk`) over padded buffers at their
+A third command, `tower`, runs the whole tower on the CPU the way mqb::media_tower lays it out - the
+weights transposed and zero-padded for linear_prompt_bf16, the GEMMs in 2,048-row chunks (`--chunk`) over padded buffers at their
 pitches, the norm output reused for the attention output - with these kernels and numpy matmuls standing in for
-pf_gemm, and prints the gap to the oracle's bf16 and fp32 runs that tests/runtime/qwen4_vision_test.cc judges:
+linear_prompt_bf16, and prints the gap to the oracle's bf16 and fp32 runs that tests/model/qwen_vision/qwen4_vision_test.cc judges:
 
        docker run --rm -v <repo>:/repo:ro -v <oracle dir>:/oracle:ro -v <visual.safetensors dir>:/w:ro vis-pocl \
            python3 /repo/tools/probe/vision_pocl.py tower --repo /repo --oracle /oracle --weights /w/visual.safetensors \
-           [--cases small,tall] [--chunk 2048] [--attn vis_attn]
+           [--cases small,tall] [--chunk 2048] [--attn media_attn]
 
-(the walk launches vis_flash_attn, with NaN in the q, k, v rows no patch wrote; `--attn vis_attn` walks the reference
+(the walk launches media_flash_attn, with NaN in the q, k, v rows no patch wrote; `--attn media_attn` walks the reference
 attention instead)
 
-`run` builds every source with the same options and -D defines as src/kernels/vision/CMakeLists.txt gives its
+`run` builds every source with the same options and -D defines as src/kernels/media/CMakeLists.txt gives its
 binary (the defines are read from that file; -cl-intel-256-GRF-per-thread is ocloc's and is left out), launches it
 on the reference's inputs and prints, per kernel and case: elements, the share bit-equal to the reference, the
 largest bf16-ulp distance, the largest absolute error, and that error relative to the reference's largest value.
-Exit 1 if a kernel is over its bar. The GEMM is not here (pf_gemm is DPAS): the fp32 sums a GEMM leaves in C are made
+Exit 1 if a kernel is over its bar. The GEMM is not here (linear_prompt_bf16 is DPAS): the fp32 sums a GEMM leaves in C are made
 in torch from the bf16 operands, so each kernel sees the inputs it gets on the card.
 
-vis_flash_attn uses Intel's 2D block reads and matrix multiply-add, which PoCL does not have: the probe puts
+media_flash_attn uses Intel's 2D block reads and matrix multiply-add, which PoCL does not have: the probe puts
 tools/probe/intel_matrix_emu.h (the same builtins in plain OpenCL C over PoCL's sub-groups, with the hardware's
 zero fill outside a surface and a loud failure when a call breaks the 2D block rules) in front of its source and
-runs it, launch for launch, beside vis_attn on the same inputs: q, k, v in a buffer of pad256(n) rows whose every
+runs it, launch for launch, beside media_attn on the same inputs: q, k, v in a buffer of pad256(n) rows whose every
 row outside the frame being run is NaN or infinity, an output of sentinels (nothing outside the frame's rows and the
 heads run may change), the oracle's frames and, for the grids of 400 to 1,000 patches, four frames of 108, 252,
 n - 364 and 4 patches. It is judged against fp32 attention (the oracle's, or numpy in float64 for the four frames),
-against torch's bf16 attention and against vis_attn. The emulation sums in the order of the loop in it, not the
+against torch's bf16 attention and against media_attn. The emulation sums in the order of the loop in it, not the
 card's, so this proves the kernel's layout, masking and logic, not its bits on the card.
 
 The bars (bf16 ulps of the reference, over the elements at least 1% of the largest; every element also within 2^-7 of
@@ -54,8 +54,8 @@ the largest): the layer norm, the epilogues and the rope kernel differ from torc
 transcendental or a different summation order lands on the other side of a bf16 rounding tie: 1 ulp (the embed's two
 roundings, of the position sum and of the add: 2). The attention is held to an fp32 sdpa on the same bf16 q, k, v (the
 exact reference) at 1 ulp; torch's bf16 sdpa rounds its softmax weights to bf16 and is itself several ulps from that
-(the "(sdpa bf16 vs fp32)" line), so against it the bar is 4. vis_flash_attn rounds its softmax weights to bf16
-too: it is held to 6 ulps of the fp32 attention and of vis_attn, to 4 of torch's bf16 attention, and to a mean of 0.25
+(the "(sdpa bf16 vs fp32)" line), so against it the bar is 4. media_flash_attn rounds its softmax weights to bf16
+too: it is held to 6 ulps of the fp32 attention and of media_attn, to 4 of torch's bf16 attention, and to a mean of 0.25
 ulp (FLASH_* below).
 """
 import argparse
@@ -89,19 +89,19 @@ def pad(v, m):
 
 
 def kernel_source(repo, src):
-    """The text of src/kernels/vision/<src>; a kernel that uses the Intel matrix extensions gets tools/probe/
+    """The text of src/kernels/<src>; a kernel that uses the Intel matrix extensions gets tools/probe/
     intel_matrix_emu.h in front of it (the kernel itself includes no emulation)."""
-    text = open(os.path.join(repo, "src/kernels/vision", src)).read()
+    text = open(os.path.join(repo, "src/kernels", src)).read()
     if "intel_sub_group_" in text:
         text = open(os.path.join(HERE, "intel_matrix_emu.h")).read() + "\n" + text
     return text
 
 
 def flash_shape(repo):
-    """(sub-groups a work-group, query rows a work-group) of vis_flash_attn, from its source; the host's must agree."""
-    text = open(os.path.join(repo, "src/kernels/vision/vis_flash_attn.cl")).read()
+    """(sub-groups a work-group, query rows a work-group) of media_flash_attn, from its source; the host's must agree."""
+    text = open(os.path.join(repo, "src/kernels/media/flash_attn.cl")).read()
     rb, nsg = (int(re.search(r"#define %s (\d+)" % n, text).group(1)) for n in ("RB", "NSG"))
-    header = open(os.path.join(repo, "src/kernels/vision/vision_kernels.h")).read()
+    header = open(os.path.join(repo, "src/kernels/media/kernels.h")).read()
     host = int(re.search(r"kFlashQueries = (\d+)", header).group(1))
     assert host == 8 * rb * nsg, "kFlashQueries (%d) is not 8 * RB * NSG (%d)" % (host, 8 * rb * nsg)
     return nsg, 8 * rb * nsg
@@ -154,7 +154,7 @@ def make_refs(args):
         x0 = tobf(raw(os.path.join(src, "embed.bf16"), (n, 1152)))
         last = tobf(raw(os.path.join(src, "last.bf16"), (n, 1152)))
         with torch.no_grad():
-            # the patch embed's fp32 sums (what pf_gemm leaves in C), and what the model made of them
+            # the patch embed's fp32 sums (what linear_prompt_bf16 leaves in C), and what the model made of them
             save(d, "embed_c.npy", patches.float() @ pe.proj.weight.reshape(1152, -1).float().T)
             save(d, "embed_x.npy", x0)
             # layer norm
@@ -224,11 +224,11 @@ def make_refs(args):
 
 
 def cmake_defines(repo):
-    """name -> (source file, [-D options]) of every add_ocloc_kernel line of src/kernels/vision/CMakeLists.txt."""
+    """name -> (source file, [-D options]) of every add_ocloc_kernel line of src/kernels/media/CMakeLists.txt."""
     out = {}
-    text = open(os.path.join(repo, "src/kernels/vision/CMakeLists.txt")).read()
+    text = open(os.path.join(repo, "src/kernels/media/CMakeLists.txt")).read()
     for line in text.splitlines():
-        m = re.match(r"add_ocloc_kernel\((\w+) SOURCE \$\{VIS_CL\}/(\S+)(.*)\)$", line)
+        m = re.match(r"add_ocloc_kernel\((\w+) SOURCE \$\{B70_KERNEL_SRC_DIR\}/([^\s)]+)(.*)\)$", line)
         if not m:
             continue
         rest = m.group(3)
@@ -237,9 +237,9 @@ def cmake_defines(repo):
     return out
 
 
-# The bars of vis_flash_attn, bf16 ulps over the elements at least 1% of the reference's largest, and the mean ulp
+# The bars of media_flash_attn, bf16 ulps over the elements at least 1% of the reference's largest, and the mean ulp
 # distance over the same elements. It rounds its softmax weights to bf16 like torch's bf16 attention does, so against
-# the fp32 attention it is where torch's bf16 run is (that run is 2-6 ulps from fp32 here), and against vis_attn,
+# the fp32 attention it is where torch's bf16 run is (that run is 2-6 ulps from fp32 here), and against media_attn,
 # which keeps the weights in fp32, the same; against torch's bf16 attention it is closer.
 FLASH_FP32 = 6
 FLASH_BF16 = 4
@@ -269,7 +269,7 @@ def attention(prog, q, buf, fetch, name, ref, frames, n, heads, scale_log2, flas
         qkv = np.empty((3, 16, rows_total, 72), np.uint16)
         qkv[:] = np.resize(NAN_ROWS, rows_total * 72).reshape(1, 1, rows_total, 72)
         qkv[:, :, seg0:seg0 + ln] = ref[:, :, seg0:seg0 + ln]
-        if name == "vis_attn":
+        if name == "media_attn":
             gx, lx = (ln + 63) // 64 * 64, 64
         else:
             gx, lx = (ln + wg_rows - 1) // wg_rows * 16 * nsg, 16 * nsg
@@ -344,33 +344,33 @@ def run_kernels(args):
         n = meta["patches"]
         inv = L("inv_freq.npy")
 
-        # vis_embed_pos: two chunks, the second starting mid-image
+        # media_embed: two chunks, the second starting mid-image
         c = L("embed_c.npy")
         x = np.zeros((n, 1152), np.uint16)
         xb = buf(x)
         for lo, hi in ((0, n // 2), (n // 2, n)):
-            prog("vis_embed_pos").vis_embed_pos(q, ((hi - lo) * 128,), (128,), buf(c[lo:hi]), np.uint32(1152),
+            prog("media_embed").media_embed(q, ((hi - lo) * 128,), (128,), buf(c[lo:hi]), np.uint32(1152),
                                                buf(L("w_embed_b.npy")), buf(L("w_pos.npy")), xb, np.uint32(lo),
                                                np.uint32(h), np.uint32(w))
-        report("vis_embed_pos", case, fetch(xb, x), L("embed_x.npy"), 2)
+        report("media_embed", case, fetch(xb, x), L("embed_x.npy"), 2)
 
-        # vis_ln: block 0's norm1 and the merger's norm
-        for tag, xin, w_, b_, yref in (("vis_ln (norm1)", "ln_x.npy", "w_ln_w.npy", "w_ln_b.npy", "ln_y.npy"),
-                                       ("vis_ln (merger)", "mln_x.npy", "w_mln_w.npy", "w_mln_b.npy", "mln_y.npy")):
+        # media_layer_norm: block 0's norm1 and the merger's norm
+        for tag, xin, w_, b_, yref in (("media_layer_norm (norm1)", "ln_x.npy", "w_ln_w.npy", "w_ln_b.npy", "ln_y.npy"),
+                                       ("media_layer_norm (merger)", "mln_x.npy", "w_mln_w.npy", "w_mln_b.npy", "mln_y.npy")):
             xi = L(xin)
             yb = buf(np.zeros_like(xi))
-            prog("vis_ln").vis_ln(q, (n * 128,), (128,), buf(xi), buf(L(w_)), buf(L(b_)), yb)
+            prog("media_layer_norm").media_layer_norm(q, (n * 128,), (128,), buf(xi), buf(L(w_)), buf(L(b_)), yb)
             report(tag, case, fetch(yb, xi), L(yref), 1)
 
-        # vis_qkv: bias + rope + head-major
+        # media_qkv: bias + rope + head-major
         cq = L("qkv_c.npy")
         ref = L("qkv_y.npy")
         yb = buf(np.zeros(ref.shape, np.uint16))
-        prog("vis_qkv").vis_qkv(q, (n * 144,), (144,), buf(cq), np.uint32(3456), buf(L("w_qkv_b.npy")), buf(inv), yb,
+        prog("media_qkv").media_qkv(q, (n * 144,), (144,), buf(cq), np.uint32(3456), buf(L("w_qkv_b.npy")), buf(inv), yb,
                                 np.uint32(0), np.uint32(n), np.uint32(h), np.uint32(w))
         got = fetch(yb, ref)
         for i, name in enumerate("qkv"):
-            report(f"vis_qkv ({name})", case, got[i], ref[i], 1)
+            report(f"media_qkv ({name})", case, got[i], ref[i], 1)
 
         # the attention kernels on the reference's own q, k, v (rope's one-ulp noise is not in it), one launch a frame.
         # Every row outside the frame being computed holds NaN, as uninitialised pad rows may: a kernel that reads one
@@ -383,37 +383,37 @@ def run_kernels(args):
         sdpa16 = a16.reshape(n, 16, 72)[:, :heads]
         sdpa32 = a32.reshape(n, 16, 72)[:, :heads]
         frames = [(f * fr, fr) for f in range(t)]
-        ref_attn = attention(prog, q, buf, fetch, "vis_attn", ref, frames, n, heads, scale_log2, flash)
-        report("vis_attn vs sdpa fp32", case, ref_attn, sdpa32, 1, top=top)
+        ref_attn = attention(prog, q, buf, fetch, "media_attn", ref, frames, n, heads, scale_log2, flash)
+        report("media_attn vs sdpa fp32", case, ref_attn, sdpa32, 1, top=top)
         report("(sdpa bf16 vs fp32)", case, sdpa16, sdpa32, 8, top=top)
-        report("vis_attn vs sdpa bf16", case, ref_attn, sdpa16, 4, top=top)
-        got = attention(prog, q, buf, fetch, "vis_flash_attn", ref, frames, n, heads, scale_log2, flash)
+        report("media_attn vs sdpa bf16", case, ref_attn, sdpa16, 4, top=top)
+        got = attention(prog, q, buf, fetch, "media_flash_attn", ref, frames, n, heads, scale_log2, flash)
         report("flash vs sdpa fp32", case, got, sdpa32, FLASH_FP32, mean=True, top=top)
         report("flash vs sdpa bf16", case, got, sdpa16, FLASH_BF16, mean=True, top=top)
-        report("flash vs vis_attn", case, got, ref_attn, FLASH_REF, mean=True, top=top)
+        report("flash vs media_attn", case, got, ref_attn, FLASH_REF, mean=True, top=top)
         if 400 <= n <= 1000:
             # frames of lengths that are no multiple of the tile or the row block, at offsets inside the buffer
             lens = [108, 252, n - 364, 4]
             odd = [(sum(lens[:i]), ln) for i, ln in enumerate(lens)]
             tag = f"{case}/{len(odd)}fr"
-            ref_odd = attention(prog, q, buf, fetch, "vis_attn", ref, odd, n, heads, scale_log2, flash)
+            ref_odd = attention(prog, q, buf, fetch, "media_attn", ref, odd, n, heads, scale_log2, flash)
             exact = np.concatenate([sdpa_f64(ref[:, :heads, a0:a0 + ln], ln) for a0, ln in odd])
-            got = attention(prog, q, buf, fetch, "vis_flash_attn", ref, odd, n, heads, scale_log2, flash)
-            report("vis_attn vs sdpa fp32", tag, ref_odd, exact, 1, top=top)
+            got = attention(prog, q, buf, fetch, "media_flash_attn", ref, odd, n, heads, scale_log2, flash)
+            report("media_attn vs sdpa fp32", tag, ref_odd, exact, 1, top=top)
             report("flash vs sdpa fp32", tag, got, exact, FLASH_FP32, mean=True, top=top)
-            report("flash vs vis_attn", tag, got, ref_odd, FLASH_REF, mean=True, top=top)
+            report("flash vs media_attn", tag, got, ref_odd, FLASH_REF, mean=True, top=top)
 
-        # vis_epi: bias, residual, gelu tanh, gelu erf
+        # media_epilogue: bias, residual, gelu tanh, gelu erf
         for kernel, cname, bname, yref, ncols, y0 in (
-                ("vis_epi_bias", "mfc2_c.npy", "w_mfc2_b.npy", "mfc2_y.npy", 2048, None),
-                ("vis_epi_resid", "proj_c.npy", "w_proj_b.npy", "proj_y1.npy", 1152, "embed_x.npy"),
-                ("vis_epi_gelu_tanh", "fc1_c.npy", "w_fc1_b.npy", "fc1_y.npy", 4304, None),
-                ("vis_epi_gelu_erf", "mfc1_c.npy", "w_mfc1_b.npy", "mfc1_y.npy", 4608, None)):
+                ("media_epilogue_bias", "mfc2_c.npy", "w_mfc2_b.npy", "mfc2_y.npy", 2048, None),
+                ("media_epilogue_resid", "proj_c.npy", "w_proj_b.npy", "proj_y1.npy", 1152, "embed_x.npy"),
+                ("media_epilogue_gelu_tanh", "fc1_c.npy", "w_fc1_b.npy", "fc1_y.npy", 4304, None),
+                ("media_epilogue_gelu_erf", "mfc1_c.npy", "w_mfc1_b.npy", "mfc1_y.npy", 4608, None)):
             cc = L(cname)
             ref = L(yref)
             y = L(y0).copy() if y0 else np.zeros(ref.shape, np.uint16)
             yb = buf(y)
-            prog(kernel).vis_epi(q, (cc.shape[0] * 256,), (256,), buf(cc), np.uint32(ncols), buf(L(bname)), yb,
+            prog(kernel).media_epilogue(q, (cc.shape[0] * 256,), (256,), buf(cc), np.uint32(ncols), buf(L(bname)), yb,
                                  np.uint32(ncols), np.uint32(ncols))
             report(kernel, case, fetch(yb, y), ref, 1)
     if bad:
@@ -439,7 +439,7 @@ def read_safetensors(path):
 
 
 def run_tower(args):
-    """VisionTower::run's walk (src/runtime/vision/vision_tower.cc), step for step, on the CPU."""
+    """VisionTower::run's walk (src/model/qwen_vision/tower.cc), step for step, on the CPU."""
     import json
     import pyopencl as cl
 
@@ -493,7 +493,7 @@ def run_tower(args):
     def B(a):
         return cl.Buffer(ctx, mf.READ_WRITE | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(a))
 
-    def gemm(A, rows, K, Wm, Np):      # the fp32 sums pf_gemm leaves in C: [rows][Np] (rows past `rows` are never read)
+    def gemm(A, rows, K, Wm, Np):      # the fp32 sums linear_prompt_bf16 leaves in C: [rows][Np] (rows past `rows` are never read)
         return (bf16_to_f32(A[:rows, :K]) @ bf16_to_f32(Wm)).astype(np.float32)
 
     for case in args.cases.split(","):
@@ -506,7 +506,7 @@ def run_tower(args):
         patches = np.fromfile(os.path.join(d, "patches.bf16"), np.uint16).reshape(n, PD)
         x = np.zeros((rows_cap, H), np.uint16)
         xn = np.zeros((max(rows_cap * H, pad(n // 4, 256) * MW),), np.uint16)   # one buffer, viewed [rows][1152] and [rows/4][4608]
-        qkv = np.empty((3, 16, rows_cap, 72), np.uint16)   # vis_qkv writes rows below n; the rest is uninitialised
+        qkv = np.empty((3, 16, rows_cap, 72), np.uint16)   # media_qkv writes rows below n; the rest is uninitialised
         qkv[:] = np.resize(NAN_ROWS, rows_cap * 72).reshape(1, 1, rows_cap, 72)
         xb, xnb, qkvb_ = B(x), B(xn), B(qkv)
 
@@ -521,17 +521,17 @@ def run_tower(args):
         for r0 in range(0, n, ch):
             r = min(ch, n - r0)
             c = gemm(patches[r0:r0 + r], r, PD, pe_w, n_h)
-            launch("vis_embed_pos", "vis_embed_pos", (r * 128,), (128,), B(c), np.uint32(n_h), B(embed_b), B(pos), xb,
+            launch("media_embed", "media_embed", (r * 128,), (128,), B(c), np.uint32(n_h), B(embed_b), B(pos), xb,
                    np.uint32(r0), np.uint32(h), np.uint32(w))
         scale_log2 = np.float32(np.float32(72 ** -0.5) * np.float32(1.4426950408889634))
         invb = B(inv)
         frame = h * w
 
         def norm(src, dst, wv, bv, rows):
-            launch("vis_ln", "vis_ln", (rows * 128,), (128,), src, B(wv), B(bv), dst)
+            launch("media_layer_norm", "media_layer_norm", (rows * 128,), (128,), src, B(wv), B(bv), dst)
 
         def epi(kernel, c, rows, ncols, bias, y, ldy, ldc):
-            launch(kernel, "vis_epi", (rows * 256,), (256,), B(c), np.uint32(ldc), B(bias), y, np.uint32(ldy), np.uint32(ncols))
+            launch(kernel, "media_epilogue", (rows * 256,), (256,), B(c), np.uint32(ldc), B(bias), y, np.uint32(ldy), np.uint32(ncols))
 
         def rows_of(buf, rows, cols):
             return dev_get(buf, np.zeros(buf.size // 2, np.uint16))[:rows * cols].reshape(rows, cols)
@@ -542,10 +542,10 @@ def run_tower(args):
                 r = min(ch, n - r0)
                 a = rows_of(xnb, n, H)[r0:r0 + r]
                 c = gemm(a, r, H, b["qkvw"], n_qkv)
-                launch("vis_qkv", "vis_qkv", (r * 144,), (144,), B(c), np.uint32(n_qkv), B(b["qkvb"]), invb, qkvb_, np.uint32(r0),
+                launch("media_qkv", "media_qkv", (r * 144,), (144,), B(c), np.uint32(n_qkv), B(b["qkvb"]), invb, qkvb_, np.uint32(r0),
                        np.uint32(rows_cap), np.uint32(h), np.uint32(w))
             for f in range(t):
-                if args.attn == "vis_attn":
+                if args.attn == "media_attn":
                     grid, local = (((frame + 63) // 64) * 64, 16), (64, 1)
                 else:
                     grid, local = ((frame + flash[1] - 1) // flash[1] * 16 * flash[0], 16), (16 * flash[0], 1)
@@ -555,17 +555,17 @@ def run_tower(args):
                 r = min(ch, n - r0)
                 a = rows_of(xnb, n, H)[r0:r0 + r]
                 c = gemm(a, r, H, b["projw"], n_h)
-                epi("vis_epi_resid", c, r, H, b["projb"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h)   # x + r0 * H
+                epi("media_epilogue_resid", c, r, H, b["projb"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h)   # x + r0 * H
             norm(xb, xnb, b["ln2w"], b["ln2b"], n)
             for r0 in range(0, n, ch):
                 r = min(ch, n - r0)
                 a = rows_of(xnb, n, H)[r0:r0 + r]
                 c = gemm(a, r, H, b["fc1w"], n_fc1)
                 actb = B(np.zeros((ch, MLPK), np.uint16))
-                epi("vis_epi_gelu_tanh", c, r, MLPK, b["fc1b"], actb, MLPK, n_fc1)
+                epi("media_epilogue_gelu_tanh", c, r, MLPK, b["fc1b"], actb, MLPK, n_fc1)
                 act = dev_get(actb, np.zeros((ch, MLPK), np.uint16))
                 c2 = gemm(act, r, MLPK, b["fc2w"], n_h)
-                epi("vis_epi_resid", c2, r, H, b["fc2b"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h)
+                epi("media_epilogue_resid", c2, r, H, b["fc2b"], xb.get_sub_region(r0 * H * 2, r * H * 2), H, n_h)
             print(f"  {case}: block {l} done", flush=True) if args.verbose else None
         hidden = dev_get(xb, x)[:n]
         norm(xb, xnb, mw_["lnw"], mw_["lnb"], n)
@@ -577,11 +577,11 @@ def run_tower(args):
             a = xn_h[m0 * MW:(m0 + r) * MW].reshape(r, MW)
             c = gemm(a, r, MW, mw_["m1"], n_mw)
             actb = B(np.zeros((ch, MW), np.uint16))
-            epi("vis_epi_gelu_erf", c, r, MW, mw_["b1"], actb, MW, n_mw)
+            epi("media_epilogue_gelu_erf", c, r, MW, mw_["b1"], actb, MW, n_mw)
             act = dev_get(actb, np.zeros((ch, MW), np.uint16))
             c2 = gemm(act, r, MW, mw_["m2"], n_out)
             fb = B(np.zeros((ch, OUT), np.uint16))
-            epi("vis_epi_bias", c2, r, OUT, mw_["b2"], fb, OUT, n_out)
+            epi("media_epilogue_bias", c2, r, OUT, mw_["b2"], fb, OUT, n_out)
             out[m0:m0 + r] = dev_get(fb, np.zeros((ch, OUT), np.uint16))[:r]
 
         def stats(a, b):
@@ -620,8 +620,8 @@ def main():
     t.add_argument("--weights", required=True)
     t.add_argument("--cases", default="small")
     t.add_argument("--chunk", type=int, default=2048, help="GEMM rows a chunk (the tower's is 2048)")
-    t.add_argument("--attn", default="vis_flash_attn", choices=["vis_flash_attn", "vis_attn"],
-                   help="the attention kernel the walk launches (the tower's is vis_flash_attn)")
+    t.add_argument("--attn", default="media_flash_attn", choices=["media_flash_attn", "media_attn"],
+                   help="the attention kernel the walk launches (the tower's is media_flash_attn)")
     t.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
     {"refs": make_refs, "run": run_kernels, "tower": run_tower}[args.phase](args)

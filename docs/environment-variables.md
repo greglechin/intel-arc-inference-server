@@ -38,12 +38,12 @@ Inside the reasoning the server closes the reasoning and the model goes on to an
 
 | variable | read by | default | what it does |
 |---|---|---|---|
-| `B70_PREFILL_PROFILE` | the prompt pass | off | `1` times each phase of the prompt pass, `2` also names the kernel of every launch, `3` adds each launch's grid. `b70-decode --bench --prefill-length` prints the table on stderr. It adds a host wait per phase; under `--parallel tp` it adds none and prints each card's kernels and idle time. d1-Omni-2B reads `2` only |
+| `B70_PREFILL_PROFILE` | the prompt pass, and d1-Omni-2B's audio encoder in `b70-decode --bench` | off | `1` prints the time of each phase, `2` that of every launch with its kernel's name, `3` adds the launch's grid. `b70-decode --profile` times a decode step too ([18-development.md](18-development.md#profiling)) |
 | `B70_BENCH_IDS` | `b70-decode --bench` | the built-in 42 ids, repeated | a file of token ids: the bench's prompt, repeated to its length. A real text routes to more distinct experts than the repeated ids |
-| `B70_Q4_PROFILE` | `b70-decode --bench`, Qwen4-35B-A3B and Qwen3.8-Flash-Next | off | a number R: after the bench, print each launch's mean device time over R replays |
-| `B70_STEP_LOG` | `b70-serve` | off | `1` prints one line on stderr per scheduler round: the time, rows and requests of the prompt call, the time and requests of the decode step, and the time of the admissions. A second line splits each decode round, from the end of the one before to its own end, into parts in ms that add up to it: `grants` and `prompt` (admissions, the prompt call), `choose` (each request's draft count, its pages), the draft call and the verify call (`build` on the host, `submit`, `wait` for the cards, `read` what came back, with the number of waits; the verify's `rows` is the time its lists wait for n-gram rows from the drive), `accept`, `commit`, `streams` (the tokens through each request's text and tool-call rules), `ends` (finished requests) and `rest`. A draft and verify submitted together count as the verify. Under `--parallel replica` each card has its own rounds, and with no drafter or lookup one round covers both |
+| `B70_STEP_LOG` | `b70-serve` | off | `1` prints one line on stderr per round of a copy: its time, the requests that write and the prompt rows read and for how many requests, the time since the round before, the host's time, and by part of the round the host's time and, behind a `+`, its wait for the cards (rest, prompt call, open: the waiting draft let go, offer: the drafts read, cut, ask: the next draft planned, step: the verify, accept, keep, learn), the draft passes, those made again, the tree nodes scored and the lists recorded; and one line per admission with the time of its parts |
 | `B70_MOE_COUNTS` | the prompt pass of Qwen4-35B-A3B and Qwen3.8-Flash-Next | off | a file: the number of rows each expert received, appended after each prompt call. `tools/probe/moe_routing.py <file>` summarises it |
-| `B70_Q4_LOAD_HASH` | the loader, Qwen models | off | `1` prints a hash of every loaded buffer, read back from the card. It adds up to a minute to the load |
+| `B70_LOAD_HASH` | the loader | off | `1` prints a checksum for each card of what the loaded buffers hold, read back from it. It adds up to a minute to the load |
+| `B70_MEMORY_CHECK` | every program that runs a model | off | card memory that is written once - weights, the tables made at the start, experts copied to a card - is read back and compared with what was written: `end` when the program ends, a number such as `32` behind every 32nd prompt call as well, `1` behind each. A difference ends the process with code 1 and a line that names the buffer, the place in it and the prompt calls it was damaged between. A check reads everything the cards hold of it, about 4 seconds for Qwen3.8-Flash-Next's 53 GB on two cards, and one line gives its cost; the start takes one more |
 | `B70_PF_GDN_DUMP` | the prompt pass | off | a directory that receives the inputs of three delta-net calls |
 | `B70_GIT_SHA` | `b70-decode --bench` | `unknown` | the commit printed in the bench row |
 
@@ -53,13 +53,9 @@ Each variable replaces a choice the engine makes itself.
 
 | variable | read by | default | what it does |
 |---|---|---|---|
-| `B70_CONFIDENCE_CUT` | `b70-serve` with DFlash 2: Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Muse Glimmer 1.5 (`b70-decode` too) | on | `on` or `off`: verify only the drafts whose expected gain covers their cost. The output is the same either way |
-| `B70_SPEC_LOOKUP_ROWS` | prompt lookup with MTP on one card | `64` | `16`, `32` or `64`: the most rows one verify step may use for a copied run |
-| `B70_DFLASH_TREE` | `b70-serve` and `b70-decode` with Muse Glimmer 1.5; `b70-serve` with Qwen3.8-27B and DFlash 2; `b70-decode --spec dflash` with DSpine on one card | on where the build has the kernels | `off` verifies a chain of drafts instead of a tree. The output is the same either way |
-| `B70_ROUND_WAYS` | `b70-serve` with a DFlash 2 drafter and several requests at once | off | `on`: the server times its own rounds and takes, at each number of requests, the faster way to draft them (the next draft behind the verify, whole blocks, the confidence cut, the deal by the lists' prices alone), starting from the model's rules, and prices its steps at what they take. The output is the same either way |
-| `B70_FP32_OPS` | `--prefill-backend l0-int8` | per model | which operands of the int8 prompt pass are quantised from fp32 values: `all`, `none`, or a comma list of the names in `src/runtime/prefill/fp32_operands.h` |
-| `B70_TP_I8_SUMS` | the prompt pass on two cards (`tp`) | per model: int8 rows on Qwen4-35B-A3B and Inkling 2 Mini with `--prefill-backend l0-int8` | how the two cards' partial results cross: `1` as int8 rows, `0` as bf16 rows |
-| `B70_Q4_RESIDENT` | Qwen3.8-Flash-Next | the planner's choice | where the routed experts are placed: `all`, `none`, `random:<fraction>:<seed>` or `adversarial`, which puts the most used experts in host memory. The output is the same for every placement |
+| `B70_FP32_OPS` | `--prefill-backend l0-int8` | per model | which operands of the int8 prompt pass are quantised from fp32 values: `all`, `none`, or a comma list of the names in `src/mqb/prefill/fp32_operands.h` |
+| `B70_TP_I8_SUMS` | the prompt pass on two cards (`tp`) | per model: int8 rows on Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5 with `--prefill-backend l0-int8` | how the two cards' partial results cross: `1` as int8 rows, `0` as bf16 rows |
+| `B70_EXPERTS_RESIDENT` | Qwen3.8-Flash-Next | the planner's choice | where the routed experts are placed: `all`, `none`, `random:<fraction>:<seed>` or `adversarial`, which puts the most used experts in host memory. The output is the same for every placement |
 | `B70_CPU_EXPERTS_AVX2` | experts computed on the CPU | off | `1` uses the AVX2 code path on a CPU with AVX-512 |
 | `B70_REQUIRE_GPU_LOCK` | every program that opens a card | off | for machines on which GPU jobs share a lock: opening a card fails unless `B70_GPU_LOCK_HELD` is set too, which the lock's wrapper does |
 
@@ -82,19 +78,13 @@ The quantisation scripts are in the
 
 ## Tests
 
-The path of the checkpoint a test loads is a CMake option (`-DB70_TEST_SNAPSHOT`). A tie tolerance is how close two
-candidates' scores may be before a test treats the choice between them as undetermined.
+The path of the checkpoint a test loads is a CMake option (`-DB70_TEST_SNAPSHOT`).
 
 | variable | read by | default | what it does |
 |---|---|---|---|
-| `B70_LONGCTX_TESTS` | `mtp_verify_{32k,128k}_test`, `mtp_gpu_{32k,128k}_test` | skipped | `1` runs the long-context tests |
-| `B70_Q4_TIE_TOL`, `B70_Q4_SEL_TOL` | `qwen4exp_golden_test`, `qwen4exp_partial_test` | `1e-3` | the tie tolerances of the expert routing and of the sparse attention's block selection |
-| `B70_Q4_EXPERT_CHECK` | `qwen4exp_tier_synth_test` | on | `off` skips the check of the expert blocks after loading |
+| `B70_Q4_EXPERT_CHECK` | the load of Qwen4-35B-A3B and Qwen3.8-Flash-Next, in `qwen4_family_test` | on | `off` skips the check of the expert blocks after loading |
 | `B70_SNAPSHOT_DIR` | `template_test`, `prompt_order_test` | Qwen3.8-27B's snapshot | the snapshot whose chat template is rendered |
 | `B70_Q4EXP_TOKENIZER_JSON`, `B70_INKLING2_TOKENIZER_JSON`, `B70_MUSE15_TOKENIZER_JSON` | the Qwen3.8-Flash-Next, Inkling 2 Mini and Muse Glimmer 1.5 tokenizer tests | the snapshot's file | the `tokenizer.json` to test |
-| `B70_DUMP_FORCED`, `B70_FORCED_JUDGE`, `B70_FORCED_BF16` | the fp32 judge (`tests/golden/forced_judge.h`, `tests/server/spec_judge.h`) | unset | directories: where forced-token runs are written, the fp32 references, and the bf16 references ([14-golden-gate.md](14-golden-gate.md)) |
-| `B70_MTP_JUDGE` | `mtp_head_test` | unset | the directory of the MTP head's fp32 references |
+| `B70_DUMP_FORCED`, `B70_FORCED_JUDGE`, `B70_FORCED_BF16` | the fp32 judge (`tests/golden/forced_judge.h`) | unset | directories: where forced-token runs are written, the fp32 references, and the bf16 references ([14-golden-gate.md](14-golden-gate.md)) |
 | `B70_SERVE_ARGS`, `B70_SERVE_WAIT_S`, `B70_SERVE_CLIENTS`, `B70_SERVE_DECODE_AFTER` | `golden_server_test` | unset, `300`, unset, unset | more `b70-serve` arguments; the seconds to wait for the server; the number of clients that send every prompt at once; `1` to compare the responses with `b70-decode` after the server stops |
-| `B70_SPLIT_VERBOSE`, `B70_SPLIT_REFS` | `prefill_split_test` | unset | print the worst row per layer of each split; the fp32 and bf16 reference files, separated by a comma |
-| `B70_TP_LAUNCHES` | `tp_dflash_test cost` | unset | print every launch's median time on each card |
 | `B70_COPY_PINNED_*`, `B70_COPY_STRESS*` | `copy_test` | unset | sizes and durations of the pinned-memory and copy-engine stress runs, started by hand |

@@ -8,11 +8,11 @@
 // the 608 GB/s theoretical peak. Random data is incompressible within a cache
 // line, which is what model weights look like. See docs/01-hardware.md.
 //
-// `probe_bw --sweep` times the read forms of bw_sum.cl's BW_SWEEP / BW_LSC modules (what holds the
+// `probe_bw --sweep` times the read forms of support/bw_sum.cl's BW_SWEEP / BW_LSC modules (what holds the
 // read at ~590 GB/s against the 638 GB/s peak). Stages, each a table:
 //   A  every form (load width, plain / block / 2D loads, loads in flight, SIMD16 / SIMD32), contiguous, both
 //      address modes, 4096 sub-groups, work-group 256
-//   L  the LSC cache-policy loads, the same grid (skipped when bw_sum_lsc did not build)
+//   L  the LSC cache-policy loads, the same grid (skipped when support_bw_sum_lsc did not build)
 //   B  sub-group count 512..16384 x work-group 64..1024, for the base-equivalent form and stage A's best
 //   C  the address pattern: contiguous against rows 4 / 16 / 64 KB and 64 KB + 256 B apart
 //   P  base kernel against the best form as interleaved pairs (clock state hits both alike)
@@ -65,8 +65,8 @@ int run_default() {
   l0::Context ctx(0);
   l0::Queue q(ctx);
   l0::Fence fence(q);
-  l0::Module mod(ctx, kernels::path("bw_sum"));
-  l0::Kernel k = mod.kernel("bw_sum");
+  l0::Module mod(ctx, kernels::path("support_bw_sum"));
+  l0::Kernel k = mod.kernel("support_bw_sum");
   l0::CmdList imm = l0::CmdList::immediate(ctx);
   l0::Mem out(ctx, l0::MemKind::Device, 1 << 20);
 
@@ -99,7 +99,7 @@ int run_default() {
   return 0;
 }
 
-// One read form of the sweep modules, named as bw_sum.cl names its kernels.
+// One read form of the sweep modules, named as support/bw_sum.cl names its kernels.
 struct Form {
   char f;      // 'v' vector load, 'b' block read, 'd' 2D block read, 'l' LSC load at policy cc
   int cc;      // form l only
@@ -116,7 +116,7 @@ struct Form {
   uint32_t lw() const { return f == 'd' ? 64 : simd * w; }  // bytes of each row it covers
 };
 
-// The forms bw_sum.cl instantiates; keep in step with its BW_V / BW_B / BW_D / BW_L lines.
+// The forms support/bw_sum.cl instantiates; keep in step with its BW_V / BW_B / BW_D / BW_L lines.
 std::vector<Form> sweep_forms() {
   std::vector<Form> v;
   for (char f : {'v', 'b'})
@@ -170,9 +170,9 @@ class Sweep {
         bytes_(o.gb << 30), buf_(ctx_, l0::MemKind::Device, bytes_), out_(ctx_, l0::MemKind::Device, 1 << 20),
         out_host_(ctx_, l0::MemKind::Host, 1 << 20) {
     seed();
-    sweep_ = std::make_unique<l0::Module>(ctx_, kernels::path("bw_sum_sweep"));
+    sweep_ = std::make_unique<l0::Module>(ctx_, kernels::path("support_bw_sum_sweep"));
     try {
-      lsc_ = std::make_unique<l0::Module>(ctx_, kernels::path("bw_sum_lsc"));
+      lsc_ = std::make_unique<l0::Module>(ctx_, kernels::path("support_bw_sum_lsc"));
     } catch (const std::exception& e) {
       std::printf("LSC forms unavailable (%s); stage L skipped\n", e.what());
     }
@@ -183,7 +183,7 @@ class Sweep {
                 o_.file.empty() ? "random bytes" : o_.file.c_str(), o_.warm, o_.iters, o_.reps,
                 o_.reps == 1 ? "" : "es");
     base_ = run_base();
-    std::printf("base kernel bw_sum (wg 256, %u groups): %.1f GB/s (min %.1f, max %.1f)\n\n", base_groups(),
+    std::printf("base kernel support_bw_sum (wg 256, %u groups): %.1f GB/s (min %.1f, max %.1f)\n\n", base_groups(),
                 base_.med, base_.lo, base_.hi);
     const Form vb{'v', 0, 16, 1, 16};  // the base kernel's own read: one uint4 a lane, grid stride
     Point best_pt{vb, 256, 4096, 0, 1};
@@ -322,8 +322,8 @@ class Sweep {
   uint32_t base_groups() const { return ctx_.eu_count() * 8 * 16 / 256 * 4; }
   std::unique_ptr<l0::CmdList> base_list() {
     if (!base_k_) {
-      base_mod_ = std::make_unique<l0::Module>(ctx_, kernels::path("bw_sum"));
-      base_k_ = std::make_unique<l0::Kernel>(base_mod_->kernel("bw_sum"));
+      base_mod_ = std::make_unique<l0::Module>(ctx_, kernels::path("support_bw_sum"));
+      base_k_ = std::make_unique<l0::Kernel>(base_mod_->kernel("support_bw_sum"));
       base_k_->arg_ptr(0, buf_.ptr());
       base_k_->arg(1, uint64_t(bytes_ / 16));
       base_k_->arg_ptr(2, out_.ptr());
@@ -521,7 +521,7 @@ int main(int argc, char** argv) {
       p.mode = std::stoul(next());
     } else {
       std::fprintf(stderr,
-                   "usage: probe_bw                        2 and 8 GB through bw_sum\n"
+                   "usage: probe_bw                        2 and 8 GB through support_bw_sum\n"
                    "       probe_bw --sweep [--stages ALBCPX] [--gb N] [--file PATH [--offset BYTES]]\n"
                    "                        [--warm N] [--iters N] [--reps N]\n"
                    "       probe_bw --point <kernel> <wg> <sub-groups> <pitch, 0 contiguous> <mode 0|1> [options]\n");

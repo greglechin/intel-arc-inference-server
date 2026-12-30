@@ -1,23 +1,27 @@
-// The tp MoE crossing of the wide-form verify lists (M 5..8, 16) as one launch: q4_moe_finish_mail (the card's combine
-// stored straight into the peer's box, tp_mail.h) BITWISE the four launches it replaces - q4_moe_finish_part, tp_send,
-// tp_sum, q4_moe_finish_sum - on two cards, each its own random slot partials and route weights. Per shape set and M:
+// The tp MoE crossing of the wide-form verify lists (M 5..8, 16) as one launch: experts_step_table_finish_mail (the card's combine
+// stored straight into the peer's box, cards/mail.h) BITWISE the four launches it replaces - experts_step_table_finish_part, cards_step_send,
+// cards_step_sum, experts_step_table_finish_sum - on two cards, each its own random slot partials and route weights. Per shape set and M:
 // both paths run on both cards; each card's y equal between the paths, the two cards' y equal, the boxes empty again
 // and the state words clear after two calls of the new one.
-// The decode and verify lists' form (M 1..4, the per-row binary's q4_moe_finish_mail over the down's slot-major
+// The decode and verify lists' form (M 1..4, the per-row binary's experts_step_table_finish_mail over the down's slot-major
 // slots): each of its rows bitwise the wide form's at M 5 on the same partials (one arithmetic at every row count).
 // `--bench` (M 8): a list of 40 crossings a card (the verify's layers; the boxes alternate as the mixer crossing
 // between two MoE layers would allow), the four-launch path against the one, interleaved after a warm-up pair:
 // microseconds a crossing (both cards' lists submitted together, wall time to both fences).
-// The HC tail (q4_moe_union.cl HC_TAIL, _HCT): q4_moe_finish_mail with the next gated residual's combine and norm in its
-// launch BITWISE the mailbox launch + q4_hc_combine_norm _Y on each card (H and xn, M 5, 8, 16; the boxes empty, the
+// The HC tail (experts/rows_once.cl HC_TAIL, _HCT): experts_step_table_finish_mail with the next gated residual's combine and norm in its
+// launch BITWISE the mailbox launch + residual_hyper_combine_norm _Y on each card (H and xn, M 5, 8, 16; the boxes empty, the
 // state clear); `--bench` also times the two against the one at M 8 and 16 (40 a list, as above).
-// The int3 experts' SwiGLU rotation across the cut (q4_exp_rot.cl ROT_TP: the 128-block [256, 384) half on each card,
+// The int3 experts' SwiGLU rotation across the cut (experts/rotate_int3.cl ROT_TP: the 128-block [256, 384) half on each card,
 // its last butterfly stage through the rotation mailbox): each card's 320 columns BITWISE the one-card rotation's
-// (q4_rot_h_M1_I640 over the whole 640) - the decode lists' form at M 1, 4 and 16 (rows (m, slot), the shared slot
+// (experts_rotate_int3_h_M1_I640 over the whole 640) - the decode lists' form at M 1, 4 and 16 (rows (m, slot), the shared slot
 // untouched) and the prompt pass's (_P: rows [0, hdr[1]), the rows past it untouched); the boxes empty and the state
 // clear, twice on the same boxes. The prompt pass's rotations also in two parts (rot_two_parts): each card alone puts
 // its words into its own rows, a copy carries them into the peer's box, the second launch gives the one launch's bytes.
-// `--bench-own M`: the 32- or 64-row list's q4_moe_finish_mail, its own binary against the loaded one (bench_own).
+// The build of their own that the two parts take where there is one (_PARTS; its first launch is one sub-group a row and
+// writes the words alone) gives them too.
+// Inkling's crossing with the output convolution behind it as one launch (_CONV, _CONV_ROWS): every word that the two
+// launches write, at each row count built, for one request's list and for the rows of several.
+// `--bench-own M`: the 32- or 64-row list's experts_step_table_finish_mail, its own binary against the loaded one (bench_own).
 // Needs two B70s with peer access; exit 77 otherwise.
 #include <algorithm>
 #include <chrono>
@@ -30,8 +34,11 @@
 #include <string>
 #include <vector>
 
+#include "kernels/cards/kernels.h"
+#include "kernels/experts/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/qwen4exp_kernels.h"
+#include "kernels/residual/kernels.h"
+#include "kernels/shapes.h"
 #include "kernels/rotq_ref.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -40,11 +47,11 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/tp_protocol.h"
+#include "mqb/blocks/batch_rows.h"
+#include "mqb/fiber/tp_protocol.h"
 
 namespace {
-namespace qk = kernels::qwen4exp;
-namespace tp = runtime::tp;
+namespace tp = mqb::fiber::tp;
 constexpr uint32_t kSpin = 1u << 22, kRw = 32, kRwW = 16, kRwSg = 26, kRows = 16, kLayers = 40;
 
 int failures = 0;
@@ -94,7 +101,7 @@ struct Card {
 struct Bufs {
   uint32_t rows;   // a box half's rows: kRows, or M past it (the 32- and 64-row lists)
   l0::Mem part, route, sums, land, sctr, fctr, box, state, y_old, y_new;
-  Bufs(Card& c, const qk::Q4Shapes& sh, uint32_t M, std::mt19937& rng)
+  Bufs(Card& c, const kernels::ShapeSet& sh, uint32_t M, std::mt19937& rng)
       : rows(std::max(M, kRows)),
         part(c.up(rand_part(sh, M, rng))),
         route(c.up(rand_route(sh, M))),
@@ -106,17 +113,17 @@ struct Bufs {
         state(c.zeros(tp::kStateWords * 4, l0::MemKind::Shared)),
         y_old(c.zeros(size_t(M) * sh.hidden * 2)),
         y_new(c.zeros(size_t(M) * sh.hidden * 2)) {}
-  static tp::Layout layout(const qk::Q4Shapes& sh) {
-    return tp::Layout{2 * sh.hidden, 1, qk::tp_wide_moe_fold_g(sh), kRows};
+  static tp::Layout layout(const kernels::ShapeSet& sh) {
+    return tp::Layout{2 * sh.hidden, 1, kernels::experts::tp_wide_moe_fold_g(sh), kRows};
   }
-  static std::vector<float> rand_part(const qk::Q4Shapes& sh, uint32_t M, std::mt19937& rng) {
+  static std::vector<float> rand_part(const kernels::ShapeSet& sh, uint32_t M, std::mt19937& rng) {
     std::normal_distribution<float> n(0.f, 0.05f);
     std::vector<float> v(size_t(M) * (sh.top_k + 1) * sh.hidden);
     for (float& x : v) x = n(rng);
     return v;
   }
   // the same on both cards (both route on the same bits)
-  static std::vector<uint32_t> rand_route(const qk::Q4Shapes& sh, uint32_t M) {
+  static std::vector<uint32_t> rand_route(const kernels::ShapeSet& sh, uint32_t M) {
     std::mt19937 rng(5);
     std::uniform_real_distribution<float> u(0.01f, 0.3f);
     std::vector<uint32_t> v(size_t(M) * kRw, 0u);
@@ -136,40 +143,40 @@ struct Paths {
   l0::Kernel *part, *send, *sum, *fin, *mail;
 };
 
-Paths kernels_for(Card& c, const qk::Q4Shapes& sh, uint32_t M) {
-  const std::string mv = qk::tp_wide_moe_variant(M, false, false, sh);
-  const std::string xv = qk::tp_wide_moe_cross_variant(c.rank, M, sh);
-  return {&c.kernel(mv, "q4_moe_finish_part", qk::kWideMoeFinishWg), &c.kernel(xv, "tp_send", qk::kTpWg),
-          &c.kernel(xv, "tp_sum", qk::kTpWg), &c.kernel(mv, "q4_moe_finish_sum", qk::kWideMoeFinishWg),
-          &c.kernel(mv, "q4_moe_finish_mail", qk::kWideMoeFinishWg)};
+Paths kernels_for(Card& c, const kernels::ShapeSet& sh, uint32_t M) {
+  const std::string mv = kernels::experts::tp_wide_moe_variant(M, false, false, sh);
+  const std::string xv = kernels::cards::tp_wide_moe_cross_variant(c.rank, M, sh);
+  return {&c.kernel(mv, "experts_step_table_finish_part", kernels::experts::kWideMoeFinishWg), &c.kernel(xv, "cards_step_send", kernels::cards::kTpWg),
+          &c.kernel(xv, "cards_step_sum", kernels::cards::kTpWg), &c.kernel(mv, "experts_step_table_finish_sum", kernels::experts::kWideMoeFinishWg),
+          &c.kernel(mv, "experts_step_table_finish_mail", kernels::experts::kWideMoeFinishWg)};
 }
 
 // the four launches, appended to `l`
-void old_path(l0::CmdList& l, const Paths& p, const qk::Q4Shapes& sh, uint32_t M, Bufs& me, Bufs& peer) {
+void old_path(l0::CmdList& l, const Paths& p, const kernels::ShapeSet& sh, uint32_t M, Bufs& me, Bufs& peer) {
   p.part->arg_ptr(0, me.route.ptr());
   p.part->arg_ptr(1, me.part.ptr());
   p.part->arg_ptr(2, me.sums.ptr());
-  l.launch(*p.part, sh.hidden / qk::kWideMoeFinishWg, M);
+  l.launch(*p.part, sh.hidden / kernels::experts::kWideMoeFinishWg, M);
   p.send->arg_ptr(0, me.sums.ptr());
   p.send->arg_ptr(1, peer.land.ptr());
   p.send->arg_ptr(2, me.sctr.ptr());
   p.send->arg_ptr(3, me.sums.ptr());
-  l.launch(*p.send, qk::tp_wide_moe_fold_g(sh), M);
+  l.launch(*p.send, kernels::experts::tp_wide_moe_fold_g(sh), M);
   p.sum->arg_ptr(0, me.sums.ptr());
   p.sum->arg_ptr(1, me.land.ptr());
   p.sum->arg_ptr(2, me.sums.ptr());
   p.sum->arg_ptr(3, me.fctr.ptr());
   p.sum->arg_ptr(4, me.state.ptr());
   p.sum->arg<uint32_t>(5, kSpin);
-  l.launch(*p.sum, qk::tp_wide_moe_fold_g(sh), M);
+  l.launch(*p.sum, kernels::experts::tp_wide_moe_fold_g(sh), M);
   p.fin->arg_ptr(0, me.route.ptr());
   p.fin->arg_ptr(1, me.sums.ptr());
   p.fin->arg_ptr(2, me.y_old.ptr());
-  l.launch(*p.fin, sh.hidden / qk::kWideMoeFinishWg, M);
+  l.launch(*p.fin, sh.hidden / kernels::experts::kWideMoeFinishWg, M);
 }
 
 // the one launch into box half `half`
-void new_path(l0::CmdList& l, const Paths& p, const qk::Q4Shapes& sh, uint32_t M, Bufs& me, Bufs& peer, uint32_t rank,
+void new_path(l0::CmdList& l, const Paths& p, const kernels::ShapeSet& sh, uint32_t M, Bufs& me, Bufs& peer, uint32_t rank,
               uint32_t half) {
   const size_t off = size_t(half) * me.rows * 2 * sh.hidden * 4;
   p.mail->arg_ptr(0, me.route.ptr());
@@ -180,7 +187,7 @@ void new_path(l0::CmdList& l, const Paths& p, const qk::Q4Shapes& sh, uint32_t M
   p.mail->arg<uint32_t>(5, kSpin);
   p.mail->arg<uint32_t>(6, rank);
   p.mail->arg_ptr(7, me.y_new.ptr());
-  l.launch(*p.mail, sh.hidden / qk::kWideMoeFinishWg, M);
+  l.launch(*p.mail, sh.hidden / kernels::experts::kWideMoeFinishWg, M);
 }
 
 bool run_both(Card* c[2], l0::CmdList* l[2]) {
@@ -190,8 +197,8 @@ bool run_both(Card* c[2], l0::CmdList* l[2]) {
   return ok;
 }
 
-void check(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
-  if (!std::ifstream(kernels::path(qk::tp_wide_moe_variant(M, false, false, sh))).good()) {
+void check(Card* c[2], const kernels::ShapeSet& sh, uint32_t M) {
+  if (!std::ifstream(kernels::path(kernels::experts::tp_wide_moe_variant(M, false, false, sh))).good()) {
     std::printf("%s M %u: not built, skipped\n", sh.name, M);
     return;
   }
@@ -231,7 +238,7 @@ void check(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
 // The HC tail's per-card state: H, the inject weights, the norm weights, xn, a Control with n_active M.
 struct Tail {
   l0::Mem H, inj, w, xn, ctrl;
-  Tail(Card& c, const qk::Q4Shapes& sh, uint32_t M, uint32_t seed)
+  Tail(Card& c, const kernels::ShapeSet& sh, uint32_t M, uint32_t seed)
       : H(c.up(rand_bf16(size_t(M) * sh.hc_n(), seed))),
         inj(c.up(bf16_vals(size_t(M) * 4, 0.25f, 2.f, seed + 1))),
         w(c.up(bf16_vals(sh.hc_n(), 0.5f, 1.5f, seed + 2))),
@@ -265,7 +272,7 @@ struct Tail {
 };
 
 // the mailbox launch + the combine into `la`, the _HCT launch into `lb`
-void tail_paths(l0::CmdList& la, l0::CmdList& lb, const qk::Q4Shapes& sh, uint32_t M, Bufs& me, Bufs& peer,
+void tail_paths(l0::CmdList& la, l0::CmdList& lb, const kernels::ShapeSet& sh, uint32_t M, Bufs& me, Bufs& peer,
                 Tail& ta, Tail& tb, uint32_t rank, uint32_t half, const Paths& p, l0::Kernel& comb, l0::Kernel& tail) {
   new_path(la, p, sh, M, me, peer, rank, half);
   comb.arg_ptr(0, ta.ctrl.ptr());
@@ -291,8 +298,8 @@ void tail_paths(l0::CmdList& la, l0::CmdList& lb, const qk::Q4Shapes& sh, uint32
   lb.launch(tail, 1, M);
 }
 
-void check_tail(Card* c[2], const qk::Q4Shapes& sh, uint32_t M, bool timed) {
-  const std::string tv = qk::tp_wide_moe_tail_variant(M, sh), cv = qk::hc_combine_norm_variant(M, qk::HcSrc::Y, 0, true, sh);
+void check_tail(Card* c[2], const kernels::ShapeSet& sh, uint32_t M, bool timed) {
+  const std::string tv = kernels::experts::tp_wide_moe_tail_variant(M, sh), cv = kernels::residual::hc_combine_norm_variant(M, kernels::residual::HcSrc::Y, 0, true, sh);
   if (!std::ifstream(kernels::path(tv)).good() || !std::ifstream(kernels::path(cv)).good()) {
     std::printf("%s HC tail M %u: not built, skipped\n", sh.name, M);
     return;
@@ -310,8 +317,8 @@ void check_tail(Card* c[2], const qk::Q4Shapes& sh, uint32_t M, bool timed) {
   for (uint32_t r = 0; r < 2; ++r) {
     ta[r] = std::make_unique<Tail>(*c[r], sh, M, 50 + r);
     tb[r] = std::make_unique<Tail>(*c[r], sh, M, 50 + r);
-    comb[r] = &c[r]->kernel(cv, "q4_hc_combine_norm", qk::kHcWg);
-    tail[r] = &c[r]->kernel(tv, "q4_moe_finish_mail", qk::kHcTailWg);
+    comb[r] = &c[r]->kernel(cv, "residual_hyper_combine_norm", kernels::residual::kHcWg);
+    tail[r] = &c[r]->kernel(tv, "experts_step_table_finish_mail", kernels::residual::kHcTailWg);
     for (uint32_t i = 0; i < n; ++i)
       tail_paths(la[r], lb[r], sh, M, *b[r], *b[1 - r], *ta[r], *tb[r], r, i & 1u, p[r], *comb[r], *tail[r]);
     la[r].close();
@@ -382,7 +389,7 @@ std::vector<uint16_t> half_of(const std::vector<uint16_t>& full, uint32_t r) {  
 
 // one card's rotation over decode's [M][11][640] (rows (m, slot < 10)): the reference, on card 0
 std::vector<uint16_t> one_card_rot(Card& c, const std::vector<uint16_t>& full, uint32_t M) {
-  l0::Kernel& k = c.kernel(qk::rot_h_variant(1, false), "q4_rot_h", 16);
+  l0::Kernel& k = c.kernel(kernels::experts::rot_h_variant(1, false), "experts_rotate_int3_h", 16);
   l0::Mem h = c.up(full);
   for (uint32_t m = 0; m < M; ++m) {
     k.arg_ptr(0, h.as<uint16_t>() + size_t(m) * kSlots * kInter);
@@ -399,25 +406,26 @@ std::vector<uint16_t> one_card_rot(Card& c, const std::vector<uint16_t>& full, u
 // alone - its words into `stage`, nothing waited for (the failure record it reads is a word that is never 0), `sink`
 // for the box it empties - over `first` (the bf16 form rotates in place: a copy of its rows); then every row of `stage`
 // copied into the peer's box, and the launch over `h` with its own words into `sink`. `args`: the buffers between hdr
-// and the mailbox (the int8 rows and scales, or none).
+// and the mailbox (the int8 rows and scales, or none). `own`: the parts' own build, bound as the prompt pass binds it: the
+// first launch is given the box and the record, which it leaves alone, the second nowhere to put its words.
 void rot_two_parts(Card* c[2], l0::Kernel* k[2], const std::unique_ptr<l0::Mem> (&first)[2],
                    const std::unique_ptr<l0::Mem> (&h)[2], const std::unique_ptr<l0::Mem> (&hd)[2],
                    const std::vector<const l0::Mem*> (&args)[2], const std::unique_ptr<l0::Mem> (&box)[2],
-                   const std::unique_ptr<l0::Mem> (&st)[2], uint32_t rows) {
+                   const std::unique_ptr<l0::Mem> (&st)[2], uint32_t rows, bool own = false) {
   std::unique_ptr<l0::Mem> stage[2], sink[2], no_wait[2];
   const auto launch = [&](uint32_t r, bool up) {
     uint32_t a = 0;
     k[r]->arg_ptr(a++, (up ? first : h)[r]->ptr());
     k[r]->arg_ptr(a++, hd[r]->ptr());
     for (const l0::Mem* m : args[r]) k[r]->arg_ptr(a++, m->ptr());
-    k[r]->arg_ptr(a++, (up ? stage : sink)[r]->ptr());
-    k[r]->arg_ptr(a++, (up ? sink : box)[r]->ptr());
-    k[r]->arg_ptr(a++, (up ? no_wait : st)[r]->ptr());
+    k[r]->arg_ptr(a++, up ? stage[r]->ptr() : own ? nullptr : sink[r]->ptr());
+    k[r]->arg_ptr(a++, (up && !own ? sink : box)[r]->ptr());
+    k[r]->arg_ptr(a++, (up && !own ? no_wait : st)[r]->ptr());
     k[r]->arg<uint32_t>(a++, up ? 0u : kSpin);
     k[r]->arg<uint32_t>(a++, r);
     k[r]->arg<uint32_t>(a++, 0u);
     l0::CmdList l = l0::CmdList::regular(c[r]->ctx);
-    l.launch(*k[r], qk::kRotTpGroups, rows, 1);
+    l.launch(*k[r], up && own ? 1 : kernels::experts::kRotTpGroups, rows, 1);
     l.close();
     c[r]->q.execute(l, &c[r]->f);
     return c[r]->f.wait_for(uint64_t(30) * 1000000000ull);
@@ -434,10 +442,22 @@ void rot_two_parts(Card* c[2], l0::Kernel* k[2], const std::unique_ptr<l0::Mem> 
     report("two parts, card " + std::to_string(r) + ": the second alone finished", launch(r, false));
 }
 
+// The kernels of the two parts' own build into `k`; false: this build has none.
+bool parts_kernels(Card* c[2], l0::Kernel* k[2], const std::string& v, const char* entry) {
+  const std::string own = v + "_PARTS";
+  if (!std::ifstream(kernels::path(own)).good()) {
+    std::printf("%s: not built, skipped\n", own.c_str());
+    return false;
+  }
+  std::printf("%s\n", own.c_str());
+  for (uint32_t r = 0; r < 2; ++r) k[r] = &c[r]->kernel(own, entry, 16);
+  return true;
+}
+
 void rot_tp(Card* c[2], uint32_t M) {
   const bool prompt = M == 0;   // the prompt pass's form: 4 lists' rows (40) routed, 7 shared rows after them
-  const std::string v = prompt ? qk::tp_pf_rot_h_variant() : qk::rot_h_variant(M, true);
-  if (!std::ifstream(kernels::path(v)).good() || !std::ifstream(kernels::path(qk::rot_h_variant(1, false))).good()) {
+  const std::string v = prompt ? kernels::experts::tp_pf_rot_h_variant() : kernels::experts::rot_h_variant(M, true);
+  if (!std::ifstream(kernels::path(v)).good() || !std::ifstream(kernels::path(kernels::experts::rot_h_variant(1, false))).good()) {
     std::printf("%s: not built, skipped\n", v.c_str());
     return;
   }
@@ -471,7 +491,7 @@ void rot_tp(Card* c[2], uint32_t M) {
     box[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(rows) * 64 * 4));
     st[r] = std::make_unique<l0::Mem>(c[r]->zeros(tp::kStateWords * 4, l0::MemKind::Shared));
     hd[r] = std::make_unique<l0::Mem>(c[r]->up(hdr));
-    k[r] = &c[r]->kernel(v, "q4_rot_h", 16);
+    k[r] = &c[r]->kernel(v, "experts_rotate_int3_h", 16);
   }
   for (uint32_t r = 0; r < 2; ++r) {
     uint32_t a = 0;
@@ -487,9 +507,9 @@ void rot_tp(Card* c[2], uint32_t M) {
   l0::CmdList l[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
   for (uint32_t r = 0; r < 2; ++r) {
     if (prompt)
-      l[r].launch(*k[r], qk::kRotTpGroups, rows, 1);
+      l[r].launch(*k[r], kernels::experts::kRotTpGroups, rows, 1);
     else
-      l[r].launch(*k[r], qk::kRotTpGroups, kRouted, M);
+      l[r].launch(*k[r], kernels::experts::kRotTpGroups, kRouted, M);
     l[r].close();
   }
   l0::CmdList* lp[2] = {&l[0], &l[1]};
@@ -510,26 +530,30 @@ void rot_tp(Card* c[2], uint32_t M) {
     }
   }
   if (!prompt) return;
-  std::unique_ptr<l0::Mem> first[2];
-  for (uint32_t r = 0; r < 2; ++r) {
-    const std::vector<uint16_t> hv = half_of(in, r);
-    first[r] = std::make_unique<l0::Mem>(c[r]->up(hv));
-    c[r]->imm.copy(h[r]->ptr(), hv.data(), hv.size() * 2);
-  }
-  rot_two_parts(c, k, first, h, hd, {}, box, st, rows);
-  for (uint32_t r = 0; r < 2; ++r) {
-    report("two parts, card " + std::to_string(r) + ": its 320 columns bitwise the one-card rotation's",
-           c[r]->read<uint16_t>(*h[r]) == half_of(want, r));
-    report("two parts, card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
+  for (const bool own : {false, true}) {
+    if (own && !parts_kernels(c, k, v, "experts_rotate_int3_h")) return;
+    std::unique_ptr<l0::Mem> first[2];
+    for (uint32_t r = 0; r < 2; ++r) {
+      const std::vector<uint16_t> hv = half_of(in, r);
+      first[r] = std::make_unique<l0::Mem>(c[r]->up(hv));
+      c[r]->imm.copy(h[r]->ptr(), hv.data(), hv.size() * 2);
+    }
+    rot_two_parts(c, k, first, h, hd, {}, box, st, rows, own);
+    for (uint32_t r = 0; r < 2; ++r) {
+      report("two parts, card " + std::to_string(r) + ": its 320 columns bitwise the one-card rotation's",
+             c[r]->read<uint16_t>(*h[r]) == half_of(want, r));
+      if (own) report("two parts, card " + std::to_string(r) + ": the first left its rows alone", c[r]->read<uint16_t>(*first[r]) == half_of(in, r));
+      report("two parts, card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
+    }
   }
 }
 
-// The prompt pass's rotation ending in the 64-column group quantiser (q4_rot_h_quant, ROT_Q64: gate||up's fp32 h of
+// The prompt pass's rotation ending in the 64-column group quantiser (experts_rotate_int3_h_quant, ROT_Q64: gate||up's fp32 h of
 // the routed rows in, int8 h and its scales out): each card's 320 columns' words and scales BITWISE
 // tests/kernels/rotq_ref.h's H_128 x kInt3Scale rotation of the whole 640-wide fp32 row then quant_g64, the rows past
 // hdr[1] untouched, the boxes empty and the state clear - twice on the same boxes.
 void rot_tp_quant(Card* c[2]) {
-  const std::string v = qk::tp_pf_rot_h_quant_variant();
+  const std::string v = kernels::experts::tp_pf_rot_h_quant_variant();
   if (!std::ifstream(kernels::path(v)).good()) {
     std::printf("%s: not built, skipped\n", v.c_str());
     return;
@@ -570,7 +594,7 @@ void rot_tp_quant(Card* c[2]) {
     box[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(rows) * 64 * 4));
     st[r] = std::make_unique<l0::Mem>(c[r]->zeros(tp::kStateWords * 4, l0::MemKind::Shared));
     hd[r] = std::make_unique<l0::Mem>(c[r]->up(hdr));
-    k[r] = &c[r]->kernel(v, "q4_rot_h_quant", 16);
+    k[r] = &c[r]->kernel(v, "experts_rotate_int3_h_quant", 16);
   }
   for (uint32_t r = 0; r < 2; ++r) {
     uint32_t a = 0;
@@ -583,7 +607,7 @@ void rot_tp_quant(Card* c[2]) {
   }
   l0::CmdList l[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
   for (uint32_t r = 0; r < 2; ++r) {
-    l[r].launch(*k[r], qk::kRotTpGroups, rows, 1);
+    l[r].launch(*k[r], kernels::experts::kRotTpGroups, rows, 1);
     l[r].close();
   }
   l0::CmdList* lp[2] = {&l[0], &l[1]};
@@ -601,26 +625,126 @@ void rot_tp_quant(Card* c[2]) {
       report("card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
     }
   }
-  for (uint32_t r = 0; r < 2; ++r) {
-    c[r]->imm.fill(hq[r]->ptr(), 0u, hq[r]->size());
-    c[r]->imm.fill(hs[r]->ptr(), 0u, hs[r]->size());
-  }
-  rot_two_parts(c, k, h, h, hd, {{hq[0].get(), hs[0].get()}, {hq[1].get(), hs[1].get()}}, box, st, rows);
-  for (uint32_t r = 0; r < 2; ++r) {
-    report("two parts, card " + std::to_string(r) + ": its int8 words bitwise rotq_ref's",
-           c[r]->read<uint8_t>(*hq[r]) == want_q[r]);
-    const std::vector<float> gs = c[r]->read<float>(*hs[r]);
-    report("two parts, card " + std::to_string(r) + ": its group scales bitwise rotq_ref's",
-           std::memcmp(gs.data(), want_s[r].data(), gs.size() * 4) == 0);
-    report("two parts, card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
+  for (const bool own : {false, true}) {
+    if (own && !parts_kernels(c, k, v, "experts_rotate_int3_h_quant")) return;
+    for (uint32_t r = 0; r < 2; ++r) {
+      c[r]->imm.fill(hq[r]->ptr(), 0u, hq[r]->size());
+      c[r]->imm.fill(hs[r]->ptr(), 0u, hs[r]->size());
+    }
+    rot_two_parts(c, k, h, h, hd, {{hq[0].get(), hs[0].get()}, {hq[1].get(), hs[1].get()}}, box, st, rows, own);
+    for (uint32_t r = 0; r < 2; ++r) {
+      report("two parts, card " + std::to_string(r) + ": its int8 words bitwise rotq_ref's",
+             c[r]->read<uint8_t>(*hq[r]) == want_q[r]);
+      const std::vector<float> gs = c[r]->read<float>(*hs[r]);
+      report("two parts, card " + std::to_string(r) + ": its group scales bitwise rotq_ref's",
+             std::memcmp(gs.data(), want_s[r].data(), gs.size() * 4) == 0);
+      report("two parts, card " + std::to_string(r) + ": state clear", st[r]->as<uint32_t>()[tp::kStatus] == 0u);
+    }
   }
 }
 
-// q4_moe_finish_mail of the M-row lists (M 1..4) against the wide M 5 one: the same partials, slot-major for the former
-void narrow(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
-  const std::string nv = qk::tp_moe_mail_variant(false, M, false, false, sh);
+// Inkling's all-reduce of a sublayer's output and the static convolution behind it (cards_step_mail, then
+// residual_conv_mix_post) against the one launch of both (cards_step_mail_conv) of a list of M rows, two calls each way,
+// the second without a residual and without a drafter's tap. `table`: the rows of several requests, by the row table.
+void mail_conv(Card* c[2], uint32_t M, bool table) {
+  constexpr uint32_t H = kernels::InklingDesc::hidden, kReach = 3, kRequests = 5;
+  const auto cross = [&](uint32_t r) { return M > 1 ? kernels::cards::tp_mail_cross_f32(M, r) : kernels::cards::tp_mail_cross(M, r); };
+  const std::string suffix = table ? "_CONV_ROWS" : "_CONV", glue = std::string(kernels::residual::kConvMix) + (table ? "_ROWS" : "");
+  for (uint32_t r = 0; r < 2; ++r)
+    for (const std::string& v : {cross(r) + suffix, cross(r), glue})
+      if (!std::ifstream(kernels::path(v)).good()) return void(std::printf("%s: not built, skipped\n", v.c_str()));
+  std::printf("%s%s, %u rows\n", cross(0).c_str(), suffix.c_str(), M);
+  std::mt19937 rng(501 + M);
+  const auto values = [&](size_t n, float width) {
+    std::normal_distribution<float> d(0.f, width);
+    std::vector<float> v(n);
+    for (float& x : v) x = d(rng);
+    return v;
+  };
+  constexpr uint32_t kPast = 0xA5A5A5A5u;
+  const uint32_t stride = kReach * H;
+  // both cards hold the same histories, weights and residual; the parts are their own
+  const std::vector<float> history = values(size_t(kRequests) * stride, 1.f), taps = values(size_t(H) * 4, .3f), residual = values(size_t(M) * H, 2.f);
+  std::vector<mqb::blocks::BatchRow> rows(M);
+  for (uint32_t m = 0; m < M; ++m) rows[m].slot = m < M / 2 ? 3 : m < M - M / 4 ? 1 : 4;   // runs of their own lengths
+  struct Out {
+    l0::Mem sum, out, tap;
+  };
+  struct Side {
+    l0::Mem part, history, taps, residual, table, box, ctr, state;
+    std::vector<Out> outs;   // the two launches', then the one's
+    l0::Kernel *mail, *post, *one;
+  };
+  std::vector<Side> s;
+  for (uint32_t r = 0; r < 2; ++r) {
+    Card& k = *c[r];
+    s.push_back({k.up(values(size_t(M) * H, 1.f)), k.up(history), k.up(taps), k.up(residual), k.up(rows), k.zeros(1u << 20),
+                 k.zeros(1u << 16), k.zeros(tp::kStateWords * 4, l0::MemKind::Shared), {},
+                 &k.kernel(cross(r), "cards_step_mail", 256), &k.kernel(glue, "residual_conv_mix_post", 128),
+                 &k.kernel(cross(r) + suffix, "cards_step_mail_conv", 256)});
+    for (int way = 0; way < 2; ++way)
+      s[r].outs.push_back({k.zeros(size_t(M + 1) * H * 4), k.zeros(size_t(M + 1) * H * 4), k.zeros(size_t(M + 1) * 4 * H * 2)});
+  }
+  const uint32_t G = kernels::cards::kTpMailFoldG;
+  for (const bool whole : {true, false}) {
+    for (uint32_t way = 0; way < 2; ++way) {
+      l0::CmdList l[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
+      for (uint32_t r = 0; r < 2; ++r) {
+        Side& me = s[r];
+        Out& o = me.outs[way];
+        for (const l0::Mem* m : {&o.sum, &o.out, &o.tap}) c[r]->imm.fill(m->ptr(), kPast, m->size());
+        const auto crossing = [&](l0::Kernel& k) {   // both ways count in one counter, so their calls take the boxes in turn
+          uint32_t a = 0;
+          for (const l0::Mem* m : {&me.part, &s[1 - r].box, &me.box, &me.ctr, &me.state}) k.arg_ptr(a++, m->ptr());
+          k.arg<uint32_t>(a++, kSpin);
+          k.arg_ptr(a, o.sum.ptr());
+        };
+        const auto convolution = [&](l0::Kernel& k, uint32_t a) {
+          k.arg_ptr(a++, me.history.ptr());
+          k.arg_ptr(a++, me.taps.ptr());
+          k.arg_ptr(a++, whole ? me.residual.ptr() : nullptr);
+          k.arg_ptr(a++, o.out.ptr());
+          k.arg_ptr(a++, whole ? o.tap.ptr() : nullptr);
+          if (!table) return;
+          k.arg_ptr(a++, me.table.ptr());
+          k.arg<uint32_t>(a, stride);
+        };
+        if (way == 0) {
+          crossing(*me.mail);
+          l[r].launch(*me.mail, G, M);
+          me.post->arg_ptr(0, o.sum.ptr());
+          convolution(*me.post, 1);
+          l[r].launch(*me.post, H / 128, M);
+        } else {
+          crossing(*me.one);
+          convolution(*me.one, 7);
+          l[r].launch(*me.one, G);
+        }
+        l[r].close();
+      }
+      l0::CmdList* lp[2] = {&l[0], &l[1]};
+      report(std::string(way ? "the one launch" : "the two launches") + " finished", run_both(c, lp));
+    }
+    for (uint32_t r = 0; r < 2; ++r) {
+      const std::string card = "card " + std::to_string(r) + (whole ? "" : ", no residual and no tap");
+      const Out &a = s[r].outs[0], &b = s[r].outs[1];
+      const std::vector<uint32_t> out = c[r]->read<uint32_t>(b.out);
+      report(card + ": the sums' words the two launches'", c[r]->read<uint32_t>(a.sum) == c[r]->read<uint32_t>(b.sum));
+      report(card + ": the rows' words the two launches'", c[r]->read<uint32_t>(a.out) == out);
+      report(card + ": the tap's words the two launches'", c[r]->read<uint32_t>(a.tap) == c[r]->read<uint32_t>(b.tap));
+      report(card + ": every row written, none past them",
+             std::none_of(out.begin(), out.begin() + ptrdiff_t(size_t(M) * H), [](uint32_t w) { return w == kPast; }) &&
+                 std::all_of(out.begin() + ptrdiff_t(size_t(M) * H), out.end(), [](uint32_t w) { return w == kPast; }));
+      report(card + ": state clear", s[r].state.as<uint32_t>()[tp::kStatus] == 0u);
+    }
+  }
+}
+
+// experts_step_table_finish_mail of the M-row lists (M 1..4) against the wide M 5 one: the same partials, slot-major for the former
+void narrow(Card* c[2], const kernels::ShapeSet& sh, uint32_t M) {
+  const std::string nv = kernels::experts::tp_moe_mail_variant(false, M, false, false, sh);
   if (!std::ifstream(kernels::path(nv)).good() ||
-      !std::ifstream(kernels::path(qk::tp_wide_moe_variant(5, false, false, sh))).good()) {
+      !std::ifstream(kernels::path(kernels::experts::tp_wide_moe_variant(5, false, false, sh))).good()) {
     std::printf("%s narrow M %u: not built, skipped\n", sh.name, M);
     return;
   }
@@ -639,7 +763,7 @@ void narrow(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
         std::copy_n(&part[(size_t(m) * S + k) * H], H, &sm[(size_t(k) * M + m) * H]);
     slots[r] = std::make_unique<l0::Mem>(c[r]->up(sm));
     yn[r] = std::make_unique<l0::Mem>(c[r]->zeros(size_t(M) * H * 2));
-    nk[r] = &c[r]->kernel(nv, "q4_moe_finish_mail", qk::kTpFinishWg);
+    nk[r] = &c[r]->kernel(nv, "experts_step_table_finish_mail", kernels::cards::kTpFinishWg);
   }
   l0::CmdList lw[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
   l0::CmdList ln[2] = {l0::CmdList::regular(c[0]->ctx), l0::CmdList::regular(c[1]->ctx)};
@@ -655,7 +779,7 @@ void narrow(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
     k.arg<uint32_t>(5, kSpin);
     k.arg<uint32_t>(6, r);
     k.arg_ptr(7, yn[r]->ptr());
-    ln[r].launch(k, H / qk::kTpFinishWg, M);
+    ln[r].launch(k, H / kernels::cards::kTpFinishWg, M);
     ln[r].close();
   }
   l0::CmdList* lwp[2] = {&lw[0], &lw[1]};
@@ -670,8 +794,8 @@ void narrow(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
   }
 }
 
-void bench(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
-  if (!std::ifstream(kernels::path(qk::tp_wide_moe_variant(M, false, false, sh))).good()) return;
+void bench(Card* c[2], const kernels::ShapeSet& sh, uint32_t M) {
+  if (!std::ifstream(kernels::path(kernels::experts::tp_wide_moe_variant(M, false, false, sh))).good()) return;
   std::mt19937 rng(99);
   std::unique_ptr<Bufs> b[2] = {std::make_unique<Bufs>(*c[0], sh, M, rng), std::make_unique<Bufs>(*c[1], sh, M, rng)};
   Paths p[2] = {kernels_for(*c[0], sh, M), kernels_for(*c[1], sh, M)};
@@ -714,7 +838,7 @@ void bench(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
 }
 // the mailbox's 40-crossing list (M 8) on both cards beside 32 MiB copies on each, until `seconds` pass: every list's
 // state clear and its y the first list's
-void stress(Card* c[2], const qk::Q4Shapes& sh, double seconds) {
+void stress(Card* c[2], const kernels::ShapeSet& sh, double seconds) {
   constexpr uint32_t M = 8;
   std::mt19937 rng(7);
   std::unique_ptr<Bufs> b[2] = {std::make_unique<Bufs>(*c[0], sh, M, rng), std::make_unique<Bufs>(*c[1], sh, M, rng)};
@@ -763,12 +887,12 @@ void stress(Card* c[2], const qk::Q4Shapes& sh, double seconds) {
               (unsigned long long)lists, kLayers);
   if (bad) ++failures;
 }
-// `--bench-own M` (M 32 or 64, the rows form's _U_PLR binary of the 32- and 64-row lists): q4_moe_finish_mail of the
+// `--bench-own M` (M 32 or 64, the rows form's _U_PLR binary of the 32- and 64-row lists): experts_step_table_finish_mail of the
 // variant's own binary (the kernel directory's) against the one the engine loads (kernels::path: a form where one is
 // built) - each card's y bitwise between the two and the state clear, then a 40-crossing list a card, both cards
 // together, 4 warm-up pairs and 30 interleaved, medians and B / A (with B70_EXTRA_KERNELS=0 both arms are one binary).
-void bench_own(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
-  const std::string v = qk::tp_rows_moe_variant(M, false, sh), own = kernels::kernel_dir() + "/" + v + ".bin";
+void bench_own(Card* c[2], const kernels::ShapeSet& sh, uint32_t M) {
+  const std::string v = kernels::experts::tp_rows_moe_variant(M, false, sh), own = kernels::kernel_dir() + "/" + v + ".bin";
   if (!std::ifstream(own).good()) {
     std::printf("%s M %u: %s not built, skipped\n", sh.name, M, v.c_str());
     return;
@@ -778,10 +902,10 @@ void bench_own(Card* c[2], const qk::Q4Shapes& sh, uint32_t M) {
   Paths pa[2], pb[2];
   for (uint32_t r = 0; r < 2; ++r) {
     c[r]->mods.push_back(std::make_unique<l0::Module>(c[r]->ctx, own));
-    c[r]->ks.push_back(std::make_unique<l0::Kernel>(*c[r]->mods.back(), "q4_moe_finish_mail"));
-    c[r]->ks.back()->group_size(qk::kWideMoeFinishWg);
+    c[r]->ks.push_back(std::make_unique<l0::Kernel>(*c[r]->mods.back(), "experts_step_table_finish_mail"));
+    c[r]->ks.back()->group_size(kernels::experts::kWideMoeFinishWg);
     pa[r].mail = c[r]->ks.back().get();
-    pb[r].mail = &c[r]->kernel(v, "q4_moe_finish_mail", qk::kWideMoeFinishWg);
+    pb[r].mail = &c[r]->kernel(v, "experts_step_table_finish_mail", kernels::experts::kWideMoeFinishWg);
   }
   const auto lists = [&](Paths p[2], uint32_t n) {
     std::vector<l0::CmdList> l;
@@ -839,16 +963,16 @@ int main(int argc, char** argv) {
   Card* c[2] = {&c0, &c1};
   const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
   if (argc > 2 && std::string(argv[1]) == "--bench-own") {
-    for (const qk::Q4Shapes* sh : {&qk::kQwen4Moe, &qk::kFlashNext}) bench_own(c, *sh, uint32_t(std::atoi(argv[2])));
+    for (const kernels::ShapeSet* sh : {&kernels::kQwen4Moe, &kernels::kFlashNext}) bench_own(c, *sh, uint32_t(std::atoi(argv[2])));
     std::printf("qwen4exp_tp_mail_test: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
   }
   if (argc > 2 && std::string(argv[1]) == "--stress") {
-    stress(c, qk::kQwen4Moe, std::atof(argv[2]));
+    stress(c, kernels::kQwen4Moe, std::atof(argv[2]));
     std::printf("qwen4exp_tp_mail_test: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
   }
-  for (const qk::Q4Shapes* sh : {&qk::kQwen4Moe, &qk::kFlashNext}) {
+  for (const kernels::ShapeSet* sh : {&kernels::kQwen4Moe, &kernels::kFlashNext}) {
     if (do_bench) {
       bench(c, *sh, 8);
       for (uint32_t M : {8u, 16u}) check_tail(c, *sh, M, true);
@@ -861,6 +985,8 @@ int main(int argc, char** argv) {
   if (!do_bench) {
     for (uint32_t M : {1u, 4u, 16u, 0u}) rot_tp(c, M);   // 0: the prompt pass's form
     rot_tp_quant(c);
+    for (const bool table : {false, true})
+      for (uint32_t M = 1; M <= 16; ++M) mail_conv(c, M, table);
   }
   std::printf("qwen4exp_tp_mail_test: %s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;

@@ -8,7 +8,7 @@
 // Each sub-group owns 8 query rows of one head. O is 16 float8 (8 rows x 256 dims) in
 // registers, S for one KV tile is KT/16 float8 with row in the component and key in the
 // lane, which is the bf16 DPAS A-operand layout, so P goes to PV with no data movement.
-// Loads are pf_gemm.cl's verified idioms: K^T via the TRANSB transposed 32-bit read, V
+// Loads are linear/prompt_bf16.cl's verified idioms: K^T via the TRANSB transposed 32-bit read, V
 // via the !TRANSB VNNI-transform read, Q via the 16-bit A read (8 rows instead of 32).
 //
 // Numerics (the correctness bar depends on them): fp32 scores times
@@ -17,7 +17,7 @@
 // O / l at the end.
 //
 // FA_Q_HEADS / FA_KV_HEADS (e.g.
-// 16 / 2, GQA 8, HPW 8) and EXP2 as src/kernels/prefill/pf_flash_attn.cl has them - at KT 64 RPW 8 QREG 0 EXP2 1
+// 16 / 2, GQA 8, HPW 8) and EXP2 as src/kernels/attention/prompt.cl has them - at KT 64 RPW 8 QREG 0 EXP2 1
 // this is that kernel's text, so an arm that differs from it only in RPW / QREG can be compared bitwise. Unset:
 // Qwen3.8's 24 / 4, `exp`. NOTE: RPW is the query rows a WORK-GROUP covers a head; a sub-group
 // still owns 8 rows (16 rows x 256 dims of fp32 O alone is 256 GRF), so RPW 16 / 32 change the work-group shape
@@ -86,7 +86,7 @@ __kernel void pfa(__global const ushort* restrict Q, __global const ushort* rest
   const int v_w = FA_KVH * HD * 2, v_h = (int)depth, v_p = FA_KVH * HD * 2;
 
   short8 qa[NDA];                      // Q, 8 rows x 256 dims, as 16 A operands
-  // t[c*8 + r] = Q[r0 + r][h*256 + 16 (kk + c) + lane], the 8-row form of pf_gemm's A read.
+  // t[c*8 + r] = Q[r0 + r][h*256 + 16 (kk + c) + lane], the 8-row form of linear_prompt_bf16's A read.
 #define LOAD_Q()                                                                      \
   _Pragma("unroll") for (uint kk = 0; kk < NDA; kk += 2) {                            \
     ushort t[16];                                                                     \

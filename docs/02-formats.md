@@ -10,11 +10,11 @@ packed. Hardware rates per data type are in [01-hardware.md](01-hardware.md#the-
 | int4 GPTQ packing, made by AutoRound or GPTQ | yes, symmetric, group 64 (Qwen3.8-27B: 64 or 128). The recommended format, and the one of our published exports |
 | int8 in the same packing | yes, for Qwen4-35B-A3B (the W8A16 export) |
 | int3 routed experts, group 64 | yes, for Qwen3.8-Flash-Next |
-| int4 compressed-tensors (llm-compressor `pack-quantized`) | yes, symmetric, group 64 or 128, for Qwen3.8-27B |
+| fractional int4, group 256 | yes, for Muse Glimmer 1.5's own release |
 | NVFP4 and MXFP8 | yes, for the experts of Inkling 2 Mini's own release |
 | bf16 | yes, for d1-Omni-2B, d1-2B and the drafters |
 | W8A8 with a runtime rotation | yes, for our d1-Omni-2B export with `--prefill-backend l0-int8` |
-| asymmetric int4, activation-order permutations, AWQ packing, FP8 | no: refused by name at load |
+| llm-compressor (compressed-tensors) int4, asymmetric int4, activation-order permutations, AWQ packing, FP8 | no: refused by name at load |
 
 ## Compute formats
 
@@ -55,7 +55,7 @@ checkpoint (`auto_round:auto_awq`) is refused.
 A checkpoint may keep some layers in bf16 through `dynamic` rules, and the loader reads the width of each layer as data.
 Qwen3.8-27B, for example, keeps its MTP head and the small `in_proj_a` and `in_proj_b` projections in bf16 and everything
 else in int4.
-Each model's loader states which layers may take which width, and refuses another combination by layer name.
+Each model's table of weights states which layers may take which width, and the loader refuses another one by layer name.
 
 ## Group size
 
@@ -72,9 +72,10 @@ Our exports use group 64.
 
 ## In memory
 
-All supported formats are converted at load into one on-card layout with the scales stored beside the weights they belong
-to ([13-loader.md](13-loader.md)). The kernels therefore read one layout, and the source format has no effect on speed.
-Inkling 2 Mini's experts keep the codes and scales of the release, so its output is the release's.
+The loader turns a checkpoint's tensors into the layouts the kernels read, a layout for each kind of weight
+([13-loader.md](13-loader.md#forms-on-the-card)). AutoRound's and GPTQ's int4, group 64 or 128, end in the same bytes per
+weight, so which tool made a checkpoint has no effect on speed. Inkling 2 Mini's experts and Muse Glimmer 1.5's linears keep
+the codes and scales of the release, so their output is the release's.
 
 ## Forms per model
 
@@ -84,6 +85,7 @@ Inkling 2 Mini's experts keep the codes and scales of the release, so its output
 | Qwen4-35B-A3B | int4, group 64, or int8, group 64 (the W8A16 export) | hyper-connection mixers in int8, made at load; n-gram table in int8 with a scale per row |
 | Qwen3.8-Flash-Next | int4, group 64; routed experts int3, group 64 | as Qwen4-35B-A3B |
 | Inkling 2 Mini | the release's: experts in NVFP4 and MXFP8 | attention, gate and output projections in int8, made at load |
+| Muse Glimmer 1.5 | the release's fractional int4, group 256 | vision tower in the release's int4 and int8, group 32 |
 | d1-Omni-2B | bf16, or W8A8 | |
 | d1-2B | bf16 | |
 

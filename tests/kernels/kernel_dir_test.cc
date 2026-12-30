@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "kernels/kernels.h"
@@ -54,6 +55,10 @@ void check_lookup() {
   CHECK_EQ(kernels::variant_path(kd, "a"), kd + "/a.bin");
   CHECK_EQ(kernels::variant_for(kd, "short", "a"), std::string("a"));
   unsetenv("B70_EXTRA_KERNELS");
+  // A whole build's list: the names it holds that are not there; a directory with no list is held against nothing.
+  CHECK(kernels::missing_listed(kd).empty());
+  { std::FILE* f = std::fopen((kd + "/kernels.list").c_str(), "w"); CHECK(f); std::fputs("extra_a\nshort_a\ngone\n", f); std::fclose(f); }
+  CHECK(kernels::missing_listed(kd) == std::vector<std::string>{"gone"});
   fs::remove_all(root);
   std::printf("kernel_dir: the compiled-in path wins, <executable>/../kernels falls back, neither names both; an extra form stands in for its variant and a second binary is named for its use, unless B70_EXTRA_KERNELS=0\n");
 }

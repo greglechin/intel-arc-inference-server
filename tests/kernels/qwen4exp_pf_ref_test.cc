@@ -21,7 +21,7 @@
 //   (f) qsa_prep_chunk (the M = C prep + the ring launch) == decode's M = 1 chain row by row - the query heads,
 //       every compressed key and the 8-slot tail ring - over chunk sizes 1 / 3 / 7 / 8 / 13 / 64 / 300 from starts
 //       that are and are not multiples of 4;
-//   (g) ple_ids_chunk == loader::q4_ple_history over the whole sequence (EOS inside chunks and at a chunk edge),
+//   (g) ple_ids_chunk == model::qwen4::q4_ple_history over the whole sequence (EOS inside chunks and at a chunk edge),
 //       ple_chunk (gate, conv, ring: three launches) == q4ref::ple_block applied row by row with decode's rings -
 //       H, the conv ring and the id ring bitwise.
 #include <algorithm>
@@ -36,7 +36,7 @@
 #include "kernels/pf_moe_ref.h"
 #include "kernels/qwen4exp_pf_ref.h"
 #include "kernels/qwen4exp_ref.h"
-#include "loader/qwen4exp_ple_hash.h"
+#include "model/flash_next/ngram/hash.h"
 
 namespace {
 
@@ -93,7 +93,7 @@ std::vector<uint32_t> from_list(const std::vector<uint32_t>& list, uint32_t C) {
   return rows;
 }
 
-// Every invariant of the sorted layout (q4_pf_moe.cl's "no pair is lost" argument).
+// Every invariant of the sorted layout (experts/prompt_table.cl's "no pair is lost" argument).
 void check_sorted(const qp::Sorted& st, const uint32_t* route, uint32_t C) {
   const uint32_t T = qp::tmax(C);
   CHECK(st.hdr[qp::kHdrTiles] <= T);
@@ -407,7 +407,7 @@ void test_sparse() {
               qp::kKt, worst, eager_rows);
 }
 
-// Decode's M = 1 indexer chain for one row (q4_qsa_prep at M = 1): q, the completing block's key, ring[p % 8].
+// Decode's M = 1 indexer chain for one row (sparse_attention_select_prep at M = 1): q, the completing block's key, ring[p % 8].
 void prep_m1(const float* idx, uint32_t p, const float* wq, const float* wk, const float* rope, uint16_t* tail,
              uint16_t* keys, float* q) {
   const uint32_t D = qr::kIdxDim;
@@ -479,9 +479,9 @@ void test_ple_chunk() {
     uint32_t pos = 0;
     for (uint32_t C : sizes) {
       // the ids: every row's history from the chunk or the ring == the loader's rule over the whole sequence
-      const std::vector<loader::Q4PleHistory> hs = qp::ple_ids_chunk(ids.data() + pos, pos, C, idr_a.data());
+      const std::vector<model::qwen4::Q4PleHistory> hs = qp::ple_ids_chunk(ids.data() + pos, pos, C, idr_a.data());
       for (uint32_t m = 0; m < C; ++m) {
-        const loader::Q4PleHistory want = loader::q4_ple_history(ids.data(), pos + m, EOS);
+        const model::qwen4::Q4PleHistory want = model::qwen4::q4_ple_history(ids.data(), pos + m, EOS);
         CHECK(hs[m].t0 == want.t0 && hs[m].t1 == want.t1 && hs[m].t2 == want.t2);
       }
       qp::ple_chunk(Ha.data() + size_t(pos) * HN, kv.data() + size_t(pos) * KVN, ids.data() + pos, pos, C, wk.data(),

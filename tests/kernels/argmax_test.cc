@@ -1,4 +1,4 @@
-// argmax.cl - the two-stage deterministic argmax over the lm_head logits.
+// head/argmax.cl - the two-stage deterministic argmax over the lm_head logits.
 //
 // What this asserts is not "a maximum" but **which** maximum, and that the
 // control block moved exactly the way the decode loop needs it to:
@@ -8,7 +8,7 @@
 //     the tokenizer can never emit them (model::Qwen35::kVocabUsed);
 //   * an exact tie resolves to the LOWEST index, in both trees - the stage-1
 //     work-group tree and the stage-2 tree over the 243 partials;
-//   * `argmax_stage2` is the ONLY writer of `pos` and `cur_token` inside the
+//   * `head_argmax_stage2` is the ONLY writer of `pos` and `cur_token` inside the
 //     captured list: after every replay `out_token[0]` holds the sampled id,
 //     `cur_token[0]` is the id the next step will gather, and `pos` has
 //     advanced by `n_active`.
@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/head/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -35,32 +36,32 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "model/qwen35.h"
-#include "runtime/control.h"
+#include "model/qwen38/qwen35.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 using Q = model::Qwen35;
 
 // The kernels index the control block as a flat `uint` array; the indices are
 // baked as `-D CTRL_*` in src/kernels/CMakeLists.txt and mirrored on the host
-// by kernels::ctrl_index. These catch a layout change in runtime::Control at
+// by kernels::ctrl_index. These catch a layout change in mqb::blocks::Control at
 // compile time; that the *kernels'* baked numbers agree is proved end to end
 // below, since every assertion reads or writes a named struct field.
-static_assert(offsetof(runtime::Control, pos) == 4 * kernels::ctrl_index::kPos,
-              "CTRL_POS disagrees with runtime::Control");
-static_assert(offsetof(runtime::Control, n_active) == 4 * kernels::ctrl_index::kNActive,
-              "CTRL_NACT disagrees with runtime::Control");
-static_assert(offsetof(runtime::Control, cur_token) == 4 * kernels::ctrl_index::kCurToken,
-              "CTRL_CUR disagrees with runtime::Control");
-static_assert(offsetof(runtime::Control, out_token) == 4 * kernels::ctrl_index::kOutToken,
-              "CTRL_OUT disagrees with runtime::Control");
-static_assert(offsetof(runtime::Control, wide_cur) == 4 * kernels::ctrl_index::kWideCur, "wide_cur offset");
-static_assert(offsetof(runtime::Control, wide_out) == 4 * kernels::ctrl_index::kWideOut, "wide_out offset");
-static_assert(offsetof(runtime::Control, deep_cur) == 4 * kernels::ctrl_index::kDeepCur, "deep_cur offset");
-static_assert(offsetof(runtime::Control, tree) == 4 * kernels::ctrl_index::kTree, "tree offset");
-static_assert(offsetof(runtime::Control, deep_out) == 4 * kernels::ctrl_index::kDeepOut, "deep_out offset");
-static_assert(offsetof(runtime::Control, debug_flag) == 4 * kernels::ctrl_index::kDebugFlag,
-              "CTRL_DEBUG disagrees with runtime::Control");
+static_assert(offsetof(mqb::blocks::Control, pos) == 4 * kernels::ctrl_index::kPos,
+              "CTRL_POS disagrees with mqb::blocks::Control");
+static_assert(offsetof(mqb::blocks::Control, n_active) == 4 * kernels::ctrl_index::kNActive,
+              "CTRL_NACT disagrees with mqb::blocks::Control");
+static_assert(offsetof(mqb::blocks::Control, cur_token) == 4 * kernels::ctrl_index::kCurToken,
+              "CTRL_CUR disagrees with mqb::blocks::Control");
+static_assert(offsetof(mqb::blocks::Control, out_token) == 4 * kernels::ctrl_index::kOutToken,
+              "CTRL_OUT disagrees with mqb::blocks::Control");
+static_assert(offsetof(mqb::blocks::Control, wide_cur) == 4 * kernels::ctrl_index::kWideCur, "wide_cur offset");
+static_assert(offsetof(mqb::blocks::Control, wide_out) == 4 * kernels::ctrl_index::kWideOut, "wide_out offset");
+static_assert(offsetof(mqb::blocks::Control, deep_cur) == 4 * kernels::ctrl_index::kDeepCur, "deep_cur offset");
+static_assert(offsetof(mqb::blocks::Control, tree) == 4 * kernels::ctrl_index::kTree, "tree offset");
+static_assert(offsetof(mqb::blocks::Control, deep_out) == 4 * kernels::ctrl_index::kDeepOut, "deep_out offset");
+static_assert(offsetof(mqb::blocks::Control, debug_flag) == 4 * kernels::ctrl_index::kDebugFlag,
+              "CTRL_DEBUG disagrees with mqb::blocks::Control");
 
 constexpr uint32_t kM = 1;
 constexpr uint32_t kChunk = 1024;                                   // logits per stage-1 group
@@ -167,17 +168,17 @@ int main() {
   Dev d;
   l0::Mem logits(d.ctx, l0::MemKind::Device, size_t{kM} * Q::kVocab * 4);
   l0::Mem part(d.ctx, l0::MemKind::Device, size_t{kM} * kGroups * 2 * 4);
-  l0::Mem ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-  runtime::Control* ctrl = ctrl_mem.as<runtime::Control>();
+  l0::Mem ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+  mqb::blocks::Control* ctrl = ctrl_mem.as<mqb::blocks::Control>();
 
-  l0::Module mod1(d.ctx, kernels::path(kernels::argmax_stage1_variant(kM, Q::kVocabUsed)));
-  l0::Kernel k1 = mod1.kernel("argmax_stage1");
+  l0::Module mod1(d.ctx, kernels::path(kernels::head::argmax_stage1_variant(kM, Q::kVocabUsed)));
+  l0::Kernel k1 = mod1.kernel("head_argmax_stage1");
   k1.group_size(kWG);
   k1.arg_ptr(0, logits.ptr());
   k1.arg_ptr(1, part.ptr());
 
-  l0::Module mod2(d.ctx, kernels::path(kernels::argmax_stage2_variant()));
-  l0::Kernel k2 = mod2.kernel("argmax_stage2");
+  l0::Module mod2(d.ctx, kernels::path(kernels::head::argmax_stage2_variant()));
+  l0::Kernel k2 = mod2.kernel("head_argmax_stage2");
   k2.group_size(kWG);
   k2.arg_ptr(0, ctrl_mem.ptr());
   k2.arg_ptr(1, part.ptr());
@@ -190,7 +191,7 @@ int main() {
   uint32_t pos = 17;   // an arbitrary non-zero start: the advance is what matters
   for (const Case& c : cases()) {
     d.imm.copy(logits.ptr(), c.logits.data(), c.logits.size() * 4);
-    *ctrl = runtime::Control{};
+    *ctrl = mqb::blocks::Control{};
     ctrl->pos = pos;
     ctrl->n_active = 1;
     ctrl->cur_token[0] = 0xFFFFFFFFu;   // sentinels: stage 2 must overwrite both
@@ -202,7 +203,7 @@ int main() {
     std::printf("argmax %-38s -> out_token[0]=%u (expect %u), pos %u -> %u\n", c.name,
                 ctrl->out_token[0], c.expect, pos, ctrl->pos);
     CHECK_EQ(ctrl->out_token[0], c.expect);
-    CHECK_EQ(ctrl->cur_token[0], c.expect);   // fed straight back to embed_gather
+    CHECK_EQ(ctrl->cur_token[0], c.expect);   // fed straight back to embedding_step
     CHECK_EQ(ctrl->pos, pos + ctrl->n_active);
     CHECK_EQ(ctrl->debug_flag, 0u);
     pos = ctrl->pos;
@@ -213,13 +214,13 @@ int main() {
   for (const uint32_t W : {32u, 64u}) {
     l0::Mem wl(d.ctx, l0::MemKind::Device, size_t{W} * Q::kVocab * 4);
     l0::Mem wp(d.ctx, l0::MemKind::Device, size_t{W} * kGroups * 2 * 4);
-    l0::Module m1(d.ctx, kernels::path(kernels::argmax_stage1_variant(W, Q::kVocabUsed)));
-    l0::Kernel w1 = m1.kernel("argmax_stage1");
+    l0::Module m1(d.ctx, kernels::path(kernels::head::argmax_stage1_variant(W, Q::kVocabUsed)));
+    l0::Kernel w1 = m1.kernel("head_argmax_stage1");
     w1.group_size(kWG);
     w1.arg_ptr(0, wl.ptr());
     w1.arg_ptr(1, wp.ptr());
-    l0::Module m2(d.ctx, kernels::path(kernels::argmax_stage2_variant(W)));
-    l0::Kernel w2 = m2.kernel("argmax_stage2");
+    l0::Module m2(d.ctx, kernels::path(kernels::head::argmax_stage2_variant(W)));
+    l0::Kernel w2 = m2.kernel("head_argmax_stage2");
     w2.group_size(kWG);
     w2.arg_ptr(0, ctrl_mem.ptr());
     w2.arg_ptr(1, wp.ptr());
@@ -234,7 +235,7 @@ int main() {
       expect[m] = ref_argmax(v);
       d.imm.copy(static_cast<float*>(wl.ptr()) + size_t(m) * Q::kVocab, v.data(), v.size() * 4);
     }
-    *ctrl = runtime::Control{};
+    *ctrl = mqb::blocks::Control{};
     ctrl->pos = 100;
     ctrl->n_active = W;
     d.q.execute(wlist, &d.fence);
@@ -246,7 +247,7 @@ int main() {
     CHECK_EQ(ctrl->wide_out[0], 0u);
     std::printf("argmax %u rows: every row's winner in deep_out, pos 100 -> %u\n", W, ctrl->pos);
   }
-  *ctrl = runtime::Control{};   // the timing below runs the 1-row pair: n_active back to 1
+  *ctrl = mqb::blocks::Control{};   // the timing below runs the 1-row pair: n_active back to 1
   ctrl->n_active = 1;
 
   // Cost of the pair, per token. The logits sit in one 993 KB buffer that is

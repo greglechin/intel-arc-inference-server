@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """qwen4_mrope_fixture.py - the M-RoPE layout of a few image prompts, from transformers' own code.
 
-Writes tests/server/qwen4_mrope_cases.json for tests/server/images_test.cc: for each case a prompt (ids with the
+Writes tests/server/qwen4_mrope_cases.json for tests/mqb/media_tower/media_place_test.cc: for each case a prompt (ids with the
 image pads expanded) and its images' patch grids, the three position ids transformers' Qwen4MoeModel.get_rope_index
 gives every token, the rope delta, and the rotary axis Qwen4MoeTextRotaryEmbedding.recomposition_frequencies takes
 for each of the 32 frequencies (0 = T, 1 = H, 2 = W). Runs on the CPU in a second:

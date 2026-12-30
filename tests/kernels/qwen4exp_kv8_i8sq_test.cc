@@ -1,9 +1,9 @@
-// q4_pf_attn.cl's KV8_I8S_QIN builds (q4_pf_sparse_attn_Q<q>KV<kv>_KV8_I8SQ): the prompt pass's sparse rows over the
+// sparse_attention/prompt.cl's KV8_I8S_QIN builds (sparse_attention_prompt_Q<q>KV<kv>_KV8_I8SQ): the prompt pass's sparse rows over the
 // int8 cache, scored by int8 DPAS on q quantised in the kernel from the bf16 rotated q - no checkpoint, synthetic
 // inputs; exits 77 (SKIP) without a GPU. For every head form whose binaries are built (Flash-Next's 24 / 2, a shape
 // set's, a tensor-parallel card's):
 //   Q   BITWISE the _KV8_I8S build (every pf_o word) fed common::kv8::quantise_q of the same bf16 q and its scale -
-//       the writer's q8 (kv8.cl KV8_I8S, kv8_i8s_test W) - on rows at 2051 and 30000;
+//       the writer's q8 (attention/cache_int8.cl KV8_I8S, kv8_i8s_test W) - on rows at 2051 and 30000;
 //   P   the paged twin (_PG<page>) behind a reversed page table BITWISE the contiguous build;
 //   C   the cosine against the bf16-score _KV8 build printed (what int8 q costs), bar 0.999 per row and head.
 // qwen4exp_kv8_i8sq_test --bench: one engine launch at 4k (2048 sparse rows at pos 2051, ~2050 listed), _KV8 against
@@ -23,7 +23,8 @@
 #include "common/bf16.h"
 #include "common/kv8.h"
 #include "kernels/kernels.h"
-#include "kernels/qwen4exp_kernels.h"
+#include "kernels/shapes.h"
+#include "kernels/sparse_attention/kernels.h"
 #include "kernels/qwen4exp_ref.h"
 #include "kernels/shape_suffix.h"
 #include "l0/cmdlist.h"
@@ -35,7 +36,6 @@
 #include "l0/queue.h"
 
 namespace {
-namespace qk = kernels::qwen4exp;
 namespace qr = q4ref;
 namespace kv8 = common::kv8;
 constexpr uint32_t HD = 256;
@@ -88,7 +88,7 @@ struct A {
   A(uint32_t v) : ptr(false), p(nullptr), u(v) {}
 };
 l0::Kernel bound(l0::Module& m, uint32_t wg, std::initializer_list<A> args) {
-  l0::Kernel k = m.kernel("q4_pf_sparse_attn");
+  l0::Kernel k = m.kernel("sparse_attention_prompt");
   k.group_size(wg);
   uint32_t i = 0;
   for (const A& a : args) {
@@ -160,15 +160,15 @@ struct Case {
       ks[r] = kv8::encode(xk, &k8[r * HD]);
       vs[r] = kv8::encode(xv, &v8[r * HD]);
     }
-    lists.assign(size_t(C) * qk::kListRow, 0);
+    lists.assign(size_t(C) * kernels::sparse_attention::kListRow, 0);
     std::mt19937 g(seed + 3);
     std::uniform_real_distribution<float> u(0.f, 4.f);
-    std::vector<float> s(depth / qk::kBlock + 1);
+    std::vector<float> s(depth / kernels::sparse_attention::kBlock + 1);
     for (float& x : s) x = u(g);
     for (uint32_t m = 0; m < C; ++m) {
       const qr::Selection sel = qr::qsa_select(s.data(), pos + m);
-      std::copy(sel.list.begin(), sel.list.end(), lists.begin() + size_t(m) * qk::kListRow);
-      lists[size_t(m) * qk::kListRow + qk::kCountWord] = sel.count();
+      std::copy(sel.list.begin(), sel.list.end(), lists.begin() + size_t(m) * kernels::sparse_attention::kListRow);
+      lists[size_t(m) * kernels::sparse_attention::kListRow + kernels::sparse_attention::kCountWord] = sel.count();
     }
   }
 };
@@ -184,8 +184,8 @@ double cosine(const float* a, const float* b, uint32_t n) {
 }
 
 void correctness(Dev& dv, const Form& f) {
-  const std::string v8 = "q4_pf_sparse_attn_" + f.tag + "_KV8", vi = v8 + "_I8S", vq = v8 + "_I8SQ";
-  const uint32_t wg = qk::kPfSparseWg;
+  const std::string v8 = "sparse_attention_prompt_" + f.tag + "_KV8", vi = v8 + "_I8S", vq = v8 + "_I8SQ";
+  const uint32_t wg = kernels::sparse_attention::kPfSparseWg;
   const bool paged = built(kernels::kv_paged(vq));
   double worst = 1.0;
   size_t diff = 0, pdiff = 0;
@@ -239,8 +239,8 @@ void correctness(Dev& dv, const Form& f) {
 }
 
 void bench(Dev& dv, const Form& f) {
-  const std::string v8 = "q4_pf_sparse_attn_" + f.tag + "_KV8", vi = v8 + "_I8S", vq = v8 + "_I8SQ";
-  const uint32_t wg = qk::kPfSparseWg, C = 2048;
+  const std::string v8 = "sparse_attention_prompt_" + f.tag + "_KV8", vi = v8 + "_I8S", vq = v8 + "_I8SQ";
+  const uint32_t wg = kernels::sparse_attention::kPfSparseWg, C = 2048;
   const Case c(f.qh, f.kvh, 2051, C, 31);
   l0::Mem qb = dv.up(c.qb), q8 = dv.up(c.q8), qs = dv.up(c.qs), k8 = dv.up(c.k8), vv = dv.up(c.v8), ks = dv.up(c.ks),
           vs = dv.up(c.vs), lists = dv.up(c.lists), O = dv.zeros(size_t(f.qh) * C * HD * 4);
@@ -271,7 +271,7 @@ int main(int argc, char** argv) {
   }
   const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
   std::vector<Form> forms;
-  for (const qk::Q4Shapes* sh : {&qk::kFlashNext, &qk::kQwen4Moe}) {
+  for (const kernels::ShapeSet* sh : {&kernels::kFlashNext, &kernels::kQwen4Moe}) {
     forms.push_back({"Q" + std::to_string(sh->q_heads) + "KV" + std::to_string(sh->kv_heads), sh->q_heads, sh->kv_heads});
     forms.push_back({"Q" + std::to_string(sh->q_heads / 2) + "KV" + std::to_string(sh->kv_heads / 2), sh->q_heads / 2,
                      sh->kv_heads / 2});
@@ -279,7 +279,7 @@ int main(int argc, char** argv) {
   Dev dv;
   uint32_t ran = 0;
   for (const Form& f : forms) {
-    const std::string v8 = "q4_pf_sparse_attn_" + f.tag + "_KV8";
+    const std::string v8 = "sparse_attention_prompt_" + f.tag + "_KV8";
     if (!built(v8) || !built(v8 + "_I8S") || !built(v8 + "_I8SQ")) {
       std::printf("%s: not built, skipped\n", f.tag.c_str());
       continue;

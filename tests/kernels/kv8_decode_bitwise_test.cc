@@ -12,11 +12,11 @@
 
 #include "check.h"
 #include "common/kv8.h"
-#include "kernels/batch_kernels.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
+#include "mqb/blocks/batch_rows.h"
+#include "mqb/blocks/control.h"
 #include "prefill/pf_harness.h"
-#include "runtime/batch_rows.h"
-#include "runtime/control.h"
 
 namespace {
 constexpr uint32_t kCapacity = 160000, kRow = 6144, kHeads = 24, kBlocks = 32;
@@ -34,8 +34,8 @@ struct Inputs {
         vs(d.ctx, l0::MemKind::Device, ks.size()),
         q(d.ctx, l0::MemKind::Device, size_t(8) * kRow * 4),
         gate(d.ctx, l0::MemKind::Device, q.size()),
-        control(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control)),
-        rows(d.ctx, l0::MemKind::Shared, sizeof(runtime::BatchRowTable)) {
+        control(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)),
+        rows(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::BatchRowTable)) {
     std::vector<int8_t> data(k.size());
     for (size_t i = 0; i < data.size(); ++i) data[i] = int8_t((i * 37 + i / 1024) % 255 - 127);
     d.imm.copy(k.ptr(), data.data(), data.size());
@@ -54,12 +54,12 @@ struct Inputs {
     d.imm.copy(gate.ptr(), gates.data(), gate.size());
   }
   void set(uint32_t M, uint32_t pos, uint32_t active) {
-    auto* c = control.as<runtime::Control>();
-    *c = runtime::Control{};
+    auto* c = control.as<mqb::blocks::Control>();
+    *c = mqb::blocks::Control{};
     c->pos = pos;
     c->n_active = active;
-    auto* table = rows.as<runtime::BatchRowTable>();
-    *table = runtime::BatchRowTable{};
+    auto* table = rows.as<mqb::blocks::BatchRowTable>();
+    *table = mqb::blocks::BatchRowTable{};
     const uint32_t split = M == 8 ? 5 : (M + 1) / 2;   // the second slot's first row (M = 1: none)
     for (uint32_t r = 0; r < M; ++r) {
       const bool second = M > 1 && r >= split;
@@ -77,10 +77,11 @@ struct Step {
   // `rows`: the BATCH_ROWS builds (always at M = 8; M = 2..7 only for the production reader and its control).
   Step(pf_harness::Dev& d, Inputs& in, uint32_t kind, uint32_t M, bool rows)
       : module(d.ctx, kernels::path(kind == 3
-          ? (rows ? kernels::attn_v2_rows_variant(M, kBlocks, true) : kernels::attn_v2_kv8_variant(M, kBlocks))
+          ? (rows ? kernels::attention::attn_v2_rows_variant(M, kBlocks,
+              true) : kernels::attention::attn_v2_kv8_variant(M, kBlocks))
           : "kv8_decode_probe" + std::to_string(kind) + "_M" + std::to_string(M) +
                 (rows && M != 8 ? "_ROWS" : ""))),
-        dec(module.kernel("attn_decode_v2_kv8")), reduce(module.kernel("attn_reduce_v2_kv8")),
+        dec(module.kernel("attention_step_walk_kv8")), reduce(module.kernel("attention_step_walk_reduce_kv8")),
         partial(d.ctx, l0::MemKind::Device, (size_t(kHeads) * kBlocks * M * 258 + 16) * 4),
         out(d.ctx, l0::MemKind::Device, (size_t(M) * kRow + 16) * 2), list(l0::CmdList::regular(d.ctx)) {
     dec.group_size(256);

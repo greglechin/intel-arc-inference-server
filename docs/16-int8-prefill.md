@@ -16,11 +16,11 @@ Prompts of 4k and 32k ids read this much faster than with the bf16 pass:
 
 | Model | One card | Two cards, `tp` |
 |---|---|---|
-| Qwen3.8-27B | 62 to 67 % | 66 to 76 % |
-| Qwen4-35B-A3B | 17 to 22 % | 16 to 19 % |
-| Qwen3.8-Flash-Next | - | 22 to 26 % |
-| Inkling 2 Mini | 3 to 5 % | 27 to 34 % |
-| Muse Glimmer 1.5 | 65 to 92 % | 47 to 64 % |
+| Qwen3.8-27B | 63 to 66 % | 59 to 69 % |
+| Qwen4-35B-A3B | 16 to 21 % | 14 to 15 % |
+| Qwen3.8-Flash-Next | - | 20 to 27 % |
+| Inkling 2 Mini | 3 to 6 % | 26 to 34 % |
+| Muse Glimmer 1.5 | 62 to 76 % | 56 to 72 % |
 
 The gain is largest on Qwen3.8-27B and Muse Glimmer 1.5, whose dense layers are most of their prompt pass. [benchmarks.md](benchmarks.md#the-prompt-pass)
 lists both passes for every model at 4k and 32k.
@@ -92,16 +92,17 @@ memory plan has room.
 
 On Qwen3.8-27B the prompt's attention scores are computed in int8 as well, from the int8 KV cache.
 
-On two cards (`--parallel tp`) each card computes half of every layer's output and the halves are added. On Qwen4-35B-A3B
-and Inkling 2 Mini the halves cross between the cards as int8, half the bytes of bf16, which shortens the wait for them:
-5 % less time at 4k and 3 % at 32k on Qwen4-35B-A3B, 2 % at both on Inkling. Both cards add the same int8 halves, so they
+On two cards (`--parallel tp`) each card computes half of every layer's output and the halves are added. On Qwen4-35B-A3B,
+Inkling 2 Mini and Muse Glimmer 1.5 the halves cross between the cards as int8, half the bytes of bf16, which shortens the
+wait for them: 5 % less time at 4k and 3 % at 32k on Qwen4-35B-A3B, 2 % at both on Inkling, 12 % and 7 % on Muse. Both cards add the same int8 halves, so they
 stay bit-identical. The other models exchange bf16.
 
 ## Limits
 
 - On Qwen3.8-27B and Inkling 2 Mini the option turns `--kv-cache int8` on, and an explicit `--kv-cache bf16` beside it is
   refused.
-- Qwen3.8-27B reads chunks of 640 tokens or fewer in bf16, which is faster at that size. The result of a
+- Qwen3.8-27B reads chunks of 320 tokens or fewer in bf16 on one card, and of 256 or fewer on two, which is faster at that
+  size. The result of a
   prompt can then depend on where its chunks are cut; `--deterministic` keeps int8 at every size
   ([19-reproducibility.md](19-reproducibility.md)).
 - The pass needs memory for the rotated weights, so `--max-len auto` can give a shorter context than the bf16 pass with

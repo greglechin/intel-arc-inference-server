@@ -1,6 +1,6 @@
 // intel_matrix_emu.h - the Intel sub-group extensions the vision tower's DPAS attention uses, written in plain OpenCL C
 // over PoCL's sub-groups (cl_khr_subgroups, cl_khr_subgroup_shuffle, a SIMD16 split by intel_reqd_sub_group_size), so
-// tools/probe/vision_pocl.py can run src/kernels/vision/vis_flash_attn.cl on the CPU. The probe prepends this text to
+// tools/probe/vision_pocl.py can run src/kernels/media/flash_attn.cl on the CPU. The probe prepends this text to
 // the kernel source; the kernel does not include it.
 //
 // What is emulated, per lane of a 16-wide sub-group (the arguments are the same in every lane, as on the hardware):

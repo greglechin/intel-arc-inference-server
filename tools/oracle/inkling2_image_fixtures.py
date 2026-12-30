@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""the image preprocessing fixtures for tests/vision/inkling_image_test.cc, from transformers' Inkling2ImageProcessor.
+"""the image preprocessing fixtures for tests/model/inkling2/inkling_image_test.cc, from transformers' Inkling2ImageProcessor.
 
-    inkling2_image_fixtures.py <Inkling 2 Mini snapshot dir> [tests/vision/inkling_fixtures] [tests/vision/fixtures]
+    inkling2_image_fixtures.py <Inkling 2 Mini snapshot dir> [tests/model/inkling2/inkling_fixtures] [tests/mqb/media_tower/image/fixtures]
 
 Run once with a venv that has transformers 5.26.x, torch, torchvision and pillow; the output is
 committed. <snapshot dir> holds the checkpoint's processor_config.json (Inkling2ImageProcessor: size 40 x 40, mean and
 std 0.5, rescale 1/255), which is copied beside the fixtures.
 
-The encoded inputs are tests/vision/fixtures' (tools/oracle/qwen4_image_fixtures.py wrote them: every PNG colour type
+The encoded inputs are tests/mqb/media_tower/image/fixtures' (tools/oracle/qwen4_image_fixtures.py wrote them: every PNG colour type
 and bit depth, tRNS keys, EXIF orientations, JPEG, WebP, GIF, BMP) plus the small pictures written here, which are
 Inkling's own cases: exact and inexact multiples of 40, one pixel, a transparency key that crosses the
 checkerboard's squares, a picture of a few dozen tokens. Every expected number is the processor's own, on the picture
@@ -21,7 +21,7 @@ does.
   cases.json       one entry per image: the input (a file of this directory, or of the Qwen fixtures: "dir" says which),
                    the picture's size, the sha256 of the picture's RGB bytes and its transparency key (the colour's low
                    bytes, or null), image_grid_thw, the sha256 of the float32 pixel_values and of their bf16 rounding
-                   (the tokens' patch split applied: [tokens][4 * 1200], see src/vision/inkling_image.h), and the image
+                   (the tokens' patch split applied: [tokens][4 * 1200], see src/model/inkling2/picture.h), and the image
                    digest the engine keys its prefix cache with
   <name>.bf16      the bf16 values of a few small cases (ARRAYS), to look at when a hash differs; the rest are hashes
 """
@@ -56,8 +56,8 @@ warnings.filterwarnings("ignore")
 if len(sys.argv) < 2:
     sys.exit(__doc__)
 SNAPSHOT = sys.argv[1]
-OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(_HERE, "../../tests/vision/inkling_fixtures")
-QWEN = sys.argv[3] if len(sys.argv) > 3 else os.path.join(_HERE, "../../tests/vision/fixtures")
+OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(_HERE, "../../tests/model/inkling2/inkling_fixtures")
+QWEN = sys.argv[3] if len(sys.argv) > 3 else os.path.join(_HERE, "../../tests/mqb/media_tower/image/fixtures")
 os.makedirs(OUT, exist_ok=True)
 for name in os.listdir(OUT):
     os.remove(os.path.join(OUT, name))

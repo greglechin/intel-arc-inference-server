@@ -1,6 +1,6 @@
 // The production flash against its frozen int8 control, every output byte.
 // --chunk-time: short chunks deep in a session, the int8 in-place flash versus
-// the widening pair (kv8_widen over pos + C rows, then the raw flash) and the frozen control.
+// the widening pair (attention_cache_widen over pos + C rows, then the raw flash) and the frozen control.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -15,6 +15,7 @@
 #include "check.h"
 #include "common/bf16.h"
 #include "common/kv8.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/event.h"
 #include "prefill/pf_harness.h"
@@ -250,13 +251,13 @@ int main(int argc, char** argv) {
     // --chunk-time [pos]: the production in-place and raw binaries against the control.
     const uint32_t pos = argc > 2 ? uint32_t(std::stoul(argv[2])) : 128000u;
     pf_harness::Dev d;
-    l0::Module im(d.ctx, kernels::path("pf_flash_attn_kv8"));
-    l0::Module rm(d.ctx, kernels::path("pf_flash_attn_kv8_raw"));
+    l0::Module im(d.ctx, kernels::path("attention_prompt_kv8"));
+    l0::Module rm(d.ctx, kernels::path("attention_prompt_kv8_raw"));
     l0::Module cm(d.ctx, kernels::path("kv8_flash_control"));
-    auto inplace = im.kernel("pf_flash_attn_kv8");
-    auto raw = rm.kernel("pf_flash_attn_kv8");
-    auto widen = rm.kernel("kv8_widen");
-    auto control = cm.kernel("pf_flash_attn_kv8");
+    auto inplace = im.kernel("attention_prompt_kv8");
+    auto raw = rm.kernel("attention_prompt_kv8");
+    auto widen = rm.kernel("attention_cache_widen");
+    auto control = cm.kernel("attention_prompt_kv8");
     inplace.group_size(96);
     raw.group_size(96);
     control.group_size(96);
@@ -275,15 +276,15 @@ int main(int argc, char** argv) {
     else CHECK(false);
   }
   pf_harness::Dev d;
-  l0::Module fm(d.ctx, argc > 1 ? argv[1] : kernels::path("pf_flash_attn_kv8"));
+  l0::Module fm(d.ctx, argc > 1 ? argv[1] : kernels::path("attention_prompt_kv8"));
   l0::Module cm(d.ctx, kernels::path("kv8_flash_control"));
-  l0::Module gm(d.ctx, kernels::path("pf_attn_gate_kv8"));
-  auto fast = fm.kernel("pf_flash_attn_kv8");
-  auto control = cm.kernel("pf_flash_attn_kv8");
-  auto gate = gm.kernel("pf_attn_gate_kv8");
+  l0::Module gm(d.ctx, kernels::path("attention_prompt_gate_kv8"));
+  auto fast = fm.kernel("attention_prompt_kv8");
+  auto control = cm.kernel("attention_prompt_kv8");
+  auto gate = gm.kernel("attention_prompt_gate_kv8");
   std::unique_ptr<l0::Kernel> widen;
   if (raw) {
-    widen = std::make_unique<l0::Kernel>(fm.kernel("kv8_widen"));
+    widen = std::make_unique<l0::Kernel>(fm.kernel("attention_cache_widen"));
     widen->group_size(256);
   }
   ze_kernel_properties_t props{};
@@ -295,7 +296,7 @@ int main(int argc, char** argv) {
   fast.group_size(props.requiredGroupSizeX);
   std::printf("kernel: HPW %u, private %u B, spill %u B\n", hpw, props.privateMemSize, props.spillMemSize);
   control.group_size(96);
-  gate.group_size(kernels::kPfGateWg);
+  gate.group_size(kernels::attention::kPfGateWg);
   for (const auto& shape : {std::pair{0u, 1u}, {0u, 9u}, {0u, 64u}, {777u, 300u},
                             {2000u, 2048u}, {13209u, 2048u}, {30963u, 37u},
                             {64991u, 9u}, {127743u, 257u}, {28952u, 2048u},

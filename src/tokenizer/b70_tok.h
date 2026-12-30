@@ -13,7 +13,8 @@ extern "C" {
 
 typedef struct b70_tok b70_tok;
 
-int b70_tok_new(const char* tokenizer_json_path, b70_tok** out);
+// path: a tokenizer.json, or Mistral's tekken.json (a file of that name, or one whose name ends in it).
+int b70_tok_new(const char* path, b70_tok** out);
 void b70_tok_free(b70_tok* t);
 
 // Vocab INCLUDING added tokens (248,077 for the checkpoint - docs/11-tokenizer-and-chat-template.md).
@@ -45,7 +46,10 @@ int b70_tok_byte_level(const b70_tok* t);
 int b70_tok_decode(const b70_tok* t, const uint32_t* ids, size_t n,
                    int skip_special, char** out_utf8, size_t* out_len);
 
-// The piece for one id (e.g. "Ġthe" in byte-level form - for debugging only).
+// The special ids in front of a tekken.json's vocabulary; 0 for a tokenizer.json.
+uint32_t b70_tok_leading_specials(const b70_tok* t);
+// The piece for one id: the vocabulary's string (e.g. "Ġthe" in byte-level form); of a tekken.json its bytes as they
+// are, which need not be whole UTF-8 characters.
 int b70_tok_id_to_token(const b70_tok* t, uint32_t id, char** out,
                         size_t* out_len);
 // -1 if unknown.

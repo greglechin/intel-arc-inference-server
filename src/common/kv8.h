@@ -1,6 +1,6 @@
 #pragma once
 // the `rotkv` rotation: the int8 KV cache's arithmetic on
-// the host - the ONE home of the scheme's definition outside src/kernels/kv8.cl, which
+// the host - the ONE home of the scheme's definition outside src/kernels/attention/cache_int8.cl, which
 // repeats every statement below and must be edited together with this file.
 //
 //   R = H_256 · diag(s) / 16            Sylvester H (natural order), s = the probe's signs
@@ -125,7 +125,7 @@ inline uint16_t quantise(const float* y, int8_t* q) { return quantise_n<kHeadDim
 
 inline float dequant(int8_t q, uint16_t s16) { return float(q) * f16f(s16); }
 
-// the int8 prompt pass, kv8.cl KV8_I8S: the prompt pass's rotated bf16 q row (values in fp32) as int8 with an fp32
+// the int8 prompt pass, attention/cache_int8.cl KV8_I8S: the prompt pass's rotated bf16 q row (values in fp32) as int8 with an fp32
 // scale (no fp16 rounding): s = amax / 127, q8 = s == 0 ? 0 : clamp(rint(y / s), -127, 127). Returns s.
 inline float quantise_q(const float* y, int8_t* q) {
   float amax = 0.0f;
@@ -155,8 +155,8 @@ inline uint16_t encode(const float* x, int8_t* q) {
   return quantise(y, q);
 }
 
-// the scheme at head_dim N = 128 (Inkling's full visits; planned for Kolibri and Ripple), the device's
-// KV8 builds of kol_attn.cl / kol_pf_attn.cl / ink_prep.cl. The first N signs; K and V rotated by 1/16 as at 256
+// the scheme at head_dim N = 128 (Inkling's full visits; planned for Ripple), the device's
+// KV8 builds of attention/step_window.cl / attention/prompt_window.cl / attention/prep_relative.cl. The first N signs; K and V rotated by 1/16 as at 256
 // (y = s FWHT(x) / 16), so q is rotated, and the attention output un-rotated, by 16 / N (1/8): (q R_q) . (k R) =
 // q . k with every factor a power of two. At N = 256 every factor is the 1/16 above.
 template <uint32_t N>

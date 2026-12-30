@@ -47,6 +47,11 @@ mask row from the head, a rank-r bilinear edge score, and a sequential walk whos
 predecessor is the anchor token. DFlash (v1) samples each mask row independently from its own
 full-vocabulary logits. `cfg.version` picks the path.
 
+**Mistral 5 Nano's drafter** (TensorFold/NemoChonk-Nano-95B-A7B-DFlash2): `no_rope_layers` (its last layer: full attention, q and k
+without RoPE) and `tap_mode` "block_readout": a tap after block i is what block i + 1's mixer reads, the target's three residual
+streams weighted by that block's read connection behind its input norm, after the last block the final readout and norm
+(nemochonk_ref.py `texts --dumps` writes them).
+
 **Inkling's form** (incoai/Inkling-2-Mini-DFlash2; SGLang `srt/models/dflash.py` with the checkpoint's
 `sglang_inkling_dflash2.py` patch). Three differences, each a
 config value or a target property, not a fork: (1) the block rows go through the TARGET's input embedding, which for
@@ -99,6 +104,8 @@ class DFlashConfig:
     target_layer_ids: list[int]
     windows: list[int | None]       # per layer: None = full attention
     causal: list[bool]              # per layer
+    no_rope: list[int] = field(default_factory=list)   # layers whose q and k are not rotated
+    tap_mode: str | None = None     # what a tap is: None the residual after the layer, "block_readout" (module docstring)
     attention_bias: bool = False
     v_scale: float | None = None
     attention_sink_bias: bool = False
@@ -194,6 +201,8 @@ def config_from_dict(c: dict) -> DFlashConfig:
         target_layer_ids=ids,
         windows=[w for w, _ in att],
         causal=[k for _, k in att],
+        no_rope=[int(i) for i in c.get("no_rope_layers") or []],
+        tap_mode=dc.get("tap_mode"),
         attention_bias=bool(c.get("attention_bias", False)),
         v_scale=dc.get("attention_value_scale"),
         attention_sink_bias=bool(dc.get("attention_sink_bias", c.get("add_swa_attention_sink_bias", False))),
@@ -676,6 +685,9 @@ class Drafter:
                 raise KeyError(f"missing tensor {n}")
             if tuple(w[n].shape) != s:
                 raise ValueError(f"{n}: shape {tuple(w[n].shape)} != {s}")
+        unread = [n for n in w if n not in exp and n != "fc.weight" and not n.endswith((".bias", ".attention_sink_bias"))]
+        if unread:
+            raise ValueError(f"tensors the forward does not read: {unread[:5]}")
         fc = w["fc.weight"]
         if fc.shape[0] != H or fc.shape[1] % len(c.target_layer_ids):
             raise ValueError(f"fc.weight {tuple(fc.shape)} vs {len(c.target_layer_ids)} taps")
@@ -725,7 +737,9 @@ class Drafter:
         N = x.shape[0]
         k = linear(x, self.w[L + "k_proj.weight"], self.w.get(L + "k_proj.bias")).view(N, c.n_kv_heads, c.head_dim)
         v = linear(x, self.w[L + "v_proj.weight"], self.w.get(L + "v_proj.bias")).view(N, c.n_kv_heads, c.head_dim)
-        k = rope(rms_norm(k, self.w[L + "k_norm.weight"], c.eps), pos, c.rope_theta, c.neox)
+        k = rms_norm(k, self.w[L + "k_norm.weight"], c.eps)
+        if i not in c.no_rope:
+            k = rope(k, pos, c.rope_theta, c.neox)
         if c.v_scale is not None:
             v = v * c.v_scale
         return k, v
@@ -764,7 +778,9 @@ class Drafter:
         c, L = self.cfg, f"layers.{i}.self_attn."
         R = x.shape[0]
         q = linear(x, self.w[L + "q_proj.weight"], self.w.get(L + "q_proj.bias")).view(R, c.n_heads, c.head_dim)
-        q = rope(rms_norm(q, self.w[L + "q_norm.weight"], c.eps), qpos, c.rope_theta, c.neox)
+        q = rms_norm(q, self.w[L + "q_norm.weight"], c.eps)
+        if i not in c.no_rope:
+            q = rope(q, qpos, c.rope_theta, c.neox)
         kb, vb = self._kv(i, x, qpos)
         sel = ctx.pos < qpos[0]
         k = torch.cat([ctx.k[i][sel], kb], 0)

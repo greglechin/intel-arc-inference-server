@@ -15,14 +15,14 @@ Each release has three tarballs, one per GPU type the kernels are compiled for:
 A card refuses the other type's kernels at start, and the message names the right tarball.
 
 ```sh
-tar -xzf intel-inference-server-1.15.0-linux-x86_64.tar.gz
-cd intel-inference-server-1.15.0
+tar -xzf intel-inference-server-2.0.0-linux-x86_64.tar.gz
+cd intel-inference-server-2.0.0
 ```
 
 ## What is inside
 
 ```
-intel-inference-server-1.15.0/
+intel-inference-server-2.0.0/
 ├── bin/
 │   ├── b70-serve     # the server, port 8000 by default
 │   ├── b70-decode    # greedy decoding from token ids, benchmarks and profiles

@@ -1,34 +1,34 @@
 #pragma once
-// CPU references for Qwen3.8-Flash-Next prefill kernels (src/kernels/qwen4exp/q4_pf_moe.cl,
-// q4_pf_attn.cl, q4_pf_ple.cl and q4_qsa.cl / q4_ple.cl's prefill forms) - each function with a twin on the
+// CPU references for Qwen3.8-Flash-Next prefill kernels (src/kernels/experts/prompt_table.cl,
+// sparse_attention/prompt.cl, embedding/ngram_prompt.cl and sparse_attention/select.cl / embedding/ngram_step.cl's prefill forms) - each function with a twin on the
 // device; edit the two together. Built on tests/kernels/qwen4exp_ref.h (the decode chains: route, combine,
 // the PLE block, the indexer keys and the selection, the attentions) and pf_moe_ref.h (the grouped
 // layout, dequant_block), which it includes and does not change - so "prefill combines by decode's rule" is a
 // comparison between two functions of this directory (qwen4exp_pf_ref_test.cc), not a claim.
 //
 //   tmax()             the padded tile count of a C-row chunk: floor((C x 10 + 512 x 31) / 32) + ceil(C / 32)
-//                      (1200 at C = 2048; runtime::qwen4exp::pf_tiles is the host's home of it)
-//   sort()             q4_pf_sort: expert-major rows, ascending token inside an expert, tiles of 32, the shared
+//                      (1200 at C = 2048; model::qwen4::pf_tiles is the host's home of it)
+//   sort()             experts_prompt_table_sort: expert-major rows, ascending token inside an expert, tiles of 32, the shared
 //                      expert's block 512 last with its C tokens in order, pair_row, the header
-//   gather()           q4_pf_gather: row r of the sorted A operand (zeros for padding)
-//   dequant_gu/_dn     q4_pf_dequant_gu / _dn: block e < 512 the int4 layout-1 dequant (pf_moe_ref's), block 512
+//   gather()           experts_prompt_table_gather: row r of the sorted A operand (zeros for padding)
+//   dequant_gu/_dn     experts_prompt_table_dequant_gu / _dn: block e < 512 the int4 layout-1 dequant (pf_moe_ref's), block 512
 //                      the shared expert - its int4 layout-1 blocks dequantised
-//   combine()          q4_pf_moe_combine: q4_moe_down's epilogue over sorted rows - the 10 routed terms in RANK
+//   combine()          experts_prompt_table_combine: experts_step_table_down's epilogue over sorted rows - the 10 routed terms in RANK
 //                      order (the route row's slot order: grouped_mm's), each rf(rf(y) x w) then added (no fma),
 //                      r_b = rne, + rne(rf(y_shared) x sg), one rounding; NOT folded into H (the next combine does)
 //   dense_rows()       the rows of a chunk at `pos` whose position p <= 2050 (<= 2051 visible positions: QSA is
-//                      exactly causal attention there) - pf_flash_attn's rows; the rest sparse
-//   qsa_prep_chunk()   q4_qsa_prep at M = C (-DQSA_PF) + q4_qsa_ring: the chunk's query heads, every block the
+//                      exactly causal attention there) - attention_prompt's rows; the rest sparse
+//   qsa_prep_chunk()   sparse_attention_select_prep at M = C (-DQSA_PF) + sparse_attention_select_ring: the chunk's query heads, every block the
 //                      chunk completes (its raw keys from the chunk, positions before pos from the tail ring),
 //                      then the ring's update - the last min(8, C) raw keys (decode's ring after the same ids)
-//   sparse_attn_fp64() q4_pf_sparse_attn's walk in fp64: per row over its own list in tiles of kKt list entries
+//   sparse_attn_fp64() sparse_attention_prompt's walk in fp64: per row over its own list in tiles of kKt list entries
 //                      (ascending), the online softmax at 1/16 - O before the gate ([24][rows][256] layout)
 //   sparse_attn_eager() the reference's rounding points over the same list (s rounded twice, p once, o once:
-//                      q4ref::qsa_attn_eager's chain without the gate, which pf_attn's gate applies)
-//   ple_ids_chunk()    q4_ple_gather at M = C (-DPLE_PF): every row's history from the chunk's ids (positions >=
+//                      q4ref::qsa_attn_eager's chain without the gate, which attention_prompt_composed's gate applies)
+//   ple_ids_chunk()    embedding_ngram_step_gather at M = C (-DPLE_PF): every row's history from the chunk's ids (positions >=
 //                      pos) or the position-indexed id ring (before pos) - no ring write in the gather
-//   ple_gate_row()     q4_pf_ple_gate: decode's block up to `gated` and its norm `gn` (one row, 4 streams)
-//   ple_conv_row()     q4_pf_ple_conv: the dilated conv over gn of p - 9, p - 6, p - 3 and p, silu, H += out
+//   ple_gate_row()     embedding_ngram_prompt_gate: decode's block up to `gated` and its norm `gn` (one row, 4 streams)
+//   ple_conv_row()     embedding_ngram_prompt_conv: the dilated conv over gn of p - 9, p - 6, p - 3 and p, silu, H += out
 //   ple_chunk()        the three launches over a chunk (gate, conv, ring) - a row's conv must not
 //                      read a ring slot this chunk overwrites, so the ring is written last
 //
@@ -56,14 +56,14 @@ constexpr uint32_t kTm = 32, kNone = 0xFFFFFFFFu, kC = 2048;
 constexpr uint32_t kE = q4ref::kExperts, kK = q4ref::kTopK, kH = q4ref::kHidden, kI = q4ref::kInter;
 constexpr uint32_t kShared = kE;   // the shared expert's block in a weight batch
 constexpr uint32_t kW = q4ref::kWords;
-// The header (q4_pf_moe.cl H_*, kernels::qwen4exp::pf_hdr): [0] tiles used, [1] the shared expert's first row,
+// The header (experts/prompt_table.cl H_*, kernels::qwen4exp::pf_hdr): [0] tiles used, [1] the shared expert's first row,
 // [2] rows used (32 x tiles), [3] C, [4 + e] expert e's rows (e < 512), [4 + 512] C.
 constexpr uint32_t kHdrTiles = 0, kHdrSharedRow = 1, kHdrRows = 2, kHdrC = 3, kHdrCount = 4;
 inline constexpr uint32_t hdr_words() { return (kHdrCount + kE + 1 + 15) / 16 * 16; }   // 528
 // The last position whose row sees at most 2051 positions (n = (p + 1) / 4 <= 512 complete blocks).
 constexpr uint32_t kDenseLast = q4ref::kTopBlocks * q4ref::kBlock + 2;   // 2050
-constexpr uint32_t kKt = 32;          // q4_pf_sparse_attn's list entries per tile
-constexpr uint32_t kListRow = 2064, kCountWord = 2052;   // kernels::qwen4exp::kListRow / kCountWord
+constexpr uint32_t kKt = 32;          // sparse_attention_prompt's list entries per tile
+constexpr uint32_t kListRow = 2064, kCountWord = 2052;   // kernels::sparse_attention::kListRow / kCountWord
 
 inline uint32_t tmax(uint32_t C) { return (C * kK + kE * (kTm - 1)) / kTm + (C + kTm - 1) / kTm; }
 
@@ -74,8 +74,8 @@ struct Sorted {
   uint32_t shared_row() const { return hdr[kHdrSharedRow]; }
 };
 
-// q4_pf_sort over route rows [C][32] (ids at kIds, rank order; an id past 511 clamps to it, as the kernel's
-// ushort staging does - q4_route never writes one).
+// experts_prompt_table_sort over route rows [C][32] (ids at kIds, rank order; an id past 511 clamps to it, as the kernel's
+// ushort staging does - experts_step_table_route never writes one).
 inline Sorted sort(const uint32_t* route, uint32_t C) {
   const uint32_t T = tmax(C);
   std::vector<uint32_t> id(size_t(C) * kK);
@@ -130,19 +130,19 @@ inline std::vector<uint16_t> gather(const Sorted& st, const uint16_t* x, uint32_
   return g;
 }
 
-// q4_pf_dequant_gu: block e of the gate||up batch as bf16 [2560][1280] (interleave16 kept); block 512 the shared
+// experts_prompt_table_dequant_gu: block e of the gate||up batch as bf16 [2560][1280] (interleave16 kept); block 512 the shared
 // expert's int4 layout-1 block (sh4).
 inline std::vector<uint16_t> dequant_gu(const uint32_t* gu, const uint32_t* sh4, uint32_t e) {
   if (e < kE) return pf_moe_ref::dequant_block(gu + size_t(e) * q4ref::gate_up_block_words(), kH, 2 * kI);
   return pf_moe_ref::dequant_block(sh4, kH, 2 * kI);
 }
-// q4_pf_dequant_dn: block e of the down batch as bf16 [640][2560].
+// experts_prompt_table_dequant_dn: block e of the down batch as bf16 [640][2560].
 inline std::vector<uint16_t> dequant_dn(const uint32_t* dn, const uint32_t* sh4, uint32_t e) {
   if (e < kE) return pf_moe_ref::dequant_block(dn + size_t(e) * q4ref::down_block_words(), kI, kH);
   return pf_moe_ref::dequant_block(sh4, kI, kH);
 }
 
-// q4_pf_moe_combine for every token of the chunk into y_out [C][2560]: `y` the down GEMM's sorted rows (rne(Σ),
+// experts_prompt_table_combine for every token of the chunk into y_out [C][2560]: `y` the down GEMM's sorted rows (rne(Σ),
 // pitch 2560), the route rows [C][32]: q4ref::combine with each down sum read instead of computed.
 inline void combine(const uint32_t* route, const Sorted& s, const uint16_t* y, uint16_t* out, uint32_t C) {
   float d[q4ref::kSlots], w[kK];
@@ -163,7 +163,7 @@ inline void combine(const uint32_t* route, const Sorted& s, const uint16_t* y, u
 // flash, rows [dense_rows, C) the sparse kernel over their own lists.
 inline uint32_t dense_rows(uint32_t pos, uint32_t C) { return pos > kDenseLast ? 0u : std::min(C, kDenseLast + 1 - pos); }
 
-// q4_qsa_prep at M = C (-DQSA_PF) then q4_qsa_ring, over the indexer GEMM's fp32 rows idx [C][ld]: q [C][4][128]
+// sparse_attention_select_prep at M = C (-DQSA_PF) then sparse_attention_select_ring, over the indexer GEMM's fp32 rows idx [C][ld]: q [C][4][128]
 // out; every block b with 4b + 3 in [pos, pos + C) formed into keys [blocks][128] (its raw keys from the chunk, or
 // from the tail ring for positions before pos); then tail[p % 8] = raw(p) for the last min(8, C) rows. `rope` the
 // loader's table [positions][2][32], wq / wk the indexer's (1 + w) norms [128].
@@ -190,7 +190,7 @@ inline void qsa_prep_chunk(const float* idx, uint32_t ld, uint32_t pos, uint32_t
     std::copy(raw.begin() + size_t(m) * D, raw.begin() + size_t(m + 1) * D, tail + size_t((pos + m) % q4ref::kTailSlots) * D);
 }
 
-// q4_pf_sparse_attn's walk in fp64 for one (row, q head h) over its list [0, count): tiles of kKt list entries
+// sparse_attention_prompt's walk in fp64 for one (row, q head h) over its list [0, count): tiles of kKt list entries
 // (ascending), the online softmax with m_safe (a row's first tile always holds a key: count >= 2048), O / l at the
 // end. q bf16 values [24][256] (the row's), caches [rows][2][256] by position.
 inline std::vector<double> sparse_row_fp64(const float* q, const uint16_t* kc, const uint16_t* vc, const uint32_t* list,
@@ -267,15 +267,15 @@ inline std::vector<uint16_t> sparse_row_eager(const float* q, const uint16_t* kc
 // --- PLE over a chunk ----------------------------------------------------------------
 // The history of every row of a chunk at `pos` (ids [C] the chunk's tokens): positions >= pos from the chunk,
 // positions before pos from the id ring (slot q % 16, written by earlier chunks / decode steps).
-inline std::vector<loader::Q4PleHistory> ple_ids_chunk(const uint32_t* ids, uint32_t pos, uint32_t C,
+inline std::vector<model::qwen4::Q4PleHistory> ple_ids_chunk(const uint32_t* ids, uint32_t pos, uint32_t C,
                                                        const uint32_t* id_ring) {
-  std::vector<loader::Q4PleHistory> h(C);
+  std::vector<model::qwen4::Q4PleHistory> h(C);
   for (uint32_t m = 0; m < C; ++m)
     h[m] = q4ref::ple_history(pos + m, [&](uint32_t qp) { return qp >= pos ? ids[qp - pos] : id_ring[qp % q4ref::kPleRing]; });
   return h;
 }
 
-// q4_pf_ple_gate for one row: q4ref::ple_block's chain up to the gated value and its conv norm. H [10240] (read
+// embedding_ngram_prompt_gate for one row: q4ref::ple_block's chain up to the gated value and its conv norm. H [10240] (read
 // only), kv [12800] the key||value GEMM's fp32 row; gated / gn [10240] out.
 inline q4ref::PleTrace ple_gate_row(const uint16_t* H, const float* kv, const float* wk, const float* wq, const float* wc,
                                     uint16_t* gated, uint16_t* gn, const q4ref::Shape& z = q4ref::Shape{}) {
@@ -309,7 +309,7 @@ inline q4ref::PleTrace ple_gate_row(const uint16_t* H, const float* kv, const fl
   q4ref::grouped_norm(gated, wc, gn, D);
   return t;
 }
-// q4_pf_ple_conv for one row: hist[3] the normed gated rows of p - 9, p - 6, p - 3 (null: before position 0), gn
+// embedding_ngram_prompt_conv for one row: hist[3] the normed gated rows of p - 9, p - 6, p - 3 (null: before position 0), gn
 // the row's own; H += rne(gated + rne(silu(rne(sum_t w[c][t] x_t)))) (one fma chain, t ascending).
 inline void ple_conv_row(uint16_t* H, const uint16_t* gated, const uint16_t* gn, const uint16_t* const hist[3],
                          const float* taps, const q4ref::Shape& z = q4ref::Shape{}) {

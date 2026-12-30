@@ -1,18 +1,18 @@
 // probe_gdn_arms - the GDN prefill kernels against candidate builds of the same entries, on REAL inputs.
 //
-// Inputs: a B70_PF_GDN_DUMP directory (runtime/prefill/gdn.cc: gdn<call>_{xb,g,beta}.bin + .txt - the l2normed
+// Inputs: a B70_PF_GDN_DUMP directory (mqb/prefill/gdn.cc: gdn<call>_{xb,g,beta}.bin + .txt - the l2normed
 // xb, g_cum and beta of one GDN layer's chunk). Per dump:
-//   * production pf_gdn_intra makes w, u and A2; production pf_gdn_scan_dpas_split runs once from a zero state
+//   * production delta_prompt_intra makes w, u and A2; production delta_prompt_scan_dpas_split runs once from a zero state
 //     to give a realistic starting state S0, then the timed scan runs from S0 (o and the final state);
 //   * every arm runs on the same inputs; its outputs must equal production's word for word (intra: w, u, A2;
 //     scan: o and the final state), or the arm is out;
 //   * time: arm and production as interleaved pairs after a warm-up, the order alternating each round, median
 //     of `--rounds`; global timestamps around the one launch (the state reset is outside them).
 //
-// A Qwen3.8 dump (heads 16 / 48, no pf_gdn_intra binary): the production pf_gdn_A, pf_gdn_solve, pf_gdn_wu and
-// pf_gdn_A2_hilo make w, u and A2, and the arms are Qwen3.8's (pf_gdn_scan_OB against pf_gdn_scan).
+// A Qwen3.8 dump (heads 16 / 48, no delta_prompt_intra binary): the production delta_prompt_A, delta_prompt_solve, delta_prompt_wu and
+// delta_prompt_A2_hilo make w, u and A2, and the arms are Qwen3.8's (delta_prompt_scan_OB against delta_prompt_scan).
 //
-// --bytes: the gated head instead (no dump needed): Qwen3.8's pf_gated_head_OB on the bf16 o against pf_gated_head
+// --bytes: the gated head instead (no dump needed): Qwen3.8's delta_prompt_head_OB on the bf16 o against delta_prompt_head
 // at 16 / 48 heads, on synthetic inputs at C = 4096 (a fixed pseudo-random fill; the arithmetic is per element, so
 // equal words on it are the same check), outputs compared word for word, timed as above.
 //
@@ -29,18 +29,18 @@
 #include <string>
 #include <vector>
 
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/delta/kernels.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gdn_a2_pack.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/kernels.h"
+#include "mqb/prefill/gdn_a2_pack.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 constexpr uint32_t kDim = 128, kCt = 64;
 
 double median(std::vector<double> v) {
@@ -66,8 +66,8 @@ struct Arm {
 };
 const Arm kArms[] = {
     // Qwen3.8 (16 / 48 heads)
-    {"scan_obf", "pf_gdn_scan_OB", "pf_gdn_scan_dpas_split"},
-    {"wu", "pf_gdn_wy_WB", "pf_gdn_wu"},   // vb / kb staged as bf16 words (WU_B16): w and u compared
+    {"scan_obf", "delta_prompt_scan_OB", "delta_prompt_scan_dpas_split"},
+    {"wu", "delta_prompt_wy_WB", "delta_prompt_wu"},   // vb / kb staged as bf16 words (WU_B16): w and u compared
 };
 
 }  // namespace
@@ -102,8 +102,8 @@ int main(int argc, char** argv) {
     const char* mask = std::getenv("ZE_AFFINITY_MASK");
     std::printf("# probe_gdn_arms: ZE_AFFINITY_MASK=%s, device %s, %d rounds\n", mask ? mask : "(unset)",
                 ctx.name().c_str(), rounds);
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kc(ctx);
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kc(ctx);
     l0::Mem d_stamp(ctx, l0::MemKind::Host, 64);
     uint64_t* stamp = d_stamp.as<uint64_t>();
 
@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
         cx.wait();
         return std::memcmp(x.data(), y.data(), n) == 0;
       };
-      {   // Qwen3.8: pf_gated_head_OB on the scan's bf16 o against pf_gated_head on the fp32 o, 16 / 48 heads
+      {   // Qwen3.8: delta_prompt_head_OB on the scan's bf16 o against delta_prompt_head on the fp32 o, 16 / 48 heads
         constexpr uint32_t H8 = 48, qkvz8 = (2 * hk + H8) * kDim + H8 * kDim;
         std::vector<float> p8(size_t(C) * qkvz8), o8(size_t(C) * H8 * kDim);
         for (float& x : p8) x = 3.0f * rnd();
@@ -158,8 +158,8 @@ int main(int argc, char** argv) {
         cx.copy(d_o8.ptr(), o8.data(), o8.size() * 4);
         cx.copy(d_ob8.ptr(), ob8.data(), ob8.size() * 2);
         cx.wait();
-        l0::Kernel& kP = kc(kernels::pf_gated_head_variant(), "pf_gated_head");
-        l0::Kernel& kO = kc("pf_gated_head_OB", "pf_gated_head_sg");
+        l0::Kernel& kP = kc(kernels::delta::pf_gated_head_variant(), "delta_prompt_head");
+        l0::Kernel& kO = kc("delta_prompt_head_OB", "delta_prompt_head_sg");
         auto hp8 = [&] {
           cx.launch(kP, H8, C, 1, {PtrArg(d_p8.ptr()), PtrArg(d_o8.ptr()), PtrArg(d_gw.ptr()), PtrArg(d_ya.ptr()), arg_val(C)});
         };
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
         ho8();
         const bool s8 = same(d_ya, d_yb, o8.size() * 2);
         auto [p, a] = time_pair(hp8, ho8, [] {});
-        std::printf("ARM {\"C\":%u,\"arm\":\"pf_gated_head_OB\",\"bitwise\":%s,\"prod_ms\":%.4f,\"arm_ms\":%.4f,"
+        std::printf("ARM {\"C\":%u,\"arm\":\"delta_prompt_head_OB\",\"bitwise\":%s,\"prod_ms\":%.4f,\"arm_ms\":%.4f,"
                     "\"ratio\":%.3f}\n", C, s8 ? "true" : "false", p, a, a / p);
       }
       return 0;
@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
       }
       C *= tile;
       const uint32_t nch = (C + kCt - 1) / kCt;
-      const size_t nwu = size_t(C) * H * kDim, na2 = size_t(nch) * H * runtime::prefill::kA2HlWords,
+      const size_t nwu = size_t(C) * H * kDim, na2 = size_t(nch) * H * mqb::prefill::kA2HlWords,
                    nS = size_t(H) * kDim * kDim;
       l0::Mem d_xb(ctx, l0::MemKind::Device, xb.size() * 2), d_g(ctx, l0::MemKind::Device, g.size() * 4),
           d_b(ctx, l0::MemKind::Device, g.size() * 4), d_w(ctx, l0::MemKind::Device, nwu * 2),
@@ -211,23 +211,23 @@ int main(int argc, char** argv) {
       cx.copy(d_b.ptr(), beta.data(), g.size() * 4);
       cx.wait();
       const bool q38 = hk == 16 && H == 48;   // Qwen3.8: the four-launch W / U / A2 walk, its own arms
-      l0::Kernel& kScan = kc(kernels::pf_gdn_scan_variant(hk, H), "pf_gdn_scan_dpas_split");
+      l0::Kernel& kScan = kc(kernels::delta::pf_gdn_scan_variant(hk, H), "delta_prompt_scan_dpas_split");
       l0::Mem d_T(ctx, l0::MemKind::Device, q38 ? size_t(nch) * H * kCt * kCt * 4 : 4);
       auto intra = [&](l0::Kernel& k, void* w, void* u, void* a2) {
         if (q38) {   // gdn.cc's launches 5-8
-          const std::string wy = kernels::pf_gdn_wy_variant(hk, H);
-          cx.launch(kc(wy, "pf_gdn_A"), H, nch, 4, {PtrArg(d_xb.ptr()), PtrArg(d_g.ptr()), PtrArg(d_b.ptr()),
+          const std::string wy = kernels::delta::pf_gdn_wy_variant(hk, H);
+          cx.launch(kc(wy, "delta_prompt_A"), H, nch, 4, {PtrArg(d_xb.ptr()), PtrArg(d_g.ptr()), PtrArg(d_b.ptr()),
                                                     PtrArg(d_T.ptr()), arg_val(C)});
-          cx.launch(kc(wy, "pf_gdn_solve"), H, nch, 1, {PtrArg(d_T.ptr()), arg_val(C)});
-          cx.launch(kc(wy, "pf_gdn_wu"), H, nch, 2, {PtrArg(d_xb.ptr()), PtrArg(d_T.ptr()), PtrArg(d_g.ptr()),
+          cx.launch(kc(wy, "delta_prompt_solve"), H, nch, 1, {PtrArg(d_T.ptr()), arg_val(C)});
+          cx.launch(kc(wy, "delta_prompt_wu"), H, nch, 2, {PtrArg(d_xb.ptr()), PtrArg(d_T.ptr()), PtrArg(d_g.ptr()),
                                                      PtrArg(d_b.ptr()), PtrArg(w), PtrArg(u), arg_val(C)});
-          cx.launch(kc(wy, "pf_gdn_A2_hilo"), H, nch, 4, {PtrArg(d_xb.ptr()), PtrArg(d_g.ptr()), PtrArg(a2), arg_val(C)});
+          cx.launch(kc(wy, "delta_prompt_A2_hilo"), H, nch, 4, {PtrArg(d_xb.ptr()), PtrArg(d_g.ptr()), PtrArg(a2), arg_val(C)});
           return;
         }
         cx.launch(k, H, nch, 1, {PtrArg(d_xb.ptr()), PtrArg(d_g.ptr()), PtrArg(d_b.ptr()), PtrArg(w), PtrArg(u),
                                  PtrArg(a2), arg_val(C)});
       };
-      l0::Kernel& kIn = q38 ? kScan : kc(kernels::pf_gdn_intra_variant(hk, H), "pf_gdn_intra");
+      l0::Kernel& kIn = q38 ? kScan : kc(kernels::delta::pf_gdn_intra_variant(hk, H), "delta_prompt_intra");
       auto scan = [&](l0::Kernel& k) {
         cx.launch(k, H, 4, 1, {PtrArg(d_xb.ptr()), PtrArg(d_w.ptr()), PtrArg(d_u.ptr()), PtrArg(d_A2.ptr()),
                                PtrArg(d_g.ptr()), PtrArg(d_S.ptr()), PtrArg(d_o.ptr()), arg_val(C)});
@@ -266,7 +266,7 @@ int main(int argc, char** argv) {
         l0::Kernel& kA = kc(arm.bin, arm.entry);
         const bool is_scan = std::strncmp(arm.kind, "scan", 4) == 0, obf = std::strcmp(arm.kind, "scan_obf") == 0;
         const bool is_wu = std::strcmp(arm.kind, "wu") == 0;   // Qwen3.8: d_T holds the solved T of the walk above
-        l0::Kernel& kWu = kc(kernels::pf_gdn_wy_variant(hk, H), "pf_gdn_wu");
+        l0::Kernel& kWu = kc(kernels::delta::pf_gdn_wy_variant(hk, H), "delta_prompt_wu");
         auto wu = [&](l0::Kernel& k) {
           cx.launch(k, H, nch, 2, {PtrArg(d_xb.ptr()), PtrArg(d_T.ptr()), PtrArg(d_g.ptr()), PtrArg(d_b.ptr()),
                                    PtrArg(d_w2.ptr()), PtrArg(d_u2.ptr()), arg_val(C)});

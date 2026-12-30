@@ -29,6 +29,8 @@ void* ZeVm::reserve(size_t bytes) {
 
 void ZeVm::release(void* va, size_t bytes) { ZE_CHECK(zeVirtualMemFree(ctx_.handle(), va, bytes)); }
 
+// The driver never compresses physical memory, and its descriptor takes no compression hint: these pages are the
+// same under either value of l0::compress_weights.
 void* ZeVm::create(size_t bytes) {
   ze_physical_mem_desc_t d{};
   d.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
@@ -36,11 +38,17 @@ void* ZeVm::create(size_t bytes) {
   d.size = bytes;
   ze_physical_mem_handle_t h = nullptr;
   ZE_CHECK(zePhysicalMemCreate(ctx_.handle(), ctx_.device(), &d, &h));
+  ctx_.hold(bytes);
+  objects_[h] = bytes;
   return h;
 }
 
 void ZeVm::destroy(void* phys) {
   ZE_CHECK(zePhysicalMemDestroy(ctx_.handle(), static_cast<ze_physical_mem_handle_t>(phys)));
+  if (const auto it = objects_.find(phys); it != objects_.end()) {
+    ctx_.let_go(it->second);
+    objects_.erase(it);
+  }
 }
 
 void ZeVm::map(void* va, size_t bytes, void* phys) {

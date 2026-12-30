@@ -9,7 +9,7 @@
   DFlash (v1, incl. a full-attention and a causal layer), K = 1..7, with anchors before and past
   the sliding window and context positions >= the anchor present;
 - top_k_fast == top_k_stable, ties across the k-th value included;
-- the int8 RTN (loader/lm_head_int8.cc's rule) and the int8 head;
+- the int8 RTN (mqb/loader/forms/int8_rows.cc's rule) and the int8 head;
 - the acceptance accounting: lengths, censoring where the text leaves the greedy path, the
   per-depth counts and E_K;
 - a run over tap dumps written by dump_taps.save_dump, resumed.

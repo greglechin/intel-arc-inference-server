@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Inkling 2 Mini's vision tower on the CPU, as transformers' Inkling2VisionModel runs it: the reference the card's
-vision tower (src/runtime/vision/inkling_tower.cc, tests/runtime/inkling_vision_test.cc) is held to.
+vision tower (src/model/inkling2/tower.cc, tests/model/inkling2/inkling_vision_test.cc) is held to.
 
     inkling2_vision_ref.py --weights <snapshot dir | visual.safetensors> --config <snapshot dir | config.json>
                            [--out DIR] [--cases small,wide,tall,mid,screen] [--image FILE ...] [--threads N]

@@ -9,7 +9,7 @@
 #include <string>
 
 #include "check.h"
-#include "model/model_desc.h"
+#include "model/qwen38/desc.h"
 #include "tp_shapes.h"
 
 namespace {

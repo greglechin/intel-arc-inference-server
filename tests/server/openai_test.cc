@@ -7,10 +7,14 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
-#include "server/chat_format.h"
-#include "server/chat_qwen4.h"
+#include "model/inkling2/chat.h"
+#include "model/qwen4/chat.h"
+#include "model/qwen4/chat_qwen4.h"
+#include "model/settings.h"
+#include "mqb/chat/dialects/qwen_xml.h"
+#include "mqb/chat/format.h"
+#include "mqb/chat/parser.h"
 #include "server/openai.h"
-#include "server/toolcall.h"
 
 namespace {
 
@@ -185,7 +189,7 @@ int main() {
 
 
   // a chat body from a parsed output.
-  server::ParsedOutput parsed;
+  mqb::chat::ParsedOutput parsed;
   parsed.reasoning = "think";
   parsed.tool_calls.push_back({"call_x", "read", {{"filePath", "/a"}, {"limit", 3}}});
   const nlohmann::json with_calls = nlohmann::json::parse(server::completion_body(
@@ -200,7 +204,7 @@ int main() {
            std::string(R"({"filePath":"/a","limit":3})"));
   CHECK_EQ(with_calls.at("choices").at(0).at("finish_reason"), std::string("tool_calls"));
   CHECK_EQ(with_calls.at("usage").at("prompt_tokens_details").at("cached_tokens"), 0);
-  server::ParsedOutput plain;
+  mqb::chat::ParsedOutput plain;
   plain.content = "just text";
   const nlohmann::json no_calls = nlohmann::json::parse(server::completion_body(
       r, "chatcmpl-test", 123, "", "stop", {2, 2}, nullptr, nullptr, &plain));
@@ -255,7 +259,7 @@ int main() {
     CHECK_EQ(nlohmann::json(a.messages), nlohmann::json(b.messages));
     const auto text = [](const server::Request& r) {
       std::string out;
-      for (const auto& p : server::qwen4_prompt(r.messages, r.tools, server::Qwen4Controls{})) out += p.text;
+      for (const auto& p : model::qwen4::qwen4_prompt(r.messages, r.tools, model::qwen4::Qwen4Controls{})) out += p.text;
       return out;
     };
     CHECK_EQ(text(a), text(b));
@@ -274,7 +278,7 @@ int main() {
              std::string(R"({"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":)"
                          R"({"name":"f","arguments":{"z":1,"a":{"y":2,"b":3}}}}]})"));
     // ... and a parsed call's arguments go back to the client in the order the model wrote them.
-    server::ParsedOutput out;
+    mqb::chat::ParsedOutput out;
     out.tool_calls.push_back({"call_y", "f", nlohmann::ordered_json::parse(R"({"z": 1, "a": {"y": 2, "b": 3}})")});
     const nlohmann::json resp = nlohmann::json::parse(server::completion_body(o, "c", 1, "", "tool_calls", {1, 1}, nullptr,
                                                                               nullptr, &out));
@@ -529,22 +533,23 @@ int main() {
                                        server::override_generation(sampled, json::parse(R"({"repetition_penalty":1.1})")),
                                        false);
     CHECK(kept.presence_penalty == 1.5f && kept.repetition_penalty == 1.1f);
-    // the model cards' values: Qwen formats 1.5 with thinking off, 0 with it on; Kolibri-1 and Inkling 0.5
-    CHECK(server::default_presence_penalty(server::ChatFormat{}, false) == 1.5f);
-    CHECK(server::default_presence_penalty(server::ChatFormat{}, true) == 0.0f);
-    CHECK(server::default_presence_penalty(server::ChatFormat::qwen4(), false) == 1.5f);
-    CHECK(server::default_presence_penalty(server::ChatFormat::qwen4(), true) == 0.0f);
-    CHECK(server::default_presence_penalty(server::ChatFormat::kolibri(), true) == 0.5f);
-    CHECK(server::default_presence_penalty(server::ChatFormat::inkling(), false) == 0.5f);
+    // the model cards' values: Qwen formats 1.5 with thinking off, 0 with it on; Inkling 0.5
+    const mqb::chat::Presence qwen38 = *model::kQwen38.sampling.presence, qwen4 = *model::kQwen4.sampling.presence,
+                              inkling = *model::kInkling2.sampling.presence;
+    CHECK(mqb::chat::default_presence_penalty(qwen38, false) == 1.5f);
+    CHECK(mqb::chat::default_presence_penalty(qwen38, true) == 0.0f);
+    CHECK(mqb::chat::default_presence_penalty(qwen4, false) == 1.5f);
+    CHECK(mqb::chat::default_presence_penalty(qwen4, true) == 0.0f);
+    CHECK(mqb::chat::default_presence_penalty(inkling, false) == 0.5f);
     // the startup line: the value and its source
-    const std::string card = server::loop_default_line(server::ChatFormat{}, false, 0.0f);
+    const std::string card = mqb::chat::loop_default_line(qwen38, false, 0.0f);
     CHECK(card.find("1.50 with thinking off, 0.00 with it on") != std::string::npos &&
           card.find("the model card's") != std::string::npos);
-    CHECK(server::loop_default_line(server::ChatFormat::kolibri(), false, 0.0f).find("presence penalty 0.50 (built in")
+    CHECK(mqb::chat::loop_default_line(inkling, false, 0.0f).find("presence penalty 0.50 (built in")
           != std::string::npos);
-    CHECK(server::loop_default_line(server::ChatFormat{}, true, 0.8f).find("0.80 (--override-generation-config)") !=
+    CHECK(mqb::chat::loop_default_line(qwen38, true, 0.8f).find("0.80 (--override-generation-config)") !=
           std::string::npos);
-    CHECK(server::loop_default_line(server::ChatFormat{}, true, 0.0f).find("off") != std::string::npos);
+    CHECK(mqb::chat::loop_default_line(qwen38, true, 0.0f).find("off") != std::string::npos);
   }
 
   // The bytes of every body and chunk (keys sorted: nlohmann::json's object order).
@@ -554,13 +559,13 @@ int main() {
     chat_ids.return_token_ids = true;
     const server::Request text_r = server::parse_request(R"({"model":"m","prompt":"p"})", false);
     const std::vector<uint32_t> pids = {1, 2}, oids = {3};
-    server::ParsedOutput calls;
+    mqb::chat::ParsedOutput calls;
     calls.reasoning = "r";
     calls.tool_calls.push_back({"call_a", "f", nlohmann::ordered_json::parse(R"({"z":"\u00e9","a":[1]})")});
     calls.tool_calls.push_back({"call_b", "g", nlohmann::ordered_json::object()});
     calls.tool_calls[1].arguments["s"] = std::string("cut \xe2\x82");   // a character cut by the model's output
-    server::ParsedOutput empty;
-    server::ParsedOutput text_and_call;
+    mqb::chat::ParsedOutput empty;
+    mqb::chat::ParsedOutput text_and_call;
     text_and_call.content = "c";
     text_and_call.tool_calls.push_back({"call_c", "h", nlohmann::ordered_json::object()});
     const server::Usage u{3, 2, 1, 1};
@@ -636,54 +641,42 @@ int main() {
 
   // The chat formats' chat_template_kwargs and reasoning_effort refusals (a 400, std::invalid_argument).
   {
-    const auto refusal = [](const server::ChatFormat& f, const nlohmann::json& kwargs, const nlohmann::json& effort) {
+    const auto refusal = [](const mqb::chat::Format& f, const nlohmann::json& kwargs, const nlohmann::json& effort) {
       try {
-        server::check_template_kwargs(f, kwargs);
-        (void)server::request_template_kwargs(f, kwargs, effort);
+        const nlohmann::ordered_json messages = nlohmann::ordered_json::array(), tools;
+        struct : mqb::chat::TemplateIface {
+          std::string render(const nlohmann::ordered_json&, const nlohmann::ordered_json&, bool) override { return ""; }
+        } tmpl;
+        (void)f.prompt({.messages = messages, .tools = tools, .kwargs = kwargs, .reasoning_effort = effort}, tmpl);
       } catch (const std::invalid_argument& e) {
         return std::string(e.what());
       }
       return std::string("(accepted)");
     };
-    const server::ChatFormat kol = server::ChatFormat::kolibri(), qwen{};
-    CHECK_EQ(refusal(kol, {{"reasoning_effort", "huge"}}, nullptr),
-             std::string("chat_template_kwargs.reasoning_effort must be one of none, minimal, low, medium, high, xhigh, "
-                         "max"));
-    CHECK_EQ(refusal(kol, {{"reasoning_effort", 3}}, nullptr),
-             std::string("chat_template_kwargs.reasoning_effort must be one of none, minimal, low, medium, high, xhigh, "
-                         "max"));
-    CHECK_EQ(refusal(kol, {{"reasoning_effort", nullptr}, {"preserve_thinking", false}}, nullptr),
-             std::string("(accepted)"));
-    CHECK_EQ(refusal(kol, {{"preserve_thinking", "yes"}}, nullptr),
-             std::string("chat_template_kwargs.preserve_thinking must be a boolean"));
-    CHECK_EQ(refusal(kol, nlohmann::json::object(), "max!"),
-             std::string("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max (Kolibri-1)"));
+    const mqb::chat::Format& qwen = mqb::chat::qwen_xml();
     CHECK_EQ(refusal(qwen, {{"enable_thinking", 5}}, "anything"), std::string("(accepted)"));
-    CHECK_EQ(server::request_template_kwargs(kol, nlohmann::json::object(), "low").dump(),
-             std::string(R"({"reasoning_effort":"low"})"));
     // Inkling 2's effort - one of the seven names or a number in [0, 0.99], top-level or a kwarg (the kwarg
     // wins); enable_thinking false is effort none where nothing names one.
-    const server::ChatFormat ink = server::ChatFormat::for_model_type("inkling2_loop");
-    CHECK(ink.kind == server::ChatFormat::Kind::Inkling && ink.template_kwargs() && !ink.string_content());
-    CHECK_EQ(std::string(ink.name()), std::string("inkling2"));
+    const mqb::chat::Format& ink = model::inkling2::chat_format();
+    CHECK_EQ(std::string(ink.facts.name), std::string("inkling2"));
     const std::string ink_says = "must be one of none, minimal, low, medium, high, xhigh, max, or a number from 0 to 0.99";
     CHECK_EQ(refusal(ink, {{"reasoning_effort", "huge"}}, nullptr), "chat_template_kwargs.reasoning_effort " + ink_says);
     CHECK_EQ(refusal(ink, {{"reasoning_effort", 1.5}}, nullptr), "chat_template_kwargs.reasoning_effort " + ink_says);
     CHECK_EQ(refusal(ink, {{"reasoning_effort", true}}, nullptr), "chat_template_kwargs.reasoning_effort " + ink_says);
     CHECK_EQ(refusal(ink, nlohmann::json::object(), -0.1), "reasoning_effort " + ink_says + " (Inkling 2)");
     CHECK_EQ(refusal(ink, {{"reasoning_effort", 0.99}}, "minimal"), std::string("(accepted)"));
-    CHECK_EQ(server::request_template_kwargs(ink, nlohmann::json::object(), "minimal").dump(),
+    CHECK_EQ(model::inkling2::request_kwargs(nlohmann::json::object(), "minimal").dump(),
              std::string(R"({"reasoning_effort":"minimal"})"));
-    CHECK_EQ(server::request_template_kwargs(ink, nlohmann::json::object(), 0.3).dump(),
+    CHECK_EQ(model::inkling2::request_kwargs(nlohmann::json::object(), 0.3).dump(),
              std::string(R"({"reasoning_effort":0.3})"));
-    CHECK_EQ(server::request_template_kwargs(ink, {{"reasoning_effort", "low"}}, "max").dump(),
+    CHECK_EQ(model::inkling2::request_kwargs({{"reasoning_effort", "low"}}, "max").dump(),
              std::string(R"({"reasoning_effort":"low"})"));
-    CHECK_EQ(server::request_template_kwargs(ink, nlohmann::json::object(), nullptr).dump(), std::string("{}"));
-    CHECK_EQ(server::request_template_kwargs(ink, nlohmann::json::object(), nullptr, /*thinking=*/false).dump(),
+    CHECK_EQ(model::inkling2::request_kwargs(nlohmann::json::object(), nullptr).dump(), std::string("{}"));
+    CHECK_EQ(model::inkling2::request_kwargs(nlohmann::json::object(), nullptr, /*thinking=*/false).dump(),
              std::string(R"({"reasoning_effort":"none"})"));
-    CHECK_EQ(server::request_template_kwargs(ink, {{"enable_thinking", false}}, nullptr).dump(),
+    CHECK_EQ(model::inkling2::request_kwargs({{"enable_thinking", false}}, nullptr).dump(),
              std::string(R"({"enable_thinking":false,"reasoning_effort":"none"})"));
-    CHECK_EQ(server::request_template_kwargs(ink, {{"enable_thinking", false}}, "high").dump(),
+    CHECK_EQ(model::inkling2::request_kwargs({{"enable_thinking", false}}, "high").dump(),
              std::string(R"({"enable_thinking":false,"reasoning_effort":"high"})"));
     // Its audio parts are refused before the template (no encoder is loaded), by the shared media rule; its image
     // parts reach the server, which encodes them with its vision tower or refuses them without one

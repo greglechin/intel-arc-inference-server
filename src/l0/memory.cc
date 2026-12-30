@@ -1,74 +1,24 @@
 #include "l0/memory.h"
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <unistd.h>
 #include <atomic>
-#include <cstdint>
-#include <cstdio>
 #include "l0/error.h"
+#include "l0/written_once.h"
 
 namespace l0 {
 namespace {
-std::atomic<size_t> g_locked{0}, g_unlocked{0};
-std::atomic<bool> g_lock{false};
-
-// MemFree: memory no one uses, page cache excluded (0 when /proc/meminfo cannot be read).
-size_t free_bytes() {
-  std::FILE* f = std::fopen("/proc/meminfo", "r");
-  if (f == nullptr) return 0;
-  unsigned long long kb = 0;
-  char line[128];
-  while (std::fgets(line, sizeof line, f) != nullptr)
-    if (std::sscanf(line, "MemFree: %llu kB", &kb) == 1) break;
-  std::fclose(f);
-  return size_t(kb) << 10;
-}
-
-// HostLocked: `bytes` (rounded up to pages) of anonymous memory at `align`, mlock()ed, or null when mlock() is refused.
-void* locked_pages(size_t bytes, size_t align, size_t& mapped) {
-  const size_t page = size_t(sysconf(_SC_PAGESIZE));
-  if (align < page) align = page;
-  mapped = (bytes + page - 1) / page * page;
-  // Over-map by `align` and trim both ends: mmap gives only page alignment.
-  void* raw = mmap(nullptr, mapped + align, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (raw == MAP_FAILED) return nullptr;
-  auto* lo = static_cast<uint8_t*>(raw);
-  auto* p = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(lo) + align - 1) / align * align);
-  if (p > lo) munmap(lo, size_t(p - lo));
-  munmap(p + mapped, size_t(lo + align - p));
-  // 2 MiB pages only when free memory (not page cache) holds the whole range: then they are there for the taking and
-  // lock faster than small pages. Short of it every 2 MiB fault compacts memory first, many times slower than small
-  // pages, while the prefix restore that reads the range runs the same on either.
-  if (free_bytes() >= mapped) madvise(p, mapped, MADV_HUGEPAGE);
-  if (mlock(p, mapped) != 0) {
-    munmap(p, mapped);
-    return nullptr;
-  }
-  return p;
-}
+std::atomic<bool> g_compress_weights{true};
 }  // namespace
 
-size_t memlock_limit() {
-  rlimit r{};
-  if (getrlimit(RLIMIT_MEMLOCK, &r) != 0) return 0;
-  return r.rlim_cur == RLIM_INFINITY ? SIZE_MAX : size_t(r.rlim_cur);
+size_t bytes_behind(const Context& ctx, const void* p) {
+  void* base = nullptr;
+  size_t size = 0;
+  if (zeMemGetAddressRange(ctx.handle(), p, &base, &size) != ZE_RESULT_SUCCESS || base == nullptr) return 0;
+  return size - size_t(static_cast<const std::byte*>(p) - static_cast<const std::byte*>(base));
 }
 
-bool lock_host_memory(size_t planned) {
-  rlimit r{};   // the soft limit up to the hard one first: any process may
-  if (getrlimit(RLIMIT_MEMLOCK, &r) == 0 && r.rlim_cur != r.rlim_max) {
-    r.rlim_cur = r.rlim_max;
-    setrlimit(RLIMIT_MEMLOCK, &r);
-  }
-  const size_t limit = memlock_limit();
-  g_lock = limit == SIZE_MAX || (planned <= limit && g_locked + planned <= limit);
-  return g_lock;
-}
+void compress_weights(bool on) { g_compress_weights = on; }
+bool weights_compressed() { return g_compress_weights; }
 
-size_t host_locked_bytes() { return g_locked; }
-size_t host_unlocked_bytes() { return g_unlocked; }
-
-Mem::Mem(Context& ctx, MemKind kind, size_t bytes, size_t align)
+Mem::Mem(Context& ctx, MemKind kind, size_t bytes, size_t align, Holds holds)
     : ctx_(&ctx), kind_(kind), bytes_(bytes) {
   ze_device_mem_alloc_desc_t dd{};
   dd.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
@@ -86,9 +36,19 @@ Mem::Mem(Context& ctx, MemKind kind, size_t bytes, size_t align)
     hd.pNext = &relaxed;
   }
 
+  // Weights the driver does not compress (compress_weights): the hint heads the device descriptor's chain.
+  ze_memory_compression_hints_ext_desc_t plain{};
+  plain.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+  plain.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
+
   switch (kind) {
     case MemKind::Device:
+      if (holds == Holds::Weights && !g_compress_weights) {
+        plain.pNext = dd.pNext;
+        dd.pNext = &plain;
+      }
       ZE_CHECK(zeMemAllocDevice(ctx.handle(), &dd, bytes, align, ctx.device(), &ptr_));
+      ctx.hold(bytes);
       break;
     case MemKind::Host:
       ZE_CHECK(zeMemAllocHost(ctx.handle(), &hd, bytes, align, &ptr_));
@@ -99,32 +59,8 @@ Mem::Mem(Context& ctx, MemKind kind, size_t bytes, size_t align)
     case MemKind::Reserved: {
       size_t page = 0;
       ZE_CHECK(zeVirtualMemQueryPageSize(ctx.handle(), ctx.device(), bytes, &page));
-      sys_bytes_ = (bytes + page - 1) / page * page;   // the range reserved
-      ZE_CHECK(zeVirtualMemReserve(ctx.handle(), nullptr, sys_bytes_, &ptr_));
-      break;
-    }
-    case MemKind::HostLocked: {
-      size_t mapped = 0;
-      sys_ = g_lock ? locked_pages(bytes, align, mapped) : nullptr;
-      if (sys_) {
-        ze_external_memmap_sysmem_ext_desc_t ext{};
-        ext.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC;
-        ext.pNext = hd.pNext;
-        ext.pSystemMemory = sys_;
-        ext.size = mapped;
-        hd.pNext = &ext;
-        if (zeMemAllocHost(ctx.handle(), &hd, mapped, align, &ptr_) == ZE_RESULT_SUCCESS) {
-          sys_bytes_ = mapped;
-          g_locked += bytes_;
-          break;
-        }
-        // The runtime would not map it: plain Host memory, as when the limit refuses the lock.
-        hd.pNext = ext.pNext;
-        munmap(sys_, mapped);
-        sys_ = nullptr;
-      }
-      ZE_CHECK(zeMemAllocHost(ctx.handle(), &hd, bytes, align, &ptr_));
-      g_unlocked += bytes_;
+      reserved_ = (bytes + page - 1) / page * page;   // the range reserved
+      ZE_CHECK(zeVirtualMemReserve(ctx.handle(), nullptr, reserved_, &ptr_));
       break;
     }
   }
@@ -133,22 +69,16 @@ Mem::Mem(Context& ctx, MemKind kind, size_t bytes, size_t align)
 Mem::~Mem() {
   if (!ptr_) return;
   if (kind_ == MemKind::Reserved) {
-    zeVirtualMemFree(ctx_->handle(), ptr_, sys_bytes_);
+    zeVirtualMemFree(ctx_->handle(), ptr_, reserved_);
     return;
   }
+  if (kind_ == MemKind::Device) written_once::freed(ptr_, bytes_);
   zeMemFree(ctx_->handle(), ptr_);
-  if (kind_ != MemKind::HostLocked) return;
-  if (sys_) {
-    munmap(sys_, sys_bytes_);
-    g_locked -= bytes_;
-  } else {
-    g_unlocked -= bytes_;
-  }
+  if (kind_ == MemKind::Device) ctx_->let_go(bytes_);
 }
 
 Mem::Mem(Mem&& o) noexcept
-    : ctx_(o.ctx_), kind_(o.kind_), bytes_(o.bytes_), ptr_(o.ptr_), sys_(o.sys_), sys_bytes_(o.sys_bytes_) {
+    : ctx_(o.ctx_), kind_(o.kind_), bytes_(o.bytes_), ptr_(o.ptr_), reserved_(o.reserved_) {
   o.ptr_ = nullptr;
-  o.sys_ = nullptr;
 }
 }  // namespace l0

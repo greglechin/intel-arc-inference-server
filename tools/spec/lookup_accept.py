@@ -20,7 +20,7 @@ recorded ids, what a prompt-lookup proposer would have had accepted. Inputs:
   differ where a text has two tokenisations.
 - `--ids-json FILE`: [{"name", "prompt_ids", "out_ids"}, ...] (any other source).
 
-**The protocol is the engine's** (runtime::Engine): at an iteration the pending
+**The protocol is the engine's**: at an iteration the pending
 id x_n is known (the previous verify's sample), the matcher holds prompt + output up to and
 including x_n, and the drafts are its continuation d_1..d_K. A verify of M = K + 1 rows keeps
 the longest prefix of drafts equal to the recorded ids, j, and emits x_n, d_1..d_j (j + 1
@@ -29,7 +29,7 @@ verify counts the iterations that verified; the speed-up counts every iteration,
 verify(K + 1) for a verify (the lookup's draft cost is host-side and ~0) and 1 for a plain
 step.
 
-**The matcher** is src/server/prompt_lookup.h's semantics with no candidate cap: the
+**The matcher** is src/mqb/berghain/prompt_lookup.h's semantics with no candidate cap: the
 longest earlier match of the context's suffix, capped at --max-match (64), the most recent
 occurrence on ties, a draft only when the match is >= n; the continuation copies forward
 from the match (overlapping a repeat: a run of one id drafts that id again).
@@ -161,7 +161,7 @@ def brute_match(s, min_n, max_match):
 
 
 class AdaptiveK:
-    """server::AdaptiveK (src/server/adaptive_k.h), line for line."""
+    """A depth chosen from the drafts kept so far and the measured round costs."""
 
     def __init__(self, verify, draft, max_k, prior=0.8, prior_weight=4, decay=0.9, warmup=2,
                  hysteresis=0.03, probe_every=4):

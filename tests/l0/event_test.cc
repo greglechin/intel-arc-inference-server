@@ -2,7 +2,7 @@
 // calibration, one launch's duration, the same events reused across replays,
 // and two launches in one in-order list proving non-overlap. This is the
 // measurement layer per-kernel profiler is built on, tested here on
-// the smallest possible list (noop) so a failure is the event machinery and
+// the smallest possible list (support_noop) so a failure is the event machinery and
 // not the decode step.
 #include <cstdint>
 #include <cstdio>
@@ -47,7 +47,7 @@ int main() {
 
   l0::Queue q(ctx);
   l0::Fence fence(q);
-  l0::Module mod(ctx, kernels::path("noop"));
+  l0::Module mod(ctx, kernels::path("support_noop"));
 
   l0::EventPool pool(ctx, 4);
   CHECK_EQ(pool.capacity(), 4u);
@@ -55,8 +55,8 @@ int main() {
   // Two kernels writing to two buffers, so "both ran" is checked separately.
   l0::Mem out_a(ctx, l0::MemKind::Shared, 64);
   l0::Mem out_b(ctx, l0::MemKind::Shared, 64);
-  l0::Kernel ka = mod.kernel("noop");
-  l0::Kernel kb = mod.kernel("noop");
+  l0::Kernel ka = mod.kernel("support_noop");
+  l0::Kernel kb = mod.kernel("support_noop");
   ka.arg_ptr(0, out_a.ptr());
   ka.group_size(16);
   kb.arg_ptr(0, out_b.ptr());
@@ -81,7 +81,7 @@ int main() {
 
   const double da = ea.duration_us();
   const double db = eb.duration_us();
-  std::printf("noop a: %.3f us, b: %.3f us\n", da, db);
+  std::printf("support_noop a: %.3f us, b: %.3f us\n", da, db);
   CHECK(da > 0.0 && da < 1e6);
   CHECK(db > 0.0 && db < 1e6);
 

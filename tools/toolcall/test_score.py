@@ -1,11 +1,9 @@
 """score.py's readers: Qwen XML,
-Kolibri-1's hermes JSON calls behind the reasoning the model opens (`--format hermes`) and
-Inkling 2 Mini's <|content_invoke_tool_json|> blocks (`--format inkling`), Muse Glimmer 1.5's messages (`--format muse`).
+Inkling 2 Mini's <|content_invoke_tool_json|> blocks (`--format inkling`), Muse Glimmer 1.5's messages (`--format muse`),
+Mistral 5 Nano's [TOOL_CALLS] (`--format mistral`).
 
     python3 tools/toolcall/test_score.py     (pytest also collects it, where installed)
 
-The hermes cases read back every
-assistant turn with calls of tests/tokenizer/kolibri_template_*.txt.
 """
 import json
 import os
@@ -42,59 +40,6 @@ def test_two_calls_first_wins():
 def test_truncated_is_incomplete():
     t = "<tool_call>\n<function=edit>\n<parameter=oldString>\nhalf a str"
     assert parse_first_call(t)[0] == "incomplete"
-
-
-# ---- Kolibri-1: hermes JSON --------------------------------------------------------
-
-def test_hermes_first_call():
-    t = '<tool_call>\n{"name": "grep", "arguments": {"pattern": "Schlüssel"}}\n</tool_call>'
-    assert parse_first_call(t, "hermes") == ("call", "grep", {"pattern": "Schlüssel"}, 1)
-
-
-def test_hermes_broken_and_none():
-    broken = '<tool_call>\n{"name": "f", "arguments": {"a": 1}\n</tool_call>'   # a missing brace
-    assert parse_first_call(broken, "hermes")[0] == "incomplete"
-    assert parse_first_call('<tool_call>\n{"name": "read", "argu', "hermes")[0] == "incomplete"
-    assert parse_first_call('<tool_call>{"name": "a b"}</tool_call>', "hermes")[0] == "incomplete"
-    assert parse_first_call("Die Antwort ist 4.", "hermes")[0] == "no call"
-
-
-def test_hermes_reasoning_string_arguments_values():
-    t = ('<think>\nIch lese sie.\n</think>\n\nOk.\n<tool_call>\n{"name": "read", "arguments": '
-         '"{\\"filePath\\": \\"/w/a.cc\\", \\"limit\\": 40}"}\n</tool_call>\n<tool_call>\n'
-         '{"name": "grep", "arguments": {}}\n</tool_call>')
-    assert parse_first_call(t, "hermes") == ("call", "read", {"filePath": "/w/a.cc", "limit": 40}, 2)
-    assert parse_first_call("<think>\nnoch nicht fertig <tool_call>", "hermes")[0] == "reasoning"
-    inside = '<think>\n<tool_call>{"name": "x"}</tool_call>\n</think>\n\nkeine'
-    assert parse_first_call(inside, "hermes")[0] == "no call"   # a call inside reasoning is not one
-
-
-def test_qwen_default_unchanged_on_hermes_text():
-    t = '<tool_call>\n{"name": "grep", "arguments": {"pattern": "x"}}\n</tool_call>'
-    assert parse_first_call(t)[0] == "incomplete"   # the default reads Qwen XML, as before
-
-
-def test_hermes_hf_renders_round_trip():
-    """Every Kolibri assistant turn with calls in the HF renders reads back as its first call."""
-    with open(os.path.join(TOK, "kolibri_template_cases.json"), encoding="utf-8") as f:
-        cases = json.load(f)["cases"]
-    n_turns = 0
-    for case in cases:
-        msgs = [m for m in case["messages"] if m["role"] == "assistant"]
-        if not any(m.get("tool_calls") for m in msgs):
-            continue
-        with open(os.path.join(TOK, f"kolibri_template_{case['name']}.txt"), encoding="utf-8") as f:
-            render = f.read()
-        turns = re.findall(r"<\|im_start\|>assistant\n(.*?)<\|im_end\|>", render, re.S)
-        assert len(turns) == len(msgs), case["name"]
-        for m, text in zip(msgs, turns):
-            if not m.get("tool_calls"):
-                continue
-            first = m["tool_calls"][0]["function"]
-            assert parse_first_call(text, "hermes") == ("call", first["name"], first["arguments"],
-                                                        len(m["tool_calls"])), case["name"]
-            n_turns += 1
-    assert n_turns == 4, n_turns
 
 
 # ---- Inkling 2 Mini: <|content_invoke_tool_json|> blocks ------------------------------------
@@ -297,6 +242,18 @@ def muse_call(name: str, args: dict, to: str | None = None, end: str = "<|eot|>"
                      for k, v in args.items())
     return (f"<|start|>assistant to={to or name}<|message|><atem:function_calls>\n"
             f'<atem:invoke name="{name}">\n{params}</atem:invoke>\n</atem:function_calls>{end}')
+
+
+def test_mistral_calls():
+    one = '[THINK]Look [TOOL_CALLS]x[ARGS]{ [/THINK]So:[TOOL_CALLS]read[ARGS]{"filePath": "/work/a.cc", "limit": 40}'
+    assert parse_first_call(one + "</s>", "mistral") == ("call", "read", {"filePath": "/work/a.cc", "limit": 40}, 1)
+    assert parse_first_call(one + '[TOOL_CALLS]grep[CALL_ID]abc123def[ARGS]{"pattern": "a[0]"}', "mistral")[3] == 2
+    assert parse_first_call(one[:-1], "mistral")[0] == "incomplete"
+    assert parse_first_call("[TOOL_CALLS]read[ARGS][1]</s>", "mistral")[0] == "incomplete"
+    assert parse_first_call("[TOOL_CALLS]read", "mistral")[0] == "incomplete"
+    assert parse_first_call("[TOOL_CALLS]now[ARGS]</s>", "mistral") == ("call", "now", {}, 1)
+    assert parse_first_call("[THINK]still", "mistral")[0] == "reasoning"
+    assert parse_first_call("[THINK]a[/THINK]Done.</s>", "mistral")[0] == "no call"
 
 
 def test_muse_first_call():

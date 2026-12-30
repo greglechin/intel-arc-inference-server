@@ -1,7 +1,7 @@
 // tok::Tokenizer::encode_extending (the serial server's prompts) equals encode on a conversation that grows turn by
 // turn, one whose tail is edited, one cut short and an unrelated text, each through one memo:
 //   tokenizer_extend_test <tests/tokenizer> <tokenizer.json>=<render prefix> ...
-// "default" names tok::default_tokenizer_json() (Qwen3.8's). Each tokenizer's conversation is its model's template
+// "default" names Qwen3.8's (qwen38_snapshot.h). Each tokenizer's conversation is its model's template
 // renders (<tests/tokenizer>/<render prefix>*.txt, sorted) with corpus.txt pieces between them; its added tokens must
 // give split points there (the reuse is exercised). A tokenizer.json that does not exist is said and skipped; none at
 // all: SKIP (77).
@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "check.h"
+#include "qwen38_snapshot.h"
 #include "tokenizer/tokenizer.h"
 
 namespace {
@@ -47,7 +48,7 @@ int main(int argc, char** argv) {
     const size_t eq = arg.rfind('=');
     CHECK(eq != std::string::npos);
     const std::string name = arg.substr(0, eq), prefix = arg.substr(eq + 1);
-    const std::string json = name == "default" ? tok::default_tokenizer_json() : name;
+    const std::string json = name == "default" ? qwen38_tokenizer() : name;
     if (!std::filesystem::exists(json)) {
       std::printf("tokenizer_extend_test: %s does not exist, skipped\n", json.c_str());
       continue;

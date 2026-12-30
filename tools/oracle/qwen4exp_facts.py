@@ -421,7 +421,7 @@ def sec_bytes(info: dict, cfg: dict) -> None:
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("where")
-    ap.add_argument("--qwen38-tokenizer", help="Qwen3.8's tokenizer.json (tok::default_tokenizer_json()'s file)")
+    ap.add_argument("--qwen38-tokenizer", help="Qwen3.8's tokenizer.json")
     ap.add_argument("--cache", help="where hf: headers and small files are cached")
     ap.add_argument("--section", default="config,ple,tensors,quant,tokens,bytes")
     a = ap.parse_args(argv)

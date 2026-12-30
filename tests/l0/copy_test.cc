@@ -16,6 +16,7 @@
 //
 // Also: the queue groups and copy-only engines the runtime exposes are printed, and a host -> device copy on the first
 // copy engine's list (l0::CmdList::immediate_copy) is byte-compared.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -232,6 +233,19 @@ int main() {
   imm.copy(dev.ptr(), src.data(), n);
   imm.copy(dst.data(), dev.ptr(), n);
   CHECK_EQ(std::memcmp(src.data(), dst.data(), n), 0);
+
+  // Weights' memory asked for without the driver's compression, small and large: the driver takes the hint and the bytes
+  // come back.
+  l0::compress_weights(false);
+  for (const size_t bytes : {n, size_t(64) << 20}) {
+    l0::Mem plain(ctx, l0::MemKind::Device, bytes, 64, l0::Holds::Weights);
+    imm.copy(plain.ptr(), src.data(), n);
+    std::fill(dst.begin(), dst.end(), 0);
+    imm.copy(dst.data(), plain.ptr(), n);
+    CHECK_EQ(std::memcmp(src.data(), dst.data(), n), 0);
+  }
+  l0::compress_weights(true);
+  CHECK(l0::weights_compressed());
 
   l0::Mem shared(ctx, l0::MemKind::Shared, 64);
   imm.fill(shared.ptr(), 0xA5A5A5A5u, 64);

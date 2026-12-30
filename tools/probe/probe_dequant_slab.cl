@@ -1,7 +1,7 @@
-// pf_dequant_slab: PROBE-ONLY. One N-slab of an int4 linear, expanded into a
+// linear_unpack_int4_1024: PROBE-ONLY. One N-slab of an int4 linear, expanded into a
 // COMPACT [K][NS] bf16 slab small enough to sit in the 24 MB L2.
 //
-// This is `src/kernels/prefill/dequant.cl` at LAYOUT 0 / TRANSPOSED 0, with
+// This is `src/kernels/linear/unpack_int4_tile.cl` at LAYOUT 0 / TRANSPOSED 0, with
 // exactly two changes and no third:
 //   1. the source column is `n0 + n_local` instead of `n_local`, so a slab can
 //      be taken from anywhere along N; `n0` is a RUNTIME argument, as `M` is in
@@ -13,7 +13,7 @@
 // rounding -- so a bitwise comparison against the production kernel's output is
 // a real check and not a re-implementation being compared with itself.
 //
-// No runtime path binds this kernel and `src/kernels/prefill/dequant.cl` is not
+// No runtime path binds this kernel and `src/kernels/linear/unpack_int4_tile.cl` is not
 // touched by it. At NS == N and n0 == 0 it IS that kernel, which is what makes
 // the probe's equivalence control a control.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -31,7 +31,7 @@ inline ushort rne_bf16(float f) {
 
 __attribute__((intel_reqd_sub_group_size(SG)))
 __attribute__((reqd_work_group_size(SG, 1, 1)))
-__kernel void pf_dequant_slab(__global const uint* restrict w,
+__kernel void linear_unpack_int4_1024(__global const uint* restrict w,
                               __global const half* restrict scales,
                               __global ushort* restrict out,
                               const uint n0) {

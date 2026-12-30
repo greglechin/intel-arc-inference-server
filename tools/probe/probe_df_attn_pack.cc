@@ -6,7 +6,7 @@
 //
 // No checkpoint: random bf16 rings (one layer, 2048 positions, a ring a block), random fp32 q / block K / V. Per shape
 // and list (the drafters' SEQS part + reduce: Qwen3.8 one card Q32KV8 at 16 and 32 rows; a Qwen3.8 tp half Q16KV4 at
-// 16 and 32; Qwen4-35B-A3B Q16KV2 at 16, 32, 32 over eight blocks and 64), mixes of K packed by runtime::dflash::
+// 16 and 32; Qwen4-35B-A3B Q16KV2 at 16, 32, 32 over eight blocks and 64), mixes of K packed by mqb::speculation::dflash::
 // pack_rows and filled by fill_seqs_table as the drafters do; the reference is each block alone at rows 0.. of the
 // shape's M 8 list (the tp half has none: its 32-row list, whose block at row 0 is the form before packing). Exits 1
 // on any difference.
@@ -26,11 +26,11 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/dflash/dflash_rows.h"
+#include "mqb/speculation/dflash/dflash_rows.h"
 
 namespace {
 
-namespace rd = runtime::dflash;
+namespace rd = mqb::speculation::dflash;
 constexpr uint32_t kHD = 128, kRing = 2048, kPB = 64, kTGT = kRing / kPB, kPart = kHD + 2;
 
 uint16_t to_bf(float f) {
@@ -78,12 +78,12 @@ int main() {
   auto pass = [&](const Shape& s, const List& l, const std::vector<rd::SeqsBlock>& blocks,
                   const std::vector<float>& q, const std::vector<float>& kb, const std::vector<float>& vb,
                   const std::vector<const l0::Mem*>& rk, const std::vector<const l0::Mem*>& rv) {
-    const std::string base = "df_attn_M" + std::to_string(l.M) + "_Q" + std::to_string(s.nh) + "KV" +
+    const std::string base = "drafter_attn_M" + std::to_string(l.M) + "_Q" + std::to_string(s.nh) + "KV" +
                              std::to_string(s.nkv) + "_D128_R2048_W2048_P64";
     l0::Module mp(ctx, kernels::path(base + "_dpas_g256_" + l.part_suffix));
     l0::Module mr(ctx, kernels::path(base + "_H1_B4" + s.reduce + "_SEQS"));
     const size_t qn = size_t(l.M) * s.nh * kHD, kn = size_t(l.M) * s.nkv * kHD;
-    // q: the fp32 rows, then df_qkv_prep's split [M / 8][NH][HD / 16][3][8][16] (bf16 hi, mid, lo)
+    // q: the fp32 rows, then drafter_prep_qkv's split [M / 8][NH][HD / 16][3][8][16] (bf16 hi, mid, lo)
     std::vector<uint16_t> split(qn * 3);
     for (uint32_t r = 0; r < l.M; ++r)
       for (uint32_t h = 0; h < s.nh; ++h)
@@ -110,7 +110,7 @@ int main() {
     l0::Mem part(ctx, l0::MemKind::Device, size_t(s.nh) * kTGT * l.M * kPart * 4);
     l0::Mem out(ctx, l0::MemKind::Device, size_t(l.M) * s.nh * kHD * 2);
     const float scale = 1.0f / std::sqrt(float(kHD));
-    l0::Kernel p = mp.kernel("df_attn_part");
+    l0::Kernel p = mp.kernel("drafter_attn_part");
     p.group_size(16 * (s.nh / s.nkv));
     p.arg_ptr(0, tab.ptr());
     p.arg_ptr(1, qd.ptr());
@@ -120,7 +120,7 @@ int main() {
     }
     p.arg(2 + 2 * l.seqs, scale);
     p.arg_ptr(3 + 2 * l.seqs, part.ptr());
-    l0::Kernel r = mr.kernel("df_attn_reduce");
+    l0::Kernel r = mr.kernel("drafter_attn_reduce");
     r.group_size(kHD);
     r.arg_ptr(0, tab.ptr());
     r.arg_ptr(1, part.ptr());

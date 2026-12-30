@@ -1,5 +1,5 @@
 // probe_df2_linears - the DFlash 2 drafter's linears at one shape, several builds timed against each other
-// (the int8 gemm_sm_i8w's work-group / K split / read-ahead, the packed int4 gemm_sm against gemv), on one card.
+// (the int8 linear_rows_int8's work-group / K split / read-ahead, the packed int4 linear_rows against linear_step_int4), on one card.
 //
 //   probe_df2_linears <int8|int4|int2> K N M S <variant>:<work-items>:<grid x>:<grid y> ...
 //
@@ -62,10 +62,10 @@ int main(int argc, char** argv) {
       size_t p = s.find(':');
       b.name = s.substr(0, p);
       std::sscanf(s.c_str() + p + 1, "%u:%u:%u", &b.wg, &b.gx, &b.gy);
-      b.entry = b.name.find("gemm_sm_i8w") != std::string::npos ? "gemm_sm_i8w"
-                : b.name.find("gemm_sm") != std::string::npos   ? "gemm_sm"
-                : b.name.find("gemv_i8w") != std::string::npos  ? "gemv_i8w"
-                                                                : "gemv";
+      b.entry = b.name.find("linear_rows_int8") != std::string::npos ? "linear_rows_int8"
+                : b.name.find("linear_rows") != std::string::npos   ? "linear_rows"
+                : b.name.find("linear_step_int8") != std::string::npos  ? "linear_step_int8"
+                                                                : "linear_step_int4";
       builds.push_back(b);
     }
     l0::Context ctx(0);

@@ -1,12 +1,12 @@
-// d1_audio_server_test - b70-serve's d1 routes with audio over HTTP (cli/d1_serve.h), d1-Omni-2B on one card:
+// d1_audio_server_test - d1's routes with audio over HTTP (model/d1/routes.h) behind the one server, d1-Omni-2B on one card:
 //   1. /v1/decisions with a clip as input_audio WAV, beside a text state and as the whole state; the same clip as d1's
 //      waveform form answers bit for bit the same; a 44.1 kHz stereo WAV, an MP3 and a FLAC clip, and a spoken question
 //      among written ones are answered; usage counts the clip's rows;
-//   2. /v1/d1/slots with a planned sequence's ids and its clip: the logits of the WAV and the waveform form equal, the
-//      encodes' audio_ms answered; a run of the wrong length and a missing clip refused;
+//   2. /v1/d1/slots with a planned sequence's ids and its clip: the logits of the WAV and the waveform form equal, no
+//      encode of a clip whose rows are kept; a run of the wrong length and a missing clip refused;
 //   3. the 400s: a clip path, a picture, an unknown format, bad base64, an empty waveform, a waveform with no rate;
 //   4. 413 one byte past the 256 MiB body;
-//   5. 503 with Retry-After when a request would pass the live decoded audio (here 1 MiB: two 10 s clips);
+//   5. 503 with Retry-After when a request would pass the bytes of files held at once (here 1 MiB: two 10 s clips);
 //   6. --metrics: the clips encoded and their seconds;
 //   7. d1-2B (when its snapshot is present) refusing audio on both routes.
 // SKIP 77 without d1-Omni-2B's snapshot.
@@ -18,31 +18,42 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <optional>
+#include <span>
 #include <string>
-#include <thread>
 #include <tuple>
 #include <vector>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
-#include "audio/decode.h"
-#include "audio/log_mel.h"
+#include "mqb/media_tower/audio/decode.h"
+#include "mqb/media_tower/audio/log_mel.h"
+#include "base64.h"
 #include "check.h"
-#include "cli/d1_serve.h"
-#include "loader/snapshot.h"
-#include "runtime/lfm3/decide.h"
+#include "l0/context.h"
+#include "mqb/loader/snapshot.h"
+#include "model/settings.h"
+#include "model/d1/decide.h"
+#include "model/d1/family.h"
+#include "mqb/media_tower/start.h"
+#include "mqb/scheduler/mqb_scheduler.h"
+#include "mqb/serve/family_copy.h"
+#include "mqb/serve/mqb_served.h"
+#include "server/mock.h"
+#include "server/server.h"
 
 namespace {
 
 using json = nlohmann::ordered_json;
 constexpr uint32_t kHidden = 2048;
+constexpr size_t kBody = size_t(256) << 20;   // the routes' most
 
 std::string file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
@@ -50,36 +61,34 @@ std::string file(const std::string& path) {
   return std::string(std::istreambuf_iterator<char>(f), {});
 }
 
-int free_port() {
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in a{};
-  a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
-  socklen_t n = sizeof a;
-  CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &n) == 0);
-  ::close(fd);
-  return ntohs(a.sin_port);
-}
-
-// One model behind cli::d1::serve on its own thread, stopped when it goes.
+// The model on one card behind the one server, as b70-serve starts it.
 struct Server {
-  Server(const std::string& snapshot, size_t audio_budget) : port(free_port()) {
-    t = std::thread([this, snapshot, audio_budget] {
-      try {
-        cli::d1::serve(snapshot, false, "d1-test", "127.0.0.1", port, true, std::nullopt, nullptr, [] {}, svr, audio_budget);
-      } catch (const std::exception& e) {
-        std::fprintf(stderr, "serve: %s\n", e.what());
-        std::exit(1);
-      }
-    });
-    while (svr.load() == nullptr) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    svr.load()->wait_until_ready();
+  Server(const std::string& snapshot, size_t files_most)
+      : checkpoint(snapshot), files(model::d1::kFamily, checkpoint.facts(), mqb::media_tower::Asked{}),
+        routes(model::d1::kFamily.routes(checkpoint.facts(), files.units())) {
+    const model::FamilyInfo& info = model::d1::kFamily.info();
+    l0::Context* const card = &ctx;
+    copy = std::make_unique<mqb::serve::MqbServed>(
+        std::span(&card, 1), model::d1::kFamily, *info.settings, checkpoint.facts(),
+        model::settled(info, {.max_len = info.trained_context, .requests = info.requests_a_card, .media = !files.units().empty()}, 1));
+    std::array<size_t, 1> free{ctx.memory_bytes()};
+    files.place(free);
+    one = copy.get();
+    places.emplace(std::span(&one, 1));
+    ::server::Options o;
+    o.host = "127.0.0.1";
+    o.port = 0;
+    o.served_model = "d1-test";
+    o.metrics = true;
+    o.routes = routes.get();
+    o.route_width = kHidden;
+    o.media = files.open(std::span(&card, 1));
+    o.route_files_most = files_most;
+    server = std::make_unique<::server::Server>(::server::Deps{tok, tmpl}, o, *places);
+    CHECK(server->start());
+    port = server->bound_port();
   }
-  ~Server() {
-    svr.load()->stop();
-    t.join();
-  }
+  ~Server() { server->stop(); }
   httplib::Result post(const std::string& path, const json& body) const {
     httplib::Client c("127.0.0.1", port);
     c.set_read_timeout(300);
@@ -99,16 +108,24 @@ struct Server {
     const json j = json::parse(r->body);
     return {r->status, j["error"]["message"].get<std::string>()};
   }
-  int port;
-  std::atomic<httplib::Server*> svr{nullptr};
-  std::thread t;
+  l0::Context ctx{0};
+  cli::Checkpoint checkpoint;
+  mqb::media_tower::Start files;
+  std::unique_ptr<model::Routes> routes;
+  std::unique_ptr<mqb::serve::MqbServed> copy;
+  mqb::serve::ServedCopy* one = nullptr;
+  std::optional<mqb::serve::Places> places;
+  MockTok tok;
+  MockTemplate tmpl;
+  std::unique_ptr<::server::Server> server;
+  int port = 0;
 };
 
 json input_audio(const std::string& bytes, const char* format) {
-  return {{"type", "input_audio"}, {"input_audio", {{"data", cli::d1::base64(bytes.data(), bytes.size())},
+  return {{"type", "input_audio"}, {"input_audio", {{"data", base64({bytes.begin(), bytes.end()})},
                                                     {"format", format}}}};
 }
-json waveform(const audio::Clip& c) {
+json waveform(const mqb::media_tower::audio::Clip& c) {
   json channels = json::array();
   for (uint32_t ch = 0; ch < c.channels; ++ch) {
     json s = json::array();
@@ -141,7 +158,7 @@ int status_of_oversized(int port) {
   a.sin_port = htons(uint16_t(port));
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
-  const size_t body = cli::d1::kAudioBodyBytes + 1;
+  const size_t body = kBody + 1;
   const std::string head = "POST /v1/decisions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                            "Content-Length: " + std::to_string(body) + "\r\n\r\n";
   CHECK(::send(fd, head.data(), head.size(), MSG_NOSIGNAL) == ssize_t(head.size()));
@@ -168,7 +185,7 @@ int main(int argc, char** argv) {
   }
   std::string omni;
   try {
-    omni = loader::resolve_snapshot(argv[1]);
+    omni = mqb::loader::resolve_snapshot(argv[1]);
   } catch (const std::exception& e) {
     std::printf("SKIP: %s\n", e.what());
     return 77;
@@ -178,9 +195,9 @@ int main(int argc, char** argv) {
                     stereo = file(tests + "/runtime/d1_tone_0.5s_44100_stereo.wav"),
                     mp3 = file(tests + "/audio/fixtures/tone_44k_stereo.mp3"),
                     flac = file(tests + "/audio/fixtures/tone_16k.flac");
-  const audio::Clip clip = audio::decode({reinterpret_cast<const uint8_t*>(wav.data()), wav.size()}, audio::Format::Wav);
+  const mqb::media_tower::audio::Clip clip = mqb::media_tower::audio::decode({reinterpret_cast<const uint8_t*>(wav.data()), wav.size()}, mqb::media_tower::audio::Format::Wav, 600);
   CHECK(clip.rate == 16000 && clip.channels == 1);
-  const uint32_t rows = uint32_t(audio::tokens(clip.samples.size()));
+  const uint32_t rows = uint32_t(mqb::media_tower::audio::rows(*model::kD1.media.audio, clip.samples.size()));
 
   {
     const Server srv(omni, size_t(1) << 20);
@@ -206,9 +223,9 @@ int main(int argc, char** argv) {
 
     // 2. the slots route: a planned sequence's ids with its clip
     {
-      const runtime::lfm3::Decider decider(omni);
-      const runtime::lfm3::Plan plan = decider.plan(request(state, json::array({input_audio(wav, "wav")}), kQuestions));
-      const runtime::lfm3::Sequence& s = plan.sequences.at(0);
+      const model::d1::Decider decider(omni);
+      const model::d1::Plan plan = decider.plan(request(state, json::array({input_audio(wav, "wav")}), kQuestions));
+      const model::d1::Sequence& s = plan.sequences.at(0);
       json body{{"ids", s.ids}, {"state_len", s.state_len}, {"question", s.question}, {"slot_rows", s.slot_rows},
                 {"head_rows", s.head_rows}, {"head_ids", s.head_ids}, {"state_rows", s.state_rows}};
       body["media"] = json::array({input_audio(wav, "wav")});
@@ -216,7 +233,7 @@ int main(int argc, char** argv) {
       body["media"] = json::array({waveform(clip)});
       const json r_wave = srv.ok("/v1/d1/slots", body);
       CHECK(r_wav["logits"] == r_wave["logits"] && r_wav["slot_hidden"] == r_wave["slot_hidden"]);
-      CHECK(r_wav["audio_ms"].get<double>() > 0);
+      CHECK(r_wav["audio_ms"].get<double>() == 0);   // the clip's rows are kept from the decision route
       body["media"] = json::array({input_audio(stereo, "wav")});   // 0.5 s: another row count
       auto [st, why] = srv.refused("/v1/d1/slots", body);
       CHECK(st == 400 && has(why, "ids long, and media item 0 encodes to"));
@@ -225,8 +242,8 @@ int main(int argc, char** argv) {
       body["media"].push_back(input_audio(wav, "wav"));
       std::tie(st, why) = srv.refused("/v1/d1/slots", body);
       CHECK(st == 400 && has(why, "1 <|audio|> runs and media 2 clips"));
-      std::printf("2. /v1/d1/slots: the WAV and the waveform form give the same logits and hidden rows (audio %.2f "
-                  "ms); a run of another length and an extra clip refused\n", r_wav["audio_ms"].get<double>());
+      std::printf("2. /v1/d1/slots: the WAV and the waveform form give the same logits and hidden rows, "
+                  "from the clip's kept rows; a run of another length and an extra clip refused\n");
     }
 
     // 3. the refusals
@@ -253,7 +270,7 @@ int main(int argc, char** argv) {
 
     // 4. the body limit
     CHECK_EQ(status_of_oversized(srv.port), 413);
-    std::printf("4. 413 past the %zu MiB body\n", cli::d1::kAudioBodyBytes >> 20);
+    std::printf("4. 413 past the %zu MiB body\n", kBody >> 20);
 
     // 5. the live budget: one 10 s clip holds 0.64 MB of the 1 MiB, two do not fit
     (void)srv.ok("/v1/decisions", request(state, json::array({input_audio(wav10, "wav")}), kQuestions));
@@ -263,7 +280,7 @@ int main(int argc, char** argv) {
                                                                    kQuestions));
       CHECK(r && r->status == 503 && r->get_header_value("Retry-After") == "1");
     }
-    std::printf("5. 503 with Retry-After past the live decoded audio (two 10 s clips over a 1 MiB budget)\n");
+    std::printf("5. 503 with Retry-After past the bytes of files held at once (two 10 s clips over 1 MiB)\n");
 
     // 6. the metrics
     {
@@ -278,8 +295,8 @@ int main(int argc, char** argv) {
 
   // 7. d1-2B
   try {
-    const std::string d12b = loader::resolve_snapshot(argv[2]);
-    const Server srv(d12b, cli::d1::kLiveAudioBytes);
+    const std::string d12b = mqb::loader::resolve_snapshot(argv[2]);
+    const Server srv(d12b, size_t(2) << 30);
     auto [st, why] = srv.refused("/v1/decisions", request("a state", json::array({input_audio(wav, "wav")}), kQuestions));
     CHECK(st == 400 && has(why, "this checkpoint has none"));
     json body{{"ids", {1, 2, 3}}, {"state_len", 3}, {"question", {-1, -1, -1}}};

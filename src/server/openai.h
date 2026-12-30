@@ -11,8 +11,8 @@
 #include <nlohmann/json.hpp>
 
 #include "server/deps.h"
-#include "server/structured_output.h"
-#include "server/toolcall.h"
+#include "mqb/chat/structured_output.h"
+#include "mqb/chat/parser.h"
 
 namespace server {
 
@@ -26,14 +26,14 @@ struct Request {
   nlohmann::ordered_json messages;
   nlohmann::ordered_json tools;
   // tool_choice, both APIs': auto leaves the call to the model; none masks the format's call markers on the logits;
-  // required opens a call where the answer starts, a named tool its call up to the arguments (server/chat_format.h
+  // required opens a call where the answer starts, a named tool its call up to the arguments (mqb/chat/format.h
   // ToolOpener). The arguments follow no schema.
   enum class ToolChoice { Auto, None, Required, Named } tool_choice = ToolChoice::Auto;
   std::string tool_choice_name;
   bool enable_thinking = true;
   // chat_template_kwargs as sent (an object; enable_thinking included). Which of
   // them reach the template, and which the output parser reads, is the model's
-  // (server/chat_format.h).
+  // (mqb/chat/format.h).
   nlohmann::json template_kwargs = nlohmann::json::object();
   std::string prompt;
   std::optional<uint32_t> max_tokens;
@@ -49,12 +49,14 @@ struct Request {
   bool names_presence = false, names_frequency = false;
   std::string model;
   // the OpenAI top-level `reasoning_effort` as sent (null when absent). Which models read it, and how, is
-  // the chat format's (Kolibri-1 hands it to its template);
-  // every other model ignores it.
+  // the chat format's (mqb/chat/format.h); the others ignore it.
   nlohmann::json reasoning_effort;
   // The most ids of reasoning before the server ends it (chat; 0: none at all), by llama.cpp's reasoning_budget_tokens
   // / thinking_budget_tokens or vLLM's thinking_token_budget; -1 or absent: the server's --reasoning-budget.
   std::optional<int64_t> reasoning_budget;
+  // A request of one of the model's own routes: the route's label, for its trace (such a request sets nothing of the
+  // chat fields). Empty: a chat, completion or Messages request.
+  std::string route;
   // The request's W3C traceparent header, not a body field: read only when the server exports traces.
   std::string traceparent;
   // The server's system_fingerprint, not a body field: every response body and stream frame carries it (empty: none).
@@ -70,7 +72,7 @@ struct Request {
   // reasoning_content.
   std::map<size_t, std::vector<uint32_t>> reasoning_ids;
   // response_format (the Messages API's output_config.format) and the tools declared strict: the grammar the answer
-  // and those tools' arguments follow (server/structured_output.h). any() false: none.
+  // and those tools' arguments follow (mqb/chat/structured_output.h). any() false: none.
   StructuredOutput structured;
 };
 
@@ -91,7 +93,7 @@ Request parse_request(const std::string& body, bool chat);
 // reach it as {"type": "reasoning", "text": ...}; for the others a reasoning part without a `text` is left out.
 Request parse_request(const std::string& body, bool chat, const Sampling& defaults, bool developer_role = false);
 // generation_config.json's sampling fields as defaults: do_sample true -> sampled (greedy when it is
-// false or absent, or temperature is 0), temperature / top_p / top_k / repetition_penalty where present, and for a field
+// false or absent, or temperature is 0), temperature / top_p / top_k / min_p / repetition_penalty where present, and for a field
 // the file does not name Hugging Face's GenerationConfig default (temperature 1.0, top_k 50, top_p 1.0, penalty 1.0;
 // before it, Sampling{}'s top_k 20 / top_p 0.95, which no served model's file left to the default).
 // Throws std::invalid_argument naming a field of the wrong type or range.

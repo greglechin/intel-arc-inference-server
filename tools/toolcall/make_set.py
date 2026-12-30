@@ -13,17 +13,14 @@ is expected to be), <name>.ids (space-separated) and manifest.json (name, id
 count, SHA-256 of the .ids file). A scenario outside 800 to 3000 ids is refused;
 tool results are shortened until it fits.
 
-The repository is read from this script's tree (/ws in the reference
-container); the prompts call it /work. Run inside the reference container
+The repository is read from SOURCE_COMMIT of the clone this script lies in; the
+prompts call it /work. Run inside the reference container
 (tools/oracle/run_in_container.sh) so the tokenizer is the pinned one.
 
 --from with another model's checkpoint (Flash-Next) renders the SAME
 conversations with that checkpoint's template and tokenizer. `--kwargs JSON` passes
 template variables (chat_template_kwargs) to every render and records them in each
 <name>.json as "chat_template_kwargs" (serve_client.py sends them with the request).
-Models whose server render is of KEY-SORTED messages and tools (b70-serve holds a request in
-nlohmann::json, whose objects are sorted) render from key-sorted objects, so the server's
-render of the same request is these ids.
 
 Muse Glimmer 1.5 (--from): its template writes the day's date into the system turn, so pass
 `--kwargs '{"current_date": "YYYY-MM-DD"}'` - the set then holds the same ids on any day and the
@@ -31,17 +28,15 @@ server renders the same prompt from the recorded kwargs. The template has no thi
 every prompt ends in "<|start|>assistant" and the model names its recipient; `reasoning_effort`
 (low | medium | high | xhigh) in the kwargs sets how much it reasons first.
 
---lang de (Kolibri-1's German A4-style set): the same six templates over the same
-six files with the system prompt and the user turns in German (the DE table below); the tool
-results stay what the tools print. Kolibri-1 (model_type kolibri1) renders from KEY-SORTED
-messages and tools (b70-serve's nlohmann::json), with enable_thinking=False (its
-template's prompt then ends in "<think>\n\n</think>\n\n": the reply is the call). Each
-<name>.json records "lang".
+--lang de: the same six templates over the same six files with the system prompt and the user
+turns in German (the DE table below); the tool results stay what the tools print. Each <name>.json
+records "lang".
 """
 import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -51,7 +46,12 @@ MIN_IDS, MAX_IDS = 800, 3000
 # --from re-renders the SAME conversations: another tokenizer may need more or fewer ids for them; the conversations
 # are unchanged.
 MAX_IDS_FROM: dict = {"inkling2_loop": 3200, "muse_glimmer": 4096}   # Inkling 2 Mini and Muse Glimmer 1.5 templates add a few more ids
-MIN_IDS_FROM: dict = {}
+MIN_IDS_FROM: dict = {"mistral5": 700}   # its tokenizer needs fewer ids for the same conversations
+
+# The sources the recorded sets (tests/golden/toolcall) were made from: the commit whose copies of FILES are the texts of
+# tests/golden/toolcall/tree.json. Everything the conversations show is read from it, so that the set does not change as
+# the tree does; it needs a clone with its history.
+SOURCE_COMMIT = "1f997e847"
 
 FILES = [
     "src/runtime/prefill/linear_l0.cc",
@@ -200,22 +200,40 @@ def comment_target(path: str, text: str):
     sys.exit(f"FATAL: no comment block in {path}")
 
 
+_SOURCES: dict = {}
+
+
+def sources() -> dict:
+    """path -> text of every file SOURCE_COMMIT holds under SCAN_DIRS, and of FILES."""
+    if not _SOURCES:
+        git = ["git", "-C", ROOT]
+        names = subprocess.run(git + ["ls-tree", "-r", "--name-only", SOURCE_COMMIT, "--", *SCAN_DIRS],
+                               capture_output=True, text=True, check=True).stdout.split("\n")
+        names = [n for n in names if n.endswith(SCAN_EXT)]
+        out = subprocess.run(git + ["cat-file", "--batch"], input="".join(f"{SOURCE_COMMIT}:{n}\n" for n in names).encode(),
+                             capture_output=True, check=True).stdout
+        at = 0
+        for n in names:
+            head_end = out.index(b"\n", at)
+            size = int(out[at:head_end].split()[2])
+            _SOURCES[n] = out[head_end + 1:head_end + 1 + size].decode("utf-8", "replace")
+            at = head_end + 2 + size
+    return _SOURCES
+
+
+def read_source(rel: str) -> str:
+    return sources()[rel]
+
+
 def scan_repo() -> list[tuple[str, int, str]]:
     out = []
     for d in SCAN_DIRS:
-        for dp, dns, fns in os.walk(os.path.join(ROOT, d)):
-            dns.sort()
-            rel_dir = os.path.relpath(dp, ROOT)
-            if rel_dir.startswith(SCAN_SKIP):
-                dns[:] = []
-                continue
-            for fn in sorted(fns):
-                if not fn.endswith(SCAN_EXT):
-                    continue
-                rel = os.path.join(rel_dir, fn)
-                with open(os.path.join(ROOT, rel), encoding="utf-8", errors="replace") as f:
-                    for k, ln in enumerate(f.read().split("\n"), 1):
-                        out.append((rel, k, ln))
+        # a directory's files before its subdirectories, both sorted: the order a walk of the tree meets them
+        under = sorted((n for n in sources() if n.startswith(d + "/") and not n.startswith(SCAN_SKIP)),
+                       key=lambda n: [(1, part) for part in n.split("/")[:-1]] + [(0, n.split("/")[-1])])
+        for rel in under:
+            for k, ln in enumerate(sources()[rel].split("\n"), 1):
+                out.append((rel, k, ln))
     return out
 
 
@@ -250,8 +268,7 @@ def scenarios(corpus, lang: str = "en"):
     """Yield (name, expect, builder(limit) -> messages, sizable). `lang` picks TEXT's table."""
     T = TEXT[lang]
     for rel in FILES:
-        with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
-            text = f.read()
+        text = read_source(rel)
         slug = os.path.splitext(os.path.basename(rel))[0]
         path = f"{WORK}/{rel}"
         funcs = functions(rel, text)
@@ -324,6 +341,10 @@ def load_tokenizer(snap: str):
     """AutoTokenizer on the snapshot. A checkpoint whose config.json names remote code
     (`auto_map`) needs trust_remote_code just to read its config;
     the tokenizer itself is tokenizer.json either way. Qwen3.8 loads exactly as before."""
+    if tekken(snap):
+        sys.path.insert(0, ROOT)
+        from tools.oracle.nemochonk_prompts import Encoder
+        return Encoder(snap)
     from transformers import AutoTokenizer
     with open(os.path.join(snap, "config.json"), encoding="utf-8") as f:
         cfg = json.load(f)
@@ -332,9 +353,14 @@ def load_tokenizer(snap: str):
         else AutoTokenizer.from_pretrained(snap)
 
 
-# Models whose server render is of key-sorted objects (their template tests are recorded that way).
-SORTED_MODELS = ("kolibri1",)
+def tekken(snap: str) -> bool:
+    """A release in Mistral's own layout (params.json, tekken.json): mistral-common renders and encodes it."""
+    return os.path.exists(os.path.join(snap, "params.json")) and not os.path.exists(os.path.join(snap, "config.json"))
+
+
 def model_type(snap: str) -> str:
+    if tekken(snap):
+        return "mistral5"
     with open(os.path.join(snap, "config.json"), encoding="utf-8") as f:
         return json.load(f).get("model_type", "")
 
@@ -346,7 +372,6 @@ def retokenise(snap: str, src: str, out: str, kwargs: dict | None = None, tok=No
     Rescanning the repository would change the conversations with the tree. `kwargs`: the
     template variables; `tok` / `mtype` for the tests."""
     mtype = model_type(snap) if mtype is None else mtype
-    sort = mtype in SORTED_MODELS
     if kwargs is None:
         kwargs = {}
     tok = load_tokenizer(snap) if tok is None else tok
@@ -358,8 +383,6 @@ def retokenise(snap: str, src: str, out: str, kwargs: dict | None = None, tok=No
         with open(os.path.join(src, f"{name}.json"), encoding="utf-8") as f:
             sc = json.load(f)
         msgs, tools = sc["messages"], sc["tools"]
-        if sort:   # the server's (nlohmann::json) key order
-            msgs, tools = json.loads(json.dumps([msgs, tools], sort_keys=True))
         r = tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=True,
                                     enable_thinking=sc.get("enable_thinking", False), tokenize=True,
                                     **kwargs)
@@ -389,7 +412,7 @@ def retokenise(snap: str, src: str, out: str, kwargs: dict | None = None, tok=No
 def build_set(snap: str, out: str, lang: str = "en", tok=None, mtype: str | None = None,
               corpus=None) -> list[dict]:
     """The set from this tree: TEXT[lang]'s conversations rendered with the snapshot's template
-    (enable_thinking False; key-sorted for SORTED_MODELS). `tok` / `mtype` / `corpus` for the
+    (enable_thinking False). `tok` / `mtype` / `corpus` for the
     tests. Returns the manifest."""
     tok = load_tokenizer(snap) if tok is None else tok
     mtype = model_type(snap) if mtype is None else mtype
@@ -398,8 +421,6 @@ def build_set(snap: str, out: str, lang: str = "en", tok=None, mtype: str | None
 
     def render(msgs) -> list[int]:
         m, t = msgs, tools
-        if mtype in SORTED_MODELS:
-            m, t = json.loads(json.dumps([msgs, tools], sort_keys=True))
         r = tok.apply_chat_template(m, tools=t, add_generation_prompt=True,
                                     enable_thinking=False, tokenize=True)
         if hasattr(r, "keys"):          # transformers 5 returns a BatchEncoding

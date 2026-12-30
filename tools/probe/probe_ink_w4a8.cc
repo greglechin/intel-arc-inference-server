@@ -1,5 +1,5 @@
 // probe_ink_w4a8 - Inkling's NVFP4 expert GEMMs at the 4k chunk's shape (4,096 rows x top 8 over 128
-// experts, every expert 256 rows: one full work item each), the production bf16 GEMM (pf_moe_q4gemm_*_BF16_INK_NVFP4)
+// experts, every expert 256 rows: one full work item each), the production bf16 GEMM (experts_prompt_int4_*_BF16_NVFP4)
 // against the int8 forms of probe_ink_w4a8.cl (ARM 1 exact, 2 a per-32 fold, 3 the int8 core alone), random codes and
 // block scales, random activations. ARM 1 is checked bitwise against a host twin (the same int8 rows, the same fma
 // chain) on two experts' rows before any time; ARM 2 / 3 are timing ceilings and not checked.
@@ -19,15 +19,16 @@
 #include <string>
 #include <vector>
 
-#include "kernels/inkling2_kernels.h"
+#include "kernels/experts/kernels.h"
+#include "kernels/kernels.h"
+#include "kernels/shapes.h"
 #include "l0/cmdlist.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
 
 namespace {
-namespace ink = kernels::inkling2;
-using D = ink::D;
+using D = kernels::InklingDesc;
 constexpr uint32_t kRows = 4096 * D::top_k, kItemRows = 256, kItems = kRows / kItemRows;
 constexpr uint32_t kTile = 144;
 
@@ -121,7 +122,7 @@ int main(int argc, char** argv) {
       bool int8;
     };
     const std::string kn = "_K" + std::to_string(s.K);
-    const std::vector<Arm> arms = {{"bf16 (today)", ink::prefill_expert(common::ExpertFpFormat::Nvfp4, gu), false},
+    const std::vector<Arm> arms = {{"bf16 (today)", kernels::experts::prompt_fp4_gemm(common::ExpertFpFormat::Nvfp4, gu), false},
                                    {"int8 exact (two masked k32 a 32 k)", "probe_ink_w4a8" + kn + "_A1", true},
                                    {"int8 fold per 32 (refused, ceiling)", "probe_ink_w4a8" + kn + "_A2", true},
                                    {"int8 core alone (ceiling)", "probe_ink_w4a8" + kn + "_A3", true}};
@@ -129,7 +130,7 @@ int main(int argc, char** argv) {
     std::vector<l0::Kernel> kernels;
     for (const auto& arm : arms) {
       modules.push_back(std::make_unique<l0::Module>(ctx, kernels::path(arm.binary)));
-      auto k = modules.back()->kernel("pf_moe_q4gemm");
+      auto k = modules.back()->kernel("experts_prompt_int4");
       k.group_size(256);
       k.arg_ptr(0, items_d.ptr());
       if (arm.int8) {

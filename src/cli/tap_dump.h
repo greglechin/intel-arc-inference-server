@@ -3,8 +3,7 @@
 // layout, tools/oracle/dflash_accept.py): ids, tap.L<id> [rows, hidden] bf16 a drafter tap, greedy (the id after each
 // position; -1 on prompt rows but the last), top_ids / top_logits (the head's top 64, ties to the lower id) and lse
 // (log-sum-exp over the live vocabulary); metadata name, n_prompt, n, tap_from, layers, vocab_used, snapshot, kv. Rows
-// are positions tap_from .. n - 1: the prompt's last kKeep and every generated one. Inkling, Qwen3.8-Flash-Next and
-// Qwen4-35B-A3B write it.
+// are positions tap_from .. n - 1: the prompt's last kKeep and every generated one.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +14,17 @@
 #include <vector>
 
 namespace cli {
+
+// "a,b,c" as its parts.
+inline std::vector<std::string> split_list(const std::string& s) {
+  std::vector<std::string> out;
+  for (size_t at = 0;;) {
+    const size_t comma = s.find(',', at);
+    out.push_back(s.substr(at, comma - at));
+    if (comma == std::string::npos) return out;
+    at = comma + 1;
+  }
+}
 
 struct TapDump {
   static constexpr uint32_t kTop = 64, kKeep = 2048;

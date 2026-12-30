@@ -4,7 +4,7 @@
 
 vLLM's qwen3_dflash.py `_read_mask_embedding` reads an optional `mask_embedding.pt` beside the drafter: a tensor, or
 {'embedding': tensor, 'mask_token_id': int}; it replaces the embedding row of `mask_token_id`. The engine's loader
-(src/loader/dflash_repack.h) does not read torch pickles; it reads the same data from `mask_embedding.safetensors`:
+(src/mqb/speculation/kinds/dflash/tensors.h) does not read torch pickles; it reads the same data from `mask_embedding.safetensors`:
 one tensor `embedding` [hidden] in the stored dtype (bf16 or fp32), metadata `mask_token_id` when the .pt names one.
 
     dflash_mask_embedding.py <drafter dir>            # writes <drafter dir>/mask_embedding.safetensors

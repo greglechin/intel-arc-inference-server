@@ -4,6 +4,7 @@
 // off (--prefix-cache-gb 0: reset() + full prefill); the responses must be equal,
 // and the cached run's `cached_tokens` must be what the plan says.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -18,18 +19,23 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
-#include "runtime/prefill_chunks.h"
-#include "server/chat_format.h"
+#include "model/inkling2/chat.h"
+#include "model/qwen4/chat.h"
+#include "mqb/chat/dialects/qwen_xml.h"
+#include "mqb/chat/format.h"
+#include "mqb/mnemosyne/prefix_cache.h"
+#include "mqb/prefill/prefill_chunks.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
-#include "server/prefix_cache.h"
 #include "server/server.h"
 
 namespace {
 
 using json = nlohmann::json;
 
-struct MallocAlloc : server::HostAlloc {
+constexpr size_t kStore = size_t(8) << 20;   // a place's head image and an entry's take 1 MB each
+
+struct MallocAlloc : mqb::mnemosyne::HostAlloc {
   size_t live = 0;
   void* alloc(size_t n) override {
     live += n;
@@ -43,14 +49,17 @@ struct MallocAlloc : server::HostAlloc {
 
 struct Fixture {
   // `grid` above 1: the engine's restore grid (StateMockEngine::grid) and a block of 8 times it, a multiple of the
-  // grid as the engines' 2048 is of 64, wide enough that the grid point (runtime::kGridMargin ids before the prompt's
+  // grid as the engines' 2048 is of 64, wide enough that the grid point (mqb::prefill::kGridMargin ids before the prompt's
   // end) of these tests' prompts lies above their last block end
   explicit Fixture(size_t cache_bytes, bool split = true, const std::string& disk_dir = "", uint32_t grid = 1,
-                   bool recompute = false, size_t state_extra = 0) {
+                   bool recompute = false, size_t state_extra = 0, uint32_t places = 1)
+      : slots(models(places)) {
     engine.state_extra = state_extra;
     for (int i = 0; i < 24; ++i) engine.words.push_back(tok.id_of("w" + std::to_string(i)));
     engine.grid = grid;
     if (grid > 1) engine.blk = 8 * grid;
+    for (StateMockEngine& e : others) e.words = engine.words;
+    options.chat_format = &mqb::chat::qwen_xml();
     options.host = "127.0.0.1";
     options.port = 0;
     options.served_model = "mock-model";
@@ -62,10 +71,15 @@ struct Fixture {
     options.prefix_disk.dir = disk_dir;
     options.prefix_disk.cap_bytes = size_t(1) << 30;
     options.prefix_disk.model = "mock";
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, &slots);
+    server = std::make_unique<::server::Server>(::server::Deps{tok, tmpl}, options, slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
+  std::vector<MockModel*> models(uint32_t places) {
+    std::vector<MockModel*> all{&engine};
+    for (uint32_t i = 1; i < places; ++i) all.push_back(&others.at(i - 1));
+    return all;
+  }
 
   struct Reply {
     int status = 0;
@@ -100,10 +114,11 @@ struct Fixture {
   MockTok tok;
   MockTemplate tmpl;
   StateMockEngine engine;
-  EngineSlots slots{engine};
+  std::array<StateMockEngine, 3> others;   // the further places of a server of several (`places`)
+  EngineSlots slots;
   MallocAlloc alloc;
-  server::Options options;
-  std::unique_ptr<server::Server> server;
+  ::server::Options options;
+  std::unique_ptr<::server::Server> server;
 };
 
 json msg(const std::string& role, const std::string& content) {
@@ -118,7 +133,7 @@ std::string words(const std::string& stem, int n) {
 
 // Runs the same request on both servers; the responses must agree.
 struct Pair {
-  Fixture on{size_t(1) << 20}, off{0};
+  Fixture on{kStore}, off{0};
   Fixture::Reply both(const json& messages, uint32_t max_tokens,
                       const json& extra = json::object()) {
     const Fixture::Reply a = on.chat(messages, max_tokens, extra);
@@ -148,20 +163,20 @@ void test_conversation() {
   const auto side = t.both(json::array({msg("user", "make a title")}), 5);
   CHECK_EQ(side.cached, 0u);
 
-  // Turn 2 resends turn 1 and its answer: restore from turn 1's request-end snapshot
-  // (prompt + the 9 generated ids), the side request having evicted the card.
+  // Turn 2 resends turn 1 and its answer: restore from turn 1's request-end snapshot (the prompt and the generated ids
+  // but the last, which no step has read), the side request having evicted the card.
   conv.push_back(msg("assistant", r1.content));
   conv.push_back(msg("user", "second question"));
   const auto r2 = t.both(conv, 7);
-  CHECK_EQ(r2.cached, uint32_t(len1 + 9));
-  CHECK(t.on.engine.state_loads == 1 && t.on.engine.kv_loaded == len1 + 9);
+  CHECK_EQ(r2.cached, uint32_t(len1 + 8));
+  CHECK(t.on.engine.state_loads == 1 && t.on.engine.kv_loaded == len1 + 8);
 
   // Turn 3 continues the resident session: nothing copied.
   conv.push_back(msg("assistant", r2.content));
   conv.push_back(msg("user", "third"));
   const size_t loads = t.on.engine.state_loads;
   const auto r3 = t.both(conv, 6);
-  CHECK_EQ(r3.cached, uint32_t(r2.prompt_ids.size() + 7));
+  CHECK_EQ(r3.cached, uint32_t(r2.prompt_ids.size() + 6));
   CHECK_EQ(t.on.engine.state_loads, loads);
 
   // Turn 2 again after turn 3 (a client retry): restores below the resident pos.
@@ -171,7 +186,7 @@ void test_conversation() {
   CHECK(r2b.cached <= r2.prompt_ids.size());
   CHECK(r2b.cached > len1);
   CHECK_EQ(t.off.engine.resets, size_t(5));   // cache off: reset() per request
-  CHECK(t.on.alloc.live <= (size_t(1) << 20));
+  CHECK(t.on.alloc.live <= kStore);
   std::printf("conversation: cold %u, side %u, turn 2 restore %u, turn 3 continue %u,"
               " retry %u; cache on == cache off OK\n",
               r1.cached, side.cached, r2.cached, r3.cached, r2b.cached);
@@ -216,7 +231,7 @@ void test_late_partner() {
   next.push_back(msg("user", "y z"));
   Fixture plain{0};
   const auto want = plain.chat(conv, 9), after = plain.chat(next, 5);
-  for (const size_t bytes : {size_t(0), size_t(1) << 20})
+  for (const size_t bytes : {size_t(0), kStore})
     for (const bool split : {false, true}) {
       Fixture whole{bytes, split};
       CHECK(whole.chat(conv, 9).out_ids == want.out_ids);
@@ -228,13 +243,14 @@ void test_late_partner() {
         const auto r = f.chat(conv, 9);
         CHECK_EQ(r.status, 200);
         CHECK(r.out_ids == want.out_ids && r.content == want.content);
-        // computed again, but after the last call: the ids are all out by then
-        CHECK(n < calls ? f.engine.calls > calls : f.engine.calls == calls);
+        // computed again; after the last call only where its id was not out yet (the id before a new page is sent
+        // with the step that takes the page)
+        CHECK(n < calls ? f.engine.calls > calls : f.engine.calls >= calls);
         CHECK(f.chat(conv, 9).out_ids == want.out_ids);
         CHECK(f.chat(next, 5).out_ids == after.out_ids);
       }
     }
-  Fixture f{size_t(1) << 20};
+  Fixture f{kStore};
   for (uint32_t n = 4; n < 20; ++n) f.engine.late_calls.insert(n);
   const auto bad = f.chat(conv, 9);
   CHECK_EQ(bad.status, 500);
@@ -288,7 +304,7 @@ void test_sampling() {
   conv.push_back(msg("assistant", r1.content));
   conv.push_back(msg("user", "next"));
   const auto r2 = t.both(conv, 6);
-  CHECK_EQ(r2.cached, uint32_t(r1.prompt_ids.size() + 8));
+  CHECK_EQ(r2.cached, uint32_t(r1.prompt_ids.size() + 7));
   std::printf("sampling: turn 2 restores the sampled turn 1 at %u and matches the cold run"
               " (Review Focus 4) OK\n", r2.cached);
 }
@@ -332,7 +348,7 @@ void test_history_drops_last_id() {
 
 void test_completions_unsplit() {
   // /v1/completions (and chat with --prefix-no-split) prefill the whole tail: no decode
-  // replay, the prompt-end snapshot at len; the same prompt again restores below it.
+  // replay, the prompt-end snapshot at len with its head image; the same prompt again restores there.
   Pair t;
   const json body = {{"model", "mock-model"}, {"prompt", words("p", 22)}, {"max_tokens", 4},
                      {"return_token_ids", true}};
@@ -348,24 +364,27 @@ void test_completions_unsplit() {
   }
   CHECK(texts[0] == texts[2] && texts[1] == texts[3] && texts[0] == texts[1]);
   CHECK_EQ(t.on.engine.ingested, size_t(0));
-  CHECK_EQ(t.on.engine.state_loads, size_t(1));   // the second restored (at the block end 20)
-  std::printf("completions: no split, the repeat restores below the prompt end OK\n");
+  CHECK_EQ(t.on.engine.state_loads, size_t(1));   // the second restored
+  std::printf("completions: no split, the repeat restores at the prompt end OK\n");
 }
 
 void test_chat_unsplit() {
-  // The default (no split): the same chat prompt again restores at the block end below it
-  // and prefills the rest; no decode replay of a prompt id.
-  Fixture on(size_t(1) << 20, false), off(0, false);
-  const json conv = json::array({msg("system", words("sys", 13)), msg("user", "again")});
-  const auto a = on.chat(conv, 6);
-  (void)off.chat(conv, 6);
-  const auto b = on.chat(conv, 6);
-  const auto c = off.chat(conv, 6);
-  CHECK(a.content == b.content && b.content == c.content);
-  const uint32_t len = uint32_t(b.prompt_ids.size());
-  CHECK_EQ(b.cached, (len - 1) / 4 * 4);
-  CHECK_EQ(on.engine.ingested, size_t(0));
-  std::printf("chat without the split: the repeat restores at %u of %u OK\n", b.cached, len);
+  // The default (no split): the same chat prompt again restores at its end and draws its first id from the stored head;
+  // without head images at the block end below, and prefills the rest. No decode replay of a prompt id.
+  for (const bool heads : {true, false}) {
+    Fixture on(kStore, false), off(0, false);
+    on.slots.copy().heads = heads;
+    const json conv = json::array({msg("system", words("sys", 13)), msg("user", "again")});
+    const auto a = on.chat(conv, 6);
+    (void)off.chat(conv, 6);
+    const auto b = on.chat(conv, 6);
+    const auto c = off.chat(conv, 6);
+    CHECK(a.content == b.content && b.content == c.content);
+    const uint32_t len = uint32_t(b.prompt_ids.size());
+    CHECK_EQ(b.cached, heads ? len : (len - 1) / 4 * 4);
+    CHECK_EQ(on.engine.ingested, size_t(0));
+    std::printf("chat without the split: the repeat restores at %u of %u OK\n", b.cached, len);
+  }
 }
 
 // An engine with a restore grid (8 here; the gated delta rule's 64): a prompt that holds an earlier prompt whole
@@ -376,7 +395,7 @@ void test_chat_unsplit() {
 // promise (not compared).
 void test_grid() {
   constexpr uint32_t kGrid = 8;
-  Fixture on(size_t(1) << 20, false, "", kGrid), off(0, false, "", kGrid);
+  Fixture on(kStore, false, "", kGrid), off(0, false, "", kGrid);
   const auto both = [&](const json& conv) {
     const auto a = on.chat(conv, 6), b = off.chat(conv, 6);
     CHECK(a.status == 200 && b.status == 200);
@@ -396,14 +415,14 @@ void test_grid() {
   second.push_back(msg("assistant", "zzz yyy"));
   second.push_back(msg("user", "second question"));
   const auto r2 = both(second);
-  CHECK_EQ(r2.cached, runtime::restore_grid_point(len, kGrid));
+  CHECK_EQ(r2.cached, mqb::prefill::restore_grid_point(len, kGrid));
   // the first answer resent: the request end (decode's state) restores off the grid
   json third = first;
   third.push_back(msg("assistant", r1.content));
   third.push_back(msg("user", "third"));
   const auto r3 = on.chat(third, 6);
   CHECK_EQ(r3.status, 200);
-  CHECK_EQ(r3.cached, len + 6);
+  CHECK_EQ(r3.cached, len + 5);
   std::printf("grid %u: a prompt of %u ids held whole restores at %u, as the cold server answers; an answer resent "
               "restores its request end at %u OK\n", kGrid, len, r2.cached, r3.cached);
 }
@@ -415,7 +434,7 @@ void test_grid() {
 void test_grid_recompute() {
   constexpr uint32_t kGrid = 8;
   for (const bool split : {false, true}) {
-    Fixture on(size_t(1) << 20, split, "", kGrid, true), off(0, split, "", kGrid);
+    Fixture on(kStore, split, "", kGrid, true), off(0, split, "", kGrid);
     json first;
     Fixture::Reply r1;
     for (int n = 30;; ++n) {   // a prompt whose end is off the grid
@@ -432,7 +451,7 @@ void test_grid_recompute() {
     CHECK(a.status == 200 && b.status == 200);
     CHECK(split || a.out_ids == b.out_ids);
     const uint32_t pass_end = split ? len - 1 : len;
-    CHECK_EQ(a.cached, runtime::restore_grid_point(pass_end, kGrid));
+    CHECK_EQ(a.cached, mqb::prefill::restore_grid_point(pass_end, kGrid));
     // and its own follow-up again: the second prompt's grid point (split last: its prompt end len - 1, a restore point
     // wherever it sits)
     json third = second;
@@ -441,7 +460,7 @@ void test_grid_recompute() {
     const auto c = on.chat(third, 6), d = off.chat(third, 6);
     CHECK(c.status == 200 && d.status == 200);
     CHECK(split || c.out_ids == d.out_ids);
-    CHECK_EQ(c.cached, split ? a.prompt_ids.size() - 1 : runtime::restore_grid_point(a.prompt_ids.size(), kGrid));
+    CHECK_EQ(c.cached, split ? a.prompt_ids.size() - 1 : mqb::prefill::restore_grid_point(a.prompt_ids.size(), kGrid));
     std::printf("grid %u, recompute answers%s: an answer resent restores at %u of %u (the first prompt's %u), the next "
                 "at %u%s OK\n", kGrid, split ? " (split last)" : "", a.cached,
                 uint32_t(a.prompt_ids.size()), len, c.cached, split ? "" : ", both as the cold server answers");
@@ -497,7 +516,7 @@ void test_sixteen_chats() {
     const auto a = on.chat(next, kAnswer), b = off.chat(next, kAnswer);
     CHECK(a.status == 200 && b.status == 200);
     CHECK(a.out_ids == b.out_ids);
-    CHECK_EQ(a.cached, uint32_t(want[i].prompt_ids.size()) + kAnswer);
+    CHECK_EQ(a.cached, uint32_t(want[i].prompt_ids.size()) + kAnswer - 1);   // no step has read the last id
     CHECK(on.alloc.live <= room);
   }
   std::printf("sixteen chats: every next turn starts where its chat ended, in %zu B for %zu B of entries OK\n", room,
@@ -509,7 +528,7 @@ void test_sixteen_chats() {
 // a prompt that continues the first one restores there and answers as the cold server does, which it could not if the
 // stored state had already read the close.
 void test_budget_zero_unsplit() {
-  Fixture on(size_t(1) << 20, /*split=*/false), off(0, false);
+  Fixture on(kStore, /*split=*/false), off(0, false);
   on.tmpl.think_tag = off.tmpl.think_tag = true;
   const json think = {{"chat_template_kwargs", {{"enable_thinking", true}}}, {"reasoning_budget_tokens", 0}};
   const auto a1 = on.chat(json::array({msg("user", "hi")}), 9, think);
@@ -541,7 +560,7 @@ void test_disk_restart(bool long_prompt) {
   json conv = json::array({msg("system", system), msg("user", "first question here")});
   Fixture::Reply r1;
   {
-    Fixture first(size_t(1) << 20, true, dir);
+    Fixture first(kStore, true, dir);
     r1 = first.chat(conv, 9);
     CHECK_EQ(r1.cached, 0u);
   }
@@ -551,33 +570,33 @@ void test_disk_restart(bool long_prompt) {
   const auto expected = off.chat(conv, 7);
   Fixture::Reply r2;
   {
-    Fixture second(size_t(1) << 20, true, dir);
+    Fixture second(kStore, true, dir);
     r2 = second.chat(conv, 7);
     CHECK_EQ(second.engine.state_loads, size_t(1));
   }   // its writer finishes before the directory goes
   CHECK(r2.content == expected.content && r2.out_ids == expected.out_ids);
-  CHECK_EQ(r2.cached, uint32_t(r1.prompt_ids.size() + 9));
+  CHECK_EQ(r2.cached, uint32_t(r1.prompt_ids.size() + 8));
   std::filesystem::remove_all(dir);
   std::printf("disk restart%s: a new server over the directory restores turn 2 at %u ids from disk, the reply a "
               "cache-off server's\n", long_prompt ? " (a prompt of more entries than the queue takes)" : "", r2.cached);
 }
 
-// The end of the system prompt and tools in a prompt's ids (server::SystemEnd), each format's markers one id each.
+// The end of the system prompt and tools in a prompt's ids (mqb::chat::SystemEnd), each format's markers one id each.
 void test_system_end() {
-  using server::ChatFormat, server::SystemEnd;
+  using mqb::chat::SystemEnd;
   MockTok tok;
-  const auto end = [&](const ChatFormat& f, const std::string& prompt) -> uint32_t {
+  const auto end = [&](const mqb::chat::Format& f, const std::string& prompt) -> uint32_t {
     if (!SystemEnd::opens(f, prompt)) return 0;
     const std::vector<uint32_t> ids = tok.encode(prompt);
     return SystemEnd(f, tok)(ids);
   };
-  const ChatFormat qwen, qwen4 = ChatFormat::qwen4(), inkling = ChatFormat::inkling();
+  const mqb::chat::Format &qwen = mqb::chat::qwen_xml(), &qwen4 = model::qwen4::chat_format(),
+                          &inkling = model::inkling2::chat_format();
   const std::string sys = "<|im_start|> system \n a b c <|im_end|> \n ";
   const std::string user = "<|im_start|> user \n hi <|im_end|> \n ";
   CHECK_EQ(end(qwen, sys + user), 8u);
   CHECK_EQ(end(qwen4, sys + sys + user), 16u);   // Qwen4's effort turn, then the request's system turn
   CHECK_EQ(end(qwen, user + sys + user), 0u);    // the prompt opens with a user turn
-  CHECK_EQ(end(ChatFormat::kolibri(), sys + user), 0u);
   CHECK_EQ(end(qwen, "user: hi"), 0u);           // another template
   const std::string effort = "<|message_system|> effort <|end_message|> ", ask = "<|message_user|> hi <|end_message|> ";
   const std::string tools = "<|message_system|> tools <|end_message|> <|message_system|> a b <|end_message|> ";
@@ -594,7 +613,7 @@ void test_system_prompt() {
   constexpr uint32_t kGrid = 8;
   // `recompute`: a next turn restores prompt-pass state alone, what the server without a cache computes (the mock's decode
   // writes an answer's ids without their place in a call's grid)
-  Fixture on(size_t(1) << 20, false, "", kGrid, /*recompute=*/true), off(0, false, "", kGrid, /*recompute=*/true);
+  Fixture on(kStore, false, "", kGrid, /*recompute=*/true), off(0, false, "", kGrid, /*recompute=*/true);
   on.tmpl.chatml = off.tmpl.chatml = true;
   const auto both = [&](const json& conv, const json& extra) {
     const auto a = on.chat(conv, 6, extra), b = off.chat(conv, 6, extra);
@@ -618,7 +637,7 @@ void test_system_prompt() {
   const auto point = [&](const Fixture::Reply& r) {   // the end of the system prompt and tools, on the grid
     return uint32_t(std::find(r.prompt_ids.begin() + 1, r.prompt_ids.end(), open) - r.prompt_ids.begin()) / kGrid * kGrid;
   };
-  const auto stops = [&](uint32_t p) { return std::ranges::count(on.slots.call_ends, p); };   // the prompt calls that end there
+  const auto stops = [&](uint32_t p) { return std::ranges::count(on.slots.copy().stops, p); };   // the prompt calls that end there
   const uint32_t at = point(a);
   CHECK(at % on.engine.blk != 0);   // no block end: the point is its own
   CHECK_EQ(stops(at), 0);   // the first chat with them pays nothing
@@ -667,9 +686,193 @@ void test_system_prompt() {
               "other tools and a short system prompt start cold OK\n", at, uint32_t(b.prompt_ids.size()));
 }
 
+// The end of the system prompt a grid step before the prompt's own point: the first alone parts the pass, and the chat's
+// next turn is a hit there, answered as the server without a cache.
+void test_close_points() {
+  constexpr uint32_t kGrid = 8;
+  for (int k = 0;; ++k) {   // lengths of the system prompt and the question, until the two points lie so
+    const int n = 100 + k % 64, asks = 1 + k / 64;
+    CHECK(asks < 16);
+    Fixture on(kStore, false, "", kGrid, /*recompute=*/true), off(0, false, "", kGrid, /*recompute=*/true);
+    on.tmpl.chatml = off.tmpl.chatml = true;
+    const auto both = [&](const json& conv) {
+      const auto a = on.chat(conv, 6), b = off.chat(conv, 6);
+      CHECK(a.status == 200 && b.status == 200);
+      CHECK(a.out_ids == b.out_ids);
+      return a;
+    };
+    const auto chat = [&](const std::string& user) {
+      return json::array({msg("system", words("sys", n)), msg("user", words(user, asks))});
+    };
+    const auto first = both(chat("alpha"));
+    const uint32_t open = on.tok.id_of("<|im_start|>"), end = uint32_t(first.prompt_ids.size());
+    const uint32_t at = uint32_t(std::find(first.prompt_ids.begin() + 1, first.prompt_ids.end(), open) -
+                                 first.prompt_ids.begin()) / kGrid * kGrid;
+    const uint32_t own = uint32_t(mqb::prefill::restore_grid_point(end, kGrid));
+    // far enough behind a block end that the second chat, which starts there, takes the point (prefill::system_point)
+    if (end % kGrid == 0) continue;   // such a prompt's end is a point of its own
+    if (own != at + kGrid || at % on.engine.blk < on.engine.blk / 4 || own % on.engine.blk == 0) continue;
+    // the first chat's own point lies in its own text, so the second is no hit there
+    if (std::ranges::find(first.prompt_ids, on.tok.id_of("alpha0")) - first.prompt_ids.begin() >= own) continue;
+    const auto stops = [&](uint32_t p) { return std::ranges::count(on.slots.copy().stops, p); };
+    CHECK_EQ(stops(at), 0);
+    CHECK_EQ(stops(own), 1);   // the first chat's own point stands alone
+    const auto second = both(chat("omega"));
+    CHECK_EQ(stops(at), 1);
+    CHECK_EQ(stops(own), 1);
+    json turn = chat("omega");
+    turn.push_back(msg("assistant", second.content));
+    turn.push_back(msg("user", words("more", 12)));
+    both(json::array({msg("user", words("another", 30))}));   // takes the place: the turn finds its chat in the store alone
+    CHECK_EQ(both(turn).cached, at);
+    std::printf("points a grid step apart: a prompt of %u ids is parted at %u alone, and its next turn is a hit there OK\n",
+                end, at);
+    return;
+  }
+}
+
+// A prompt that waits for its turn: the copy is told of it once, from where its chat is in the store on, and what it
+// started is let go when the client hangs up, and for one that is read, once its rows are in.
+void test_waiting_prompt() {
+  Fixture t(kStore, false);
+  const auto count = [&] { return t.slots.copy().expected().size(); };
+  const auto until = [&](const auto& so) {
+    for (int i = 0; i < 5000 && !so(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(so());
+  };
+  const json conv = json::array({msg("system", words("sys", 40)), msg("user", "first")});
+  CHECK_EQ(t.chat(conv, 4).status, 200);
+  json next = conv;
+  next.push_back(msg("assistant", "zzz"));
+  next.push_back(msg("user", "second"));
+  t.engine.step_us = 3000;
+  const size_t before = count();
+  std::thread ahead([&] { CHECK_EQ(t.chat(json::array({msg("user", "goes first")}), 200).status, 200); });
+  until([&] { return count() == before + 1; });   // it is granted
+  std::thread behind([&] { CHECK_EQ(t.chat(next, 4).status, 200); });
+  until([&] { return count() == before + 2; });
+  const MockCopy::Expected waits = t.slots.copy().expected().back();
+  CHECK(waits.from > 0 && waits.from < waits.ids);   // its chat's ids are in the store
+  CHECK(!waits.held.expired());
+  {
+    httplib::Client client("127.0.0.1", t.server->bound_port());
+    client.set_read_timeout(std::chrono::milliseconds(100));
+    const json body = {{"model", "mock-model"}, {"max_tokens", 4}, {"messages", json::array({msg("user", "gives up")})}};
+    CHECK(!client.Post("/v1/chat/completions", body.dump(), "application/json"));
+  }
+  until([&] { return count() == before + 3; });
+  until([&] { return t.slots.copy().expected().back().held.expired(); });
+  CHECK(!waits.held.expired());   // the other one still waits
+  ahead.join();
+  behind.join();
+  for (const MockCopy::Expected& e : t.slots.copy().expected()) CHECK(e.held.expired());
+  std::printf("a waiting prompt of %u ids is told of from %u on, and let go with its request OK\n", waits.ids, waits.from);
+}
+
+// While one request writes, a new one takes the other place as soon as the copies of the chat that lay there have ended,
+// though the writing chat's own copies still run; and it waits as long as copies read that place.
+void test_place_after_copies() {
+  using namespace std::chrono;
+  Fixture t(kStore, false, "", 1, false, 0, /*places=*/2);
+  std::atomic<uint32_t>& copying = t.slots.copy().copying;
+  const auto ask = [&](const std::string& stem) { return json::array({msg("user", words(stem, 12))}); };
+  copying = 1;   // the first place's, from its prompt on
+  t.engine.step_us = t.others[0].step_us = 2000;
+  std::atomic<bool> writes{true};
+  std::thread long_one([&] {
+    CHECK_EQ(t.chat(ask("long"), 900).status, 200);
+    writes = false;
+  });
+  while (t.slots.copy().expected().empty()) std::this_thread::sleep_for(milliseconds(1));   // it has its place
+  CHECK_EQ(t.chat(ask("a"), 4).status, 200);
+  const auto t0 = steady_clock::now();
+  CHECK_EQ(t.chat(ask("b"), 4).status, 200);
+  const double free_ms = duration<double, std::milli>(steady_clock::now() - t0).count();
+  CHECK(writes);
+  CHECK(free_ms < 1000 * mqb::scheduler::kPlaceWaitS / 2);
+  copying = 3;
+  CHECK_EQ(t.chat(ask("c"), 4).status, 200);   // its own copies run on behind it
+  const size_t before = t.slots.copy().expected().size();
+  std::atomic<bool> answered{false};
+  std::thread next([&] {
+    CHECK_EQ(t.chat(ask("d"), 4).status, 200);
+    answered = true;
+  });
+  while (t.slots.copy().expected().size() == before) std::this_thread::sleep_for(milliseconds(1));   // it waits
+  std::this_thread::sleep_for(milliseconds(int(1000 * mqb::scheduler::kPlaceWaitS / 3)));
+  CHECK(!answered && writes);
+  copying = 1;
+  next.join();
+  long_one.join();
+  std::printf("a place is taken once its own copies have ended (%.0f ms for an answer beside another chat's), and not "
+              "while they read it OK\n", free_ms);
+}
+
+// Requests that arrive while places still copy their chats to the store: a new chat takes a free place that does not, one
+// that goes on with its chat waits for its own, and where every place copies each request waits at another: they start
+// together once the copies have ended.
+void test_places_that_copy() {
+  using namespace std::chrono;
+  Fixture t(kStore, false, "", 1, false, 0, /*places=*/4);
+  MockCopy& copy = t.slots.copy();
+  const auto ask = [&](const std::string& stem, int n = 12) { return json::array({msg("user", words(stem, n))}); };
+  t.engine.step_us = 2000;
+  std::atomic<bool> writes{true};
+  std::thread long_one([&] {
+    CHECK_EQ(t.chat(ask("long"), 900).status, 200);
+    writes = false;
+  });
+  while (copy.expected().empty()) std::this_thread::sleep_for(milliseconds(1));   // it has the first place
+  copy.copying = 2;   // the second place's
+  const auto a = t.chat(ask("a", 8), 4);
+  CHECK_EQ(a.status, 200);
+  const auto timed = [&](const json& conv, uint32_t* cached = nullptr) {
+    const auto t0 = steady_clock::now();
+    const auto r = t.chat(conv, 4);
+    CHECK_EQ(r.status, 200);
+    if (cached) *cached = r.cached;
+    return duration<double, std::milli>(steady_clock::now() - t0).count();
+  };
+  const double wait_ms = 1000 * mqb::scheduler::kPlaceWaitS, soon_ms = wait_ms / 2;
+  for (const char* const stem : {"b", "c", "d"}) CHECK(timed(ask(stem)) < soon_ms);   // the places three and four
+  json next = ask("a", 8);
+  next.push_back(msg("assistant", a.content));
+  next.push_back(msg("user", "more"));
+  uint32_t cached = 0;
+  std::thread own([&] { (void)timed(next, &cached); });
+  std::this_thread::sleep_for(milliseconds(int(wait_ms / 5)));
+  copy.copying = 0;
+  own.join();
+  CHECK(cached > a.prompt_ids.size());   // its answer's rows too: it went on where it lay
+
+  copy.copying = 14;   // every free place's
+  for (const char* const stem : {"e", "f", "g"}) CHECK(timed(ask(stem)) < 2 * wait_ms);
+  std::vector<std::thread> three;
+  std::atomic<int> answered{0};
+  for (const char* const stem : {"h", "i", "k"})
+    three.emplace_back([&, stem] {
+      CHECK_EQ(t.chat(ask(stem), 4).status, 200);
+      ++answered;
+    });
+  std::this_thread::sleep_for(milliseconds(int(wait_ms / 5)));
+  CHECK_EQ(answered.load(), 0);
+  copy.copying = 0;
+  const auto t0 = steady_clock::now();
+  for (std::thread& x : three) x.join();
+  const double after = duration<double, std::milli>(steady_clock::now() - t0).count();
+  CHECK(after < soon_ms && writes);
+  long_one.join();
+  std::printf("places that copy: a new chat takes one that does not, a next turn waits for its own, three that wait start "
+              "together (%.0f ms) OK\n", after);
+}
+
 }  // namespace
 
 int main() {
+  test_places_that_copy();
+  test_place_after_copies();
+  test_close_points();
+  test_waiting_prompt();
   test_system_end();
   test_system_prompt();
   test_conversation();

@@ -1,6 +1,6 @@
 add_library(b70_l0 STATIC
-  error.cc context.cc memory.cc queue.cc cmdlist.cc fence.cc module.cc kernel.cc event.cc
-  sync_event.cc virtual_memory.cc)
+  error.cc context.cc memory.cc queue.cc cmdlist.cc fence.cc module.cc kernel.cc event.cc launches.cc
+  sync_event.cc virtual_memory.cc written_once.cc)
 target_include_directories(b70_l0 PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(b70_l0 PUBLIC PkgConfig::ZE)
-add_dependencies(b70_l0 kernel_scratch_reserve)   # Context::reserve_scratch: every context's first launch
+add_dependencies(b70_l0 kernel_support_scratch_reserve)   # Context::reserve_scratch: every context's first launch

@@ -130,18 +130,17 @@ def test_compare_ref():
         assert sorted(compare_ref.names_in(a)) == ["w", "x", "y", "z"]
 
 
-def test_args_kolibri():
-    """--model kolibri / --device anywhere around the three paths; Kolibri takes the MoE loop."""
-    a = parse_args(["--model", "kolibri", "--device", "cuda", "/snap", "set", "out", "--new-tokens", "256"])
-    assert (a["model"], a["device"], a["snapshot"], a["set_dir"], a["out"], a["new_tokens"]) == \
-        ("kolibri", "cuda", "/snap", "set", "out", 256)
+def test_args():
+    """The options anywhere around the three paths."""
+    a = parse_args(["--model", "inkling", "/snap", "set", "out", "--new-tokens", "256"])
+    assert (a["model"], a["snapshot"], a["set_dir"], a["out"], a["new_tokens"]) == \
+        ("inkling", "/snap", "set", "out", 256)
     b = parse_args(["/snap", "set", "out"])
-    assert (b["model"], b["device"], b["new_tokens"], b["batch"], b["keep"]) == (None, "cpu", 192, "1", "none")
+    assert (b["model"], b["new_tokens"], b["batch"], b["keep"]) == (None, 192, "1", "none")
     c = parse_args(["/snap", "set", "out", "--batch", "auto", "--resident", "auto"])
     assert (c["batch"], c["keep"]) == ("auto", "auto")
     assert parse_args(["--batch", "6", "/s", "a", "b"])["batch"] == "6"
-    assert "kolibri1" in MOE_TYPES
-    for bad in (["--model", "llama", "/s", "a", "b"], ["/s", "a"], ["--device"], ["--batch", "0", "/s", "a", "b"],
+    for bad in (["--model", "llama", "/s", "a", "b"], ["/s", "a"], ["--model"], ["--batch", "0", "/s", "a", "b"],
                 ["--resident", "all", "/s", "a", "b"]):
         try:
             parse_args(bad)
@@ -189,7 +188,7 @@ def test_model_check_qwen4exp():
     with tempfile.TemporaryDirectory() as snap, tempfile.TemporaryDirectory() as st, \
             tempfile.TemporaryDirectory() as out:
         with open(os.path.join(snap, "config.json"), "w") as f:
-            json.dump({"model_type": "kolibri1"}, f)
+            json.dump({"model_type": "inkling2_loop"}, f)
         _fake_set(st, [1, 2, 3])
         saved = sys.argv
         sys.argv = ["oracle_generate.py", "--model", "qwen4exp", snap, st, out]
@@ -198,7 +197,7 @@ def test_model_check_qwen4exp():
         except SystemExit as e:
             assert "not qwen4_exp or qwen4_exp_text" in str(e), e
         else:
-            raise AssertionError("--model qwen4exp ran on a kolibri1 snapshot")
+            raise AssertionError("--model qwen4exp ran on another model's snapshot")
         finally:
             sys.argv = saved
 

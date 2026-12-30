@@ -2,9 +2,9 @@
 """tools/oracle/int8_sim.py against the engine's C++ rules, by fingerprint (FNV-1a 64 over the
 codes and the scales' bytes). The fingerprints are printed by small programs compiled against
 the repo (clang++ -std=c++17 -O1 -ffp-contract=off -Isrc):
-  * std::mt19937(K)'s sign bits (runtime/prefill/int8_signs.h): K, #negative, FNV of the bits;
-  * loader/lm_head_int8.cc quantise_row_int8 over 64 LCG bf16 rows of 2560 (row 5 all zero);
-  * pf_int8_test.cc's host reference of pf_quant_had (pinned bitwise to the card's kernel there)
+  * std::mt19937(K)'s sign bits (mqb/prefill/int8_signs.h): K, #negative, FNV of the bits;
+  * mqb/loader/forms/int8_rows.cc quantise_row_int8 over 64 LCG bf16 rows of 2560 (row 5 all zero);
+  * pf_int8_test.cc's host reference of linear_prompt_int8_quant (pinned bitwise to the card's kernel there)
     and the requant's per-column rule, over 8 LCG rows at K = 2048 and 4096.
 Run in the oracle container: python3 tools/oracle/test_int8_sim.py"""
 import os

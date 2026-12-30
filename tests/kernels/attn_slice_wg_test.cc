@@ -1,6 +1,6 @@
 // A tensor-parallel card's 8-row DPAS verify attention at 8 key blocks, its key slices over two work-groups
-// (attn_verify_dpas.cl SLICE_WG 2, the _SW2 binaries the lists bind, then their attn_verify_slice_merge) against the
-// one-work-group build (attn_verify_dpas_M8_T8_Q12KV2[_KV8][_PG2048]): every partial word (mx, sm, acc[256]) of the
+// (attention/rows.cl SLICE_WG 2, the _SW2 binaries the lists bind, then their attention_rows_slice_merge) against the
+// one-work-group build (attention_rows_M8_T8_Q12KV2[_KV8][_PG2048]): every partial word (mx, sm, acc[256]) of the
 // list and every word of v2's reduce over them, bf16 and int8 KV, unpaged and paged (an identity page table). Depths
 // through the block-stride changes and past 32k keys, all rows and one inactive.
 //   attn_slice_wg_test [--negative] [--bench]
@@ -16,9 +16,10 @@
 #include <level_zero/ze_api.h>
 
 #include "check.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
+#include "mqb/blocks/control.h"
 #include "prefill/pf_harness.h"
-#include "runtime/control.h"
 
 namespace {
 constexpr uint32_t kM = 8, kT = 8, kQ = 12, kKv = 2, kHD = 256, kPart = 258, kRow = kQ * kHD;
@@ -36,7 +37,7 @@ struct Inputs {
         q(d.ctx, l0::MemKind::Device, size_t(kM) * kRow * 4),
         gate(d.ctx, l0::MemKind::Device, q.size()),
         pages(d.ctx, l0::MemKind::Device, size_t(kCapacity / kPage) * 4),
-        control(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control)) {
+        control(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)) {
     std::vector<int8_t> data(k8.size());
     for (size_t i = 0; i < data.size(); ++i) data[i] = int8_t((i * 37 + i / 512) % 255 - 127);
     d.imm.copy(k8.ptr(), data.data(), data.size());
@@ -71,8 +72,8 @@ struct Inputs {
     d.imm.copy(v16.ptr(), h.data(), v16.size());
   }
   void set(uint32_t pos, uint32_t active) {
-    auto* c = control.as<runtime::Control>();
-    *c = runtime::Control{};
+    auto* c = control.as<mqb::blocks::Control>();
+    *c = mqb::blocks::Control{};
     c->pos = pos;
     c->n_active = active;
   }
@@ -83,15 +84,15 @@ struct Step {
   l0::Module module, red_module;
   l0::Kernel dec, reduce;
   l0::Mem partial, out;
-  std::vector<l0::Kernel> merge;   // the split binary's attn_verify_slice_merge (none for the reference)
+  std::vector<l0::Kernel> merge;   // the split binary's attention_rows_slice_merge (none for the reference)
   l0::CmdList list;
   Step(pf_harness::Dev& d, Inputs& in, bool split, bool kv8, bool paged, uint32_t reps = 1, bool with_reduce = true)
       : split(split),
         module(d.ctx, kernels::path(name(split, kv8, paged))),
-        red_module(d.ctx, kernels::path(pg(kv8 ? kernels::attn_v2_kv8_variant(kM, kT, kQ, kKv)
-                                               : kernels::attn_v2_variant(kM, kT, kQ, kKv), paged))),
-        dec(module.kernel(kv8 ? "attn_verify_dpas_kv8" : "attn_verify_dpas")),
-        reduce(red_module.kernel(kv8 ? "attn_reduce_v2_kv8" : "attn_reduce_v2")),
+        red_module(d.ctx, kernels::path(pg(kv8 ? kernels::attention::attn_v2_kv8_variant(kM, kT, kQ, kKv)
+                                               : kernels::attention::attn_v2_variant(kM, kT, kQ, kKv), paged))),
+        dec(module.kernel(kv8 ? "attention_rows_kv8" : "attention_rows")),
+        reduce(red_module.kernel(kv8 ? "attention_step_walk_reduce_kv8" : "attention_step_walk_reduce")),
         partial(d.ctx, l0::MemKind::Device, (3 * kListWords + 16) * 4),
         out(d.ctx, l0::MemKind::Device, (size_t(kM) * kRow + 16) * 2), list(l0::CmdList::regular(d.ctx)) {
     ze_kernel_properties_t p{};
@@ -112,23 +113,23 @@ struct Step {
     reduce.arg_ptr(0, in.control.ptr()); reduce.arg_ptr(1, partial.ptr());
     reduce.arg_ptr(2, in.gate.ptr()); reduce.arg_ptr(3, out.ptr());
     if (split) {
-      merge.push_back(module.kernel("attn_verify_slice_merge"));
+      merge.push_back(module.kernel("attention_rows_slice_merge"));
       merge[0].group_size(kHD);
       merge[0].arg_ptr(0, in.control.ptr());
       merge[0].arg_ptr(1, partial.ptr());
     }
     for (uint32_t r = 0; r < reps; ++r) {
-      list.launch(dec, kKv, kT, split ? kernels::attn_verify_slice_wgs(kM, kT, kQ, kKv) : 1);
+      list.launch(dec, kKv, kT, split ? kernels::attention::attn_verify_slice_wgs(kM, kT, kQ, kKv) : 1);
       if (split) list.launch(merge[0], kQ, kT);
       if (with_reduce) list.launch(reduce, kQ, kM);
     }
     list.close();
   }
   static std::string pg(const std::string& n, bool paged) { return paged ? kernels::kv_paged(n) : n; }
-  // the lists' name (kernels::attn_verify_dpas_variant carries _SW2 at this shape) or the one-work-group reference's
+  // the lists' name (kernels::attention::attn_verify_dpas_variant carries _SW2 at this shape) or the one-work-group reference's
   static std::string name(bool split, bool kv8, bool paged) {
-    const std::string n = split ? kernels::attn_verify_dpas_variant(kM, kT, kv8, kQ, kKv)
-                                : "attn_verify_dpas_M8_T8_Q12KV2" + std::string(kv8 ? "_KV8" : "");
+    const std::string n = split ? kernels::attention::attn_verify_dpas_variant(kM, kT, kv8, kQ, kKv)
+                                : "attention_rows_M8_T8_Q12KV2" + std::string(kv8 ? "_KV8" : "");
     return pg(n, paged);
   }
   void clear(pf_harness::Dev& d) {
@@ -168,11 +169,13 @@ size_t short_lists(pf_harness::Dev& d, Inputs& in) {
         if (paged && T == 32) continue;   // the 8-row binary at 32 blocks is built unpaged
         const auto rows = [&](uint32_t M, uint32_t active, uint32_t pos) {
           const std::string walk = M == kM && T == kT ? Step::name(false, kv8, paged)
-                                                      : Step::pg(kernels::attn_verify_dpas_variant(M, T, kv8, kQ, kKv), paged);
+                                                      : Step::pg(kernels::attention::attn_verify_dpas_variant(M, T,
+                                                          kv8, kQ, kKv), paged);
           l0::Module dm(d.ctx, kernels::path(walk)), rm(d.ctx, kernels::path(Step::pg(
-              kv8 ? kernels::attn_v2_kv8_variant(M, T, kQ, kKv) : kernels::attn_v2_variant(M, T, kQ, kKv), paged)));
-          l0::Kernel dec = dm.kernel(kv8 ? "attn_verify_dpas_kv8" : "attn_verify_dpas"),
-                     red = rm.kernel(kv8 ? "attn_reduce_v2_kv8" : "attn_reduce_v2");
+              kv8 ? kernels::attention::attn_v2_kv8_variant(M, T, kQ, kKv) : kernels::attention::attn_v2_variant(M, T,
+                  kQ, kKv), paged)));
+          l0::Kernel dec = dm.kernel(kv8 ? "attention_rows_kv8" : "attention_rows"),
+                     red = rm.kernel(kv8 ? "attention_step_walk_reduce_kv8" : "attention_step_walk_reduce");
           ze_kernel_properties_t p{};
           p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
           CHECK(zeKernelGetProperties(dec.handle(), &p) == ZE_RESULT_SUCCESS && p.requiredGroupSizeX >= 16);
@@ -231,7 +234,7 @@ int main(int argc, char** argv) {
     else if (arg == "--bench") bench = true;
     else { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
   }
-  CHECK_EQ(kernels::attn_verify_slice_wgs(kM, kT, kQ, kKv), 2u);
+  CHECK_EQ(kernels::attention::attn_verify_slice_wgs(kM, kT, kQ, kKv), 2u);
   pf_harness::Dev d;
   Inputs input(d);
   if (bench) {

@@ -1,7 +1,8 @@
 # The loader
 
 This page describes how the engine finds a checkpoint, what it requires of it, what it checks, and how the weights are
-laid out on the card. It is for integrators who prepare checkpoints and for developers.
+laid out on the card. It is for integrators who prepare checkpoints and for developers. One loader (`src/mqb/loader`) reads
+every model, every drafter and every tower.
 
 A checkpoint that does not meet the requirements is refused at load with a message that names the tensor or config
 field. Everything decoding needs is on the card, in its final layout, when the load returns.
@@ -15,32 +16,64 @@ downloads: a missing snapshot is an error that names the path and the `hf downlo
 `model.safetensors.index.json` is the list of tensors. Each tensor is read from the shard the index names, and its
 offsets are checked against the file.
 
-The model family is read from `config.json`. An unsupported architecture is refused by name.
+The model is told from `config.json`: each plug-in says whether a checkpoint is its own. An unsupported architecture is
+refused by name.
 
-| Models | Loader | Files in `src/loader/` |
+## A model's table
+
+A model states its weights as a table (`src/mqb/loader/line.h`), a line for every buffer on the card:
+
+- the tensors that fill it, by name;
+- the **encodings** it accepts them in, which is what the file holds;
+- the **form** the card then holds, which is what a kernel reads, and the arithmetic between the two;
+- how the cards of a copy share it: all of it on each card, a run of the outputs, or a run of the inputs.
+
+The table is resolved against the checkpoint's file headers before a weight is read. The start asks it for the bytes of every
+card when it plans the memory, and then loads the same table. Every tensor of the checkpoint must belong to a line or to a
+pattern the model skips with a reason; a tensor nobody knows is refused by its name.
+
+A line can also compute its buffer, from no tensor (a RoPE table) or from several. It then names every tensor it reads: the
+loader computes the buffer once those are in memory, and stops the load where the computation asks for another one.
+
+| Models | Table |
+|---|---|
+| Qwen3.8-27B | `src/model/qwen38/tensors.h` |
+| Qwen3.8-Flash-Next, Qwen4-35B-A3B | `src/model/qwen4/tensors.cc` |
+| Inkling 2 Mini | `src/model/inkling2/tensors.cc` |
+| Muse Glimmer 1.5 | `src/model/muse15/tensors.h` |
+| d1-Omni-2B, d1-2B | `src/model/d1/tensors.h` |
+| DFlash 2 and DSpine drafters | `src/mqb/speculation/kinds/dflash/tensors.cc` |
+
+### Encodings
+
+What a tensor is follows from the tensors under its name, not from the labels in `config.json`:
+
+| Encoding | Found | Requirements |
 |---|---|---|
-| Qwen3.8-27B | `load`, and `load_tp` for two cards | `loader.cc` |
-| Qwen3.8-Flash-Next, Qwen4-35B-A3B | `load_qwen4exp` | `qwen4exp_*` |
-| Inkling 2 Mini | `Inkling2Checkpoint` | `inkling2_*` |
-| d1-Omni-2B, d1-2B | `Lfm3Checkpoint`, and `Lfm3W8a8` for the W8A8 export | `lfm3_loader.*` |
-| DFlash 2 and DSpine drafters | `load_drafter` | `dflash_*` |
+| GPTQ int4, int3, int8 | `<name>.qweight` | `.scales` present, F16, a scale for 64 or 128 inputs; `qweight` I32 |
+| fractional int4 | `<name>.weight_packed` | `.weight_scale` and `.weight_offset`, F16, one for 256 inputs |
+| NVFP4 and MXFP8 | an expert's `.weight` with its block scales | the shapes the release has |
+| plain | `<name>.weight` | the type the line names, mostly BF16 |
 
-## Classification
+A line takes the first of its encodings the file has. A layer in any other one is refused by name.
 
-`LinearSrc::classify` decides the format of a linear layer from the tensors under its name, not from the labels in
-`config.json`:
+### Forms on the card
 
-| Found | Format | Requirements |
-|---|---|---|
-| `<name>.qweight` | GPTQ int4 | `.scales` present; `qweight` I32, `scales` F16; `scales` shape `[K/64][N]` or `[K/128][N]` |
-| `<name>.weight_packed` | compressed-tensors int4 | `.weight_scale` and `.weight_shape` present, no `.weight_zero_point` |
-| `<name>.weight` | bf16 | dtype BF16 |
+| Form | Layout, K inputs and N outputs |
+|---|---|
+| columns | GPTQ's words `[K/8][N]`, the scales in a buffer of their own |
+| tiles | 16 outputs by 64 inputs with the scales inline: 544 bytes at int4, 416 at int3, 1,056 at int8 |
+| int8 rows | tiles of 16 by 16 and an fp32 scale a row, made at load of bf16 |
+| int8 groups | the same tiles and an f16 scale for 32 inputs of a row, made at load of bf16 |
+| fractional int4 | codes `[K/8][N]`, scales and offsets `[K/256][N]` |
+| expert tiles | the release's NVFP4 or MXFP8 codes with their block scales |
+| bf16 tiles, rows | linears in bf16; norms, embeddings and small tensors, in bf16 or widened to fp32 |
 
-The model description states which layers may be int4 and which bf16, and a layer in the other format is refused by
-name.
+## Quantisation configs
 
-`quantization_config` must describe int4 (int8 for the Qwen4-35B-A3B W8A16 export), symmetric, group size 64 or 128,
-without activation ordering. Both config vocabularies are read:
+For Qwen3.8-Flash-Next, Qwen4-35B-A3B and the drafters `quantization_config` is read as well. It must describe int4 (int8 for
+the Qwen4-35B-A3B W8A16 export), symmetric, group size 64 or 128, without activation ordering. Both config vocabularies are
+read:
 
 | | GPTQ | AutoRound |
 |---|---|---|
@@ -54,11 +87,11 @@ module packed in another way are refused.
 
 ### Data checks
 
-Before any weight is converted the loader reads every `.qzeros`, `.g_idx` and `.scales` tensor in full:
+Before any weight of a GPTQ checkpoint is converted the loader reads every `.qzeros`, `.g_idx` and `.scales` tensor in full:
 
 - every `qzeros` word is `0x77777777`, the symmetric zero point 8 in GPTQ's encoding;
 - every `g_idx[k]` is `k / group`, so the columns are in their stored order;
-- every scale is a finite f16. Subnormal scales are valid, are counted in the report, and are used at their exact value.
+- every scale is a finite f16. Subnormal scales are valid and are used at their exact value.
 
 `qzeros` and `g_idx` are not uploaded.
 
@@ -67,29 +100,10 @@ Before any weight is converted the loader reads every `.qzeros`, `.g_idx` and `.
 A symmetric int4 checkpoint with groups of 128 is accepted. The loader writes each scale twice, which gives a group-64
 layer with exactly the same weights. It takes the memory of a group-64 checkpoint and runs at the same speed.
 
-## compressed-tensors symmetric checkpoints
-
-llm-compressor's `pack-quantized` format holds the same int4 codes as GPTQ, transposed:
-
-```
-qweight[r][n] = weight_packed[n][r]        the 32-bit words, transposed
-scales[g][n]  = f16(weight_scale[n][g])    bf16 scales convert exactly, or are refused
-```
-
-The conversion is exact, and runs at load. The loader prints one line that names the conversion and recommends a
-group-64 AutoRound export. `RedHatAI/Qwen3.8-27B-INT4` is an example of a checkpoint in this form.
-
-Accepted: `format: pack-quantized`, `num_bits: 4`, `type: int`, `symmetric: true`, `strategy: group`, `group_size` 64 or
-128, `actorder` null, `weight` or `static` (`group` and `dynamic` only when every `weight_g_idx` is the identity). A
-`kv_cache_scheme` is accepted and its scales are not used.
-
-Refused: asymmetric weights, other bit widths, group sizes and strategies, quantised activations, dynamic weights, a
-`sparsity_config`, a `transform_config`, and a `weight_g_idx` that reorders columns.
-
 ## Qwen3.8-Flash-Next and Qwen4-35B-A3B
 
-The descriptor is built from the config and the tensor names before a device is opened, and `--parallel`, `--max-len
-auto` and `--layers` are planned from it. `model_type` is `qwen4_exp` for Qwen3.8-Flash-Next and `qwen4_moe` for
+The descriptor is built from the config and the tensor names before a device is opened, and `--parallel` and `--max-len
+auto` are planned from it. `model_type` is `qwen4_exp` for Qwen3.8-Flash-Next and `qwen4_moe` for
 Qwen4-35B-A3B.
 
 - **Linear layers.** The dense projections, the shared experts and the MTP head's experts are each int4, int8 or bf16 as a
@@ -103,25 +117,26 @@ Qwen4-35B-A3B.
   inside the snapshot, or `<snapshot>-ple-int8/` beside it. A missing file is refused with the command that makes it.
   With `--n-gram-location ssd` its rows are read from the drive as needed; with `ram` it is pinned in host memory, which is
   refused when less than 16 GiB of host memory would stay free (`B70_HOST_MARGIN_GB`,
-  [environment-variables.md](environment-variables.md)).
+  [environment-variables.md](environment-variables.md)). `auto`, the default, takes host memory on more than
+  one card where that holds the table and leaves the prefix cache its room.
 - **The tokenizer** must be the original model's. Qwen3.8-27B's `tokenizer.json` is refused for Qwen3.8-Flash-Next.
 - **Expert placement.** When the routed experts do not all fit the cards' memory, the rest are pinned in host memory
   ([the expert tier](17-running-models.md#memory-the-expert-tier)). After the upload the engine reads sampled words of every
   expert block back from the card and compares them with the checkpoint.
-- **`--weights-cache DIR`** keeps the converted weights on disk, keyed by the loader's format version, the checkpoint's file
-  names, sizes and times, and the layout. A complete entry with the same key is read in place of converting; any other key
-  replaces the entry.
 
 ## Drafters
 
-A bf16 DFlash 2 or DSpine release is converted to int8 at load; our int4 exports load as they are. The drafter shares
+A bf16 DFlash 2 or DSpine release is converted to int8 at load; int4 exports, in GPTQ packing or as fractional int4, load as
+they are. The drafter shares
 the target's embedding and output head. Its shape is checked against the target's, and a drafter of another model is
 refused.
 
 ## d1-Omni-2B's W8A8 export
 
-`d1-w8a8.safetensors` names its format, its version and the checkpoint and revision it was made from. The loader checks
-all of them against the bf16 checkpoint it is loaded beside, and refuses an export of another model.
+`d1-w8a8.safetensors` names its format, its version and the checkpoint and revision it was made from. `check_int8_export`
+(`src/model/d1/int8_export.h`) holds all of them to the bf16 checkpoint it is loaded beside, and refuses an export of
+another model. The linears come from the export, in a table of their own over its folder; the embedding, the norms, the
+convolutions' taps and the rotary tables come from the checkpoint (`src/model/d1/tensors.h`).
 
 ## Layout on the card
 
@@ -140,10 +155,9 @@ Layers that read the same input are stored as one, so they run as one kernel lau
 | `LmHead` | 5120 x 248320 | one |
 
 The interleaving puts output column n of `gate_proj` 16 columns from column n of `up_proj` in one work-group, so their
-product is formed in the kernel that computes them.
-
-Weights are stored in one of two layouts, chosen per shape: layout 0 is GPTQ's own, with the scales in a second buffer;
-layout 1 is tiled, 544 bytes per 16 outputs by 64 inputs, with the scales inline.
+product is formed in the kernel that computes them. `QkvZ` lies in tiles, the other int4 layers in columns, `AB` in bf16
+tiles, or in int4 tiles where the checkpoint has it in int4. On two cards each holds its run of the outputs of `QkvZ`, `AB`,
+`GateUp`, `Qkv` and the head, and its run of the inputs of the others.
 
 ### What the loader bakes in
 
@@ -157,7 +171,7 @@ Constants are computed once, at load:
 | fp32 `[10240][4]` | `conv1d.weight` | the delta-net convolution |
 | int8 with an fp32 scale per row | `lm_head.weight` | the output head. An int4 head is used as it ships |
 
-A layer's small tensors share one or two blocks at fixed offsets (`src/loader/small_layout.h`):
+A layer's small tensors share one or two blocks at fixed offsets (`src/mqb/blocks/delta_block.h`):
 
 ```
 norms  (both kinds, 40960 B)     [0]      input_layernorm       (1+w) fp32 [5120]
@@ -177,51 +191,58 @@ FA     (2048 B)                  [0]      q_norm                (1+w) fp32 [256]
 `rope[p][0][i] = cos(p·θ^(−2i/64))` and `rope[p][1][i] = sin(…)` for `i < 32`, in fp32, for every position below
 `--max-len`. The angles are computed in double precision.
 
+## How a load runs
+
+Every file is read once. Up to four threads read 64 MiB at a time in the files' order, up to 16 threads pack each buffer
+straight into pinned host memory, and a thread for each card sends it. The tensors read and not yet packed take 8 GiB of host
+memory at most, and never more than a quarter of what is free.
+
+`--weights-cache DIR` keeps a model's packed buffers on disk, for every model that writes text; towers, drafters and
+the d1 models are packed at every start. An entry is a folder
+`<checkpoint>-<cards>-<16 hex digits>` with a file for each card. The digits are a hash of all its bytes follow from: the
+format's version, the checkpoint's folder, file names, sizes and times, and every line of the tables. A complete entry with
+the same key is read in place of packing; an entry of the same checkpoint and number of cards with another key is removed. An
+entry is written where 10 GB stay free on the drive after it. Tables computed for the start, such as RoPE's, are not kept.
+
 ## The load report
 
-The loader prints what it read and where every byte went. This is a load with the output head kept in bf16; the int8 head
-is 1.272 GB:
+The loader prints what it did and what each card holds:
 
 ```
-loader: .../snapshots/<revision>/
-  quant     int4 g64 sym desc_act=false, 98 dynamic exclusion rules
-  tensors   2050 language-model + lm_head; skipped 333 visual, 15 mtp;
-            dropped 400 qzeros + 400 g_idx (invariants asserted), 0 unconsumed
-  scales    1658 subnormal f16 (exact on device and in f16_to_f32; not an error)
-  linears   305 fused weights, 64 layers
-  int4          12163481600 B   12.163 GB
-  scales          760217600 B    0.760 GB
-  bf16_linear      47185920 B    0.047 GB
-  lm_head        2542796800 B    2.543 GB
-  small            10569728 B    0.011 GB
-  pad              15728640 B    0.016 GB
-  read/token    15539980288 B   15.540 GB
-  embed          2542796800 B    2.543 GB
-  rope              4194304 B    0.004 GB
-  total         18086971392 B   18.087 GB
+load: <model> from <snapshot>/: <n> tensors, <n> GB, <n> cards, <n> s
+  checks <n> s; read <n> s (<n> GB/s); packed on <n> threads, <n> s waiting for a buffer; sent <n> s; together <n> s
+  card 0    <n> B: bf16 <n> GB, int4 <n> GB, int8 <n> GB, rows <n> GB; host <n> B
+  skipped   <n> tensors: the image tower (model.visual.*)
+  cache     <n> GB written to <DIR>/<checkpoint>-<cards>-<16 hex digits>
 ```
 
-`read/token` is what one decode step reads. The loader compares it with the figure computed from the model description
-and refuses the checkpoint when they differ by more than 2 %. `unconsumed` counts tensors the loader does not know; it
-is 0 for every supported checkpoint.
+`rows` are norms, embeddings and small tensors. With `B70_LOAD_HASH=1` a line for each card gives a checksum of what its
+buffers hold, read back from the card ([environment-variables.md](environment-variables.md)): two loads that lay the weights
+out alike print the same.
 
-`tests/loader/load_checkpoint_test` loads a real checkpoint, reads weights back from the card and compares them with the
-file.
+`loader_table_test` and `loader_forms_test` hold the resolving of a table and every form to references on the host.
+`computed_weights_test` computes every such buffer of every model and tower from zeros, with no checkpoint.
 
-## The vision tower's weights
+## The towers' weights
 
-The Qwen models' `model.visual.*` tensors (333, bf16, 0.893 GB on Qwen4-35B-A3B) are loaded with `--vision on` by
-`runtime::vision::VisionTower` (`src/runtime/vision/vision_tower.cc`), from the same snapshot directory. Only the shards
-that hold visual tensors are opened. Each tensor is checked by name, dtype (`BF16`) and shape; a missing or
-mis-shaped one throws naming it. `vision_desc` first holds config.json's `vision_config` to the shapes the kernels are
+A model that reads images or sound has a tower, and its weights are a table of this loader like the text model's, over the
+same checkpoint. What every tower's table does alike is in `src/mqb/media_tower/weights.h`; the lines of an image tower's
+layers are in `src/mqb/media_tower/image/weights.h`. A tower takes the tensors under its own prefixes and is refused, by
+the tensor's name, where one is missing, stored in another type or shape, or not known to it. Its sizes stand in the
+model's settings file under `"media"`, and `config.json` is held to them.
+
+### The Qwen models' vision tower
+
+The Qwen models' `model.visual.*` tensors (333, bf16, 0.893 GB on Qwen4-35B-A3B) are loaded with `--vision on` by the
+tower their models share (`src/model/qwen_vision/tower.cc`), from the same snapshot directory. `tower_desc` first holds config.json's `vision_config` to the shapes the kernels are
 built for (depth 27, width 1152, 16 heads, MLP 4,304, patch 16, temporal patch 2, merge 2, a 48 x 48 position table,
 `gelu_pytorch_tanh`, axial RoPE theta 10,000, no deepstack layers) and throws naming the field that differs; the
 merger's output width is read from `out_hidden_size`, any width (2,048 on Qwen4-35B-A3B, 2,560 on Qwen3.8-Flash-Next,
-5,120 on Qwen3.8-27B). `has_vision` is true when `vision_config` is present and the index lists `model.visual.*`.
+5,120 on Qwen3.8-27B). `has_tower` is true when `vision_config` is present and the index lists `model.visual.*`.
 
 The 333 tensors are 27 blocks x 12 (norm1 and norm2 weight and bias, `attn.qkv`, `attn.proj`, `mlp.linear_fc1` and
 `linear_fc2` weight and bias) + the patch embedding (weight, bias) + the position table + the merger (norm,
-`linear_fc1`, `linear_fc2`, weight and bias each). The loader changes the layout of the linears only, to what `pf_gemm`
+`linear_fc1`, `linear_fc2`, weight and bias each). The loader changes the layout of the linears only, to what `linear_prompt_bf16`
 reads (`gemm_l0`'s untransposed form: B is `[K][N]`, N a multiple of 256, K a multiple of 32, 64-byte bases and 16-byte
 pitches):
 
@@ -239,28 +260,25 @@ pitches):
 | `pos_embed.weight` | `[2304][1152]` | as it is (the kernel resamples it a patch at a time) |
 | RoPE `inv_freq` | not in the checkpoint | 18 floats, `1 / theta^(2j / 36)` |
 
-Every tensor starts on a 256-byte offset of one device allocation. The bytes, from `runtime::vision::weight_bytes`
-(`tests/runtime/qwen4_vision_plan_test.cc` recomputes them from the shapes): one block is 32,322,304 B (32,292,864 of
-it the four linears), 27 blocks 872,702,208 B; the embedding 3,932,160 + 2,304 + the position table 5,308,416; the
-merger 61,359,616 B; the table of `inv_freq` 256 B: **943,304,960 B** (899.6 MiB), padding and alignment included. The
-host transposes each weight through a staging buffer while it loads, as large as the largest Linear on the device: the
-merger's first, 4,608 x 4,608 (42.5 MB), at output widths 2,048 and 2,560; its last, 4,608 x 5,120 (47.2 MB), at 5,120.
+Each tensor is an allocation of its own. The bytes, from `tower_memory` (`tests/model/qwen_vision/qwen4_vision_plan_test.cc`
+recomputes them from the shapes): one block is 32,322,240 B (32,292,864 of it the four linears), 27 blocks
+872,700,480 B; the embedding 3,932,160 + 2,304 + the position table 5,308,416; the merger 61,359,616 B; `inv_freq` 72 B:
+**943,303,048 B** (899.6 MiB), padding included.
 
-The scratch is a second allocation, `runtime::vision::scratch_bytes(desc, max_patches)`: the residual stream, the norm
+The scratch is one allocation, the other half of `tower_memory(desc, patches)`: the residual stream, the norm
 output (which the attention reuses for its output) and q, k, v head-major, 11,520 bytes a patch (rows padded to 256),
 plus 71.3 MB for the GEMMs' 2,048-row chunks (fp32 sums, the MLP and merger activations, the features' staging, the
 patches' staging). For 5,040 patches (a 1,440 x 900 screenshot) 130,285,568 B; 8,160 (1,920 x 1,080) 165,675,008 B;
 65,536 (the processor's largest image) 826,277,888 B.
 
-## Inkling's vision tower weights
+### Inkling's vision tower
 
 Inkling 2 Mini's `model.visual.*` (422 tensors, bf16, 636,512,256 B inside the release's one
-`model-00001-of-00001.safetensors`, beside the experts) is loaded with `--vision on` by `runtime::vision::InklingTower`
-(`src/runtime/vision/inkling_tower.cc`). Each tensor is checked by name, dtype and shape; a missing or mis-shaped one
-throws naming it. `inkling_vision_desc` first holds config.json's `vision_config` to what the kernels are built for
+`model-00001-of-00001.safetensors`, beside the experts) is loaded with `--vision on` by its tower
+(`src/model/inkling2/tower.cc`). `tower_desc` first holds config.json's `vision_config` to what the kernels are built for
 (`inkling2_vision`, 23 layers, width 1,024, 16 heads, `mlp_ratio` 4.0, native patch 20, merge 2, a 32 x 32 position
 table, projection 4,096 with no bias, LayerNorm 1e-5, `gelu`, axial RoPE theta 10,000; the text width is the model's,
-2,304 on Mini) and throws naming the field that differs. `has_inkling_vision` is true when `vision_config.model_type` is
+2,304 on Mini) and throws naming the field that differs. `has_tower` is true when `vision_config.model_type` is
 `inkling2_vision` and the index lists `model.visual.*`.
 
 The 422 tensors are the embeddings (`backbone.embeddings.class_embedding`, `cls_position_embedding`,
@@ -270,7 +288,7 @@ blocks x 18 (`backbone.layers.N.`: `ln_1` and `ln_2` weight and bias, `ls_1.gamm
 `[4096][4096]`, `proj_out.weight` `[2304][4096]`, no biases). Their transformers names differ (`ln_1` is
 `layernorm_before`, `c_fc` is `fc1`, `ls_1.gamma` is `lambda_1`, `proj_in` is `merger.linear_1`);
 `tools/oracle/inkling2_vision_ref.py` carries the mapping. As for the Qwen tower the loader changes the layout of the
-linears only, to what `pf_gemm` reads:
+linears only, to what `linear_prompt_bf16` reads:
 
 | tensor | checkpoint | on the device |
 |---|---|---|
@@ -283,35 +301,34 @@ linears only, to what `pf_gemm` reads:
 | `proj_in.weight`, `proj_out.weight` | `[4096][4096]`, `[2304][4096]` | `[4096][4096]`, `[4096][2304]` |
 | biases, norms, `ls_*.gamma` | `[n]` | as they are |
 | `position_embedding` | `[1024][1024]` | as it is (the kernel resamples it a patch at a time) |
-| `class_embedding`, `cls_position_embedding` | `[1024]` each | not uploaded: their bf16 sum is the class token's row, which the host writes into the residual stream |
+| `class_embedding`, `cls_position_embedding` | `[1024]` each | one `[1024]`, their sum rounded to bf16: the class token's row |
 | a zero vector | not in the checkpoint | 4,096 bf16: the bias of the patch embed and of both projector Linears, which have none |
 | RoPE `inv_freq` | not in the checkpoint | 16 floats, `1 / theta^(2j / 32)` (equal to the model's own table) |
 
-Every tensor starts on a 256-byte offset of one device allocation. The bytes, from
-`runtime::vision::weight_bytes(InklingDesc)` (`tests/runtime/inkling_vision_plan_test.cc` recomputes them from the
+Each tensor is an allocation of its own. The bytes, from
+`tower_memory(desc, patches)` (`tests/model/inkling2/inkling_vision_plan_test.cc` recomputes them from the
 shapes): one block is 25,196,544 B, 23 blocks 579,520,512 B; the embedding 2,490,368 + the position table 2,097,152 +
-`ln_pre` 4,096 + the zero vector 8,192 + `inv_freq` 256; the projector 52,428,800 B: **636,549,376 B** (607.1 MiB).
+`ln_pre` 4,096 + the class token 2,048 + the zero vector 8,192 + `inv_freq` 64; the projector 52,428,800 B:
+**636,551,232 B** (607.1 MiB).
 
-The scratch is a second allocation, `runtime::vision::scratch_bytes(desc, max_patches)`: the residual stream (and the
+The scratch is one allocation, the other half of `tower_memory(desc, patches)`: the residual stream (and the
 projector's padded read of it), the norm output (which the attention reuses for its output) and q, k, v head-major,
 10,240 bytes a row (rows padded to 256, one more row than patches for the class token), plus 64.7 MB for the GEMMs'
 2,048-row chunks (fp32 sums, the MLP and projector activations, the features' staging, the patches' staging). The
 patches of an image are 4 a token: 1,920 x 1,080 (1,296 tokens, 5,184 patches) 121,374,720 B, so the tower takes
-757,924,096 B (722.8 MiB) on card 0; the largest image `--vision-max-pixels 4194304` takes (2,621 tokens, 10,484
-patches) 173,803,520 B, 810,352,896 B in all (772.8 MiB); 65,536 patches 738,459,648 B.
-`cli::InklingVisionSide::planned_bytes(dir, max_pixels)` is the sum the planner keeps off device 0.
+757,925,952 B (722.8 MiB) on card 0; the largest image `--vision-max-pixels 4194304` takes (2,621 tokens, 10,484
+patches) 173,803,520 B, 810,354,752 B in all (772.8 MiB); 65,536 patches 738,459,648 B.
 
-## d1-Omni-2B's audio encoder weights
+### d1-Omni-2B's audio encoder
 
 d1-Omni-2B's `model.audio_encoder.*` and `model.audio_projector.*` (115,278,144 parameters, bf16, in the checkpoint's
-one `model.safetensors` beside the text model) are loaded by `runtime::lfm3::AudioEncoder`
-(`src/runtime/lfm3/audio_encoder.cc`) through `Lfm3Checkpoint` at the tensor root `model.` (the
-text model's root is `model.language_model.`), each tensor checked by name and shape. It first holds config.json's
-`audio_encoder_config` to what the kernels are built for (128 mel bins, 256 channels, hidden 768, a window of 32; its
+one `model.safetensors` beside the text model) fill the shared sound encoder
+(`src/mqb/media_tower/audio/encoder.h`); the table that names them is in `src/model/d1/audio.cc`. `sound_desc` first holds
+config.json's `audio_encoder_config` to what the kernels are built for (128 mel bins, 256 channels, hidden 768, a window of 32; its
 `text_config`: 17 layers of 768, 8 / 4 heads, a 3-tap short convolution, norm eps 1e-5, RoPE theta 1e6, 10 `conv`
 and 7 `full_attention` layer types) and throws naming the field that differs. `has_audio` is true when config.json
 has `audio_encoder_config` and the checkpoint holds the downsampler's and the projector's tensors; b70-serve loads the
-encoder whenever it is true, with no flag. The layout changes, to what the kernels and `pf_gemm` read:
+encoder whenever it is true, with no flag. The layout changes, to what the kernels and `linear_prompt_bf16` read:
 
 | tensor | checkpoint | on the device |
 |---|---|---|
@@ -325,30 +342,26 @@ encoder whenever it is true, with no flag. The layout changes, to what the kerne
 | `lin_mid` / `lin_end` / `lin_out` / projector biases, the projector's LayerNorm | `[n]` | bf16, as they are |
 | RoPE cos / sin | not in the checkpoint | fp32 `[7680][2][48]` (a clip's most rows, padded), each value rounded to bf16 (theta 1e6 over the whole head of 96) |
 
-The bytes are `AudioEncoder::weights_bytes()`, 233.6 MB (`d1_audio_encoder_test` holds the uploads to it):
+The bytes are `sound_memory(desc, rows).weights`, 233.6 MB (`d1_audio_encoder_test` holds the load to it):
 the 230.6 MB of the checkpoint's bf16 tensors, the fp32 taps and norms, and the RoPE table of 2.95 MB. The
 `model.codebook_embedding.*` and `model.depth_decoder.*` tensors (the audio output) and the vision tower are not read.
 
-## Muse Glimmer 1.5 loader
+## Muse Glimmer 1.5
 
-`src/loader/muse15_layout.h` and `src/loader/muse15_repack.{h,cc}` load `meta-models/Muse-Glimmer-1.5-30B-INT4`
-(`fractional_q4`, group size 256) directly into the device's layout-0 weight representation:
+`meta-models/Muse-Glimmer-1.5-30B-INT4` packs every linear as `fractional_q4` with group size 256
+([03-models.md](03-models.md#muse-glimmer-15)). Its table is `src/model/muse15/tensors.h`:
 
-- **Weight repack (`q ^ 8` pre-flip):** each `[N, K/2]` byte-packed uint4 tensor (`weight_packed`) is transposed into
-  `[K/8][N]` u32 words (8 consecutive K nibbles per u32, low nibble first) with every nibble XOR'd by `0x8` into
-  two's-complement signed 4-bit so W4A8 prefill DPAS runs with zero inner-loop XORs while `gemv.cl` (`FQ4_SIGNED=1`)
-  and `muse_dequant` flip back once per word. Scales and offsets `[N, K/256]` transpose to `[K/256][N]` fp16. Per
-  layer, `q_proj|k_proj|v_proj|gate_proj` fuse into one `6656 x 8704` linear and `mlp.gate_proj|mlp.up_proj` into one
-  `6656 x 39936` linear; `embed_tokens` stays row-major `[202048][6656/2]` for row gathers.
-- **3-stage overlapped upload:** 4 `O_DIRECT` disk readers stream shards one layer ahead into aligned staging; a
-  parallel worker pool runs tiled cache-friendly transpose directly into pinned host staging; an asynchronous copy
-  engine overlaps PCIe DMA with repacking of subsequent layers (~8.5 s total cold load for 14.36 GB of text weights).
-- **Norms and RoPE:** all 4 per-layer zero-centred norms are baked to fp32 `1 + w` and packed into one contiguous
-  per-layer buffer (`4 x 6656 x 4` B); `model.language_model.norm.weight` is widened as plain fp32 `w`. The sliding
-  layers' RoPE table (`cos`, `sin` in fp32 for all 128 dims, `theta = 500000`) is computed in fp64 for `[0, max_len)`.
-- **Accounting and vision skip:** the loader cross-checks uploaded bytes against `Muse15Desc::text_weight_bytes()`
-  (`13.668 GB` read/token, `14.362 GB` total text weights) and counts skipped `model.vision_*` tensors (1,309 tensors
-  in shard 4, loaded separately by `src/runtime/vision/muse_tower.cc` only when `--vision on` is given).
+- **Codes.** Each `[N, K/2]` tensor of packed 4-bit codes (`weight_packed`) is transposed into `[K/8][N]` words, 8 consecutive
+  inputs a word, the first in the lowest bits. Every code is stored with its top bit flipped, as a signed 4-bit number, which
+  is what the matrix engine multiplies; the kernels that need the release's codes flip it back a word at a time. Scales and
+  offsets `[N, K/256]` become `[K/256][N]`, fp16.
+- **Fused layers.** `q_proj`, `k_proj`, `v_proj` and `gate_proj` of the attention are one 6656 x 8704 linear, `mlp.gate_proj`
+  and `mlp.up_proj` one 6656 x 39936 linear. `embed_tokens` keeps the release's rows, from which single rows are gathered.
+- **Norms and RoPE.** A layer's four zero-centred norms are stored as `1 + w`, rounded to bf16 and widened to fp32, in one
+  buffer; the final norm is plain `w` in fp32. The sliding layers' RoPE table (cos and sin in fp32 for all 128 dimensions,
+  theta 500,000) is computed in fp32, as the release's recipe does, for every position below `--max-len`
+- **Sizes.** 13.668 GB are read per token, 14.362 GB of text weights in all. A cold load of them takes ~8.5 s. The 1,309
+  `model.vision_*` tensors are loaded by the tower (`src/model/muse15/tower.cc`) with `--vision on`
 
 ## Tensors that are not loaded
 

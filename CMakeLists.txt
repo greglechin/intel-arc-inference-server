@@ -9,7 +9,7 @@ if(NOT CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   endif()
   set(CMAKE_CXX_COMPILER ${B70_GXX})
 endif()
-project(b70_inference_server VERSION 1.15.0 LANGUAGES CXX)
+project(b70_inference_server VERSION 2.0.0 LANGUAGES CXX)
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
   message(FATAL_ERROR "${CMAKE_CXX_COMPILER} is ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}: this build "
                       "needs GCC 16 (C++26 with -freflection), e.g. ${B70_GXX}")
@@ -35,7 +35,7 @@ add_compile_options(-Wall -Wextra -Werror)
 # x86-64 runs this build. FMA contraction stays off so host math rounds as written (the CPU references are
 # compared bitwise).
 add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=broadwell> $<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>)
-# Static reflection (C++26 P2996 + P3394 annotations) in every C++ target: runtime/gpu_state.h's annotated state
+# Static reflection (C++26 P2996 + P3394 annotations) in every C++ target: mqb/blocks/gpu_state.h's annotated state
 # structs sit in headers most targets include.
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-freflection>)
 # C++26 contracts (pre / post / contract_assert) state the engine's bounds in its interfaces. Enforced in every build
@@ -52,7 +52,7 @@ include(cmake/tokenizer.cmake)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZE REQUIRED IMPORTED_TARGET level-zero)
 include(cmake/ocloc.cmake)
-# The int8 prompt pass's operands rotated and quantised from the producers' fp32 values (src/runtime/prefill/
+# The int8 prompt pass's operands rotated and quantised from the producers' fp32 values (src/mqb/prefill/
 # fp32_operands.h): Qwen3.8's input norm is on in every build; ON adds the rest (its post-attention norm, GDN head,
 # attention gate and down, and the Qwen4 family's and Inkling's planner terms).
 option(B70_FP32_OPERANDS "int8 prompt-pass operands rotated and quantised from fp32" OFF)
@@ -62,6 +62,13 @@ endif()
 # The models' kernel tables (cmake/kernel_table.cmake): generated headers every target may include.
 include(cmake/kernel_table.cmake)
 include_directories(${B70_GENERATED_DIR})
+# The files #embed reads, by the header beside it: the models' settings (src/model/settings.h) and the tests' data.
+include(cmake/embed_hashes.cmake)
+b70_embed_hashes(model_settings src/model/muse15/config.jsonc src/model/qwen38/config.jsonc src/model/qwen4/config.jsonc
+  src/model/flash_next/config.jsonc src/model/inkling2/config.jsonc src/model/mistral5/config.jsonc src/model/d1/config.jsonc)
+b70_embed_hashes(test_data tools/testdata/q4d.config.json tools/testdata/q4m.config.json
+  tests/model/qwen38/config.json tests/model/dflash/qwen38_dflash2_config.json
+  tests/model/qwen38_dspine/config.json tests/model/settings_bad.jsonc tests/server/metrics_text.golden)
 
 # kernels::compiled_kernel_dir() (src/kernels/kernels.h) names the compiled device binaries' directory as compiled
 # in; src/kernels/kernel_dir.cc resolves what the binaries actually read (the compiled-in path, else the one beside
@@ -92,6 +99,7 @@ add_custom_target(golden
   VERBATIM)
 
 enable_testing()
+include(cmake/host_tests.cmake)
 # Every test runs through tools/test_launcher.sh: as it is, or - with B70_TRACE_DIR set (a validation run) - under
 # strace, so the validation run knows what the test read (a test whose inputs are all unchanged keeps its PASS). The launcher property needs CMake 3.29.
 if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.29)
@@ -99,14 +107,10 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.29)
 endif()
 add_subdirectory(third_party)
 add_subdirectory(src/common)
-add_subdirectory(src/cpu)
 add_subdirectory(src/tokenizer)
-add_subdirectory(src/vision)
-add_subdirectory(src/audio)
 add_subdirectory(src/server)
-add_subdirectory(src/loader)
+add_subdirectory(src/mqb)
 add_subdirectory(src/model)
-add_subdirectory(src/runtime)
 add_subdirectory(src/kernels)
 add_subdirectory(src/l0)
 add_subdirectory(tools/probe)
@@ -114,6 +118,7 @@ add_subdirectory(tools/probe)
 # every compiled device binary.
 add_subdirectory(src/cli)
 add_subdirectory(tests)
+b70_host_tests_target(b70-visiond)   # b70-serve starts it beside itself
 
 # Every binary this configuration declares, one name a line: the names tests ask this file, not the kernel directory
 # (an incremental build directory keeps the .bin of a line that was removed).
@@ -129,8 +134,21 @@ add_custom_target(prune_stale_kernels ALL
           -P ${CMAKE_SOURCE_DIR}/cmake/prune_kernels.cmake
   VERBATIM)
 # What the Docker image and the tarball hold: the three programs and every device binary, no tests and no probes.
+# Beside the binaries of a whole build, their names (kernels.list, the kernel_list target): a start holds the directory
+# against it.
 add_custom_target(release_files)
 add_dependencies(release_files b70-serve b70-decode b70-visiond prune_stale_kernels)
 foreach(_name IN LISTS _kernel_names)
   add_dependencies(release_files "kernel_${_name}")
 endforeach()
+if(B70_DEVICE_KERNELS)   # a build without them makes no binary to list
+  add_custom_target(kernel_list ALL
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/kernel_manifest.txt ${B70_KERNEL_DIR}/kernels.list
+    VERBATIM)
+  add_dependencies(kernel_list prune_stale_kernels)
+  foreach(_name IN LISTS _kernel_names)
+    add_dependencies(kernel_list "kernel_${_name}")
+  endforeach()
+  add_dependencies(release_files kernel_list)
+  add_dependencies(host_tests kernel_list)   # what family_kernels_test holds a start against
+endif()

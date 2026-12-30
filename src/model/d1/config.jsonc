@@ -1,0 +1,57 @@
+// d1-Omni-2B and d1-2B: what the engine runs best with (model/settings.h reads this file at compile time). They lie on one
+// card, and they do not write: a request is read in one call.
+{
+  "name": "d1",
+
+  // The numbers of cards a copy of the model is split over: it runs on one card.
+  "splits": { "1": {} },
+
+  // The requests at once a card.
+  "requests_a_card": 8,
+
+  // The sound encoder: a log-mel frame every 10 ms, eight frames a row, then 17 layers of short convolutions and attention.
+  "media": {
+    "audio": { "rate": 16000, "window": 400, "hop": 160, "bands": 128, "floor": -12, "seconds": 600, "stride": 8,
+               "channels": 256, "layers": 17, "width": 768, "heads": 8, "kv_heads": 4, "head": 96, "mlp": 1792, "taps": 3,
+               "reach": 32, "norm": 0.00001, "theta": 1000000 }
+  },
+
+  "experts": null,
+  "ngram": null,
+
+  "memory": {
+    "compression": { "1": { "on": true, "source": { "basis": "estimate" } } }
+  },
+
+  "prompt": {
+    "direct_rows": null, "selection": null, "short_calls": null, "recurrent_call_rows": null, "int8_bf16_rows": null,
+    "row_split": {},
+    "exchange": {
+      "1": { "lanes": 1, "waits": "event", "sums_l0": "bf16", "sums_l0_int8": "bf16",
+             "source": { "basis": "estimate" } }
+    },
+    // A call is one chunk of up to eight runs, each whole: width, rows as long as the longest request.
+    "cut": {
+      "1": { "width": [{ "rows": 65536 }],
+             "rows": [{ "from": 0, "rows": 65536 }], "joined": false, "runs": 8, "block": 2048, "grid": 64,
+             "l0": { "multiple": 64 }, "l0_int8": { "multiple": 64 }, "source": { "basis": "estimate" } }
+    }
+  },
+
+  // How the requests that write are drafted for: nothing here writes, so no value is at work.
+  "choices": {
+    "draft_behind_verify": { "1": { "requests": null, "source": { "basis": "estimate" } } },
+    "plain_share": { "1": { "share": 0.65, "source": { "basis": "estimate" } } },
+    "draft_trees": false
+  },
+
+  // What a call takes, in ms, by its rows.
+  "prices": {
+    "1": {
+      "depths": [0],
+      "calls_l0": [{ "rows": 256, "ms": 20 }, { "rows": 4096, "ms": 130 }, { "rows": 65536, "ms": 2100 }],
+      "calls_l0_int8": [{ "rows": 256, "ms": 15 }, { "rows": 4096, "ms": 80 }, { "rows": 65536, "ms": 1300 }],
+      "source": { "basis": "estimate" }
+    }
+  }
+}

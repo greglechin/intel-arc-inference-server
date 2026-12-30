@@ -84,8 +84,8 @@ def sfx(qh, kvh):
 
 
 def mr_of(name):
-    """The M-RoPE twin's name: `_MR` after the shape suffix (kernels::attn_prep_variant's `mr`)."""
-    return re.sub(r"^(attn_prep_M\d+|pf_attn_prep_(?:q16|kv8)(?:_I8S)?)(_Q\d+KV\d+)?(.*)$", r"\1\2_MR\3", name)
+    """The M-RoPE twin's name: `_MR` after the shape suffix (kernels::attention::attn_prep_variant's `mr`)."""
+    return re.sub(r"^(attention_step_prep_M\d+|attention_prompt_prep_(?:q16|kv8)(?:_I8S)?)(_Q\d+KV\d+)?(.*)$", r"\1\2_MR\3", name)
 
 
 def ninja_options(ninja, name):
@@ -183,7 +183,7 @@ def cs_rows(table, pos3):
 
 
 def model_attn_prep(qkv, small, table, pos3, q_heads, kv_heads, qnorm_off, knorm_off, hd=256):
-    """attn_prep / pf_attn_prep: per row, head -> (rope'd fp32 head [rows][heads][256], bf16 k bits, bf16 v bits)."""
+    """attention_step_prep / attention_prompt_prep: per row, head -> (rope'd fp32 head [rows][heads][256], bf16 k bits, bf16 v bits)."""
     rows = qkv.shape[0]
     k_off = 2 * q_heads * hd
     v_off = k_off + kv_heads * hd
@@ -248,7 +248,7 @@ def compare(rep, what, got, want, allow_ulps=0):
 
 
 def decode_prep_case(c, rep, qh, kvh, m_rows, pos, shift, rng, tag, paged=False):
-    name = f"attn_prep_M{m_rows}{sfx(qh, kvh)}" + ("_PG2048" if paged else "")
+    name = f"attention_step_prep_M{m_rows}{sfx(qh, kvh)}" + ("_PG2048" if paged else "")
     mr = mr_of(name)
     hd = 256
     qkv_n = 2 * qh * hd + 2 * kvh * hd
@@ -275,7 +275,7 @@ def decode_prep_case(c, rep, qh, kvh, m_rows, pos, shift, rng, tag, paged=False)
         bufs = [c.buf(x) for x in (ctrl, qkv, small, table, aq, ag, kk, kv)]
         if paged:   # the identity page table over the first page
             bufs.append(c.buf(np.zeros(1, np.uint32)))
-        k = cl.Kernel(prog, "attn_prep")
+        k = cl.Kernel(prog, "attention_step_prep")
         k.set_args(*bufs)
         cl.enqueue_nd_range_kernel(c.q, k, (256 * (qh + kvh), m_rows), (256, 1))
         c.q.finish()
@@ -297,7 +297,7 @@ def rows_prep_case(c, rep, qh, kvh, m_rows, rng, kv8=False):
     kvb[m], roped at pm + shift[m] (BROW_SHIFT). Identity: every shift 0 is the plain `_ROWS_PG2048` binary's bits.
     Shifted: the numpy model with the row's own position + shift (bf16 KV), or the plain binary's rows at pm + shift
     (int8 KV: q and the K row and scale it wrote)."""
-    name = f"attn_prep_M{m_rows}{sfx(qh, kvh)}{'_KV8' if kv8 else ''}_ROWS_PG2048"
+    name = f"attention_step_prep_M{m_rows}{sfx(qh, kvh)}{'_KV8' if kv8 else ''}_ROWS_PG2048"
     mr = mr_of(name)
     hd, max_len = 256, 1024
     qkv_n = 2 * qh * hd + 2 * kvh * hd
@@ -333,7 +333,7 @@ def rows_prep_case(c, rep, qh, kvh, m_rows, rng, kv8=False):
             outs = [aq, ag, np.zeros((max_len, kvh, hd), np.uint16), np.zeros((max_len, kvh, hd), np.uint16)]
         bufs = [c.buf(x) for x in (ctrl, qkv, small, table)] + [c.buf(x) for x in outs]
         bufs += [c.buf(rows), c.buf(np.zeros(1, np.uint32))]   # the row table, the identity page table
-        k = cl.Kernel(prog, "attn_prep_kv8" if kv8 else "attn_prep")
+        k = cl.Kernel(prog, "attention_step_prep_kv8" if kv8 else "attention_step_prep")
         k.set_args(*bufs)
         cl.enqueue_nd_range_kernel(c.q, k, (256 * (qh + kvh), m_rows), (256, 1))
         c.q.finish()
@@ -366,7 +366,7 @@ def rows_prep_case(c, rep, qh, kvh, m_rows, rng, kv8=False):
     compare(rep, f"rows {mr} shifted kv_v vs numpy", np.stack([got[3][slots[m]] for m in range(m_rows)]), vb)
 
 
-def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="pf_attn_prep_q16", paged=False):
+def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="attention_prompt_prep_q16", paged=False):
     name = f"{name_base}{sfx(qh, kvh)}" + ("_PG2048" if paged else "")
     mr = mr_of(name)
     hd = 256
@@ -392,7 +392,7 @@ def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="pf
             bufs.append(c.buf(np.zeros(1, np.uint32)))
         if rpos is not None:
             bufs.append(c.buf(rpos))
-        k = cl.Kernel(prog, "pf_attn_prep")
+        k = cl.Kernel(prog, "attention_prompt_prep")
         k.set_args(*bufs)
         wg = wg_of(c, k)
         cl.enqueue_nd_range_kernel(c.q, k, (wg * (qh + kvh), rows_n), (wg, 1))
@@ -409,7 +409,7 @@ def prompt_prep_case(c, rep, qh, kvh, rows_n, pos, pos3, rng, tag, name_base="pf
 
 
 def kv8_run(c, variant, qh, kvh, rows_n, pos, qkv, small, table, rpos=None, shift=None, pf=False):
-    """One launch of the int8-KV writer (kv8.cl); every output buffer back, as the arguments its defines give it."""
+    """One launch of the int8-KV writer (attention/cache_int8.cl); every output buffer back, as the arguments its defines give it."""
     prog, defs = c.build(variant)
     hd, max_len = 256, 1024
     ctrl = np.zeros(208, np.uint32)
@@ -427,7 +427,7 @@ def kv8_run(c, variant, qh, kvh, rows_n, pos, qkv, small, table, rpos=None, shif
         bufs.append(c.buf(np.zeros(1, np.uint32)))
     if rpos is not None:
         bufs.append(c.buf(rpos))
-    k = cl.Kernel(prog, "attn_prep_kv8")
+    k = cl.Kernel(prog, "attention_step_prep_kv8")
     k.set_args(*bufs)
     wg = wg_of(c, k)
     cl.enqueue_nd_range_kernel(c.q, k, (wg * (qh + kvh), rows_n), (wg, 1))
@@ -465,7 +465,7 @@ def kv8_case(c, rep, name, qh, kvh, rows_n, pos, rng, pf):
 # --- the indexer ---------------------------------------------------------------------------------------------------
 
 def model_norm_rope(x, w, cos, sin):
-    """q4_qsa norm_rope: x [128] (bf16 values), cos / sin [32] fp32 -> bf16 values [128]."""
+    """sparse_attention_select norm_rope: x [128] (bf16 values), cos / sin [32] fp32 -> bf16 values [128]."""
     rf = bf16_round
     x = rf(x)
     sq = tree_sum(x * x)
@@ -507,7 +507,7 @@ def run_qsa(c, rep, base, mr, m_rows, pos, rpos, shift, rng, tag, pf, i4h_identi
         bufs = [c.buf(x) for x in (ctrl, idx_f32, small, table, idxq, tl, keys)]
         if rp is not None:
             bufs.append(c.buf(rp))
-        k = cl.Kernel(prog, "q4_qsa_prep")
+        k = cl.Kernel(prog, "sparse_attention_select_prep")
         k.set_args(*bufs)
         cl.enqueue_nd_range_kernel(c.q, k, (128 * 5, m_rows), (128, 1))
         c.q.finish()
@@ -563,7 +563,7 @@ def main():
     rng = np.random.default_rng(a.seed)
     rep = Report()
 
-    print("decode / verify attention prep (attn.cl):")
+    print("decode / verify attention prep (attention/step.cl):")
     q4_shapes = ((16, 2), (8, 1), (24, 2), (12, 1))   # the Qwen4 engines' (Qwen4-35B-A3B, Qwen3.8-Flash-Next)
     for qh, kvh in ((24, 4), (16, 2), (12, 2), (8, 1), (24, 2), (12, 1)):
         # 16: the Qwen4 engines' wide verify list's binary
@@ -574,12 +574,12 @@ def main():
         decode_prep_case(c, rep, qh, kvh, 2, 301, 0, rng, "paged identity", paged=True)
         decode_prep_case(c, rep, qh, kvh, 2, 301, -37, rng, "paged shifted", paged=True)
 
-    print("decode / verify attention prep over a row table (attn.cl `_ROWS`, one request's shift a row):")
-    # the row-table builds are runtime::Engine's (Qwen3.8-27B's 24 / 4 and its tp card's 12 / 2)
+    print("decode / verify attention prep over a row table (attention/step.cl `_ROWS`, one request's shift a row):")
+    # the row-table builds are a list's over several requests (Qwen3.8-27B's 24 / 4 and its tp card's 12 / 2)
     for qh, kvh, m_rows in ((24, 4, 2), (24, 4, 5), (12, 2, 8)):
         rows_prep_case(c, rep, qh, kvh, m_rows, rng)
 
-    print("prompt-pass attention prep (pf_attn_prep.cl), a chunk that starts inside an image:")
+    print("prompt-pass attention prep (attention/prompt_prep.cl), a chunk that starts inside an image:")
     # 5 text tokens, a 6 x 5 merged-grid image, text after; the chunk is rows [258, 258 + 70)
     pos, rows_n = 258, 70
     p3 = image_positions(0, 250, 6, 5, pos + rows_n)[pos - pos % 4:]
@@ -592,40 +592,40 @@ def main():
         prompt_prep_case(c, rep, qh, kvh, 40, 100, np.stack([np.arange(100, 140)] * 3, 1).astype(np.uint32), rng,
                          "text")
 
-    print("int8-KV writers (kv8.cl):")
+    print("int8-KV writers (attention/cache_int8.cl):")
     for qh, kvh in ((24, 4), (16, 2), (12, 2)):
-        kv8_case(c, rep, f"attn_prep_M1{sfx(qh, kvh)}_KV8", qh, kvh, 1, 301, rng, False)
-        kv8_case(c, rep, f"attn_prep_M4{sfx(qh, kvh)}_KV8", qh, kvh, 4, 301, rng, False)
-        kv8_case(c, rep, f"attn_prep_M2{sfx(qh, kvh)}_KV8_PG2048", qh, kvh, 2, 301, rng, False)
-        kv8_case(c, rep, f"pf_attn_prep_kv8{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
-        kv8_case(c, rep, f"pf_attn_prep_kv8{sfx(qh, kvh)}_PG2048", qh, kvh, 70, 258, rng, True)
+        kv8_case(c, rep, f"attention_step_prep_M1{sfx(qh, kvh)}_KV8", qh, kvh, 1, 301, rng, False)
+        kv8_case(c, rep, f"attention_step_prep_M4{sfx(qh, kvh)}_KV8", qh, kvh, 4, 301, rng, False)
+        kv8_case(c, rep, f"attention_step_prep_M2{sfx(qh, kvh)}_KV8_PG2048", qh, kvh, 2, 301, rng, False)
+        kv8_case(c, rep, f"attention_prompt_prep_kv8{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
+        kv8_case(c, rep, f"attention_prompt_prep_kv8{sfx(qh, kvh)}_PG2048", qh, kvh, 70, 258, rng, True)
         if (qh, kvh) != (16, 2):   # the 16 / 2 int8 KV prompt pass has no int8-q form
-            kv8_case(c, rep, f"pf_attn_prep_kv8_I8S{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
-            kv8_case(c, rep, f"pf_attn_prep_kv8_I8S{sfx(qh, kvh)}_PG2048", qh, kvh, 70, 258, rng, True)
-    kv8_case(c, rep, "pf_attn_prep_kv8_Q16KV2_I8S", 16, 2, 70, 258, rng, True)   # Qwen4-35B-A3B's int8-q form
+            kv8_case(c, rep, f"attention_prompt_prep_kv8_I8S{sfx(qh, kvh)}", qh, kvh, 70, 258, rng, True)
+            kv8_case(c, rep, f"attention_prompt_prep_kv8_I8S{sfx(qh, kvh)}_PG2048", qh, kvh, 70, 258, rng, True)
+    kv8_case(c, rep, "attention_prompt_prep_kv8_Q16KV2_I8S", 16, 2, 70, 258, rng, True)   # Qwen4-35B-A3B's int8-q form
     for qh, kvh in ((24, 2), (12, 1)):   # Flash-Next's, one card and a tp card
-        kv8_case(c, rep, f"attn_prep_M1_Q{qh}KV{kvh}_KV8", qh, kvh, 1, 301, rng, False)
-        kv8_case(c, rep, f"attn_prep_M4_Q{qh}KV{kvh}_KV8", qh, kvh, 4, 301, rng, False)
-        kv8_case(c, rep, f"attn_prep_M16_Q{qh}KV{kvh}_KV8", qh, kvh, 16, 301, rng, False)
-        kv8_case(c, rep, f"pf_attn_prep_kv8_Q{qh}KV{kvh}", qh, kvh, 70, 258, rng, True)
-        kv8_case(c, rep, f"pf_attn_prep_kv8_Q{qh}KV{kvh}_I8S", qh, kvh, 70, 258, rng, True)
+        kv8_case(c, rep, f"attention_step_prep_M1_Q{qh}KV{kvh}_KV8", qh, kvh, 1, 301, rng, False)
+        kv8_case(c, rep, f"attention_step_prep_M4_Q{qh}KV{kvh}_KV8", qh, kvh, 4, 301, rng, False)
+        kv8_case(c, rep, f"attention_step_prep_M16_Q{qh}KV{kvh}_KV8", qh, kvh, 16, 301, rng, False)
+        kv8_case(c, rep, f"attention_prompt_prep_kv8_Q{qh}KV{kvh}", qh, kvh, 70, 258, rng, True)
+        kv8_case(c, rep, f"attention_prompt_prep_kv8_Q{qh}KV{kvh}_I8S", qh, kvh, 70, 258, rng, True)
     for qh, kvh, m_rows in ((24, 4, 2), (12, 2, 4)):
         rows_prep_case(c, rep, qh, kvh, m_rows, rng, kv8=True)
 
-    print("indexer prep (q4_qsa.cl), decode and prompt-pass forms (Flash-Next's binaries are these):")
-    run_qsa(c, rep, "q4_qsa_M1_T512_W1024_I4H", "q4_qsa_M1_T512_W1024_MR_I4H", 1, 303, None, -37, rng, "decode shifted", False)
-    run_qsa(c, rep, "q4_qsa_M1_T512_W1024_I4H", "q4_qsa_M1_T512_W1024_MR_I4H", 1, 303, None, 0, rng, "decode identity", False)
-    run_qsa(c, rep, "q4_qsa_M4_T512_W1024_I4H", "q4_qsa_M4_T512_W1024_MR_I4H", 4, 302, None, -37, rng, "verify 4 rows shifted", False)
-    run_qsa(c, rep, "q4_qsa_M8_T512_W1024_PF_I4H_LD640", "q4_qsa_M8_T512_W1024_MR_PF_I4H_LD640", 8, 301, None, -37, rng,
+    print("indexer prep (sparse_attention/select.cl), decode and prompt-pass forms (Flash-Next's binaries are these):")
+    run_qsa(c, rep, "sparse_attention_select_M1_T512_W1024_I4H", "sparse_attention_select_M1_T512_W1024_MR_I4H", 1, 303, None, -37, rng, "decode shifted", False)
+    run_qsa(c, rep, "sparse_attention_select_M1_T512_W1024_I4H", "sparse_attention_select_M1_T512_W1024_MR_I4H", 1, 303, None, 0, rng, "decode identity", False)
+    run_qsa(c, rep, "sparse_attention_select_M4_T512_W1024_I4H", "sparse_attention_select_M4_T512_W1024_MR_I4H", 4, 302, None, -37, rng, "verify 4 rows shifted", False)
+    run_qsa(c, rep, "sparse_attention_select_M8_T512_W1024_PF_I4H_LD640", "sparse_attention_select_M8_T512_W1024_MR_PF_I4H_LD640", 8, 301, None, -37, rng,
             "verify 8 rows shifted", False)
-    run_qsa(c, rep, "q4_qsa_M16_T512_W1024_PF_I4H_LD640", "q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640", 16, 301, None,
+    run_qsa(c, rep, "sparse_attention_select_M16_T512_W1024_PF_I4H_LD640", "sparse_attention_select_M16_T512_W1024_MR_PF_I4H_LD640", 16, 301, None,
             -37, rng, "wide 16 rows shifted", False)
     # the chunk starts at 258 (258 % 4 = 2): rows [256, 258) are the previous chunk's - image tokens (rpos rows 0, 1) - and
     # the group [256, 260) completes in this chunk, so its key is roped at token 256's three positions
     p3 = image_positions(0, 200, 8, 8, 258 + 68)
     p3 = p3[256:]
-    run_qsa(c, rep, "q4_qsa_M4096_T512_W256_PF_I4H", "q4_qsa_M4096_T512_W256_MR_PF_I4H", 68, 258, p3, 0, rng, "prompt pass 3D", True)
-    run_qsa(c, rep, "q4_qsa_M2048_T512_W256_PF_I4H", "q4_qsa_M2048_T512_W256_MR_PF_I4H", 68, 258, p3, 0, rng,
+    run_qsa(c, rep, "sparse_attention_select_M4096_T512_W256_PF_I4H", "sparse_attention_select_M4096_T512_W256_MR_PF_I4H", 68, 258, p3, 0, rng, "prompt pass 3D", True)
+    run_qsa(c, rep, "sparse_attention_select_M2048_T512_W256_PF_I4H", "sparse_attention_select_M2048_T512_W256_MR_PF_I4H", 68, 258, p3, 0, rng,
             "prompt pass 3D (2048-row build)", True)
     print("FAILED: %d" % rep.failed if rep.failed else "mrope_pocl OK")
     return 1 if rep.failed else 0

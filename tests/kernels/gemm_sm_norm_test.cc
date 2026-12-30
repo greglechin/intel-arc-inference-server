@@ -1,11 +1,11 @@
-// gemm_sm_norm_test - gemm_sm's builds with the residual norm's finish in the activation load (gemm_sm.cl NORM_X,
-// kernels::gemm_sm_norm_x_variant) against the pair they replace in a decode list.
+// gemm_sm_norm_test - linear_rows's builds with the residual norm's finish in the activation load (linear/rows.cl NORM_X,
+// kernels::linear::gemm_sm_norm_x_variant) against the pair they replace in a decode list.
 //
-// For every kSmallMTuning row kernels::gemm_sm_norm_x names (Qwen3.8's qkv||z, q||k||v and gate||up, one card's and a
+// For every kSmallMTuning row kernels::linear::gemm_sm_norm_x names (Qwen3.8's qkv||z, q||k||v and gate||up, one card's and a
 // tp card's) at every built M up to 16, over random weights of the shape, random bf16 residual rows, random fold
 // partials and a random (1 + w) norm weight:
-//   A  prep_res_fold (S_PREV 4) -> prep_norm_finish -> the row's plain gemm_sm [-> prep_silu_mul's S 1 build]
-//   B  prep_res_fold (S_PREV 4) -> the row's NORM_X build
+//   A  residual_step_fold (S_PREV 4) -> residual_step_norm -> the row's plain linear_rows [-> residual_step_silu_mul's S 1 build]
+//   B  residual_step_fold (S_PREV 4) -> the row's NORM_X build
 // held BITWISE: the output's every slice (or, for one card's gate||up, the SiLU's bf16 rows), and for qkv||z the x rows
 // the build writes for a||b against the finish's. The output buffers are filled with a NaN pattern before each run.
 //
@@ -26,6 +26,8 @@
 #include "check.h"
 #include "common/bf16.h"
 #include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
+#include "kernels/residual/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -91,7 +93,7 @@ struct Weights {
   std::vector<uint32_t> words;
   std::vector<uint16_t> scales;
 };
-Weights random_weights(const kernels::SmallMTuning& t, uint32_t seed) {
+Weights random_weights(const kernels::linear::SmallMTuning& t, uint32_t seed) {
   std::mt19937 rng(seed);
   Weights w;
   const uint32_t G = t.K / 64;
@@ -112,19 +114,19 @@ Weights random_weights(const kernels::SmallMTuning& t, uint32_t seed) {
 }
 
 struct Row {
-  const kernels::SmallMTuning* t;
+  const kernels::linear::SmallMTuning* t;
   l0::Mem w, scales;
 };
 
 // One (row, M): A against B, bitwise; with `bench` the site's time both ways. Returns the failures.
 int check(Dev& d, Row& row, uint32_t M, bool bench) {
-  const kernels::SmallMTuning& t = *row.t;
-  const uint32_t K = t.K, N = t.N, S = kernels::gemm_sm_out_s(t), I = N / 2;
-  const bool silu = kernels::gemm_sm_silu_out(M, t), xo = kernels::gemm_sm_norm_x_out(t);
-  const std::string plain = kernels::gemm_sm_variant(M, t), nx = kernels::gemm_sm_norm_x_variant(M, t, kG);
-  const std::string fold_v = kernels::prep_res_fold_variant(M, K, kSPrev, kG);
-  const std::string fin_v = kernels::prep_norm_finish_variant(M, K, kG, kG);
-  const std::string silu_v = kernels::prep_silu_mul_s1_variant(M, I);
+  const kernels::linear::SmallMTuning& t = *row.t;
+  const uint32_t K = t.K, N = t.N, S = kernels::linear::gemm_sm_out_s(t), I = N / 2;
+  const bool silu = kernels::linear::gemm_sm_silu_out(M, t), xo = kernels::linear::gemm_sm_norm_x_out(t);
+  const std::string plain = kernels::linear::gemm_sm_variant(M, t), nx = kernels::linear::gemm_sm_norm_x_variant(M, t, kG);
+  const std::string fold_v = kernels::residual::prep_res_fold_variant(M, K, kSPrev, kG);
+  const std::string fin_v = kernels::residual::prep_norm_finish_variant(M, K, kG, kG);
+  const std::string silu_v = kernels::residual::prep_silu_mul_s1_variant(M, I);
   if (!exists(plain) && !exists(nx)) {
     std::printf("%s: not built here, skipped\n", nx.c_str());
     return 0;
@@ -155,17 +157,18 @@ int check(Dev& d, Row& row, uint32_t M, bool bench) {
   l0::Mem xa(d.ctx, l0::MemKind::Device, size_t(M) * K * 2), xb(d.ctx, l0::MemKind::Device, size_t(M) * K * 2);
   const size_t out_floats = size_t(S) * M * N;
   l0::Mem oa(d.ctx, l0::MemKind::Device, out_floats * 4), ob(d.ctx, l0::MemKind::Device, out_floats * 4);
-  // the SiLU's rows: A's after prep_silu_mul, B's straight from the linear
+  // the SiLU's rows: A's after residual_step_silu_mul, B's straight from the linear
   l0::Mem ya(d.ctx, l0::MemKind::Device, size_t(M) * I * 2), yb(d.ctx, l0::MemKind::Device, size_t(M) * I * 2);
   for (const l0::Mem* m : {&xa, &oa, &ob, &ya}) fill(d, *m);
   for (const l0::Mem* m : {&xb, &yb}) fill(d, *m, ~0u);   // another fill: rows neither side wrote differ
 
   l0::Module fold_m(d.ctx, kernels::path(fold_v)), fin_m(d.ctx, kernels::path(fin_v));
   l0::Module plain_m(d.ctx, kernels::path(plain)), nx_m(d.ctx, kernels::path(nx));
-  const char* entry = kernels::gemm_sm_entry(M, t);
-  const uint32_t lwg = kernels::gemm_sm_wg_size(M, t), gx = N / kernels::gemm_sm_cols(M, t), gy = kernels::gemm_sm_grid_y(t);
-  l0::Kernel fold_a = fold_m.kernel("prep_res_fold"), fold_b = fold_m.kernel("prep_res_fold");
-  l0::Kernel fin = fin_m.kernel("prep_norm_finish");
+  const char* entry = kernels::linear::gemm_sm_entry(M, t);
+  const uint32_t lwg = kernels::linear::gemm_sm_wg_size(M, t), gx = N / kernels::linear::gemm_sm_cols(M, t), gy =
+      kernels::linear::gemm_sm_grid_y(t);
+  l0::Kernel fold_a = fold_m.kernel("residual_step_fold"), fold_b = fold_m.kernel("residual_step_fold");
+  l0::Kernel fin = fin_m.kernel("residual_step_norm");
   l0::Kernel lin_a = plain_m.kernel(entry), lin_b = nx_m.kernel(entry);
   for (l0::Kernel* k : {&fold_a, &fold_b, &fin}) k->group_size(kWg);
   lin_a.group_size(lwg);
@@ -198,7 +201,7 @@ int check(Dev& d, Row& row, uint32_t M, bool bench) {
   std::unique_ptr<l0::Kernel> silu_k;
   if (silu) {
     silu_m = std::make_unique<l0::Module>(d.ctx, kernels::path(silu_v));
-    silu_k = std::make_unique<l0::Kernel>(*silu_m, "prep_silu_mul");
+    silu_k = std::make_unique<l0::Kernel>(*silu_m, "residual_step_silu_mul");
     silu_k->group_size(kWg);
     silu_k->arg_ptr(0, oa.ptr());
     silu_k->arg_ptr(1, ya.ptr());
@@ -255,10 +258,11 @@ int main(int argc, char** argv) {
   }
   Dev d;
   int bad = 0, configs = 0;
-  for (const kernels::SmallMTuning& t : kernels::kSmallMTuning) {
+  for (const kernels::linear::SmallMTuning& t : kernels::linear::kSmallMTuning) {
     std::vector<unsigned> ms;
-    for (unsigned M : kernels::gemm_sm_built_m(t))
-      if (kernels::gemm_sm_norm_x(M, t) && kernels::gemm_sm_norm_x_variant(M, t, kG).find(only) != std::string::npos)
+    for (unsigned M : kernels::linear::gemm_sm_built_m(t))
+      if (kernels::linear::gemm_sm_norm_x(M, t) && kernels::linear::gemm_sm_norm_x_variant(M, t, kG).find(only) !=
+          std::string::npos)
         ms.push_back(M);
     if (ms.empty()) continue;
     const Weights w = random_weights(t, t.N);

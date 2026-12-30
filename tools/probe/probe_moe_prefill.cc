@@ -5,11 +5,11 @@
 // bf16 activations; the routes - so the tile tables, the expert row counts and the item tables - are the dump's.
 //
 //   control   the production walk per layer-chunk: the gate||up dequant + grouped GEMM in two weight batches,
-//             the down dequant + GEMM in one (pf_moe.cl / q4_pf_moe.cl + pf_moe_gemm.cl)
+//             the down dequant + GEMM in one (experts/prompt.cl / experts/prompt_table.cl + experts/prompt_bf16.cl)
 //   F1.*      fused bf16, per-sub-group conversion          (probe_moe_prefill.cl FORM 1)
 //   F2.*      fused bf16, the B slab converted once into SLM (FORM 2)
 //   F3.*      W4A8, int8 activations x the s4 operand          (FORM 3; quantiser timed beside it)
-//   sort      q4_pf_sort against pf_moe_sort_mw's hist + scan + scatter
+//   sort      experts_prompt_table_sort against experts_prompt_sort's hist + scan + scatter
 //   c4 F1 with the EXACT integer weights (q - 8) and the g64 scale on the accumulator, per
 //             64-k group: acc = fma(tile, scale, acc); checked bitwise against a host oracle of the same order on
 //             integer-valued A rows (the DPAS partial sums are then exact whatever its summation order)
@@ -45,26 +45,25 @@
 #include <string>
 #include <vector>
 
-#include "kernels/prefill/pf_kernels.h"
-#include "kernels/qwen4exp_kernels.h"
+#include "kernels/experts/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/kernels.h"
 #include "pf_moe_ref.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 constexpr uint32_t kTm = 32, kNone = 0xFFFFFFFFu, kTileU32 = 136;
 
 struct Model {
   const char* tag;
   uint32_t E, TK, H, I;
-  bool q4exp;   // Flash-Next: q4_pf_moe's control binaries, the shared block passed as w_sh
+  bool q4exp;   // Flash-Next: experts_prompt_table's control binaries, the shared block passed as w_sh
 };
 const Model kModels[] = {{"flashnext", 512, 10, 2560, 640, true}};
 
@@ -243,8 +242,8 @@ struct LayerChunk {
 
 int run(const Model& m, const Routes& rt, uint32_t C, int rounds, uint32_t check_lc, const std::vector<std::string>& want) {
   l0::Context ctx(0);
-  runtime::prefill::Context cx(ctx);
-  runtime::prefill::KernelCache kc(ctx);
+  mqb::prefill::Context cx(ctx);
+  mqb::prefill::KernelCache kc(ctx);
   const uint32_t E = m.E, TK = m.TK, H = m.H, I = m.I, NG = 2 * I, B = E + 1;
   const uint32_t T = tmax_of(m, C), rows = T * kTm;
   if (rt.n % C) throw std::runtime_error("the dump's tokens are not whole chunks of C");
@@ -283,12 +282,12 @@ int run(const Model& m, const Routes& rt, uint32_t C, int rounds, uint32_t check
   upload(ctx, dx.ptr(), x.data(), x.size() * 2);
   l0::Mem droute(ctx, l0::MemKind::Device, rt.rows.size() * 4);
   upload(ctx, droute.ptr(), rt.rows.data(), rt.rows.size() * 4);
-  const uint32_t hw = kernels::pf_moe::hdr_words(E);
+  const uint32_t hw = kernels::experts::pf_moe::hdr_words(E);
   l0::Mem hdr(ctx, l0::MemKind::Device, hw * 4), tiles(ctx, l0::MemKind::Device, size_t(T) * 8),
       row_tok(ctx, l0::MemKind::Device, size_t(rows) * 4), pair_row(ctx, l0::MemKind::Device, size_t(C) * TK * 4),
       cnt(ctx, l0::MemKind::Device, size_t((C + 63) / 64) * E * 4),
-      ditems(ctx, l0::MemKind::Device, size_t(items_bound(m, C, kernels::pf_moe::kItemM)) * 16);
-  const uint32_t ib64 = items_bound(m, C, kernels::pf_moe::kItemM);
+      ditems(ctx, l0::MemKind::Device, size_t(items_bound(m, C, kernels::experts::pf_moe::kItemM)) * 16);
+  const uint32_t ib64 = items_bound(m, C, kernels::experts::pf_moe::kItemM);
   l0::Mem A(ctx, l0::MemKind::Device, size_t(rows) * H * 2), h_c(ctx, l0::MemKind::Device, size_t(rows) * I * 2),
       h_f(ctx, l0::MemKind::Device, size_t(rows) * I * 2), y_c(ctx, l0::MemKind::Device, size_t(rows) * H * 2),
       y_f(ctx, l0::MemKind::Device, size_t(rows) * H * 2), cf(ctx, l0::MemKind::Device, size_t(rows) * std::max(NG, H) * 4),
@@ -307,17 +306,17 @@ int run(const Model& m, const Routes& rt, uint32_t C, int rounds, uint32_t check
   }
 
   // ---- kernels -----------------------------------------------------------------------------------------------
-  const std::string pv = m.q4exp ? kernels::qwen4exp::pf_moe_variant() : kernels::pf_moe_variant(E, TK, H, I);
-  const std::string sv = kernels::pf_moe_sort_mw_variant(E, TK);
-  l0::Kernel& k_gemm_gu = kc(kernels::pf_moe_gemm_variant(H, NG, false, true), "pf_moe_gemm");
-  l0::Kernel& k_gemm_dn = kc(kernels::pf_moe_gemm_variant(I, H, false, false), "pf_moe_gemm");
-  l0::Kernel& k_deq_gu = kc(pv, m.q4exp ? "q4_pf_dequant_gu" : "pf_moe_dequant_gu");
-  l0::Kernel& k_deq_dn = kc(pv, m.q4exp ? "q4_pf_dequant_dn" : "pf_moe_dequant_dn");
-  l0::Kernel* k_sort = m.q4exp ? &kc(pv, "q4_pf_sort") : nullptr;
-  l0::Kernel& k_gather = kc(pv, m.q4exp ? "q4_pf_gather" : "pf_moe_gather");
-  l0::Kernel& k_hist = kc(sv, "pf_moe_hist");
-  l0::Kernel& k_scan = kc(sv, "pf_moe_scan");
-  l0::Kernel& k_scat = kc(sv, "pf_moe_scatter");
+  const std::string pv = m.q4exp ? kernels::experts::pf_moe_shape_variant() : kernels::experts::pf_moe_variant(E, TK, H, I);
+  const std::string sv = kernels::experts::pf_moe_sort_mw_variant(E, TK);
+  l0::Kernel& k_gemm_gu = kc(kernels::experts::pf_moe_gemm_variant(H, NG, false, true), "experts_prompt_bf16");
+  l0::Kernel& k_gemm_dn = kc(kernels::experts::pf_moe_gemm_variant(I, H, false, false), "experts_prompt_bf16");
+  l0::Kernel& k_deq_gu = kc(pv, m.q4exp ? "experts_prompt_table_dequant_gu" : "experts_prompt_dequant_gu");
+  l0::Kernel& k_deq_dn = kc(pv, m.q4exp ? "experts_prompt_table_dequant_dn" : "experts_prompt_dequant_dn");
+  l0::Kernel* k_sort = m.q4exp ? &kc(pv, "experts_prompt_table_sort") : nullptr;
+  l0::Kernel& k_gather = kc(pv, m.q4exp ? "experts_prompt_table_gather" : "experts_prompt_gather");
+  l0::Kernel& k_hist = kc(sv, "experts_prompt_sort_hist");
+  l0::Kernel& k_scan = kc(sv, "experts_prompt_sort_scan");
+  l0::Kernel& k_scat = kc(sv, "experts_prompt_sort_scatter");
   const uint32_t nblk = (C + 63) / 64;
 
   auto sort_old = [&](const uint32_t* r) {
@@ -434,7 +433,7 @@ int run(const Model& m, const Routes& rt, uint32_t C, int rounds, uint32_t check
       download(ctx, its.data(), ditems.ptr(), its.size() * 4);
       const bool ok = std::equal(L.hdr.begin(), L.hdr.end(), ref.hdr.begin()) && L.tiles == ref.tiles &&
                       std::equal(rtk.begin(), rtk.begin() + used, ref.row_tok.begin()) && prw == ref.pair_row &&
-                      its == make_items(L.tiles, L.hdr[0], kernels::pf_moe::kItemM, ib64);
+                      its == make_items(L.tiles, L.hdr[0], kernels::experts::pf_moe::kItemM, ib64);
       ++sort_checks;
       if (!ok) throw std::runtime_error("layer-chunk " + std::to_string(lc) + ": the mw sort is not the host twin");
       if (have_old) {

@@ -1,5 +1,5 @@
 // The server's scheduler path over HTTP -
-// server::Server with a cli::ReplicaEngine over two mock cards (tests/server/mock.h StateMockEngine, whose ids
+// server::Server over two copies of a model (tests/server/mock.h StateMockEngine, whose ids
 // depend on its state AND its KV cache) - against the one-request server on one such card. Every response under
 // the replica server must be the one-request server's for the same request (content, ids, finish reason), alone and
 // with two clients at once, streamed or not, the prefix cache on (with --prefix-split-last) and off; a client that
@@ -23,10 +23,10 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
-#include "cli/replica_engine.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
-#include "server/prefix_cache.h"
+#include "mqb/chat/dialects/qwen_xml.h"
+#include "mqb/mnemosyne/prefix_cache.h"
 #include "server/server.h"
 
 namespace {
@@ -34,33 +34,25 @@ namespace {
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
-struct MallocAlloc : server::HostAlloc {
+struct MallocAlloc : mqb::mnemosyne::HostAlloc {
   void* alloc(size_t n) override { return std::malloc(n); }
   void free(void* p, size_t) override { std::free(p); }
 };
 
 // A mock card that can be slow (to hold a slot, or to prefill long) - StateMockEngine otherwise.
 struct Card : StateMockEngine {
-  std::atomic<int> step_us{0};
   std::atomic<uint64_t> steps{0};
   std::atomic<int> prefill_us_per_id{0};
   std::atomic<uint64_t> prefill_ids{0};
-  uint32_t step(const server::Sampling& s) override {
-    if (step_us != 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us.load()));
+  void step_begins() override {
+    StateMockEngine::step_begins();
     ++steps;
-    return StateMockEngine::step(s);
   }
-  // The sampler re-arms per request, as EngineAdapter's does (seed_key after prefill / ingest).
-  void prefill(const std::vector<uint32_t>& ids) override {
+  void prefill(std::span<const uint32_t> ids) override {
     if (prefill_us_per_id != 0)
       std::this_thread::sleep_for(std::chrono::microseconds(int64_t(prefill_us_per_id.load()) * int64_t(ids.size())));
     prefill_ids += ids.size();
-    rng = 0;
     StateMockEngine::prefill(ids);
-  }
-  void ingest(const std::vector<uint32_t>& ids) override {
-    rng = 0;
-    StateMockEngine::ingest(ids);
   }
 };
 
@@ -69,7 +61,7 @@ struct FlakyTok : MockTok {
   std::atomic<int> push_throw_at{0};   // > 0: the n-th push of the `throwing_streamer`-th streamer made throws
   std::atomic<int> throwing_streamer{0}, made{0};
   std::atomic<bool> flush_throws{false};
-  struct S : server::StreamerIface {
+  struct S : mqb::chat::StreamerIface {
     S(FlakyTok& t, bool throws) : tok(t), throws(throws) {}
     std::string push(uint32_t id) override {
       if (throws && ++n == tok.push_throw_at) throw std::runtime_error("streamer push broke");
@@ -83,7 +75,7 @@ struct FlakyTok : MockTok {
     bool throws;
     int n = 0;
   };
-  std::unique_ptr<server::StreamerIface> streamer() override {
+  std::unique_ptr<mqb::chat::StreamerIface> streamer() override {
     return std::make_unique<S>(*this, ++made == throwing_streamer);
   }
 };
@@ -96,12 +88,12 @@ struct Reply {
   std::string body;
 };
 
-// One server: `replica` = two mock cards behind the scheduler; otherwise the one-request server on one card.
+// One server: `replica` = two copies of one request each; otherwise one copy of one request.
 struct Fixture {
-  Fixture(bool replica, size_t cache_bytes, bool split, const std::string& log_dir = "", size_t queue = 4,
-          uint32_t pairs = 1) {
+  Fixture(bool replica, size_t cache_bytes, bool split, const std::string& log_dir = "", size_t queue = 4) {
     for (Card* c : {&c0, &c1})
       for (int i = 0; i < 24; ++i) c->words.push_back(tok.id_of("w" + std::to_string(i)));
+    options.chat_format = &mqb::chat::qwen_xml();
     options.host = "127.0.0.1";
     options.port = 0;
     options.served_model = "mock-model";
@@ -111,13 +103,8 @@ struct Fixture {
     options.prefix_split_last = split;
     options.log_requests_dir = log_dir;
     options.queue_depth = queue;
-    if (replica) {
-      engine = std::make_unique<cli::ReplicaEngine>(
-          std::vector<cli::ReplicaEngine::Card>{{&c0, 8}, {&c1, 8}}, cache_bytes != 0, true, std::nullopt, pairs);
-      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, engine.get());
-    } else {
-      server = std::make_unique<server::Server>(server::Deps{tok, tmpl, c0}, options, &slots);
-    }
+    slots = std::unique_ptr<EngineSlots>(replica ? new EngineSlots{{&c0}, {&c1}} : new EngineSlots(c0));
+    server = std::make_unique<::server::Server>(::server::Deps{tok, tmpl}, options, *slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
@@ -199,11 +186,10 @@ struct Fixture {
   FlakyTok tok;
   MockTemplate tmpl;
   Card c0, c1;
-  EngineSlots slots{c0};
   MallocAlloc alloc;
-  server::Options options;
-  std::unique_ptr<cli::ReplicaEngine> engine;
-  std::unique_ptr<server::Server> server;
+  ::server::Options options;
+  std::unique_ptr<EngineSlots> slots;
+  std::unique_ptr<::server::Server> server;
 };
 
 json msg(const std::string& role, const std::string& content) { return {{"role", role}, {"content", content}}; }
@@ -406,13 +392,13 @@ void test_stop(bool replica, bool in_prompt) {
               in_prompt ? "prompt ids" : "steps");
 }
 
-// Two cards as two pairs (the four-card layout's router): requests sent together use both, every reply is the serial
-// server's, and the queue is a pair's depth each - with one waiting a pair, the fifth request at once is a 503.
-void test_pairs() {
+// Requests sent together use both copies, every reply is the serial server's, and the queue is a copy's depth each: with
+// one waiting a copy, the fifth request at once is a 503.
+void test_copies() {
   {
-    Fixture rep(true, size_t(1) << 20, false, "", 4, /*pairs=*/2);
+    Fixture rep(true, size_t(1) << 20, false);
     // Steps that take time, so the two requests overlap on a slow runner instead of the first ending before the second
-    // arrives and both landing on one pair.
+    // arrives and both landing on one copy.
     rep.c0.step_us = rep.c1.step_us = 2000;
     Fixture serial(false, 0, false);
     const json ja = json::array({msg("user", words("alpha", 30))}), jb = json::array({msg("user", words("beta", 30))});
@@ -424,11 +410,11 @@ void test_pairs() {
     std::thread tb([&] { b = rep.chat(jb, 12); });
     ta.join();
     tb.join();
-    same("pairs: first", a, serial.chat(ja, 12));
-    same("pairs: second", b, serial.chat(jb, 12));
+    same("copies: first", a, serial.chat(ja, 12));
+    same("copies: second", b, serial.chat(jb, 12));
     CHECK(rep.c0.steps > 0 && rep.c1.steps > 0);
   }
-  Fixture rep(true, 0, false, "", /*queue=*/1, /*pairs=*/2);
+  Fixture rep(true, 0, false, "", /*queue=*/1);
   rep.c0.step_us = rep.c1.step_us = 2000;
   Reply a, b, c, d;
   std::thread ta([&] { a = rep.chat(json::array({msg("user", "a")}), 300); });
@@ -441,7 +427,7 @@ void test_pairs() {
   CHECK_EQ(e.status, 503);
   for (std::thread* t : {&ta, &tb, &tc, &td}) t->join();
   for (const Reply* r : {&a, &b, &c, &d}) CHECK_EQ(r->status, 200);
-  std::printf("pairs: two requests at once use both pairs and answer as the one-request server; one waiting a pair, the "
+  std::printf("copies: two requests at once use both and answer as the one-request server; one waiting a copy, the "
               "fifth is a 503\n");
 }
 
@@ -489,28 +475,19 @@ void test_same_prompt(bool several) {
   MockTemplate tmpl;
   Card c[4];
   for (Card& x : c) {
-    x.heads = true;
     for (int i = 0; i < 24; ++i) x.words.push_back(tok.id_of("w" + std::to_string(i)));
   }
-  EngineSlots s0({&c[0], &c[1]}, /*hooked=*/true), s1({&c[2], &c[3]}, /*hooked=*/true);
-  std::vector<cli::ReplicaEngine::Card> cards(2);
-  if (several) {
-    cards[0].slots = &s0;
-    cards[1].slots = &s1;
-  } else {
-    cards[0].engine = &c[0];
-    cards[1].engine = &c[1];
-  }
-  cli::ReplicaEngine engine(cards, /*hooked=*/true, /*wide_stride=*/false);
+  EngineSlots slots = several ? EngineSlots{{&c[0], &c[1]}, {&c[2], &c[3]}} : EngineSlots{{&c[0]}, {&c[1]}};
   MallocAlloc alloc;
   server::Options o;
+  o.chat_format = &mqb::chat::qwen_xml();
   o.host = "127.0.0.1";
   o.port = 0;
   o.served_model = "mock-model";
   o.eos_ids = {248046};
-  o.prefix_cache_bytes = size_t(1) << 20;
+  o.prefix_cache_bytes = size_t(32) << 20;   // a head image a place and an entry: 1 MB each
   o.prefix_alloc = &alloc;
-  server::Server server({tok, tmpl, c[0]}, o, &engine);
+  server::Server server({tok, tmpl}, o, slots);
   CHECK(server.start());
   const auto ask = [&] {
     httplib::Client client("127.0.0.1", server.bound_port());
@@ -531,41 +508,6 @@ void test_same_prompt(bool several) {
   server.stop();
   std::printf("same prompt (%s): %zu ids from the cache, none read again, the same answer\n",
               several ? "two requests a card" : "one request a card", ids);
-}
-
-// The engine knows whether the server has a prefix cache before the first prompt, whatever it was built with (an engine
-// may be built before the cache is sized): one engine, two cards and two pairs, of one request and of several.
-void test_cache_known_at_start(bool cache) {
-  constexpr uint32_t kPrompt = 500, kPoint = 448;   // its grid point: 64 x 7
-  FlakyTok tok;
-  MockTemplate tmpl;
-  Card c[4];
-  for (Card& x : c) {
-    x.grid = 64;
-    x.blk = 512;
-  }
-  EngineSlots one(c[0], !cache), s0({&c[0], &c[1]}, !cache), s1({&c[2], &c[3]}, !cache);
-  using Cards = std::vector<cli::ReplicaEngine::Card>;
-  const Cards lone{{&c[0], 4096}, {&c[2], 4096}}, several{{nullptr, 4096, &s0}, {nullptr, 4096, &s1}};
-  cli::ReplicaEngine lone_cards(lone, !cache, true), cards(several, !cache, true),
-      lone_pairs(lone, !cache, true, std::nullopt, 2), pairs(several, !cache, true, std::nullopt, 2);
-  MallocAlloc alloc;
-  server::Options o;
-  o.host = "127.0.0.1";
-  o.port = 0;
-  o.served_model = "mock-model";
-  o.eos_ids = {248046};
-  o.prefix_cache_bytes = cache ? size_t(1) << 20 : 0;
-  o.prefix_alloc = cache ? &alloc : nullptr;
-  for (server::BatchEngineIface* e : std::initializer_list<server::BatchEngineIface*>{&one, &s0, &lone_cards, &cards,
-                                                                                       &lone_pairs, &pairs}) {
-    server::Server server({tok, tmpl, c[0]}, o, e);
-    for (uint32_t s = 0; s < e->slots(); ++s) CHECK_EQ(e->prefill_cut(s, 0, kPrompt), cache ? kPoint : kPrompt);
-    if (e == &cards || e == &pairs)   // and each card's own engine
-      for (EngineSlots* own : {&s0, &s1}) CHECK_EQ(own->prefill_cut(0, 0, kPrompt), cache ? kPoint : kPrompt);
-    for (EngineSlots* own : {&s0, &s1}) own->set_hooked(!cache);
-  }
-  std::printf("prefix cache %s: every engine knows it before the first prompt\n", cache ? "on" : "off");
 }
 
 }  // namespace
@@ -603,7 +545,6 @@ void test_text_rules_throw() {
 }
 
 int main() {
-  for (const bool cache : {true, false}) test_cache_known_at_start(cache);
   test_same_prompt(false);
   test_same_prompt(true);
   test_sequential(0, false);
@@ -615,7 +556,7 @@ int main() {
   test_hang_up(true);
   for (const bool replica : {false, true})
     for (const bool in_prompt : {false, true}) test_stop(replica, in_prompt);
-  test_pairs();
+  test_copies();
   test_request_log();
   test_text_rules_throw();
   std::printf("replica_server_test: all cases passed\n");

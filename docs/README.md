@@ -13,13 +13,14 @@ speeds and the quick start.
 | [kubernetes.md](kubernetes.md) | the Helm chart: the GPU device plugin, cards per pod, probes, the model volume |
 | [benchmarks.md](benchmarks.md) | measured speeds per model and setup, and how to measure them |
 | [19-reproducibility.md](19-reproducibility.md) | which outputs are identical from run to run, per model and mode, and `--deterministic` |
-| [20-vision-sidecar.md](20-vision-sidecar.md) | the vision encoder in a process of its own: the Unix-socket protocol, its own view of the cards (the sidecar can sit on a different one), and what each failure looks like |
+| [20-vision-sidecar.md](20-vision-sidecar.md) | the encoder of images and sound in a process of its own: the Unix-socket protocol, its own view of the cards (the sidecar can sit on a different one), and what each failure looks like |
 
 ## How it works
 
 | | |
 |---|---|
-| [04-architecture.md](04-architecture.md) | the engine as a whole: decode, the prompt pass, several cards, several requests, the prefix cache, the server |
+| [04-architecture.md](04-architecture.md) | the engine as a whole: the way of a request, the shared components, several cards and requests, the prefix cache, the server |
+| [21-adding-a-model.md](21-adding-a-model.md) | how a model is added: its folder and settings file, the plug-in, the table of its weights, its chat format, its tests and checks |
 | [03-models.md](03-models.md) | the supported models: shapes, layers, memory |
 | [02-formats.md](02-formats.md) | the number formats of weights, activations and the KV cache |
 | [11-tokenizer-and-chat-template.md](11-tokenizer-and-chat-template.md) | the tokenizer, chat templates, tool calls and reasoning, streaming |

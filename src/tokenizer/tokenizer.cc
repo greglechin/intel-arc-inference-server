@@ -1,7 +1,6 @@
 #include "tokenizer/tokenizer.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <stdexcept>
 
 #include "tokenizer/b70_tok.h"
@@ -117,22 +116,6 @@ void Tokenizer::serial() { b70_tok_serial(h_); }
 
 bool Tokenizer::byte_level() const { return b70_tok_byte_level(h_) != 0; }
 
-// The gate checkpoint's tokenizer, resolved the way the Hugging Face cache
-// itself resolves: $HF_HOME, else $HOME/.cache/huggingface. No home directory
-// is baked in, so the same binary works for any user on any machine. (The tests'
-// default; the servers read the model directory's own tokenizer.json, and a test
-// that needs another file takes its path as an argument.)
-std::string default_tokenizer_json() {
-  std::string root;
-  if (const char* hf = std::getenv("HF_HOME")) {
-    root = hf;
-  } else if (const char* home = std::getenv("HOME")) {
-    root = std::string(home) + "/.cache/huggingface";
-  } else {
-    root = ".cache/huggingface";
-  }
-  return root +
-         "/hub/models--urakozz--Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ/snapshots/84575a18f209992ef96d819b31f924b489e3d55d/tokenizer.json";
-}
+uint32_t Tokenizer::leading_specials() const { return b70_tok_leading_specials(h_); }
 
 }  // namespace tok

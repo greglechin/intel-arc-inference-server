@@ -1,4 +1,4 @@
-// The production attn_verify_dpas[_kv8] (src/kernels/attn_verify_dpas.cl) against its frozen copy
+// The production attention_rows[_kv8] (src/kernels/attention/rows.cl) against its frozen copy
 // (tests/kernels/attn_verify_control.cl, the same options), every partial word (mx, sm, acc[256]) and every
 // word of v2's reduce over them, bf16 KV at M = 2..8 and 16 (the built lists; 16 against the frozen copy at the 16-row
 // line's own options, KS 1 DSPLIT 128) and int8 KV at M = 2..8. Depths through the
@@ -17,9 +17,10 @@
 #include <level_zero/ze_api.h>
 
 #include "check.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
+#include "mqb/blocks/control.h"
 #include "prefill/pf_harness.h"
-#include "runtime/control.h"
 
 namespace {
 constexpr uint32_t kCapacity = 160000, kRow = 6144, kHeads = 24, kBlocks = 32;
@@ -34,7 +35,7 @@ struct Inputs {
         v16(d.ctx, l0::MemKind::Device, k16.size()),
         q(d.ctx, l0::MemKind::Device, size_t(8) * kRow * 4),
         gate(d.ctx, l0::MemKind::Device, q.size()),
-        control(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control)) {
+        control(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)) {
     std::vector<int8_t> data(k8.size());
     for (size_t i = 0; i < data.size(); ++i) data[i] = int8_t((i * 37 + i / 1024) % 255 - 127);
     d.imm.copy(k8.ptr(), data.data(), data.size());
@@ -81,8 +82,8 @@ struct Inputs {
     d.imm.copy(vs.ptr(), scales.data(), vs.size());
   }
   void set(uint32_t pos, uint32_t active) {
-    auto* c = control.as<runtime::Control>();
-    *c = runtime::Control{};
+    auto* c = control.as<mqb::blocks::Control>();
+    *c = mqb::blocks::Control{};
     c->pos = pos;
     c->n_active = active;
   }
@@ -95,10 +96,11 @@ struct Step {
   Step(pf_harness::Dev& d, Inputs& in, bool control, uint32_t M, bool kv8, const std::string& cand = "")
       : module(d.ctx, kernels::path(control ? "attn_verify_control_M" + std::to_string(M) + (kv8 ? "_KV8" : "")
                                    : !cand.empty() ? cand + "M" + std::to_string(M) + (kv8 ? "_KV8" : "")
-                                                   : kernels::attn_verify_dpas_variant(M, kBlocks, kv8))),
-        red_module(d.ctx, kernels::path(kv8 ? kernels::attn_v2_kv8_variant(M, kBlocks) : kernels::attn_v2_variant(M, kBlocks))),
-        dec(module.kernel(kv8 ? "attn_verify_dpas_kv8" : "attn_verify_dpas")),
-        reduce(red_module.kernel(kv8 ? "attn_reduce_v2_kv8" : "attn_reduce_v2")),
+                                                   : kernels::attention::attn_verify_dpas_variant(M, kBlocks, kv8))),
+        red_module(d.ctx, kernels::path(kv8 ? kernels::attention::attn_v2_kv8_variant(M,
+            kBlocks) : kernels::attention::attn_v2_variant(M, kBlocks))),
+        dec(module.kernel(kv8 ? "attention_rows_kv8" : "attention_rows")),
+        reduce(red_module.kernel(kv8 ? "attention_step_walk_reduce_kv8" : "attention_step_walk_reduce")),
         partial(d.ctx, l0::MemKind::Device, (size_t(kHeads) * kBlocks * M * 258 + 16) * 4),
         out(d.ctx, l0::MemKind::Device, (size_t(M) * kRow + 16) * 2), list(l0::CmdList::regular(d.ctx)) {
     ze_kernel_properties_t p{};

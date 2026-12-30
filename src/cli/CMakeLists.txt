@@ -1,85 +1,46 @@
-# The product binary: `b70-decode`. It is runtime::Engine plus
-# argument parsing - no logic of its own - so it links exactly what the engine
-# needs and nothing more.
+# The product binary: `b70-decode`. One request on a copy of a model of the registry, plus argument parsing.
 #
 # Unlike the tests, which name the handful of variants they bind so a missing
 # .bin fails fast and legibly, the CLI depends on every compiled kernel
 # (the pattern tools/probe/CMakeLists.txt uses for probe_gemv): it is the whole
-# product, it must be rebuilt whenever any kernel changes, and a list here
-# would be a third copy of runtime::build's variant set to keep in step.
-#
-# `--prefill-length` makes the CLI the one product binary that reaches
-# `Engine::prefill`, which lives in b70_prefill_host (every prefill GEMM is on
-# the Level Zero list). The decode list is untouched: nothing here
-# changes runtime::build's 774 launches or its 19 modules.
+# product and must be rebuilt whenever any kernel changes.
 add_executable(b70-decode b70_decode.cc)
 target_include_directories(b70-decode PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70-decode PRIVATE b70_runtime b70_loader b70_model b70_l0 b70_prefill_host b70_inkling2_runtime b70_lfm3_runtime b70_muse_runtime)
+target_link_libraries(b70-decode PRIVATE b70_mqb_serve b70_mqb_speculation_kinds b70_model_registry b70_mqb_loader b70_l0)
 b70_target_kernel_dir(b70-decode)
 get_property(ALL_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels PROPERTY BUILDSYSTEM_TARGETS)
-# BUILDSYSTEM_TARGETS is per-directory and does not recurse, so the prefill
-# kernels (a subdirectory) need naming as well - same rule as
-# above, one line rather than a list to keep in step.
-get_property(PF_KERNELS DIRECTORY ${CMAKE_SOURCE_DIR}/src/kernels/prefill
-             PROPERTY BUILDSYSTEM_TARGETS)
-add_dependencies(b70-decode ${ALL_KERNELS} ${PF_KERNELS})
+list(FILTER ALL_KERNELS EXCLUDE REGEX "^kernel_media_")   # the towers' are B70_VISION_KERNELS
+add_dependencies(b70-decode ${ALL_KERNELS})
 # the same binaries' names, one a line: scratch_size_test's list
 list(TRANSFORM ALL_KERNELS REPLACE "^kernel_" "" OUTPUT_VARIABLE _engine_kernels)
-list(TRANSFORM PF_KERNELS REPLACE "^kernel_" "" OUTPUT_VARIABLE _pf_kernels)
 list(JOIN _engine_kernels "\n" _engine_kernels)
-list(JOIN _pf_kernels "\n" _pf_kernels)
-file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/engine_kernels.txt" CONTENT "${_engine_kernels}\n${_pf_kernels}\n")
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/engine_kernels.txt" CONTENT "${_engine_kernels}\n")
 
 # b70-visiond: the vision sidecar daemon (docs/20-vision-sidecar.md). No tokenizer: it is the socket,
 # the handshake and - with --model - the tower and preprocess the text process deliberately does not run.
 add_executable(b70-visiond b70_visiond.cc)
 target_include_directories(b70-visiond PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(b70-visiond PRIVATE b70_sidecar b70_sidecar_tower)
+target_link_libraries(b70-visiond PRIVATE b70_mqb_media_tower b70_mqb_loader b70_model_registry)
 add_dependencies(b70-visiond ${B70_VISION_KERNELS})
+b70_target_kernel_dir(b70-visiond)
 
 if(B70_TOKENIZER_ENABLED)
-  add_executable(b70-serve b70_serve.cc)
+  # The start of a model of the registry (mqb/serve/mqb_serve.h).
+  add_executable(b70-serve b70_serve.cc serve_flag_table.cc ${CMAKE_SOURCE_DIR}/src/mqb/serve/mqb_serve.cc serve_lines.cc serve_memory.cc)
   target_include_directories(b70-serve PRIVATE ${CMAKE_SOURCE_DIR}/src)
-  target_link_libraries(b70-serve PRIVATE b70_runtime b70_loader b70_model b70_l0 b70_tokenizer b70_server b70_prefill_host b70_lfm3_runtime)
+  target_link_libraries(b70-serve PRIVATE b70_mqb_serve b70_mqb_speculation_kinds b70_model_registry b70_mqb_loader b70_l0
+                                          b70_tokenizer b70_server)
   b70_target_kernel_dir(b70-serve)
-  add_dependencies(b70-serve ${ALL_KERNELS} ${PF_KERNELS})
+  add_dependencies(b70-serve ${ALL_KERNELS})
   # b70-lookup: the session store of one model (status, add-tree, drop-tree, rebuild, forget).
   add_executable(b70-lookup b70_lookup.cc)
   target_include_directories(b70-lookup PRIVATE ${CMAKE_SOURCE_DIR}/src)
-  target_link_libraries(b70-lookup PRIVATE b70_loader b70_tokenizer b70_server)
+  target_link_libraries(b70-lookup PRIVATE b70_mqb_loader b70_tokenizer b70_server)
 endif()
 
-# --spec dflash (runtime::dflash::DFlashDrafter beside runtime::Engine).
-target_link_libraries(b70-decode PRIVATE b70_dflash_runtime)
+# the towers of media input (mqb/media_tower/start.h) and their kernels; --vision-sidecar runs them in b70-visiond's process
 if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_dflash_runtime)
-endif()
-# b70-decode --spec mtp runs b70-serve's per-request policy (server::AdaptiveK, host
-# code in b70_server).
-target_link_libraries(b70-decode PRIVATE b70_server)
-# and Qwen3.8-Flash-Next's engine (runtime/qwen4exp, src/cli/qwen4exp_decode.h), dispatched on model_type;
-# b70-serve refuses it before the device (b70-serve serves it now): the loader's model_type check only.
-target_link_libraries(b70-decode PRIVATE b70_qwen4exp_runtime)
-if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_qwen4exp_loader)
-endif()
-# and Qwen3.8-Flash-Next's prefill (b70_qwen4exp_prefill: Qwen4ExpEngine::prefill, its walk and scratch).
-target_link_libraries(b70-decode PRIVATE b70_qwen4exp_prefill)
-# b70-serve serves Qwen3.8-Flash-Next (src/cli/qwen4exp_serve.h; runtime::qwen4exp::Qwen4ExpEngine behind
-# cli::pp::PipelineEngineAdapterT, whose prefill every request runs). Appended, as the lines above.
-if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_qwen4exp_runtime b70_qwen4exp_prefill)
-endif()
-
-# b70-serve serves Inkling 2 Mini (src/cli/inkling2_serve.h over runtime::inkling2::Engine).
-if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_inkling2_runtime b70_muse_runtime)
-endif()
-
-# and image input (src/cli/vision_side.h, inkling_vision_side.h): the host preprocess (b70_vision) and the tower on
-# card 0; --vision-sidecar (docs/20-vision-sidecar.md) adds the client and the spawn rules around the daemon.
-if(TARGET b70-serve)
-  target_link_libraries(b70-serve PRIVATE b70_vision b70_vision_tower b70_sidecar)
+  target_link_libraries(b70-serve PRIVATE b70_mqb_media_tower)
   add_dependencies(b70-serve ${B70_VISION_KERNELS})
 endif()
 

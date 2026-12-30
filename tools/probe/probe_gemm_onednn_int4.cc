@@ -34,9 +34,9 @@
 #undef printf
 
 #include "common/bf16.h"
-#include "loader/quant.h"
-#include "loader/safetensors.h"
-#include "loader/snapshot.h"
+#include "mqb/loader/encodings/gptq.h"
+#include "mqb/loader/safetensors.h"
+#include "mqb/loader/snapshot.h"
 
 using namespace dnnl;
 
@@ -113,7 +113,7 @@ Int4Matrix synthetic_matrix(uint32_t K, uint32_t N, uint32_t seed) {
 // The one real production matrix:
 // layer 0's fused `in_proj_qkv || in_proj_z`, K=5120, N=16384.
 Int4Matrix real_qkvz(const std::string& snapshot) {
-  loader::SafetensorsSet set(snapshot);
+  mqb::loader::SafetensorsSet set(snapshot);
   auto find_prefix = [&](const char* suffix) -> std::string {
     const std::string want = std::string(suffix) + ".qweight";
     for (const auto& [name, unused] : set.tensors()) {
@@ -124,11 +124,11 @@ Int4Matrix real_qkvz(const std::string& snapshot) {
     }
     fail(std::string("no tensor named *") + want + " in " + snapshot);
   };
-  const loader::LinearSrc qkv =
-      loader::LinearSrc::classify(set, find_prefix("layers.0.linear_attn.in_proj_qkv"));
-  const loader::LinearSrc z =
-      loader::LinearSrc::classify(set, find_prefix("layers.0.linear_attn.in_proj_z"));
-  if (qkv.kind != loader::WKind::Int4 || z.kind != loader::WKind::Int4) fail("qkv/z are not int4");
+  const mqb::loader::LinearSrc qkv =
+      mqb::loader::LinearSrc::classify(set, find_prefix("layers.0.linear_attn.in_proj_qkv"));
+  const mqb::loader::LinearSrc z =
+      mqb::loader::LinearSrc::classify(set, find_prefix("layers.0.linear_attn.in_proj_z"));
+  if (qkv.kind != mqb::loader::WKind::Int4 || z.kind != mqb::loader::WKind::Int4) fail("qkv/z are not int4");
   if (qkv.K != z.K) fail("qkv and z disagree on K");
   Int4Matrix m;
   m.K = qkv.K;
@@ -232,7 +232,7 @@ void* usm_upload(sycl::queue& q, const void* host, size_t bytes) {
 // verify's 16 / 32 / 64 rows: bf16
 // rows, u4 weights K-contiguous per column (tag ba, element k of column n in byte n K/2 + k/2, even k in the low
 // nibble), bf16 g64 scales and u8 g64 zero points of 8, f32 out, fpmath bf16. Three checks:
-//   (1) rows 0 and M - 1 against the fp64 reference of the same inputs, every column (gemm_sm's N2 rule: |err| <=
+//   (1) rows 0 and M - 1 against the fp64 reference of the same inputs, every column (linear_rows's N2 rule: |err| <=
 //       sum |w x| 2^-16, cos >= 0.9999999), and against a second reference with each weight (q - 8) x scale
 //       rounded to bf16 first (where the decompressed weight would lose bits);
 //   (2) row independence: rows 0..15 of the 16-row call and 0..31 of the 32-row call bitwise rows of the 64-row call;
@@ -529,7 +529,7 @@ int main(int argc, char** argv) {
     // --- correctness: identity extraction vs the oracle, real checkpoint ---
     bool correctness_ok = true;
     {
-      const std::string dir = loader::resolve_snapshot(snapshot);
+      const std::string dir = mqb::loader::resolve_snapshot(snapshot);
       const Int4Matrix real = real_qkvz(dir);
       std::printf("\n## correctness: identity extraction vs tools/oracle/dequant.py\n");
       std::printf("# real matrix: layer 0 in_proj_qkv||in_proj_z, K=%u N=%u (checkpoint %s)\n",

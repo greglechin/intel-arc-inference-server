@@ -32,6 +32,7 @@ void require_gpu_lock_if_set() {
 }  // namespace
 
 Context::Context(uint32_t device_index) {
+  index_ = device_index;
   require_gpu_lock_if_set();
   ZE_CHECK(zeInit(ZE_INIT_FLAG_GPU_ONLY));
   uint32_t n_drivers = 0;
@@ -91,6 +92,7 @@ std::vector<ze_device_handle_t> gpus_of(ze_driver_handle_t driver) {
 
 Context::Context(const Context& primary, uint32_t device_index)
     : driver_(primary.driver_), ctx_(primary.ctx_), owns_(false) {
+  index_ = device_index;
   const std::vector<ze_device_handle_t> gpus = gpus_of(driver_);
   if (device_index >= gpus.size())
     throw std::runtime_error("GPU index " + std::to_string(device_index) + " out of range (" +
@@ -105,8 +107,8 @@ Context::Context(const Context& primary, uint32_t device_index)
 void Context::reserve_scratch(const std::string& kernel_dir) {
   std::call_once(scratch_reserved_, [&] {
     Module m;
-    m.load(*this, kernel_dir + "/scratch_reserve.bin");
-    Kernel k(m, "scratch_reserve");
+    m.load(*this, kernel_dir + "/support_scratch_reserve.bin");
+    Kernel k(m, "support_scratch_reserve");
     Mem out(*this, MemKind::Shared, 16 * sizeof(uint32_t));
     std::memset(out.ptr(), 0, out.size());
     k.arg_ptr(0, out.ptr());
@@ -142,7 +144,7 @@ bool Context::can_access_peer(const Context& other) const {
 }
 
 namespace {
-// Moved from Engine::memory_line(), unchanged: every memory the device
+// Every memory the device
 // reports, summed - one HBM/GDDR region on the B70 (32.530 GB).
 size_t device_memory(ze_device_handle_t dev) {
   uint32_t n = 0;

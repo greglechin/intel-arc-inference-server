@@ -4,8 +4,7 @@
     python3 tools/toolcall/test_oracle_batched.py [test_name ...]     (b70-oracle: torch,
                                                                       transformers 5.24, g++ / ninja)
 
-A tiny random checkpoint in the reference's real format - Kolibri-1 (bf16, sliding + full layers:
-test_kolibri_ref.py's) - is loaded through oracle_generate.moe_runner exactly as the A4 run loads the real one. Five
+A tiny random checkpoint in the reference's real format is loaded through oracle_generate.moe_runner exactly as the A4 run loads the real one. Five
 ragged prompts (1..17 ids), a different new-id cap per prompt, and an EOS set picked from the
 free-running continuations so that the sequences stop at different points (by EOS at different
 lengths, and by their caps). The sequential path (runner.generate, one scenario at a time) is the
@@ -14,11 +13,11 @@ prompt sharing a pass with decode steps), 3 in reverse order, and all at once mu
 ids AND every logits row the greedy loop read, torch.equal. The streamed weight reads per
 generated id are counted both ways (what batching saves).
 
-test_qwen4exp does the same on a tiny Qwen3.8-Flash-Next in our export's form (int4 g64 experts and
-dense rows, 3 GDN layers and a QSA layer, the PLE in bf16): qwen4exp_ref.py needs transformers 5.24 (it refuses another); test_qwen4exp says
-SKIP under another version.
+test_qwen4exp does it on a tiny Qwen3.8-Flash-Next in our export's form (int4 g64 experts and
+dense rows, 3 GDN layers and a QSA layer, the PLE in bf16): qwen4exp_ref.py needs transformers 5.24 (it refuses another): both tests
+say SKIP under another version.
 
-test_cli_resume runs oracle_generate.py's main on a tiny Kolibri-1 set: --batch 1 into one directory,
+test_cli_resume runs oracle_generate.py's main on a tiny set: --batch 1 into one directory,
 --batch 3 into another with one scenario already present (skipped, untouched), the .ids / .txt
 files equal; and --batch auto prints the memory plan.
 """
@@ -48,20 +47,12 @@ def _load(path: str, name: str):
     return mod
 
 
-TL = _load(os.path.join(ORACLE, "test_kolibri_ref.py"), "tb_test_kolibri_ref")
-
 LENS = [9, 3, 17, 1, 12]
 CAPS = [7, 10, 5, 8, 12]
 
 
 # --------------------------------------------------------------------------------------------
 # the tiny checkpoints
-
-def kolibri_snapshot(tmp: str):
-    d, c, sd = TL.tiny(seed=22)
-    TL.write_checkpoint(tmp, d, sd)
-    return "kolibri1", c.vocab_size
-
 
 def qwen4exp_snapshot(tmp: str):
     """qwen4exp_make_tiny's ours form (what the A4 reference loads: qwen4_exp, int4 g64)."""
@@ -75,7 +66,7 @@ class SkipTiny(Exception):
     pass
 
 
-SNAPSHOTS = {"kolibri": kolibri_snapshot, "qwen4exp": qwen4exp_snapshot}
+SNAPSHOTS = {"qwen4exp": qwen4exp_snapshot}
 
 
 # --------------------------------------------------------------------------------------------
@@ -127,45 +118,26 @@ def pick_eos(free: dict, caps: dict) -> set:
 class Counter:
     """Streamed weight reads: dense layer loads and expert dequants (the cost batching shares)."""
 
-    def __init__(self, runner, mtype: str):
-        self.layers = self.experts = 0
-        if mtype in OG.Q4_TYPES:
-            pf = runner.pf
-            orig = pf.layer_sd
+    def __init__(self, runner):
+        self.layers = 0
+        pf = runner.pf
+        orig = pf.layer_sd
 
-            def layer_sd(i):
-                self.layers += 1
-                return orig(i)
-            pf.layer_sd = layer_sd
-            self._lazy = runner.lazy
-        else:
-            ref = runner.ref
-            if ref.pf is not None:
-                orig_pf = ref.pf.layer_sd
-
-                def layer_sd(i):
-                    self.layers += 1
-                    return orig_pf(i)
-                ref.pf.layer_sd = layer_sd
-            src = ref.src
-            orig_lin = src.linear
-
-            def linear(base):
-                if "experts." in base and "shared_experts" not in base:
-                    self.experts += 1
-                return orig_lin(base)
-            src.linear = linear
-            self._lazy = None
+        def layer_sd(i):
+            self.layers += 1
+            return orig(i)
+        pf.layer_sd = layer_sd
+        self._lazy = runner.lazy
 
     def snap(self):
-        return (self.layers, self.experts + (self._lazy.filled if self._lazy else 0))
+        return (self.layers, self._lazy.filled)
 
 
 def check(model: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         mtype, vocab = SNAPSHOTS[model](tmp)
         runner = OG.moe_runner(tmp, mtype)
-        cnt = Counter(runner, mtype)
+        cnt = Counter(runner)
         prompts = prompts_for(vocab)
         caps = dict(zip(prompts, CAPS))
         free, _ = run_seq(runner, prompts, caps, set())
@@ -199,14 +171,12 @@ def check(model: str) -> None:
         print(f"  {model}: ids and {rows} logits rows bitwise over 3 batchings; stops {stops}")
         print(f"    sequential: {c1[0] - c0[0]} layer loads, {c1[1] - c0[1]} expert dequants, {t_seq:.2f}s "
               f"for {n_tok} new ids; " + "; ".join(notes))
-        if mtype == "kolibri1":
-            return
         # --resident: every layer's dense weights and half the expert layers resident once read
         with open(os.path.join(tmp, "config.json"), encoding="utf-8") as f:
             cfg = json.load(f)
         L = cfg.get("text_config", cfg)["num_hidden_layers"]
         kept = OG.moe_runner(tmp, mtype, keep=(L, max(1, L // 2)))
-        kc = Counter(kept, mtype)
+        kc = Counter(kept)
         for label, fn in (("sequential", lambda: run_seq(kept, prompts, caps, eos)),
                           ("batch 3", lambda: run_batched(kept, prompts, caps, eos, 3, names))):
             k0 = kc.snap()
@@ -220,14 +190,16 @@ def check(model: str) -> None:
                   f"{k1[0] - k0[0]} layer loads, {k1[1] - k0[1]} expert dequants")
 
 
-def test_kolibri():
-    check("kolibri")
+def skipped() -> bool:
+    import transformers
+    if transformers.__version__.startswith("5.24."):
+        return False
+    print(f"  SKIP: transformers {transformers.__version__} (qwen4exp_ref.py needs 5.24)")
+    return True
 
 
 def test_qwen4exp():
-    import transformers
-    if not transformers.__version__.startswith("5.24."):
-        print(f"  SKIP: transformers {transformers.__version__} (qwen4exp_ref.py needs 5.24)")
+    if skipped():
         return
     os.environ.pop("Q4_LAYERS", None)
     os.environ["Q4_PLE"] = "bf16"
@@ -271,10 +243,14 @@ def run_main(args: list[str]) -> str:
 
 
 def test_cli_resume():
+    if skipped():
+        return
+    os.environ.pop("Q4_LAYERS", None)
+    os.environ["Q4_PLE"] = "bf16"
     with tempfile.TemporaryDirectory() as tmp:
         snap = os.path.join(tmp, "snap")
         os.makedirs(snap)
-        mtype, vocab = kolibri_snapshot(snap)
+        mtype, vocab = qwen4exp_snapshot(snap)
         write_tokenizer(os.path.join(snap, "tokenizer.json"), vocab)
         prompts = prompts_for(vocab, seed=6)
         # EOS from a free run, so that the CLI's sequences stop at different points too
@@ -319,7 +295,7 @@ def test_cli_resume():
               f"prompts {lens}\n    {plan}")
 
 
-TESTS = [test_kolibri, test_cli_resume, test_qwen4exp]
+TESTS = [test_cli_resume, test_qwen4exp]
 
 
 def main() -> None:

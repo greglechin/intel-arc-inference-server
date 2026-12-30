@@ -59,7 +59,7 @@ import json  # noqa: E402
 import time  # noqa: E402
 
 DEFAULT_LAYERS = "5,19,33,47,61"     # z-lab/Qwen3.8-27B-DFlash2 dflash_config.target_layer_ids
-VOCAB_USED = 248077                  # Qwen35::kVocabUsed (src/model/qwen35.h), tokenizer.json's ids
+VOCAB_USED = 248077                  # Qwen35::kVocabUsed (src/model/qwen38/qwen35.h), tokenizer.json's ids
 STREAM_S_PER_FORWARD = 390.0         # ~6 s per streamed layer x 64
 ASSUMED_GFLOPS = 300.0               # fp32 sgemm, 16 threads, i9-9980HK (assumed, for --dry-run)
 

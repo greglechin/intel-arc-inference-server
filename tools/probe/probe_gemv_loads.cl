@@ -4,7 +4,7 @@
 //
 // The `PGL_*` knobs
 // below all default to 0, and with every knob at 0 this file is that kernel
-// verbatim - same entry point `gemv`, same four arguments, same grid, same
+// verbatim - same entry point `linear_step_int4`, same four arguments, same grid, same
 // `reqd_work_group_size`, same accumulation order - so `base` is a *control*
 // and not a paraphrase. The harness (`tests/kernels/gemv_harness.h`) binds any
 // variant here with no change beyond the module name.
@@ -30,7 +30,7 @@
 //     8 x vload8                          the same 128 B of activations
 //     = 17 messages / 544 DRAM bytes = 32.0 DRAM B per message.
 //
-//   gemv_bf16 at lm_head - the 584 GB/s shape the plateau is measured against
+//   linear_step_bf16 at lm_head - the 584 GB/s shape the plateau is measured against
 //     1 x intel_sub_group_block_read_us8  256 B, contiguous
 //     1 x vload8                           16 B activations
 //     = 2 messages / 256 DRAM bytes = 128 DRAM B per message.
@@ -170,7 +170,7 @@ uint8 __builtin_IB_simd_block_read_8_global_cacheopts(const __global uint*, enum
 
 inline float bf16f(ushort h) { return as_float(((uint)h) << 16); }
 
-// 8 nibbles of one u32 word times 8 consecutive activations. gemv.cl's, verbatim.
+// 8 nibbles of one u32 word times 8 consecutive activations. linear/step_int4.cl's, verbatim.
 inline float dot8(uint word, ushort8 xv) {
 #if PGL_DEQ_SHIFT
   // signext_4(q ^ 8) == q - 8 for every q in [0, 16): q = 0 -> 8 -> -8,
@@ -236,7 +236,7 @@ inline float dot8(uint word, ushort8 xv) {
 
 __attribute__((intel_reqd_sub_group_size(SG)))
 __attribute__((reqd_work_group_size(WG_N, 1, 1)))
-__kernel void gemv(__global const uint* restrict w,
+__kernel void linear_step_int4(__global const uint* restrict w,
                    __global const half* restrict scales,
                    __global const ushort* restrict x,
                    __global float* restrict out) {

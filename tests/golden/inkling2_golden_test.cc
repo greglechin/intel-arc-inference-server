@@ -8,7 +8,7 @@
 #include <string>
 
 #include "golden/forced_judge.h"
-#include "model/inkling2.h"
+#include "model/inkling2/inkling2.h"
 
 using D = model::Inkling2Desc;
 using golden::Golden;

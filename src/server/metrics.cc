@@ -207,6 +207,16 @@ void Metrics::spec_step(uint32_t drafted, uint32_t kept, const std::string& key)
 
 void Metrics::inter_token(double seconds, const std::string& key) { of(key).itl.observe(seconds); }
 
+void Metrics::route(const std::string& label, int status) {
+  const std::lock_guard<std::mutex> lock(mu_);
+  ++routes_[{label, status}];
+}
+
+void Metrics::counted(const std::string& name, uint64_t n) {
+  const std::lock_guard<std::mutex> lock(mu_);
+  counts_[name] += n;
+}
+
 std::string Metrics::text(const State& s, std::optional<uint64_t> trace_spans_dropped) const {
   std::string out;
   const auto gauge = [&](const char* name, const char* help, double v) {
@@ -228,6 +238,17 @@ std::string Metrics::text(const State& s, std::optional<uint64_t> trace_spans_dr
     constexpr Metric metric = std::meta::extract<Metric>(std::meta::annotations_of_with_type(m, ^^Metric)[0]);
     write_head(out, metric.name, metric.help, std::remove_cvref_t<decltype(sets[0].second->[:m:])>::kType);
     for (const auto& [labels, set] : sets) set->[:m:].write(out, metric.name, labels);
+  }
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (!routes_.empty()) write_head(out, routes_name_, "Requests by route and HTTP status.", "counter");
+    for (const auto& [at, n] : routes_)
+      write_sample(out, routes_name_,
+                   labels_ + "," + label("route", at.first) + "," + label("status", std::to_string(at.second)), double(n));
+    for (const auto& [name, n] : counts_) {
+      write_head(out, "b70:" + name + "_total", "Counted over the requests answered on the model's own routes.", "counter");
+      write_sample(out, "b70:" + name + "_total", labels_, double(n));
+    }
   }
   if (trace_spans_dropped) {
     write_head(out, "b70:trace_spans_dropped_total", "Trace spans dropped: the OTLP export queue was full.", "counter");

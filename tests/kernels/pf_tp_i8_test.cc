@@ -1,7 +1,7 @@
-// pf_tp_i8.cl's two entries on the card against a CPU reference, bit for bit, at every built width and form:
-//   pf_tp_pack_i8: a half's rows to int8 words and a scale a row and 64 columns (rotq_ref.h quant_g64's arithmetic) - from
-//     bf16 rows also pf_moe_i8_quant's bytes at the widths that kernel is built at;
-//   pf_tp_sum_i8: q0 s0 + q1 s1, each product and the sum rounded to fp32 once, then to bf16 where the build writes bf16.
+// cards/prompt_int8_rows.cl's two entries on the card against a CPU reference, bit for bit, at every built width and form:
+//   cards_prompt_int8_rows_pack: a half's rows to int8 words and a scale a row and 64 columns (rotq_ref.h quant_g64's arithmetic) - from
+//     bf16 rows also experts_prompt_int8_quant's bytes at the widths that kernel is built at;
+//   cards_prompt_int8_rows_sum: q0 s0 + q1 s1, each product and the sum rounded to fp32 once, then to bf16 where the build writes bf16.
 // At 1, 3, 63, 64, 65, 1000 and 4096 rows and once at 16384 (a chunk's most), started at a row past the buffer's first;
 // the rows around the launch's keep their bytes. The rows hold normal values, all-zero groups, one large value a group,
 // a group of the largest finite bf16 value in both signs, and tiny ones.
@@ -19,8 +19,9 @@
 
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/cards/kernels.h"
+#include "kernels/experts/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
@@ -36,12 +37,13 @@ constexpr uint8_t kFill = 0xA5;
 struct Form {
   uint32_t K;
   bool in_f32, out_f32;
-  const char* same;   // a binary whose pf_moe_i8_quant packs the same bytes, or null
+  bool same;   // the experts' quantiser of this width packs the same bytes (kernels::experts::int8_quantiser)
 };
-constexpr Form kForms[] = {{2048, false, false, "pf_moe_i8gu_K2048_N512"},
-                           {2560, false, false, "pf_moe_i8gu_K2560_N640"},
-                           {5120, false, true, nullptr},
-                           {2304, true, true, nullptr}};
+constexpr Form kForms[] = {{2048, false, false, true},
+                           {2560, false, false, true},
+                           {5120, false, true, false},
+                           {6656, false, false, false},
+                           {2304, true, true, false}};
 
 std::vector<float> rows_of(uint32_t rows, uint32_t K, uint32_t seed) {
   std::mt19937 rng(seed);
@@ -101,19 +103,23 @@ int main(int argc, char** argv) {
     list.launch(k, groups, 1, 1);
   };
   for (const Form& f : kForms) {
-    const std::string name = kernels::pf_tp_i8_variant(f.K, f.in_f32, f.out_f32);
+    const std::string name = kernels::cards::pf_tp_i8_variant(f.K, f.in_f32, f.out_f32);
     if (!std::filesystem::exists(kernels::path(name))) {
       std::printf("%s: not built\n", name.c_str());
       continue;
     }
     l0::Module mod(ctx, kernels::path(name));
-    auto pack = mod.kernel("pf_tp_pack_i8"), sum = mod.kernel("pf_tp_sum_i8");
+    auto pack = mod.kernel("cards_prompt_int8_rows_pack"), sum = mod.kernel("cards_prompt_int8_rows_sum");
     const uint32_t K = f.K, G = K / 64;
     std::unique_ptr<l0::Module> other;
-    if (f.same && std::filesystem::exists(kernels::path(f.same))) other = std::make_unique<l0::Module>(ctx, kernels::path(f.same));
+    if (const std::string v = f.same ? kernels::experts::int8_quantiser(f.K) : ""; !v.empty())
+      other = std::make_unique<l0::Module>(ctx, kernels::path(v));
+    else if (f.same)
+      std::printf("%s: this build has no experts' quantiser as wide\n", name.c_str());
     for (const uint32_t rows : {1u, 3u, 63u, 64u, 65u, 1000u, 4096u, 16384u}) {
       if (rows == 16384 && f.K > 2560) continue;   // a chunk's most there is 4096 rows
-      const uint32_t all = rows + 2 * kGuard, groups = (rows + kernels::kPfTpI8Rows - 1) / kernels::kPfTpI8Rows;
+      const uint32_t all = rows + 2 * kGuard, groups = (rows +
+          kernels::cards::kPfTpI8Rows - 1) / kernels::cards::kPfTpI8Rows;
       std::vector<int8_t> wq[2];
       std::vector<float> ws[2];
       std::vector<l0::Mem> q, s;
@@ -139,7 +145,7 @@ int main(int argc, char** argv) {
         bad += differ(gq, wq[c]) + differ(gs, ws[c]);
         if (other) {
           const l0::Mem oq = filled(size_t(all) * K), os = filled(size_t(all) * G * 4);
-          auto k = other->kernel("pf_moe_i8_quant");
+          auto k = other->kernel("experts_prompt_int8_quant");
           run(k, groups, xp, oq.as<uint8_t>() + size_t(kGuard) * K, os.as<float>() + size_t(kGuard) * G, rows);
           CHECK_EQ(differ(read(oq, int8_t{}), gq) + differ(read(os, 0.f), gs), 0u);
         }
@@ -158,7 +164,7 @@ int main(int argc, char** argv) {
       }
       const size_t bad_sum = differ(read(out, uint8_t{}), want);
       std::printf("%s, %5u rows: pack %zu, sum %zu bytes or scales differ%s\n", name.c_str(), rows, bad, bad_sum,
-                  other ? "; pack = pf_moe_i8_quant" : "");
+                  other ? "; pack = experts_prompt_int8_quant" : "");
       CHECK_EQ(bad, 0u);
       CHECK_EQ(bad_sum, 0u);
       if (bench && rows == 4096) {

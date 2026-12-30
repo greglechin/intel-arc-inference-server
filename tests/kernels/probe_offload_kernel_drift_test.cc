@@ -1,6 +1,6 @@
-// plan tools/probe/probe_offload_moe.cl is generated from src/kernels/qwen4exp/q4_moe.cl
+// plan tools/probe/probe_offload_moe.cl is generated from src/kernels/experts/step_table.cl
 // by tools/probe/mk_offload_kernel.py (the two expert-address lines as a pointer-table read, nothing else). This
-// test reruns the generator in --check mode: a hand edit of the generated file, or a change to q4_moe.cl that was
+// test reruns the generator in --check mode: a hand edit of the generated file, or a change to experts/step_table.cl that was
 // not regenerated, FAILs here. A C++ runner rather than a bare `python3` add_test. Host only.
 //   probe_offload_kernel_drift_test <source dir>
 #include <cstdio>

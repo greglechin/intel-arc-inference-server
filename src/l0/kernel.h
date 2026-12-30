@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <string>
+#include <utility>
 #include "l0/error.h"
 
 namespace l0 {
@@ -10,13 +12,16 @@ class Kernel {
  public:
   Kernel(Module& m, const char* name);
   ~Kernel();
-  Kernel(Kernel&& o) noexcept : k_(o.k_) { o.k_ = nullptr; }
+  Kernel(Kernel&& o) noexcept : k_(o.k_), name_(std::move(o.name_)), binary_(std::move(o.binary_)) { o.k_ = nullptr; }
   Kernel(const Kernel&) = delete("owns a Level Zero handle it destroys; move it");
   Kernel& operator=(const Kernel&) = delete("owns a Level Zero handle it destroys; move it");
 
   template <class T>
   void arg(uint32_t index, const T& value) {
     ZE_CHECK(zeKernelSetArgumentValue(k_, index, sizeof(T), &value));
+  }
+  void arg_bytes(uint32_t index, const void* value, size_t bytes) {
+    ZE_CHECK(zeKernelSetArgumentValue(k_, index, bytes, value));
   }
   void arg_ptr(uint32_t index, const void* p) { arg<const void*>(index, p); }
   void group_size(uint32_t x, uint32_t y = 1, uint32_t z = 1) {
@@ -25,11 +30,15 @@ class Kernel {
   // The kernel dereferences host-USM addresses it reads from memory (a pointer table), not from its arguments:
   // without this flag the driver need not make those allocations resident for it - on the GPU machine the first such
   // read faults (xe: "Fault response: Unsuccessful -EIO", DEVICE_LOST). probe_offload's po_page_check
-  // and Qwen3.8-Flash-Next's PLE gather / check (q4_ple.cl) read the PLE table this way.
+  // and Qwen3.8-Flash-Next's PLE gather / check (embedding/ngram_step.cl) read the PLE table this way.
   void indirect_host() { ZE_CHECK(zeKernelSetIndirectAccess(k_, ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST)); }
   ze_kernel_handle_t handle() const { return k_; }
+  // Its function's name and its binary's (Module::name).
+  const std::string& name() const { return name_; }
+  const std::string& binary() const { return binary_; }
 
  private:
   ze_kernel_handle_t k_ = nullptr;
+  std::string name_, binary_;
 };
 }  // namespace l0

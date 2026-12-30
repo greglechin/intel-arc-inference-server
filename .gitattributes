@@ -1,10 +1,18 @@
 # The image tests' fixtures: encoded pictures and the raw bf16 / RGB arrays the tests compare bit for bit. Binary, so
 # a diff does not print their bytes and a checkout with core.autocrlf does not rewrite the 0x0a bytes in them.
-tests/vision/**/*.bf16 binary
-tests/vision/**/*.rows binary
-tests/vision/**/*.rgb binary
-tests/vision/**/*.png binary
-tests/vision/**/*.jpg binary
-tests/vision/**/*.gif binary
-tests/vision/**/*.bmp binary
-tests/vision/**/*.webp binary
+tests/mqb/media_tower/**/*.bf16 binary
+tests/model/**/*.bf16 binary
+tests/mqb/media_tower/**/*.rows binary
+tests/model/**/*.rows binary
+tests/mqb/media_tower/**/*.rgb binary
+tests/model/**/*.rgb binary
+tests/mqb/media_tower/**/*.png binary
+tests/model/**/*.png binary
+tests/mqb/media_tower/**/*.jpg binary
+tests/model/**/*.jpg binary
+tests/mqb/media_tower/**/*.gif binary
+tests/model/**/*.gif binary
+tests/mqb/media_tower/**/*.bmp binary
+tests/model/**/*.bmp binary
+tests/mqb/media_tower/**/*.webp binary
+tests/model/**/*.webp binary

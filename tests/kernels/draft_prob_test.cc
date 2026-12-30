@@ -1,7 +1,7 @@
-// draft_prob.cl - the draft's softmax max and normaliser against a double-precision host reference, on
+// drafter/mtp_confidence.cl - the draft's softmax max and normaliser against a double-precision host reference, on
 // the whole row (Qwen3.8's 248320 / 248077) and a TP card's half with a masked tail (124160 / 123917): a peaked row,
 // a flat one, a row whose largest logits are masked ids, and the
-// two halves merged as runtime::TpEngine::draft merges them. Each probability within 1e-5 of the reference.
+// two halves merged as a draft step of two cards merges them. Each probability within 1e-5 of the reference.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/drafter/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -21,12 +22,12 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/control.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 
-static_assert(offsetof(runtime::Control, draft_stat) == 4 * kernels::ctrl_index::kDraftStat,
-              "CTRL_DSTAT disagrees with runtime::Control");
+static_assert(offsetof(mqb::blocks::Control, draft_stat) == 4 * kernels::ctrl_index::kDraftStat,
+              "CTRL_DSTAT disagrees with mqb::blocks::Control");
 
 constexpr uint32_t kWG = 256, kChunk = 1024;
 
@@ -50,15 +51,15 @@ std::pair<double, double> ref(const std::vector<float>& v, uint32_t used) {
 std::pair<float, float> run(Dev& d, uint32_t rows, uint32_t used, const std::vector<float>& row) {
   l0::Mem logits(d.ctx, l0::MemKind::Device, size_t(rows) * 4);
   l0::Mem part(d.ctx, l0::MemKind::Device, size_t(256) * 2 * 4);
-  l0::Mem ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(runtime::Control));
-  auto* ctrl = ctrl_mem.as<runtime::Control>();
-  *ctrl = runtime::Control{};
-  l0::Module mod(d.ctx, kernels::path(kernels::draft_prob_variant(rows, used)));
-  l0::Kernel k1 = mod.kernel("draft_prob_stage1");
+  l0::Mem ctrl_mem(d.ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
+  auto* ctrl = ctrl_mem.as<mqb::blocks::Control>();
+  *ctrl = mqb::blocks::Control{};
+  l0::Module mod(d.ctx, kernels::path(kernels::drafter::draft_prob_variant(rows, used)));
+  l0::Kernel k1 = mod.kernel("drafter_mtp_confidence_stage1");
   k1.group_size(kWG);
   k1.arg_ptr(0, logits.ptr());
   k1.arg_ptr(1, part.ptr());
-  l0::Kernel k2 = mod.kernel("draft_prob_stage2");
+  l0::Kernel k2 = mod.kernel("drafter_mtp_confidence_stage2");
   k2.group_size(kWG);
   k2.arg_ptr(0, ctrl_mem.ptr());
   k2.arg_ptr(1, part.ptr());
@@ -86,7 +87,7 @@ std::vector<float> noise(uint32_t n, uint32_t seed, float lo, float hi) {
 void check_row(Dev& d, const char* name, uint32_t rows, uint32_t used, const std::vector<float>& v) {
   const auto [m, s] = run(d, rows, used, v);
   const auto [rm, rs] = ref(v, used);
-  std::printf("draft_prob %-34s N%u U%u: max %.6f (ref %.6f), p %.7f (ref %.7f)\n", name, rows, used, m, rm, 1.0 / s,
+  std::printf("drafter_mtp_confidence %-34s N%u U%u: max %.6f (ref %.6f), p %.7f (ref %.7f)\n", name, rows, used, m, rm, 1.0 / s,
               1.0 / rs);
   CHECK_NEAR(m, rm, 0.0);
   CHECK_NEAR(1.0 / s, 1.0 / rs, 1e-5);
@@ -125,7 +126,7 @@ int main() {
     const float m = std::max(ma, mb);
     const double p = 1.0 / (sa * std::exp(ma - m) + sb * std::exp(mb - m));
     const auto [rm, rs] = ref(whole, 248077);
-    std::printf("draft_prob TP halves merged: p %.7f (ref %.7f), max %.6f (ref %.6f)\n", p, 1.0 / rs, m, rm);
+    std::printf("drafter_mtp_confidence TP halves merged: p %.7f (ref %.7f), max %.6f (ref %.6f)\n", p, 1.0 / rs, m, rm);
     CHECK_NEAR(p, 1.0 / rs, 1e-5);
   }
   std::puts("draft_prob_test OK");

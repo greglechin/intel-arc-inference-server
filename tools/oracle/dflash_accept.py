@@ -6,9 +6,9 @@
                      [--k 1-7] [--batch 32] [--drafter SNAP] [--w4a16 SNAP] [--target SNAP]
                      [--sources GLOB] [--dry-run]
     dflash_accept.py summary OUT/accept.*.json [--md OUT.md]
-    dflash_accept.py drafts --dump F --target SNAP [--drafter SNAP] [--anchors 32] --out F.txt
-                                                 Inkling: the first anchors' reference drafts (the engine's form:
-                                                 bf16 drafter, int8 head) - inkling2_dflash_draft_test's expectation
+    dflash_accept.py drafts --dump F --target SNAP [--drafter SNAP] [--anchors 32 | --positions-of F.txt] --out F.txt
+                                                 the first anchors' reference drafts (the drafter as shipped, the int8
+                                                 head) - family_drafts_test's expectation
 
 **Protocol** (loop, teacher-forced; mtp_accept.py is the precedent). A dump
 (dump_taps.py) holds ids x[0..N-1] = prompt + recorded greedy continuation, the taps after the
@@ -31,7 +31,7 @@ uncensored rows and their mean + 1, and how often the recorded text equals the b
   bf16    the drafter as shipped (z-lab/Qwen3.8-27B-DFlash2), float32 compute; head bf16
   int8    every drafter linear (fc, q/k/v/o, gate/up/down, the conv kernel projections, the
           selector's hidden projection) int8 per output channel, symmetric RTN (the engine's
-          gemv_i8w form: s = amax / 127, q = rne(w / s) in [-127, 127]), simulated in float32;
+          linear_step_int8 form: s = amax / 127, q = rne(w / s) in [-127, 127]), simulated in float32;
           norms, conv base kernels and the selector codebooks stay bf16; head bf16
   int8h   int8 plus the target's lm_head int8 per row the same way (the engine's int8 head,
           what a deployed drafter would read)
@@ -82,7 +82,7 @@ KMAX = 7
 VOCAB_USED = 248077
 INKLING_VOCAB_USED = 200058
 TAUS = (0.1, 0.25, 0.5)
-# T(1..8): one card's verify of 1..8 rows in plain steps at 4k (kOneCardCost, runtime/inkling2/inkling2_window.h)
+# T(1..8): one card's verify of 1..8 rows in plain steps at 4k (measured)
 INKLING_COSTS = "1,1.182,1.380,1.534,1.731,1.870,2.008,2.218"
 # T(1..4): Qwen3.8-Flash-Next's verify of 1..4 rows in plain steps (MtpCost::flash_next)
 FLASH_NEXT_COSTS = "1,1.80,2.10,2.30"
@@ -617,6 +617,27 @@ def dump_files(dumps_dir, pattern):
     return fs
 
 
+def read_target(target: str | None) -> dict:
+    """What a drafter borrows of its target ('shared', load_drafter's arguments), the target's form, and the drafter
+    released for it."""
+    if target is None:
+        raise SystemExit(f"target not found in {ref.hf_hub_dir()}")
+    c = {}
+    if os.path.isfile(os.path.join(target, "config.json")):
+        with open(os.path.join(target, "config.json"), encoding="utf-8") as f:
+            c = json.load(f)
+    inkling = "loop_config" in (c.get("text_config") or {})
+    flash_next = c.get("model_type") == "qwen4_exp"
+    if inkling:
+        shared = ref.read_inkling_target(target)
+    else:
+        embed, head = ref.read_target_embed_head(target)
+        shared = {"embed": embed, "lm_head": head}
+    return {"dir": target, "inkling": inkling, "flash_next": flash_next, "shared": shared,
+            "drafter": "incoai/Inkling-2-Mini-DFlash2" if inkling else "incoai/Qwen3.8-Flash-Next-DFlash2" if flash_next
+            else "z-lab/Qwen3.8-27B-DFlash2"}
+
+
 def cmd_run(a) -> None:
     arms = [s for s in a.arms.split(",") if s]
     bad = [s for s in arms if s not in ("bf16", "bf16h8", "int8", "int8h", "int4g64h", "int4g128h", "w4a16")]
@@ -661,22 +682,14 @@ def cmd_run(a) -> None:
         return
     _load_deps()
     torch.set_grad_enabled(False)
-    target = a.target or ref.find_snapshot("Qwen/Qwen3.8-27B", ("config.json", "tokenizer.json"))
-    inkling = flash_next = False
-    if target and os.path.isfile(os.path.join(target, "config.json")):
-        with open(os.path.join(target, "config.json"), encoding="utf-8") as f:
-            tc = json.load(f)
-        inkling = "loop_config" in (tc.get("text_config") or {})
-        flash_next = tc.get("model_type") == "qwen4_exp"
-    drafter_dir = a.drafter or ref.find_snapshot(
-        "incoai/Inkling-2-Mini-DFlash2" if inkling else "incoai/Qwen3.8-Flash-Next-DFlash2" if flash_next
-        else "z-lab/Qwen3.8-27B-DFlash2", ("config.json", "model.safetensors"))
-    w4_dir = a.w4a16 or ref.find_snapshot("syvai/Qwen3.8-27B-DFlash2-W4A16", ("config.json", "model.safetensors"))
-    if target is None or drafter_dir is None:
-        raise SystemExit(f"target {target} / drafter {drafter_dir} not found in {ref.hf_hub_dir()}")
     t0 = time.time()
-    tgt = ref.read_inkling_target(target) if inkling else None
-    embed, head_w = (tgt["embed"], tgt["lm_head"]) if inkling else ref.read_target_embed_head(target)
+    t = read_target(a.target or ref.find_snapshot("Qwen/Qwen3.8-27B", ("config.json", "tokenizer.json")))
+    target, inkling, flash_next, shared = t["dir"], t["inkling"], t["flash_next"], t["shared"]
+    head_w = shared["lm_head"]
+    drafter_dir = a.drafter or ref.find_snapshot(t["drafter"], ("config.json", "model.safetensors"))
+    w4_dir = a.w4a16 or ref.find_snapshot("syvai/Qwen3.8-27B-DFlash2-W4A16", ("config.json", "model.safetensors"))
+    if drafter_dir is None:
+        raise SystemExit(f"drafter {t['drafter']} not found in {ref.hf_hub_dir()}")
     vocab_used = INKLING_VOCAB_USED if inkling and a.vocab_used == VOCAB_USED else a.vocab_used
     costs = [0.0] + [float(c) for c in (a.costs or (INKLING_COSTS if inkling else FLASH_NEXT_COSTS if flash_next
                                                     else "")).split(",") if c]
@@ -699,9 +712,7 @@ def cmd_run(a) -> None:
         if src_dir is None:
             print(f"[{arm}] SKIP: drafter not in the cache", flush=True)
             continue
-        d = ref.load_drafter(src_dir, embed=embed, lm_head=head_w,
-                             embed_norm=tgt["embed_norm"] if inkling else None,
-                             valid_vocab=tgt["valid_vocab"] if inkling else None)
+        d = ref.load_drafter(src_dir, **shared)
         nq = (int8_simulate(d) if arm in ("int8", "int8h") else
               int4_simulate(d, 64) if arm == "int4g64h" else int4_simulate(d, 128) if arm == "int4g128h" else 0)
         head = Head(head_w, int8=arm in ("int8h", "bf16h8", "int4g64h", "int4g128h"))
@@ -735,22 +746,27 @@ def cmd_run(a) -> None:
 
 def cmd_drafts(a) -> None:
     """The reference drafts at a dump's first anchors (positions n_prompt ..), as text: line 1 the dump's ids (prompt +
-    text), line 2 n_prompt, then per anchor its position and its 7 drafts (the engine's form: bf16 drafter, int8 head)."""
+    text), line 2 n_prompt, then per anchor its position and its 7 drafts (the drafter as shipped, the int8 head)."""
     _load_deps()
     torch.set_grad_enabled(False)
-    tgt = ref.read_inkling_target(a.target)
-    drafter_dir = a.drafter or ref.find_snapshot("incoai/Inkling-2-Mini-DFlash2", ("config.json", "model.safetensors"))
-    d = ref.load_drafter(drafter_dir, embed=tgt["embed"], lm_head=tgt["lm_head"], embed_norm=tgt["embed_norm"],
-                         valid_vocab=tgt["valid_vocab"])
-    head = Head(tgt["lm_head"], int8=True)
+    t = read_target(a.target)
+    d = ref.load_drafter(a.drafter or ref.find_snapshot(t["drafter"], ("config.json", "model.safetensors")), **t["shared"])
+    head = Head(t["shared"]["lm_head"], int8=True)
     dump = dt.load_dump(a.dump)
     f = dump["tap_from"]
     ctx = d.context_kv({i: dump["taps"][i] for i in d.cfg.target_layer_ids}, torch.arange(f, dump["n"]))
-    ps = torch.tensor(anchors_of(dump["n_prompt"], dump["n"])[:a.anchors])
-    x = dump["ids"]
+    n_prompt, x = dump["n_prompt"], dump["ids"]
+    if a.positions_of:   # another run's rows of the same text, at the positions of its reference
+        with open(a.positions_of, encoding="utf-8") as f_ref:
+            x, (n_prompt,), *rows = ([int(v) for v in line.split()] for line in f_ref if line.strip())
+        x, ps = torch.tensor(x), torch.tensor([r[0] for r in rows])
+        if not torch.equal(x[:int(ps[-1]) + 1], dump["ids"][:int(ps[-1]) + 1]):
+            raise SystemExit(f"{a.dump}: another text than {a.positions_of}")
+    else:
+        ps = torch.tensor(anchors_of(n_prompt, dump["n"])[:a.anchors])
     ids = draft_batch(d, head, x[ps].tolist(), ps, KMAX, ctx, {"a": None})["a"]
     with open(a.out, "w", encoding="utf-8") as out:
-        out.write(" ".join(map(str, x.tolist())) + "\n" + str(dump["n_prompt"]) + "\n")
+        out.write(" ".join(map(str, x.tolist())) + "\n" + str(n_prompt) + "\n")
         for p, row in zip(ps.tolist(), ids.tolist()):
             out.write(" ".join(map(str, [p] + row)) + "\n")
     print(f"{len(ps)} anchors from {ps[0].item()}: drafts written to {a.out}")
@@ -779,6 +795,7 @@ def main() -> None:
     q.add_argument("--target", required=True)
     q.add_argument("--drafter")
     q.add_argument("--anchors", type=int, default=32)
+    q.add_argument("--positions-of", help="another run's F.txt of the same text: the drafts at its positions")
     q.add_argument("--out", required=True)
     s = sub.add_parser("summary")
     s.add_argument("files", nargs="+")

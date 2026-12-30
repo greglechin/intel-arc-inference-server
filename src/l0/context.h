@@ -1,5 +1,6 @@
 #pragma once
 #include <level_zero/ze_api.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -68,6 +69,7 @@ class Context {
   ze_context_handle_t handle() const { return ctx_; }
   ze_driver_handle_t driver() const { return driver_; }
   ze_device_handle_t device() const { return dev_; }
+  uint32_t index() const { return index_; }   // among the visible GPUs, as the view was asked for
   const ze_device_properties_t& props() const { return props_; }
   const ze_device_compute_properties_t& compute() const { return compute_; }
   std::string name() const { return props_.name; }
@@ -77,13 +79,17 @@ class Context {
   uint32_t ip_version() const;
   uint32_t xe_cores() const { return props_.numSlices * props_.numSubslicesPerSlice; }
   // The device's total memory (zeDeviceGetMemoryProperties' totalSize, summed): the
-  // "of <GB>" of Engine::memory_line() and the budget --max-len auto plans against.
+  // The startup lines' total and the budget --max-len auto plans against.
   size_t memory_bytes() const;
+  // The card memory this context's holders have allocated now (Mem of kind Device, ZeVm's objects). Any thread.
+  size_t held_bytes() const { return held_; }
+  void hold(size_t bytes) { held_ += bytes; }
+  void let_go(size_t bytes) { held_ -= bytes; }
   // Every copy-only engine of the device: the copy-only queue groups in ordinal order, each group's engines in index
   // order (empty: none). The copy-engine lists run on the first (a B70 has one).
   std::vector<CopyEngine> copy_engines() const;
-  // Brings the scratch buffer of the card, which all its lists and queues share, to its final size: scratch_reserve
-  // (src/kernels/scratch_reserve.cl, in `kernel_dir`) launched once a context, before any other kernel can be (Module's
+  // Brings the scratch buffer of the card, which all its lists and queues share, to its final size: support_scratch_reserve
+  // (src/kernels/support/scratch_reserve.cl, in `kernel_dir`) launched once a context, before any other kernel can be (Module's
   // constructor calls it). Works around a compute-runtime defect: when a kernel that needs more scratch replaces the
   // buffer, kernels already submitted read the new address or the freed buffer (page faults, the device lost, or wrong
   // results). Fixed in 26.48; drop this when that is the runtime the engine asks for.
@@ -100,6 +106,8 @@ class Context {
   ze_context_handle_t ctx_ = nullptr;
   ze_device_properties_t props_{};
   ze_device_compute_properties_t compute_{};
+  std::atomic<size_t> held_{0};
+  uint32_t index_ = 0;
   bool owns_ = true;   // false for a view: the primary destroys the context
   std::once_flag scratch_reserved_;
   std::mutex modules_mu_;

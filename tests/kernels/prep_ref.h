@@ -1,9 +1,9 @@
 #pragma once
-// CPU references for src/kernels/prep.cl - the three between-GEMV kernels.
+// CPU references for src/kernels/residual/step.cl - the three between-GEMV kernels.
 //
 // These are not "approximately the same maths": they are the *same op chain in
 // the same order*, so the device output can be compared **bit for bit**. Every
-// line below has a twin in prep.cl and the two must be edited together.
+// line below has a twin in residual/step.cl and the two must be edited together.
 //
 // The rounding discipline - torch rounds per op, so
 // the engine does too:
@@ -17,7 +17,7 @@
 //     kernel, which is what makes these comparisons exact.
 //
 // Two places where the *spelling* matters, and is deliberately identical here
-// and in prep.cl:
+// and in residual/step.cl:
 //
 //   1. **`1.0f / sqrt(x)`, never `rsqrt`.** OpenCL's `rsqrt` (and the host's)
 //      is a ~2 ulp approximation with no cross-implementation guarantee, so a
@@ -29,7 +29,7 @@
 //      the fusion explicitly on both sides removes the question. The variance
 //      tree is otherwise plain fp32 adds.
 //
-// **The variance tree order** (identical text in prep.cl): the work-group's
+// **The variance tree order** (identical text in residual/step.cl): the work-group's
 // WG lanes each accumulate their own strided slice - lane i takes k = i,
 // i+WG, i+2·WG, … in ascending k - into one fp32 register with `fma`, write it
 // to SLM, and then a fixed pairwise tree collapses SLM: for stride = WG/2,
@@ -47,7 +47,7 @@
 
 namespace prep_ref {
 
-// The device dimensions these kernels are compiled for (mirrors prep.cl).
+// The device dimensions these kernels are compiled for (mirrors residual/step.cl).
 constexpr uint32_t kWgRes = 256, kWgSilu = 256, kWgGated = 128;
 constexpr uint32_t kSiluS = 8;              // split-K slices of gate||up
 constexpr uint32_t kSiluN = 17408;          // intermediate size
@@ -60,13 +60,13 @@ constexpr uint32_t kGatedOutN = kGatedHeads * kHeadDim;  // 6144
 inline float f32(uint16_t h) { return common::bf16_to_f32(h); }
 inline uint16_t rne(float f) { return common::f32_to_bf16(f); }
 
-// silu(x) = x / (1 + exp(-x)) - plain `exp`, matching prep.cl's plain `exp`
+// silu(x) = x / (1 + exp(-x)) - plain `exp`, matching residual/step.cl's plain `exp`
 // (not `native_exp`). This is the ONE op in the file whose result is allowed to
 // differ between host and device: OpenCL permits 3 ulp on fp32 `exp`. Callers
 // keep it as the last factor so everything before it stays comparable exactly.
 inline float silu_f32(float x) { return x / (1.0f + std::exp(-x)); }
 
-// prep_res_norm: residual add + RMSNorm, in place on `resid`.
+// residual_step_fold_norm: residual add + RMSNorm, in place on `resid`.
 //   mixer_b = rne(Σ_s partials[s][m][k])            (skipped when S_PREV == 0)
 //   r_b     = rne(f32(resid[m][k]) + f32(mixer_b))  (S_PREV == 0: r_b = resid)
 //   resid[m][k] = r_b
@@ -107,10 +107,10 @@ inline void res_norm(const float* partials, uint16_t* resid, const float* norm_w
   }
 }
 
-// prep_res_fold / prep_norm_finish: prep_res_norm in two launches,
+// residual_step_fold / residual_step_norm: residual_step_fold_norm in two launches,
 // and the reference is the same two halves.
 //
-// Everything per element is prep_res_norm's chain unchanged - same partial
+// Everything per element is residual_step_fold_norm's chain unchanged - same partial
 // order, same two RNE steps - so `resid` out of `res_fold` is bit-identical to
 // `res_norm`'s and the test asserts exactly that. What differs is the Σx² tree:
 //
@@ -125,10 +125,10 @@ inline void res_norm(const float* partials, uint16_t* resid, const float* norm_w
 // does NOT move against this one, which is why the test holds the two-stage
 // device output bit-exact here and to a ulp bar there.
 // `kWgRes` is used below as stage A's work-group width, which is only correct
-// because prep.cl defines WG_FOLD == WG_RES == 256. The two are separate names
+// because residual/step.cl defines WG_FOLD == WG_RES == 256. The two are separate names
 // on the device side and this reference silently assumes they are equal: the
 // tree it builds is `kWgRes` wide and the lane stride it walks is `kWgRes`, so
-// a prep.cl that changed WG_FOLD alone would leave this reference modelling a
+// a residual/step.cl that changed WG_FOLD alone would leave this reference modelling a
 // different tree and `prep_test`'s "bit-exact vs the two-stage reference" bar
 // would fail with no hint as to why. Keep them equal, or thread the width
 // through as a parameter the way `G` is.
@@ -182,7 +182,7 @@ inline void norm_finish(const float* sumsq, const uint16_t* resid, const float* 
   }
 }
 
-// prep_silu_mul: gate||up (interleaved in 16-column blocks) -> silu(gate)·up.
+// residual_step_silu_mul: gate||up (interleaved in 16-column blocks) -> silu(gate)·up.
 //   gflat = (k/16)·32 + k%16 ;  uflat = gflat + 16
 //   g_b = rne(Σ_s partials[s][m][gflat]) ;  u_b likewise
 //   s_b = rne(silu_f32(f32(g_b)))
@@ -206,7 +206,7 @@ inline void silu_mul(const float* partials, uint16_t* x_out, uint32_t M, uint32_
     }
 }
 
-// prep_gated_head: Qwen3_5RMSNormGated over one GDN v-head (docs/03-models.md).
+// residual_step_gated_head: Qwen3_5RMSNormGated over one GDN v-head (docs/03-models.md).
 //   o_b = rne(gdn_o[m][h][i])                       (recurrence output -> bf16)
 //   z_b = rne(Σ_s qkvz[s][m][kZOff + h·128 + i])
 //   var = mean_i(f32(o_b)²)                         (128-lane tree, order above)

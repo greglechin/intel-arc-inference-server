@@ -7,27 +7,30 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
-#include "server/adaptive_k.h"
-#include "server/chat_format.h"
+#include "mqb/chat/format.h"
 #include "server/deps.h"
-#include "server/grammar.h"
-#include "server/images.h"
-#include "server/loop_guard.h"
-#include "server/lookup_in_dflash.h"
+#include "mqb/chat/grammar.h"
+#include "mqb/chat/loop_guard.h"
 #include "server/metrics.h"
 #include "server/openai.h"
-#include "server/prefix_cache.h"
-#include "server/session_lookup.h"
-#include "server/session_record.h"
-#include "server/toolcall.h"
+#include "mqb/media_tower/media.h"
+#include "mqb/mnemosyne/mqb_mnemosyne.h"
+#include "mqb/scheduler/mqb_scheduler.h"
+#include "mqb/speculation/sessions/session_lookup.h"
+#include "mqb/speculation/sessions/session_record.h"
+#include "mqb/chat/parser.h"
 
 namespace httplib {
 struct Request;
 struct Response;
 }  // namespace httplib
+namespace model {
+class Routes;       // model/routes.h: the requests a model answers in a form of its own
+}
 
 namespace server {
 
@@ -49,17 +52,14 @@ struct Reconfigured {
   std::vector<Refusal> refused;
 };
 struct Options;
-// Applies `settings` (a JSON object, its keys b70-serve's flags without "--") to the engine and to `opts`' speculative
-// fields (spec_lookup .. spec_mtp_lookup, mtp_auto, mtp_adaptive, lookup_adaptive) - nothing else of `opts`. The server
-// calls it with no request running and re-derives its speculative state after it. The server switches the keys of its
-// own options itself and never passes them: prefix-cache-gb, prefix-cache-disk-gb, and on a server of several requests
-// prefill-chunk and spec-fixed-k.
+// Applies `settings` (a JSON object, its keys b70-serve's flags without "--") to the model's copies and to `opts`'
+// drafting (spec, copies) - nothing else of `opts`. The server calls it with no request running. The server switches
+// the keys of its own options itself and never passes them: prefix-cache-gb and prefix-cache-disk-gb.
 using Reconfigure = std::function<Reconfigured(const nlohmann::json& settings, Options& opts)>;
 // The reconfigure route answers loopback clients only: 127.0.0.0/8, ::1 and their IPv4-mapped form.
 bool is_loopback(const std::string& address);
-// The export's identity for system_fingerprint: a hex sha256 over the snapshot's config.json and its weights index
-// (model.safetensors.index.json, else each *.safetensors file's name and size), file names sorted. Empty when the
-// directory has no config.json.
+// The export's identity for system_fingerprint: a hex sha256 over the snapshot's config file and its weights index
+// (server/export_digest.h). Empty when the directory has no config file.
 std::string export_digest(const std::string& snapshot);
 // The responses' system_fingerprint: "b70-<engine version>-" and 16 hex digits of a sha256 over `setup` (every
 // "key=value", in key order). The same setup on the same engine version gives the same string after any restart.
@@ -82,9 +82,11 @@ struct Options {
   std::shared_ptr<ApiKeys> api_keys;
   bool tcp_nodelay = true;
   std::vector<uint32_t> eos_ids;
-  // the model's chat format (template variables, reasoning tags, tool-call syntax);
-  // b70-serve sets it from config.json's model_type. The default is the Qwen path.
-  ChatFormat chat_format;
+  // the model's chat format (template variables, reasoning tags, tool-call syntax); b70-serve sets the served model's
+  // (model/registry.h, chat_format). Null: the model answers no chat routes, they answer 404 and name its own.
+  const Format* chat_format = nullptr;
+  // the served model's presence penalty against loops (model/settings.h, "sampling"); none by default
+  mqb::chat::Presence presence{};
   // what a request that names no temperature / top_p / top_k samples with (parse_request's
   // defaults). b70-serve sets it for every model from its generation_config.json (server::generation_sampling);
   // unset = Sampling{} (greedy unless the request says otherwise).
@@ -93,81 +95,49 @@ struct Options {
   // request body, prompt and generated ids, the generated text.
   std::string log_requests_dir;
   // --session-record: append each finished request's new token ids to the recording file under the store
-  // directory (server::SessionRecord). Null (the default): nothing is recorded.
-  std::shared_ptr<SessionRecord> session_recorder;
-  std::shared_ptr<SessionLookup> session_lookup;
+  // directory (mqb::speculation::SessionRecord). Null (the default): nothing is recorded.
+  std::shared_ptr<mqb::speculation::SessionRecord> session_recorder;
+  std::shared_ptr<mqb::speculation::SessionLookup> session_lookup;
   // the prefix cache's byte budget (0 = off: reset() and a full prefill per
   // request, exactly the server before it) and the pinned host allocator it draws from.
   size_t prefix_cache_bytes = 0;
-  HostAlloc* prefix_alloc = nullptr;
-  // The disk tier behind the prefix cache (prefix_disk.h): every entry also goes to a directory and survives eviction
+  mqb::mnemosyne::HostAlloc* prefix_alloc = nullptr;
+  // The disk tier behind the prefix cache (mqb/mnemosyne/prefix_disk.h): every entry also goes to a directory and survives eviction
   // from RAM and a restart. Off (an empty dir) by default; needs prefix_cache_bytes != 0.
-  DiskConfig prefix_disk;
+  mqb::mnemosyne::DiskConfig prefix_disk;
   // Opt-in: chat requests feed the last prompt id by a decode replay so that the
   // prompt-end snapshot sits at len - 1 (PrefixSlots). Completions never do.
   bool prefix_split_last = false;
   // a prefix cache hit never resumes from state decode wrote: a follow-up turn over an earlier answer restores the last
   // prompt-pass snapshot before it and the prompt pass computes the answer again (PrefixSlots' recompute_answers)
   bool recompute_answers = false;
-  // `--spec mtp`: with an MTP engine (mtp_k() > 0), choose each iteration's K
-  // per request (server::AdaptiveK, K <= min(mtp_adaptive.max_k, mtp_k())). Off: every
-  // iteration drafts mtp_k().
-  bool mtp_auto = false;
-  AdaptiveKOptions mtp_adaptive;
-  // external drafts: prompt-lookup speculative decoding. Each iteration's drafts
-  // are the continuation of the longest earlier match (>= lookup_min_match ids) of the
-  // request's own ids (server::PromptLookup over the prompt and every id kept so far),
-  // verified by EngineIface::step_drafts; K per iteration from a per-request
-  // server::AdaptiveK over lookup_adaptive (its cost table's drafts free: MtpCost::
-  // with_free_drafts). Needs an engine with verify_k() > 0 and mtp_k() == 0 (one proposer
-  // per server); the Server constructor refuses anything else. Off: nothing here runs.
-  bool spec_lookup = false;
-  uint32_t lookup_min_match = 3;
-  // Seed each request's matcher with the generated ids of this many earlier requests (each
-  // behind a PromptLookup::boundary(), before the prompt): what a client's re-rendered
-  // history drops (reasoning) stays matchable. 0: the matcher holds the prompt only and is
-  // reused across requests from the common prefix.
-  uint32_t lookup_history = 0;
-  AdaptiveKOptions lookup_adaptive;
-  // prompt lookup inside DFlash. Each iteration first asks
-  // server::LookupInDFlash (ENTER >= 8 ids beyond the drafter's window, STAY >= 3 kept) over the request's matcher
-  // (indexed as external lookup's, lookup_history 0): its drafts, when it has any, are verified at K up to mtp_k() with
-  // the drafter's draft pass skipped; otherwise the iteration is a DFlash one at K from mtp_auto's AdaptiveK (which
-  // only DFlash iterations feed). Through EngineIface::step_drafts_or_many; needs an engine with mtp_k() > 0 and
-  // dflash_window() > 0, and not spec_lookup - the Server constructor refuses anything else. Off: nothing here runs.
-  bool spec_dflash_lookup = false;
-  // ... the ids ENTER needs until the request has copied a passage (LookupInDFlashOptions::first_match), and under the
-  // scheduler whether a request's copy is priced against its drafter's drafts and dealt rows by its own odds
-  // (SchedulerOptions::dflash_lookup_deal)
-  uint32_t spec_dflash_first_match = LookupInDFlash::kEnterMatch;
-  bool spec_dflash_deal = false;
-  // under `--spec auto` / `mtp`: prompt lookup inside MTP. spec_dflash_lookup's policy
-  // with no window (the head attends to the whole context: any earlier source counts) and K up to mtp_k(); without
-  // lookup drafts the iteration is an MTP one - the per-step draft choice (server::StepK) for greedy requests where
-  // mtp_auto has it, AdaptiveK otherwise, each fed only by its own iterations. Through
-  // EngineIface::step_drafts_or_chosen; needs an engine with mtp_lookup(), one request a card, and
-  // neither spec_lookup nor spec_dflash_lookup - the Server constructor refuses anything else.
-  bool spec_mtp_lookup = false;
+  // The drafting as the ready line says it ("off", "dflash, up to 7 drafts ..."), and whether a request's own earlier
+  // text is a source of drafts - what the copies of the model were given (mqb::berghain::Round); the server says it only.
+  std::string spec = "off";
+  bool copies = false;
   // How b70-serve runs the model on the cards, for the startup line ("1 card", "pp - ...", "replica - ..."); empty
   // when the family's own runner says it.
   std::string parallel_desc;
+  // What the start settled, a JSON object: GET /v1/status answers it as `start`. Empty: no such member.
+  std::string started;
   // POST /v1/control/reconfigure's settings (b70-serve sets it where its engine switches some in place); empty: the
   // route answers that this server switches nothing in place.
   Reconfigure reconfigure;
-  // --prefill-chunk (SchedulerOptions::prefill_rows): the most prompt ids a prefill
-  // call gives one request and the rows of a prompt pass, a multiple of 64 up to the engine's planned width; 0 = the
-  // engine's own.
-  uint32_t prefill_chunk = 0;
-  // the vision side (server/images.h) where b70-serve loads the model's vision tower (unless
-  // --vision off): a chat request's image parts are encoded and the engine given their rows and positions
-  // (EngineIface::set_media). Null: image parts are refused.
-  std::shared_ptr<VisionIface> vision;
+  // What turns a request's files - a chat request's image parts, the files of the model's own routes - into rows of its
+  // prompt (ServedCopy::set_media). Null, or a kind it does not take: such files are refused.
+  std::shared_ptr<mqb::media_tower::Encoder> media;
+  // The model's own routes (null: none) and a hidden row's width. `routes` outlives the server.
+  const model::Routes* routes = nullptr;
+  uint32_t route_width = 0;
+  // The bytes of files, as their plans hold them (a clip's decoded samples), that the requests of `routes` being answered
+  // hold together at most; a request past it gets a 503.
+  size_t route_files_most = size_t(2) << 30;
   // --limit-mm-per-prompt '{"image": N}' (vLLM's flag): the most images a request may hold; a request of more is
-  // refused (400) before any of them is read. 64: about the 60 screenshots of 1,920 x 1,080 the vision side keeps
+  // refused (400) before any of them is read. 64: about the 60 screenshots of 1,920 x 1,080 the cache of rows keeps
   // features for (an agent re-sends every earlier one each turn, and past that it encodes them all again every turn),
   // the 71 such screenshots a one-card Qwen3.8-27B context holds with the tower (145,152 positions); a request of 64
   // fresh images at the decoder's worst (a 100 MP progressive JPEG of 99 scans, ~6.5 s) would be ~7 minutes of one
-  // thread's decode: the request's pixels and decode time are limited besides (below, VisionIface::kRequestPixels).
+  // thread's decode: the request's pixels and decode time are limited besides (mqb::media_tower::Info::request_most and below).
   uint32_t image_limit = 64;
   // The seconds a request's images may spend decoding (each decode timed, not its wait for room or the tower): once
   // they are past it the images after are refused (400). 30: a request of the largest pictures decodes 4 or 5 of them,
@@ -180,7 +150,7 @@ struct Options {
   // OTLP/HTTP JSON to this URL (server/trace.h). Empty: nothing traced, no exporter thread.
   std::string otlp_traces_endpoint;
   size_t otlp_queue_spans = 4096;   // the most spans queued for the exporter before a request's are dropped
-  // B70_LOOP_GUARD (on unless it says off): a chat request whose ids cycle verbatim (server/loop_guard.h) has its reasoning ended, or in the answer
+  // B70_LOOP_GUARD (on unless it says off): a chat request whose ids cycle verbatim (mqb/chat/loop_guard.h) has its reasoning ended, or in the answer
   // is stopped with "length". Not for a request with ignore_eos (a fixed-length run, where the model may write new
   // turns). false: nothing is checked.
   bool loop_guard = true;
@@ -203,9 +173,6 @@ struct Options {
   std::string thinking_dir, thinking_key_file;
 };
 
-struct BatchEngineIface;
-class Scheduler;
-
 // The listener while the model loads: b70-serve starts it on Options' host and port before the load and stops it just
 // before Server::listen() binds the same port. GET /health and GET /ready answer 503 {"status":"loading"}, GET /version
 // the version, /v1/models and the completion routes 503 - a client polling /health (or /v1/models) gets 200 only from
@@ -224,12 +191,10 @@ class LoadingListener {
 
 class Server {
  public:
-  // Every request goes through server::Scheduler over `batch` (cli::SlotsEngineT: one slot or several on a card or a tp
-  // pair; cli::ReplicaEngine: one engine per card): up to slots() at once, each granted a slot, its prefix cache per
-  // slot (PrefixSlots over the one host store), --prefix-split-last, MTP / prompt lookup per request, a
-  // client disconnect cancelling its request. `deps.engine` is not driven (only its properties are read).
-  Server(Deps deps, Options opts, BatchEngineIface* batch)
-      pre(batch != nullptr);
+  // Every request goes through mqb::scheduler::MQBScheduler over the places of the model's copies: up to places.slots() at once,
+  // each granted one, its prefix cache per place (PrefixSlots over the one host store), --prefix-split-last, a client's
+  // disconnect cancelling its request. `places` and what it names outlive the server.
+  Server(Deps deps, Options opts, mqb::serve::Places& places);
   ~Server();
 
   bool listen();
@@ -260,17 +225,19 @@ class Server {
       size_t from = 0, to = std::string::npos;
     };
     std::vector<Block> blocks;
-    uint32_t open_calls = 0;   // the tool calls its open reasoning ended in (server/toolcall.h)
+    uint32_t open_calls = 0;   // the tool calls its open reasoning ended in (mqb/chat/parser.h)
     double t_first_token = 0;
     double t_reasoning_end = 0;   // chat: when the last id whose text was reasoning came (usage.reasoning_tokens)
     // The host stages (steady seconds): the prompt's rendering begun, the template rendered, the prompt tokenized, the
     // prefix session begun (restore + prefill).
     double t_generate = 0, t_rendered = 0, t_encoded = 0, t_begun = 0;
-    PrefixReport prefix;
+    mqb::mnemosyne::PrefixReport prefix;
     int slot = -1;         // the slot that served it (-1: never granted one)
     double t_granted = 0;  // the scheduler granted it a slot (steady seconds; 0: never)
-    SessionLookupCounts session_lookup;
+    mqb::scheduler::SessionLookupCounts session_lookup;
     std::string sampling;   // how its ids were chosen, for its line in the log
+    uint32_t steps = 0;     // Finish's: the steps that wrote its ids, and the drafts verified in them
+    std::vector<mqb::scheduler::DraftCounts> drafts;
     // --metrics: the request's speculative iterations, their drafted ids and the drafts kept (its trace's decode span).
     uint32_t spec_rounds = 0, spec_drafted = 0, spec_accepted = 0;
     void spec_step(uint32_t drafted, uint32_t kept) {
@@ -300,21 +267,27 @@ class Server {
 
   // The request's prompt text; a format that builds it in pieces (Qwen4) also returns them in `pieces` (else empty: the
   // text is encoded whole), and its image parts' URLs in `images` in the order of their pads. Image parts are refused
-  // (BadRequest) without a vision side.
+  // (BadRequest) by a server that takes none.
   std::string render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images);
-  // The encoded prompt's images read as far as their headers (VisionIface::probe, into `probes`), nothing decoded, and
-  // the prompt with each image's pad expanded to its tokens (/tokenize's ids). Refused (BadRequest) before any header
-  // is read for more images than --limit-mm-per-prompt, then for an image whose URL or header the vision side refuses
-  // (naming it), for images whose tokens leave the prompt no room in `max_len` for a generated token, and for a prompt
-  // whose pads are not one an image (its text holds the image token).
-  std::vector<uint32_t> probe_images(const std::vector<uint32_t>& ids, const std::vector<std::string>& images,
-                                     uint32_t max_len, std::vector<VisionIface::Probe>& probes);
-  // The encoded prompt with its images encoded and expanded (server/images.h) - after the request's admission: without
-  // images, `ids` as they are, no keys and no media. An image the vision side refuses is the request's 400, naming it;
-  // `gone` is asked before each image and before each tower run (ClientGone: the images after it are not encoded).
-  ImagePrompt with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images,
-                          const std::vector<VisionIface::Probe>& probes, std::function_ref<bool()> gone,
-                          Outcome::Images& times);
+  // An image part of a request: its bytes as sent, still encoded, and what its header says.
+  struct Picture {
+    std::vector<uint8_t> bytes;
+    mqb::media_tower::Probed probed;
+    mqb::media_tower::File file() const { return {.kind = mqb::media_tower::Kind::Image, .bytes = bytes}; }
+  };
+  bool sees() const { return opts_.media && opts_.media->takes(mqb::media_tower::Kind::Image); }   // image parts are taken
+  // The encoded prompt's images, read as far as their headers into `pictures`, nothing decoded, and the prompt with each
+  // image's pad expanded to its tokens (/tokenize's ids). Refused (BadRequest) before any header is read for more images
+  // than --limit-mm-per-prompt, then for an image whose URL or header is wrong (naming it), for images whose tokens leave
+  // the prompt no room in `max_len` for a generated token, and for a prompt whose pads are not one an image (its text
+  // holds the image token).
+  std::vector<uint32_t> probe_images(const std::vector<uint32_t>& ids, std::vector<std::string> urls, uint32_t max_len,
+                                     std::vector<Picture>& pictures);
+  // The encoded prompt with its images encoded and placed (mqb::media_tower::place) - after the request's admission: without
+  // images, `ids` as they are, no keys and no files. An image that is refused is the request's 400, naming it; `gone` is
+  // asked before each image and while one waits (ClientGone: the images after it are not encoded).
+  mqb::media_tower::Placed with_images(std::vector<uint32_t> ids, std::span<const Picture> pictures,
+                                 std::function_ref<bool()> gone, Outcome::Images& times);
   // submit (throws BadRequest, or Busy when the queue is full, or for an image request when every
   // image place is taken, before its images are decoded), then wait for the request's deltas; `emit` returns false, or `gone` (asked during its images, and
   // polled while nothing arrives) true, when the client is gone (the request is then cancelled).
@@ -328,6 +301,20 @@ class Server {
   // --request-timeout: the reply of a request whose time ran out before it started (in the queue, or reading its
   // images): no output, finish_reason "timeout", streamed or not.
   void late_reply(httplib::Response& response, const Request& parsed, double t_start);
+  // The request's API key, its name and limits checked (the pre-routing check let it in); null keys: none. False: it
+  // was refused, and `response` says so.
+  bool admit(const httplib::Request& request, httplib::Response& response, bool messages, double t_start,
+             std::shared_ptr<KeyUse>& key);
+  // A request counted among the ones a control route waits for, until the last copy of what this returns is gone: the
+  // scheduler it may use until then in `sched`. Waits while a control route has its turn.
+  std::shared_ptr<void> count_run(mqb::scheduler::MQBScheduler*& sched);
+  // The model's own routes (model/routes.h). answer_route: a request of route `route`, or an array of them: planned,
+  // its files encoded, its runs read by the scheduler beside every other request's, the body written from their rows.
+  struct RoutedRun;
+  void add_model_routes();
+  void answer_route(const httplib::Request& request, httplib::Response& response, uint32_t route);
+  std::string read_routed(uint32_t route, const std::string& body, std::function_ref<bool()> gone, Outcome& outcome,
+                          std::map<std::string, uint64_t>& counts);
   bool bind();
   enum class Route { Completions, Chat, Messages };
   void handle(const httplib::Request& request, httplib::Response& response, Route route);
@@ -346,11 +333,11 @@ class Server {
   void you_make_me_wanna_hiss(const httplib::Request& request, httplib::Response& response);
   void reconfigure(const httplib::Request& request, httplib::Response& response);
   void reset_to_load(const httplib::Request& request, httplib::Response& response);
-  // The keys of the server's own options in a reconfigure's settings (prefix-cache-gb, prefix-cache-disk-gb,
-  // prefill-chunk and spec-fixed-k), applied to opts_ or refused into `done`; the other keys stay in `settings`.
+  // The keys of the server's own options in a reconfigure's settings (prefix-cache-gb, prefix-cache-disk-gb), applied
+  // to opts_ or refused into `done`; the other keys stay in `settings`.
   void own_settings(nlohmann::json& settings, Reconfigured& done);
   // The scheduler (and the prefix cache per slot) over opts_; the restart after a
-  // control route stops it, puts the engine back to its loaded state and starts it again, the cache empty (`restart`:
+  // control route stops it, puts the copies back to their loaded state and starts it again, the cache empty (`restart`:
   // a disk tier that cannot start again leaves it in RAM alone).
   void start_scheduler(bool restart);
   void restart_scheduler();
@@ -358,9 +345,6 @@ class Server {
   // wait for end_turn(). With `if_idle` it is not taken (false) while a request runs or another turn is held.
   bool batch_turn(bool if_idle);
   void end_turn();
-  // The speculative state the options and the engine decide (the constructor's checks, lookup inside DFlash / MTP,
-  // the per-step draft choice) - at construction and after a reconfigure.
-  void configure_spec();
   void log_request(const Request& r, const std::string& body, double t_start, const Outcome& outcome);
   // --metrics: a finished request into the counters and histograms; meter_failed: one that failed with no outcome (an
   // engine error, or `gone`: cancelled before its prefill).
@@ -383,24 +367,23 @@ class Server {
   // The request's sampling with the server-side penalties (with_loop_default: the model's loop default for the
   // prompt's mode unless the override names presence_penalty), the tool-call markers set in `seen` for the exemption.
   Sampling request_sampling(const Request& r, const std::string& prompt, SeenIds& seen);
-  // Muse Glimmer 1.5's marker ids and header rules, read from the tokenizer once (null: a marker is not one id).
-  struct MuseIds;
-  const MuseIds* muse_ids();
+  // The ids of the markers the format reads by id (Format::markers) and its header rules, read from the tokenizer once
+  // (null: a marker is not one id).
+  struct MarkIds;
+  const MarkIds* mark_ids();
   // The guard of one chat request (null when neither the loop guard nor a budget applies to it).
   std::unique_ptr<LoopGuard> make_guard(const Request& r, const std::string& prompt) const;
   // A chat request that names tools and does not forbid their calls (tool_choice none).
   static bool may_call(const Request& r);
-  // The most ids of reasoning the request gets (< 0: no cap): its reasoning_budget, else the server's; 0 for Muse with
-  // thinking off and tools to call.
+  // The most ids of reasoning the request gets (< 0: no cap): its reasoning_budget, else the server's; 0 where the
+  // format closes a reasoning at once (Format::closes_reasoning).
   int64_t reasoning_budget(const Request& r) const;
   // tool_choice (Request::ToolChoice) on one chat request's text rules and sampling: none's call markers banned from
-  // the first id and its calls in open thinking left as reasoning, required's or a named tool's ToolOpener set; Muse's
-  // header rules (HeaderRules, read against `seen`), also under auto. Where a
-  // ban may apply, a greedy request on an engine that redraws banned ids (`redraws`) keeps `s` and gets
-  // TextRouter::masked; any other samples on the host.
+  // the first id and its calls in open thinking left as reasoning, required's or a named tool's ToolOpener set; the
+  // header rules of a format whose calls are messages (HeaderRules, read against `seen`), also under auto.
   void tool_choice_setup(const Request& r, const std::string& prompt, TextRouter& text, Sampling& s,
-                         const SeenIds& seen, bool redraws);
-  // Structured output (server/structured_output.h): the request's grammar over its output (null: it asks for none),
+                         const SeenIds& seen);
+  // Structured output (mqb/chat/structured_output.h): the request's grammar over its output (null: it asks for none),
   // compiled once a spec and kept; `prompt` says whether the output opens in the reasoning. Throws BadRequest.
   std::unique_ptr<grammar::Constraint> make_constraint(const Request& r, const std::string& prompt);
   // The ids of the call the request's ToolOpener writes now (it is due); its markers from the answer start on banned.
