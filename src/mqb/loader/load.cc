@@ -562,8 +562,8 @@ void allocate(Table& card, l0::Context& ctx) {
     for (Slot::Plane& p : s->plane) {
       if (p.bytes == 0 || p.at) continue;
       const bool host = s->place == Place::Host;
-      p.own = std::make_shared<l0::Mem>(ctx, host ? l0::MemKind::Host : l0::MemKind::Device, std::max(p.bytes, kLine),
-                                        host ? size_t(2) << 20 : kLine, l0::Holds::Weights);
+      p.own = std::make_shared<l0::Mem>(ctx, host ? l0::MemKind::HostLocked : l0::MemKind::Device,
+                                        std::max(p.bytes, kLine), host ? size_t(2) << 20 : kLine, l0::Holds::Weights);
       p.at = p.own->ptr();
     }
 }

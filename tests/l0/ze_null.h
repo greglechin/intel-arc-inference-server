@@ -85,6 +85,9 @@ void silent(bool on);
 // ranges too; a copy past an allocation's end or to an address with nothing mapped ends the test with its place. Off
 // (the default): what the first lines of this file say.
 void whole(bool on);
+// On: zeMemAllocHost takes no memory of the caller's. Off (the default): it does, and the allocation's line ends in
+// "of the caller's".
+void refuse_theirs(bool on);
 // `n` bytes of a card's, a host's or a mapped range's memory at the address the engine uses, as they are now; work that
 // still waits has not written them. The test ends where the bytes are not kept.
 void read(const void* p, void* to, size_t n);

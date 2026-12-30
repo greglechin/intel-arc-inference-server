@@ -50,7 +50,7 @@ struct NoTemplate : mqb::chat::TemplateIface {
   }
 };
 
-// the prefix cache's pinned host memory. l0::MemKind::Host allocations of the
+// the prefix cache's pinned host memory. l0::MemKind::HostLocked allocations of the
 // whole budget at server start (~100 ms per GiB to allocate, too slow
 // per entry), carved first-fit in 64 KiB units with coalescing frees. Host-resident and
 // device-visible, so the engine's snapshot copies run at 12-14 GB/s.
@@ -71,7 +71,7 @@ struct PinnedAlloc : mqb::mnemosyne::HostPieces {
   PinnedAlloc(l0::Context& ctx, size_t bytes) : mqb::mnemosyne::HostPieces(kUnit), ctx_(ctx) {
     for (size_t left = bytes / kUnit * kUnit; left > 0;) {
       const size_t n = left < kPiece ? left : kPiece;
-      pieces_.push_back({std::make_unique<l0::Mem>(ctx, l0::MemKind::Host, n, kUnit), n});
+      pieces_.push_back({std::make_unique<l0::Mem>(ctx, l0::MemKind::HostLocked, n, kUnit), n});
       add_piece(pieces_.back().mem->as<uint8_t>(), n);
       bytes_ += n;
       left -= n;
@@ -103,7 +103,7 @@ struct PinnedAlloc : mqb::mnemosyne::HostPieces {
     if (coming_ == pieces_.size()) return false;
     move_ = std::async(std::launch::async, [this, n = pieces_[coming_].bytes]() -> std::unique_ptr<l0::Mem> {
       try {
-        return std::make_unique<l0::Mem>(ctx_, l0::MemKind::Host, n, kUnit);
+        return std::make_unique<l0::Mem>(ctx_, l0::MemKind::HostLocked, n, kUnit);
       } catch (const std::exception&) {   // the system has none after all
         return nullptr;
       }

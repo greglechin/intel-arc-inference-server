@@ -48,6 +48,7 @@ struct Alloc {
   bool host = false;   // the host may read and write it
   uint8_t* kept = nullptr;   // card memory: the bytes copies, fills and answers left there; null: none kept
   bool virt = false;         // an address range: its memory is mapped in parts
+  bool theirs = false;       // the caller's memory (zeMemAllocHost): freeing the allocation leaves it
 };
 struct Device {
   uint32_t card = 0;
@@ -190,6 +191,7 @@ struct State {
   std::vector<Host> hosts;
   std::vector<long> blocked;                            // the threads that stand in a call that has not ended
   bool silent = false;                                  // ze_null::silent
+  bool refuses_theirs = false;                          // ze_null::refuse_theirs
   bool whole = false;                                   // ze_null::whole
   bool words = false;                                   // ze_null::words
   std::set<const Phys*> phys;                           // the physical memory there is
@@ -618,15 +620,19 @@ void* reserve(size_t size, bool host, size_t align = 0) {
   if (at != raw + more) munmap(at + size, size_t(raw + more - at));
   return at;
 }
-ze_result_t alloc(uint32_t card, const char* kind, size_t size, size_t align, bool host, void** out) {
+// `theirs`: the caller's memory to take in place of the driver's own.
+ze_result_t alloc(uint32_t card, const char* kind, size_t size, size_t align, bool host, void** out,
+                  void* theirs = nullptr) {
   const std::lock_guard lock(st().mu);
-  void* p = reserve(size, host, align);
+  if (theirs && st().refuses_theirs) return ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY;
+  void* p = theirs ? theirs : reserve(size, host, align);
   if (p == nullptr) return ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY;
   const bool keeps = !host && (st().whole || size <= kKeptAlloc);
   auto* kept = keeps ? static_cast<uint8_t*>(reserve(size, true)) : nullptr;
   if (keeps && kept == nullptr) return ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY;
   Alloc a{size, next_name(card, kind), host, kept};
-  say(card, "alloc " + a.name + " " + std::to_string(size));
+  a.theirs = theirs != nullptr;
+  say(card, "alloc " + a.name + " " + std::to_string(size) + (theirs ? " of the caller's" : ""));
   st().allocs[reinterpret_cast<uintptr_t>(p)] = std::move(a);
   *out = p;
   return ZE_RESULT_SUCCESS;
@@ -974,6 +980,10 @@ void whole(bool on) {
   const std::lock_guard lock(st().mu);
   st().whole = on;
 }
+void refuse_theirs(bool on) {
+  const std::lock_guard lock(st().mu);
+  st().refuses_theirs = on;
+}
 void read(const void* p, void* to, size_t n) {
   const std::lock_guard lock(st().mu);
   for (size_t done = 0; done < n;) {
@@ -1197,8 +1207,11 @@ ze_result_t zeMemAllocDevice(ze_context_handle_t, const ze_device_mem_alloc_desc
     }
   return alloc(device_of(d)->card, "dev", size, align, false, p);
 }
-ze_result_t zeMemAllocHost(ze_context_handle_t, const ze_host_mem_alloc_desc_t*, size_t size, size_t align, void** p) {
-  return alloc(kHost, "host", size, align, true, p);
+// With compute-runtime's ZEX_HOST_MEM_ALLOC_FLAG_USE_HOST_PTR (zex_memory.h) the memory at *p, which stays the
+// caller's.
+ze_result_t zeMemAllocHost(ze_context_handle_t, const ze_host_mem_alloc_desc_t* asked, size_t size, size_t align,
+                           void** p) {
+  return alloc(kHost, "host", size, align, true, p, asked->flags & ZE_BIT(30) ? *p : nullptr);
 }
 ze_result_t zeMemAllocShared(ze_context_handle_t, const ze_device_mem_alloc_desc_t*, const ze_host_mem_alloc_desc_t*,
                              size_t size, size_t align, ze_device_handle_t d, void** p) {
@@ -1208,7 +1221,7 @@ ze_result_t zeMemFree(ze_context_handle_t, void* p) {
   const std::lock_guard lock(st().mu);
   const auto it = st().allocs.find(reinterpret_cast<uintptr_t>(p));
   if (it == st().allocs.end()) return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-  munmap(p, std::max<size_t>(it->second.size, 1));
+  if (!it->second.theirs) munmap(p, std::max<size_t>(it->second.size, 1));
   if (it->second.kept) munmap(it->second.kept, std::max<size_t>(it->second.size, 1));
   st().allocs.erase(it);
   return ZE_RESULT_SUCCESS;

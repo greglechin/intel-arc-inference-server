@@ -5,7 +5,7 @@
 #include "l0/context.h"
 
 namespace l0 {
-enum class MemKind { Device, Host, Shared, Reserved };
+enum class MemKind { Device, Host, Shared, HostLocked, Reserved };
 // What card memory holds: rows the kernels write and read, or weights, which are written once (compress_weights).
 enum class Holds : uint8_t { Rows, Weights };
 
@@ -13,6 +13,10 @@ enum class Holds : uint8_t { Rows, Weights };
 // host-resident and device-visible; Shared migrates (used for the control block).
 // Host memory is the driver's own: no change of the process's pages takes it from a card in the middle of a copy. Short
 // of memory the machine may swap it out, and the driver stops a card meanwhile (common/host_memory.h).
+// HostLocked is such Host memory too, until lock_host_memory() asks for the other trade: the process's own pages,
+// locked against swap (mlock() does nothing on the driver's) and mapped for every card of the context. The lock stops
+// swap, not moves: the kernel may still move a page (memory compaction does, vm.compact_unevictable_allowed), and then
+// the allocation is taken from the cards and mapped again.
 // Reserved is an address range with nothing mapped (zeVirtualMemReserve, the size rounded up to the device's page for
 // it): mqb::mnemosyne::ElasticKv maps the card's physical memory into it and out of it, and unmaps it all before the range
 // is freed.
@@ -47,13 +51,22 @@ class Mem {
   MemKind kind_;
   size_t bytes_;
   void* ptr_ = nullptr;
-  size_t reserved_ = 0;   // Reserved: the range's bytes
+  size_t reserved_ = 0;   // Reserved: the range's bytes; HostLocked: the locked pages', 0: it is Host memory
 };
 
 inline uint8_t* at(const Mem& m, size_t off) { return m.as<uint8_t>() + off; }
 
 // The bytes from `p` to the end of the allocation it lies in; 0: the driver knows none there (a reserved range).
 size_t bytes_behind(const Context& ctx, const void* p);
+
+// From this call on, HostLocked memory is locked where the memlock limit (RLIMIT_MEMLOCK, its soft value raised to the
+// hard one here) has room for it, allocation by allocation; the rest is Host memory, as all of it is before the call.
+void lock_host_memory();
+struct HostLock {
+  size_t locked = 0, plain = 0;   // the bytes of the HostLocked allocations there are: locked, and Host memory
+  size_t limit = 0;               // the memlock limit; SIZE_MAX: none
+};
+HostLock host_lock();
 
 // From this call on, Device memory for weights (Holds::Weights, what the loader fills) is asked for with the driver's
 // memory compression (`on`, the driver's default and the state before the first call) or without it (a
