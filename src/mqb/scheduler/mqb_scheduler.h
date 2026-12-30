@@ -26,7 +26,7 @@
 //
 // Pages: a request reserves its prompt, a page of output and a step's rows at its grant and grows page by page. For more,
 // idle chats leave the card least recently used first, then the pool borrows from its lender, then the newest request
-// pauses.
+// pauses, whether it writes or its prompt is still read.
 //
 // Threading: submit() and cancel() may be called from any thread. Engine calls and callbacks run on the thread calling
 // tick() (the start() loop in the server, the test's own thread in tests) or, with several copies, on the thread of the

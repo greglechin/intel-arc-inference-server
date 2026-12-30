@@ -164,8 +164,9 @@ runs on the first pair. `--parallel tp` over four cards is refused.
   When the pool is at its most, the newest request pauses: its state and KV rows wait in the prefix cache's host memory
   and it goes on when pages free (the log says `kv pool full with no idle session - ... paused`). Its answer is the one it
   gives without a pause. Where `--prefix-cache-gb` has no room for it, the prompt is read again and the answer so far
-  goes through the decode step, an id at a time, which takes as long as writing it did. Without the prefix cache a request
-  that needs one more page finishes with `length`.
+  goes through the decode step, an id at a time, which takes as long as writing it did. If the newest request's prompt
+  is still being read, that request waits at the head of the queue and reads on from the last snapshot the prefix cache
+  has of it. Without the prefix cache a request that needs one more page finishes with `length`.
 - **Prompts beside decoding.** A long prompt is read in short calls between the decode steps of the running requests, so
   it slows them and does not stop them. A call is planned to take 200 ms beyond the decode step it shares, and longer
   where a call that short would read the prompt at less than six tenths of the model's best rate. Beside a prompt of

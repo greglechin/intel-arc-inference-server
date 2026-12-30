@@ -1519,29 +1519,43 @@ void MQBScheduler::Impl::lost(const ReqP& j, const std::string& error) {
   finish(j, Finish::Error, error);
 }
 
-// A full pool with no idle chat left: the newest writing request on the place's copy leaves it - its state and rows into
-// host memory as the card holds them (SlotCacheIface::park), its pages back, itself at the head of the queue; its grant
-// puts them back and its last ids go in, so its text is the one it writes without a pause. Where the host memory has no
-// room, its prompt is read as at its first grant and every id it kept goes in behind it. False (nothing done) without a
-// store or with no other writing request on the copy.
+// A full pool with no idle chat left: the newest request on the place's copy leaves it, its pages back, itself at the
+// head of the queue. One that writes: its state and rows go into host memory as the card holds them
+// (SlotCacheIface::park); its grant puts them back and its last ids go in, so its text is the one it writes without a
+// pause. Where the host memory has no room, its prompt is read as at its first grant and every id it kept goes in
+// behind it. One whose prompt is still read or restored reads on from its last snapshot, which the prefix cache holds
+// until then. False (nothing done) without a store or with no other request on the copy.
 bool MQBScheduler::Impl::pause(uint32_t slot) {
   if (!chats) return false;
   ReqP newest;
-  uint32_t writing = 0;
+  uint32_t running = 0;
   for (const auto& j : slots) {
-    if (!j || !j->writing() || !together(uint32_t(j->slot), slot)) continue;
-    ++writing;
+    if (!j || !together(uint32_t(j->slot), slot)) continue;
+    ++running;
     if (!newest || j->order > newest->order) newest = j;
   }
-  if (writing < 2) return false;   // alone on the card it would wait for its own pages
-  const uint32_t s = uint32_t(newest->slot), pages = pages_held(s);
+  if (running < 2) return false;   // alone on the card it would wait for its own pages
+  const uint32_t s = uint32_t(newest->slot), pages = pages_held(s), read = newest->prefilled;
+  const bool wrote = newest->writing();
+  uint32_t kept = 0;   // of a prompt: the positions it does not read again
   try {
-    newest->parked_at = copy(s).pos(local(s));
-    newest->parked = cache()->park(s);
+    if (wrote) {
+      newest->parked_at = copy(s).pos(local(s));
+      newest->parked = cache()->park(s);
+    } else if (read != 0) {
+      cache()->settle();   // its last snapshot may still be on its way
+      kept = give(s, UINT32_MAX).restorable;
+    }
   } catch (const std::exception& e) {
     std::print(stderr, "scheduler: a paused request's session on slot {:d} was not saved: {}\n", s, e.what());
   }
   requeue(newest);
+  if (!wrote) {
+    std::print(stderr, "scheduler: kv pool full with no idle session - slot {:d}'s request (the newest, {:d} of its "
+                       "{:d} prompt positions read) waits at the head of the queue: {:d} KV pages back to the pool, "
+                       "the prefix cache holds its first {:d} positions\n", s, read, newest->pass_end, pages, kept);
+    return true;
+  }
   std::print(stderr, "scheduler: kv pool full with no idle session - slot {:d}'s request (the newest) paused: {:d} KV "
                      "pages back to the pool, its {:d} positions {}; it waits at the head of the queue\n",
              s, pages, newest->req.prompt.size(),
@@ -1730,7 +1744,7 @@ bool MQBScheduler::Impl::grow(const ReqP& j, uint32_t upto, bool end) {
     }
     if (!end) return false;       // drafts past the free pages: fewer of them, nothing borrowed for them
     if (borrow(slot)) continue;   // before anyone pauses
-    if (pause(slot)) {            // the newest writing request left the card - this one, or another for it
+    if (pause(slot)) {            // the newest request left the card - this one, or another for it
       if (j->slot < 0 || j->finished()) return false;
       continue;
     }

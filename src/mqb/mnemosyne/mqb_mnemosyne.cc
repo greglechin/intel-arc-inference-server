@@ -406,11 +406,13 @@ uint32_t PrefixSlots::evict(uint32_t slot, uint32_t upto) {
   // restores) and nothing past upto is ever restored by a prompt that ends before it (a recurrent state does not
   // rewind) - held, the session's end would only push out the snapshots other prompts restore from.
   if (s.valid && upto >= s.resident.size()) {
-    const uint64_t h = cache_.keep(s.resident, uint32_t(s.resident.size()), &restore_at);
+    bool snap = false;
+    const uint32_t blocks = cache_.holds(s.resident, uint32_t(s.resident.size()), &snap);
+    // a prompt whose reading stopped between two snapshots goes on from the last one
+    const uint32_t end = snap || s.decoded ? uint32_t(s.resident.size()) : cache_.restores(s.resident).at;
+    const uint64_t h = cache_.keep(s.resident, end, &restore_at);
     if (h != 0) held_.push_back({s.resident, h});
     if (restore_at == 0) {   // what the store has of it instead
-      bool snap = false;
-      const uint32_t blocks = cache_.holds(s.resident, uint32_t(s.resident.size()), &snap);
       std::print(stderr, "prefix cache: slot {:d}'s session ({:d} ids): {:d} of its {:d} blocks stored, no snapshot at "
                          "its end; the store has {:d} entries, {:.2f} of {:.2f} GB\n",
                  slot, s.resident.size(), blocks, s.resident.size() / cache_.block(), cache_.entries(),
