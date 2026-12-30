@@ -17,7 +17,7 @@ sequence's ids, state length, each token's question and its slots (question, slo
 asked ids and their logits or the query), the state rows a read scores, its clips (each `<|audio|>` run's clip - the
 request's media in order, then its spoken questions' in question order - first row and length), and d1's answers and
 usage:
-tests/runtime/d1_decide_test.cc holds the engine's host side (runtime/lfm3/decide.h) to it.
+tests/model/d1/d1_decide_test.cc holds the engine's host side (model/d1/decide.h) to it.
 
 The audio cases' clips are synthetic tones written beside OUT (AUDIO_CLIPS: numpy, seeded; 16-bit PCM WAV at 16 kHz,
 one at 44.1 kHz stereo), named in the requests by file name; d1 reads them itself (`media.read_audio`, `resampled`)

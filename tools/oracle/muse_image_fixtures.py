@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""the image preprocessing fixtures for tests/vision/muse_image_test.cc, from transformers' MuseGlimmerImageProcessor.
+"""the image preprocessing fixtures for tests/model/muse15/muse_image_test.cc, from transformers' MuseGlimmerImageProcessor.
 
-    muse_image_fixtures.py <Muse Glimmer 1.5 snapshot dir> [tests/vision/muse_fixtures] [tests/vision/fixtures]
+    muse_image_fixtures.py <Muse Glimmer 1.5 snapshot dir> [tests/model/muse15/muse_fixtures] [tests/mqb/media_tower/image/fixtures]
 
 Run once with a venv that has transformers 5.27.x, torch, torchvision 0.27 or later (the processor's Lanczos resize of
 a tensor; an older torchvision falls back to bicubic) and pillow; the output is committed. <snapshot dir> holds the
 checkpoint's processor_config.json (MuseGlimmerImageProcessor: patch 14, merge 2, temporal patch 2, at most 4,096
 image tokens, mean and std 0.5, rescale 1/255), which is copied beside the fixtures.
 
-The encoded inputs are tests/vision/fixtures' (tools/oracle/qwen4_image_fixtures.py wrote them: every PNG colour type
+The encoded inputs are tests/mqb/media_tower/image/fixtures' (tools/oracle/qwen4_image_fixtures.py wrote them: every PNG colour type
 and bit depth, tRNS keys, EXIF orientations, JPEG, WebP, GIF, BMP). The sizes that matter to this processor are
 pictures computed from a formula (`pattern`, which the test computes too, so no file holds them): one pixel, under one
 tile, exact tiles, the squares whose two nearest grids keep the aspect ratio equally well, very wide and very tall,
@@ -62,8 +62,8 @@ warnings.filterwarnings("ignore")
 if len(sys.argv) < 2:
     sys.exit(__doc__)
 SNAPSHOT = sys.argv[1]
-OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(_HERE, "../../tests/vision/muse_fixtures")
-QWEN = sys.argv[3] if len(sys.argv) > 3 else os.path.join(_HERE, "../../tests/vision/fixtures")
+OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(_HERE, "../../tests/model/muse15/muse_fixtures")
+QWEN = sys.argv[3] if len(sys.argv) > 3 else os.path.join(_HERE, "../../tests/mqb/media_tower/image/fixtures")
 os.makedirs(OUT, exist_ok=True)
 for name in os.listdir(OUT):
     os.remove(os.path.join(OUT, name))

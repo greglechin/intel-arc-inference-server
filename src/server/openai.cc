@@ -10,7 +10,7 @@
 #include <limits>
 #include <utility>
 
-#include "server/json_exact.h"
+#include "mqb/chat/json_exact.h"
 #include "server/json_struct.h"
 
 namespace server {
@@ -163,7 +163,7 @@ Choice chunk_choice(const Request& r, ChunkDelta delta, const std::string& text)
 
 ToolCallOut tool_call_out(const ToolCall& call) {
   // (A string argument cut inside a character by the model's output must not throw out of the response body: replace.)
-  // An integer of more than 64 bits goes out with the digits the model wrote (server/json_exact.h).
+  // An integer of more than 64 bits goes out with the digits the model wrote (mqb/chat/json_exact.h).
   return {.id = call.id, .function = {call.name, dump_exact(call.arguments)}};
 }
 
@@ -204,7 +204,7 @@ bool reasoning_part(const ojson& part, std::string& reasoning) {
 // Messages as OpenAI clients send them: content may be null, or left out of an assistant turn, which reads as null (a
 // turn holding only tool calls), or a list of text and image parts; tool-call arguments arrive as a
 // JSON string and the chat template iterates them as an object (parsed in its own key order, as vLLM's json.loads, an
-// integer of any length kept digit by digit as Python keeps it: server/json_exact.h).
+// integer of any length kept digit by digit as Python keeps it: mqb/chat/json_exact.h).
 ojson normalize_message(const ojson& message, bool developer_role) {
   ojson out = message;
   // OpenAI's `developer` role is the newer name for `system`: a template that knows `system` only gets that; one
@@ -296,8 +296,7 @@ Request parse_request(const std::string& body, bool chat) { return parse_request
 
 Sampling generation_sampling(const json& g) {
   // a field the file does not name takes Hugging Face's GenerationConfig default (temperature 1.0, top_k 50,
-  // top_p 1.0, repetition_penalty 1.0), not Sampling{}'s request defaults (top_k 20, top_p 0.95). Kolibri-1's file
-  // names all of temperature, top_p and top_k, so their resolved sampling is as before.
+  // top_p 1.0, repetition_penalty 1.0), not Sampling{}'s request defaults (top_k 20, top_p 0.95).
   Sampling s;
   s.temperature = 1.0f;
   s.top_k = 50;
@@ -321,6 +320,7 @@ Sampling generation_sampling(const json& g) {
     if (!is_uint(v)) throw std::invalid_argument("generation_config.json top_k is not a non-negative integer");
     s.top_k = v.get<uint32_t>();
   }
+  if (g.contains("min_p")) s.min_p = static_cast<float>(number("min_p", 0.0, 1.0));
   if (g.contains("repetition_penalty")) {
     // HF accepts any strictly positive float (no upper bound), as does vLLM's request field; so does this.
     const json& v = g.at("repetition_penalty");
@@ -507,7 +507,7 @@ Request parse_request(const std::string& body, bool chat, const Sampling& defaul
     if (!request.at("prompt").is_string()) invalid("prompt must be a string");
     out.prompt = request.at("prompt").get<std::string>();
   }
-  // structured output (server/structured_output.h): a strict schema the grammar cannot enforce is refused here
+  // structured output (mqb/chat/structured_output.h): a strict schema the grammar cannot enforce is refused here
   try {
     if (const auto rf = request.find("response_format"); rf != request.end()) read_response_format(*rf, out.structured);
     if (chat) read_strict_tools(out.tools, out.structured);

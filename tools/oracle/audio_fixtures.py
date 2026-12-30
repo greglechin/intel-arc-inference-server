@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-"""The host fixtures of src/audio (tests/audio/audio_decode_test.cc), small and synthetic (seeded tones, nothing
-downloaded), committed under tests/audio/fixtures.
+"""The host fixtures of src/mqb/media_tower/audio (tests/mqb/media_tower/audio/audio_decode_test.cc), small and synthetic (seeded tones, nothing
+downloaded), committed under tests/mqb/media_tower/audio/fixtures.
 
     python -m tools.oracle.audio_fixtures make [OUT]                 the clips (standard library and ffmpeg)
     python -m tools.oracle.audio_fixtures reference SNAPSHOT [OUT]   what d1's own code makes of them

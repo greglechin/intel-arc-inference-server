@@ -1,4 +1,4 @@
-// the int8 prompt pass's linears (ink_int8.cl + pf_gemm_i8) against the fp32 product of the same int8
+// the int8 prompt pass's linears (linear/prompt_int8_rot256.cl + linear_prompt_int8) against the fp32 product of the same int8
 // weights and bf16 rows: every row's cosine >= 0.9995 at both Ks, rows past the chunk not stored; wr's N 384 stored
 // as 512 zero-padded columns (the GEMM's 256-column work-groups), columns past N not stored.
 #include <bit>
@@ -11,7 +11,7 @@
 #include "check.h"
 #include "common/bf16.h"
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
@@ -45,22 +45,22 @@ int main() {
     l0::Mem xq(ctx, l0::MemKind::Device, size_t(Mp) * K), xs(ctx, l0::MemKind::Device, Mp * 4);
     std::vector<float> y(size_t(Mp) * N, 1234.f);
     auto yd = upload(y);
-    l0::Module m(ctx, kernels::path("ink_int8_K" + std::to_string(K)));
-    auto rot = m.kernel("ink_rot_weight");
+    l0::Module m(ctx, kernels::path("linear_prompt_int8_rot256_K" + std::to_string(K)));
+    auto rot = m.kernel("linear_prompt_int8_rot256_weight");
     rot.group_size(16);
     rot.arg_ptr(0, wd.ptr()); rot.arg_ptr(1, sd.ptr()); rot.arg_ptr(2, w8.ptr()); rot.arg_ptr(3, ws.ptr()); rot.arg(4, columns);
     list.launch(rot, N);
-    auto quant = m.kernel("ink_quant_rot");
+    auto quant = m.kernel("linear_prompt_int8_rot256_quant");
     quant.group_size(16 * K / 256);
     quant.arg_ptr(0, xd.ptr()); quant.arg_ptr(1, xq.ptr()); quant.arg_ptr(2, xs.ptr());
     list.launch(quant, M);
-    l0::Module gm(ctx, kernels::path(kernels::pf_gemm_i8_variant(false)));
-    auto gemm = gm.kernel("pf_gemm_i8");
+    l0::Module gm(ctx, kernels::path(kernels::linear::pf_gemm_i8_variant(false)));
+    auto gemm = gm.kernel("linear_prompt_int8");
     gemm.group_size(512);
     gemm.arg_ptr(0, xq.ptr()); gemm.arg_ptr(1, xs.ptr()); gemm.arg_ptr(2, w8.ptr()); gemm.arg_ptr(3, ws.ptr());
     gemm.arg_ptr(4, yd.ptr());
     gemm.arg(5, M); gemm.arg(6, K); gemm.arg(7, N); gemm.arg(8, K / 2); gemm.arg(9, columns); gemm.arg(10, N);
-    list.launch(gemm, Mp / 256, columns / kernels::kPfGemmI8WgN);
+    list.launch(gemm, Mp / 256, columns / kernels::linear::kPfGemmI8WgN);
     list.copy(y.data(), yd.ptr(), yd.size());
     double worst = 1;
     for (uint32_t r = 0; r < M; ++r) {

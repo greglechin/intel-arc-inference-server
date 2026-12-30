@@ -1,4 +1,4 @@
-// verify_dpas_ablate.cl: src/kernels/attn_verify_dpas.cl (the PAIR / PVX
+// verify_dpas_ablate.cl: src/kernels/attention/rows.cl (the PAIR / PVX
 // split included; the EAGER build, KV_PAGED and the tensor-parallel heads dropped) with one part of the
 // work removed per define - TIMING ONLY, outputs are meaningless (with no define it is bitwise the production kernel
 // at the same levers: tests/kernels/attn_verify_bitwise_test.cc --cand). Every removal is a function of the loop
@@ -66,20 +66,20 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 
 #ifndef M
-#error "attn_verify_dpas: M must be defined"
+#error "attention_rows: M must be defined"
 #endif
 #ifndef CTRL_POS
-#error "attn_verify_dpas: CTRL_POS must be defined (src/kernels/CMakeLists.txt)"
+#error "attention_rows: CTRL_POS must be defined (src/kernels/CMakeLists.txt)"
 #endif
 #ifndef CTRL_NACT
-#error "attn_verify_dpas: CTRL_NACT must be defined (src/kernels/CMakeLists.txt)"
+#error "attention_rows: CTRL_NACT must be defined (src/kernels/CMakeLists.txt)"
 #endif
 #ifndef TGT
-#error "attn_verify_dpas: TGT must be defined (runtime::DecodeScratch::kAttnV2Blocks)"
+#error "attention_rows: TGT must be defined (runtime::DecodeScratch::kAttnV2Blocks)"
 #endif
 #if !defined(KT) || !defined(PACK_H) || !defined(KS) || !defined(DSPLIT) || !defined(QSPLIT) || !defined(PSPLIT) || \
     !defined(KV8)
-#error "attn_verify_dpas: KT, PACK_H, KS, DSPLIT, QSPLIT, PSPLIT and KV8 must all be defined"
+#error "attention_rows: KT, PACK_H, KS, DSPLIT, QSPLIT, PSPLIT and KV8 must all be defined"
 #endif
 #ifndef PAIR
 #define PAIR 0
@@ -88,16 +88,16 @@
 #define PVX 0
 #endif
 #if !((M >= 2 && M <= 8) || M == 16)
-#error "attn_verify_dpas: M is 2..8 (16 for the probe's record)"
+#error "attention_rows: M is 2..8 (16 for the probe's record)"
 #endif
 #if KT != 32 && KT != 64
-#error "attn_verify_dpas: KT is 32 or 64"
+#error "attention_rows: KT is 32 or 64"
 #endif
 #if KS != 1 && KS != 2 && KS != 4 && KS != 8
-#error "attn_verify_dpas: KS is 1, 2, 4 or 8"
+#error "attention_rows: KS is 1, 2, 4 or 8"
 #endif
 #if DSPLIT != 256 && DSPLIT != 128
-#error "attn_verify_dpas: DSPLIT is 256 or 128"
+#error "attention_rows: DSPLIT is 256 or 128"
 #endif
 
 #define Q_HEADS 24
@@ -110,7 +110,7 @@
 #define NKA (KT / 16)                 /* key atoms per tile */
 #define DS (HD / DSPLIT)              /* sub-groups sharing a row block */
 #define NDD (DSPLIT / 16)             /* dim atoms a sub-group owns */
-#define SSCALE 0.0625f                /* attn_v2's form: exp and 1/16 */
+#define SSCALE 0.0625f                /* attention_step_walk's form: exp and 1/16 */
 #if PACK_H
 #define MB ((M + 7) / 8)
 #define RB (GQA * MB)
@@ -119,10 +119,10 @@
 #endif
 #define SPS (RB * DS + PVX)           /* sub-groups a slice */
 #if PAIR && (KT != 32 || DSPLIT != 128)
-#error "attn_verify_dpas: PAIR needs KT 32 and DSPLIT 128"
+#error "attention_rows: PAIR needs KT 32 and DSPLIT 128"
 #endif
 #if PVX && (!PAIR || SPS % 2)
-#error "attn_verify_dpas: PVX needs PAIR and keeps a slice's sub-group count even"
+#error "attention_rows: PVX needs PAIR and keeps a slice's sub-group count even"
 #endif
 #if PAIR && (ABL_KONE || ABL_VONE || ABL_SDUP)
 #error "verify_dpas_ablate: ABL_KONE / ABL_VONE / ABL_SDUP are for the plain lines (PAIR reads V once a slice already)"
@@ -136,7 +136,7 @@
 #define NSG (SPS * KS)
 #define WG (SG * NSG)
 #if WG > 1024
-#error "attn_verify_dpas: more than 1024 lanes a work-group (RB x DS x KS sub-groups of 16)"
+#error "attention_rows: more than 1024 lanes a work-group (RB x DS x KS sub-groups of 16)"
 #endif
 // SLM at the real sizes (the probe's KS 1 PAIR line: the exchange for the pair sub-groups only, no slice merge).
 #define QS_BYTES (RB * NDA * 128 * 2 * (1 + QSPLIT))
@@ -149,12 +149,12 @@
 #define PAIR_BYTES 0
 #endif
 #if QS_BYTES + MERGE_BYTES + PAIR_BYTES > 131072
-#error "attn_verify_dpas: SLM over 128 KB (q staging + slice merge)"
+#error "attention_rows: SLM over 128 KB (q staging + slice merge)"
 #endif
 
 #include "bf16.h"
 #if KV8
-// kv8.cl's binary16 -> fp32, op for op (src/common/kv8.h f16f).
+// attention/cache_int8.cl's binary16 -> fp32, op for op (src/common/kv8.h f16f).
 inline float kv8_f16f(ushort h) {
   const uint e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
   const float v = e == 0u ? (float)m * 5.9604644775390625e-08f
@@ -204,10 +204,10 @@ inline ushort q_lo(float q) { return rne_bf16(q - bf16f(rne_bf16(q))); }
 #if KV8
 #define KV_ARGS __global const char* restrict kv_k, __global const ushort* restrict k_scale, \
                 __global const char* restrict kv_v, __global const ushort* restrict v_scale
-#define ENTRY attn_verify_dpas_kv8
+#define ENTRY attention_rows_kv8
 #else
 #define KV_ARGS __global const ushort* restrict kv_k, __global const ushort* restrict kv_v
-#define ENTRY attn_verify_dpas
+#define ENTRY attention_rows
 #endif
 
 // =============================================================================================

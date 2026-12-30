@@ -47,26 +47,17 @@ void check_parse() {
   CHECK(p.mode == cli::Parallel::Auto && !p.given());
   cli::parse_parallel("tp", p);
   CHECK(p.mode == cli::Parallel::Tp && p.tp() && !p.replica() && p.given());
-  cli::check_tp(p, {});   // plain decode: nothing to refuse
-  CHECK(says([&] { cli::check_tp(p, {true, false}); }, "b70-decode --parallel tp drafts with the MTP head only"));
-  CHECK(says([&] { cli::check_tp(p, {false, true}); }, "it has no --parallel tp"));
   CHECK(says([] { cli::require_two_devices_for_tp(1); }, "--parallel tp needs two GPUs and Level Zero shows 1"));
   cli::require_two_devices_for_tp(2);
   cli::require_not_four_for_tp(2);
   cli::require_not_four_for_tp(3);
   CHECK(says([] { cli::require_not_four_for_tp(4); }, "tp across four cards"));
-  cli::PipelineArgs not_tp;
-  cli::check_tp(not_tp, {true, true});   // not tp: nothing to refuse here
   for (const char* bad : {"0", "2", "3", "", "two", "PP", "TP", "4096"})
     CHECK(says([&] { cli::parse_parallel(bad, p); }, "--parallel expects auto, 1, tp, replica or replica-tp"));
   // replica - one engine per card
   cli::parse_parallel("replica", p);
   CHECK(p.mode == cli::Parallel::Replica && p.replica() && p.given());
   CHECK(says([&] { cli::refuse_replica_in_decode(p); }, "--parallel replica is b70-serve's"));
-  CHECK(says([] { cli::check_replica_model("LlamaForCausalLM", "llama"); },
-             "--parallel replica does not run this model"));
-  CHECK(says([] { cli::check_replica_model("", ""); }, "no readable config.json"));
-  cli::check_replica_model("Qwen3_5ForConditionalGeneration", "Qwen3.8");     // no throw
   CHECK(says([] { cli::require_two_devices_for_replica(1); }, "--parallel replica needs two GPUs"));
   cli::require_two_devices_for_replica(2);
   cli::PipelineArgs none;
@@ -75,36 +66,13 @@ void check_parse() {
 // The served name (cli/served_name.h) and the --spec rule (cli/spec_args.h).
 void check_names_and_spec() {
   CHECK(cli::served_name("urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ") == "urakozz/Qwen3.8-27B-W4A16-g64-AutoRound-GPTQ");
-  CHECK(cli::served_name("/home/u/.cache/huggingface/hub/models--urakozz--Kolibri-1/snapshots/abc/") ==
-        "urakozz/Kolibri-1");
+  CHECK(cli::served_name("/home/u/.cache/huggingface/hub/models--urakozz--My-Model/snapshots/abc/") ==
+        "urakozz/My-Model");
   CHECK(cli::served_name("/data/checkpoints/my-model/") == "my-model");
-  CHECK(cli::served_name("./tests/model/kolibri1") == "kolibri1");
+  CHECK(cli::served_name("./checkpoints/my-model") == "my-model");
 
-  using cli::SpecKind;
-  const cli::Spec q = cli::resolve_spec("auto", false, 0, false);
-  CHECK(q.kind == SpecKind::Mtp && q.adaptive && q.max_k == 3u);
-  const cli::Spec f = cli::resolve_spec("mtp", true, 2, false);
-  CHECK(f.kind == SpecKind::Mtp && f.adaptive && f.max_k == 2u);
-  const cli::Spec d = cli::resolve_spec("dflash", false, 0, true);
-  CHECK(d.kind == SpecKind::DFlash && d.adaptive && d.max_k == 7u);   // the 4-row and 8-row verify lists
-  CHECK(cli::resolve_spec("off", false, 0, false).kind == SpecKind::Off);
-  CHECK(says([] { cli::resolve_spec("mtp", true, 4, false); }, "expects 1..3"));
-  CHECK(says([] { cli::resolve_spec("dflash", true, 16, false); }, "expects 1..15"));
-  CHECK(says([] { cli::resolve_spec("off", true, 2, false); }, "--spec off has none"));
-  CHECK(says([] { cli::resolve_spec("mtp", false, 0, true); }, "--draft-model needs --spec dflash"));
   CHECK(says([] { cli::parse_spec("eagle"); }, "--spec expects auto, off, mtp or dflash"));
   CHECK(says([] { cli::parse_spec("lookup"); }, "got 'lookup'"));
-  // b70-serve's --spec auto on Qwen3.8: the drafter when it is in the HF cache and a card's requests fit its slots.
-  CHECK(cli::auto_keeps_mtp("urakozz/Qwen3.8-27B-DFlash2-W4A16-g64-AutoRound", 1, 4).empty());
-  CHECK(cli::auto_keeps_mtp("z-lab/Qwen3.8-27B-DFlash2", 4, 4).empty());
-  CHECK(cli::auto_keeps_mtp("", 1, 4).find("no DFlash 2 drafter in the HF cache") == 0);
-  CHECK(cli::auto_keeps_mtp("z-lab/Qwen3.8-27B-DFlash2", 5, 4).find("gives a card 5 requests") != std::string::npos);
-  // the same limit on Qwen3.8-Flash-Next / Qwen4-35B-A3B (cli::qwen4exp::auto_keeps_head): tp at 8 requests (4 a card,
-  // the two groups of drafter sessions) takes the drafter, at 16 (8 a card) keeps MTP
-  CHECK(cli::dflash_slots_exceeded(4, 4).empty());
-  CHECK(cli::dflash_slots_exceeded(8, 4) ==
-        "--max-num-seqs gives a card 8 requests at once; the DFlash 2 drafter serves up to 4");
-
 }
 
 // The hardware gate's rule on made-up driver reports: one or two B70s pass, with the smaller card's memory;
@@ -230,9 +198,6 @@ void check_max_num_seqs() {
     limit(cli::Parallel::ReplicaTp, n, 4)();
     CHECK_EQ(cli::check_max_num_seqs(rtp, n, true), n);
   }
-  // Qwen3.8 has sequence slots - several requests a card.
-  CHECK(cli::slots_architecture("Qwen3_5ForConditionalGeneration"));
-  CHECK(!cli::slots_architecture("LlamaForCausalLM"));
 }
 
 // --parallel auto over every model, card count and number of requests. The prompt pass and the asked context are no inputs:
@@ -240,27 +205,40 @@ void check_max_num_seqs() {
 void check_auto() {
   using cli::Parallel;
   struct Want {
-    const cli::ParallelModel& model;
+    const model::Settings& model;
     Parallel two, four_one, four_two, four_many;   // two cards with any requests; four with 1, 2 and 8 or 16
   };
   constexpr Parallel One = Parallel::One, Tp = Parallel::Tp, Pairs = Parallel::ReplicaTp;
-  const Want wants[] = {{cli::kParallelQwen38, Tp, Tp, Pairs, Pairs},     {cli::kParallelQwen4, Tp, Tp, Pairs, Pairs},
-                        {cli::kParallelFlashNext, Tp, Tp, Pairs, Pairs}, {cli::kParallelInkling, Tp, Tp, Tp, Pairs},
-                        {cli::kParallelMuse, Tp, Tp, Tp, Tp},            {cli::kParallelD1, One, One, One, One}};
-  CHECK_EQ(std::size(wants), cli::kParallelModels.size());
+  const Want wants[] = {{model::kQwen38, Tp, Tp, Pairs, Pairs},    {model::kQwen4, Tp, Tp, Pairs, Pairs},
+                        {model::kFlashNext, Tp, Tp, Pairs, Pairs}, {model::kInkling2, Tp, Tp, Tp, Pairs},
+                        {model::kMuse15, Tp, Tp, Pairs, Pairs},    {model::kD1, One, One, One, One},
+                        {model::kMistral5, Tp, Tp, Tp, Tp}};
+  CHECK_EQ(std::size(wants), model::kAllSettings.size());
   for (const Want& w : wants) {
+    const bool tp = w.model.splits.find(2), one_card = w.model.splits.find(1);
     for (const uint32_t n : {1u, 2u, 8u, 16u}) {
       CHECK(cli::choose_parallel(w.model, 1, n).mode == One);
       CHECK(cli::choose_parallel(w.model, 2, n).mode == w.two);
       CHECK(cli::choose_parallel(w.model, 4, n).mode == (n == 1 ? w.four_one : n == 2 ? w.four_two : w.four_many));
       // two cards that cannot reach each other's memory: one, and why
       const cli::ParallelChoice apart = cli::choose_parallel(w.model, 1, n, "no peer access");
-      CHECK(apart.mode == One && (!w.model.tp || apart.why == "no peer access"));
+      CHECK(apart.mode == One && (!tp || apart.why == "no peer access"));
       // an option of one card alone; the model that does not fit one keeps two
       const cli::ParallelChoice held = cli::choose_parallel(w.model, 2, n, "", "an option");
-      CHECK(held.mode == (w.model.one_card ? One : Tp) && (held.why == "an option") == w.model.one_card);
+      CHECK(held.mode == (one_card ? One : Tp) && (held.why == "an option") == one_card);
     }
     for (const uint32_t cards : {1u, 2u, 4u}) CHECK(!cli::choose_parallel(w.model, cards, 1).why.empty());
+    // a mode as given is refused before a card is opened where the model does not run on so many cards
+    for (const Parallel asked : {One, Tp, Parallel::Replica, Pairs}) {
+      const bool runs = asked == One || asked == Parallel::Replica ? one_card : tp;
+      if (runs) cli::check_parallel(asked, w.model);
+      else CHECK(says([&] { cli::check_parallel(asked, w.model); }, one_card ? "use --parallel 1" : "use --parallel tp"));
+    }
+    cli::check_parallel(Parallel::Auto, w.model);
+    // tp as given on four cards is refused, and auto where one card is visible and the model needs two
+    CHECK(says([&] { cli::resolve_parallel(Tp, w.model, 4, 1); }, "tp across four cards"));
+    if (!one_card)
+      CHECK(says([&] { cli::resolve_parallel(Parallel::Auto, w.model, 1, 1); }, "runs on two cards (one card visible)"));
     for (const Parallel asked : {One, Tp, Parallel::Replica, Pairs})   // an asked mode stays
       CHECK(cli::resolve_parallel(asked, w.model, 2, 1) == asked);
   }

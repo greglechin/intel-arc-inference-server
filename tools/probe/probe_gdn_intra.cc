@@ -1,12 +1,12 @@
-// probe_gdn_intra - the GDN intra-chunk stages on REAL inputs, the four production kernels (control: pf_gdn_A,
-// pf_gdn_solve,
-// pf_gdn_wu, pf_gdn_A2_hilo) against the one-launch DPAS arm D-a (pf_gdn_intra.cl).
+// probe_gdn_intra - the GDN intra-chunk stages on REAL inputs, the four production kernels (control: delta_prompt_A,
+// delta_prompt_solve,
+// delta_prompt_wu, delta_prompt_A2_hilo) against the one-launch DPAS arm D-a (delta/prompt_intra.cl).
 //
-// Inputs: a B70_PF_GDN_DUMP directory (runtime/prefill/gdn.cc: gdn<call>_{xb,g,beta}.bin + .txt, the
+// Inputs: a B70_PF_GDN_DUMP directory (mqb/prefill/gdn.cc: gdn<call>_{xb,g,beta}.bin + .txt, the
 // l2normed xb, g_cum and beta of one GDN layer's chunk). Per dump and arm:
 //   * error against an fp64 host walk of the same inputs (exact algebra, no bf16 roundings): A, T,
 //     w, u, A2 (hi + lo) as rel L2 = |x - ref| / |ref| and max = max |x - ref| / max |ref|;
-//   * the production scan (`pf_gdn_scan_dpas_split`) run on the arm's w / u / A2 from a zero state: o and the
+//   * the production scan (`delta_prompt_scan_dpas_split`) run on the arm's w / u / A2 from a zero state: o and the
 //     final state against the fp64 scan, as rel L2 and cosine distance 1 - cos.
 //   The gate: every D-a metric <= 2x the control's.
 // Then time: the control's four launches against D-a's one, interleaved pairs after a warm-up, median of
@@ -27,18 +27,19 @@
 #include <string>
 #include <vector>
 
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/delta/kernels.h"
+#include "kernels/kernels.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/gdn_a2_pack.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/kernels.h"
+#include "mqb/prefill/gdn_a2_pack.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 constexpr uint32_t kDim = 128, kCt = 64;
 constexpr double kQScale = 0.08838834764831845;
 
@@ -195,7 +196,7 @@ Err err(size_t n, const std::vector<double>& ref, F get) {
 }
 
 // --synth K,V,C (Qwen3.8-Flash-Next without its weights): inputs made on the host in the dump's layouts, what
-// pf_gdn_front and pf_gdn_gate write from gdn_chunk_test's fixture - q / k l2-normed per head and v as bf16 words; g the
+// delta_prompt_front and delta_prompt_gate write from gdn_chunk_test's fixture - q / k l2-normed per head and v as bf16 words; g the
 // ascending fp32 sum over each 64-row sub-chunk of negA * softplus(a + dt_bias), beta = sigmoid(b) (a, b bf16 words,
 // negA in [-4, -1]). An even call: dt_bias -4 (long memory, the fixture's); an odd call: dt_bias 0 (fast decay).
 void synthesize(const Shape& sh, int call, std::vector<uint16_t>& xb, std::vector<float>& g, std::vector<float>& beta) {
@@ -266,10 +267,10 @@ int main(int argc, char** argv) {
     if (dir.empty() == (synth_k == 0)) throw std::runtime_error("one of --dump DIR or --synth K,V,C is required");
     l0::Context ctx(0);
     const char* mask = std::getenv("ZE_AFFINITY_MASK");
-    std::printf("# probe_gdn_intra: control (pf_gdn_A, _solve, _wu, _A2_hilo) vs D-a (pf_gdn_intra)\n");
+    std::printf("# probe_gdn_intra: control (delta_prompt_A, _solve, _wu, _A2_hilo) vs D-a (delta_prompt_intra)\n");
     std::printf("# ZE_AFFINITY_MASK=%s, device %s, %d rounds\n", mask ? mask : "(unset)", ctx.name().c_str(), rounds);
-    runtime::prefill::Context cx(ctx);
-    runtime::prefill::KernelCache kc(ctx);
+    mqb::prefill::Context cx(ctx);
+    mqb::prefill::KernelCache kc(ctx);
     bool gate = true;
 
     for (int call : calls) {
@@ -294,16 +295,16 @@ int main(int argc, char** argv) {
       const uint32_t c_file = sh.C;
       if (c_override > 0 && c_override < sh.C) sh.C = c_override;
       const uint32_t H = sh.hv;
-      const std::string wy = kernels::pf_gdn_wy_variant(sh.hk, sh.hv);
-      const std::string scanv = kernels::pf_gdn_scan_variant(sh.hk, sh.hv);
-      const std::string intra = kernels::pf_gdn_intra_variant(sh.hk, sh.hv);
-      l0::Kernel& kA = kc(wy, "pf_gdn_A");
-      l0::Kernel& kS = kc(wy, "pf_gdn_solve");
-      l0::Kernel& kWu = kc(wy, "pf_gdn_wu");
-      l0::Kernel& kA2 = kc(wy, "pf_gdn_A2_hilo");
-      l0::Kernel& kScan = kc(scanv, "pf_gdn_scan_dpas_split");
-      l0::Kernel& kIn = kc(intra, "pf_gdn_intra");
-      l0::Kernel& kInD = kc("pf_gdn_intra_dbg" + kernels::gdn_suffix(sh.hk, sh.hv), "pf_gdn_intra");
+      const std::string wy = kernels::delta::pf_gdn_wy_variant(sh.hk, sh.hv);
+      const std::string scanv = kernels::delta::pf_gdn_scan_variant(sh.hk, sh.hv);
+      const std::string intra = kernels::delta::pf_gdn_intra_variant(sh.hk, sh.hv);
+      l0::Kernel& kA = kc(wy, "delta_prompt_A");
+      l0::Kernel& kS = kc(wy, "delta_prompt_solve");
+      l0::Kernel& kWu = kc(wy, "delta_prompt_wu");
+      l0::Kernel& kA2 = kc(wy, "delta_prompt_A2_hilo");
+      l0::Kernel& kScan = kc(scanv, "delta_prompt_scan_dpas_split");
+      l0::Kernel& kIn = kc(intra, "delta_prompt_intra");
+      l0::Kernel& kInD = kc("delta_prompt_intra_dbg" + kernels::gdn_suffix(sh.hk, sh.hv), "delta_prompt_intra");
 
       // 2C rows for the timing's second width: the dump tiled twice (the same values each half).
       const uint32_t C2 = 2 * c_file, nch2 = (C2 + kCt - 1) / kCt;
@@ -311,7 +312,7 @@ int main(int argc, char** argv) {
       l0::Mem d_xb(ctx, l0::MemKind::Device, size_t(C2) * sh.conv * 2),
           d_g(ctx, l0::MemKind::Device, size_t(C2) * H * 4), d_b(ctx, l0::MemKind::Device, size_t(C2) * H * 4),
           d_A(ctx, l0::MemKind::Device, tri * 4), d_T(ctx, l0::MemKind::Device, tri * 4),
-          d_A2(ctx, l0::MemKind::Device, size_t(nch2) * H * runtime::prefill::kA2HlWords * 4),
+          d_A2(ctx, l0::MemKind::Device, size_t(nch2) * H * mqb::prefill::kA2HlWords * 4),
           d_w(ctx, l0::MemKind::Device, size_t(C2) * H * kDim * 2), d_u(ctx, l0::MemKind::Device, size_t(C2) * H * kDim * 2),
           d_o(ctx, l0::MemKind::Device, size_t(C2) * H * kDim * 4), d_S(ctx, l0::MemKind::Device, size_t(H) * kDim * kDim * 4);
       for (int half = 0; half < 2; ++half) {
@@ -347,7 +348,7 @@ int main(int argc, char** argv) {
         o.u.resize(o.w.size());
         o.o.resize(o.w.size());
         o.S.resize(zero.size());
-        std::vector<uint32_t> hl(size_t(nch) * H * runtime::prefill::kA2HlWords);
+        std::vector<uint32_t> hl(size_t(nch) * H * mqb::prefill::kA2HlWords);
         cx.copy(o.w.data(), d_w.ptr(), o.w.size() * 2);
         cx.copy(o.u.data(), d_u.ptr(), o.u.size() * 2);
         cx.copy(o.o.data(), d_o.ptr(), o.o.size() * 4);
@@ -357,14 +358,14 @@ int main(int argc, char** argv) {
         // unpack A2 = f32(hi) + f32(lo) into the fp32 tile layout
         o.A2.assign(size_t(nch) * H * kCt * kCt, 0.0f);
         for (size_t tl = 0; tl < size_t(nch) * H; ++tl) {
-          const uint32_t* wds = hl.data() + tl * runtime::prefill::kA2HlWords;
+          const uint32_t* wds = hl.data() + tl * mqb::prefill::kA2HlWords;
           float* A2 = o.A2.data() + tl * kCt * kCt;
           for (uint32_t bnt = 0; bnt < 4; ++bnt)
             for (uint32_t bkb = 0; bkb <= bnt; ++bkb)
               for (uint32_t ln = 0; ln < 16; ++ln)
                 for (uint32_t r = 0; r < 8; ++r) {
                   const uint32_t p = ((bnt * (bnt + 1)) / 2 + bkb) * 128 + ln * 8 + r;
-                  const uint32_t hi = wds[p], lo = wds[runtime::prefill::kA2HlLo + p];
+                  const uint32_t hi = wds[p], lo = wds[mqb::prefill::kA2HlLo + p];
                   float* v = A2 + size_t(bnt * 16 + ln) * kCt + bkb * 16 + 2 * r;
                   v[0] = f32(uint16_t(hi)) + f32(uint16_t(lo));
                   v[1] = f32(uint16_t(hi >> 16)) + f32(uint16_t(lo >> 16));

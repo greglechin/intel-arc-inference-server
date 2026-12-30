@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""the hostile image corpus for tests/vision/hostile_image_test.cc.
+"""the hostile image corpus for tests/mqb/media_tower/image/hostile_image_test.cc.
 
-    hostile_image_corpus.py [tests/vision/hostile]
+    hostile_image_corpus.py [tests/mqb/media_tower/image/hostile]
 
 Every file is made here, from nothing (no photograph, nothing downloaded): PIL (any recent release) writes the JPEG,
 GIF and WebP files, and the PNG and BMP files are written byte by byte so a header can lie. The output is committed.
@@ -22,7 +22,7 @@ import zlib
 from PIL import Image
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                           "../../tests/vision/hostile")
+                                                           "../../tests/mqb/media_tower/image/hostile")
 os.makedirs(OUT, exist_ok=True)
 for name in os.listdir(OUT):
     os.remove(os.path.join(OUT, name))

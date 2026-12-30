@@ -4,9 +4,9 @@
 // layer-chunk, so no launch finds the last one's weights in L2) and random bf16 rows; the routes - so the tiles, the
 // expert row counts and the work items - are the dump's.
 //
-//   prod      the production binaries (kernels::qwen4exp::tp_pf_moe_gu_variant / tp_pf_moe_dn_variant, direct)
-//   <tag>     pf_moe_q4gemm.cl built with other register / work-group defines (tools/probe/CMakeLists.txt PFT_ARMS),
-//             work items of its own rows (MI) built on the host from the dump's tiles as pf_moe_sort_mw builds them
+//   prod      the production binaries (kernels::experts::tp_pf_moe_gu_variant / tp_pf_moe_dn_variant, direct)
+//   <tag>     experts/prompt_int4.cl built with other register / work-group defines (tools/probe/CMakeLists.txt PFT_ARMS),
+//             work items of its own rows (MI) built on the host from the dump's tiles as experts_prompt_sort builds them
 //
 // Gate before any time: every arm's h and y equal prod's over every used row as raw 32-bit words. An arm that
 // differs is reported and not timed. Timing: each sample is one arm's walk (gate||up or down) over every layer-chunk
@@ -30,19 +30,18 @@
 #include <string>
 #include <vector>
 
-#include "kernels/prefill/pf_kernels.h"
-#include "kernels/qwen4exp_kernels.h"
+#include "kernels/experts/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
-#include "runtime/prefill/context.h"
-#include "runtime/prefill/kernels.h"
+#include "mqb/prefill/context.h"
+#include "mqb/prefill/kernels.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 constexpr uint32_t E = 512, TK = 10, H = 2560, I = 320, NG = 2 * I, kTm = 32, kNone = 0xFFFFFFFFu, kTileU32 = 136;
 constexpr size_t kGuU32 = size_t(NG / 16) * (H / 64) * kTileU32, kDnU32 = size_t(H / 16) * (I / 64) * kTileU32;
 
@@ -116,7 +115,7 @@ Routes read_routes(const std::string& path) {
 
 uint32_t tmax_of(uint32_t C) { return (C * TK + E * (kTm - 1)) / kTm + (C + kTm - 1) / kTm; }
 uint32_t items_bound(uint32_t C, uint32_t mi) { return (C * TK + E * (mi - 1)) / mi + (C + mi - 1) / mi; }
-// pf_moe_sort_mw's work items at `mi` rows: each block's tiles taken mi rows at a time, NONE to the bound.
+// experts_prompt_sort's work items at `mi` rows: each block's tiles taken mi rows at a time, NONE to the bound.
 std::vector<uint32_t> make_items(const std::vector<uint32_t>& tiles, uint32_t ntiles, uint32_t mi, uint32_t bound) {
   std::vector<uint32_t> it;
   for (uint32_t t = 0; t < ntiles;) {
@@ -140,8 +139,8 @@ struct LayerChunk {
 
 int run(const Routes& rt, uint32_t C, int rounds, uint32_t check_lc, const std::vector<std::string>& want) {
   l0::Context ctx(0);
-  runtime::prefill::Context cx(ctx);
-  runtime::prefill::KernelCache kc(ctx);
+  mqb::prefill::Context cx(ctx);
+  mqb::prefill::KernelCache kc(ctx);
   const uint32_t T = tmax_of(C), rows = T * kTm;
   if (rt.n % C) throw std::runtime_error("the dump's tokens are not whole chunks of C");
   const uint32_t nlc = rt.layers * (rt.n / C);
@@ -184,7 +183,7 @@ int run(const Routes& rt, uint32_t C, int rounds, uint32_t check_lc, const std::
   }
   l0::Mem droute(ctx, l0::MemKind::Device, rt.rows.size() * 4);
   upload(ctx, droute.ptr(), rt.rows.data(), rt.rows.size() * 4);
-  const uint32_t hw = kernels::pf_moe::hdr_words(E), ib64 = items_bound(C, kernels::pf_moe::kItemM);
+  const uint32_t hw = kernels::experts::pf_moe::hdr_words(E), ib64 = items_bound(C, kernels::experts::pf_moe::kItemM);
   l0::Mem hdr(ctx, l0::MemKind::Device, hw * 4), tiles(ctx, l0::MemKind::Device, size_t(T) * 8),
       row_tok(ctx, l0::MemKind::Device, size_t(rows) * 4), pair_row(ctx, l0::MemKind::Device, size_t(C) * TK * 4),
       cnt(ctx, l0::MemKind::Device, size_t((C + 63) / 64) * E * 4), ditems(ctx, l0::MemKind::Device, size_t(ib64) * 16);
@@ -202,10 +201,10 @@ int run(const Routes& rt, uint32_t C, int rounds, uint32_t check_lc, const std::
     if (!want.empty() && std::find(want.begin(), want.end(), t) == want.end() && t != "prod") continue;
     try {
       if (t == "prod")
-        arms.push_back({a, &kc(kernels::qwen4exp::tp_pf_moe_gu_variant(false), "pf_moe_q4gemm"),
-                        &kc(kernels::qwen4exp::tp_pf_moe_dn_variant(false), "pf_moe_q4gemm")});
+        arms.push_back({a, &kc(kernels::experts::tp_pf_moe_gu_variant(false), "experts_prompt_int4"),
+                        &kc(kernels::experts::tp_pf_moe_dn_variant(false), "experts_prompt_int4")});
       else
-        arms.push_back({a, &kc("pft_" + t + "_GU", "pf_moe_q4gemm"), &kc("pft_" + t + "_DN", "pf_moe_q4gemm")});
+        arms.push_back({a, &kc("pft_" + t + "_GU", "experts_prompt_int4"), &kc("pft_" + t + "_DN", "experts_prompt_int4")});
     } catch (const std::exception& e) {
       std::printf("# %s: not built (%s), skipped\n", a.tag, e.what());
     }
@@ -214,10 +213,10 @@ int run(const Routes& rt, uint32_t C, int rounds, uint32_t check_lc, const std::
   std::map<uint32_t, uint32_t> bound;
   for (const Built& b : arms) bound[b.a.mi] = items_bound(C, b.a.mi);
 
-  const std::string sv = kernels::pf_moe_sort_mw_variant(E, TK);
-  l0::Kernel& k_hist = kc(sv, "pf_moe_hist");
-  l0::Kernel& k_scan = kc(sv, "pf_moe_scan");
-  l0::Kernel& k_scat = kc(sv, "pf_moe_scatter");
+  const std::string sv = kernels::experts::pf_moe_sort_mw_variant(E, TK);
+  l0::Kernel& k_hist = kc(sv, "experts_prompt_sort_hist");
+  l0::Kernel& k_scan = kc(sv, "experts_prompt_sort_scan");
+  l0::Kernel& k_scat = kc(sv, "experts_prompt_sort_scatter");
   const uint32_t nblk = (C + 63) / 64;
   std::vector<LayerChunk> lcs(nlc);
   std::vector<std::unique_ptr<l0::Mem>> keep;
@@ -237,7 +236,7 @@ int run(const Routes& rt, uint32_t C, int rounds, uint32_t check_lc, const std::
     download(ctx, L.tiles.data(), tiles.ptr(), L.tiles.size() * 4);
     std::vector<uint32_t> its(size_t(ib64) * 4);
     download(ctx, its.data(), ditems.ptr(), its.size() * 4);
-    if (its != make_items(L.tiles, L.hdr[0], kernels::pf_moe::kItemM, ib64))
+    if (its != make_items(L.tiles, L.hdr[0], kernels::experts::pf_moe::kItemM, ib64))
       throw std::runtime_error("layer-chunk " + std::to_string(lc) + ": the host's items are not the sort's");
     keep.push_back(std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, hw * 4));
     upload(ctx, keep.back()->ptr(), L.hdr.data(), hw * 4);

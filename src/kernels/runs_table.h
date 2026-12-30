@@ -1,5 +1,5 @@
 // runs_table.h - the segment table and the per-request arguments of a list over several requests' runs in one launch
-// (RUNS 4, 8 or 16: attn.cl / kv8.cl's attn_prep, q4_qsa.cl, q4_qsa_attn.cl, gdn_step.cl). Byte z of `run_r0` is
+// (RUNS 4, 8 or 16: attention/step.cl / attention/cache_int8.cl's attention_step_prep, sparse_attention/select.cl, sparse_attention/step.cl, delta/step.cl). Byte z of `run_r0` is
 // request z's first row in the list, byte z of `run_n` its rows: two u32 words at 4 runs, two u64 at 8 (a tp card's
 // 32-row list of eight requests), two ulong2 at 16 (its 64-row list of sixteen: 16 bytes each, .s0 runs 0..7, .s1 runs
 // 8..15). Request 0's pointers are the kernel's plain arguments, requests 1..RUNS - 1 theirs after them, one list a

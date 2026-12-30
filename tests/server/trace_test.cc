@@ -2,7 +2,7 @@
 // test) receives the OTLP/HTTP JSON: a request's span keeps the traceparent header's trace and parent, a request
 // without one starts a trace of its own, and the queue / prompt / decode spans carry their attributes - on the serial
 // server (tests/server/mock.h MockEngine with MTP bursts, StateMockEngine with the prefix cache) and under the scheduler
-// (MockBatchEngine, DFlash-like drafts). Without the endpoint no exporter thread starts; without --metrics the endpoint
+// (two places, with drafts). Without the endpoint no exporter thread starts; without --metrics the endpoint
 // is refused and nothing is sent; a stub that stalls fills the queue and the drops are counted in /metrics.
 #include <atomic>
 #include <chrono>
@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "mqb/chat/dialects/qwen_xml.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/server.h"
@@ -130,6 +131,7 @@ std::string metrics_text(int port) {
 
 server::Options options(bool metrics, const std::string& endpoint) {
   server::Options o;
+  o.chat_format = &mqb::chat::qwen_xml();
   o.host = "127.0.0.1";
   o.port = 0;
   o.served_model = "mock-model";
@@ -174,7 +176,7 @@ void test_off() {
   bool refused = false;
   try {
     EngineSlots srv_slots(engine);
-    server::Server srv({tok, tmpl, engine}, options(false, stub.url()), &srv_slots);
+    server::Server srv({tok, tmpl}, options(false, stub.url()), srv_slots);
   } catch (const std::invalid_argument& e) {
     refused = std::string(e.what()).find("only with --metrics") != std::string::npos;
   }
@@ -182,7 +184,7 @@ void test_off() {
   CHECK_EQ(server::Tracer::threads(), 0);
   {
     EngineSlots srv_slots(engine);
-    server::Server srv({tok, tmpl, engine}, options(true, ""), &srv_slots);
+    server::Server srv({tok, tmpl}, options(true, ""), srv_slots);
     CHECK(srv.start());
     CHECK_EQ(server::Tracer::threads(), 0);
     engine.script = tok.encode("a b c");
@@ -206,7 +208,7 @@ void test_serial() {
   server::Options o = options(true, stub.url());
   o.parallel_desc = "1 card";
   EngineSlots srv_slots(engine);
-  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
+  server::Server srv({tok, tmpl}, o, srv_slots);
   CHECK(srv.start());
   CHECK_EQ(server::Tracer::threads(), 1);
   engine.script = tok.encode("a b c d e f");
@@ -265,7 +267,7 @@ void test_serial() {
               static_cast<long long>(rounds));
 }
 
-struct MallocAlloc : server::HostAlloc {
+struct MallocAlloc : mqb::mnemosyne::HostAlloc {
   void* alloc(size_t n) override { return std::malloc(n); }
   void free(void* p, size_t) override { std::free(p); }
 };
@@ -281,8 +283,8 @@ void test_prefix() {
   server::Options o = options(true, stub.url());
   o.prefix_cache_bytes = size_t(1) << 20;
   o.prefix_alloc = &alloc;
-  EngineSlots srv_slots(engine, /*hooked=*/true);
-  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
+  EngineSlots srv_slots(engine);
+  server::Server srv({tok, tmpl}, o, srv_slots);
   CHECK(srv.start());
   (void)chat(srv.bound_port(), "one two three four five six seven eight nine", 4);
   const json again = chat(srv.bound_port(), "one two three four five six seven eight nine", 4,
@@ -304,15 +306,16 @@ void test_prefix() {
 void test_scheduler() {
   Collector stub;
   MockTok tok;
-  for (int i = 0; i < 24; ++i) (void)tok.id_of("w" + std::to_string(i));   // the batch engine's words
   MockTemplate tmpl;
-  StateMockEngine unused;
-  MockBatchEngine batch(2);
-  batch.spec = 7;
-  batch.pool = 128;
+  StateMockEngine e[2];
+  for (StateMockEngine& x : e) {
+    x.mtp = 7;
+    for (int i = 0; i < 24; ++i) x.words.push_back(tok.id_of("w" + std::to_string(i)));
+  }
+  EngineSlots slots{{&e[0], &e[1]}};
   server::Options o = options(true, stub.url());
   o.parallel_desc = "replica - the model on both cards";
-  server::Server srv({tok, tmpl, unused}, o, &batch);
+  server::Server srv({tok, tmpl}, o, slots);
   CHECK(srv.start());
   const json a = chat(srv.bound_port(), "first request here", 40, kHeader);
   const std::vector<json> spans = stub.wait_spans(4);
@@ -337,8 +340,8 @@ void test_beside(uint32_t n) {
   StateMockEngine e[3];
   for (int i = 0; i < 24; ++i)
     for (StateMockEngine& x : e) x.words.push_back(tok.id_of("w" + std::to_string(i)));
-  EngineSlots slots = n == 1 ? EngineSlots(e[0]) : EngineSlots({&e[0], &e[1], &e[2]});
-  server::Server srv({tok, tmpl, e[0]}, options(true, stub.url()), &slots);
+  EngineSlots slots = n == 1 ? EngineSlots(e[0]) : EngineSlots{{&e[0], &e[1], &e[2]}};
+  server::Server srv({tok, tmpl}, options(true, stub.url()), slots);
   CHECK(srv.start());
   const auto trace = [](int i) { return std::string(31, '0') + std::to_string(i + 1); };
   const auto parent = [](int i) { return std::string(15, 'a') + std::to_string(i + 1); };
@@ -377,7 +380,7 @@ void test_drops() {
   o.otlp_queue_spans = 8;
   {
     EngineSlots srv_slots(engine);
-    server::Server srv({tok, tmpl, engine}, o, &srv_slots);
+    server::Server srv({tok, tmpl}, o, srv_slots);
     CHECK(srv.start());
     const auto one = [&] {
       engine.reset();

@@ -3,6 +3,20 @@
 This page describes the architecture of each supported model, and Qwen3.8-27B's layer math and memory use in detail. How
 to run each model, with its limits and options, is in [17-running-models.md](17-running-models.md).
 
+Each model is a folder under `src/model/` with a settings file, `config.jsonc`: how many cards a copy runs on, its towers, its
+drafters and what the engine is measured to run best with ([21-adding-a-model.md](21-adding-a-model.md#the-settings-file)).
+
+| Model | Folder | A copy runs on | Reads besides text | Drafters |
+|---|---|---|---|---|
+| Qwen4-35B-A3B | `src/model/qwen4` | one card or two | images | DFlash 2, its MTP head |
+| Qwen3.8-Flash-Next | `src/model/flash_next`, on the plug-in in `src/model/qwen4` | two cards | images | DFlash 2, its MTP head |
+| Qwen3.8-27B | `src/model/qwen38` | one card or two | images | DFlash 2, DSpine, its MTP head |
+| Inkling 2 Mini | `src/model/inkling2` | one card or two | images | DFlash 2, its DSpark drafter |
+| Muse Glimmer 1.5 | `src/model/muse15` | one card or two | images | DFlash 2 |
+| d1-Omni-2B, d1-2B | `src/model/d1` | one card | sound (d1-Omni-2B) | none |
+
+The architectures:
+
 | Model | Type | Layers | Hidden size | Attention | MLP | Trained context |
 |---|---|---|---:|---|---|---:|
 | Qwen4-35B-A3B | mixture of experts | 40: 30 gated delta-net, 10 sparse attention | 2,048 | 16 query, 2 KV heads of 256 | 256 experts of width 512, 8 per token, plus a shared expert | 1,048,576 |
@@ -294,16 +308,16 @@ From `qat_quantization_spec.json` and `tools/oracle/muse_ref.py`:
 
 | Recipe component | Specification | Engine implementation |
 |---|---|---|
-| Int4 weights (`fractional_q4` g256) | `bf16((q + offset) * scale)` for all 418 text modules | Applied in every path (`gemv.cl` `GEMV_FQ4`, `muse_pf_gemm_fq4`, `muse_dequant`, `muse_pf_gemm_w4a8`) |
-| Per-token int8 activations | Symmetric per-token `sq = f16(max(amax / 127, 2^-24))`, `q = clamp(round_even(x / sq), -127, 127)` before `q\|k\|v\|g`, `o_proj`, `gate\|up`, `down` and `lm_head` | Applied in decode (`muse_prep.cl` `QUANT_ROW`), default `l0` prefill (dequantised bf16 `q * sq`), and native int8 `l0-int8` prefill (`OUT_I8=1`, `muse_pf_gemm_w4a8`). On two cards (`--parallel tp`) the `o_proj` and `down` inputs take `amax` over each card's half of the row |
-| 4-bit KV cache on global layers | Asymmetric uint4 per group of 32 dims with fp16 `scale` and `offset`, K in interleaved order (`16*j..16*j+15` paired with `64+16*j..64+16*j+15`), V contiguous (`32*j..32*j+31`); sliding layers stay bf16 | Applied in both decode and prefill (`muse_prep.cl` `WINDOW == 0`, `muse_attn.cl`, `muse_kv_widen`) |
+| Int4 weights (`fractional_q4` g256) | `bf16((q + offset) * scale)` for all 418 text modules | Applied in every path (`linear/step_int4.cl` `GEMV_FQ4`, `linear_prompt_int4_offset`, `residual_step_fp32_dequant`, `linear_prompt_int8_int4_offset`) |
+| Per-token int8 activations | Symmetric per-token `sq = f16(max(amax / 127, 2^-24))`, `q = clamp(round_even(x / sq), -127, 127)` before `q\|k\|v\|g`, `o_proj`, `gate\|up`, `down` and `lm_head` | Applied in decode (`residual/step_fp32.cl` `QUANT_ROW`), default `l0` prefill (dequantised bf16 `q * sq`), and native int8 `l0-int8` prefill (`OUT_I8=1`, `linear_prompt_int8_int4_offset`). On two cards (`--parallel tp`) the `o_proj` and `down` inputs take `amax` over each card's half of the row |
+| 4-bit KV cache on global layers | Asymmetric uint4 per group of 32 dims with fp16 `scale` and `offset`, K in interleaved order (`16*j..16*j+15` paired with `64+16*j..64+16*j+15`), V contiguous (`32*j..32*j+31`); sliding layers stay bf16 | Applied in both decode and prefill (`residual/step_fp32.cl` `WINDOW == 0`, `attention/step_fp32.cl`, `residual_step_fp32_kv_widen`) |
 
 Rounding points and fp32 operations of the `qat` reference (`tools/oracle/muse_ref.py`):
 
 - Norm variance (`mean(x^2) + eps`), `rsqrt`, and gain multiplication run in fp32, rounded once to bf16 (RNE).
 - Activation quantization scale `sq` rounds to fp16 (RNE, subnormals kept, floor `2^-24`); `rint(x / sq)` uses
   round-to-nearest-even; `q * sq` rounds to bf16 before bf16 GEMV/GEMM.
-- RoPE cos/sin table is computed in fp64 and stored in fp32; rotation `(x1 * c - x2 * s, x1 * s + x2 * c)` runs in
+- RoPE cos/sin table is computed and stored in fp32; rotation `(x1 * c - x2 * s, x1 * s + x2 * c)` runs in
   fp32 and rounds to bf16.
 - Attention scores, softmax (`exp` and `sum`), weighted V accumulation, and `o / l` run in fp32, rounded to bf16
   before the sigmoid gate (`sigmoid(g)` in fp32, product rounded to bf16).
@@ -325,13 +339,13 @@ Rounding points and fp32 operations of the `qat` reference (`tools/oracle/muse_r
   its name, with the body
   `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`,
   one call a message. A tool's result is a `tool NAME` message in `<tool_output name="NAME">`. The generation prompt
-  is `<|start|>assistant`: the model names the recipient. `src/server/chat_muse.h` renders it,
-  `src/server/toolcall_muse.h` reads the output, and `tools/toolcall/score.py --format muse` scores recorded runs.
+  is `<|start|>assistant`: the model names the recipient. `src/model/muse15/chat_muse.h` renders it,
+  `src/model/muse15/chat_output.h` reads the output, and `tools/toolcall/score.py --format muse` scores recorded runs.
 - **Default sampling (`generation_config.json`):** `temperature = 1.0`, `top_p = 0.95`, `top_k = 64`.
 
 ### Sizes
 
-From `config.json` and `src/runtime/muse/muse_sizes.h`; the loader checks them against the loaded bytes:
+From `config.json` and `src/model/muse15/sizes.h`; the loader checks them against the loaded bytes:
 
 | Quantity | Formula | Size |
 |---|---|---|
@@ -350,11 +364,11 @@ From `config.json` and `src/runtime/muse/muse_sizes.h`; the loader checks them a
 
 | Block | Qwen3.8-27B | Muse Glimmer 1.5 | In the engine |
 |---|---|---|---|
-| Quantised weights | Int4 symmetric GPTQ g64 (`(q - 8) * s`) | `fractional_q4` g256 (`bf16((q + o) * s)`), incl. `embed_tokens` and `lm_head` | `src/common/fq4.h`, `src/loader/muse15_*`, `GEMV_FQ4` in `gemv.cl`, `muse_pf_gemm.cl`, `muse_pf_gemm_w4a8.cl` |
-| Layer pattern | `[LA, LA, LA, FA]` (GDN + full) | 39 sliding (2,048 keys, RoPE 5e5) + 13 global (NoPE), dense 30B | Dedicated `src/runtime/muse/`, 8,192-row bf16 rings + 4-bit global KV |
-| Norms & residual | Pre-norm `1 + w` | Sandwich `1 + w` (`1e-5` pre, `1e-8` post), plain `w` final norm, weightless embedding & q/k norms | `src/kernels/muse/muse_prep.cl` |
-| Attention | GQA 6:1, partial RoPE, bf16/int8 KV | GQA 16:1 (32q / 2kv, hd 128), full 128-dim half-split RoPE, q scale 3.87, per-channel sigmoid gate, 4-bit interleaved global KV | `src/kernels/muse/muse_attn.cl`, `muse_pf_attn.cl`, `muse_kv_widen` |
-| Activation quant | bf16 decode / opt-in int8 prefill | Trained per-token int8 into every linear and `lm_head` | Fused `QUANT_ROW` / `OUT_I8` in `muse_prep.cl` |
-| Output head | Uncapped bf16/int8 `lm_head` | Int4 `lm_head`, `20 * tanh(logits * 0.196116... / 20)` | `muse_head` in `muse_prep.cl` |
-| Chat / tool calls | Qwen XML in `<tool_call>` | messages to a recipient, a call as `<atem:function_calls>` in a message to the tool | `src/server/chat_muse.*`, `src/server/toolcall_muse.*`, `tools/toolcall/score.py --format muse` |
-| Vision tower | Qwen VL | 50-layer quantized ViT (`int4_affine` + `int8_symmetric` gs=32) | `src/vision/muse_image.*`, `src/runtime/vision/muse_tower.*`, `src/cli/muse_vision_side.h` |
+| Quantised weights | Int4 symmetric GPTQ g64 (`(q - 8) * s`) | `fractional_q4` g256 (`bf16((q + o) * s)`), incl. `embed_tokens` and `lm_head` | `src/common/fq4.h`, `src/model/muse15/tensors.h`, `GEMV_FQ4` in `linear/step_int4.cl`, `linear/prompt_int4_offset.cl`, `linear/prompt_int8_int4_offset.cl` |
+| Layer pattern | `[LA, LA, LA, FA]` (GDN + full) | 39 sliding (2,048 keys, RoPE 5e5) + 13 global (NoPE), dense 30B | Its plug-in `src/model/muse15/`, 8,192-row bf16 rings + 4-bit global KV |
+| Norms & residual | Pre-norm `1 + w` | Sandwich `1 + w` (`1e-5` pre, `1e-8` post), plain `w` final norm, weightless embedding & q/k norms | `src/kernels/residual/step_fp32.cl` |
+| Attention | GQA 6:1, partial RoPE, bf16/int8 KV | GQA 16:1 (32q / 2kv, hd 128), full 128-dim half-split RoPE, q scale 3.87, per-channel sigmoid gate, 4-bit interleaved global KV | `src/kernels/attention/step_fp32.cl`, `attention/prompt_fp32.cl`, `residual_step_fp32_kv_widen` |
+| Activation quant | bf16 decode / opt-in int8 prefill | Trained per-token int8 into every linear and `lm_head` | Fused `QUANT_ROW` / `OUT_I8` in `residual/step_fp32.cl` |
+| Output head | Uncapped bf16/int8 `lm_head` | Int4 `lm_head`, `20 * tanh(logits * 0.196116... / 20)` | `residual_step_fp32_head` in `residual/step_fp32.cl` |
+| Chat / tool calls | Qwen XML in `<tool_call>` | messages to a recipient, a call as `<atem:function_calls>` in a message to the tool | `src/model/muse15/chat_muse.*`, `src/model/muse15/chat_output.*`, `tools/toolcall/score.py --format muse` |
+| Vision tower | Qwen VL | 50-layer quantized ViT (`int4_affine` + `int8_symmetric` gs=32) | `src/model/muse15/picture.*`, `src/model/muse15/tower.*`, `src/model/muse15/media.*` |

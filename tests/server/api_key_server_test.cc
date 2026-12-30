@@ -3,7 +3,7 @@
 //     Messages API's authentication_error on /v1/messages and count_tokens; a missing key says so), one that sends the
 //     key (Bearer; x-api-key on the Messages routes) is served, and /health, /ready and /metrics answer whatever the
 //     request sends;
-//   - the same on the LoadingListener and on a listener with d1's routes (d1_serve.h installs the same check);
+//   - the same on the LoadingListener, a model's own routes included (small_reader_test has them once it serves);
 //   - without a key, a request with any Authorization is served;
 //   - the setting: the flag, else B70_API_KEY (B70_API_KEYS_FILE for the file), the flag winning; an empty flag, and a
 //     key and a file together, refused;
@@ -36,6 +36,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "mqb/chat/dialects/qwen_xml.h"
 #include "server/api_key.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
@@ -53,13 +54,14 @@ const json kMessages = json::array({{{"role", "user"}, {"content", "What is the 
 struct Fixture {
   explicit Fixture(const std::string& key) {
     engine.script = tok.encode("Paris is <|im_end|>");
+    options.chat_format = &mqb::chat::qwen_xml();
     options.host = "127.0.0.1";
     options.port = 0;
     options.served_model = "mock-model";
     options.eos_ids = {248046};
     options.metrics = true;
-    options.api_keys = key.empty() ? nullptr : server::ApiKeys::single(key);
-    server = std::make_unique<server::Server>(server::Deps{tok, tmpl, engine}, options, &slots);
+    options.api_keys = key.empty() ? nullptr : ::server::ApiKeys::single(key);
+    server = std::make_unique<::server::Server>(::server::Deps{tok, tmpl}, options, slots);
     CHECK(server->start());
   }
   ~Fixture() { server->stop(); }
@@ -68,8 +70,8 @@ struct Fixture {
   MockTemplate tmpl;
   MockEngine engine;
   EngineSlots slots{engine};
-  server::Options options;
-  std::unique_ptr<server::Server> server;
+  ::server::Options options;
+  std::unique_ptr<::server::Server> server;
 };
 
 struct Route {
@@ -162,6 +164,7 @@ void case_server_without_key() {
 
 void case_loading_listener() {
   server::Options o;
+  o.chat_format = &mqb::chat::qwen_xml();
   o.host = "127.0.0.1";
   o.api_keys = server::ApiKeys::single(kKey);
   {   // a free port: one a Server bound and let go
@@ -174,31 +177,10 @@ void case_loading_listener() {
   check_refused(send(o.port, {"POST", "/v1/messages", json::object()}, kXWrong), true);
   check_missing(send(o.port, {"POST", "/v1/chat/completions", json::object()}, kNone), false);
   check_served(send(o.port, {"POST", "/v1/chat/completions", json::object()}, kRight), 503);
+  check_refused(send(o.port, {"POST", "/v1/of-a-model", json::object()}, kWrong), false);
+  check_served(send(o.port, {"POST", "/v1/of-a-model", json::object()}, kRight), 503);
   for (const char* path : {"/health", "/ready"}) check_served(send(o.port, {"GET", path, nullptr}, kWrong), 503);
   loading.stop();
-}
-
-// d1_serve.h's listener: its routes behind the same check (the model itself needs a card).
-void case_d1_routes() {
-  httplib::Server svr;
-  server::require_api_key(svr, server::ApiKeys::single(kKey));
-  for (const char* path : {"/v1/decisions", "/v1/systemone", "/v1/d1/slots"})
-    svr.Post(path, [](const httplib::Request&, httplib::Response& r) { r.set_content("{}", "application/json"); });
-  for (const char* path : {"/health", "/ready", "/metrics"})
-    svr.Get(path, [](const httplib::Request&, httplib::Response& r) { r.set_content("{}", "application/json"); });
-  const int port = svr.bind_to_any_port("127.0.0.1");
-  CHECK(port > 0);
-  std::thread t([&] { svr.listen_after_bind(); });
-  svr.wait_until_ready();
-  for (const char* path : {"/v1/decisions", "/v1/systemone", "/v1/d1/slots"}) {
-    const Route r{"POST", path, json::object()};
-    check_refused(send(port, r, kWrong), false);
-    check_served(send(port, r, kRight));
-    check_missing(send(port, r, kNone), false);
-  }
-  for (const char* path : {"/health", "/ready", "/metrics"}) check_served(send(port, {"GET", path, nullptr}, kWrong));
-  svr.stop();
-  t.join();
 }
 
 // What a request with these headers matches under `keys`: the key's name, or "" for none.
@@ -369,6 +351,7 @@ void case_named_keys() {
   MockEngine engine;
   engine.script = tok.encode("Paris is <|im_end|>");
   server::Options o;
+  o.chat_format = &mqb::chat::qwen_xml();
   o.host = "127.0.0.1";
   o.port = 0;
   o.served_model = "mock-model";
@@ -378,7 +361,7 @@ void case_named_keys() {
   o.log_requests_dir = logs;
   o.api_keys = server::ApiKeys::load(file);
   EngineSlots srv_slots(engine);
-  server::Server srv({tok, tmpl, engine}, o, &srv_slots);
+  server::Server srv({tok, tmpl}, o, srv_slots);
   CHECK(srv.start());
   const int port = srv.bound_port();
 
@@ -417,7 +400,7 @@ void case_named_keys() {
   CHECK(traced == recorded);
 
   // max_concurrent=1: alice's second request while her first runs is refused at once, bob's is not limited by it
-  engine.step_ms = 150;
+  engine.step_us = 150 * 1000;
   std::thread first([&] { check_served(send(port, kChat, kAlice)); });
   for (int i = 0; i < 200; ++i) {
     const httplib::Result status = send(port, {"GET", "/v1/status", nullptr}, kAlice);
@@ -434,7 +417,7 @@ void case_named_keys() {
   CHECK(json::parse(busy->body).at("error").at("message").get<std::string>().find("max_concurrent") !=
         std::string::npos);
   first.join();
-  engine.step_ms = 0;
+  engine.step_us = 0 * 1000;
   check_served(send(port, kChat, kAlice));   // its place back once the first ended
 
   // tokens_per_minute=40: bob's requests are served while the minute's ids are under it, then refused
@@ -481,20 +464,22 @@ void case_named_keys_scheduler() {
   const std::string file = dir + "/keys";
   write_file(file, "alice " + hex_of("sk-alice") + "\n");
   MockTok tok;
-  for (int i = 0; i < 24; ++i) (void)tok.id_of("w" + std::to_string(i));   // the batch engine's words
   MockTemplate tmpl;
-  MockEngine unused;
-  MockBatchEngine batch(2);
-  batch.spec = 7;
-  batch.pool = 128;
+  StateMockEngine e[2];
+  for (StateMockEngine& x : e) {
+    x.mtp = 7;
+    for (int i = 0; i < 24; ++i) x.words.push_back(tok.id_of("w" + std::to_string(i)));
+  }
+  EngineSlots slots{{&e[0], &e[1]}};
   server::Options o;
+  o.chat_format = &mqb::chat::qwen_xml();
   o.host = "127.0.0.1";
   o.port = 0;
   o.served_model = "mock-model";
   o.eos_ids = {248046};
   o.metrics = true;
   o.api_keys = server::ApiKeys::load(file);
-  server::Server srv({tok, tmpl, unused}, o, &batch);
+  server::Server srv({tok, tmpl}, o, slots);
   CHECK(srv.start());
   const int port = srv.bound_port();
   check_missing(send(port, kChat, kNone), false);
@@ -519,7 +504,6 @@ int main() {
   case_server_with_key();
   case_server_without_key();
   case_loading_listener();
-  case_d1_routes();
   case_named_keys();
   case_named_keys_scheduler();
   std::printf("api_key_server_test OK: 8 cases\n");

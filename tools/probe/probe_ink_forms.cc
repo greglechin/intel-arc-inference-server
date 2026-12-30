@@ -8,8 +8,8 @@
 //
 //   probe_ink_forms [--depth N] [case ...]
 //
-// A case is <family><rows>[_tp], the engine's launches (runtime::inkling2::Engine::record_target) of:
-//   qkv      the fused q / k / v / gate / relative / sink projection (gemm_sm_i8w at every row count)
+// A case is <family><rows>[_tp], the engine's launches (model/inkling2/decode.cc) of:
+//   qkv      the fused q / k / v / gate / relative / sink projection (linear_rows_int8 at every row count)
 //   oproj    o_proj (one card's one row: with the output convolution and partial sum in its epilogue)
 //   moe_nv   the routed experts of an NVFP4 layer: one row's gate || up and down (one card: down with the
 //   moe_mx   convolution, _POST), more rows' union plan, gate || up, down and finish; one card's 16 rows the row
@@ -35,8 +35,11 @@
 
 #include "common/bf16.h"
 #include "common/expert_fp.h"
-#include "kernels/inkling2_kernels.h"
+#include "kernels/attention/kernels.h"
+#include "kernels/experts/kernels.h"
 #include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
+#include "kernels/shapes.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -44,13 +47,12 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/control.h"
+#include "mqb/blocks/control.h"
 #include "timer.h"
 
 namespace {
 
-namespace ink = kernels::inkling2;
-using D = ink::D;
+using D = kernels::InklingDesc;
 constexpr uint32_t H = D::hidden, kTop = D::top_k, kHd = D::head_dim;
 constexpr const char* kForms[] = {"", "_g256", "_nosched"};
 constexpr uint32_t kRouteSets = 16, kRounds = 9;
@@ -152,12 +154,12 @@ void qkv(Case& c, uint32_t m, bool tp) {
     sc.push_back(&c.upload(c.f32s(n, 1e-3f, 1e-2f)));
     o.push_back(&c.out(size_t(m) * n * 4));
   }
-  const std::string name = tp ? ink::tp_qkv(m) : ink::qkv(m);
+  const std::string name = tp ? kernels::linear::tp_qkv_relative(m) : kernels::linear::qkv_relative(m);
   const uint32_t groups = (2 * qn + 2 * kvn + cols[4] + 64) / 64;
   for (uint32_t i = 0; i < copies; ++i) {
     std::vector<const l0::Mem*> w;
     for (const uint32_t n : cols) w.push_back(&c.upload(host.data(), size_t(H) * n));
-    c.sets.push_back({{name, "gemm_sm_i8w", 64, groups, 1, 1,
+    c.sets.push_back({{name, "linear_rows_int8", 64, groups, 1, 1,
                        {P(*w[0]), P(*sc[0]), P(x), P(*o[0]), P(*w[1]), P(*sc[1]), P(x), P(*o[1]), P(*w[2]), P(*sc[2]),
                         P(x), P(*o[2]), P(*w[3]), P(*sc[3]), P(*o[3]), P(*w[4]), P(*sc[4]), P(*o[4]), P(*w[5]),
                         P(*sc[5]), P(*o[5])}}});
@@ -177,18 +179,19 @@ void oproj(Case& c, uint32_t m, bool tp) {
   const l0::Mem* taps = post ? &c.upload(c.f32s(4 * H, -.5f, .5f)) : nullptr;
   const l0::Mem* residual = post ? &c.upload(c.f32s(H, -1.f, 1.f)) : nullptr;
   const l0::Mem* next = post ? &c.out(H * 4) : nullptr;
-  std::string name = post ? ink::attn_post() : tp ? ink::tp_o_proj(m) : ink::int8(m, K, H);
+  std::string name = post ? kernels::linear::o_proj_conv() : tp ?
+      kernels::linear::tp_o_proj(m) : kernels::linear::int8_rows(m, K, H);
   uint32_t wg = 256, gx = H / 32;
   if (!post && !tp) {   // Engine::linear's launch
-    const auto& t = *kernels::small_m_tuning(K, H, 1, 2);
-    wg = kernels::gemm_sm_wg_size(t);
-    gx = H / kernels::gemm_sm_cols(t);
+    const auto& t = *kernels::linear::small_m_tuning(K, H, 1, 2);
+    wg = kernels::linear::gemm_sm_wg_size(t);
+    gx = H / kernels::linear::gemm_sm_cols(t);
   }
   for (uint32_t i = 0; i < copies; ++i) {
     l0::Mem& w = c.upload(host);
     std::vector<Arg> args{P(w), P(sc), P(x), P(o)};
     if (post) args.insert(args.end(), {P(*history), P(*taps), P(*residual), P(*next)});
-    c.sets.push_back({{name, "gemm_sm_i8w", wg, gx, 1, 1, args}});
+    c.sets.push_back({{name, "linear_rows_int8", wg, gx, 1, 1, args}});
   }
   c.reps = std::max(4 * copies, 32u);
 }
@@ -218,7 +221,7 @@ std::vector<uint32_t> experts(Rng& r, common::ExpertFpFormat format, size_t tile
   return w;
 }
 
-// m route rows (kolibri's 32-word rows: ids ascending, then their fp32 weights); each row keeps half the experts of the
+// m route rows (experts_step_route's 32-word rows: ids ascending, then their fp32 weights); each row keeps half the experts of the
 // row before.
 std::vector<uint32_t> routes(Rng& r, uint32_t m) {
   std::vector<uint32_t> rows(size_t(m) * 32, 0), prev;
@@ -255,29 +258,29 @@ void moe(Case& c, uint32_t m, common::ExpertFpFormat format, bool tp) {
   const l0::Mem* plan = m > 1 ? &c.out(size_t(m) * kTop * 8) : nullptr;
   const l0::Mem* eo = m > 1 ? &c.out(size_t(m) * kTop * H * 4) : nullptr;   // the experts' outputs
   const bool row_step = !tp && m > 8;   // one card's 16 rows: the row step's build (one request's rows)
-  std::vector<uint32_t> table(32 * 8, 0);   // runtime::BatchRowTable: 32 rows of 8 words, pos the first, slot 0
+  std::vector<uint32_t> table(32 * 8, 0);   // mqb::blocks::BatchRowTable: 32 rows of 8 words, pos the first, slot 0
   for (uint32_t r = 0; r < m; ++r) table[r * 8] = r;
   const l0::Mem* rows = row_step ? &c.upload(table) : nullptr;
-  const std::string name = tp ? ink::tp_moe(m, format) : row_step ? ink::moe_rows(m, format) : ink::moe(m, format);
+  const std::string name = tp ? kernels::experts::tp_fp4(m, format) : row_step ? kernels::experts::fp4_rows(m, format) : kernels::experts::fp4(m, format);
   for (uint32_t i = 0; i < kRouteSets; ++i) {
     l0::Mem& route = c.upload(routes(c.rng, m));
     if (m == 1) {
-      c.sets.push_back({{name, "kol_moe_gate_up", 256, kTop * inter / 32, 1, 1,
+      c.sets.push_back({{name, "experts_step_fp4_gate_up", 256, kTop * inter / 32, 1, 1,
                          {P(route), P(x), P(w13), P(nullptr), P(eh)}}});
       if (tp)
-        c.sets.back().push_back({name, "kol_moe_down", 128, H / 16, 1, 1, {P(route), P(eh), P(w2), P(nullptr), P(sums)}});
+        c.sets.back().push_back({name, "experts_step_fp4_down", 128, H / 16, 1, 1, {P(route), P(eh), P(w2), P(nullptr), P(sums)}});
       else
-        c.sets.back().push_back({name + "_POST", "kol_moe_down", 128, H / 16, 1, 1,
+        c.sets.back().push_back({name + "_POST", "experts_step_fp4_down", 128, H / 16, 1, 1,
                                  {P(route), P(eh), P(w2), P(nullptr), P(sums), P(history), P(taps), P(residual),
                                   P(nullptr)}});
       continue;
     }
     std::vector<Arg> fin{P(route), P(*eo), P(history), P(taps), P(sums), P(residual), P(nullptr)};
     if (row_step) fin.insert(fin.end(), {P(*rows), U(3 * H)});
-    c.sets.push_back({{name, "kol_moe_union_plan", D::experts, 1, 1, 1, {P(route), P(*plan)}},
-                      {name, "kol_moe_union_gate_up", 256, inter / 32, m * kTop, 1, {P(*plan), P(x), P(w13), P(eh)}},
-                      {name, "kol_moe_union_down", 64, H / 64, m * kTop, 1, {P(*plan), P(eh), P(w2), P(*eo)}},
-                      {name, "kol_moe_union_finish", 128, H / 128, tp ? 1 : m, 1, fin}});
+    c.sets.push_back({{name, "experts_step_fp4_union_plan", D::experts, 1, 1, 1, {P(route), P(*plan)}},
+                      {name, "experts_step_fp4_union_gate_up", 256, inter / 32, m * kTop, 1, {P(*plan), P(x), P(w13), P(eh)}},
+                      {name, "experts_step_fp4_union_down", 64, H / 64, m * kTop, 1, {P(*plan), P(eh), P(w2), P(*eo)}},
+                      {name, "experts_step_fp4_union_finish", 128, H / 128, tp ? 1 : m, 1, fin}});
   }
   c.reps = 4 * kRouteSets;
 }
@@ -285,14 +288,16 @@ void moe(Case& c, uint32_t m, common::ExpertFpFormat format, bool tp) {
 void attn(Case& c, uint32_t m, char kind, bool tp, uint32_t depth) {
   const uint32_t qh = tp ? D::q_heads / 2 : D::q_heads, kvh = tp ? D::kv_heads / 2 : D::kv_heads;
   const bool window = kind == 'w', kv8 = kind == '8';
-  const std::string base = (tp ? ink::tp_attn(m, window) : ink::attn(m, window)) + (kv8 ? "_KV8" : "");
-  const uint32_t split = m > 1 && (tp || m >= ink::kOneCardAttnRowSplitFrom) ? ink::kTpAttnRowSplit : 1;
+  const std::string base = (tp ? kernels::attention::tp_step_window(m, window) : kernels::attention::step_window(m,
+      window)) + (kv8 ? "_KV8" : "");
+  const uint32_t split = m > 1 && (tp || m >= kernels::attention::kOneCardAttnRowSplitFrom) ?
+      kernels::attention::kTpAttnRowSplit : 1;
   const std::string decode = base + (split > 1 ? "_RS2" : "");
-  const uint32_t positions = window ? ink::kWindowRing : (depth + m + 255) / 256 * 256;
+  const uint32_t positions = window ? kernels::attention::kWindowRing : (depth + m + 255) / 256 * 256;
   const size_t rows = size_t(positions) * kvh * kHd, scales = size_t(positions) * kvh * 2;
   const uint32_t copies = copies_for(kv8 ? 2 * (rows + scales) : 4 * rows);
-  l0::Mem& ctrl_mem = c.alloc(sizeof(runtime::Control), l0::MemKind::Host);
-  auto* ctrl = static_cast<runtime::Control*>(ctrl_mem.ptr());
+  l0::Mem& ctrl_mem = c.alloc(sizeof(mqb::blocks::Control), l0::MemKind::Host);
+  auto* ctrl = static_cast<mqb::blocks::Control*>(ctrl_mem.ptr());
   std::memset(ctrl, 0, sizeof(*ctrl));
   ctrl->pos = depth;
   ctrl->n_active = m;
@@ -301,7 +306,7 @@ void attn(Case& c, uint32_t m, char kind, bool tp, uint32_t depth) {
   l0::Mem& table = c.upload(c.f32s(size_t(D::relative_dim) * D::relative_extent, -.25f, .25f));
   l0::Mem& sinks = c.upload(c.f32s(size_t(m) * 64, -.25f, .25f));
   l0::Mem& gate = c.upload(c.f32s(size_t(m) * qh * kHd, -.25f, .25f));
-  l0::Mem& part = c.out(size_t(qh) * ink::kPartitions * m * (kHd + 2) * 4);
+  l0::Mem& part = c.out(size_t(qh) * kernels::attention::kWindowPartitions * m * (kHd + 2) * 4);
   l0::Mem& o = c.out(size_t(m) * qh * kHd * 2);
   std::vector<uint8_t> codes;
   std::vector<uint16_t> cache, fp16;
@@ -319,8 +324,8 @@ void attn(Case& c, uint32_t m, char kind, bool tp, uint32_t depth) {
     else
       args.insert(args.end(), {P(c.upload(cache)), P(c.upload(cache))});
     args.insert(args.end(), {P(part), P(relq), P(table)});
-    c.sets.push_back({{decode, "kol_attn_decode", 128, kvh, ink::kPartitions, split, args},
-                      {base, "kol_attn_reduce", 128, qh, m, 1, {P(ctrl), P(part), P(o), P(sinks), P(gate)}}});
+    c.sets.push_back({{decode, "attention_step_window", 128, kvh, kernels::attention::kWindowPartitions, split, args},
+                      {base, "attention_step_window_reduce", 128, qh, m, 1, {P(ctrl), P(part), P(o), P(sinks), P(gate)}}});
   }
   c.reps = std::max(4 * copies, 32u);
 }

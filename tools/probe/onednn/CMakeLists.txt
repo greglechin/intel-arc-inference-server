@@ -19,10 +19,10 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 add_compile_options(-Wall -Wextra -Werror)
 
-set(B70_BUILD_DIR "" CACHE PATH "an engine build tree (its src/loader, src/model and src/l0 archives)")
+set(B70_BUILD_DIR "" CACHE PATH "an engine build tree (its src/mqb/loader, src/model and src/l0 archives)")
 set(B70_ONEDNN_ROOT "/opt/intel/oneapi/dnnl/latest" CACHE PATH "oneDNN install")
 get_filename_component(B70_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
-foreach(lib src/loader/libb70_loader.a src/model/libb70_model.a src/l0/libb70_l0.a)
+foreach(lib src/mqb/loader/libb70_mqb_loader.a src/model/libb70_model.a src/l0/libb70_l0.a)
   if(NOT EXISTS "${B70_BUILD_DIR}/${lib}")
     message(FATAL_ERROR "B70_BUILD_DIR=${B70_BUILD_DIR} has no ${lib}: build the engine first")
   endif()
@@ -51,6 +51,6 @@ target_compile_options(probe_gemm_onednn_int4 PRIVATE -fsycl)
 target_link_options(probe_gemm_onednn_int4 PRIVATE -fsycl
   "-Wl,-rpath,${B70_ONEDNN_ROOT}/lib" "-Wl,-rpath,${_oneapi_lib}" "-Wl,-rpath,${_umf_lib}" -Wl,--disable-new-dtags)
 target_link_libraries(probe_gemm_onednn_int4 PRIVATE
-  -Wl,--start-group "${B70_BUILD_DIR}/src/loader/libb70_loader.a" "${B70_BUILD_DIR}/src/model/libb70_model.a"
+  -Wl,--start-group "${B70_BUILD_DIR}/src/mqb/loader/libb70_mqb_loader.a" "${B70_BUILD_DIR}/src/model/libb70_model.a"
   "${B70_BUILD_DIR}/src/l0/libb70_l0.a" -Wl,--end-group
   "${B70_ONEDNN_ROOT}/lib/libdnnl.so" PkgConfig::ZE Threads::Threads)

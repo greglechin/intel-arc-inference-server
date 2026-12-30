@@ -1,9 +1,9 @@
-// The union MoE with its schedule (src/kernels/qwen4exp/q4_moe_union.cl UNION_PLAN: the 8-row lists' and the 16-row
+// The union MoE with its schedule (src/kernels/experts/rows_once.cl UNION_PLAN: the 8-row lists' and the 16-row
 // list's _U_PL, one card and a tensor-parallel card, and the several-request list's _PLR) at a shape set's widths, on
-// random int4 expert blocks (layout 1), random rows and routes: q4_moe_plan, gate||up, the down into fp32 partials and
-// the combine (one card: q4_moe_finish into y; a tp card: q4_moe_finish_part into the card's sums).
+// random int4 expert blocks (layout 1), random rows and routes: experts_step_table_plan, gate||up, the down into fp32 partials and
+// the combine (one card: experts_step_table_finish into y; a tp card: experts_step_table_finish_part into the card's sums).
 //   default    every 5..8-row list's y / sums bitwise the 16-row list's first rows on the same routes (each pair's
-//              gate||up is its own row of the DPAS, or of the scalar chain where qk::wide_moe_scalar, each slot's
+//              gate||up is its own row of the DPAS, or of the scalar chain where kernels::experts::wide_moe_scalar, each slot's
 //              partial its own row's)
 //   --ref DIR  every binary also bitwise the same-named binary in DIR (another build's kernel directory: a build
 //              change against main's); with --time each binary's MoE block timed against DIR's on the random routes
@@ -29,8 +29,9 @@
 
 #include "check.h"
 #include "common/bf16.h"
+#include "kernels/experts/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/qwen4exp_kernels.h"
+#include "kernels/shapes.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -40,8 +41,7 @@
 #include "l0/queue.h"
 
 namespace {
-namespace qk = kernels::qwen4exp;
-constexpr uint32_t kRw = qk::route::kWords, kBlocks = 48;
+constexpr uint32_t kRw = kernels::experts::route::kWords, kBlocks = 48;
 
 int failures = 0;
 void report(const std::string& what, bool ok, const std::string& detail = "") {
@@ -92,7 +92,7 @@ uint32_t bf_bits(float x) { return uint32_t(common::f32_to_bf16(x)) << 16; }
 struct Weights {
   size_t gub, dnb;   // u32 words of one expert's blocks
   l0::Mem gu, dn, table, sh_gu, sh_dn;
-  Weights(Dev& d, const qk::Q4Shapes& sh, uint32_t inter, uint32_t seed)
+  Weights(Dev& d, const kernels::ShapeSet& sh, uint32_t inter, uint32_t seed)
       : gub(size_t(2 * inter / 16) * (sh.hidden / 64) * 136),
         dnb(size_t(sh.hidden / 16) * (inter / 64) * 136),
         gu(d.up(random_blocks(gub * sh.experts, seed))),
@@ -110,7 +110,7 @@ struct Weights {
 };
 
 // [rows][32] route words: top_k distinct ids a row (random, or every row the same ids), bf16 weights, the shared gate.
-std::vector<uint32_t> routes(const qk::Q4Shapes& sh, uint32_t rows, bool same, uint32_t seed) {
+std::vector<uint32_t> routes(const kernels::ShapeSet& sh, uint32_t rows, bool same, uint32_t seed) {
   std::mt19937 rng(seed);
   std::uniform_real_distribution<float> wd(0.02f, 0.3f), gd(0.1f, 0.9f);
   std::vector<uint32_t> ids(sh.experts), out;
@@ -119,10 +119,10 @@ std::vector<uint32_t> routes(const qk::Q4Shapes& sh, uint32_t rows, bool same, u
     if (!same || m == 0) std::shuffle(ids.begin(), ids.end(), rng);
     std::vector<uint32_t> r(kRw, 0);
     for (uint32_t k = 0; k < sh.top_k; ++k) {
-      r[qk::route::kIds + k] = ids[k];
-      r[qk::route::kWeights + k] = bf_bits(wd(rng));
+      r[kernels::experts::route::kIds + k] = ids[k];
+      r[kernels::experts::route::kWeights + k] = bf_bits(wd(rng));
     }
-    r[qk::route::kSharedGate] = bf_bits(gd(rng));
+    r[kernels::experts::route::kSharedGate] = bf_bits(gd(rng));
     out.insert(out.end(), r.begin(), r.end());
   }
   return out;
@@ -139,49 +139,50 @@ struct Block {
   std::unique_ptr<l0::Module> mod;
   std::vector<l0::Kernel> k;   // plan, gate||up, down, finish (_part)
   l0::Mem plan, h, part, y, cut;
-  Block(Dev& d, const std::string& dir, const Form& f, const qk::Q4Shapes& sh, const Weights& W, const l0::Mem& rb,
+  Block(Dev& d, const std::string& dir, const Form& f, const kernels::ShapeSet& sh, const Weights& W, const l0::Mem& rb,
         const l0::Mem& xb, uint64_t cut_rows = 0)
       : mod(std::make_unique<l0::Module>(d.ctx, dir + "/" + f.name + ".bin")),
-        plan(d.zeros(size_t(qk::wide_moe_plan_words(f.M, sh.top_k)) * 4)),
-        h(d.zeros(size_t(f.M) * sh.slots() * (f.tp ? qk::tp_inter(sh) : sh.inter) * 2)),
+        plan(d.zeros(size_t(kernels::experts::wide_moe_plan_words(f.M, sh.top_k)) * 4)),
+        h(d.zeros(size_t(f.M) * sh.slots() * (f.tp ? kernels::experts::tp_inter(sh) : sh.inter) * 2)),
         part(d.zeros(size_t(f.M) * (sh.top_k + 1 + (f.tp ? 2 : 0)) * sh.hidden * 4)),
         y(d.zeros(size_t(f.M) * sh.hidden * 2)),
         cut(d.up(std::vector<uint32_t>{uint32_t(cut_rows), uint32_t(cut_rows >> 32)})) {
-    for (const char* e : {"q4_moe_plan", "q4_moe_gate_up", "q4_moe_down", f.tp ? "q4_moe_finish_part" : "q4_moe_finish"})
+    for (const char* e : {"experts_step_table_plan", "experts_step_table_gate_up", "experts_step_table_down", f.tp ? "experts_step_table_finish_part" : "experts_step_table_finish"})
       k.emplace_back(*mod, e);
     for (l0::Kernel& x : k)
       if (f.tbl) x.indirect_host();
-    k[0].group_size(qk::wide_moe_plan_wg(f.M, sh.top_k));
+    k[0].group_size(kernels::experts::wide_moe_plan_wg(f.M, sh.top_k));
     k[0].arg_ptr(0, rb.ptr());
     k[0].arg_ptr(1, plan.ptr());
     k[0].arg_ptr(2, cut.ptr());
-    k[1].group_size(f.tp ? qk::tp_moe_gate_up_wg() : qk::moe_gate_up_wg(sh));
+    k[1].group_size(f.tp ? kernels::experts::tp_moe_gate_up_wg() : kernels::experts::moe_table_gate_up_wg(sh));
     const auto* tb = static_cast<const uint8_t*>(W.table.ptr());
     const void* ga[5] = {plan.ptr(), xb.ptr(), f.tbl ? tb : W.gu.ptr(), W.sh_gu.ptr(), h.ptr()};
     for (uint32_t i = 0; i < 5; ++i) k[1].arg_ptr(i, ga[i]);
-    k[2].group_size(qk::moe_down_union_wg(sh));
+    k[2].group_size(kernels::experts::moe_down_union_wg(sh));
     const void* da[5] = {plan.ptr(), h.ptr(), f.tbl ? tb + size_t(sh.experts) * 8 : W.dn.ptr(), W.sh_dn.ptr(),
                          part.ptr()};
     for (uint32_t i = 0; i < 5; ++i) k[2].arg_ptr(i, da[i]);
-    k[3].group_size(qk::kWideMoeFinishWg);
+    k[3].group_size(kernels::experts::kWideMoeFinishWg);
     k[3].arg_ptr(0, rb.ptr());
     k[3].arg_ptr(1, part.ptr());
     k[3].arg_ptr(2, f.tp ? static_cast<const uint8_t*>(part.ptr()) + size_t(f.M) * (sh.top_k + 1) * sh.hidden * 4
                          : y.ptr());
   }
-  void append(l0::CmdList& list, const Form& f, const qk::Q4Shapes& sh, bool down_only = false,
+  void append(l0::CmdList& list, const Form& f, const kernels::ShapeSet& sh, bool down_only = false,
               bool plan_only = false) {
-    const uint32_t ch = f.rows ? qk::kRowsMoeChunks : 1;
+    const uint32_t ch = f.rows ? kernels::experts::kRowsMoeChunks : 1;
     if (plan_only) {
       list.launch(k[0], 1);
       return;
     }
     if (!down_only) {
       list.launch(k[0], 1);
-      list.launch(k[1], f.tp ? qk::tp_moe_gate_up_groups(sh) : qk::moe_gate_up_groups(sh), f.M * ch);
+      list.launch(k[1], f.tp ?
+          kernels::experts::tp_moe_gate_up_groups(sh) : kernels::experts::moe_table_gate_up_groups(sh), f.M * ch);
     }
     list.launch(k[2], sh.hidden / 16, (f.M * sh.top_k + 1 + sh.top_k) / (sh.top_k + 1) * ch);
-    if (!down_only) list.launch(k[3], sh.hidden / qk::kWideMoeFinishWg, f.M);
+    if (!down_only) list.launch(k[3], sh.hidden / kernels::experts::kWideMoeFinishWg, f.M);
   }
 };
 
@@ -189,7 +190,7 @@ struct Out {
   std::vector<uint16_t> h, y;
   std::vector<uint32_t> sums, plan;
 };
-Out run(Dev& d, const std::string& dir, const Form& f, const qk::Q4Shapes& sh, const Weights& W, const l0::Mem& rb,
+Out run(Dev& d, const std::string& dir, const Form& f, const kernels::ShapeSet& sh, const Weights& W, const l0::Mem& rb,
         const l0::Mem& xb, uint64_t cut_rows = 0) {
   Block b(d, dir, f, sh, W, rb, xb, cut_rows);
   l0::CmdList list = l0::CmdList::regular(d.ctx);
@@ -247,20 +248,20 @@ int main(int argc, char** argv) {
     std::printf("SKIP: no GPU\n");
     return 77;
   }
-  const qk::Q4Shapes& sh = set == "flash-next" ? qk::kFlashNext : qk::kQwen4Moe;
+  const kernels::ShapeSet& sh = set == "flash-next" ? kernels::kFlashNext : kernels::kQwen4Moe;
   const std::string dir = kernels::kernel_dir();
   Dev d;
   std::vector<Form> forms;
   for (unsigned M : {5u, 6u, 7u, 8u, 16u})
     for (bool tp : {false, true})
       for (bool tbl : {false, true})
-        forms.push_back({tp ? qk::tp_wide_moe_variant(M, tbl, false, sh) : qk::wide_moe_variant(M, tbl, false, sh), M,
-                         tp, tbl, qk::wide_moe_scalar(sh)});
-  for (bool tbl : {false, true}) forms.push_back({qk::rows_moe_variant(16, tbl, sh), 16, false, tbl, true});
+        forms.push_back({tp ? kernels::experts::tp_wide_moe_variant(M, tbl, false, sh) : kernels::experts::wide_moe_variant(M, tbl, false, sh), M,
+                         tp, tbl, kernels::experts::wide_moe_scalar(sh)});
+  for (bool tbl : {false, true}) forms.push_back({kernels::experts::rows_moe_variant(16, tbl, sh), 16, false, tbl, true});
   if (set == "q4m")   // the 8-row rows form: two requests' verifies beside the drafter
-    for (bool tbl : {false, true}) forms.push_back({qk::rows_moe_variant(8, tbl, sh), 8, false, tbl, true});
+    for (bool tbl : {false, true}) forms.push_back({kernels::experts::rows_moe_variant(8, tbl, sh), 8, false, tbl, true});
 
-  const Weights one(d, sh, sh.inter, 900), half(d, sh, qk::tp_inter(sh), 950);
+  const Weights one(d, sh, sh.inter, 900), half(d, sh, kernels::experts::tp_inter(sh), 950);
   const l0::Mem xb = d.up([&] {
     std::mt19937 rng(1000);
     std::uniform_real_distribution<float> u(-0.5f, 0.5f);
@@ -274,13 +275,13 @@ int main(int argc, char** argv) {
     for (bool tp : {false, true})
       for (bool tbl : {false, true}) {
         const Weights& W = tp ? half : one;
-        const Form wide{tp ? qk::tp_wide_moe_variant(16, tbl, false, sh) : qk::wide_moe_variant(16, tbl, false, sh), 16, tp,
-                        tbl, qk::wide_moe_scalar(sh)};
+        const Form wide{tp ? kernels::experts::tp_wide_moe_variant(16, tbl, false, sh) : kernels::experts::wide_moe_variant(16, tbl, false, sh), 16, tp,
+                        tbl, kernels::experts::wide_moe_scalar(sh)};
         const Out w = run(d, dir, wide, sh, W, rb, xb);
         std::string bad;
         for (unsigned M : {5u, 6u, 7u, 8u}) {
-          const Form f{tp ? qk::tp_wide_moe_variant(M, tbl, false, sh) : qk::wide_moe_variant(M, tbl, false, sh), M, tp, tbl,
-                       qk::wide_moe_scalar(sh)};
+          const Form f{tp ? kernels::experts::tp_wide_moe_variant(M, tbl, false, sh) : kernels::experts::wide_moe_variant(M, tbl, false, sh), M, tp, tbl,
+                       kernels::experts::wide_moe_scalar(sh)};
           const Out o = run(d, dir, f, sh, W, rb, xb);
           if (!written(o) || !rows_match(o, w)) bad += " " + f.name;
         }
@@ -297,7 +298,7 @@ int main(int argc, char** argv) {
     }
     // the CPU route's plan (_CPU): the first half of the experts' gate||up blocks taken as the host mirror, dec[n] =
     // n / 2 of the n host experts to the CPU
-    if (sh.experts == qk::kFlashNext.experts) {
+    if (sh.experts == kernels::kFlashNext.experts) {
       const l0::Mem dec = d.up([&] {
         std::vector<uint32_t> v(16 * sh.top_k + 1);
         for (uint32_t n = 0; n < v.size(); ++n) v[n] = n / 2;
@@ -308,14 +309,14 @@ int main(int argc, char** argv) {
         for (bool tp : {false, true}) {
           const Weights& W = tp ? half : one;
           const std::string name =
-              tp ? qk::tp_wide_moe_variant(M, true, true, sh) : qk::wide_moe_variant(M, true, true, sh);
+              tp ? kernels::experts::tp_wide_moe_variant(M, true, true, sh) : kernels::experts::wide_moe_variant(M, true, true, sh);
           std::vector<uint32_t> got[2];
           for (int side = 0; side < 2; ++side) {
             l0::Module mod(d.ctx, (side ? dir : ref) + "/" + name + ".bin");
-            l0::Kernel k(mod, "q4_moe_plan");
+            l0::Kernel k(mod, "experts_step_table_plan");
             k.indirect_host();
-            k.group_size(qk::wide_moe_plan_wg(M, sh.top_k));
-            l0::Mem plan = d.zeros(size_t(qk::wide_moe_plan_words(M, sh.top_k)) * 4), cut = d.zeros(4);
+            k.group_size(kernels::experts::wide_moe_plan_wg(M, sh.top_k));
+            l0::Mem plan = d.zeros(size_t(kernels::experts::wide_moe_plan_words(M, sh.top_k)) * 4), cut = d.zeros(4);
             k.arg_ptr(0, rb.ptr());
             k.arg_ptr(1, plan.ptr());
             k.arg_ptr(2, cut.ptr());
@@ -471,8 +472,8 @@ int main(int argc, char** argv) {
           rs.push_back(d.up(std::vector<uint32_t>(rm.begin() + i * rh, rm.begin() + (i + 1) * rh)));
         const char* rname = same ? "same experts" : "random routes";
         for (bool tbl : {false, true}) {
-          const Form w16{qk::tp_wide_moe_variant(16, tbl, false, sh), 16, true, tbl, false};
-          const Form rmf{qk::tp_rows_moe_variant(M, tbl, sh), M, true, tbl, true};
+          const Form w16{kernels::experts::tp_wide_moe_variant(16, tbl, false, sh), 16, true, tbl, false};
+          const Form rmf{kernels::experts::tp_rows_moe_variant(M, tbl, sh), M, true, tbl, true};
           std::vector<Out> lists;
           std::vector<uint32_t> all;
           bool ok = true;
@@ -484,7 +485,7 @@ int main(int argc, char** argv) {
           const Out o = run(d, dir, rmf, sh, half, rbm, xmb);
           ok = ok && written(o) && o.sums == all;
           if (tbl) {   // the 16-row rows form on the tp card: the wide form's bitwise
-            const Out r16 = run(d, dir, {qk::tp_rows_moe_variant(16, true, sh), 16, true, true, true}, sh, half, rs[0],
+            const Out r16 = run(d, dir, {kernels::experts::tp_rows_moe_variant(16, true, sh), 16, true, true, true}, sh, half, rs[0],
                                 xs[0]);
             ok = ok && r16.sums == lists[0].sums;
           }
@@ -547,8 +548,8 @@ int main(int argc, char** argv) {
                     rb_hi = d.up(std::vector<uint32_t>(r32.begin() + rh, r32.end()));
       const char* rname = same ? "same experts" : "random routes";
       for (bool tbl : {false, true}) {
-        const Form r16f{qk::rows_moe_variant(16, tbl, sh), 16, false, tbl, true};
-        const Form r32f{qk::rows_moe_variant(32, tbl, sh), 32, false, tbl, true};
+        const Form r16f{kernels::experts::rows_moe_variant(16, tbl, sh), 16, false, tbl, true};
+        const Form r32f{kernels::experts::rows_moe_variant(32, tbl, sh), 32, false, tbl, true};
         const Out lo = run(d, dir, r16f, sh, one, rb_lo, x_lo), hi = run(d, dir, r16f, sh, one, rb_hi, x_hi);
         const Out o = run(d, dir, r32f, sh, one, rb32, x32b);
         std::vector<uint32_t> both = lo.sums;

@@ -1,13 +1,13 @@
 // Muse Glimmer 1.5's linears on the card against the release's weight format (common/fq4.h Fq4Packed: the packed
 // 4-bit codes, w = bf16((q + offset) x scale) a group of 256), through the loader's device layout
-// (loader::muse_repack_rows), at every shape the engines launch on one card and on a card of two:
+// (kernels/packed_fq4.h), at every shape the engines launch on one card and on a card of two:
 //
-//   muse_sm_fq4        the plain step, the verify lists and the drafter (four builds: the K split of 3 or 4, the form
+//   linear_rows_int4_offset        the plain step, the verify lists and the drafter (four builds: the K split of 3 or 4, the form
 //                      for up to 8 rows and the one for more)
-//   muse_sm_bf16       the drafter's bf16 projections (K 6656, N 1664 and 256)
-//   muse_pf_gemm_fq4   `l0` chunks of up to 320 rows
-//   muse_dequant       the bf16 weights of the longer `l0` chunks' GEMM
-//   muse_pf_gemm_w4a8  `l0-int8`
+//   linear_rows_bf16       the drafter's bf16 projections (K 6656, N 1664 and 256)
+//   linear_prompt_int4_offset   `l0` chunks of up to 320 rows
+//   residual_step_fp32_dequant       the bf16 weights of the longer `l0` chunks' GEMM
+//   linear_prompt_int8_int4_offset  `l0-int8`
 //
 // Two kinds of input take the fp32 accumulation's order out of the result, so the bytes are fixed:
 //   - one value a row: every other activation is 0, so the output is one weight times one activation, exact in fp32.
@@ -17,7 +17,7 @@
 //   - whole numbers: codes with whole offsets and power-of-two scales against small whole activations. Every partial
 //     sum is an integer below 2^24 (certified per output by muse_kref's dot rule on the host), so any order gives the
 //     same fp32 word and a dropped or doubled k shows.
-// muse_pf_gemm_w4a8 is the opt-in pass that sums codes as integers and scales a group once: on whole numbers it is
+// linear_prompt_int8_int4_offset is the opt-in pass that sums codes as integers and scales a group once: on whole numbers it is
 // exact too; on a checkpoint's fractional offsets its output is held to the real value within the rounding its
 // operations can make, (2 G + 3) x 2^-24 of the sum of the groups' terms (G groups: one rounded (o + 8) x s and two
 // fused multiply-adds a group, one multiply by the row scale), then one rounding to bf16.
@@ -30,9 +30,9 @@
 #include <vector>
 
 #include "check.h"
+#include "kernels/kernels.h"
 #include "kernels/muse_kref.h"
-#include "loader/muse15_layout.h"
-#include "loader/muse15_repack.h"
+#include "kernels/packed_fq4.h"
 
 namespace {
 using namespace muse_kref;
@@ -89,9 +89,7 @@ struct OnCard {
   void *codes, *scale, *offset;
 };
 OnCard upload(Dev& dev, const Src& s) {
-  loader::MuseHostLinear lin;
-  loader::muse_linear_init(s.K, s.N, lin);
-  loader::muse_repack_rows(s.view(), s.N, 0, lin);
+  const PackedFq4 lin = packed_fq4(s.view());
   return {dev.up(lin.codes), dev.up(lin.scale), dev.up(lin.offset)};
 }
 // The k of the one-value rows: the first and last, around every 8 / 16 / 32 / 64 / 128 / 256 edge near both ends and
@@ -137,7 +135,7 @@ struct SmShape {
 };
 l0::Kernel sm_kernel(l0::Module& m8, l0::Module& m16, const SmShape& sh, const OnCard& w, void* x, void* c,
                      uint32_t M) {
-  l0::Kernel k = (M <= 8 ? m8 : m16).kernel("muse_sm_fq4");
+  l0::Kernel k = (M <= 8 ? m8 : m16).kernel("linear_rows_int4_offset");
   k.group_size(sh.ks3 ? 48u : 64u);
   k.arg_ptr(0, x);
   k.arg_ptr(1, w.codes);
@@ -152,9 +150,9 @@ l0::Kernel sm_kernel(l0::Module& m8, l0::Module& m16, const SmShape& sh, const O
   return k;
 }
 void sm_fq4(Dev& dev, const SmShape& sh, Tally& t) {
-  const std::string tag = std::string("muse_sm_fq4 ") + sh.name;
-  l0::Module m8(dev.ctx, kernels::path(sh.ks3 ? "muse_sm_fq4_KS3_M8" : "muse_sm_fq4_M8"));
-  l0::Module m16(dev.ctx, kernels::path(sh.ks3 ? "muse_sm_fq4_KS3_M16" : "muse_sm_fq4"));
+  const std::string tag = std::string("linear_rows_int4_offset ") + sh.name;
+  l0::Module m8(dev.ctx, kernels::path(sh.ks3 ? "linear_rows_int4_offset_KS3_M8" : "linear_rows_int4_offset_M8"));
+  l0::Module m16(dev.ctx, kernels::path(sh.ks3 ? "linear_rows_int4_offset_KS3_M16" : "linear_rows_int4_offset"));
   void* d_x = dev.alloc(size_t(16) * sh.K * 2);
   void* d_c = dev.alloc(size_t(16) * sh.N * 4);
   {
@@ -240,8 +238,8 @@ void sm_fq4(Dev& dev, const SmShape& sh, Tally& t) {
 
 // The drafter's bf16 projections: B bf16 [K][N].
 void sm_bf16(Dev& dev, uint32_t K, uint32_t N, Tally& t) {
-  const std::string tag = "muse_sm_bf16 N " + std::to_string(N);
-  l0::Module mod(dev.ctx, kernels::path("muse_sm_fq4"));
+  const std::string tag = "linear_rows_bf16 N " + std::to_string(N);
+  l0::Module mod(dev.ctx, kernels::path("linear_rows_int4_offset"));
   std::vector<uint16_t> b(size_t(K) * N);
   std::normal_distribution<float> nd(0.0f, 0.05f);
   for (size_t i = 0; i < b.size(); ++i) b[i] = i < 65536 ? f32_to_bf16(nd(rng)) : uint16_t(b[i - 65536] ^ 0x8000);
@@ -251,7 +249,7 @@ void sm_bf16(Dev& dev, uint32_t K, uint32_t N, Tally& t) {
   auto run = [&](const std::vector<uint16_t>& x, uint32_t M, void* bw) {
     dev.put(d_x, x);
     dev.imm.fill(d_c, 0xA5A5A5A5u, size_t(16) * N * 4);
-    l0::Kernel k = mod.kernel("muse_sm_bf16");
+    l0::Kernel k = mod.kernel("linear_rows_bf16");
     k.group_size(64);
     k.arg_ptr(0, d_x);
     k.arg_ptr(1, bw);
@@ -320,11 +318,11 @@ struct PfShape {
   const char* name;
 };
 void pf_gemm_fq4(Dev& dev, const PfShape& sh, Tally& t) {
-  const std::string tag = std::string("muse_pf_gemm_fq4 ") + sh.name;
-  l0::Module mod(dev.ctx, kernels::path("muse_pf_gemm_fq4_A8_B1_S4"));
+  const std::string tag = std::string("linear_prompt_int4_offset ") + sh.name;
+  l0::Module mod(dev.ctx, kernels::path("linear_prompt_int4_offset_A8_B1_S4"));
   auto run = [&](const std::vector<uint16_t>& x, uint32_t M, const OnCard& w) {
     void* d_c = dev.filled(size_t(M) * sh.N * 2, kFill);
-    l0::Kernel k = mod.kernel("muse_pf_gemm_fq4");
+    l0::Kernel k = mod.kernel("linear_prompt_int4_offset");
     k.group_size(64);
     k.arg_ptr(0, dev.up(x));
     k.arg_ptr(1, w.codes);
@@ -397,14 +395,14 @@ void pf_gemm_fq4(Dev& dev, const PfShape& sh, Tally& t) {
   }
 }
 
-// muse_dequant: every weight of the linear as bf16 [K][N].
+// residual_step_fp32_dequant: every weight of the linear as bf16 [K][N].
 void dequant(Dev& dev, const PfShape& sh, const char* bin, Tally& t) {
   const Src src = make_src(sh.K, sh.N, false);
   const OnCard w = upload(dev, src);
   const common::Fq4Packed f = src.view();
   void* d_w = dev.filled(size_t(sh.K) * sh.N * 2 + 64, kFill);
   l0::Module mod(dev.ctx, kernels::path(bin));
-  l0::Kernel k = mod.kernel("muse_dequant");
+  l0::Kernel k = mod.kernel("residual_step_fp32_dequant");
   k.group_size(256);
   k.arg_ptr(0, w.codes);
   k.arg_ptr(1, w.scale);
@@ -421,13 +419,13 @@ void dequant(Dev& dev, const PfShape& sh, const char* bin, Tally& t) {
       bad += !(g == want || ((g | want) & 0x7FFF) == 0);
     }
   for (size_t i = size_t(sh.K) * sh.N; i < got.size(); ++i) bad += got[i] != 0xA5A5;
-  t.fail(std::string("muse_dequant ") + sh.name, bad, size_t(sh.K) * sh.N);
+  t.fail(std::string("residual_step_fp32_dequant ") + sh.name, bad, size_t(sh.K) * sh.N);
   dev.release();
 }
 
 // The int8 pass: codes int8 [M][K], the row scale xs [M], each group's sum of codes xsum [K/256][M].
 void pf_gemm_w4a8(Dev& dev, const PfShape& sh, uint32_t M, bool whole, Tally& t) {
-  const std::string tag = std::string("muse_pf_gemm_w4a8 ") + sh.name + ", " + std::to_string(M) + " rows" +
+  const std::string tag = std::string("linear_prompt_int8_int4_offset ") + sh.name + ", " + std::to_string(M) + " rows" +
                           (whole ? ", whole numbers" : "");
   const uint32_t G = sh.K / 256;
   const Src src = make_src(sh.K, sh.N, whole);
@@ -452,8 +450,8 @@ void pf_gemm_w4a8(Dev& dev, const PfShape& sh, uint32_t M, bool whole, Tally& t)
     }
   }
   void* d_c = dev.filled(size_t(M) * sh.N * 2, kFill);
-  l0::Module mod(dev.ctx, kernels::path("muse_pf_gemm_w4a8_RG8"));
-  l0::Kernel k = mod.kernel("muse_pf_gemm_w4a8");
+  l0::Module mod(dev.ctx, kernels::path("linear_prompt_int8_int4_offset_RG8"));
+  l0::Kernel k = mod.kernel("linear_prompt_int8_int4_offset");
   k.group_size(512);
   k.arg_ptr(0, dev.up(c));
   k.arg_ptr(1, dev.up(xs));
@@ -526,7 +524,7 @@ void pf_gemm_w4a8(Dev& dev, const PfShape& sh, uint32_t M, bool whole, Tally& t)
 int main() {
   Dev dev;
   Tally t;
-  // runtime::muse::MuseEngine::gemv's choice: the K split of 3 for q|k|v|g on one card and for down on a card of two
+  // the plug-in's choice: the K split of 3 for q|k|v|g on one card and for down on a card of two
   const SmShape sm[] = {{6656, 8704, true, "q|k|v|g"},          {4096, 6656, false, "o_proj"},
                         {6656, 39936, false, "gate|up"},        {19968, 6656, false, "down"},
                         {6656, 202048, false, "lm_head"},       {6656, 4352, false, "q|k|v|g, 2 cards"},
@@ -547,8 +545,8 @@ int main() {
   // more row tiles than one wave of the int8 GEMM's raster holds
   pf_gemm_w4a8(dev, pf[0], 1280, false, t);
   pf_gemm_w4a8(dev, pf[1], 1280, true, t);
-  dequant(dev, pf[0], "muse_prep_M4096_W2048_R8192", t);
-  dequant(dev, pf[1], "muse_prep_M4096_W2048_R8192", t);
-  dequant(dev, pf[5], "muse_prep_M4096_W2048_R8192_TP", t);
+  dequant(dev, pf[0], "residual_step_fp32_M4096_W2048_R8192", t);
+  dequant(dev, pf[1], "residual_step_fp32_M4096_W2048_R8192", t);
+  dequant(dev, pf[5], "residual_step_fp32_M4096_W2048_R8192_TP", t);
   return finish(t, "muse_linear_exact_test");
 }

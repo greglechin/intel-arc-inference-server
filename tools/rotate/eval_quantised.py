@@ -444,7 +444,7 @@ def main() -> None:
     ap.add_argument("--per-class", default="",
                     help="sim: variants to run once per linear class, that class only, the rest none")
     ap.add_argument("--vocab-used", type=int, default=0,
-                    help="sim: the KL's ids (< N; 0 = all logits; Qwen3.8 248077, src/model/qwen35.h)")
+                    help="sim: the KL's ids (< N; 0 = all logits; Qwen3.8 248077, src/model/qwen38/qwen35.h)")
     ap.add_argument("--no-linear-stats", dest="linear_stats", action="store_false",
                     help="sim: skip the per-linear error (one extra x W^T per replaced linear)")
     ap.add_argument("--out", help="sim: the metrics as JSON")

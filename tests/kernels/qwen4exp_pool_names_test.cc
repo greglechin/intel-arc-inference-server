@@ -1,5 +1,5 @@
-// The paged binaries Qwen3.8-Flash-Next's pool-form lists bind (kernels::qwen4exp::pool_variants - the names
-// runtime/qwen4exp/qwen4exp_capture.cc and qwen4exp_prefill.cc form with kernels::kv_paged) against the ones
+// The paged binaries Qwen3.8-Flash-Next's pool-form lists bind (kernels::pool_variants - the names
+// model/qwen4/record.cc and model/qwen4/prompt.cc form with kernels::kv_paged) against the ones
 // src/kernels/CMakeLists.txt's pool block builds (passed as arguments: B70_Q4EXP_POOL_KERNELS, `kernel_<name>`), with
 // the build's switches: `--kv8 0|1 --tp 0|1 --mtp 0|1 --m8 0|1`. Host only: every name bound is built, every name built
 // is bound, and each is its contiguous twin's name with kernels::kv_paged's suffix. After `--set <name>` a shape set's
@@ -15,10 +15,11 @@
 #include <string>
 
 #include "check.h"
-#include "kernels/qwen4exp_kernels.h"
+#include "kernels/kernels.h"
+#include "kernels/lists.h"
+#include "kernels/shapes.h"
 
 namespace {
-namespace kq = kernels::qwen4exp;
 
 // Without the tower (`off`) no name carries the M-RoPE tag; with it (`on`) the names are off's with some twins.
 int check_twins(const char* what, const std::set<std::string>& off, const std::set<std::string>& on) {
@@ -43,10 +44,10 @@ int check_twins(const char* what, const std::set<std::string>& off, const std::s
   return bad;
 }
 
-// `sh`'s form with the vision tower loaded (kq::kMropeSets)
-const kq::Q4Shapes& with_tower(const kq::Q4Shapes& sh) {
-  for (size_t i = 0; i < std::size(kq::kShapeSets); ++i)
-    if (kq::kShapeSets[i] == &sh && kq::kMropeSets[i]) return *kq::kMropeSets[i];
+// `sh`'s form with the vision tower loaded (kernels::kMropeSets)
+const kernels::ShapeSet& with_tower(const kernels::ShapeSet& sh) {
+  for (size_t i = 0; i < std::size(kernels::kShapeSets); ++i)
+    if (kernels::kShapeSets[i] == &sh && kernels::kMropeSets[i]) return *kernels::kMropeSets[i];
   return sh;
 }
 }  // namespace
@@ -78,11 +79,11 @@ int main(int argc, char** argv) {
   const std::string pg = kernels::kv_paged("");
   CHECK(pg == "_PG2048");
   std::set<std::string> off, on;   // without and with the vision tower
-  for (const std::string& v : kq::pool_variants(kv8, tp, mtp, m8)) {
+  for (const std::string& v : kernels::pool_variants(kv8, tp, mtp, m8)) {
     CHECK(v.size() > pg.size() && v.compare(v.size() - pg.size(), pg.size(), pg) == 0);
     CHECK(off.insert(v).second);   // no name twice
   }
-  for (const std::string& v : kq::pool_variants(kv8, tp, mtp, m8, kq::kFlashNextMr)) CHECK(on.insert(v).second);
+  for (const std::string& v : kernels::pool_variants(kv8, tp, mtp, m8, kernels::kFlashNextMr)) CHECK(on.insert(v).second);
   if (check_twins("Qwen3.8-Flash-Next", off, on)) return 1;
   std::set<std::string> bound = off;
   bound.insert(on.begin(), on.end());
@@ -97,29 +98,29 @@ int main(int argc, char** argv) {
       return 1;
     }
   // the names the walks form (a few, by hand)
-  CHECK(off.count("attn_prep_M1_Q24KV2_PG2048") && off.count("q4_qsa_M1_T512_W1024_I4H_PG2048") &&
-        off.count("q4_qsa_attn_M1_T32_PG2048") && off.count("q4_qsa_M2048_T512_W256_PF_I4H_PG2048") &&
-        off.count("pf_flash_attn_Q24KV2_PG2048") && off.count("q4_pf_sparse_attn_Q24KV2_PG2048"));
-  CHECK(on.count("attn_prep_M1_Q24KV2_MR_PG2048") && on.count("q4_qsa_M1_T512_W1024_MR_I4H_PG2048") &&
-        on.count("q4_qsa_M2048_T512_W256_MR_PF_I4H_PG2048"));
-  CHECK(!kv8 || (off.count("q4_qsa_attn_M1_T32_KV8_PG2048") && off.count("pf_attn_prep_kv8_Q24KV2_I8S_PG2048") &&
-                 off.count("q4_pf_sparse_attn_Q24KV2_KV8_I8S_PG2048") &&
-                 on.count("pf_attn_prep_kv8_Q24KV2_MR_I8S_PG2048")));
-  CHECK(!(mtp && m8) || (off.count("q4_qsa_M16_T512_W1024_PF_I4H_LD640_PG2048") &&
-                         on.count("q4_qsa_M16_T512_W1024_MR_PF_I4H_LD640_PG2048")));
-  CHECK(!mtp || (on.count("attn_prep_M2_Q24KV2_S1_PG2048") && on.count("q4_qsa_M2048_T512_W256_PF_I4H_PG2048") &&
-                 on.count("pf_attn_prep_q16_Q24KV2_KVO_PG2048")));   // the MTP head keeps index positions
-  CHECK(!tp || (off.count("attn_prep_M1_Q12KV1_PG2048") && off.count("pf_attn_prep_q16_Q12KV1_PG2048") &&
-                on.count("attn_prep_M1_Q12KV1_MR_PG2048") && on.count("pf_attn_prep_q16_Q12KV1_MR_PG2048")));
+  CHECK(off.count("attention_step_prep_M1_Q24KV2_PG2048") && off.count("sparse_attention_select_M1_T512_W1024_I4H_PG2048") &&
+        off.count("sparse_attention_step_M1_T32_PG2048") && off.count("sparse_attention_select_M2048_T512_W256_PF_I4H_PG2048") &&
+        off.count("attention_prompt_Q24KV2_PG2048") && off.count("sparse_attention_prompt_Q24KV2_PG2048"));
+  CHECK(on.count("attention_step_prep_M1_Q24KV2_MR_PG2048") && on.count("sparse_attention_select_M1_T512_W1024_MR_I4H_PG2048") &&
+        on.count("sparse_attention_select_M2048_T512_W256_MR_PF_I4H_PG2048"));
+  CHECK(!kv8 || (off.count("sparse_attention_step_M1_T32_KV8_PG2048") && off.count("attention_prompt_prep_kv8_Q24KV2_I8S_PG2048") &&
+                 off.count("sparse_attention_prompt_Q24KV2_KV8_I8S_PG2048") &&
+                 on.count("attention_prompt_prep_kv8_Q24KV2_MR_I8S_PG2048")));
+  CHECK(!(mtp && m8) || (off.count("sparse_attention_select_M16_T512_W1024_PF_I4H_LD640_PG2048") &&
+                         on.count("sparse_attention_select_M16_T512_W1024_MR_PF_I4H_LD640_PG2048")));
+  CHECK(!mtp || (on.count("attention_step_prep_M2_Q24KV2_S1_PG2048") && on.count("sparse_attention_select_M2048_T512_W256_PF_I4H_PG2048") &&
+                 on.count("attention_prompt_prep_q16_Q24KV2_KVO_PG2048")));   // the MTP head keeps index positions
+  CHECK(!tp || (off.count("attention_step_prep_M1_Q12KV1_PG2048") && off.count("attention_prompt_prep_q16_Q12KV1_PG2048") &&
+                on.count("attention_step_prep_M1_Q12KV1_MR_PG2048") && on.count("attention_prompt_prep_q16_Q12KV1_MR_PG2048")));
   for (const auto& [name, own] : sets) {
-    const kq::Q4Shapes* sh = nullptr;
-    for (const kq::Q4Shapes* s : kq::kShapeSets)
-      if (s != &kq::kFlashNext && name == s->name) sh = s;
+    const kernels::ShapeSet* sh = nullptr;
+    for (const kernels::ShapeSet* s : kernels::kShapeSets)
+      if (s != &kernels::kFlashNext && name == s->name) sh = s;
     CHECK(sh != nullptr);
     std::set<std::string> sb, sb_on;
     const bool skv8 = kv8 && !sh->dense, stp = tp && tp_sets.count(name);
-    for (const std::string& v : kq::pool_variants(skv8, stp, mtp, m8, *sh)) sb.insert(v);
-    for (const std::string& v : kq::pool_variants(skv8, stp, mtp, m8, with_tower(*sh))) sb_on.insert(v);
+    for (const std::string& v : kernels::pool_variants(skv8, stp, mtp, m8, *sh)) sb.insert(v);
+    for (const std::string& v : kernels::pool_variants(skv8, stp, mtp, m8, with_tower(*sh))) sb_on.insert(v);
     int bad = &with_tower(*sh) == sh ? (sb_on != sb) : check_twins(sh->name, sb, sb_on);
     sb.insert(sb_on.begin(), sb_on.end());
     for (const std::string& v : sb)

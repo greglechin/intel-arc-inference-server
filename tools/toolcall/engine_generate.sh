@@ -59,7 +59,7 @@ while read -r name count sha; do
     echo "[$n] $name: done, skipped"; continue
   fi
   t0=$(date +%s)
-  "$DECODE" "$SNAP" --ids "$ids" --n "${N_NEW:-$N_DEFAULT}" --prefill --prefill-backend "$BACKEND" --max-len "${MAX_LEN:-16384}" \
+  "$DECODE" "$SNAP" --ids "$ids" --n "${N_NEW:-$N_DEFAULT}" --prefill-backend "$BACKEND" --max-len "${MAX_LEN:-16384}" \
     ${PREFILL_CHUNK:+--prefill-chunk "$PREFILL_CHUNK"} < /dev/null > "$out_ids.tmp" 2> "$OUT/$name.$TAG.log"
   mv "$out_ids.tmp" "$out_ids"
   decode "$name.$TAG.ids" "$name.$TAG.txt" < /dev/null

@@ -4,10 +4,10 @@
 //   - weight views over the bytes the device reads: int4 g64 symmetric in layout 0
 //     (GPTQ qweight [K/8][N] + f16 scales [K/64][N]) or layout 1 (544-byte tiles,
 //     common/repack.h), and the int8 lm_head ([n_tile][k16][16 k][16 n], k-major [k16][n_tile] at a head
-//     width - loader::int8_tiled_index - + fp32 [N] column scales, loader/lm_head_int8.h);
+//     width - mqb::loader::int8_tiled_index - + fp32 [N] column scales, mqb/loader/forms/int8_rows.h);
 //   - `ref`: the fp64 reference out[m][n] = sum_k w(k, n) x[m][k] and, beside it, the
 //     N2 bound's denominator sum_k |w(k, n) x[m][k]|;
-//   - `twin_gemv` / `twin_gemv_i8w`: gemv.cl's / gemv_i8w.cl's fp32 order on the host
+//   - `twin_gemv` / `twin_gemv_i8w`: linear/step_int4.cl's / linear/step_int8.cl's fp32 order on the host
 //     (per split-K slice, per 64-k group, eight dot8 chains, the group's scale, the
 //     slices summed in s order) - what the M = 1 path computes, up to the device's
 //     multiply-add contraction;
@@ -22,7 +22,7 @@
 #include <cstring>
 #include <vector>
 #include "common/bf16.h"
-#include "loader/lm_head_int8.h"
+#include "mqb/loader/forms/int8_rows.h"
 
 namespace gemm_sm {
 
@@ -51,7 +51,7 @@ struct WeightView {
       const uint32_t* tile = words + (size_t(n / 16) * (K / kGroup) + k / kGroup) * 72;
       return 2 * int((tile[((k % kGroup) / 16) * 16 + n % 16] >> (2 * (k % 16))) & 3u) - 3;
     }
-    return q8[loader::int8_tiled_index(K, N, k, n)];   // k-major at a head width
+    return q8[mqb::loader::int8_tiled_index(K, N, k, n)];   // k-major at a head width
   }
   // int4: the f16 group scale of (k, n); int8: the column scale.
   float scale(uint32_t k, uint32_t n) const {
@@ -106,7 +106,7 @@ inline void ref(const WeightView& wv, const std::vector<float>& xf, uint32_t M,
   }
 }
 
-// gemv.cl's fp32 order (int4, either layout): slice s of S owns groups [s G/S, (s+1) G/S);
+// linear/step_int4.cl's fp32 order (int4, either layout): slice s of S owns groups [s G/S, (s+1) G/S);
 // per group eight dot8 chains (a = 0; a += q * x, k ascending), gacc += dot8, then
 // acc += gacc * scale; the S partials summed by the host from 0.f in s order (run_gemv).
 inline std::vector<float> twin_gemv(const WeightView& wv, const std::vector<float>& xf,
@@ -138,7 +138,7 @@ inline std::vector<float> twin_gemv(const WeightView& wv, const std::vector<floa
   return out;
 }
 
-// gemv_i8w.cl's order: one ascending fp32 chain over k, then x the column scale.
+// linear/step_int8.cl's order: one ascending fp32 chain over k, then x the column scale.
 inline std::vector<float> twin_gemv_i8w(const WeightView& wv, const std::vector<float>& xf,
                                         uint32_t M) {
   std::vector<float> out(size_t(M) * wv.N, 0.f);
@@ -227,4 +227,4 @@ inline N2 n2(const std::vector<float>& got, const std::vector<double>& refv,
   return r;
 }
 
-}  // namespace gemm_sm
+}  // namespace linear_rows

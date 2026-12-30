@@ -26,24 +26,20 @@
 
 #include "common/card_fault.h"
 #include "common/host_memory.h"
+#include "model/routes.h"
+#include "mqb/media_tower/units.h"
 #include "server/anthropic.h"
 #include "server/api_key.h"
-#include "server/batch_engine.h"
-#include "server/chat_muse.h"
-#include "server/chat_qwen4.h"
+#include "mqb/chat/loop_guard.h"
+#include "mqb/chat/opener.h"
 #include "server/json_struct.h"
-#include "server/loop_guard.h"
-#include "server/lookup_in_dflash.h"
 #include "server/metrics.h"
 #include "server/export_digest.h"
-#include "server/prompt_lookup.h"
-#include "server/scheduler.h"
+#include "mqb/scheduler/mqb_scheduler.h"
 #include "server/sha256.h"
-#include "server/step_k.h"
-#include "server/structured_output.h"
 #include "server/thinking_sign.h"
-#include "server/toolcall_muse.h"
 #include "server/trace.h"
+#include "mqb/media_tower/image/decode.h"
 
 namespace server {
 namespace {
@@ -59,7 +55,7 @@ double steady_seconds() {
 }
 
 // The disk tier's settings while the prefix cache is on and a directory was named; null otherwise.
-const DiskConfig* disk_of(const Options& o) {
+const mqb::mnemosyne::DiskConfig* disk_of(const Options& o) {
   return o.prefix_disk.dir.empty() || o.prefix_cache_bytes == 0 ? nullptr : &o.prefix_disk;
 }
 
@@ -67,7 +63,7 @@ const DiskConfig* disk_of(const Options& o) {
 // again (its directory removed or made unwritable meanwhile) leaves the cache in RAM alone rather than the server with
 // none; `off` gets why, for the log and the route's answer. At startup the error stands, as b70-serve's refusal.
 template <class Make>
-auto over_disk(const DiskConfig* disk, bool fall_back, std::string& off, const Make& make) {
+auto over_disk(const mqb::mnemosyne::DiskConfig* disk, bool fall_back, std::string& off, const Make& make) {
   off.clear();
   if (!fall_back || disk == nullptr) return make(disk);
   try {
@@ -160,19 +156,6 @@ void version_route(httplib::Server& svr) {
   });
 }
 
-// --prefill-chunk `rows` on a server of several requests over `b`: why it is refused, empty when it is not. The engine's
-// planned width is its pass (pass_rows) or else the cut of a long prompt's first chunk (every engine's chunk cap); the
-// width is a multiple of the pass's share (kPassRowAlign) up to it.
-std::string prefill_chunk_refusal(uint32_t rows, BatchEngineIface& b) {
-  uint32_t planned = b.pass_rows();
-  if (planned == 0)
-    for (uint32_t s = 0; s < b.slots(); ++s) planned = std::max(planned, b.prefill_cut(s, 0, 1u << 30));
-  if (rows % kPassRowAlign != 0 || (planned != 0 && rows > planned))
-    return "--prefill-chunk " + std::to_string(rows) + ": a multiple of " + std::to_string(kPassRowAlign) +
-           (planned != 0 ? " up to the " + std::to_string(planned) + " rows the engine planned" : std::string());
-  return {};
-}
-
 }  // namespace
 
 struct LoadingListener::Impl {
@@ -204,6 +187,7 @@ LoadingListener::LoadingListener(const Options& opts) : impl_(std::make_unique<I
   impl_->svr.Post(kDetokenizeRoute, loading);
   impl_->svr.Post(kReconfigureRoute, loading);
   impl_->svr.Post(kResetRoute, loading);
+  impl_->svr.Post(".*", loading);   // a model's own routes are known once it is loaded
   impl_->svr.Get(kModelsRoute, loading);
   impl_->svr.Get(kModelRoute, loading);
   impl_->svr.Get(kStatusRoute, loading);
@@ -229,19 +213,20 @@ void LoadingListener::stop() {
   if (impl_->thread.joinable()) impl_->thread.join();
 }
 
-// Muse: its marker ids, the headers that open no call and the fixed part of a request's header rules.
-struct Server::MuseIds {
-  std::vector<std::pair<uint32_t, std::string>> marks;   // a marker's id and its text
+// A format whose markers are read by their ids (Format::markers): the ids, and where its calls are messages the headers
+// that open no call and the fixed part of a request's header rules.
+struct Server::MarkIds {
+  std::vector<std::pair<uint32_t, const Marker*>> marks;
   SeenIds::CallMessages messages;
   HeaderRules rules;   // role, message, ends; a request copies it and adds its own headers and flags
-  // The text the parser, the guard and the opener read for one generated id: a marker's code (muse_mark) for a
-  // marker id, the id's text otherwise - a marker spelled out in text is text.
+  // The text the parser, the guard and the opener read for one generated id: a marker's code for a marker id, the id's
+  // text otherwise - a marker spelled out in text is text.
   std::string read(uint32_t id, std::string piece) const {
-    std::erase(piece, muse_mark::kLead);
-    for (const auto& [mark, text] : marks) {
+    std::erase(piece, Marker::kLead);
+    for (const auto& [mark, marker] : marks) {
       if (mark != id) continue;
-      if (piece.ends_with(text)) piece.erase(piece.size() - text.size());
-      return piece + std::string(muse_marked(text));
+      if (piece.ends_with(marker->text)) piece.erase(piece.size() - marker->text.size());
+      return piece + std::string(marker->code);
     }
     return piece;
   }
@@ -253,17 +238,58 @@ struct Server::Impl {
   mutable std::mutex state_mutex;
   std::condition_variable queue_changed;
   size_t imaging = 0;   // the requests reading their images (ImagePlace)
+  std::atomic<size_t> route_files = 0;   // Options::route_files_most's count
   int port = 0;
   std::thread thread;
   std::atomic<uint64_t> next_id{0};
   uint64_t id_seed = std::random_device{}() * 0x100000000ull + std::random_device{}();   // the Messages API's msg_ ids
   std::atomic<uint64_t> next_log{0};
   uint64_t created = unix_time();
-  // every request runs on the scheduler over this engine, one slot or several.
-  BatchEngineIface* batch = nullptr;
-  std::mutex prompt_mutex;   // render + encode, one request at a time
-  std::unique_ptr<PrefixSlots> slot_cache;
-  std::unique_ptr<Scheduler> sched;
+  // the model's copies: every request runs on the scheduler over their places, one or several.
+  mqb::serve::Places* places = nullptr;
+  uint32_t max_len() const {   // the longest a request may grow to on any copy
+    uint32_t n = 0;
+    for (uint32_t c = 0; c < places->copies(); ++c) n = std::max(n, places->copy(c).max_len());
+    return n;
+  }
+  // The requests' prompts are rendered and encoded on their own threads, beside each other: the template renderer
+  // keeps no state and the tokenizer is called from several threads (TokIface). marks_mutex: the ids read once from
+  // the tokenizer on first use, below. grammar_mutex: structured output's token table and grammars.
+  std::mutex marks_mutex, grammar_mutex;
+  // The requests reach the scheduler in the order they arrived, whichever prompt is encoded first: a request takes
+  // its number when it is counted in (arrive), waits for the numbers before it to have left before it is submitted
+  // (wait), and leaves when it is submitted or has failed.
+  struct Arrivals {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t next = 0, turn = 0;
+    std::set<uint64_t> left;   // numbers past `turn` that have left
+    uint64_t arrive() {
+      const std::lock_guard<std::mutex> lock(mu);
+      return next++;
+    }
+    void wait(uint64_t n) {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [&] { return turn == n; });
+    }
+    void leave(uint64_t n) {
+      {
+        const std::lock_guard<std::mutex> lock(mu);
+        left.insert(n);
+        while (left.erase(turn) != 0) ++turn;
+      }
+      cv.notify_all();
+    }
+  } arrivals;
+  struct Arrived {   // a request's number among the arrivals, given back when it is submitted or fails
+    Arrivals* all = nullptr;
+    uint64_t number = 0;
+    ~Arrived() {
+      if (all != nullptr) all->leave(number);
+    }
+  };
+  std::unique_ptr<mqb::mnemosyne::PrefixSlots> slot_cache;
+  std::unique_ptr<mqb::scheduler::MQBScheduler> sched;
   // The control routes' turn (state_mutex, queue_changed): the requests submitted and
   // not yet gone (each BatchedRun's), and a turn held - a request arriving then waits before its submit.
   size_t runs = 0;
@@ -272,22 +298,19 @@ struct Server::Impl {
   size_t prefix_bytes_started = 0;
   size_t disk_cap_started = 0;   // the disk tier's cap at startup (0: started without one)
   std::string disk_off;          // why the last reset or reconfigure left the disk tier off ("": it was not)
-  // `--mtp auto` chooses each iteration's drafts (server::StepK) for greedy requests on an engine that
-  // reports the head's probabilities.
-  bool step_k = false;
-  // GuardTags::close_text tokenised (under prompt_mutex, on first use).
+  // GuardTags::close_text tokenised (under marks_mutex, on first use).
   std::string guard_close_text;
   std::vector<uint32_t> guard_close;
-  std::optional<SystemEnd> system_end;   // the chat format's (under prompt_mutex, on first use)
-  // The tool-call block's open and close marker ids (GuardSection::Call), tokenised once (under prompt_mutex) on the
+  std::optional<SystemEnd> system_end;   // the chat format's (under marks_mutex, on first use)
+  // The tool-call block's open and close marker ids (GuardSection::Call), tokenised once (under marks_mutex) on the
   // first request with an exempt server-side penalty; nullopt: either marker is not one id.
   bool call_marks_read = false;
   std::optional<std::pair<uint32_t, uint32_t>> call_marks;
-  // Muse's ids (MuseIds), read once (under prompt_mutex; nullopt: a marker is not one id).
-  bool muse_ids_read = false;
-  std::optional<MuseIds> muse_ids;
-  // Structured output (under prompt_mutex): every id's bytes and markers, read once, and the output grammars by their
-  // spec (server/structured_output.h output_grammar_key), at most kGrammars of them kept.
+  // The format's marker ids (MarkIds), read once (under marks_mutex; nullopt: a marker is not one id).
+  bool mark_ids_read = false;
+  std::optional<MarkIds> mark_ids;
+  // Structured output (under grammar_mutex): every id's bytes and markers, read once, and the output grammars by their
+  // spec (mqb/chat/structured_output.h output_grammar_key), at most kGrammars of them kept.
   std::shared_ptr<const grammar::TokenTable> tokens;
   std::map<std::string, std::shared_ptr<const grammar::Grammar>> grammars;
   static constexpr size_t kGrammars = 64;
@@ -309,30 +332,28 @@ struct Server::Impl {
   std::map<std::string, std::string> started_setup, started_from;
 };
 
-Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
+Server::Server(Deps deps, Options opts, mqb::serve::Places& places)
     : deps_(deps), opts_(std::move(opts)), impl_(std::make_unique<Impl>()) {
   if (const std::string why = otlp_refusal(opts_.metrics, opts_.otlp_traces_endpoint); !why.empty())
     throw std::invalid_argument(why);
   impl_->eos.insert(opts_.eos_ids.begin(), opts_.eos_ids.end());
-  impl_->batch = batch;
-  if (opts_.spec_dflash_lookup && batch->dflash_window() == 0)   // replica's one request a card has it
-    throw std::invalid_argument("prompt lookup inside the drafter needs the drafter on every card's engine");
-  if (opts_.spec_mtp_lookup && !batch->mtp_lookup())   // replica's one request a card has it
-    throw std::invalid_argument("prompt lookup inside MTP needs the MTP head on every card's engine");
-  configure_spec();
+  impl_->places = &places;
   if (opts_.recompute_answers) opts_.parallel_desc += ", deterministic";
   if (!opts_.fingerprint_setup.empty()) {
     opts_.fingerprint_setup["parallel-desc"] = opts_.parallel_desc;
     impl_->started_setup = opts_.fingerprint_setup;
     impl_->fingerprint = system_fingerprint(opts_.fingerprint_setup);
   }
-  impl_->signer = std::make_unique<ThinkingSigner>(opts_.thinking_dir, ThinkingSigner::kCapBytes, opts_.thinking_key_file);
-  if (!impl_->signer->warning().empty()) std::print(stderr, "warning: {}\n", impl_->signer->warning());
+  if (opts_.chat_format) {
+    impl_->signer =
+        std::make_unique<ThinkingSigner>(opts_.thinking_dir, ThinkingSigner::kCapBytes, opts_.thinking_key_file);
+    if (!impl_->signer->warning().empty()) std::print(stderr, "warning: {}\n", impl_->signer->warning());
+  }
   impl_->model_fingerprint =
       opts_.fingerprint_setup.contains("export") ? opts_.fingerprint_setup.at("export") : opts_.served_model;
   if (opts_.sampling_defaults)
     std::print(stderr, "{}\n",
-               loop_default_line(opts_.chat_format, opts_.override_presence, opts_.sampling_defaults->presence_penalty));
+               loop_default_line(opts_.presence, opts_.override_presence, opts_.sampling_defaults->presence_penalty));
   if (opts_.session_lookup) {
     const auto& lookup = *opts_.session_lookup;
     const auto& recorder = opts_.session_recorder;
@@ -341,16 +362,12 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
                       recorder->recording_bytes() / 1e6)
         : lookup.dir();
     std::print(stderr, "session lookup: {}; {}{}\n", target, lookup.description(),
-               opts_.spec_mtp_lookup || opts_.spec_dflash_lookup ? "" :
+               opts_.copies ? "" :
                "; the current configuration has no lookup drafter");
     opts_.session_lookup->start();
   }
   impl_->prefix_bytes_started = opts_.prefix_cache_bytes;
   if (disk_of(opts_)) impl_->disk_cap_started = opts_.prefix_disk.cap_bytes;
-  if (opts_.prefill_chunk != 0) {
-    const std::string why = prefill_chunk_refusal(opts_.prefill_chunk, *impl_->batch);
-    if (!why.empty()) throw std::invalid_argument(why);
-  }
   start_scheduler(false);
   impl_->svr.set_tcp_nodelay(opts_.tcp_nodelay);
   // what no route caught (a request waiting for its turn when a card is lost): httplib's own reply has no body
@@ -366,24 +383,33 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   require_api_key(impl_->svr, opts_.api_keys);
   // With images a request body holds them as base64: 64 screenshots of 1,920 x 1,080 as PNG are up to 8.3 MB each
   // (6.2 MB of pixels that do not compress), 530 MB together - past httplib's 100 MB.
-  if (opts_.vision) impl_->svr.set_payload_max_length(size_t(640) << 20);
-  impl_->svr.Post(kChatRoute,
-                  [this](const httplib::Request& request, httplib::Response& response) {
-                    handle(request, response, Route::Chat);
-                  });
-  impl_->svr.Post(kCompletionsRoute,
-                  [this](const httplib::Request& request, httplib::Response& response) {
-                    handle(request, response, Route::Completions);
-                  });
-  impl_->svr.Post(kMessagesRoute,
-                  [this](const httplib::Request& request, httplib::Response& response) {
-                    handle(request, response, Route::Messages);
-                  });
-  impl_->svr.Post(kCountTokensRoute, [this](const httplib::Request& request, httplib::Response& response) {
-    count_tokens(request, response);
-  });
+  if (sees()) impl_->svr.set_payload_max_length(size_t(640) << 20);
+  if (opts_.chat_format) {
+    impl_->svr.Post(kChatRoute,
+                    [this](const httplib::Request& request, httplib::Response& response) {
+                      handle(request, response, Route::Chat);
+                    });
+    impl_->svr.Post(kCompletionsRoute,
+                    [this](const httplib::Request& request, httplib::Response& response) {
+                      handle(request, response, Route::Completions);
+                    });
+    impl_->svr.Post(kMessagesRoute,
+                    [this](const httplib::Request& request, httplib::Response& response) {
+                      handle(request, response, Route::Messages);
+                    });
+    impl_->svr.Post(kCountTokensRoute, [this](const httplib::Request& request, httplib::Response& response) {
+      count_tokens(request, response);
+    });
+    impl_->svr.Post(kTokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
+      you_make_me_wanna_meow(request, response);   // /tokenize
+    });
+    impl_->svr.Post(kDetokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
+      you_make_me_wanna_hiss(request, response);   // /detokenize
+    });
+  }
+  if (opts_.routes != nullptr) add_model_routes();
   impl_->svr.Get(kModelsRoute, [this](const httplib::Request&, httplib::Response& response) {
-    const uint32_t max_len = impl_->batch->max_len();
+    const uint32_t max_len = impl_->max_len();
     response.set_content(models_body(opts_.served_model, impl_->created, max_len), "application/json");
   });
   impl_->svr.Get(kModelRoute, [this](const httplib::Request& request, httplib::Response& response) {
@@ -394,14 +420,8 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
                            "application/json");
       return;
     }
-    const uint32_t max_len = impl_->batch->max_len();
+    const uint32_t max_len = impl_->max_len();
     response.set_content(model_body(opts_.served_model, impl_->created, max_len), "application/json");
-  });
-  impl_->svr.Post(kTokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
-    you_make_me_wanna_meow(request, response);   // /tokenize
-  });
-  impl_->svr.Post(kDetokenizeRoute, [this](const httplib::Request& request, httplib::Response& response) {
-    you_make_me_wanna_hiss(request, response);   // /detokenize
   });
   // The Server exists only once the model is loaded: it is live (the LoadingListener answers 503 before it).
   impl_->svr.Get(kHealthRoute, [this](const httplib::Request&, httplib::Response& response) {
@@ -431,10 +451,10 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   });
   version_route(impl_->svr);
   // GET /v1/status: the requests running and waiting, and the KV page pools as of the scheduler's last tick - their
-  // pages now, those free, those borrowed from the expert cache and the most they may grow to (all 0 without a pool)
+  // pages now, those free, those borrowed from the expert cache and the most they may grow to
   impl_->svr.Get(kStatusRoute, [this](const httplib::Request&, httplib::Response& response) {
     nlohmann::json j{{"running", 0}, {"waiting", 0}};
-    PoolStatus pool;
+    mqb::scheduler::PoolStatus pool;
     {
       std::lock_guard<std::mutex> lock(impl_->state_mutex);
       if (!impl_->turn) {   // a control route's turn may be swapping the scheduler
@@ -445,12 +465,14 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
     }
     j["kv_pool"] = {{"pages", pool.pages}, {"free", pool.free}, {"borrowed", pool.borrowed},
                     {"ceiling", pool.ceiling}, {"page_positions", pool.page_positions}};
+    if (!opts_.started.empty()) j["start"] = nlohmann::json::parse(opts_.started);
     response.set_content(j.dump(), "application/json");
   });
   if (opts_.metrics) {
     impl_->metrics = std::make_unique<Metrics>(opts_.served_model,
-                                               impl_->batch->max_len(),
+                                               impl_->max_len(),
                                                opts_.parallel_desc, opts_.api_keys && opts_.api_keys->named());
+    if (opts_.routes != nullptr) impl_->metrics->routes_counted_as(opts_.routes->counted_as());
     if (!opts_.otlp_traces_endpoint.empty())
       impl_->tracer = std::make_unique<Tracer>(opts_.otlp_traces_endpoint, opts_.otlp_queue_spans);
     impl_->svr.Get(kMetricsRoute, [this](const httplib::Request&, httplib::Response& response) {
@@ -471,72 +493,31 @@ Server::Server(Deps deps, Options opts, BatchEngineIface* batch)
   }
 }
 
-void Server::configure_spec() {
-  if (opts_.spec_lookup) {
-    if (deps_.engine.verify_k() == 0)
-      throw std::invalid_argument("external prompt-lookup drafts: this engine cannot verify them");
-    if (deps_.engine.mtp_k() != 0)
-      throw std::invalid_argument("external prompt-lookup drafts and the MTP head are one proposer each; pick one");
-    if (opts_.lookup_min_match < PromptLookup::kMinMatch ||
-        opts_.lookup_min_match > PromptLookupOptions{}.max_match)
-      throw std::invalid_argument("the lookup minimum match must be in [2, 64]");
-  }
-  if (opts_.spec_dflash_lookup) {
-    if (opts_.spec_lookup)
-      throw std::invalid_argument("prompt lookup inside DFlash and external prompt-lookup drafts are one proposer each; pick one");
-    if (deps_.engine.mtp_k() == 0 || deps_.engine.dflash_window() == 0)
-      throw std::invalid_argument("prompt lookup inside DFlash: this engine has no DFlash drafter to fall back to");
-  }
-  if (opts_.spec_mtp_lookup) {   // the same policy, no window
-    if (opts_.spec_lookup || opts_.spec_dflash_lookup)
-      throw std::invalid_argument("prompt lookup inside MTP and the other prompt-lookup modes are one proposer each");
-    if (!deps_.engine.mtp_lookup())
-      throw std::invalid_argument("prompt lookup inside MTP: this engine has no MTP head to fall back to");
-  }
-  impl_->step_k = opts_.mtp_auto && impl_->batch->chooses_drafts();
-}
-
 void Server::start_scheduler(bool restart) {
-  BatchEngineIface& b = *impl_->batch;
-  SchedulerOptions so;
+  mqb::serve::Places& places = *impl_->places;
+  mqb::scheduler::SchedulerOptions so;
   so.queue_depth = opts_.queue_depth;
   so.eos_ids = opts_.eos_ids;
-  so.prefill_rows = opts_.prefill_chunk;
-  if (b.spec_k() > 0) {   // --spec mtp (or DFlash): the K rule, per request
-    so.spec = opts_.mtp_adaptive;
-    so.spec_fixed_k = opts_.mtp_auto ? 0 : b.spec_k();
-  }
-  so.lookup = opts_.spec_lookup;
-  so.lookup_min_match = opts_.lookup_min_match;
-  so.lookup_history = opts_.lookup_history;
-  so.lookup_adaptive = opts_.lookup_adaptive;
-  so.mtp_lookup = opts_.spec_mtp_lookup;   // per request on its card
-  so.dflash_lookup_window = opts_.spec_dflash_lookup ? b.dflash_window() : 0;   // the same in a drafter
-  so.dflash_first_match = opts_.spec_dflash_first_match;
-  so.dflash_lookup_deal = opts_.spec_dflash_deal;
-  so.step_k = impl_->step_k;
   so.kv_usage = opts_.metrics;
   so.pool_status = true;   // GET /v1/status
-  so.media_held = restart && opts_.vision != nullptr;
-  b.set_hooked(opts_.prefix_cache_bytes != 0);   // an engine may be built before the cache is sized
+  so.media_held = restart && opts_.media != nullptr;
   if (opts_.prefix_cache_bytes != 0) {
     if (opts_.prefix_alloc == nullptr) throw std::invalid_argument("Server: a prefix cache budget needs an allocator");
-    impl_->slot_cache = over_disk(disk_of(opts_), restart, impl_->disk_off, [&](const DiskConfig* disk) {
-      return std::make_unique<PrefixSlots>(b, opts_.prefix_cache_bytes, *opts_.prefix_alloc, disk,
+    impl_->slot_cache = over_disk(disk_of(opts_), restart, impl_->disk_off, [&](const mqb::mnemosyne::DiskConfig* disk) {
+      return std::make_unique<mqb::mnemosyne::PrefixSlots>(places, opts_.prefix_cache_bytes, *opts_.prefix_alloc, disk,
                                            opts_.recompute_answers);
     });
   }
-  impl_->sched = std::make_unique<Scheduler>(b, so, impl_->slot_cache.get());
+  impl_->sched = std::make_unique<mqb::scheduler::MQBScheduler>(places, so, impl_->slot_cache.get());
   impl_->sched->start();
 }
 
-// After a control route, the turn held: the engine as loaded, the speculative state and the scheduler over opts_.
+// After a control route, the turn held: the copies as loaded, and the scheduler over opts_.
 void Server::restart_scheduler() {
   impl_->sched->stop();
   impl_->sched.reset();
   impl_->slot_cache.reset();   // its entries back to the pinned host memory
-  impl_->batch->reset_to_load();
-  configure_spec();   // over the engine's settings as they now are
+  for (uint32_t c = 0; c < impl_->places->copies(); ++c) impl_->places->copy(c).reset_to_load();
   start_scheduler(true);
 }
 
@@ -584,23 +565,13 @@ bool Server::listen() {
   // One line when the server is up: where, which model, how it uses the cards, the speculative decoding the engine
   // resolved (not the flags asked), the context each card holds, the prefix cache.
   {
-    EngineIface& e = deps_.engine;
-    std::string spec = "off";
-    if (opts_.spec_lookup) {
-      spec = "prompt lookup, K <= " + std::to_string(e.verify_k()) + " adaptive per request";
-    } else if (e.mtp_k() > 0) {
-      spec = std::string(e.drafter_key() != 0 ? "dflash" : "mtp") + ", K <= " + std::to_string(e.mtp_k()) +
-             (opts_.mtp_auto ? (impl_->step_k ? " adaptive per step" : " adaptive per request") : " fixed") +
-             (opts_.spec_dflash_lookup ? ", lookup inside dflash" : "") +
-             (opts_.spec_mtp_lookup ? ", lookup inside mtp" : "");
-    }
-    std::string ctx;
-    for (uint32_t s = 0; s < impl_->batch->slots(); ++s)
-      ctx += (s ? " / " : "") + std::to_string(impl_->batch->slot_max_len(s));
-    // One slot per card names the cards; several slots on a card (replica x slots) per slot.
-    ctx += impl_->batch->overlaps_prefill() && impl_->batch->slots() == 2 ? " ids (card 0 / card 1)"
-           : impl_->batch->slots() == 1                                   ? " ids"
-                                                                          : " ids per slot";
+    std::string ctx = std::to_string(impl_->places->copy(0).max_len());   // each copy's where they differ
+    bool differ = false;
+    for (uint32_t c = 1; c < impl_->places->copies(); ++c)
+      differ = differ || impl_->places->copy(c).max_len() != impl_->places->copy(0).max_len();
+    for (uint32_t c = 1; differ && c < impl_->places->copies(); ++c)
+      ctx += " / " + std::to_string(impl_->places->copy(c).max_len());
+    ctx += " ids";
     std::string prefix = opts_.prefix_cache_bytes
                              ? std::to_string(opts_.prefix_cache_bytes >> 30) + " GiB of system RAM"
                              : std::string("off");
@@ -609,8 +580,14 @@ bool Server::listen() {
     std::print(stderr, "b70-serve: ready on http://{}:{:d} - model {}{}{}; speculative decoding {}; context {};"
                        " prefix cache {}\n",
                opts_.host.c_str(), impl_->port, opts_.served_model.c_str(),
-               opts_.parallel_desc.empty() ? "" : "; parallel ", opts_.parallel_desc.c_str(), spec.c_str(),
+               opts_.parallel_desc.empty() ? "" : "; parallel ", opts_.parallel_desc.c_str(), opts_.spec.c_str(),
                ctx.c_str(), prefix.c_str());
+    if (opts_.routes != nullptr) {
+      std::string paths;
+      for (const model::RouteInfo& r : opts_.routes->routes()) paths += (paths.empty() ? "" : ", ") + std::string(r.path);
+      std::print(stderr, "b70-serve: the model's own routes: {}{}\n", paths,
+                 opts_.chat_format ? "" : " (it serves no chat routes, drafts nothing and keeps no prefix cache)");
+    }
     if (impl_->metrics)
       std::print(stderr, "metrics: http://{}:{:d}{} (vLLM metric names; vLLM's Grafana dashboard works as is: {})\n",
                  opts_.host, impl_->port, kMetricsRoute, kVllmDashboard);
@@ -698,7 +675,7 @@ bool has_image_parts(const Request& r) {
 // images are encoded; a request that finds none is refused (Busy) before any image work.
 struct Server::ImagePlace {
   explicit ImagePlace(Server& s) : impl(*s.impl_) {
-    const size_t places = impl.batch->slots() + s.opts_.queue_depth;
+    const size_t places = impl.places->slots() + s.opts_.queue_depth;
     const std::lock_guard<std::mutex> lock(impl.state_mutex);
     if (impl.imaging >= places)
       throw Busy("server busy: " + std::to_string(impl.imaging) + " requests are reading their images");
@@ -712,47 +689,50 @@ struct Server::ImagePlace {
   Impl& impl;
 };
 
+std::shared_ptr<void> Server::count_run(mqb::scheduler::MQBScheduler*& sched) {
+  {
+    std::unique_lock<std::mutex> lock(impl_->state_mutex);
+    impl_->queue_changed.wait(lock, [this] { return !impl_->turn || common::card_faulted(); });
+    common::throw_if_faulted();
+    ++impl_->runs;
+    sched = impl_->sched.get();
+  }
+  return std::shared_ptr<void>(nullptr, [impl = impl_.get()](void*) {
+    {
+      std::lock_guard<std::mutex> lock(impl->state_mutex);
+      --impl->runs;
+    }
+    impl->queue_changed.notify_all();
+  });
+}
+
+namespace {
+// The request as its chat format reads it.
+Ask ask_of(const Request& r) {
+  return {.messages = r.messages, .tools = r.tools, .kwargs = r.template_kwargs, .reasoning_effort = r.reasoning_effort,
+          .enable_thinking = r.enable_thinking, .calls = r.tool_choice != Request::ToolChoice::None,
+          .structured = &r.structured, .reasoning_ids = &r.reasoning_ids};
+}
+}  // namespace
+
 std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pieces, std::vector<std::string>& images) {
   std::string prompt;
   pieces.clear();
   images.clear();
-  // only the Qwen4 format writes its pads
   const bool has_images = has_image_parts(r);
-  if (has_images && !opts_.vision)
+  if (has_images && !sees())
     throw BadRequest("image parts are refused: this server loads no vision tower (start b70-serve with --vision on)");
   try {
     if (!r.chat) {
       prompt = r.prompt;
-    } else if (opts_.chat_format.kind == ChatFormat::Kind::Qwen4) {
-      // the release's encoder, in pieces: message data stays plain text (server/chat_qwen4.h)
-      pieces = qwen4_prompt(r.messages, r.tools, qwen4_controls(r.template_kwargs, r.reasoning_effort), &images,
-                            &r.reasoning_ids);
-      for (const PromptPiece& p : pieces) prompt += p.text;
-    } else if (opts_.chat_format.kind == ChatFormat::Kind::Muse) {
-      // Muse Glimmer 1.5's native renderer (server/chat_muse.h, O(M) tool-call lookup, no Jinja).
-      MuseControls controls = muse_controls(r.template_kwargs, r.reasoning_effort, r.enable_thinking);
-      controls.calls = r.tool_choice != Request::ToolChoice::None;
-      // its template states the answer's schema
-      if (r.structured.json && r.structured.schema.is_object() && controls.response_format.is_null())
-        controls.response_format = {{"type", "json_schema"}, {"json_schema", {{"schema", r.structured.schema}}}};
-      prompt = muse_prompt(r.messages, r.tools, controls, &images);
-    } else if (opts_.chat_format.template_kwargs()) {   // (Kolibri-1)
-      // The top-level reasoning_effort becomes a template kwarg where the format reads one.
-      const nlohmann::json kwargs =
-          request_template_kwargs(opts_.chat_format, r.template_kwargs, r.reasoning_effort, r.enable_thinking);
-      check_template_kwargs(opts_.chat_format, kwargs);
-      // the kwargs after the reasoning_effort mapping may carry the enable_thinking the request did not; the
-      // template variable is that one (otherwise the kwargs' value IS r.enable_thinking).
-      const bool thinking = kwargs.is_object() && kwargs.contains("enable_thinking") && kwargs.at("enable_thinking").is_boolean()
-                                ? kwargs.at("enable_thinking").get<bool>()
-                                : r.enable_thinking;
-      prompt = deps_.tmpl.render_with_kwargs(template_messages(opts_.chat_format, r.messages), r.tools, thinking, kwargs);
-      prompt += inkling_prompt_end(opts_.chat_format, kwargs, thinking);
     } else {
-      prompt = deps_.tmpl.render(r.messages, r.tools, r.enable_thinking);
+      Prompt written = opts_.chat_format->prompt(ask_of(r), deps_.tmpl);
+      prompt = std::move(written.text);
+      pieces = std::move(written.pieces);
+      images = std::move(written.images);
     }
-    // a chat template writes one pad an image part, every message's parts in order (the Qwen family's templates;
-    // Qwen4's encoder returned its own above)
+    // a chat template writes one pad an image part, every message's parts in order (a format that writes its pads itself
+    // returned its own above)
     if (has_images && images.empty())
       for (const nlohmann::ordered_json& m : r.messages)
         if (const nlohmann::ordered_json& c = m.at("content"); c.is_array())
@@ -765,94 +745,98 @@ std::string Server::render_prompt(const Request& r, std::vector<PromptPiece>& pi
   return prompt;
 }
 
-std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, const std::vector<std::string>& images,
-                                           uint32_t max_len, std::vector<VisionIface::Probe>& probes) {
-  probes.clear();
-  if (images.empty()) return ids;
-  if (images.size() > opts_.image_limit)
-    throw BadRequest(std::to_string(images.size()) + " images in one request; this server takes at most " +
+std::vector<uint32_t> Server::probe_images(const std::vector<uint32_t>& ids, std::vector<std::string> urls,
+                                           uint32_t max_len, std::vector<Picture>& pictures) {
+  using mqb::media_tower::Kind;
+  pictures.clear();
+  if (urls.empty()) return ids;
+  const size_t n = urls.size();
+  if (n > opts_.image_limit)
+    throw BadRequest(std::to_string(n) + " images in one request; this server takes at most " +
                      std::to_string(opts_.image_limit) + " (--limit-mm-per-prompt)");
-  std::vector<uint32_t> tokens;
-  const auto wrap = opts_.vision->wrap_ids();
-  const uint64_t wrap_extra = (wrap.first != 0 ? 1 : 0) + (wrap.second != 0 ? 1 : 0);
+  const mqb::media_tower::Info& info = *opts_.media->info(Kind::Image);
+  const uint64_t wrap_extra = (info.layout.wrap.first != 0 ? 1 : 0) + (info.layout.wrap.second != 0 ? 1 : 0);
   uint64_t len = ids.size();   // the prompt with every image's pad expanded
   uint64_t pixels = 0;
-  for (size_t k = 0; k < images.size(); ++k) {
+  std::vector<mqb::media_tower::Probed> files;
+  for (size_t k = 0; k < n; ++k) {
     try {
-      probes.push_back(opts_.vision->probe(images[k]));
+      Picture p{.bytes = mqb::media_tower::image::decode_data_url(std::exchange(urls[k], {})), .probed = {}};
+      p.probed = opts_.media->probe(p.file());
+      files.push_back(p.probed);
+      pictures.push_back(std::move(p));
     } catch (const std::invalid_argument& error) {
-      throw image_refusal(k, images.size(), error.what());
+      throw image_refusal(k, n, error.what());
     } catch (const std::bad_alloc&) {
-      throw no_image_memory(k, images.size());
+      throw no_image_memory(k, n);
     }
-    tokens.push_back(probes.back().tokens);
-    len += uint64_t(tokens.back()) + wrap_extra - 1;
-    pixels += probes.back().pixels;
+    len += uint64_t(files.back().grid.rows()) + wrap_extra - 1;
+    pixels += files.back().size;
   }
-  if (pixels > VisionIface::kRequestPixels)
-    throw BadRequest("the request's " + std::to_string(images.size()) + " images hold " +
-                     std::to_string(pixels / 1'000'000) + " MP; one request takes at most " +
-                     std::to_string(VisionIface::kRequestPixels / 1'000'000) + " MP: send fewer or smaller images");
+  if (pixels > info.request_most)
+    throw BadRequest("the request's " + std::to_string(n) + " images hold " + std::to_string(pixels / 1'000'000) +
+                     " MP; one request takes at most " + std::to_string(info.request_most / 1'000'000) +
+                     " MP: send fewer or smaller images");
   if (len + 1 > max_len)
-    throw BadRequest("prompt is " + std::to_string(len) + " tokens with its " + std::to_string(images.size()) +
+    throw BadRequest("prompt is " + std::to_string(len) + " tokens with its " + std::to_string(n) +
                      " images; max_model_len is " + std::to_string(max_len));
-  const size_t pads = size_t(std::ranges::count(ids, opts_.vision->pad_id()));
-  if (pads < images.size())   // the template left image parts out: of a role it writes no images for
-    throw BadRequest("the chat template wrote " + std::to_string(pads) + " of the request's " +
-                     std::to_string(images.size()) + " image parts: it writes no image in a message of some role "
+  const size_t pads = size_t(std::ranges::count(ids, info.layout.pad));
+  if (pads < n)   // the template left image parts out: of a role it writes no images for
+    throw BadRequest("the chat template wrote " + std::to_string(pads) + " of the request's " + std::to_string(n) +
+                     " image parts: it writes no image in a message of some role "
                      "(an image in a system, assistant or tool message); send the images in user messages");
   try {
-    return expand_pads(ids, tokens, opts_.vision->pad_id(), wrap);
+    return mqb::media_tower::place_ids(ids, files, opts_.media->layouts());
   } catch (const std::invalid_argument& error) {   // the text holds the image token itself
     throw BadRequest(std::string(error.what()) + ": the image token is written by image parts only");
   }
 }
 
-ImagePrompt Server::with_images(std::vector<uint32_t> ids, const std::vector<std::string>& images,
-                                const std::vector<VisionIface::Probe>& probes, std::function_ref<bool()> gone,
-                                Outcome::Images& times) {
-  if (images.empty()) return {std::move(ids), {}, nullptr};
+mqb::media_tower::Placed Server::with_images(std::vector<uint32_t> ids, std::span<const Picture> pictures,
+                                       std::function_ref<bool()> gone, Outcome::Images& times) {
+  if (pictures.empty()) {
+    mqb::media_tower::Placed text;
+    text.ids = std::move(ids);
+    return text;
+  }
   times.t_start = steady_seconds();
-  const auto t0 = std::chrono::steady_clock::now();
-  std::vector<VisionIface::Image> encoded;
+  const size_t n = pictures.size();
+  std::vector<mqb::media_tower::Rows> encoded;
   double decode_s = 0;
-  for (size_t k = 0; k < images.size(); ++k) {
+  for (size_t k = 0; k < n; ++k) {
+    const auto left = [&](const char* where) {
+      common::throw_if_faulted();
+      return ClientGone(std::string("the request was cancelled (the client hung up or the server is stopping) ") + where +
+                        " its image " + std::to_string(k + 1) + " of " + std::to_string(n));
+    };
     if (decode_s > opts_.image_decode_s)
-      throw image_refusal(k, images.size(),
+      throw image_refusal(k, n,
                           std::format("the request's images before it took {:.1f} s to decode, over the limit of {:g} "
                                       "s: send fewer or smaller images", decode_s, opts_.image_decode_s));
-    if (gone()) {
-      common::throw_if_faulted();
-      throw ClientGone("the request was cancelled (the client hung up or the server is stopping) before its image " +
-                       std::to_string(k + 1) + " of " + std::to_string(images.size()));
-    }
+    if (gone()) throw left("before");
     try {
-      encoded.push_back(opts_.vision->encode(images[k], probes[k], gone));
-    } catch (const VisionIface::Cancelled&) {
+      encoded.push_back(opts_.media->encode(pictures[k].file(), pictures[k].probed, gone));
+    } catch (const mqb::media_tower::Cancelled&) {
+      throw left("in");
+    } catch (const mqb::media_tower::Failed& error) {   // the tower's run, not the image
       common::throw_if_faulted();
-      throw ClientGone("the request was cancelled (the client hung up or the server is stopping) in its image " +
-                       std::to_string(k + 1) + " of " + std::to_string(images.size()));
+      throw Busy("image " + std::to_string(k + 1) + " of " + std::to_string(n) + ": " + error.what());
     } catch (const std::invalid_argument& error) {
-      throw image_refusal(k, images.size(), error.what());
+      throw image_refusal(k, n, error.what());
     } catch (const std::bad_alloc&) {
-      throw no_image_memory(k, images.size());
+      throw no_image_memory(k, n);
     }
-    decode_s += encoded.back().decode_s;
+    decode_s += encoded.back().prepare_s;
     times.tower_s += encoded.back().tower_s;
-    times.encoded += encoded.back().decode_s > 0;
+    times.encoded += encoded.back().prepare_s > 0;
   }
   times.t_end = steady_seconds();
   times.decode_s = decode_s;
-  times.count = uint32_t(images.size());
+  times.count = uint32_t(n);
   // the pads were checked against the images with their headers (probe_images)
-  const bool linear_pos =
-      opts_.chat_format.kind == ChatFormat::Kind::Inkling || opts_.chat_format.kind == ChatFormat::Kind::Muse;
-  ImagePrompt p = linear_pos   // image tokens in the ordinary 1D positions
-                      ? expand_inkling_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge(),
-                                              opts_.vision->wrap_ids())
-                      : expand_images(ids, encoded, opts_.vision->pad_id(), opts_.vision->merge());
-  std::print(stderr, "images: {:d} ({:d} tokens) in {:.1f} ms\n", images.size(), p.ids.size() - ids.size() + images.size(),
-             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  mqb::media_tower::Placed p = mqb::media_tower::place(ids, encoded, opts_.media->layouts());
+  std::print(stderr, "images: {:d} ({:d} tokens) in {:.1f} ms\n", n, p.ids.size() - ids.size() + n,
+             1e3 * (times.t_end - times.t_start));
   return p;
 }
 
@@ -861,11 +845,8 @@ bool Server::may_call(const Request& r) {
 }
 
 int64_t Server::reasoning_budget(const Request& r) const {
-  // Muse with thinking off and tools to call: its prompt ends as with thinking on, so a reasoning message the model
-  // still opens is closed at once
-  if (opts_.chat_format.kind == ChatFormat::Kind::Muse && may_call(r) &&
-      !muse_controls(r.template_kwargs, r.reasoning_effort, r.enable_thinking).enable_thinking)
-    return 0;
+  // the prompt could not say that no reasoning is wanted: one the model still opens is closed at once
+  if (r.chat && opts_.chat_format->closes_reasoning(ask_of(r))) return 0;
   return r.reasoning_budget.value_or(opts_.reasoning_budget);
 }
 
@@ -876,21 +857,21 @@ std::unique_ptr<LoopGuard> Server::make_guard(const Request& r, const std::strin
   // no loop check - its explicit budget still holds.
   const bool detect = opts_.loop_guard && !r.ignore_eos;
   if (!detect && budget < 0) return nullptr;
-  GuardTags tags = guard_tags(opts_.chat_format, prompt, may_call(r));
+  GuardTags tags = opts_.chat_format->guard_tags(prompt, may_call(r));
   // required: no close of the server's opens the answer, which would end the turn without a call
   if (r.tool_choice == Request::ToolChoice::Required) tags.close_again.clear();
   return std::make_unique<LoopGuard>(std::move(tags), detect, budget);
 }
 
 uint32_t Server::system_ids(const Request& r, const std::string& prompt, const std::vector<uint32_t>& ids) {
-  if (!r.chat || !SystemEnd::opens(opts_.chat_format, prompt)) return 0;
-  std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
-  if (!impl_->system_end) impl_->system_end.emplace(opts_.chat_format, deps_.tok);
+  if (!r.chat || !SystemEnd::opens(*opts_.chat_format, prompt)) return 0;
+  std::lock_guard<std::mutex> lock(impl_->marks_mutex);
+  if (!impl_->system_end) impl_->system_end.emplace(*opts_.chat_format, deps_.tok);
   return (*impl_->system_end)(ids);
 }
 
 const std::vector<uint32_t>& Server::guard_close_ids(const std::string& close_text) {
-  std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
+  std::lock_guard<std::mutex> lock(impl_->marks_mutex);
   if (impl_->guard_close_text != close_text || impl_->guard_close.empty()) {
     impl_->guard_close = deps_.tok.encode(close_text);
     impl_->guard_close_text = close_text;
@@ -898,29 +879,32 @@ const std::vector<uint32_t>& Server::guard_close_ids(const std::string& close_te
   return impl_->guard_close;
 }
 
-const Server::MuseIds* Server::muse_ids() {
-  std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
-  if (!impl_->muse_ids_read) {
-    impl_->muse_ids_read = true;
-    MuseIds m;
+const Server::MarkIds* Server::mark_ids() {
+  std::lock_guard<std::mutex> lock(impl_->marks_mutex);
+  if (!impl_->mark_ids_read) {
+    impl_->mark_ids_read = true;
+    const Format& format = *opts_.chat_format;
+    MarkIds m;
     bool one = true;
-    for (const char* marker : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"}) {
-      const std::vector<uint32_t> ids = deps_.tok.encode(marker);
+    for (const Marker& marker : format.markers()) {
+      const std::vector<uint32_t> ids = deps_.tok.encode(marker.text);
       one = one && ids.size() == 1;
-      m.marks.emplace_back(ids.empty() ? 0u : ids[0], marker);
+      m.marks.emplace_back(ids.empty() ? 0u : ids[0], &marker);
     }
-    m.messages = muse_call_messages(deps_.tok);
-    m.rules = muse_header_rules(deps_.tok, opts_.eos_ids);
+    if (format.facts.message_calls) {
+      m.messages = format.call_messages(deps_.tok);
+      m.rules = format.header_rules(deps_.tok, opts_.eos_ids);
+    }
     if (one) {
-      std::print(stderr, "muse: message markers read by id\n");
-      impl_->muse_ids = std::move(m);
+      std::print(stderr, "{}: message markers read by id\n", format.facts.name);
+      impl_->mark_ids = std::move(m);
     } else {
-      std::print(stderr, "muse: a message marker is not one token of this tokenizer: markers are read in the text and "
-                         "no header rule applies\n");
+      std::print(stderr, "{}: a message marker is not one token of this tokenizer: markers are read in the text and "
+                         "no header rule applies\n", format.facts.name);
     }
     std::fflush(stderr);
   }
-  return impl_->muse_ids ? &*impl_->muse_ids : nullptr;
+  return impl_->mark_ids ? &*impl_->mark_ids : nullptr;
 }
 
 namespace {
@@ -943,25 +927,27 @@ std::string sampling_text(const Request& r, const Sampling& s) {
 }  // namespace
 
 Sampling Server::request_sampling(const Request& r, const std::string& prompt, SeenIds& seen) {
-  const GuardTags tags = guard_tags(opts_.chat_format, prompt);
-  Sampling s = with_loop_default(r, default_presence_penalty(opts_.chat_format, tags.starts_thinking),
-                                 opts_.override_presence);
-  if (opts_.chat_format.kind == ChatFormat::Kind::Muse) {
+  if (!opts_.chat_format) return with_loop_default(r, default_presence_penalty(opts_.presence, false), opts_.override_presence);
+  const Format& format = *opts_.chat_format;
+  const GuardTags tags = format.guard_tags(prompt, false);
+  Sampling s = with_loop_default(r, default_presence_penalty(opts_.presence, tags.starts_thinking), opts_.override_presence);
+  if (format.facts.message_calls) {
     // where the output stands among its messages is read for every chat request: the penalties' exemption and the
     // header rules (HeaderRules) both go by it
-    if (const MuseIds* ids = r.chat ? muse_ids() : nullptr)
-      seen.exempt_call_messages(&ids->messages, prompt.ends_with("<|start|>assistant"));
+    if (const MarkIds* ids = r.chat ? mark_ids() : nullptr)
+      seen.exempt_call_messages(&ids->messages, format.in_header(prompt));
     else
       s.presence_exempt = s.frequency_exempt = false;
     return s;
   }
   if (s.presence_exempt || s.frequency_exempt) {
-    std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
+    std::lock_guard<std::mutex> lock(impl_->marks_mutex);
     if (!impl_->call_marks_read) {
       impl_->call_marks_read = true;
       for (const GuardSection& section : tags.sections) {
         if (section.kind != GuardSection::Call) continue;
-        const std::vector<uint32_t> open = deps_.tok.encode(section.open), close = deps_.tok.encode(section.close);
+        const std::vector<uint32_t> open = deps_.tok.encode(spelled(format.markers(), section.open)),
+                                    close = deps_.tok.encode(spelled(format.markers(), section.close));
         if (open.size() == 1 && close.size() == 1) impl_->call_marks.emplace(open[0], close[0]);
       }
     }
@@ -1021,10 +1007,11 @@ struct Server::TextRouter {
   // ids the request's sampler masks (Sampling::banned points here).
   std::unique_ptr<ToolOpener> opener;
   std::vector<uint32_t> banned;
-  // Muse: the marker ids (null: another format), and the request's header rules where it may call a tool (`ruled`:
-  // its sampling reads them). After the first close the server writes, no reasoning message is opened again.
-  const MuseIds* muse = nullptr;
-  bool marks_in_text = false;   // Muse on a tokenizer whose markers are not single ids: they are read in the text
+  // A format whose markers are read by id: they, and their ids (null: the tokenizer has not one id for each, they are read
+  // in the text). A format whose calls are messages: the request's header rules where it may call a tool (`ruled`: its
+  // sampling reads them). After the first close the server writes, no reasoning message is opened again.
+  std::span<const Marker> markers;
+  const MarkIds* marks = nullptr;
   HeaderRules rules;
   bool ruled = false;
   // The guard's closes written so far, and the text of the one the server writes now (GuardTags::close_text, then
@@ -1036,10 +1023,7 @@ struct Server::TextRouter {
     return closes > 1 && !tags.close_again.empty() ? tags.close_again : tags.close_text;
   }
   // The text the server writes itself, as the opener reads it.
-  std::string written(const std::string& text) const { return muse || marks_in_text ? muse_marked(text) : text; }
-  // a greedy request with a ban on an engine that redraws banned ids (EngineIface::redraws_banned): its sampling with
-  // the mask, for the redraw; the request itself stays on the device path
-  std::optional<Sampling> masked;
+  std::string written(const std::string& text) const { return markers.empty() ? text : coded(markers, text); }
   bool banned_id(uint32_t id) const { return std::ranges::find(banned, id) != banned.end(); }
   // Structured output (null: none): the request's grammar, moved on by every id the request consumes - generated, or
   // written by the server (a close of the reasoning, a call) before the engine draws the id after them.
@@ -1124,7 +1108,7 @@ struct Server::TextRouter {
       send(d);
     }
   }
-  // `read`: the text as the parser reads it (Muse: a marker id as its code), the id's own text otherwise.
+  // `read`: the text as the parser reads it (a marker read by its id as its code), the id's own text otherwise.
   void add_text(const std::string& text, const std::string& read) {
     out.raw_text += text;
     if (parser) route(parser->push(read));
@@ -1134,18 +1118,15 @@ struct Server::TextRouter {
   // One generated id (already in out.out_ids): its text, then the stop strings. True when one ended the request.
   // `forced`: an id the server wrote (the close of the reasoning, a tool_choice call), which the guard reads for its
   // markers only; the opener was given the text of the server's ids before they were written.
-  // `ahead`: an id sent before the engine call that consumes it: the guard reads it in judge(), once that call's
-  // acceptance is known, so it judges the same ids and drafts as where each id is pushed after its call.
-  bool push_id(uint32_t id, bool is_eos, bool forced = false, bool ahead = false) {
+  bool push_id(uint32_t id, bool is_eos, bool forced = false) {
     verdict = GuardVerdict{};
     if (!is_eos) {
       const std::string piece = streamer->push(id);
-      const std::string read = muse ? muse->read(id, piece) : marks_in_text ? muse_marked(piece) : piece;
+      const std::string read = marks ? marks->read(id, piece) : written(piece);
       add_text(piece, read);
       if (opener && !forced) opener->push(read);
       if (guard) {
         if (forced) guard->push_forced(id, read);
-        else if (ahead) held.emplace(id, read);
         else verdict = guard->push(id, read);
       }
     }
@@ -1163,11 +1144,6 @@ struct Server::TextRouter {
     flush_pending(false);
     return false;
   }
-  std::optional<std::pair<uint32_t, std::string>> held;   // the id sent ahead and its text, not yet the guard's
-  void judge() {
-    if (held) verdict = guard->push(held->first, held->second);
-    held.reset();
-  }
   // The end of a request that stopped on EOS (`eos_stop`), a stop string or the length.
   void finish(bool eos_stop) {
     if (out.finish_reason == "length") add_text(streamer->flush());
@@ -1181,48 +1157,35 @@ std::unique_ptr<grammar::Constraint> Server::make_constraint(const Request& r, c
   if (!r.structured.any()) return nullptr;
   OutputSpec spec;
   spec.out = r.structured;
-  const ChatFormat::Kind kind = opts_.chat_format.kind;
-  std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
-  const auto one = [&](const char* text) -> std::optional<uint32_t> {
-    const std::vector<uint32_t> ids = deps_.tok.encode(text);
-    return ids.size() == 1 ? std::optional<uint32_t>(ids[0]) : std::nullopt;
-  };
+  std::lock_guard<std::mutex> lock(impl_->grammar_mutex);
   if (r.chat) {
+    const Format& format = *opts_.chat_format;
+    spec.format = &format;
     spec.tools = r.tools;
-    spec.calls = kind == ChatFormat::Kind::Kolibri ? CallSyntax::HermesJson : CallSyntax::QwenXml;
     spec.calls_allowed = r.tools.is_array() && !r.tools.empty() && r.tool_choice != Request::ToolChoice::None;
     spec.call_required = r.tool_choice == Request::ToolChoice::Required || r.tool_choice == Request::ToolChoice::Named;
-  }
-  if (r.chat && (kind == ChatFormat::Kind::Inkling || kind == ChatFormat::Kind::Muse)) {   // a reply of messages
-    const bool muse = kind == ChatFormat::Kind::Muse;
-    if (!spec.out.json && !spec.calls_allowed) return nullptr;
-    spec.calls = muse ? CallSyntax::MuseMessages : CallSyntax::InklingBlocks;
-    spec.in_answer = prompt.ends_with(muse ? " to=user<|message|>" : "<|content_text|>");
-    spec.markers.start = one(muse ? "<|start|>" : "<|message_model|>");
-    spec.markers.end = one(muse ? "<|eom|>" : "<|end_message|>");
-    if (muse) {
-      spec.markers.message = one("<|message|>");
-    } else {
-      spec.markers.thinking = one("<|content_thinking|>");
-      spec.markers.text = one("<|content_text|>");
-      spec.markers.invoke = one("<|content_invoke_tool_json|>");
-    }
-    if (!spec.markers.start || !spec.markers.end || !(muse ? spec.markers.message : spec.markers.thinking) ||
-        (!muse && (!spec.markers.text || !spec.markers.invoke)))
-      throw BadRequest("structured output: a marker of the model's message format is not one token");
-  } else if (r.chat) {
-    spec.starts_thinking = guard_tags(opts_.chat_format, prompt).starts_thinking;
-    spec.opens_thinking = kind == ChatFormat::Kind::Kolibri;
-    spec.markers.think_open = one("<think>");
-    spec.markers.think_close = one("</think>");
-    spec.markers.call_open = one("<tool_call>");
-    spec.markers.call_close = one("</tool_call>");
-    if ((spec.starts_thinking || spec.opens_thinking) && !spec.markers.think_close)
-      throw BadRequest("structured output: the model's close of its reasoning is not one token");
+    spec.starts_thinking = format.guard_tags(prompt, false).starts_thinking;
+    spec.in_answer = format.in_answer(prompt);
+    for (const std::string& marker : format.reply_markers())
+      if (const std::vector<uint32_t> ids = deps_.tok.encode(marker); ids.size() == 1) spec.markers[marker] = ids[0];
   } else {
     spec.out.strict_tools.clear();
   }
-  spec.markers.eos = opts_.eos_ids;
+  spec.eos = opts_.eos_ids;
+  const std::string key = output_grammar_key(spec);
+  std::shared_ptr<const grammar::Grammar> g;
+  if (const auto it = impl_->grammars.find(key); it != impl_->grammars.end()) g = it->second;
+  if (!g) {
+    try {
+      g = output_grammar(spec);
+    } catch (const SchemaError& e) {
+      throw BadRequest(e.what());
+    }
+    if (!g) return nullptr;   // nothing of the reply is constrained
+    // too many: the oldest by key order is as good as any, drop all but this
+    if (impl_->grammars.size() >= Impl::kGrammars) impl_->grammars.clear();
+    impl_->grammars[key] = g;
+  }
   if (!impl_->tokens) {
     impl_->tokens = deps_.tok.token_table();
     if (!impl_->tokens) {   // each id's text, the format's markers and the EOS ids marked
@@ -1230,45 +1193,27 @@ std::unique_ptr<grammar::Constraint> Server::make_constraint(const Request& r, c
       std::vector<std::string> bytes(n);
       std::vector<uint8_t> marker(n, 0);
       for (uint32_t id = 0; id < n; ++id) bytes[id] = deps_.tok.decode({id});
-      for (const std::optional<uint32_t>& m : {spec.markers.think_open, spec.markers.think_close,
-                                               spec.markers.call_open, spec.markers.call_close, spec.markers.start,
-                                               spec.markers.end, spec.markers.message, spec.markers.thinking,
-                                               spec.markers.text, spec.markers.invoke})
-        if (m && *m < n) marker[*m] = 1;
+      for (const auto& [text, id] : spec.markers)
+        if (id < n) marker[id] = 1;
       for (const uint32_t id : opts_.eos_ids)
         if (id < n) marker[id] = 1;
       impl_->tokens = grammar::TokenTable::make(std::move(bytes), std::move(marker));
-    }
-  }
-  const std::string key = output_grammar_key(spec);
-  std::shared_ptr<const grammar::Grammar>& g = impl_->grammars[key];
-  if (!g) {
-    try {
-      g = output_grammar(spec);
-    } catch (const SchemaError& e) {
-      impl_->grammars.erase(key);
-      throw BadRequest(e.what());
-    }
-    if (impl_->grammars.size() > Impl::kGrammars) {   // the oldest by key order is as good as any: drop all but this
-      std::shared_ptr<const grammar::Grammar> keep = g;
-      impl_->grammars.clear();
-      impl_->grammars[key] = keep;
-      return std::make_unique<grammar::Constraint>(keep, impl_->tokens);
     }
   }
   return std::make_unique<grammar::Constraint>(g, impl_->tokens);
 }
 
 void Server::tool_choice_setup(const Request& r, const std::string& prompt, TextRouter& text, Sampling& s,
-                               const SeenIds& seen, bool redraws) {
+                               const SeenIds& seen) {
   using C = Request::ToolChoice;
   if (!r.chat) return;
-  const bool muse = opts_.chat_format.kind == ChatFormat::Kind::Muse;
+  const Format& format = *opts_.chat_format;
+  const bool messages = format.facts.message_calls;
   C choice = r.tool_choice;
   std::string name = r.tool_choice_name;
-  if (muse) {
-    text.muse = muse_ids();
-    text.marks_in_text = !text.muse;
+  text.markers = format.markers();
+  if (!text.markers.empty()) text.marks = mark_ids();
+  if (messages) {
     // required with one tool to call is that tool named: the server writes its header
     if (choice == C::Required && r.tools.is_array() && r.tools.size() == 1) {
       const nlohmann::ordered_json& tool = r.tools[0];
@@ -1279,46 +1224,37 @@ void Server::tool_choice_setup(const Request& r, const std::string& prompt, Text
       }
     }
   }
-  // Muse, a request that may call a tool: its header rules (HeaderRules). No reasoning message with a reasoning
+  // Calls that are messages, in a request that may make one: its header rules (HeaderRules). No reasoning message with a reasoning
   // budget of 0 (thinking off) and after a close the server writes; under required no end of the turn before a call.
   // A greedy request takes its ids on the host for them, so it gets them only where one can apply: a sampled one
-  // reads whole rows on Muse anyway.
-  const int64_t budget = muse && may_call(r) ? reasoning_budget(r) : -1;
-  if (muse && may_call(r) && text.muse && seen.reads_messages()) {
-    text.rules = text.muse->rules;
-    {
-      std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
-      muse_request_rules(deps_.tok, text.rules, r.tools, /*no_self=*/budget == 0, /*call_first=*/choice == C::Required);
-    }
+  // reads whole rows anyway.
+  const int64_t budget = messages && may_call(r) ? reasoning_budget(r) : -1;
+  if (messages && may_call(r) && text.marks && seen.reads_messages()) {
+    text.rules = text.marks->rules;
+    format.request_rules(deps_.tok, text.rules, r.tools, /*no_self=*/budget == 0, /*call_first=*/choice == C::Required);
     if (!s.greedy || budget >= 0 || text.rules.call_first) {
       s.rule(text.rules, seen);
       text.ruled = true;
     }
   }
   if (choice == C::Auto) return;
-  // none: no call at all. Inkling's calls close the thinking they stand in, and the server then writes the required one.
-  if (choice == C::None || opts_.chat_format.kind == ChatFormat::Kind::Inkling) text.parser->set_open_calls(false);
-  // Muse's calls are messages with no marker of one id: under none a message to a tool is read as content.
-  if (choice == C::None && muse) text.parser->set_parse_calls(false);
+  // none: no call at all. A call that closes the thinking it stands in is none either: the server then writes the required
+  // one.
+  if (choice == C::None || !format.facts.open_calls) text.parser->set_open_calls(false);
+  // Calls that are messages have no marker of one id: under none a message to a tool is read as content.
+  if (choice == C::None && messages) text.parser->set_parse_calls(false);
   if (choice == C::None) {
-    std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
-    for (const std::string& marker : tool_call_markers(opts_.chat_format))
+    for (const std::string& marker : format.call_markers())
       if (const std::vector<uint32_t> ids = deps_.tok.encode(marker); ids.size() == 1) text.banned.push_back(ids[0]);
-  } else if (choice == C::Named || !muse) {
-    text.opener = std::make_unique<ToolOpener>(opts_.chat_format, prompt, name, budget != 0);
+  } else if (choice == C::Named || !messages) {
+    text.opener = std::make_unique<ToolOpener>(format, prompt, name, budget != 0);
   }
   if (choice != C::None && (!text.opener || text.opener->banned().empty())) return;
-  if (s.greedy && redraws) {
-    text.masked = s;
-    text.masked->ban(text.banned);
-  } else {
-    s.ban(text.banned);
-  }
+  s.ban(text.banned);
 }
 
 std::vector<uint32_t> Server::tool_open_ids(TextRouter& text) {
   const std::string call = text.opener->take();
-  std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
   for (const std::string& marker : text.opener->banned())
     if (const std::vector<uint32_t> ids = deps_.tok.encode(marker); ids.size() == 1) text.banned.push_back(ids[0]);
   return deps_.tok.encode(call);
@@ -1366,6 +1302,22 @@ std::string with_timings(const std::string& body, const nlohmann::json& timings)
   return frame ? "data: " + j.dump() + "\n\n" : j.dump();
 }
 
+// "drafts: 212 steps, 40 of them without drafts; DFlash 2: 150 steps (31 trees), 812/1104 drafts kept (0.736), steps by
+// depth 1:10 3:20 7:120; its own text: ..."
+std::string drafts_line(uint32_t steps, std::span<const mqb::scheduler::DraftCounts> drafts) {
+  uint32_t with = 0;
+  std::string sources;
+  for (const mqb::scheduler::DraftCounts& d : drafts) {
+    with += d.steps;
+    sources += std::format("; {}: {:d} steps ({:d} trees), {:d}/{:d} drafts kept ({:.3f}), steps by depth",
+                           d.source.empty() ? "its own text" : d.source, d.steps, d.trees, d.kept, d.drafts,
+                           double(d.kept) / double(d.drafts));
+    for (size_t i = 0; i < d.depths.size(); ++i)
+      if (d.depths[i] != 0) sources += std::format(" {:d}:{:d}", i, d.depths[i]);
+  }
+  return std::format("drafts: {:d} steps, {:d} of them without drafts{}", steps, steps - with, sources);
+}
+
 }  // namespace
 
 void Server::log_request(const Request& r, const std::string& body, double t_start,
@@ -1385,7 +1337,7 @@ void Server::log_request(const Request& r, const std::string& body, double t_sta
     // The context the conversation now fills (prompt + generated ids) of what its card holds (max_len; with
     // --parallel replica the serving card's own).
     const size_t used = prompt + out;
-    const size_t capacity = impl_->batch->slot_max_len(static_cast<uint32_t>(std::max(outcome.slot, 0)));
+    const size_t capacity = impl_->places->of(uint32_t(std::max(outcome.slot, 0))).max_len();
     std::string lookup_stats;
     if (opts_.session_lookup) {
       const auto& c = outcome.session_lookup;
@@ -1402,9 +1354,10 @@ void Server::log_request(const Request& r, const std::string& body, double t_sta
                outcome.slot >= 0 ? (std::string(", slot ") + std::to_string(outcome.slot)).c_str() : "",
                lookup_stats, r.key ? "; key=" + r.key->name() : "",
                outcome.sampling.empty() ? "" : "; " + outcome.sampling);
+    if (!outcome.drafts.empty()) std::print(stderr, "{}\n", drafts_line(outcome.steps, outcome.drafts));
     if (outcome.slot >= 0 && outcome.t_begun > 0 && outcome.t_first_token > 0) {   // the stages to the first id
       const auto ms = [](double a, double b) { return 1e3 * (b - a); };
-      const PrefixReport& p = outcome.prefix;
+      const mqb::mnemosyne::PrefixReport& p = outcome.prefix;
       std::print(stderr,
                  "request: to the first id {:.1f} ms - parse {:.1f}, template {:.1f}, tokenize {:.1f}, queue {:.1f},"
                  " prefix lookup {:.1f}, restore {:.1f}, prefill {:.1f}, between its prefill calls {:.1f}, first id {:.1f}\n",
@@ -1457,8 +1410,7 @@ void Server::log_request(const Request& r, const std::string& body, double t_sta
   }
   if (r.key) record["key"] = r.key->name();
   if (outcome.slot >= 0) record["slot"] = outcome.slot;
-  if (outcome.slot >= 0 && impl_->batch->overlaps_prefill())   // replica x slots: the card
-    record["card"] = impl_->batch->card_of(static_cast<uint32_t>(outcome.slot));
+  if (outcome.slot >= 0 && impl_->places->copies() > 1) record["copy"] = impl_->places->copy_of(uint32_t(outcome.slot));
   std::string name;
   name = std::format("/{:06d}.json",
    static_cast<unsigned long long>(++impl_->next_log));
@@ -1518,8 +1470,9 @@ void Server::trace(const Request& r, const Metrics::Request& q, const Outcome* o
   const std::optional<TraceParent> parent = parse_traceparent(r.traceparent);
   const std::string trace_id = parent ? parent->trace_id : random_hex(16), root = random_hex(8);
   const std::string model = r.model.empty() ? opts_.served_model : r.model;
+  const std::string operation = !r.route.empty() ? r.route : r.chat ? "chat" : "text_completion";
   // the OpenTelemetry GenAI conventions' names; b70.* for the engine's own
-  nlohmann::json attrs = nlohmann::json::array({str_attr("gen_ai.operation.name", r.chat ? "chat" : "text_completion"),
+  nlohmann::json attrs = nlohmann::json::array({str_attr("gen_ai.operation.name", operation),
                                                 str_attr("gen_ai.request.model", model),
                                                 str_attr("gen_ai.response.model", opts_.served_model),
                                                 str_attr("b70.mode", mode_of(opts_.parallel_desc))});
@@ -1562,24 +1515,23 @@ void Server::trace(const Request& r, const Metrics::Request& q, const Outcome* o
     attrs.push_back(strs_attr("gen_ai.response.finish_reasons", {q.reason}));
   }
   spans.insert(spans.begin(), otlp_span(trace_id, root, parent ? parent->span_id : std::string(),
-                                        (r.chat ? "chat " : "text_completion ") + model, 2, ns(q.arrived),
+                                        operation + " " + model, 2, ns(q.arrived),
                                         ns(q.finished), std::move(attrs), error ? 2 : 0, error ? error : ""));
   impl_->tracer->push(std::move(spans));
 }
 
 std::vector<uint32_t> Server::prompt_ids(const Request& parsed) {
-  const uint32_t max_len = impl_->batch->max_len();
+  const uint32_t max_len = impl_->max_len();
   std::vector<uint32_t> ids;
   std::vector<std::string> images;
   {
-    std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
     std::vector<PromptPiece> pieces;
     const std::string prompt = render_prompt(parsed, pieces, images);
     ids = pieces.empty() ? deps_.tok.encode(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/false);
   }
   // each image's tokens from its header: nothing is decoded, no tower runs
-  std::vector<VisionIface::Probe> probes;
-  return probe_images(ids, images, max_len, probes);
+  std::vector<Picture> pictures;
+  return probe_images(ids, std::move(images), max_len, pictures);
 }
 
 // vLLM's /tokenize: {"prompt": text} as /v1/completions reads it, or {"messages": [...]} rendered as
@@ -1597,8 +1549,8 @@ void Server::you_make_me_wanna_meow(const httplib::Request& request, httplib::Re
       throw BadRequest("continue_final_message is not supported: the prompt always ends with the assistant turn's "
                        "start, as a chat request's does");
     const Request parsed = parse_request(request.body, body.contains("messages"), Sampling{},
-                                         opts_.chat_format.kind == ChatFormat::Kind::Muse);
-    const uint32_t max_len = impl_->batch->max_len();
+                                         opts_.chat_format->facts.developer_role);
+    const uint32_t max_len = impl_->max_len();
     const std::vector<uint32_t> ids = prompt_ids(parsed);
     response.set_content(nlohmann::json{{"count", ids.size()}, {"max_model_len", max_len}, {"tokens", ids}}.dump(),
                          "application/json");
@@ -1659,7 +1611,7 @@ std::string system_fingerprint(const std::map<std::string, std::string>& setup) 
 }
 
 // The settings of the server's own options (Reconfigure's comment): applied to opts_ or refused into `done`, and taken
-// out of `settings`. Values as on the command line: a string or a non-negative integer, spec-fixed-k also true / false.
+// out of `settings`. Values as on the command line: a string or a non-negative integer.
 void Server::own_settings(nlohmann::json& settings, Reconfigured& done) {
   const auto take = [&settings](const char* key) {
     std::optional<nlohmann::json> v;
@@ -1713,32 +1665,6 @@ void Server::own_settings(nlohmann::json& settings, Reconfigured& done) {
       opts_.prefix_disk.cap_why = "reconfigured";
     }
   }
-  if (const auto v = take("prefill-chunk")) {
-    bool ok = false;
-    const std::optional<uint64_t> rows = number(*v, ok);
-    std::string why = !ok || (rows && *rows == 0) ? "expects auto or a number of prompt rows"
-                      : rows ? prefill_chunk_refusal(uint32_t(*rows), *impl_->batch) : std::string();
-    if (!why.empty()) {
-      done.refused.push_back({"prefill-chunk", why});
-    } else {
-      const uint32_t to = rows ? uint32_t(*rows) : 0;
-      const auto name = [](uint32_t r) { return r != 0 ? std::to_string(r) : std::string("auto"); };
-      if (to != opts_.prefill_chunk) done.applied.push_back({"prefill-chunk", name(opts_.prefill_chunk), name(to)});
-      opts_.prefill_chunk = to;
-    }
-  }
-  if (const auto v = take("spec-fixed-k")) {
-    const std::string s = v->is_string() ? v->get<std::string>() : std::string();
-    const bool on = (v->is_boolean() && v->get<bool>()) || s == "true" || s == "on";
-    const bool off = (v->is_boolean() && !v->get<bool>()) || s == "false" || s == "off";
-    if (!on && !off) {
-      done.refused.push_back({"spec-fixed-k", "expects true or false (on / off)"});
-    } else {
-      const auto name = [](bool b) { return std::string(b ? "on" : "off"); };
-      if (on != opts_.mtp_adaptive.fixed) done.applied.push_back({"spec-fixed-k", name(opts_.mtp_adaptive.fixed), name(on)});
-      opts_.mtp_adaptive.fixed = on;
-    }
-  }
 }
 
 // POST /v1/control/reconfigure: the request takes its turn in the queue (the requests before it finish, those after it
@@ -1763,9 +1689,7 @@ void Server::reconfigure(const httplib::Request& request, httplib::Response& res
   try {
     Reconfigured own;
     own_settings(body, own);
-    const bool fixed = opts_.mtp_adaptive.fixed;   // the callback's speculative options leave --spec-fixed-k as set
     Reconfigured done = opts_.reconfigure(body, opts_);
-    opts_.mtp_adaptive.fixed = fixed;
     done.applied.insert(done.applied.end(), own.applied.begin(), own.applied.end());
     done.refused.insert(done.refused.end(), own.refused.begin(), own.refused.end());
     if (!done.applied.empty()) {
@@ -1930,15 +1854,22 @@ void refuse_full(httplib::Response& response, bool messages, bool limited, const
 std::string error_frame(bool messages, const std::string& message, const std::string& type) {
   return messages ? MessagesStream::error(400, message) : "data: " + error_body(message, type) + "\n\n";
 }
-// A request the engine failed (server_error logs its reason).
+// A request that failed once it was taken in (its reason goes to the log): a 400 where what it asks is at fault, a 503
+// where the server has no room for it now, else a 500.
+std::pair<int, const char*> failed_as(const std::exception& error) {
+  std::print(stderr, "request: failed: {}\n", error.what());
+  std::fflush(stderr);
+  if (dynamic_cast<const BadRequest*>(&error)) return {400, "invalid_request_error"};
+  if (dynamic_cast<const Busy*>(&error)) return {503, "server_overloaded"};
+  return {500, "server_error"};
+}
 void refuse_failed(httplib::Response& response, bool messages, const std::exception& error) {
-  const std::string body = server_error(error);
-  response.status = 500;
-  response.set_content(messages ? messages_error_body(500, error.what()) : body, "application/json");
+  const auto [status, type] = failed_as(error);
+  refuse(response, messages, status, error.what(), type);
 }
 std::string failed_frame(bool messages, const std::exception& error) {
-  const std::string body = server_error(error);
-  return messages ? MessagesStream::error(500, error.what()) : "data: " + body + "\n\n";
+  const auto [status, type] = failed_as(error);
+  return messages ? MessagesStream::error(status, error.what()) : "data: " + error_body(error.what(), type) + "\n\n";
 }
 // The stream's last frame: OpenAI's [DONE]; the Messages API ends with message_stop (or its error event).
 std::string stream_tail(bool messages) { return messages ? "" : kDone; }
@@ -1950,14 +1881,7 @@ constexpr double kPingSeconds = 10;
 
 std::string Server::sign_thinking(const std::vector<uint32_t>& out_ids, const std::string& text) {
   // the ids before the model's close of its reasoning (all of them when it never closed it)
-  const ChatFormat::Kind kind = opts_.chat_format.kind;
-  const char* close_text =
-      kind == ChatFormat::Kind::Inkling ? "<|end_message|>" : kind == ChatFormat::Kind::Muse ? "<|eom|>" : "</think>";
-  std::vector<uint32_t> close;
-  {
-    std::lock_guard<std::mutex> lock(impl_->prompt_mutex);   // the tokenizer is one thread's at a time
-    close = deps_.tok.encode(close_text);
-  }
+  const std::vector<uint32_t> close = deps_.tok.encode(reasoning_close(*opts_.chat_format));
   const auto end = close.empty() ? out_ids.end() : std::search(out_ids.begin(), out_ids.end(), close.begin(), close.end());
   return impl_->signer->sign(impl_->model_fingerprint, std::vector<uint32_t>(out_ids.begin(), end), text);
 }
@@ -1976,11 +1900,11 @@ Request Server::parse_messages_request(const std::string& body) {
     }
     kept.keep = true;
     kept.text = std::move(r.text);
-    // Qwen4's encoder writes the exact ids; the formats that render one text take the stored text
-    if (r.kind == ThinkingSigner::Restored::FromIds && opts_.chat_format.kind == ChatFormat::Kind::Qwen4)
+    // a prompt in pieces takes the exact ids; the formats that render one text take the stored text
+    if (r.kind == ThinkingSigner::Restored::FromIds && opts_.chat_format->facts.reasoning_ids)
       kept.ids = std::move(r.ids);
     return kept;
-  }, /*turn_order=*/opts_.chat_format.kind == ChatFormat::Kind::Muse);   // its template joins assistant messages
+  }, /*turn_order=*/opts_.chat_format->facts.turn_order);
   if (dropped > 0) {
     std::print(stderr, "messages: {:d} thinking block{} left out of the prompt ({})\n", dropped, dropped == 1 ? "" : "s",
                why);
@@ -2001,6 +1925,22 @@ void Server::count_tokens(const httplib::Request& request, httplib::Response& re
   }
 }
 
+bool Server::admit(const httplib::Request& request, httplib::Response& response, bool messages, double t_start,
+                   std::shared_ptr<KeyUse>& key) {
+  if (!opts_.api_keys) return true;
+  bool sent = false;
+  const std::shared_ptr<const ApiKey> matched = opts_.api_keys->match(request, messages, sent);
+  if (!matched) {   // the file changed in between
+    refuse_api_key(response, messages, sent);
+    return false;
+  }
+  std::string why;
+  uint32_t retry_after = 1;
+  key = ApiKeys::admit(matched, t_start, why, retry_after);
+  if (!key) refuse_full(response, messages, true, why, retry_after);
+  return key != nullptr;
+}
+
 void Server::handle(const httplib::Request& request, httplib::Response& response, Route route) {
   const double t_start = steady_seconds();
   const bool messages = route == Route::Messages;
@@ -2008,20 +1948,12 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
   try {
     parsed = messages ? parse_messages_request(request.body)
                       : parse_request(request.body, route == Route::Chat, opts_.sampling_defaults.value_or(Sampling{}),
-                                      /*developer_role=*/opts_.chat_format.kind == ChatFormat::Kind::Muse);
+                                      /*developer_role=*/opts_.chat_format->facts.developer_role);
   } catch (const BadRequest& error) {
     refuse(response, messages, 400, error.what(), "invalid_request_error");
     return;
   }
-  if (opts_.api_keys) {   // the pre-routing check let the key in: its name and its limits
-    bool sent = false;
-    const std::shared_ptr<const ApiKey> key = opts_.api_keys->match(request, messages, sent);
-    if (!key) return refuse_api_key(response, messages, sent);   // the file changed in between
-    std::string why;
-    uint32_t retry_after = 1;
-    parsed.key = ApiKeys::admit(key, t_start, why, retry_after);
-    if (!parsed.key) return refuse_full(response, messages, true, why, retry_after);
-  }
+  if (!admit(request, response, messages, t_start, parsed.key)) return;
   if (impl_->tracer) parsed.traceparent = request.get_header_value("traceparent");
   {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -2032,7 +1964,7 @@ void Server::handle(const httplib::Request& request, httplib::Response& response
 
 // ---- a request on the scheduler -------------------------------------------------------------------------------
 //
-// One request under server::Scheduler. The scheduler's tick thread runs the per-id rules for it in
+// One request under mqb::scheduler::MQBScheduler. The scheduler's tick thread runs the per-id rules for it in
 // on_token / on_done (the streamer, the stop strings, the tool-call parser, the repetition penalty's seen ids)
 // and queues the deltas; the request's own HTTP thread waits
 // for them and writes them out. A write that fails (the client is gone) cancels the request: its slot is free at
@@ -2045,7 +1977,7 @@ struct Server::BatchedRun {
     bool done = false;          // mu
     // The tick thread's until done; the HTTP thread's after.
     Outcome out;
-    Finish fin;
+    mqb::scheduler::Finish fin;
     SeenIds seen;
     std::unique_ptr<TextRouter> text;
     bool stopped = false;   // a stop string (or the loop guard) ended it
@@ -2056,16 +1988,16 @@ struct Server::BatchedRun {
     double t_step = 0;
     bool stepped = false;
     // The scheduler's Job holds the callbacks, which hold this run: a weak reference back, no cycle.
-    std::weak_ptr<Job> job;
+    std::weak_ptr<mqb::scheduler::Job> job;
     // One of Impl::runs from the submit until the run is gone (the scheduler and the HTTP thread both done with it).
     std::shared_ptr<void> counted;
 };
 
 std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std::function_ref<bool()> gone) {
   using Run = BatchedRun;
-  std::shared_ptr<SessionLookup::Request> store_request;
+  std::shared_ptr<mqb::speculation::SessionLookup::Request> store_request;
   if (opts_.session_lookup)
-    store_request = std::make_shared<SessionLookup::Request>(opts_.session_lookup.get());
+    store_request = std::make_shared<mqb::speculation::SessionLookup::Request>(opts_.session_lookup.get());
   auto run = std::make_shared<Run>();
   Outcome& outcome = run->out;
   // A control route's turn: wait for it, then count the run (the route resets the scheduler only with none counted)
@@ -2073,25 +2005,15 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   // counts as incoming while its prompt is rendered (an idle pass engine holds a request submitted meanwhile for this
   // one); an image request once its images are encoded, so neither a control route nor the pass engine waits on its
   // decodes and tower runs.
-  Scheduler* sched = nullptr;
+  mqb::scheduler::MQBScheduler* sched = nullptr;
+  Impl::Arrived arrived;
   const auto enter = [&] {
-    {
-      std::unique_lock<std::mutex> lock(impl_->state_mutex);
-      impl_->queue_changed.wait(lock, [this] { return !impl_->turn || common::card_faulted(); });
-      common::throw_if_faulted();
-      ++impl_->runs;
-      sched = impl_->sched.get();
-    }
-    run->counted = std::shared_ptr<void>(nullptr, [impl = impl_.get()](void*) {
-      {
-        std::lock_guard<std::mutex> lock(impl->state_mutex);
-        --impl->runs;
-      }
-      impl->queue_changed.notify_all();
-    });
+    run->counted = count_run(sched);
+    arrived.number = impl_->arrivals.arrive();
+    arrived.all = &impl_->arrivals;
   };
   struct Incoming {
-    Scheduler* s = nullptr;
+    mqb::scheduler::MQBScheduler* s = nullptr;
     ~Incoming() {
       if (s != nullptr) s->incoming(-1);
     }
@@ -2106,26 +2028,26 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   std::vector<std::string> images;
   std::vector<uint32_t> ids;
   outcome.t_generate = steady_seconds();
-  {
-    std::lock_guard<std::mutex> lock(impl_->prompt_mutex);
+  {   // on this request's thread, beside the other requests' prompts
     std::vector<PromptPiece> pieces;
     prompt = render_prompt(r, pieces, images);
     outcome.t_rendered = steady_seconds();
     ids = pieces.empty() ? deps_.tok.encode_prompt(prompt) : deps_.tok.encode_pieces(pieces, /*reuse=*/true);
   }
   outcome.t_encoded = steady_seconds();
-  // the images' headers are read outside the prompt lock: another request's prompt is not held behind them
-  const uint32_t max_len = impl_->batch->max_len();
-  std::vector<VisionIface::Probe> probes;
-  (void)probe_images(ids, images, max_len, probes);
+  // each image's header is read here: nothing is decoded, no tower runs
+  const uint32_t max_len = impl_->max_len();
+  std::vector<Picture> pictures;
+  (void)probe_images(ids, std::move(images), max_len, pictures);
   // An image request decodes and encodes its images before it takes a place in the queue, holding one of the image
   // places instead: text requests keep the queue's places while images are read.
   std::optional<ImagePlace> image_place;
-  if (!images.empty()) image_place.emplace(*this);
-  ImagePrompt ip = with_images(std::move(ids), images, probes, gone, outcome.images);
+  if (!pictures.empty()) image_place.emplace(*this);
+  mqb::media_tower::Placed placed = with_images(std::move(ids), pictures, gone, outcome.images);
+  pictures.clear();
   image_place.reset();
   if (with_parts) enter();
-  outcome.prompt_ids = std::move(ip.ids);
+  outcome.prompt_ids = std::move(placed.ids);
   if (outcome.prompt_ids.empty()) throw BadRequest("prompt encodes to zero tokens");
   if (outcome.prompt_ids.size() + 1 > max_len) {
     throw BadRequest("prompt is " + std::to_string(outcome.prompt_ids.size()) +
@@ -2136,7 +2058,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   // The deltas queue for the request's HTTP thread (the run owns its router: a raw pointer back, no cycle).
   run->text = std::make_unique<TextRouter>(
       outcome, deps_.tok.streamer(),
-      r.chat ? make_output_parser(opts_.chat_format, prompt, r.template_kwargs, r.tools) : nullptr, r.stop,
+      r.chat ? output_parser(*opts_.chat_format, prompt, r.tools) : nullptr, r.stop,
       [rp = run.get()](const Delta& d) {
         std::lock_guard<std::mutex> lock(rp->mu);
         rp->deltas.push_back(d);   // the HTTP thread is woken by on_ready
@@ -2144,10 +2066,10 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   run->text->guard = make_guard(r, prompt);
   run->text->keep_reasoning_ids = r.messages_api;
 
-  SchedRequest sr;
+  mqb::scheduler::SchedRequest sr;
   sr.prompt = outcome.prompt_ids;
-  sr.keys = std::move(ip.keys);
-  sr.media = std::move(ip.media);
+  sr.keys = std::move(placed.keys);
+  if (!placed.files.empty()) sr.media = std::make_shared<const mqb::media_tower::Placed>(std::move(placed));
   sr.max_tokens = r.max_tokens.value_or(UINT32_MAX);
   sr.min_tokens = r.min_tokens;
   sr.ignore_eos = r.ignore_eos;
@@ -2163,14 +2085,13 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
   }
   run->text->grammar = make_constraint(r, prompt);
   if (run->text->grammar) sr.sampling.constrain(*run->text->grammar);
-  tool_choice_setup(r, prompt, *run->text, sr.sampling, run->seen, impl_->batch->redraws_banned());
+  tool_choice_setup(r, prompt, *run->text, sr.sampling, run->seen);
   const bool counted = penalised || sr.sampling.header_rules;
-  sr.masked = run->text->masked;
   const std::shared_ptr<Run> rp = run;   // the callbacks keep the run alive until the scheduler drops them
   const std::set<uint32_t>* eos = &impl_->eos;
   Metrics* const metrics = impl_->metrics.get();
   const std::string key = key_name(r);
-  const auto token = [rp, eos, metrics, key](uint32_t id, bool ahead) {
+  sr.on_token = [rp, eos, metrics, key](uint32_t id) {
     Outcome& o = rp->out;
     if (o.out_ids.empty() && o.t_first_token == 0) {
       o.t_first_token = steady_seconds();
@@ -2185,21 +2106,10 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
     const bool is_eos = eos->count(id) != 0;
     o.out_ids.push_back(id);
     const bool forced = rp->forced_left > 0;
-    rp->stopped = rp->text->push_id(id, is_eos, forced, ahead);
+    rp->stopped = rp->text->push_id(id, is_eos, forced);
     if (forced && --rp->forced_left == 0 && rp->text->guard) rp->text->guard->end_forced();
     if (!rp->stopped && rp->text->verdict.kind == GuardVerdict::StopLoop) {   // the answer cycles: stop as truncated
       o.guard_notes.push_back(rp->text->verdict);
-      rp->stopped = true;
-    }
-    return !rp->stopped;
-  };
-  sr.on_token = [token](uint32_t id) { return token(id, /*ahead=*/false); };
-  sr.on_ahead = [token](uint32_t id) { return token(id, /*ahead=*/true); };
-  sr.on_settled = [rp] {   // the guard reads the id once its round's acceptance is in
-    if (rp->stopped) return false;
-    rp->text->judge();
-    if (rp->text->verdict.kind == GuardVerdict::StopLoop) {
-      rp->out.guard_notes.push_back(rp->text->verdict);
       rp->stopped = true;
     }
     return !rp->stopped;
@@ -2272,19 +2182,19 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
       for (uint32_t id : ids) rp->seen.add_output(id);
     return ids;
   };
-  PrefixSlots* const slot_cache = impl_->slot_cache.get();
-  sr.on_done = [rp, slot_cache, store_request = std::move(store_request)](const Finish& fin) mutable {
+  mqb::mnemosyne::PrefixSlots* const slot_cache = impl_->slot_cache.get();
+  sr.on_done = [rp, slot_cache, store_request = std::move(store_request)](const mqb::scheduler::Finish& fin) mutable {
     Outcome& o = rp->out;
     rp->fin = fin;
-    o.cancelled = fin.reason == Finish::Cancelled;
+    o.cancelled = fin.reason == mqb::scheduler::Finish::Cancelled;
     o.t_granted = fin.granted;
     // done is set whatever the text rules below throw - the HTTP thread waits for it.
     try {
       if (slot_cache && fin.slot >= 0) o.prefix = slot_cache->report(uint32_t(fin.slot));
       o.prefix.prefill_ms = fin.prefill_ms;
       o.t_begun = fin.begun;
-      if (fin.reason == Finish::Stop || fin.reason == Finish::Length) {
-        const bool eos_stop = fin.reason == Finish::Stop && !rp->stopped;
+      if (fin.reason == mqb::scheduler::Finish::Stop || fin.reason == mqb::scheduler::Finish::Length) {
+        const bool eos_stop = fin.reason == mqb::scheduler::Finish::Stop && !rp->stopped;
         if (eos_stop) {
           o.finish_reason = "stop";
           if (o.t_first_token == 0) o.t_first_token = steady_seconds();   // the EOS was the first id
@@ -2294,6 +2204,8 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
       o.usage.completion_tokens = static_cast<uint32_t>(o.out_ids.size());
       o.usage.cached_tokens = fin.cached_tokens;
       o.session_lookup = fin.session_lookup;
+      o.steps = fin.steps;
+      o.drafts = fin.drafts;
     } catch (const std::exception& e) {
       rp->error = e.what();
     } catch (...) {
@@ -2305,7 +2217,8 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
     rp->cv.notify_all();
   };
 
-  std::shared_ptr<Job> job;   // the scheduler holds the run's callbacks until on_done
+  std::shared_ptr<mqb::scheduler::Job> job;   // the scheduler holds the run's callbacks until on_done
+  impl_->arrivals.wait(arrived.number);   // behind the requests that arrived before it
   try {
     job = sched->submit(std::move(sr));
   } catch (const std::invalid_argument& error) {
@@ -2317,7 +2230,7 @@ std::shared_ptr<Server::BatchedRun> Server::submit_batched(const Request& r, std
 }
 
 void Server::cancel_batched(BatchedRun& run) {
-  if (std::shared_ptr<Job> job = run.job.lock()) impl_->sched->cancel(job);
+  if (std::shared_ptr<mqb::scheduler::Job> job = run.job.lock()) impl_->sched->cancel(job);
 }
 
 Server::Outcome Server::wait_batched(BatchedRun& r, std::function_ref<bool(const Delta&)> emit,
@@ -2347,16 +2260,20 @@ Server::Outcome Server::wait_batched(BatchedRun& r, std::function_ref<bool(const
       cancel_batched(*run);
     }
   }
-  const Finish& fin = run->fin;
+  const mqb::scheduler::Finish& fin = run->fin;
   if (impl_->slot_cache) {
-    const PrefixReport& p = outcome.prefix;
+    const mqb::mnemosyne::PrefixReport& p = outcome.prefix;
     std::print(stderr, "prefix: slot {:d} kind {} restart {:d} of {:d} kv_bytes {:d} restore_ms {:.1f} prefill_ms {:.1f}"
-                       " store_ms {:.1f}\n", fin.slot, fin.slot >= 0 ? plan_kind_name(p.kind) : "none", fin.cached_tokens,
+                       " store_ms {:.1f}\n", fin.slot, fin.slot >= 0 ? mqb::mnemosyne::plan_kind_name(p.kind) : "none", fin.cached_tokens,
                outcome.prompt_ids.size(), p.kv_bytes, p.restore_ms, p.prefill_ms, p.store_ms);
     std::fflush(stderr);
   }
-  if (fin.reason != Finish::Stop && fin.reason != Finish::Length) common::throw_if_faulted();
-  if (fin.reason == Finish::Error) throw std::runtime_error(fin.error);
+  if (fin.reason != mqb::scheduler::Finish::Stop && fin.reason != mqb::scheduler::Finish::Length) common::throw_if_faulted();
+  if (fin.reason == mqb::scheduler::Finish::Error) {
+    if (fin.fault == mqb::scheduler::Finish::Request) throw BadRequest(fin.error);
+    if (fin.fault == mqb::scheduler::Finish::Pool) throw Busy(fin.error + ": retry later");
+    throw std::runtime_error(fin.error);
+  }
   if (!run->error.empty()) throw std::runtime_error(run->error);
   run->out.slot = fin.slot;
   return std::move(run->out);
@@ -2486,6 +2403,235 @@ void Server::late_reply(httplib::Response& response, const Request& parsed, doub
     sink.done();
     return true;
   });
+}
+
+// ---- the model's own routes -------------------------------------------------------------------------------------
+//
+// A request is planned on its HTTP thread (model::Routes), its files are encoded there, and its runs go to the
+// scheduler as requests that are answered by rows of their prompt (SchedRequest::reads). The thread waits for the
+// last of them and has the plan write the body.
+
+// A request's runs with the scheduler. Its callbacks hold it.
+struct Server::RoutedRun {
+  std::mutex mu;
+  std::condition_variable cv;
+  size_t left = 0;                       // mu: the runs that have not ended
+  std::vector<mqb::prefill::RunRead> reads;       // each its run's, until `left` is 0
+  std::vector<mqb::scheduler::Finish> ends;
+  std::shared_ptr<void> counted;
+};
+
+void Server::add_model_routes() {
+  const std::span<const model::RouteInfo> routes = opts_.routes->routes();
+  size_t most = sees() ? size_t(640) << 20 : size_t(100) << 20;
+  std::string paths;
+  for (uint32_t i = 0; i < routes.size(); ++i) {
+    most = std::max(most, routes[i].most_body);
+    paths += (i != 0 ? ", " : "") + std::string(routes[i].path);
+    impl_->svr.Post(std::string(routes[i].path), [this, i](const httplib::Request& request, httplib::Response& response) {
+      answer_route(request, response, i);
+    });
+  }
+  impl_->svr.set_payload_max_length(most);
+  if (!opts_.chat_format)
+    for (const char* const route : {kChatRoute, kCompletionsRoute, kMessagesRoute, kCountTokensRoute, kTokenizeRoute,
+                                    kDetokenizeRoute})
+      impl_->svr.Post(route, [route, why = std::format("{} answers on routes of its own: {}", opts_.served_model, paths)](
+                                 const httplib::Request&, httplib::Response& response) {
+        const bool messages = std::string_view(route).starts_with(kMessagesRoute);
+        refuse(response, messages, 404, why, "invalid_request_error");
+      });
+  // behind every handler and refusal, the key check's too
+  if (opts_.metrics)
+    impl_->svr.set_post_routing_handler([this](const httplib::Request& request, httplib::Response& response) {
+      for (const model::RouteInfo& r : opts_.routes->routes())
+        if (request.method == "POST" && request.path == r.path) impl_->metrics->route(std::string(r.label), response.status);
+    });
+}
+
+void Server::answer_route(const httplib::Request& request, httplib::Response& response, uint32_t route) {
+  const double t_start = steady_seconds();
+  const model::RouteInfo& info = opts_.routes->routes()[route];
+  if (info.most_body != 0 && request.body.size() > info.most_body)
+    return refuse(response, false, 413, std::format("the body is {:d} bytes; {} takes {:d} at most", request.body.size(),
+                                                    info.path, info.most_body), "invalid_request_error");
+  Request as;   // what the metrics and the trace know a request by
+  as.route = info.label;
+  if (!admit(request, response, false, t_start, as.key)) return;
+  if (impl_->tracer) as.traceparent = request.get_header_value("traceparent");
+  Outcome outcome;
+  std::map<std::string, uint64_t> counts;
+  const auto gone = [&] { return stopping() || request.is_connection_closed(); };
+  try {
+    const std::string body = read_routed(route, request.body, gone, outcome, counts);
+    if (as.key) as.key->spend(outcome.usage.prompt_tokens, steady_seconds());
+    note_done();
+    meter(as, t_start, outcome);
+    if (impl_->metrics)
+      for (const auto& [name, n] : counts) impl_->metrics->counted(name, n);
+    response.set_content(body, "application/json");
+  } catch (const QueueFull& error) {
+    refuse_full(response, false, opts_.queue_full_429, error.what());
+  } catch (const Busy& error) {
+    response.set_header("Retry-After", "1");
+    refuse(response, false, 503, error.what(), "server_overloaded");
+  } catch (const BadRequest& error) {
+    refuse(response, false, 400, error.what(), "invalid_request_error");
+  } catch (const std::exception& error) {
+    const bool left = dynamic_cast<const ClientGone*>(&error) != nullptr;
+    meter_failed(as, t_start, left, error.what());
+    refuse_failed(response, false, error);
+  }
+}
+
+std::string Server::read_routed(uint32_t route, const std::string& body, std::function_ref<bool()> gone,
+                                Outcome& outcome, std::map<std::string, uint64_t>& counts) {
+  // ---- the plans: every request of an array is checked before the cards run any
+  if (json_nests_past(body)) throw BadRequest(body_too_deep());
+  std::vector<std::unique_ptr<model::RoutePlan>> plans;
+  const size_t first = body.find_first_not_of(" \t\r\n");
+  const bool many = opts_.routes->routes()[route].many && first != std::string::npos && body[first] == '[';
+  try {
+    if (!many) {
+      plans.push_back(opts_.routes->plan(route, body));
+    } else {
+      const nlohmann::ordered_json all = nlohmann::ordered_json::parse(body);
+      for (size_t i = 0; i < all.size(); ++i) {
+        try {
+          plans.push_back(opts_.routes->plan(route, all[i].dump()));
+        } catch (const model::Refused& error) {
+          throw model::Refused("request " + std::to_string(i) + ": " + error.what());
+        }
+      }
+    }
+  } catch (const model::Refused& error) {
+    throw BadRequest(error.what());
+  } catch (const nlohmann::json::exception& error) {
+    throw BadRequest(std::string("the body is no JSON request: ") + error.what());
+  }
+  size_t runs = 0, files = 0, held = 0;
+  const uint32_t max_len = impl_->max_len();
+  for (const auto& plan : plans) {
+    runs += plan->runs().size();
+    files += plan->files().size();
+    for (const mqb::media_tower::File& file : plan->files()) held += file.bytes.size() + file.samples.size_bytes();
+    for (const model::RouteRun& run : plan->runs())
+      if (run.ids.size() > max_len)
+        throw BadRequest(std::format("a run of {:d} tokens; max_model_len is {:d}", run.ids.size(), max_len));
+  }
+
+  struct Holding {   // until the request is answered
+    std::atomic<size_t>& all;
+    size_t mine;
+    ~Holding() { all -= mine; }
+  } const holding{impl_->route_files, held};
+  if (impl_->route_files.fetch_add(held) + held > opts_.route_files_most)
+    throw Busy(std::format("server busy: the requests being answered hold up to {:d} MiB of files; retry",
+                           opts_.route_files_most >> 20));
+
+  // ---- their files, each encoded once
+  std::vector<std::vector<mqb::media_tower::Rows>> rows(plans.size());
+  std::vector<double> files_ms(plans.size());
+  if (files != 0) {
+    if (!opts_.media) throw BadRequest("this model takes no files");
+    const ImagePlace place(*this);
+    for (size_t p = 0; p < plans.size(); ++p)
+      for (const mqb::media_tower::File& file : plans[p]->files()) {
+        const std::string which = std::format("file {:d} of {:d}", rows[p].size() + 1, plans[p]->files().size());
+        try {
+          rows[p].push_back(opts_.media->encode(file, opts_.media->probe(file), gone));
+        } catch (const std::invalid_argument& error) {
+          throw BadRequest(which + ": " + error.what());
+        } catch (const std::bad_alloc&) {
+          throw Busy(which + ": the host memory it needs cannot be allocated now: retry later");
+        } catch (const mqb::media_tower::Failed& error) {   // the tower's run, not the file
+          throw Busy(which + ": " + error.what());
+        } catch (const mqb::media_tower::Cancelled& error) {
+          throw ClientGone(error.what());
+        }
+        files_ms[p] += 1e3 * rows[p].back().tower_s;
+      }
+  }
+
+  // ---- their runs, side by side with every other request's
+  const auto run = std::make_shared<RoutedRun>();
+  run->left = runs;
+  run->reads.resize(runs);
+  run->ends.resize(runs);
+  mqb::scheduler::MQBScheduler* sched = nullptr;
+  std::vector<std::shared_ptr<mqb::scheduler::Job>> jobs;
+  const auto cancel = [&] {
+    for (const auto& job : jobs) sched->cancel(job);
+  };
+  if (runs != 0) {
+    run->counted = count_run(sched);
+    Impl::Arrived arrived{&impl_->arrivals, impl_->arrivals.arrive()};
+    impl_->arrivals.wait(arrived.number);   // behind the requests that arrived before it
+    for (size_t p = 0; p < plans.size(); ++p)
+      for (const model::RouteRun& r : plans[p]->runs()) {
+        const size_t k = jobs.size();
+        mqb::scheduler::SchedRequest sr;
+        sr.prompt = r.ids;
+        sr.reads = {.sets = r.sets, .hidden = r.hidden, .head = r.head, .head_ids = r.head_ids, .prefix = r.prefix};
+        sr.further = k != 0;
+        if (!r.files.empty()) {
+          auto placed = std::make_shared<mqb::media_tower::Placed>();
+          for (const model::RouteRun::FileAt& f : r.files) placed->files.push_back({f.at, rows[p].at(f.file)});
+          sr.media = std::move(placed);
+        }
+        sr.on_read = [run, k](mqb::prefill::RunRead&& read) { run->reads[k] = std::move(read); };
+        sr.on_done = [run, k](const mqb::scheduler::Finish& end) {
+          const std::lock_guard<std::mutex> lock(run->mu);
+          run->ends[k] = end;
+          if (--run->left == 0) run->cv.notify_all();
+        };
+        try {
+          jobs.push_back(sched->submit(std::move(sr)));
+        } catch (const std::invalid_argument& error) {
+          cancel();
+          throw BadRequest(error.what());
+        }
+        if (!jobs.back()) throw QueueFull("server busy: " + std::to_string(sched->waiting()) + " requests queued");
+      }
+  }
+  for (bool left = false;;) {
+    {
+      std::unique_lock<std::mutex> lock(run->mu);
+      if (run->cv.wait_for(lock, kClientPoll, [&] { return run->left == 0; })) break;
+    }
+    common::throw_if_faulted();   // the scheduler has stopped; the run is shared with it and stays valid
+    if (!left && gone()) {
+      left = true;
+      cancel();
+    }
+  }
+  outcome.finish_reason = "stop";
+  for (const mqb::scheduler::Finish& end : run->ends) {
+    if (end.reason == mqb::scheduler::Finish::Cancelled) {
+      common::throw_if_faulted();
+      throw ClientGone("the request was cancelled");
+    }
+    if (end.reason == mqb::scheduler::Finish::Error) throw std::runtime_error(end.error);
+    outcome.usage.prompt_tokens += end.prompt_tokens;
+    outcome.slot = end.slot;
+    outcome.t_granted = outcome.t_granted == 0 ? end.granted : std::min(outcome.t_granted, end.granted);
+    outcome.t_first_token = std::max(outcome.t_first_token, end.begun);
+  }
+
+  // ---- the bodies
+  std::string out;
+  size_t at = 0;
+  for (size_t p = 0; p < plans.size(); ++p) {
+    const size_t n = plans[p]->runs().size();
+    double read_ms = 0;
+    for (size_t k = at; k < at + n; ++k) read_ms = std::max(read_ms, run->ends[k].prefill_ms);
+    if (p != 0) out += ",";
+    out += plans[p]->answer({.runs = std::span<const mqb::prefill::RunRead>(run->reads).subspan(at, n), .width = opts_.route_width,
+                             .model = opts_.served_model, .read_ms = read_ms, .files_ms = files_ms[p]});
+    for (const model::RoutePlan::Count& c : plans[p]->counts()) counts[std::string(c.name)] += c.n;
+    at += n;
+  }
+  return many ? "[" + out + "]" : out;
 }
 
 }  // namespace server

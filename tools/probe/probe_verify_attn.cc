@@ -1,5 +1,5 @@
 // probe_verify_attn - the verify step's attention, the v2 pair against
-// attn_verify_dpas's settings, on real q / KV at M rows: numerics (N1, N2a, N2b, repeatability) and
+// attention_rows's settings, on real q / KV at M rows: numerics (N1, N2a, N2b, repeatability) and
 // interleaved paired timing.
 //
 //   probe_verify_attn arms <dump> [--m 2,3,4,5,6,7,8,16] [--depths 512,4096,32768,130816] [--kv bf16|int8]
@@ -10,16 +10,16 @@
 // plain steps from depth d: the q of rows m = 0..R-1 of a verify at d) and FA layer 15's KV rows
 // kv_k.bin / kv_v.bin [deepest + R][4][256] bf16. Under --kv int8 the cache and q are made on the host by
 // src/common/kv8.h (tests/kernels/kv8_ref.h's Cache: K / V quantised as the writer stores them, q rotated) -
-// bitwise what attn_prep_kv8 would have written. M = 16 reuses the R rows' q twice (positions d .. d + 15).
+// bitwise what attention_step_prep_kv8 would have written. M = 16 reuses the R rows' q twice (positions d .. d + 15).
 //
 // Arms (per M, one list each):
-//   v2      the production pair attn_v2_M<M>_T32 (decode + reduce); int8: attn_v2_M<M>_T32_KV8 at M <= 4 and the
-//           probe-built control pvd_v2kv8_M<M> at M = 5..8 (kv8.cl's KV8_DEC under BATCH_ROWS - the decode
+//   v2      the production pair attention_step_walk_M<M>_T32 (decode + reduce); int8: attention_step_walk_M<M>_T32_KV8 at M <= 4 and the
+//           probe-built control pvd_v2kv8_M<M> at M = 5..8 (attention/cache_int8.cl's KV8_DEC under BATCH_ROWS - the decode
 //           build stops at M = 4 - with a one-slot row table: row m at pos + m, kv base 0, which is the plain
 //           decode). No v2 exists at M = 16: the DPAS arm is recorded alone there.
-//   pfa     pf_flash_attn (pf_flash_attn_kv8) at C = M: bf16 q, exp2 - a reference, recorded only.
-//   <tag>   attn_verify_dpas.cl at K<KT>_P<g|h>_S<KS>_D<DSPLIT>_Q<QSPLIT>_G<128|256> (pvd_<tag>_M<M>[_KV8])
-//           followed by the v2 arm's own reduce binary (attn_reduce_v2[_kv8]); the binary's grf_count is
+//   pfa     attention_prompt (attention_prompt_kv8) at C = M: bf16 q, exp2 - a reference, recorded only.
+//   <tag>   attention/rows.cl at K<KT>_P<g|h>_S<KS>_D<DSPLIT>_Q<QSPLIT>_G<128|256> (pvd_<tag>_M<M>[_KV8])
+//           followed by the v2 arm's own reduce binary (attention_step_walk_reduce[_kv8]); the binary's grf_count is
 //           read from its zebin and an arm whose GRF mode is not its name's is refused.
 // Per (arm, M, depth):
 //   N1   the gated rows against tests/kernels/attn_verify_ref.h's fp64 reference: cosine per (q head, row),
@@ -50,6 +50,7 @@
 #include "common/bf16.h"
 #include "common/kv8.h"
 #include "kernels/attn_verify_ref.h"
+#include "kernels/attention/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -66,7 +67,7 @@ namespace avr = attn_verify_ref;
 constexpr uint32_t kMaxLen = 131072;
 constexpr uint32_t kQH = 24, kKvH = 4, kHD = 256, kRow = kQH * kHD;   // 6144
 constexpr uint32_t kTgt = 32, kPart = 258, kMaxM = 16;
-constexpr uint32_t kRowWords = 8;   // runtime::BatchRow (BROW_WORDS)
+constexpr uint32_t kRowWords = 8;   // mqb::blocks::BatchRow (BROW_WORDS)
 
 double median(std::vector<double> v) {
   if (v.empty()) return 0.0;
@@ -313,8 +314,8 @@ int main(int argc, char** argv) {
     std::vector<Arm> arms;
     auto v2_variant = [&](uint32_t M) -> std::string {
       if (M > 8) return "";
-      if (!kv8) return kernels::attn_v2_variant(M, kTgt);
-      if (M <= 4) return kernels::attn_v2_kv8_variant(M, kTgt);
+      if (!kv8) return kernels::attention::attn_v2_variant(M, kTgt);
+      if (M <= 4) return kernels::attention::attn_v2_kv8_variant(M, kTgt);
       return "pvd_v2kv8_M" + std::to_string(M);
     };
     auto bind_v2_dec = [&](l0::Kernel& k, bool rowsarg) {
@@ -339,7 +340,7 @@ int main(int argc, char** argv) {
       if (v.empty()) return nullptr;
       l0::Module* md = cx.mod(v);
       if (!md) return nullptr;
-      auto k = std::make_unique<l0::Kernel>(*md, kv8 ? "attn_reduce_v2_kv8" : "attn_reduce_v2");
+      auto k = std::make_unique<l0::Kernel>(*md, kv8 ? "attention_step_walk_reduce_kv8" : "attention_step_walk_reduce");
       k->group_size(256);
       k->arg_ptr(0, ctrl.ptr());
       k->arg_ptr(1, part.ptr());
@@ -362,7 +363,7 @@ int main(int argc, char** argv) {
             continue;
           }
           a.out = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(M) * kRow * 2);
-          a.dec = std::make_unique<l0::Kernel>(*md, kv8 ? "attn_decode_v2_kv8" : "attn_decode_v2");
+          a.dec = std::make_unique<l0::Kernel>(*md, kv8 ? "attention_step_walk_kv8" : "attention_step_walk");
           bind_v2_dec(*a.dec, kv8 && M > 4);
           a.dgx = kKvH;
           a.dgy = kTgt;
@@ -370,7 +371,7 @@ int main(int argc, char** argv) {
           a.has_red = true;
         } else if (nm == "pfa") {
           a.kind = Kind::Pfa;
-          const std::string v = kv8 ? "pf_flash_attn_kv8" : "pf_flash_attn";
+          const std::string v = kv8 ? "attention_prompt_kv8" : "attention_prompt";
           l0::Module* md = cx.mod(v);
           if (!md) {
             std::printf("# pfa: no binary %s, skipped\n", v.c_str());
@@ -400,7 +401,7 @@ int main(int argc, char** argv) {
             std::printf("# %s M=%u: no binary %s, skipped\n", nm.c_str(), M, v.c_str());
             continue;
           }
-          const std::string entry = kv8 ? "attn_verify_dpas_kv8" : "attn_verify_dpas";
+          const std::string entry = kv8 ? "attention_rows_kv8" : "attention_rows";
           const int g = grf_count(kernels::path(v), entry);
           if (g != int(a.tag.grf)) {
             std::printf("# %s M=%u: REFUSED - the binary's grf_count is %d, its tag says %u\n", nm.c_str(), M, g,
@@ -432,13 +433,14 @@ int main(int argc, char** argv) {
       }
     }
     // v2 at M = 1 (N2b): one module, its own output.
-    const std::string v1name = kv8 ? kernels::attn_v2_kv8_variant(1, kTgt) : kernels::attn_v2_variant(1, kTgt);
+    const std::string v1name = kv8 ? kernels::attention::attn_v2_kv8_variant(1,
+        kTgt) : kernels::attention::attn_v2_variant(1, kTgt);
     l0::Module* m1mod = cx.mod(v1name);
     if (!m1mod) throw std::runtime_error("no " + v1name);
     l0::Mem m1out(ctx, l0::MemKind::Device, size_t(kRow) * 2);
-    l0::Kernel m1dec(*m1mod, kv8 ? "attn_decode_v2_kv8" : "attn_decode_v2");
+    l0::Kernel m1dec(*m1mod, kv8 ? "attention_step_walk_kv8" : "attention_step_walk");
     bind_v2_dec(m1dec, false);
-    l0::Kernel m1red(*m1mod, kv8 ? "attn_reduce_v2_kv8" : "attn_reduce_v2");
+    l0::Kernel m1red(*m1mod, kv8 ? "attention_step_walk_reduce_kv8" : "attention_step_walk_reduce");
     m1red.group_size(256);
     m1red.arg_ptr(0, ctrl.ptr());
     m1red.arg_ptr(1, part.ptr());
@@ -464,7 +466,7 @@ int main(int argc, char** argv) {
       pool = std::make_unique<l0::EventPool>(ctx, std::max(1u, per));
       uint32_t idx = 0;
       for (Arm& a : arms) {
-        if (a.kind == Kind::Pfa) a.dec->arg(kv8 ? 6u : 4u, pos);   // pf_flash_attn[_kv8]'s `pos`
+        if (a.kind == Kind::Pfa) a.dec->arg(kv8 ? 6u : 4u, pos);   // attention_prompt[_kv8]'s `pos`
         a.once = std::make_unique<l0::CmdList>(l0::CmdList::regular(ctx));
         a.once->launch(*a.dec, a.dgx, a.dgy, a.dgz);
         if (a.red) a.once->launch(*a.red, kQH, a.M);
@@ -580,7 +582,7 @@ int main(int argc, char** argv) {
                 }
             } else if (a.red) {
               download(ctx, o.data(), a.out->ptr(), size_t(M) * kRow * 2);
-            } else {   // DPAS at M = 16: no reduce exists - attn_reduce_v2's merge on the host
+            } else {   // DPAS at M = 16: no reduce exists - attention_step_walk_reduce's merge on the host
               std::vector<float> p(size_t(kQH) * kTgt * M * kPart);
               download(ctx, p.data(), part.ptr(), p.size() * 4);
               for (uint32_t m = 0; m < M; ++m)

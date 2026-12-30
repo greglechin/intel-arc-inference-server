@@ -1,13 +1,13 @@
-// prep.cl vs the CPU reference in prep_ref.h.
+// residual/step.cl vs the CPU reference in prep_ref.h.
 //
 // The bar here is **bit-exactness**, not a tolerance. Every op in these kernels
 // is a rounded scalar chain (bf16 in, fp32 inside one op, bf16 out) plus one
 // fp32 variance tree whose order prep_ref.h reproduces exactly (lane i sums
 // k = i, i+WG, … with `fma`, then the pairwise SLM tree 256->128->…->1). So:
 //
-//   * `prep_res_norm` - `x_out` AND the in-place-updated `resid` must be
+//   * `residual_step_fold_norm` - `x_out` AND the in-place-updated `resid` must be
 //     bit-identical to the reference, at S_PREV = 0 and 16.
-//   * `prep_silu_mul` / `prep_gated_head` - everything except the final `silu`
+//   * `residual_step_silu_mul` / `residual_step_gated_head` - everything except the final `silu`
 //     factor is likewise exact, but OpenCL allows 3 ulp on fp32 `exp` where the
 //     host's `expf` is ~0.5, so the *final* value is compared at **2 bf16 ulp**.
 //     To keep the exact bar on the rest of the chain, each of those kernels also
@@ -25,6 +25,7 @@
 #include "check.h"
 #include "common/bf16.h"
 #include "kernels/kernels.h"
+#include "kernels/residual/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -111,7 +112,7 @@ struct Dev {
     fence.wait();
   }
 
-  // Two launches in ONE in-order list, which is how runtime::build appends the
+  // Two launches in ONE in-order list, which is how a step appends the
   // two-stage prep pair: stage B must see stage A's `sumsq` and its rewritten
   // `resid`, and the list's in-order flag is the only thing that makes it so.
   // Running them as two lists would test a synchronisation the engine does not
@@ -147,8 +148,8 @@ void case_res_norm(Dev& d, uint32_t M, uint32_t K, uint32_t S_PREV) {
   l0::Mem rbuf = upload(d.ctx, d.imm, resid);
   l0::Mem wbuf = upload(d.ctx, d.imm, norm_w);
   l0::Mem xbuf(d.ctx, l0::MemKind::Device, size_t(M) * K * 2);
-  l0::Module mod(d.ctx, kernels::path(kernels::prep_res_norm_variant(M, K, S_PREV)));
-  l0::Kernel k = mod.kernel("prep_res_norm");
+  l0::Module mod(d.ctx, kernels::path(kernels::residual::prep_res_norm_variant(M, K, S_PREV)));
+  l0::Kernel k = mod.kernel("residual_step_fold_norm");
   k.group_size(256);
   k.arg_ptr(0, pbuf.ptr());
   k.arg_ptr(1, rbuf.ptr());
@@ -161,16 +162,16 @@ void case_res_norm(Dev& d, uint32_t M, uint32_t K, uint32_t S_PREV) {
   download(d.imm, resid_got, rbuf);
 
   Cmp cx = compare(x_got, x_ref), cr = compare(resid_got, resid_ref);
-  std::printf("prep_res_norm M=%u K=%u SP=%u: x_out %zu/%zu exact (max %u ulp), "
+  std::printf("residual_step_fold_norm M=%u K=%u SP=%u: x_out %zu/%zu exact (max %u ulp), "
               "resid %zu/%zu exact (max %u ulp)\n",
               M, K, S_PREV, cx.exact, cx.n, cx.max_ulp, cr.exact, cr.n, cr.max_ulp);
-  require(cx, 0, "prep_res_norm x_out");
-  require(cr, 0, "prep_res_norm resid");
+  require(cx, 0, "residual_step_fold_norm x_out");
+  require(cr, 0, "residual_step_fold_norm resid");
 }
 
 // ---------------------------------------------------------------------------
-// The two-stage prep_res_norm - (prep_res_fold +
-// prep_norm_finish). Three bars, and they are not the same bar:
+// The two-stage residual_step_fold_norm - (residual_step_fold +
+// residual_step_norm). Three bars, and they are not the same bar:
 //
 //   1. `resid` **bit-exact against the SINGLE-stage reference**: the per-element
 //      fold chain is the same - the same s = 0..15 order, the same two RNE steps,
@@ -198,7 +199,7 @@ void case_res_norm(Dev& d, uint32_t M, uint32_t K, uint32_t S_PREV) {
 // reference*, not asserted directly (both equal a third fixed thing). Note also the coverage
 // asymmetry: `W = 1` is exercised at **SP4 only** (main() below), because the
 // stage-B kernel does not read `partials` at all and so cannot distinguish the
-// prep modes - SP0 and SP4 bind the identical `prep_norm_finish` binary.
+// prep modes - SP0 and SP4 bind the identical `residual_step_norm` binary.
 void case_res_norm_two_stage(Dev& d, uint32_t M, uint32_t K, uint32_t S_PREV, uint32_t G,
                              uint32_t norm_wgs) {
   const size_t np = S_PREV ? size_t(S_PREV) * M * K : 1;
@@ -231,14 +232,14 @@ void case_res_norm_two_stage(Dev& d, uint32_t M, uint32_t K, uint32_t S_PREV, ui
   l0::Mem wbuf = upload(d.ctx, d.imm, norm_w);
   l0::Mem sbuf(d.ctx, l0::MemKind::Device, size_t(G) * M * sizeof(float));
   l0::Mem xbuf(d.ctx, l0::MemKind::Device, size_t(M) * K * 2);
-  l0::Module amod(d.ctx, kernels::path(kernels::prep_res_fold_variant(M, K, S_PREV, G)));
-  l0::Kernel ka = amod.kernel("prep_res_fold");
+  l0::Module amod(d.ctx, kernels::path(kernels::residual::prep_res_fold_variant(M, K, S_PREV, G)));
+  l0::Kernel ka = amod.kernel("residual_step_fold");
   ka.group_size(256);
   ka.arg_ptr(0, pbuf.ptr());
   ka.arg_ptr(1, rbuf.ptr());
   ka.arg_ptr(2, sbuf.ptr());
-  l0::Module bmod(d.ctx, kernels::path(kernels::prep_norm_finish_variant(M, K, G, norm_wgs)));
-  l0::Kernel kb = bmod.kernel("prep_norm_finish");
+  l0::Module bmod(d.ctx, kernels::path(kernels::residual::prep_norm_finish_variant(M, K, G, norm_wgs)));
+  l0::Kernel kb = bmod.kernel("residual_step_norm");
   kb.group_size(256);
   kb.arg_ptr(0, sbuf.ptr());
   kb.arg_ptr(1, rbuf.ptr());
@@ -278,7 +279,7 @@ void case_res_norm_two_stage(Dev& d, uint32_t M, uint32_t K, uint32_t S_PREV, ui
     if (u > worst_ulp) worst_ulp = u;
   }
 
-  std::printf("prep_res_fold+norm_finish M=%u K=%u SP=%u G=%u W=%u:\n"
+  std::printf("residual_step_fold+norm_finish M=%u K=%u SP=%u G=%u W=%u:\n"
               "  resid vs single-stage ref  %zu/%zu exact (max %u ulp)   [bar: bit-exact]\n"
               "  sumsq vs two-stage ref     %zu/%zu exact                [bar: bit-exact]\n"
               "  x     vs two-stage ref     %zu/%zu exact (max %u ulp)   [bar: bit-exact]\n"
@@ -288,16 +289,16 @@ void case_res_norm_two_stage(Dev& d, uint32_t M, uint32_t K, uint32_t S_PREV, ui
               cx2.exact, cx2.n, cx2.max_ulp, exact_vs_one, x_one.size(), worst_ulp, graded,
               x_one.size(), guard);
 
-  require(cr, 0, "prep_res_fold resid (vs single-stage reference)");
+  require(cr, 0, "residual_step_fold resid (vs single-stage reference)");
   CHECK_EQ(sum_exact, sumsq_ref.size());
-  require(cx2, 0, "prep_norm_finish x_out (vs two-stage reference)");
+  require(cx2, 0, "residual_step_norm x_out (vs two-stage reference)");
   CHECK(worst_ulp <= 2);
   CHECK(graded > 0);
 }
 
 // `exact_silu`: force every gate column to sum to 30.0f, making silu(gate)
 // provably 30.0f on host and device alike, so the whole chain is bit-exact.
-// `N`: the MLP intermediate - Qwen3.8's 17408 (68 work-groups of 256 outputs, prep.cl's SILU_CHUNK).
+// `N`: the MLP intermediate - Qwen3.8's 17408 (68 work-groups of 256 outputs, residual/step.cl's SILU_CHUNK).
 void case_silu_mul(Dev& d, uint32_t M, bool exact_silu, uint32_t N = prep_ref::kSiluN) {
   const uint32_t S = prep_ref::kSiluS, FN = 2 * N;
   std::vector<float> partials = random_f32(size_t(S) * M * FN, exact_silu ? 401 : 400, 0.f, 1.f);
@@ -313,8 +314,8 @@ void case_silu_mul(Dev& d, uint32_t M, bool exact_silu, uint32_t N = prep_ref::k
 
   l0::Mem pbuf = upload(d.ctx, d.imm, partials);
   l0::Mem xbuf(d.ctx, l0::MemKind::Device, size_t(M) * N * 2);
-  l0::Module mod(d.ctx, kernels::path(kernels::prep_silu_mul_variant(M, N)));
-  l0::Kernel k = mod.kernel("prep_silu_mul");
+  l0::Module mod(d.ctx, kernels::path(kernels::residual::prep_silu_mul_variant(M, N)));
+  l0::Kernel k = mod.kernel("residual_step_silu_mul");
   k.group_size(256);
   k.arg_ptr(0, pbuf.ptr());
   k.arg_ptr(1, xbuf.ptr());
@@ -324,9 +325,9 @@ void case_silu_mul(Dev& d, uint32_t M, bool exact_silu, uint32_t N = prep_ref::k
   download(d.imm, x_got, xbuf);
   Cmp c = compare(x_got, x_ref);
   const uint32_t tol = exact_silu ? 0 : 2;
-  std::printf("prep_silu_mul M=%u N=%u %s: %zu/%zu exact (max %u ulp, tol %u)\n", M, N,
+  std::printf("residual_step_silu_mul M=%u N=%u %s: %zu/%zu exact (max %u ulp, tol %u)\n", M, N,
               exact_silu ? "silu(30)=30 exact-case" : "random", c.exact, c.n, c.max_ulp, tol);
-  require(c, tol, "prep_silu_mul x_out");
+  require(c, tol, "residual_step_silu_mul x_out");
 }
 
 // `exact_silu`: z = 30.0f everywhere - see the note above; this is what makes
@@ -347,8 +348,8 @@ void case_gated_head(Dev& d, uint32_t M, bool exact_silu) {
   l0::Mem obuf = upload(d.ctx, d.imm, gdn_o);
   l0::Mem wbuf = upload(d.ctx, d.imm, gated_w);
   l0::Mem xbuf(d.ctx, l0::MemKind::Device, size_t(M) * ON * 2);
-  l0::Module mod(d.ctx, kernels::path(kernels::prep_gated_head_variant(M)));
-  l0::Kernel k = mod.kernel("prep_gated_head");
+  l0::Module mod(d.ctx, kernels::path(kernels::residual::prep_gated_head_variant(M)));
+  l0::Kernel k = mod.kernel("residual_step_gated_head");
   k.group_size(128);
   k.arg_ptr(0, qbuf.ptr());
   k.arg_ptr(1, obuf.ptr());
@@ -360,9 +361,9 @@ void case_gated_head(Dev& d, uint32_t M, bool exact_silu) {
   download(d.imm, x_got, xbuf);
   Cmp c = compare(x_got, x_ref);
   const uint32_t tol = exact_silu ? 0 : 2;
-  std::printf("prep_gated_head M=%u %s: %zu/%zu exact (max %u ulp, tol %u)\n", M,
+  std::printf("residual_step_gated_head M=%u %s: %zu/%zu exact (max %u ulp, tol %u)\n", M,
               exact_silu ? "silu(30)=30 exact-case" : "random", c.exact, c.n, c.max_ulp, tol);
-  require(c, tol, "prep_gated_head x_out");
+  require(c, tol, "residual_step_gated_head x_out");
 }
 
 }  // namespace

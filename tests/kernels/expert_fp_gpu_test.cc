@@ -8,7 +8,7 @@
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
-#include "loader/expert_fp.h"
+#include "kernels/expert_fp_matrix.h"
 
 int main() {
   l0::Context ctx(0);
@@ -18,7 +18,7 @@ int main() {
     const unsigned bits = common::expert_fp_code_bits(format), group = common::expert_fp_group(format);
     const unsigned per_word = 32 / bits, tile_words = common::expert_fp_tile_words(format);
     constexpr unsigned tiles = 4;
-    loader::ExpertFpMatrix m{format, 64, 16 * tiles, std::vector<uint32_t>(tiles * tile_words)};
+    ExpertFpMatrix m{format, 64, 16 * tiles, std::vector<uint32_t>(tiles * tile_words)};
     for (unsigned t = 0; t < tiles; ++t) {
       auto* tile = m.words.data() + t * tile_words;
       for (unsigned lane = 0; lane < 16; ++lane) {

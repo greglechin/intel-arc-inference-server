@@ -9,9 +9,9 @@
 //     histories' commit - three requests at different positions, runs of 3, 2 and 1 rows, a run crossing a page; and
 //     steps of 16 rows (runs of 8, 5 and 3) and 12 (7, 4 and 1);
 //   * the row step's attention (the prompt flash's row form on DPAS: window, F, F_KV8): bitwise each request's run as
-//     a row step alone, and within q's and P's bf16 rounding of the one-request decode attention (cosine); kol_attn's
+//     a row step alone, and within q's and P's bf16 rounding of the one-request decode attention (cosine); attention_step_window's
 //     row form (_ROWS) and o_proj's with the output convolution (attn_post's _ROWS) bitwise the one-request builds.
-//   * kol_attn's row build (window, F, F_KV8; steps of 2 .. the requests' rows, a lone request's list among them):
+//   * attention_step_window's row build (window, F, F_KV8; steps of 2 .. the requests' rows, a lone request's list among them):
 //     every row bitwise the one-request decode attention of its request's rows.
 // inkling2_pool_kernels_test --prep-against <kernel dir>: the prompt pass's prep (one card and a tp card: a full visit
 // over the bf16 and the int8 cache, contiguous and paged, a window visit into its ring) over 4096 rows at pos 0, BITWISE
@@ -32,19 +32,23 @@
 #include <vector>
 
 #include "check.h"
-#include "kernels/inkling2_kernels.h"
+#include "kernels/attention/kernels.h"
+#include "kernels/experts/kernels.h"
+#include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
+#include "kernels/residual/kernels.h"
+#include "kernels/shapes.h"
 #include "l0/cmdlist.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
 #include "l0/fence.h"
-#include "runtime/batch_rows.h"
-#include "runtime/control.h"
+#include "mqb/blocks/batch_rows.h"
+#include "mqb/blocks/control.h"
 
 namespace {
-namespace ink = kernels::inkling2;
-using D = ink::D;
+using D = kernels::InklingDesc;
 constexpr uint32_t HD = D::head_dim, H = D::hidden, REL = D::relative_dim;
 // The card's heads: one card's, or a tp card's half.
 template <bool TP>
@@ -52,7 +56,7 @@ struct Heads {
   static constexpr uint32_t Q = TP ? D::q_heads / 2 : D::q_heads, KV = TP ? D::kv_heads / 2 : D::kv_heads;
   static constexpr uint32_t KW = KV * HD, QN = Q * HD;
 };
-constexpr uint32_t kPage = 2048, kRing = ink::kWindowRing, kParts = ink::kPartitions;
+constexpr uint32_t kPage = 2048, kRing = kernels::attention::kWindowRing, kParts = kernels::attention::kWindowPartitions;
 
 // A deterministic fill in [-scale, scale).
 template <class T>
@@ -110,7 +114,7 @@ struct Gpu {
     list.launch(k, gx, gy, gz);
   }
   l0::Mem control(uint32_t pos, uint32_t n) {
-    std::vector<runtime::Control> c(1);
+    std::vector<mqb::blocks::Control> c(1);
     c[0].pos = pos;
     c[0].n_active = n;
     return up(c);
@@ -136,11 +140,11 @@ std::vector<uint32_t> page_table(bool identity) {
     for (uint32_t i = 0; i < kCapPages; ++i) t[s * kCapPages + i] = identity ? s * kCapPages + i : pool_page(s, i);
   return t;
 }
-std::vector<runtime::BatchRow> row_table(const std::vector<Req>& reqs) {
-  std::vector<runtime::BatchRow> t;
+std::vector<mqb::blocks::BatchRow> row_table(const std::vector<Req>& reqs) {
+  std::vector<mqb::blocks::BatchRow> t;
   for (const Req& r : reqs)
     for (uint32_t j = 0; j < r.rows; ++j) {
-      runtime::BatchRow b;
+      mqb::blocks::BatchRow b;
       b.pos = r.pos + j;
       b.kv_base = r.slot * kCapPages * kPage;
       b.slot = r.slot;
@@ -187,7 +191,8 @@ void test_prep(Gpu& g, const std::vector<Req>& reqs) {
   using S = Heads<TP>;
   constexpr uint32_t Q = S::Q, KV = S::KV, KW = S::KW;
   const char* card = TP ? "tp" : "one card";
-  const std::string prep = TP ? std::string(ink::kTpPrep) : std::string(ink::kPrep) + "_FUSED";
+  const std::string prep = TP ?
+      std::string(kernels::attention::kTpPrepRelative) : std::string(kernels::attention::kPrepRelative) + "_FUSED";
   // the taps whole ([4][kv_n] full, [channel][4] window): a tp card reads its channels' (rank 0: the first)
   std::vector<float> qs(S::QN), rs(Q * REL), kt_full(4 * D::kv_n), vt_full(4 * D::kv_n), kt_win(D::kv_n * 4),
       vt_win(D::kv_n * 4);
@@ -225,11 +230,11 @@ void test_prep(Gpu& g, const std::vector<Req>& reqs) {
         std::vector<uint8_t> zero(rows_of * row_bytes), zs(rows_of * KV * 2);
         auto ck = g.up(zero), cv = g.up(zero), ks = g.up(zs), vs = g.up(zs);
         if (kv8)
-          g.run(prep + kv, "ink_qkv_prep", HD, Q + 2 * KV, r.rows, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(),
+          g.run(prep + kv, "attention_prep_relative_qkv", HD, Q + 2 * KV, r.rows, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(),
                 kd.ptr(), vd.ptr(), khd.ptr(), vhd.ptr(), ktf.ptr(), vtf.ptr(), kpd.ptr(), vpd.ptr(), ck.ptr(),
                 cv.ptr(), ks.ptr(), vs.ptr(), ctrl.ptr(), ring, eps, clip, r_clip, floor, alpha);
         else
-          g.run(prep, "ink_qkv_prep", HD, Q + 2 * KV, r.rows, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(),
+          g.run(prep, "attention_prep_relative_qkv", HD, Q + 2 * KV, r.rows, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(),
                 vd.ptr(), khd.ptr(), vhd.ptr(), window ? ktw.ptr() : ktf.ptr(), window ? vtw.ptr() : vtf.ptr(),
                 window ? nullptr : kpd.ptr(), window ? nullptr : vpd.ptr(), ck.ptr(), cv.ptr(), ctrl.ptr(), ring,
                 eps, clip, r_clip, floor, alpha);
@@ -259,11 +264,11 @@ void test_prep(Gpu& g, const std::vector<Req>& reqs) {
           auto ck = g.up(zero), cv = g.up(zero), ks = g.up(zs), vs = g.up(zs);
           auto pages = g.up(std::vector<uint32_t>(table.begin() + r.slot * kCapPages, table.end()));
           if (kv8)
-            g.run(prep + kv + "_PAGED", "ink_qkv_prep", HD, Q + 2 * KV, r.rows, 1, qd.ptr(), rd.ptr(), qsd.ptr(),
+            g.run(prep + kv + "_PAGED", "attention_prep_relative_qkv", HD, Q + 2 * KV, r.rows, 1, qd.ptr(), rd.ptr(), qsd.ptr(),
                   rsd.ptr(), kd.ptr(), vd.ptr(), khd.ptr(), vhd.ptr(), ktf.ptr(), vtf.ptr(), kpd.ptr(), vpd.ptr(),
                   ck.ptr(), cv.ptr(), ks.ptr(), vs.ptr(), ctrl.ptr(), 0u, eps, clip, r_clip, floor, alpha, pages.ptr());
           else
-            g.run(prep + "_PAGED", "ink_qkv_prep", HD, Q + 2 * KV, r.rows, 1, qd.ptr(), rd.ptr(), qsd.ptr(),
+            g.run(prep + "_PAGED", "attention_prep_relative_qkv", HD, Q + 2 * KV, r.rows, 1, qd.ptr(), rd.ptr(), qsd.ptr(),
                   rsd.ptr(), kd.ptr(), vd.ptr(), khd.ptr(), vhd.ptr(), ktf.ptr(), vtf.ptr(), kpd.ptr(), vpd.ptr(),
                   ck.ptr(), cv.ptr(), ctrl.ptr(), 0u, eps, clip, r_clip, floor, alpha, pages.ptr());
           CHECK(g.down<float>(qd, in[0].q.size()) == want_q[0]);
@@ -301,12 +306,12 @@ void test_prep(Gpu& g, const std::vector<Req>& reqs) {
         auto ck = g.up(zero), cv = g.up(zero), ks = g.up(zs), vs = g.up(zs);
         const uint32_t hist_stride = 3 * KW, ring_stride = kRing * KW;
         if (kv8)
-          g.run(prep + kv + "_ROWS", "ink_qkv_prep", HD, Q + 2 * KV, m, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(),
+          g.run(prep + kv + "_ROWS", "attention_prep_relative_qkv", HD, Q + 2 * KV, m, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(),
                 kd.ptr(), vd.ptr(), khd.ptr(), vhd.ptr(), ktf.ptr(), vtf.ptr(), kpd.ptr(), vpd.ptr(), ck.ptr(),
                 cv.ptr(), ks.ptr(), vs.ptr(), ctrl.ptr(), 0u, eps, clip, r_clip, floor, alpha, rowd.ptr(), hist_stride,
                 ring_stride, pages.ptr());
         else
-          g.run(prep + "_ROWS", "ink_qkv_prep", HD, Q + 2 * KV, m, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(),
+          g.run(prep + "_ROWS", "attention_prep_relative_qkv", HD, Q + 2 * KV, m, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(),
                 kd.ptr(), vd.ptr(), khd.ptr(), vhd.ptr(), window ? ktw.ptr() : ktf.ptr(), window ? vtw.ptr() : vtf.ptr(),
                 window ? nullptr : kpd.ptr(), window ? nullptr : vpd.ptr(), ck.ptr(), cv.ptr(), ctrl.ptr(), ring, eps,
                 clip, r_clip, floor, alpha, rowd.ptr(), hist_stride, ring_stride, window ? nullptr : pages.ptr());
@@ -383,7 +388,8 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
       sinks.back().resize(rows * 64);
     }
     const auto variant = [&](uint32_t m) {
-      return (TP ? ink::tp_attn(m, window) : ink::attn(m, window)) + (kv8 ? "_KV8" : "");
+      return (TP ? kernels::attention::tp_step_window(m, window) : kernels::attention::step_window(m, window)) + (kv8 ?
+          "_KV8" : "");
     };
     // tp: a request's own list of 2..8 rows runs the row-split build (its rows over grid z), a row step the plain one
     uint32_t split = 1;
@@ -398,30 +404,30 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
       const void* pg = pages ? pages->ptr() : nullptr;
       const void* rw = rows ? rows->ptr() : nullptr;
       if (kv8 && rows)
-        g.run(v, "kol_attn_decode", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks->ptr(), vs->ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks->ptr(), vs->ptr(),
               part.ptr(), rd.ptr(), td.ptr(), rw, ring_stride, pg);
       else if (kv8 && pages)
-        g.run(v, "kol_attn_decode", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks->ptr(), vs->ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks->ptr(), vs->ptr(),
               part.ptr(), rd.ptr(), td.ptr(), pg);
       else if (kv8)
-        g.run(v, "kol_attn_decode", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks->ptr(), vs->ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks->ptr(), vs->ptr(),
               part.ptr(), rd.ptr(), td.ptr());
       else if (rows && pages)
-        g.run(v, "kol_attn_decode", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
               td.ptr(), rw, ring_stride, pg);
       else if (rows)   // the window's row form: no page table
-        g.run(v, "kol_attn_decode", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
               td.ptr(), rw, ring_stride);
       else if (pages)
-        g.run(v, "kol_attn_decode", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
               td.ptr(), pg);
       else
-        g.run(v, "kol_attn_decode", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, split, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
               td.ptr());
       if (rows)
-        g.run(v, "kol_attn_reduce", 128, Q, m, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr(), rw);
+        g.run(v, "attention_step_window_reduce", 128, Q, m, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr(), rw);
       else
-        g.run(v, "kol_attn_reduce", 128, Q, m, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr());
+        g.run(v, "attention_step_window_reduce", 128, Q, m, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr());
       if (parts) *parts = g.down<float>(part, size_t(Q) * kParts * m * (HD + 2));
       return g.down<uint16_t>(out, size_t(m) * S::QN);
     };
@@ -462,7 +468,7 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
       auto ctrl = g.control(r.pos, r.rows);
       auto qd = g.up(q[i]), rd = g.up(rel[i]), gd = g.up(gate[i]), sd = g.up(sinks[i]);
       auto kc = g.up(cache_k[i]), vc = g.up(cache_v[i]), ks = g.up(scale_k[i]), vs = g.up(scale_v[i]);
-      split = ink::kTpAttnRowSplit;
+      split = kernels::attention::kTpAttnRowSplit;
       want_split[i] = attend(variant(r.rows) + "_RS2", r.rows, ctrl, qd, rd, gd, sd, kc, vc, &ks, &vs, nullptr, nullptr);
       split = 1;
     }
@@ -483,7 +489,7 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
           auto kc = g.up(pk), vc = g.up(pv), ks = g.up(psk), vs = g.up(psv);
           auto pages = g.up(std::vector<uint32_t>(tab.begin() + r.slot * kCapPages, tab.end()));
           const bool rs = TP && r.rows > 1;
-          split = rs ? ink::kTpAttnRowSplit : 1;
+          split = rs ? kernels::attention::kTpAttnRowSplit : 1;
           CHECK(attend(variant(r.rows) + (rs ? "_RS2_PAGED" : "_PAGED"), r.rows, ctrl, qd, rd, gd, sd, kc, vc, &ks, &vs,
                        nullptr, &pages) == want_split[i]);
           split = 1;
@@ -514,7 +520,8 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
         }
       }
       auto kc = g.up(pk), vc = g.up(pv), ks = g.up(psk), vs = g.up(psv), pages = g.up(tab);
-      const auto rows_form = (TP ? ink::tp_prefill_attn(window) : ink::prefill_attn(window)) +
+      const auto rows_form = (TP ?
+          kernels::attention::tp_prompt_window(window) : kernels::attention::prompt_window(window)) +
                              (kv8 ? "_KV8_PAIR_ROWS" : "_PAIR_ROWS");
       const uint32_t ring_stride = kRing * KW;
       // the requests `sel` as one row step: a work-group a run and one past the runs (returns); out [rows][q_n]
@@ -534,17 +541,20 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
         auto out = g.up(std::vector<uint16_t>(size_t(n) * S::QN));
         const uint32_t runs = uint32_t(sel.size()) + 1;
         if (kv8)
-          g.run(rows_form, "kol_pf_flash_attn", ink::kPrefillAttnGroup, runs, KV, kParts, qd.ptr(), kc.ptr(), vc.ptr(),
+          g.run(rows_form, "attention_prompt_window", kernels::attention::kPromptWindowGroup, runs, KV, kParts,
+              qd.ptr(), kc.ptr(), vc.ptr(),
                 ks.ptr(), vs.ptr(), out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), part.ptr(),
                 rowd.ptr(), ring_stride, pages.ptr());
         else if (window)
-          g.run(rows_form, "kol_pf_flash_attn", ink::kPrefillAttnGroup, runs, KV, kParts, qd.ptr(), kc.ptr(), vc.ptr(),
+          g.run(rows_form, "attention_prompt_window", kernels::attention::kPromptWindowGroup, runs, KV, kParts,
+              qd.ptr(), kc.ptr(), vc.ptr(),
                 out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), part.ptr(), rowd.ptr(), ring_stride);
         else
-          g.run(rows_form, "kol_pf_flash_attn", ink::kPrefillAttnGroup, runs, KV, kParts, qd.ptr(), kc.ptr(), vc.ptr(),
+          g.run(rows_form, "attention_prompt_window", kernels::attention::kPromptWindowGroup, runs, KV, kParts,
+              qd.ptr(), kc.ptr(), vc.ptr(),
                 out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), part.ptr(), rowd.ptr(), ring_stride,
                 pages.ptr());
-        g.run(rows_form, "kol_pf_flash_merge", HD, Q, n, 1, part.ptr(), out.ptr(), ctrl.ptr(), kParts, sd.ptr(),
+        g.run(rows_form, "attention_prompt_window_merge", HD, Q, n, 1, part.ptr(), out.ptr(), ctrl.ptr(), kParts, sd.ptr(),
               gd.ptr());
         return g.down<uint16_t>(out, size_t(n) * S::QN);
       };
@@ -573,7 +583,7 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
       std::printf("%s decode attention %s: the row step's DPAS form bitwise each run alone; against the one-request "
                   "build max %.1f bf16 ulp, cosine 1 - %.2e\n", card, form, worst, 1 - cosine);
       CHECK(1 - cosine < 1e-6);
-      // the row step's decode form (kol_attn BATCH_ROWS): every request's rows in one launch, a work-group a run (grid
+      // the row step's decode form (attention_step_window BATCH_ROWS): every request's rows in one launch, a work-group a run (grid
       // z: the runs and one past them, which returns) - bitwise each request's rows in the one-request build
       uint32_t n = 0;
       for (const Req& r : reqs) n += r.rows;
@@ -582,18 +592,19 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
       auto rowd = g.up(row_table(reqs));
       auto part = g.up(std::vector<float>(size_t(Q) * kParts * n * (HD + 2)));
       auto out = g.up(std::vector<uint16_t>(size_t(n) * S::QN));
-      const auto v = TP ? ink::tp_attn_rows(n, window, kv8) : ink::attn_rows(n, window, kv8);
+      const auto v = TP ? kernels::attention::tp_step_window_rows(n, window,
+          kv8) : kernels::attention::step_window_rows(n, window, kv8);
       const uint32_t runs = uint32_t(reqs.size()) + 1;
       if (kv8)
-        g.run(v, "kol_attn_decode", 128, KV, kParts, runs, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, runs, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
               part.ptr(), rd.ptr(), td.ptr(), rowd.ptr(), ring_stride, pages.ptr());
       else if (window)
-        g.run(v, "kol_attn_decode", 128, KV, kParts, runs, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, runs, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
               td.ptr(), rowd.ptr(), ring_stride);
       else
-        g.run(v, "kol_attn_decode", 128, KV, kParts, runs, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, runs, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
               td.ptr(), rowd.ptr(), ring_stride, pages.ptr());
-      g.run(v, "kol_attn_reduce", 128, Q, n, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr(), rowd.ptr());
+      g.run(v, "attention_step_window_reduce", 128, Q, n, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr(), rowd.ptr());
       {   // the partials first: which of a block's max, sum and sums parts from the one-request build
         const auto got_part = g.down<float>(part, size_t(Q) * kParts * n * (HD + 2));
         uint32_t row = 0, bad = 0;
@@ -603,9 +614,9 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
         CHECK(bad == 0);
       }
       CHECK(g.down<uint16_t>(out, size_t(n) * S::QN) == concat(want));
-      std::printf("%s decode attention %s: the row step's kol_attn form (_ROWS) bitwise each request's rows alone\n",
+      std::printf("%s decode attention %s: the row step's attention_step_window form (_ROWS) bitwise each request's rows alone\n",
                   card, form);
-      // kol_attn's row build (a work-group a run, one barrier a wave): steps of 2 .. the requests' rows - the first
+      // attention_step_window's row build (a work-group a run, one barrier a wave): steps of 2 .. the requests' rows - the first
       // request's rows alone (a lone request's list), then the next requests' beside them - every row bitwise the
       // one-request build of its request's rows
       std::vector<l0::Mem> ak, av, aks, avs;
@@ -641,7 +652,8 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
         auto ctrl = g.control(0, n);
         auto qd = g.up(concat(sq)), rd = g.up(concat(sr)), gd = g.up(concat(sg)), sd = g.up(concat(ss));
         auto rowd = g.up(row_table(part_reqs));
-        const std::string rows_build = TP ? ink::tp_attn_rows(n, window, kv8) : ink::attn_rows(n, window, kv8);
+        const std::string rows_build = TP ? kernels::attention::tp_step_window_rows(n, window,
+            kv8) : kernels::attention::step_window_rows(n, window, kv8);
         split = uint32_t(part_reqs.size()) + 1;   // a work-group a run and one past the runs (returns)
         std::vector<float> rows_part;
         const auto rows_out =
@@ -654,7 +666,7 @@ void test_attention(Gpu& g, const std::vector<Req>& reqs) {
         CHECK(bad == 0);
         CHECK(rows_out == expect);
       }
-      std::printf("%s decode attention %s: kol_attn's row build at 2..%u rows bitwise the one-request build\n", card,
+      std::printf("%s decode attention %s: attention_step_window's row build at 2..%u rows bitwise the one-request build\n", card,
                   form, total);
     }
     std::printf("%s decode attention %s: _PAGED bitwise the one-request build\n", card, form);
@@ -676,10 +688,10 @@ void test_attention_deep(Gpu& g) {
   const uint32_t pages_of[2] = {kDeepPages, 1}, base_of[2] = {0, kDeepPages * kPage}, n = 5;
   std::vector<uint32_t> tab(kPool);
   for (uint32_t i = 0; i < kPool; ++i) tab[i] = (5 * i + 9) % kPool;   // scattered; the deep request's page 17 -> 18
-  std::vector<runtime::BatchRow> rowt;
+  std::vector<mqb::blocks::BatchRow> rowt;
   for (const Req& r : reqs)
     for (uint32_t j = 0; j < r.rows; ++j) {
-      runtime::BatchRow b;
+      mqb::blocks::BatchRow b;
       b.pos = r.pos + j;
       b.kv_base = base_of[r.slot];
       b.slot = r.slot;
@@ -727,19 +739,20 @@ void test_attention_deep(Gpu& g) {
       fill(q, 100 + i, .25f); fill(rel, 110 + i, .25f); fill(gate, 120 + i, 1.f); fill(sinks, 130 + i, 1.f);
       for (auto& x : sinks) x += 2.f;
       // the request alone, contiguous
-      const std::string v = (TP ? ink::tp_attn(r.rows, false) : ink::attn(r.rows, false)) + (kv8 ? "_KV8" : "");
+      const std::string v = (TP ? kernels::attention::tp_step_window(r.rows,
+          false) : kernels::attention::step_window(r.rows, false)) + (kv8 ? "_KV8" : "");
       auto ctrl = g.control(r.pos, r.rows);
       auto qd = g.up(q), rd = g.up(rel), gd = g.up(gate), sd = g.up(sinks);
       auto kc = g.up(ck), vc = g.up(cv), ks = g.up(sk), vs = g.up(sv);
       auto part = g.up(std::vector<float>(size_t(Q) * kParts * r.rows * (HD + 2)));
       auto out = g.up(std::vector<uint16_t>(size_t(r.rows) * S::QN));
       if (kv8)
-        g.run(v, "kol_attn_decode", 128, KV, kParts, 1, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, 1, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
               part.ptr(), rd.ptr(), td.ptr());
       else
-        g.run(v, "kol_attn_decode", 128, KV, kParts, 1, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+        g.run(v, "attention_step_window", 128, KV, kParts, 1, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
               td.ptr());
-      g.run(v, "kol_attn_reduce", 128, Q, r.rows, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr());
+      g.run(v, "attention_step_window_reduce", 128, Q, r.rows, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr());
       part_want[i] = g.down<float>(part, size_t(Q) * kParts * r.rows * (HD + 2));
       const auto o = g.down<uint16_t>(out, size_t(r.rows) * S::QN);
       want.insert(want.end(), o.begin(), o.end());
@@ -752,15 +765,16 @@ void test_attention_deep(Gpu& g) {
     auto kc = g.up(pk), vc = g.up(pv), ks = g.up(psk), vs = g.up(psv);
     auto part = g.up(std::vector<float>(size_t(Q) * kParts * n * (HD + 2)));
     auto out = g.up(std::vector<uint16_t>(size_t(n) * S::QN));
-    const auto v = TP ? ink::tp_attn_rows(n, false, kv8) : ink::attn_rows(n, false, kv8);
+    const auto v = TP ? kernels::attention::tp_step_window_rows(n, false,
+        kv8) : kernels::attention::step_window_rows(n, false, kv8);
     const uint32_t ring_stride = kRing * KW;
     if (kv8)
-      g.run(v, "kol_attn_decode", 128, KV, kParts, 3, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
+      g.run(v, "attention_step_window", 128, KV, kParts, 3, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
             part.ptr(), rd.ptr(), td.ptr(), rowd.ptr(), ring_stride, pages.ptr());
     else
-      g.run(v, "kol_attn_decode", 128, KV, kParts, 3, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
+      g.run(v, "attention_step_window", 128, KV, kParts, 3, ctrl.ptr(), qd.ptr(), kc.ptr(), vc.ptr(), part.ptr(), rd.ptr(),
             td.ptr(), rowd.ptr(), ring_stride, pages.ptr());
-    g.run(v, "kol_attn_reduce", 128, Q, n, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr(), rowd.ptr());
+    g.run(v, "attention_step_window_reduce", 128, Q, n, 1, ctrl.ptr(), part.ptr(), out.ptr(), sd.ptr(), gd.ptr(), rowd.ptr());
     const auto got_part = g.down<float>(part, size_t(Q) * kParts * n * (HD + 2));
     uint32_t row = 0, bad = 0;
     for (uint32_t i = 0; i < 2; ++i)
@@ -788,7 +802,7 @@ void test_prompt(Gpu& g) {
   using S = Heads<TP>;
   constexpr uint32_t Q = S::Q, KV = S::KV, KW = S::KW;
   const char* card = TP ? "tp" : "one card";
-  const std::string prep(TP ? ink::kTpPrefillPrep : ink::kPrefillPrep);
+  const std::string prep(TP ? kernels::attention::kTpPromptPrepRelative : kernels::attention::kPromptPrepRelative);
   constexpr uint32_t pos = 2000, C = 200, depth = pos + C;   // the chunk crosses page 0 -> 1
   constexpr uint32_t slot = 1;
   std::vector<float> qs(S::QN), rs(Q * REL), kt(4 * D::kv_n), vt(4 * D::kv_n), table(REL * 1024), sinks(C * 64);
@@ -835,19 +849,23 @@ void test_prompt(Gpu& g) {
       auto qd = g.up(in.q), rd = g.up(in.rel);
       const std::string pv = prep + kv + (paged ? "_PAGED" : "");
       if (kv8 && paged)
-        g.run(pv, "ink_qkv_prep", ink::kPrefillPrepGroup, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
+        g.run(pv, "attention_prep_relative_qkv", kernels::attention::kPromptPrepRelativeGroup, Q + 2 * KV, C, 1,
+            qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
               khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(), kpd.ptr(), vpd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
               pos, 0u, eps, clip, r_clip, floor, alpha, pages.ptr());
       else if (kv8)
-        g.run(pv, "ink_qkv_prep", ink::kPrefillPrepGroup, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
+        g.run(pv, "attention_prep_relative_qkv", kernels::attention::kPromptPrepRelativeGroup, Q + 2 * KV, C, 1,
+            qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
               khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(), kpd.ptr(), vpd.ptr(), kc.ptr(), vc.ptr(), ks.ptr(), vs.ptr(),
               pos, 0u, eps, clip, r_clip, floor, alpha);
       else if (paged)
-        g.run(pv, "ink_qkv_prep", ink::kPrefillPrepGroup, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
+        g.run(pv, "attention_prep_relative_qkv", kernels::attention::kPromptPrepRelativeGroup, Q + 2 * KV, C, 1,
+            qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
               khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(), kpd.ptr(), vpd.ptr(), kc.ptr(), vc.ptr(), pos, 0u, eps, clip,
               r_clip, floor, alpha, pages.ptr());
       else
-        g.run(pv, "ink_qkv_prep", ink::kPrefillPrepGroup, Q + 2 * KV, C, 1, qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
+        g.run(pv, "attention_prep_relative_qkv", kernels::attention::kPromptPrepRelativeGroup, Q + 2 * KV, C, 1,
+            qd.ptr(), rd.ptr(), qsd.ptr(), rsd.ptr(), kd.ptr(), vd.ptr(),
               khd.ptr(), vhd.ptr(), ktd.ptr(), vtd.ptr(), kpd.ptr(), vpd.ptr(), kc.ptr(), vc.ptr(), pos, 0u, eps, clip,
               r_clip, floor, alpha);
       std::vector<std::vector<uint8_t>> outs;
@@ -861,19 +879,25 @@ void test_prompt(Gpu& g) {
       outs.push_back(rows_k);
       if (kv8) outs.push_back(rows_s);
       for (const auto& f : flashes) {
-        const std::string fv = (TP ? ink::tp_prefill_attn(false) : ink::prefill_attn(false)) + f + (paged ? "_PAGED" : "");
+        const std::string fv = (TP ?
+            kernels::attention::tp_prompt_window(false) : kernels::attention::prompt_window(false)) + f + (paged ?
+                "_PAGED" : "");
         auto out = g.up(std::vector<uint16_t>(size_t(C) * S::QN));
         // the prep rewrote q (and KV8: rotated it): the flash reads it
         const void* pg = paged ? pages.ptr() : nullptr;
         if (kv8)
-          paged ? g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, 1, qd.ptr(), kc.ptr(),
+          paged ? g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, (C + 15) / 16, KV, 1,
+              qd.ptr(), kc.ptr(),
                         vc.ptr(), ks.ptr(), vs.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), pg)
-                : g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, 1, qd.ptr(), kc.ptr(),
+                : g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, (C + 15) / 16, KV, 1,
+                    qd.ptr(), kc.ptr(),
                         vc.ptr(), ks.ptr(), vs.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr());
         else
-          paged ? g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, 1, qd.ptr(), kc.ptr(),
+          paged ? g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, (C + 15) / 16, KV, 1,
+              qd.ptr(), kc.ptr(),
                         vc.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr(), pg)
-                : g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, (C + 15) / 16, KV, 1, qd.ptr(), kc.ptr(),
+                : g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, (C + 15) / 16, KV, 1,
+                    qd.ptr(), kc.ptr(),
                         vc.ptr(), out.ptr(), pos, C, rd.ptr(), td.ptr(), sd.ptr(), gd.ptr());
         outs.push_back(g.down<uint8_t>(out, size_t(C) * S::QN * 2));
       }
@@ -912,21 +936,26 @@ void test_prompt(Gpu& g) {
         auto pages = g.up(std::vector<uint32_t>(tab.begin() + slot * kCapPages, tab.end()));
         auto out = g.up(std::vector<uint16_t>(size_t(m) * S::QN));
         auto part = g.up(std::vector<float>(size_t(kParts) * 8 * Q * (HD + 2)));
-        const std::string fv = ink::prefill_attn(false) + (kv8 ? "_KV8_PAIR_VERIFY" : "_PAIR_VERIFY") + (paged ? "_PAGED" : "");
+        const std::string fv = kernels::attention::prompt_window(false) + (kv8 ? "_KV8_PAIR_VERIFY" : "_PAIR_VERIFY") +
+            (paged ? "_PAGED" : "");
         const void* pg = pages.ptr();
         if (kv8 && paged)
-          g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, 1, KV, kParts, qd.ptr(), kc.ptr(), kc.ptr(), ks.ptr(),
+          g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, 1, KV, kParts, qd.ptr(),
+              kc.ptr(), kc.ptr(), ks.ptr(),
                 ks.ptr(), out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd2.ptr(), part.ptr(), pg);
         else if (kv8)
-          g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, 1, KV, kParts, qd.ptr(), kc.ptr(), kc.ptr(), ks.ptr(),
+          g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, 1, KV, kParts, qd.ptr(),
+              kc.ptr(), kc.ptr(), ks.ptr(),
                 ks.ptr(), out.ptr(), ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd2.ptr(), part.ptr());
         else if (paged)
-          g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, 1, KV, kParts, qd.ptr(), kc.ptr(), kc.ptr(), out.ptr(),
+          g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, 1, KV, kParts, qd.ptr(),
+              kc.ptr(), kc.ptr(), out.ptr(),
                 ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd2.ptr(), part.ptr(), pg);
         else
-          g.run(fv, "kol_pf_flash_attn", ink::kPrefillAttnGroup, 1, KV, kParts, qd.ptr(), kc.ptr(), kc.ptr(), out.ptr(),
+          g.run(fv, "attention_prompt_window", kernels::attention::kPromptWindowGroup, 1, KV, kParts, qd.ptr(),
+              kc.ptr(), kc.ptr(), out.ptr(),
                 ctrl.ptr(), rd.ptr(), td.ptr(), sd.ptr(), gd2.ptr(), part.ptr());
-        g.run(fv, "kol_pf_flash_merge", HD, Q, m, 1, part.ptr(), out.ptr(), ctrl.ptr(), kParts, sd.ptr(), gd2.ptr());
+        g.run(fv, "attention_prompt_window_merge", HD, Q, m, 1, part.ptr(), out.ptr(), ctrl.ptr(), kParts, sd.ptr(), gd2.ptr());
         return g.down<uint16_t>(out, size_t(m) * S::QN);
       };
       const auto vwant = verify(false, page_table(true));
@@ -953,25 +982,25 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
     fill(input.back(), 20 + i, 1.f);
     fill(residual.back(), 30 + i, 1.f);
   }
-  const std::string glue(ink::kGlue);
-  // ink_post_conv, one card's glue and a tp card's (after each all-reduce)
-  for (const std::string& pglue : {std::string(ink::kGlue), std::string(ink::kTpGlue)}) {
+  const std::string glue(kernels::residual::kConvMix);
+  // residual_conv_mix_post, one card's glue and a tp card's (after each all-reduce)
+  for (const std::string& pglue : {std::string(kernels::residual::kConvMix), std::string(kernels::residual::kTpConvMix)}) {
     std::vector<std::vector<float>> want;
     for (uint32_t i = 0; i < reqs.size(); ++i) {
       auto in = g.up(input[i]), h = g.up(hist[reqs[i].slot]), res = g.up(residual[i]);
       auto out = g.up(std::vector<float>(input[i].size()));
-      g.run(pglue, "ink_post_conv", 128, H / 128, reqs[i].rows, 1, in.ptr(), h.ptr(), tapd.ptr(), res.ptr(), out.ptr(),
+      g.run(pglue, "residual_conv_mix_post", 128, H / 128, reqs[i].rows, 1, in.ptr(), h.ptr(), tapd.ptr(), res.ptr(), out.ptr(),
             nullptr);
       want.push_back(g.down<float>(out, input[i].size()));
     }
     auto in = g.up(concat(input)), h = g.up(concat(hist)), res = g.up(concat(residual));
     auto out = g.up(std::vector<float>(size_t(m) * H));
-    g.run(pglue + "_ROWS", "ink_post_conv", 128, H / 128, m, 1, in.ptr(), h.ptr(), tapd.ptr(), res.ptr(), out.ptr(),
+    g.run(pglue + "_ROWS", "residual_conv_mix_post", 128, H / 128, m, 1, in.ptr(), h.ptr(), tapd.ptr(), res.ptr(), out.ptr(),
           nullptr, rowd.ptr(), 3 * H);
     CHECK(g.down<float>(out, size_t(m) * H) == concat(want));
-    std::printf("ink_post_conv (%s): _ROWS bitwise each request's rows alone\n", pglue.c_str());
+    std::printf("residual_conv_mix_post (%s): _ROWS bitwise each request's rows alone\n", pglue.c_str());
   }
-  // o_proj with the output convolution in its epilogue (gemm_sm INK_ATTN_POST): the row step's build over the row table
+  // o_proj with the output convolution in its epilogue (linear_rows INK_ATTN_POST): the row step's build over the row table
   // against the one-row build row by row, each row's history its request's then its run's earlier raw outputs
   {
     constexpr uint32_t K = D::q_n;
@@ -993,7 +1022,7 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
         auto hd = g.up(std::vector<float>(seq.end() - 3 * H, seq.end()));
         auto res = g.up(std::vector<float>(residual[i].begin() + size_t(j) * H, residual[i].begin() + size_t(j + 1) * H));
         auto raw = g.up(std::vector<float>(H)), nx = g.up(std::vector<float>(H));
-        g.run(ink::attn_post(), "gemm_sm_i8w", 256, H / 32, 1, 1, wd.ptr(), sd.ptr(), xd.ptr(), raw.ptr(), hd.ptr(),
+        g.run(kernels::linear::o_proj_conv(), "linear_rows_int8", 256, H / 32, 1, 1, wd.ptr(), sd.ptr(), xd.ptr(), raw.ptr(), hd.ptr(),
               tapd.ptr(), res.ptr(), nx.ptr());
         const auto r = g.down<float>(raw, H), nv = g.down<float>(nx, H);
         want_raw.push_back(r);
@@ -1003,13 +1032,13 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
     }
     auto xd = g.up(concat(x)), h = g.up(concat(hist)), res = g.up(concat(residual));
     auto raw = g.up(std::vector<float>(size_t(m) * H)), nx = g.up(std::vector<float>(size_t(m) * H));
-    g.run(ink::attn_post_rows(m), "gemm_sm_i8w", 256, H / 32, 1, 1, wd.ptr(), sd.ptr(), xd.ptr(), raw.ptr(), h.ptr(),
+    g.run(kernels::linear::o_proj_conv_rows(m), "linear_rows_int8", 256, H / 32, 1, 1, wd.ptr(), sd.ptr(), xd.ptr(), raw.ptr(), h.ptr(),
           tapd.ptr(), res.ptr(), nx.ptr(), rowd.ptr(), 3 * H);
     CHECK(g.down<float>(raw, size_t(m) * H) == concat(want_raw));
     CHECK(g.down<float>(nx, size_t(m) * H) == concat(want_next));
     std::puts("attn_post: _ROWS bitwise each request's rows in the one-row build");
   }
-  // kol_moe_union_finish (one card's finish a row)
+  // experts_step_fp4_union_finish (one card's finish a row)
   for (const auto fmt : {common::ExpertFpFormat::Nvfp4, common::ExpertFpFormat::Mxfp8}) {
     constexpr uint32_t RW = 32, RWT = 8;
     std::vector<std::vector<float>> want;
@@ -1028,7 +1057,7 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
       experts.push_back(e);
       auto rd = g.up(route), ed = g.up(e), h = g.up(hist[reqs[i].slot]), res = g.up(residual[i]);
       auto pend = g.up(std::vector<float>(size_t(n) * H));
-      const std::string v = ink::moe(n, fmt);
+      const std::string v = kernels::experts::fp4(n, fmt);
       if (n == 1) {   // the finish a row is the M > 1 builds'; one row's run is checked through a 2-row build's grid
         auto e2 = experts.back();
         e2.resize(size_t(2) * D::top_k * H);
@@ -1039,7 +1068,7 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
         res2v.resize(2 * H);
         auto res2 = g.up(res2v);
         auto pend2 = g.up(std::vector<float>(size_t(2) * H));
-        g.run(ink::moe(2, fmt), "kol_moe_union_finish", 128, H / 128, 1, 1, rd2.ptr(), ed2.ptr(), h.ptr(), tapd.ptr(),
+        g.run(kernels::experts::fp4(2, fmt), "experts_step_fp4_union_finish", 128, H / 128, 1, 1, rd2.ptr(), ed2.ptr(), h.ptr(), tapd.ptr(),
               pend2.ptr(), res2.ptr(), nullptr);
         auto got = g.down<float>(res2, H);
         auto gp = g.down<float>(pend2, H);
@@ -1047,7 +1076,7 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
         want.push_back(got);
         continue;
       }
-      g.run(v, "kol_moe_union_finish", 128, H / 128, n, 1, rd.ptr(), ed.ptr(), h.ptr(), tapd.ptr(), pend.ptr(),
+      g.run(v, "experts_step_fp4_union_finish", 128, H / 128, n, 1, rd.ptr(), ed.ptr(), h.ptr(), tapd.ptr(), pend.ptr(),
             res.ptr(), nullptr);
       auto got = g.down<float>(res, size_t(n) * H);
       auto gp = g.down<float>(pend, size_t(n) * H);
@@ -1056,7 +1085,7 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
     }
     auto rd = g.up(concat(routes)), ed = g.up(concat(experts)), h = g.up(concat(hist)), res = g.up(concat(residual));
     auto pend = g.up(std::vector<float>(size_t(m) * H));
-    g.run(ink::moe_rows(m, fmt), "kol_moe_union_finish", 128, H / 128, m, 1, rd.ptr(), ed.ptr(), h.ptr(),
+    g.run(kernels::experts::fp4_rows(m, fmt), "experts_step_fp4_union_finish", 128, H / 128, m, 1, rd.ptr(), ed.ptr(), h.ptr(),
           tapd.ptr(), pend.ptr(), res.ptr(), nullptr, rowd.ptr(), 3 * H);
     const auto res_got = g.down<float>(res, size_t(m) * H), pend_got = g.down<float>(pend, size_t(m) * H);
     uint32_t r0 = 0;
@@ -1067,11 +1096,11 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
       r0 += reqs[i].rows;
     }
   }
-  std::puts("kol_moe_union_finish: _ROWS bitwise each request's rows alone");
-  // ink_commit_conv: every run's accepted rows into its request's histories (two visits), at one card's k / v width
+  std::puts("experts_step_fp4_union_finish: _ROWS bitwise each request's rows alone");
+  // residual_conv_mix_commit: every run's accepted rows into its request's histories (two visits), at one card's k / v width
   // and a tp card's (its glue build)
   for (const bool tp : {false, true}) {
-    const std::string cglue = std::string(tp ? ink::kTpGlue : ink::kGlue);
+    const std::string cglue = std::string(tp ? kernels::residual::kTpConvMix : kernels::residual::kConvMix);
     const uint32_t visits = 2, kvw = tp ? D::kv_n / 2 : D::kv_n, width = 2 * (kvw + H);
     std::vector<uint32_t> accepted{2, 1, 1};   // a run's accepted rows (each at least its first)
     std::vector<std::vector<float>> hk(3, std::vector<float>(visits * 3 * kvw)), hv = hk,
@@ -1094,7 +1123,7 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
             std::copy_n(pending.begin() + size_t(m) * (v * width + off) + size_t(r0 + r) * w, w,
                         own.begin() + size_t(n) * (v * width + off) + size_t(r) * w);
       auto pd = g.up(own), kd = g.up(hk[s]), vd = g.up(hv[s]), ad = g.up(ha[s]), md = g.up(hm[s]);
-      g.run(cglue, "ink_commit_conv", 128, width / 128, visits, 1, pd.ptr(), kd.ptr(), vd.ptr(), ad.ptr(), md.ptr(), n,
+      g.run(cglue, "residual_conv_mix_commit", 128, width / 128, visits, 1, pd.ptr(), kd.ptr(), vd.ptr(), ad.ptr(), md.ptr(), n,
             accepted[i], nullptr);
       want_k[s] = g.down<float>(kd, hk[s].size());
       want_v[s] = g.down<float>(vd, hv[s].size());
@@ -1111,13 +1140,13 @@ void test_glue(Gpu& g, const std::vector<Req>& reqs) {
     auto ctrl = g.control(0, m);
     auto td = g.up(table), pd = g.up(pending), kd = g.up(concat(hk)), vd = g.up(concat(hv)), ad = g.up(concat(ha)),
          md = g.up(concat(hm));
-    g.run(cglue + "_ROWS", "ink_commit_conv", 128, width / 128, visits, 16, pd.ptr(), kd.ptr(), vd.ptr(), ad.ptr(),
+    g.run(cglue + "_ROWS", "residual_conv_mix_commit", 128, width / 128, visits, 16, pd.ptr(), kd.ptr(), vd.ptr(), ad.ptr(),
           md.ptr(), ctrl.ptr(), td.ptr(), visits * 3 * kvw, visits * 3 * H);
     CHECK(g.down<float>(kd, 3 * hk[0].size()) == concat(want_k));
     CHECK(g.down<float>(vd, 3 * hv[0].size()) == concat(want_v));
     CHECK(g.down<float>(ad, 3 * ha[0].size()) == concat(want_a));
     CHECK(g.down<float>(md, 3 * hm[0].size()) == concat(want_m));
-    std::printf("ink_commit_conv (%s): _ROWS bitwise each request's commit alone\n", tp ? "tp" : "one card");
+    std::printf("residual_conv_mix_commit (%s): _ROWS bitwise each request's commit alone\n", tp ? "tp" : "one card");
   }
 }
 
@@ -1129,7 +1158,7 @@ int prep_against(Gpu& g, const std::string& dir) {
   using S = Heads<TP>;
   constexpr uint32_t Q = S::Q, KV = S::KV, KW = S::KW, C = 4096;
   const char* card = TP ? "tp" : "one card";
-  const std::string prep(TP ? ink::kTpPrefillPrep : ink::kPrefillPrep);
+  const std::string prep(TP ? kernels::attention::kTpPromptPrepRelative : kernels::attention::kPromptPrepRelative);
   std::vector<float> qs(S::QN), rs(Q * REL), kt(4 * D::kv_n), vt(4 * D::kv_n), hk(3 * KW), hv(3 * KW);
   fill(qs, 1, .25f); fill(rs, 2, .25f); fill(kt, 3, .1f); fill(vt, 4, .1f); fill(hk, 8, 1.f); fill(hv, 9, 1.f);
   for (auto& x : qs) x += 1.f;
@@ -1168,7 +1197,7 @@ int prep_against(Gpu& g, const std::string& dir) {
     l0::Module ma(g.ctx, dir + "/" + v + ".bin"), mb(g.ctx, kernels::path(v));
     std::vector<l0::Kernel> ks;
     for (int a = 0; a < 2; ++a) {
-      l0::Kernel k = (a == 0 ? ma : mb).kernel("ink_qkv_prep");
+      l0::Kernel k = (a == 0 ? ma : mb).kernel("attention_prep_relative_qkv");
       ze_kernel_properties_t p{};
       p.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
       CHECK(zeKernelGetProperties(k.handle(), &p) == ZE_RESULT_SUCCESS && p.requiredGroupSizeX > 0);

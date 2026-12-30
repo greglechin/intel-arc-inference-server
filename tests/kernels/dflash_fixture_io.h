@@ -1,5 +1,5 @@
 #pragma once
-// tests/loader/dflash_ref_fixture.safetensors (tools/oracle/dflash_fixture.py) read into the host twin's
+// tests/kernels/dflash_ref_fixture.safetensors (tools/oracle/dflash_fixture.py) read into the host twin's
 // structures (tests/kernels/dflash_ref.h) - read by dflash_ref_test (the twin vs dflash_ref.py).
 #include <cstdint>
 #include <cstring>
@@ -11,15 +11,15 @@
 #include "common/json.h"
 #include "common/repack.h"
 #include "kernels/dflash_ref.h"
-#include "loader/lm_head_int8.h"
-#include "loader/safetensors.h"
-#include "model/dflash.h"
+#include "mqb/loader/forms/int8_rows.h"
+#include "mqb/loader/safetensors.h"
+#include "mqb/speculation/kinds/dflash/dflash.h"
 
 namespace dffix {
 
 struct Fixture {
-  loader::MappedFile file;
-  std::map<std::string, loader::TensorInfo> t;
+  mqb::loader::MappedFile file;
+  std::map<std::string, mqb::loader::TensorInfo> t;
   common::json::Value meta;
   size_t data0 = 0;
   explicit Fixture(const std::string& path) : file(path) {
@@ -29,7 +29,7 @@ struct Fixture {
     const common::json::Value h =
         common::json::parse(std::string_view(reinterpret_cast<const char*>(file.data()) + 8, hlen));
     meta = h.at("__metadata__");
-    for (auto& [n, ti] : loader::SafetensorsSet::parse_header(file.data(), file.size())) t[n] = ti;
+    for (auto& [n, ti] : mqb::loader::SafetensorsSet::parse_header(file.data(), file.size())) t[n] = ti;
   }
   bool has(const std::string& n) const { return t.count(n) != 0; }
   const uint8_t* raw(const std::string& n) const {
@@ -38,7 +38,7 @@ struct Fixture {
     return file.data() + data0 + it->second.begin;
   }
   size_t count(const std::string& n) const {
-    const loader::TensorInfo& ti = t.at(n);
+    const mqb::loader::TensorInfo& ti = t.at(n);
     size_t c = 1;
     for (uint64_t s : ti.shape) c *= s;
     return c;
@@ -49,7 +49,7 @@ struct Fixture {
     return v;
   }
   std::vector<float> f32(const std::string& n) const {
-    const loader::TensorInfo& ti = t.at(n);
+    const mqb::loader::TensorInfo& ti = t.at(n);
     std::vector<float> v(count(n));
     if (ti.dtype == "F32") {
       std::memcpy(v.data(), raw(n), v.size() * 4);
@@ -84,7 +84,7 @@ inline dfref::Lin make_lin(const std::vector<uint16_t>& rows, uint32_t K, uint32
   } else {
     l.i8.resize(rows.size());
     l.scales.resize(N);
-    loader::quantise_int8_tiled(rows.data(), K, N, l.i8.data(), l.scales.data(), 1);
+    mqb::loader::quantise_int8_tiled(rows.data(), K, N, l.i8.data(), l.scales.data(), 1);
   }
   return l;
 }
@@ -101,8 +101,8 @@ inline std::vector<uint16_t> cat(const Fixture& fx, const std::vector<std::strin
 // The fixture's drafter (version 2 or 1) as dfref::Weights in `f` (the head in `head_f`); the ring geometry: ring =
 // the window, `pb` offsets per context block.
 inline dfref::Weights weights(const Fixture& fx, uint32_t version, Form f, Form head_f, uint32_t pb) {
-  const model::DFlashDesc d =
-      model::dflash_desc_from_config(common::json::parse(fx.meta_str(version == 2 ? "config_v2" : "config_v1")));
+  const mqb::speculation::dflash::DFlashDesc d =
+      mqb::speculation::dflash::dflash_desc_from_config(common::json::parse(fx.meta_str(version == 2 ? "config_v2" : "config_v1")));
   dfref::Weights w;
   dfref::Dims& D = w.d;
   D.version = d.version;

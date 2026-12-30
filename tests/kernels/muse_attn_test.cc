@@ -1,4 +1,4 @@
-// Muse Glimmer 1.5's decode attention (muse/muse_attn.cl at 32 / 2 heads) against a double softmax on the host: a
+// Muse Glimmer 1.5's decode attention (attention/step_fp32.cl at 32 / 2 heads) against a double softmax on the host: a
 // sliding layer at positions where the 2048-key window (the query included) wraps the 8192-row ring and where it has not
 // filled yet, and a global layer over every key. Bound: one bf16 ulp of each output, at least 2^-8's (the card's sums
 // are fp32 in its own order, the host's double: an output that cancels to ~1e-6 differs by more than its own ulp).
@@ -162,8 +162,8 @@ int main() {
       imm.copy(d_v.ptr(), pk.v.data(), pk.v.size() * 4);
       imm.copy(d_so.ptr(), pk.so.data(), pk.so.size() * 4);
     }
-    l0::Module mod(ctx, kernels::path("muse_attn_M1_" + sfx));
-    l0::Kernel dec = mod.kernel("muse_attn_decode"), red = mod.kernel("muse_attn_reduce");
+    l0::Module mod(ctx, kernels::path("attention_step_fp32_M1_" + sfx));
+    l0::Kernel dec = mod.kernel("attention_step_fp32"), red = mod.kernel("attention_step_fp32_reduce");
     dec.group_size(32);
     red.group_size(HD);
     dec.arg_ptr(0, d_ctrl.ptr());
@@ -221,7 +221,7 @@ int main() {
                 lo, c.pos, n_bad, QH * HD);
     bad += n_bad;
 
-    // Also test fused muse_attn_reduce_gate + muse_quant_row against host gate + act_int8 on `got` (exact bf16 o).
+    // Also test fused attention_step_fp32_reduce_gate + residual_step_fp32_quant_row against host gate + act_int8 on `got` (exact bf16 o).
     {
       std::vector<uint16_t> gv(QH * HD), want_q(QH * HD);
       for (auto& x : gv) x = common::f32_to_bf16(2.0f * nd(rng));
@@ -238,8 +238,8 @@ int main() {
       l0::Mem d_g(ctx, l0::MemKind::Device, gv.size() * 2), d_am(ctx, l0::MemKind::Device, QH * 4),
           d_xq(ctx, l0::MemKind::Device, QH * HD * 2);
       imm.copy(d_g.ptr(), gv.data(), gv.size() * 2);
-      l0::Module pmod(ctx, kernels::path("muse_prep_M1_W2048_R8192"));
-      l0::Kernel rg = mod.kernel("muse_attn_reduce_gate"), qr = pmod.kernel("muse_quant_row");
+      l0::Module pmod(ctx, kernels::path("residual_step_fp32_M1_W2048_R8192"));
+      l0::Kernel rg = mod.kernel("attention_step_fp32_reduce_gate"), qr = pmod.kernel("residual_step_fp32_quant_row");
       rg.group_size(HD);
       rg.arg_ptr(0, d_ctrl.ptr());
       rg.arg_ptr(1, d_acc.ptr());
@@ -274,12 +274,12 @@ int main() {
                   c.pos, gdiff, gfar);
       if (gfar || gdiff > (QH * HD) / 100) ++bad;
 
-      // Also verify the runtime's fused sliding (muse_attn_reduce_gate_q) and global (muse_attn_reduce_gate_h2 +
-      // muse_quant_row) paths match exact sigmoid_f within the same bound.
+      // Also verify the runtime's fused sliding (attention_step_fp32_reduce_gate_quant) and global (attention_step_fp32_reduce_gate_h2 +
+      // residual_step_fp32_quant_row) paths match exact sigmoid_f within the same bound.
       l0::Mem d_xq2(ctx, l0::MemKind::Device, QH * HD * 2), d_am2(ctx, l0::MemKind::Device, 2 * QH * 4);
       l0::CmdList gl2 = l0::CmdList::regular(ctx);
       if (c.sliding) {
-        l0::Kernel rgq = mod.kernel("muse_attn_reduce_gate_q");
+        l0::Kernel rgq = mod.kernel("attention_step_fp32_reduce_gate_quant");
         rgq.group_size(QH * 32u);
         rgq.arg_ptr(0, d_ctrl.ptr());
         rgq.arg_ptr(1, d_acc.ptr());
@@ -288,7 +288,7 @@ int main() {
         rgq.arg_ptr(4, d_xq2.ptr());
         gl2.launch(rgq, 1, 1);
       } else {
-        l0::Kernel rgh2 = mod.kernel("muse_attn_reduce_gate_h2");
+        l0::Kernel rgh2 = mod.kernel("attention_step_fp32_reduce_gate_h2");
         rgh2.group_size(64);
         rgh2.arg_ptr(0, d_ctrl.ptr());
         rgh2.arg_ptr(1, d_acc.ptr());
@@ -296,7 +296,7 @@ int main() {
         rgh2.arg_ptr(3, d_g.ptr());
         rgh2.arg_ptr(4, d_out.ptr());
         rgh2.arg_ptr(5, d_am2.ptr());
-        l0::Kernel qr2 = pmod.kernel("muse_quant_row");
+        l0::Kernel qr2 = pmod.kernel("residual_step_fp32_quant_row");
         qr2.group_size(256);
         qr2.arg_ptr(0, d_out.ptr());
         qr2.arg_ptr(1, d_am2.ptr());
@@ -324,11 +324,11 @@ int main() {
     }
   }
 
-  // Prompt-pass flash attention (muse/muse_pf_attn.cl): odd C=17 covering pos 0, window edge, ring wrap, and global.
+  // Prompt-pass flash attention (attention/prompt_fp32.cl): odd C=17 covering pos 0, window edge, ring wrap, and global.
   for (const Case c : {Case{true, 0}, Case{true, 2040}, Case{true, 8180}, Case{false, 1000}}) {
     const uint32_t C = 17;
     const uint32_t rows = c.sliding ? RING : c.pos + C;
-    const std::string bin = c.sliding ? "muse_pf_attn_Q32KV2_W2048_R8192" : "muse_pf_attn_Q32KV2_F";
+    const std::string bin = c.sliding ? "attention_prompt_fp32_Q32KV2_W2048_R8192" : "attention_prompt_fp32_Q32KV2_F";
     std::vector<uint16_t> qv(size_t(C) * QH * HD);
     for (auto& x : qv) x = common::f32_to_bf16(4.0f * nd(rng));
     std::vector<uint16_t> kc(size_t(rows) * KVH * HD), vc(kc.size());
@@ -342,7 +342,7 @@ int main() {
     imm.copy(d_k.ptr(), kc.data(), kc.size() * 2);
     imm.copy(d_v.ptr(), vc.data(), vc.size() * 2);
     l0::Module mod(ctx, kernels::path(bin));
-    l0::Kernel fa = mod.kernel("muse_pf_flash_attn");
+    l0::Kernel fa = mod.kernel("attention_prompt_fp32");
     fa.group_size(64);
     fa.arg_ptr(0, d_q.ptr());
     fa.arg_ptr(1, d_k.ptr());
@@ -399,8 +399,8 @@ int main() {
       const uint32_t actual_nsp = (c.pos + C + span - 1) / span;
       l0::Mem d_op(ctx, l0::MemKind::Device, size_t(actual_nsp) * C * QH * HD * 4);
       l0::Mem d_ml(ctx, l0::MemKind::Device, size_t(2) * actual_nsp * C * QH * 4);
-      l0::Module smod(ctx, kernels::path("muse_pf_attn_Q32KV2_F_SPLIT"));
-      l0::Kernel sfa = smod.kernel("muse_pf_flash_attn"), smg = smod.kernel("muse_pf_attn_merge");
+      l0::Module smod(ctx, kernels::path("attention_prompt_fp32_Q32KV2_F_SPLIT"));
+      l0::Kernel sfa = smod.kernel("attention_prompt_fp32"), smg = smod.kernel("attention_prompt_fp32_merge");
       sfa.group_size(64);
       sfa.arg_ptr(0, d_q.ptr());
       sfa.arg_ptr(1, d_k.ptr());
@@ -492,7 +492,7 @@ int main() {
       imm.copy(d_v.ptr(), vq.data(), vq.size() * 4);
       imm.copy(d_so.ptr(), kv_so.data(), kv_so.size() * 4);
       // `rows` rows of q (row i the test's row qrow[i]) through the M-row binary: their positions pos0 + i, or
-      // `row_pos` as several requests' rows carry them. `shared`: muse_attn_decode_shared, the list a work-group.
+      // `row_pos` as several requests' rows carry them. `shared`: attention_step_fp32_shared, the list a work-group.
       auto run = [&](uint32_t M, uint32_t rows, const std::vector<uint32_t>& qrow, uint32_t pos0,
                      const std::vector<uint32_t>* row_pos, bool shared = false) {
         std::vector<uint16_t> qm(size_t(M) * qh * HD, 0);
@@ -507,9 +507,9 @@ int main() {
           ctrl[96] = kv_rows;
         }
         imm.copy(d_ctrl.ptr(), ctrl.data(), ctrl.size() * 4);
-        l0::Module mod(ctx, kernels::path("muse_attn_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" +
+        l0::Module mod(ctx, kernels::path("attention_step_fp32_M" + std::to_string(M) + "_T" + std::to_string(tgt) + "_" +
                                           rc.tag + "_F"));
-        l0::Kernel dec(mod, shared ? "muse_attn_decode_shared" : "muse_attn_decode"), red(mod, "muse_attn_reduce");
+        l0::Kernel dec(mod, shared ? "attention_step_fp32_shared" : "attention_step_fp32"), red(mod, "attention_step_fp32_reduce");
         dec.group_size(shared ? 32u * M : 32u);
         dec.arg_ptr(0, d_ctrl.ptr());
         dec.arg_ptr(1, d_q.ptr());
@@ -552,7 +552,7 @@ int main() {
           if (std::memcmp(run_rows.data() + i * n, one[ident[i]].data(), n * 2) != 0) ++rows_bad;
           if (std::memcmp(req_rows.data() + i * n, one[rev[i]].data(), n * 2) != 0) ++rows_bad;
         }
-        // muse_attn_decode_shared on the lists the engine gives it - 4 or more rows of one request whose block
+        // attention_step_fp32_shared on the lists the engine gives it - 4 or more rows of one request whose block
         // lengths are equal: a full list, one with its last row empty, and one whose rows carry their positions.
         if (M < 4u || blk(POS + 1u) != blk(POS + M)) continue;
         ++shared_lists;

@@ -2,8 +2,8 @@
 // rows against Qwen3.8's decode weights through DPAS, one dequant per weight tile.
 //
 // PROBE kernels: no runtime path binds `psm` / `psm_quant`.
-// They read exactly the bytes gemv / gemv_i8w read (int4 g64 symmetric in layout 0 or 1,
-// the int8 lm_head's tiled bytes) and write exactly the partials gemv writes
+// They read exactly the bytes linear_step_int4 / linear_step_int8 read (int4 g64 symmetric in layout 0 or 1,
+// the int8 lm_head's tiled bytes) and write exactly the partials linear_step_int4 writes
 // (out[(s M + m) N + n]; the head's out[m N + n], already scaled), so the control and the
 // candidate are like for like.
 //
@@ -18,16 +18,16 @@
 //                per lane, the rows are the A operand in blocks of 8;
 //                1 (wA): weights on the A operand, 8 output columns per DPAS row, the tokens
 //                on B, one per lane - M <= 16 in one DPAS column block (oneDNN's)
-//   SPLITK       0 (grid): dimension 1 of the grid is the slice, as gemv; 1 (wg): NSGN
+//   SPLITK       0 (grid): dimension 1 of the grid is the slice, as linear_step_int4; 1 (wg): NSGN
 //                column sub-groups x KSL K-slice sub-groups per work-group, slices
 //                interleaved by group, reduced through SLM in slice order
-//   NSGN, KSL    the work-group shape (grid: NSGN 4, KSL 1 - gemv's 64 work-items)
-//   DEQ          0: xor + arithmetic shift (gemv's GEMV_DEQ_SHIFT); 1: the magic-exponent
+//   NSGN, KSL    the work-group shape (grid: NSGN 4, KSL 1 - linear_step_int4's 64 work-items)
+//   DEQ          0: xor + arithmetic shift (linear_step_int4's GEMV_DEQ_SHIFT); 1: the magic-exponent
 //                form - the nibble OR'd into the mantissa of bf16 0x4300 (= 128 + q, exact)
 //                and 136 subtracted in fp32 (exact)
 //   PF_G         0 or a prefetch distance in this sub-group's own 64-k groups (2D block
 //                prefetch for layout 0, prefetch() for the tiled layouts)
-//   BLK2D        layout 0, wB: the weights by one 2D block read (gemv's GEMV_BLOCK2D)
+//   BLK2D        layout 0, wB: the weights by one 2D block read (linear_step_int4's GEMV_BLOCK2D)
 //   I4A_SWAP     wA i8 x i4: nibble order inside an A byte (0: low nibble = even k)
 //   V2           build `psm_v2` alone (no psm / psm_quant), M 16..64 - 1: the
 //                row-chunk arm (RC rows a sub-group, 16 or 32), 2: the swap arm (one sub-group, every row);
@@ -135,7 +135,7 @@
 #error "probe_small_m: N must be a multiple of 16 x NSGN"
 #endif
 #if LAYOUT == 2 && S != 1
-#error "probe_small_m: the int8 head has no grid split-K (gemv_i8w's contract)"
+#error "probe_small_m: the int8 head has no grid split-K (linear_step_int8's contract)"
 #endif
 #if BLK2D && (LAYOUT != 0 || ORIENT != 0)
 #error "probe_small_m: BLK2D is layout 0, wB"
@@ -179,7 +179,7 @@ inline int pair_bf16(uint word, uint p) {
 
 #if !V2
 // ---------------------------------------------------------------------------------------
-// The activation quantiser for TYPE 2 (pw4a8_quant's rule, tools/probe/probe_w4a8.cl): one
+// The activation quantiser for TYPE 2: one
 // work-group per row, scale = max|x| / 127, q = RNE(x / scale) saturated. In every binary
 // so a TYPE 2 arm times quantiser + GEMM from one module.
 #define QWG 256
@@ -555,16 +555,16 @@ __kernel void psm(__global const uchar* restrict w,       // int4 words / tiles,
 
 #if V2
 // ---------------------------------------------------------------------------------------
-// gemm_sm_wide's stand-ins for 17..64 rows. gemm_sm's per-row arithmetic unchanged
-// (src/kernels/gemm_sm.cl: bf16 DPAS, weights on B, int4 layout 0 / 1, the group's four k16 DPAS from a zero
+// linear_rows_wide's stand-ins for 17..64 rows. linear_rows's per-row arithmetic unchanged
+// (src/kernels/linear/rows.cl: bf16 DPAS, weights on B, int4 layout 0 / 1, the group's four k16 DPAS from a zero
 // accumulator in k order, acc += group x scale in fp32, the shape's grid S or the 2 x 8 in-work-group split-K reduced
 // through SLM in slice order) under another thread shape:
 //   V2 1 (rc)    the work-group gains a row-chunk dimension: sub-group (column c, K-slice ks, chunk rc) runs rows
-//                RC rc .. RC rc + RC - 1 against the same 16 columns as its siblings - each chunk is gemm_sm at RC
+//                RC rc .. RC rc + RC - 1 against the same 16 columns as its siblings - each chunk is linear_rows at RC
 //                rows; the siblings' weight reads hit the same lines
 //   V2 2 (swap)  one sub-group for all M rows: the group's four B operands dequantised first and kept, then row
 //                block by row block - its A operand, four DPAS into ONE group accumulator, the scale step (no xa)
-// So row m's DPAS chain, scale step, S and reduce order are gemm_sm's at 16 rows (property R across the two).
+// So row m's DPAS chain, scale step, S and reduce order are linear_rows's at 16 rows (property R across the two).
 #if TYPE != 1 || ORIENT != 0 || LAYOUT > 1
 #error "psm_v2: bf16 DPAS, weights on B, int4"
 #endif
@@ -728,7 +728,7 @@ __kernel void psm_v2(__global const uchar* restrict w,       // int4 words / til
   for (int rb = 0; rb < RBC; ++rb)
     for (int r = 0; r < 8; ++r) red[ks][col_sg][r0 + rb * 8 + r][lane] = f8(acc[rb], r);
   barrier(CLK_LOCAL_MEM_FENCE);
-  // gemm_sm's reduce (slice 0 + 1 + ... in order); the KSL x RCN sub-groups of a column share the rows
+  // linear_rows's reduce (slice 0 + 1 + ... in order); the KSL x RCN sub-groups of a column share the rows
   for (uint e = rc * KSL + ks; e < M; e += KSL * RCN) {
     float v = red[0][col_sg][e][lane];
     for (uint j = 1; j < KSL; ++j) v += red[j][col_sg][e][lane];

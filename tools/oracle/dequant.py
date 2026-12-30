@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU decoders for GPTQ int4 and Inkling expert formats.
+"""CPU decoders for GPTQ int4, Inkling's expert formats and Mistral 5's MXFP4 experts and FP8 linears.
 
 dequant_gptq computes w = (q - 8) * scale with the product in fp32 and ONE
 cast to bf16 - the same single-rounding path as common::f32_to_bf16 on the
@@ -67,6 +67,35 @@ def mxfp8_to_f32(values, scales):
     if (scales == 255).any():
         raise ValueError("MXFP8 has an E8M0 NaN scale")
     return torch.ldexp(values.float(), (scales.int() - 127).repeat_interleave(32, dim=-1))
+
+
+E2M1 = (0., .5, 1., 1.5, 2., 3., 4., 6., -0., -.5, -1., -1.5, -2., -3., -4., -6.)
+_E2M1_PAIRS = torch.tensor([[E2M1[b & 15], E2M1[b >> 4]] for b in range(256)])   # a byte's two values
+
+
+def mxfp4_unpack(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """MXFP4: E2M1 codes, two a byte with the even column in the low nibble (bit 3 the sign), and one E8M0 exponent
+    byte e for 32 columns of a row, 2^(e - 127): uint8 [.., K/2] and uint8 [.., K/32] -> fp32 [.., K], exact."""
+    if (scales == 255).any():
+        raise ValueError("MXFP4 has an E8M0 NaN scale")
+    pairs = _E2M1_PAIRS.to(codes.device).index_select(0, codes.reshape(-1).int()).view(*scales.shape, 32)
+    return torch.ldexp(pairs, scales.int()[..., None] - 127).flatten(-2)
+
+
+def fp8_round(weight: torch.Tensor, qscale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """An FP8 linear as it is served, from the bf16 weight [N, K] and the fp32 power-of-two scales [N, K/32] the file
+    holds: weight / scale clamped to +-448 and rounded to E4M3 (nearest, ties to even) -> (E4M3 [N, K], the scales'
+    E8M0 exponent bytes [N, K/32])."""
+    exponent = (qscale.view(torch.int32) >> 23) & 0xFF
+    if not torch.equal(torch.ldexp(torch.ones_like(qscale), exponent - 127), qscale):
+        raise ValueError("an FP8 block scale is no positive power of two")
+    q = weight.float().unflatten(-1, (qscale.shape[-1], -1)) / qscale[..., None]
+    return q.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).flatten(-2), exponent.to(torch.uint8)
+
+
+def fp8_decode(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
+    """fp8_round's pair -> fp32, exact (in bf16 too)."""
+    return mxfp8_to_f32(values, exponents)
 
 
 def dequant_fractional_q4(packed: torch.Tensor, scale: torch.Tensor, offset: torch.Tensor,

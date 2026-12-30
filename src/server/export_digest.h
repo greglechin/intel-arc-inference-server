@@ -8,12 +8,14 @@
 #include <string>
 #include <vector>
 
+#include "mqb/loader/snapshot_layout.h"
 #include "server/sha256.h"
 
 namespace server {
 
-// A hex sha256 over the snapshot's config.json and its weights index (model.safetensors.index.json,
-// else each *.safetensors file's name and size), file names sorted. Empty when there is no config.json.
+// A hex sha256 over the snapshot's config file and its weights index, named by its layout (mqb/loader/snapshot_layout.h:
+// config.json, model.safetensors.index.json), else each *.safetensors file's name and size, file names sorted. Empty
+// when there is no config file.
 inline std::string snapshot_export_digest(const std::string& snapshot) {
   namespace fs = std::filesystem;
   const auto read = [](const fs::path& p) {
@@ -21,10 +23,11 @@ inline std::string snapshot_export_digest(const std::string& snapshot) {
     return std::string(std::istreambuf_iterator<char>(in), {});
   };
   const fs::path dir(snapshot);
-  if (!fs::is_regular_file(dir / "config.json")) return "";
-  std::string bytes = "config.json\n" + read(dir / "config.json");
-  if (fs::is_regular_file(dir / "model.safetensors.index.json")) {
-    bytes += "model.safetensors.index.json\n" + read(dir / "model.safetensors.index.json");
+  const mqb::loader::SnapshotLayout& layout = mqb::loader::layout_of(snapshot);
+  if (!fs::is_regular_file(dir / layout.config)) return "";
+  std::string bytes = std::string(layout.config) + "\n" + read(dir / layout.config);
+  if (fs::is_regular_file(dir / layout.index)) {
+    bytes += std::string(layout.index) + "\n" + read(dir / layout.index);
   } else {
     std::vector<std::string> files;
     for (const auto& e : fs::directory_iterator(dir))

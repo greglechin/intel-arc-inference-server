@@ -1,23 +1,23 @@
 #pragma once
-// CPU reference for src/kernels/moe.cl - the same op chain in the same
+// CPU reference for src/kernels/experts/step.cl - the same op chain in the same
 // order, every line with a twin in the kernel; the two must be edited together.
 //
-//   route()        moe_route: bf16-round the router logits, max (exact), exp, the
+//   route()        experts_step_route: bf16-round the router logits, max (exact), exp, the
 //                  pairwise Σ tree, p = ex / Σ, rank = #{beaters} with ties to the
 //                  lower expert id, the renormalised top-k weights (ascending Σ of the
 //                  top-k p) rounded to bf16, the shared gate's sigmoid rounded to bf16.
-//   split_dot()    the int4 layout-1 GEMV of one column as moe_gate_up / moe_down run
-//                  it: gemv.cl's per-group order (8 dot8 into a group sum, times the
+//   split_dot()    the int4 layout-1 GEMV of one column as experts_step_gate_up / experts_step_down run
+//                  it: linear/step_int4.cl's per-group order (8 dot8 into a group sum, times the
 //                  f16 scale) over `ks` K slices, merged by the fixed pairwise tree.
-//   silu_up()      moe_gate_up's epilogue: rne(f32(rne(silu(f32(g_b)))) x f32(u_b)).
-//   combine()      moe_down's epilogue: the top-k terms rne(f32(d_b) x w_k) summed in
+//   silu_up()      experts_step_gate_up's epilogue: rne(f32(rne(silu(f32(g_b)))) x f32(u_b)).
+//   combine()      experts_step_down's epilogue: the top-k terms rne(f32(d_b) x w_k) summed in
 //                  fp32 in ASCENDING SLOT ORDER, rounded once; the shared expert's term
 //                  by its gate; their bf16 sum; the residual add.
 //   block()        the whole block for one token, through the functions above.
 //
 // What is NOT bit-exact between this and the device: `exp` (3 ulp in OpenCL; the
 // softmax, SiLU and sigmoid) and the GEMV's multiply-adds (OpenCL may contract them
-// to fma). So tests/kernels/moe_test.cc holds the GEMV-fed values to a tolerance and
+// to fma). So a kernel test holds the GEMV-fed values to a tolerance and
 // the route's ids exactly (inputs chosen with clear gaps, or exact ties); the ordering
 // and rounding chain itself is exact here and is what tests/kernels/moe_ref_test.cc
 // checks on the host against an independent double-precision MoE.
@@ -36,7 +36,7 @@ inline float rf(float f) { return f32(rne(f)); }   // a value rounded to bf16, a
 inline float silu_f32(float x) { return x / (1.0f + std::exp(-x)); }
 inline float sigmoid_f32(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
-// The route row (moe.cl R_*, kernels::moe_route).
+// The route row (experts/step.cl R_*, kernels::moe_route).
 constexpr uint32_t kWords = 32, kIds = 0, kWeights = 8, kSharedGate = 16, kProbs = 17, kProb9 = 25;
 
 struct Shape {
@@ -57,7 +57,7 @@ struct Route {
   float sg = 0;      // the shared gate, a bf16 value
 };
 
-// moe_route for one token's logits row [router_n] (fp32, the GEMV's unrounded output).
+// experts_step_route for one token's logits row [router_n] (fp32, the GEMV's unrounded output).
 inline Route route(const float* logits, const Shape& s) {
   const uint32_t E = s.experts;
   std::vector<float> l(E), ex(E), red(E), p(E);
@@ -92,7 +92,7 @@ inline Route route(const float* logits, const Shape& s) {
   return r;
 }
 
-// One layout-1 block's column n over k-groups [g0, g1): moe.cl's tile_dot.
+// One layout-1 block's column n over k-groups [g0, g1): experts/step.cl's tile_dot.
 inline float tile_dot(const uint32_t* blk, uint32_t K, uint32_t n, const uint16_t* x, uint32_t g0,
                       uint32_t g1) {
   const uint32_t G = K / 64;
@@ -133,7 +133,7 @@ inline uint16_t silu_up(float gate_sum, float up_sum) {
 inline uint32_t gate_col(uint32_t i) { return (i / 16) * 32 + i % 16; }
 inline uint32_t up_col(uint32_t i) { return gate_col(i) + 16; }
 
-// moe_down's epilogue for one hidden column: `down` the SLOTS fp32 down sums in slot
+// experts_step_down's epilogue for one hidden column: `down` the SLOTS fp32 down sums in slot
 // order (the shared expert last), the route's weights and gate, the residual in.
 inline uint16_t combine(const float* down, const Route& r, const Shape& s, uint16_t resid) {
   float sum = 0.0f;
@@ -144,7 +144,7 @@ inline uint16_t combine(const float* down, const Route& r, const Shape& s, uint1
   return rne(f32(resid) + f32(o_b));
 }
 
-// h for every slot of one token: [slots][inter] bf16 (moe_gate_up).
+// h for every slot of one token: [slots][inter] bf16 (experts_step_gate_up).
 inline std::vector<uint16_t> gate_up(const Route& r, const uint16_t* x, const uint32_t* gu,
                                      const Shape& s, uint32_t up_ks) {
   std::vector<uint16_t> h(size_t(s.slots()) * s.inter);
@@ -158,7 +158,7 @@ inline std::vector<uint16_t> gate_up(const Route& r, const uint16_t* x, const ui
   return h;
 }
 
-// The residual row after moe_down (resid in, [hidden] bf16).
+// The residual row after experts_step_down (resid in, [hidden] bf16).
 inline std::vector<uint16_t> down(const Route& r, const std::vector<uint16_t>& h, const uint32_t* dn,
                                   const Shape& s, const uint16_t* resid, uint32_t dn_ks) {
   std::vector<uint16_t> out(s.hidden);

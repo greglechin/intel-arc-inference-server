@@ -1,8 +1,8 @@
 // probe_tp.cl - PROBE kernels for the TP all-reduce (fold-then-send). No runtime
 // path binds them. The protocol is tools/probe/tp_protocol.h's, line for line (a change to one side is a change to
-// both); tests/runtime/tp_crossing_protocol_test.cc runs that host mirror on threads.
+// both); tests/mqb/fiber/tp_crossing_protocol_test.cc runs that host mirror on threads.
 //
-//   tp_send   one work-group a chunk of the message (M x hidden fp32 words): folds the card's S split-K slices in
+//   cards_step_send   one work-group a chunk of the message (M x hidden fp32 words): folds the card's S split-K slices in
 //             slice order, adds the call's term tp_gen(n, rank, e) (so every call's row differs and the host can
 //             recompute it), keeps the folded row in `own` and - unless this is the control list (cross == 0) -
 //             writes it, the trailer stamp, a system-scope release fence and the flag into `dst`: the PEER's landing
@@ -95,7 +95,7 @@ inline void tp_record(__global uint* state, uint status, uint got, uint stamp, u
 }
 
 __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
-void tp_send(__global const float* P, __global float* own, __global uint* dst, __global uint* ctr,
+void cards_step_send(__global const float* P, __global float* own, __global uint* dst, __global uint* ctr,
              uint words, uint chunk, uint S, uint flag_base, uint rank, uint cross,
              uint inject_at, uint inject_kind, uint flag_mode) {
   const uint lid = get_local_id(0);

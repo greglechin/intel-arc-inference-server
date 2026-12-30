@@ -1,21 +1,79 @@
 // cli::auto_prefix_cache (b70-serve --prefix-cache-gb auto): the prefix cache is pinned
-// SYSTEM RAM, sized min(32 GiB, half the RAM, available - 8 GiB), off below 4 GiB.
+// SYSTEM RAM, sized min(32 GiB, half the RAM, available - 8 GiB), off below 4 GiB. And --n-gram-location auto, which
+// leaves it its room (mqb/serve/host_table.h).
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <unistd.h>
 #include "check.h"
 #include "cli/prefix_cache_size.h"
+#include "mqb/serve/host_table.h"
 
 namespace {
 cli::HostMemory gib(uint64_t total, uint64_t available) {
   return {total * cli::kGiB, available * cli::kGiB, true};
 }
+
+// --n-gram-location auto: with more than one card the table goes into host memory where it leaves the experts there, the margin and the prefix cache
+// their room.
+void table_places() {
+  using mqb::serve::PrefixAsk;
+  constexpr size_t kMargin = size_t(16) << 30;
+  // the tables of Qwen4-35B-A3B and Qwen3.8-Flash-Next, and what lies beside each on two cards
+  const model::HostTable qwen4{.bytes = 20'800'000'000, .on_drive = 700'000'000}, next{.bytes = 51'800'000'000, .on_drive = 1'200'000'000};
+  constexpr size_t kEmbedding = 1'000'000'000, kExperts = 38'800'000'000;   // Flash-Next's: a start of 16 requests
+  const PrefixAsk own{.on = true}, none{};
+  const auto place = [&](const model::HostTable& t, size_t beside, const cli::HostMemory& m, const PrefixAsk& p, uint32_t cards = 2) {
+    return mqb::serve::table_place(t, cards, beside, m, kMargin, p);
+  };
+  const auto meminfo = [](uint64_t total, uint64_t available) {
+    return cli::parse_meminfo(std::format("MemTotal: {} kB\nMemAvailable: {} kB\n", total << 20, available << 20));
+  };
+  for (const auto& [total, available] : {std::pair{64u, 60u}, {128u, 120u}}) {
+    const mqb::serve::TablePlace p = place(qwen4, kEmbedding, meminfo(total, available), own);
+    CHECK(p.in_memory);
+    CHECK_EQ(p.line, std::string("n-gram table: in host memory, 20.8 GB (auto)"));
+  }
+  const mqb::serve::TablePlace one = place(qwen4, kEmbedding, meminfo(128, 120), own, 1);
+  CHECK(!one.in_memory);
+  CHECK_EQ(one.line, std::string("n-gram table: on the drive (auto: one card reads as fast from it)"));
+  CHECK(!place(qwen4, kEmbedding, meminfo(32, 28), own).in_memory);
+  CHECK(place(qwen4, kEmbedding, meminfo(32, 28), own).line.contains("of 28 GiB available"));
+  // Flash-Next on 128 GB: the more requests, the more experts wait in host memory. A start of 1 request and one of 8 have
+  // room for the table, one of 16 has not; on 256 GB it has
+  CHECK(place(next, 6'800'000'000, meminfo(128, 114), own).in_memory);
+  CHECK(place(next, 22'700'000'000, meminfo(128, 114), own).in_memory);
+  const mqb::serve::TablePlace p = place(next, kExperts, meminfo(128, 114), own);
+  CHECK(!p.in_memory);
+  CHECK_EQ(p.line, std::string("n-gram table: on the drive (auto: in host memory it would leave the prefix cache 21 of 32 GiB)"));
+  CHECK(place(next, kExperts, meminfo(128, 114), none).in_memory);   // b70-decode has no prefix cache
+  CHECK(place(next, kExperts, meminfo(256, 240), own).in_memory);
+  // three quarters of its size are enough, less is not
+  CHECK(place(next, kExperts, meminfo(128, 117), own).in_memory);
+  CHECK(!place(next, kExperts, meminfo(128, 116), own).in_memory);
+  // two copies whose experts lie in host memory each for themselves, the table once
+  CHECK(place(qwen4, 2 * kEmbedding, meminfo(64, 60), own).in_memory);
+  // a size asked for fits beside the table, or keeps it on the drive
+  CHECK(place(next, kExperts, meminfo(128, 114), {.on = true, .is_auto = false, .gib = 21}).in_memory);
+  CHECK(place(next, kExperts, meminfo(128, 114), {.on = true, .is_auto = false, .gib = 0}).in_memory);
+  const mqb::serve::TablePlace asked = place(next, kExperts, meminfo(128, 114), {.on = true, .is_auto = false, .gib = 22});
+  CHECK(!asked.in_memory && asked.line.contains("no room for the prefix cache of 22 GiB"));
+  // files that cannot be read a row at a time: host memory where the table fits, whatever the prefix cache gets
+  model::HostTable disk = next;
+  disk.from_drive = false;
+  CHECK(place(disk, kExperts, meminfo(128, 116), own).in_memory);
+  CHECK(!place(disk, kExperts, meminfo(64, 60), own).in_memory);
+  CHECK(place(disk, kExperts, meminfo(128, 116), own, 1).in_memory);   // on one card too
+  CHECK(!place(qwen4, kEmbedding, {}, own).in_memory);   // unknown
+}
 }  // namespace
 
 int main() {
+  table_places();
   // /proc/meminfo's own spelling, kB.
   const cli::HostMemory m = cli::parse_meminfo(
       "MemTotal:       131072000 kB\nMemFree:          1000000 kB\n"

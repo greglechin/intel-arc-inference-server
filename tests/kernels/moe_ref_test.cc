@@ -158,7 +158,7 @@ std::vector<uint32_t> tile_down(const moe_ref::Shape& s, const Experts& x) {
   return out;
 }
 
-// The formula (moe.cl's header), double precision between the
+// The formula (experts/step.cl's header), double precision between the
 // bf16 roundings torch makes; experts dequantised from their GPTQ tensors.
 std::vector<uint16_t> naive_block(const moe_ref::Shape& s, const std::vector<float>& logits,
                                   const std::vector<uint16_t>& x, const Experts& ex,

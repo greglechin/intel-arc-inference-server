@@ -1,9 +1,9 @@
-// pf_gemm_bf16. PROBE-ONLY: a bf16 DPAS GEMM on the
+// linear_prompt_bf16_bf16. PROBE-ONLY: a bf16 DPAS GEMM on the
 // Level Zero list. No runtime path binds this kernel.
 //
 // C[M][N] fp32 = A[M][K] bf16 . B[K][N] bf16 (lda = K, ldb = N, ldc = N) --
-// gemm_bf16's exact contract (src/runtime/prefill/gemm.h) and the layout
-// pf_dequant_tile already writes (src/kernels/prefill/dequant.cl, LAYOUT 0 /
+// gemm_bf16's exact contract (src/mqb/prefill/gemm.h) and the layout
+// linear_unpack_int4_tile already writes (src/kernels/linear/unpack_int4_tile.cl, LAYOUT 0 /
 // TRANSPOSED 0): no repack, no second copy, no producer changes.
 //
 // Work-group tile 256(m) x 256(n) x 32(k); 32 subgroups in an 8(m) x 4(n)
@@ -27,7 +27,7 @@
 
 __attribute__((reqd_work_group_size(512, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void pf_gemm_bf16(__global const ushort* restrict A,
+__kernel void linear_prompt_bf16_bf16(__global const ushort* restrict A,
                            __global const ushort* restrict B,
                            __global float* restrict C,
                            uint M, uint K, uint N) {
@@ -134,7 +134,7 @@ __kernel void pf_gemm_bf16(__global const ushort* restrict A,
           (__private uint*)&acc[a][b]);
 }
 
-// pf_gemm_bf16_slab. pf_gemm_bf16 above with ONE
+// pf_gemm_bf16_slab. linear_prompt_bf16_bf16 above with ONE
 // difference: `ldc` is a separate runtime argument from `N`, so a compact
 // `[K][Ns]` slab (B's own pitch, ldb = N = Ns) can be multiplied and its
 // result written into the correct N-column-block of a full-width `[M][kN]`

@@ -46,7 +46,7 @@
 // Options: --dev 0|1|both (0), --pairs 1,2,7,26, --reps 5, --n 10000, --replay-pairs 7, --arena-gb 22, --seconds 20,
 // --max-gb G (pin: a cap below MemAvailable - 16 GiB), --timeout-s 20 (every wait; a hang is a FAIL line).
 // Exit 0 when every arm ran and matched, 1 on a mismatch, a hang or an error, 77 when a precondition is missing.
-// Sizes only from loader/qwen4exp_layout.h and model::qwen4exp().
+// Sizes only from model/qwen4/layout.h and model::qwen4exp().
 #include <level_zero/ze_api.h>
 
 #include <algorithm>
@@ -69,8 +69,8 @@
 #include <thread>
 #include <vector>
 
+#include "kernels/experts/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/qwen4exp_kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/error.h"
@@ -81,13 +81,12 @@
 #include "l0/module.h"
 #include "l0/queue.h"
 #include "l0/sync_event.h"
-#include "loader/qwen4exp_layout.h"
-#include "loader/qwen4exp_ple_hash.h"
-#include "model/qwen4exp.h"
+#include "model/qwen4/layout.h"
+#include "model/flash_next/ngram/hash.h"
+#include "model/qwen4/qwen4exp.h"
 
 namespace {
 
-namespace qk = kernels::qwen4exp;
 
 constexpr size_t kPage = size_t(2) << 20;   // the alias check's page (xe mapped two 2 MiB pages)
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
@@ -114,7 +113,7 @@ struct Opts {
 Opts g_opt;
 int g_fail = 0;
 
-// --- sizes (loader/qwen4exp_layout.h) ------------------------------------------------------------------------------
+// --- sizes (model/qwen4/layout.h) ------------------------------------------------------------------------------
 struct Sizes {
   size_t gu = 0, dn = 0, expert = 0, layer_gu = 0, layer = 0, sh_gu = 0, sh_dn = 0;
   uint32_t E = 0, K = 0, hidden = 0, inter = 0;
@@ -122,15 +121,15 @@ struct Sizes {
 Sizes sizes() {
   const model::Qwen4ExpDesc& d = model::qwen4exp();
   Sizes s;
-  s.gu = loader::q4_gate_up_block_bytes(d);   // 1,740,800
-  s.dn = loader::q4_down_block_bytes(d);      // 870,400
+  s.gu = model::qwen4::q4_gate_up_block_bytes(d, 0);   // 1,740,800
+  s.dn = model::qwen4::q4_down_block_bytes(d, 0);      // 870,400
   s.expert = s.gu + s.dn;
   s.E = d.experts;
   s.K = d.top_k;
   s.layer_gu = size_t(s.E) * s.gu;
-  s.layer = loader::q4_layer_bytes(d, 0).experts();   // 1,336,934,400
-  s.sh_gu = loader::q4_shared_gate_up_bytes(d);       // ours: int4 layout-1 (the _SH4 binary)
-  s.sh_dn = loader::q4_shared_down_bytes(d);
+  s.layer = model::qwen4::q4_layer_bytes(d, 0).experts();   // 1,336,934,400
+  s.sh_gu = model::qwen4::q4_shared_gate_up_bytes(d);       // ours: int4 layout-1 (the _SH4 binary)
+  s.sh_dn = model::qwen4::q4_shared_down_bytes(d);
   s.hidden = d.hidden;
   s.inter = d.moe_inter;
   if (s.layer != s.layer_gu + size_t(s.E) * s.dn) throw std::logic_error("probe_offload: the layer image is not 512 x (gu + dn)");
@@ -173,7 +172,7 @@ uint64_t splitmix(uint64_t& x) {
 // int4 layout-1 blocks (TILE_U32 136: 128 words of nibbles, 8 words of f16 scales): random nibbles, finite scales
 // in [2^-8, 2^-7) - the kernels' outputs stay finite, so bitwise comparisons compare numbers.
 void fill_blocks(uint32_t* w, size_t words, uint64_t seed) {
-  constexpr size_t kTile = loader::kQ4TileU32;
+  constexpr size_t kTile = model::qwen4::kQ4TileU32;
   uint64_t x = seed;
   for (size_t i = 0; i < words; ++i) {
     const uint64_t r = splitmix(x);
@@ -378,11 +377,12 @@ struct Rig {   // one card's buffers for up to P pairs
   std::vector<std::unique_ptr<l0::Kernel>> ks;     // every launch's own kernel object (its arguments)
   Rig(Card& c, const Sizes& sz, const HostImage& hi, uint32_t pairs)
       : card(c), s(sz), host(hi), P(pairs), perm(expert_perm(sz.E)),
-        direct(c.ctx, kernels::path(qk::moe_variant(1, false))), table(c.ctx, kernels::path(kTableVariant)),
+        direct(c.ctx, kernels::path(kernels::experts::moe_table_variant(1, false))), table(c.ctx,
+            kernels::path(kTableVariant)),
         helper(c.ctx, kernels::path(kHelperVariant)), vram(c.ctx, l0::MemKind::Device, sz.layer, kPage),
         sh_gu(c.ctx, l0::MemKind::Device, sz.sh_gu), sh_dn(c.ctx, l0::MemKind::Device, sz.sh_dn),
-        x(c.ctx, l0::MemKind::Device, size_t(sz.hidden) * 2), routes(c.ctx, l0::MemKind::Device, size_t(pairs) * qk::route::kWords * 4),
-        h(c.ctx, l0::MemKind::Device, size_t(pairs) * qk::kSlots * sz.inter * 2),
+        x(c.ctx, l0::MemKind::Device, size_t(sz.hidden) * 2), routes(c.ctx, l0::MemKind::Device, size_t(pairs) * kernels::experts::route::kWords * 4),
+        h(c.ctx, l0::MemKind::Device, size_t(pairs) * kernels::experts::kSlots * sz.inter * 2),
         y(c.ctx, l0::MemKind::Device, size_t(pairs) * sz.hidden * 2),
         bounce(c.ctx, l0::MemKind::Device, size_t(pairs) * sz.K * sz.expert, 4096),
         ltable(c.ctx, l0::MemKind::Device, size_t(2) * sz.E * 8), out(c.ctx, l0::MemKind::Device, 1 << 20),
@@ -398,11 +398,11 @@ struct Rig {   // one card's buffers for up to P pairs
     uint64_t sx = 0x22A0004;
     for (auto& v : xv) v = uint16_t(0x3E00u | (splitmix(sx) & 0x7Fu) | ((splitmix(sx) & 1u) << 15));   // +-[0.125, 0.25)
     c.copy(x.ptr(), xv.data(), xv.size() * 2, "x");
-    std::vector<uint32_t> rr(size_t(pairs) * qk::route::kWords, 0u);
+    std::vector<uint32_t> rr(size_t(pairs) * kernels::experts::route::kWords, 0u);
     for (uint32_t j = 0; j < pairs; ++j)
       for (uint32_t k = 0; k < sz.K; ++k) {
-        rr[size_t(j) * qk::route::kWords + qk::route::kIds + k] = perm[j * sz.K + k];
-        rr[size_t(j) * qk::route::kWords + qk::route::kWeights + k] = kBf16Tenth;
+        rr[size_t(j) * kernels::experts::route::kWords + kernels::experts::route::kIds + k] = perm[j * sz.K + k];
+        rr[size_t(j) * kernels::experts::route::kWords + kernels::experts::route::kWeights + k] = kBf16Tenth;
       }
     // the shared gate 0 (route::kSharedGate already zero): the shared slot is computed and weighted out
     c.copy(routes.ptr(), rr.data(), rr.size() * 4, "the route rows");
@@ -458,8 +458,8 @@ struct Rig {   // one card's buffers for up to P pairs
     uint64_t* t = ts.as<uint64_t>() + 2 * ts_slot;
     append_ts(l, t);
     for (uint32_t j = 0; j < P; ++j) {
-      const uint32_t* route = routes.as<uint32_t>() + size_t(j) * qk::route::kWords;
-      uint8_t* hj = h.as<uint8_t>() + size_t(j) * qk::kSlots * s.inter * 2;
+      const uint32_t* route = routes.as<uint32_t>() + size_t(j) * kernels::experts::route::kWords;
+      uint8_t* hj = h.as<uint8_t>() + size_t(j) * kernels::experts::kSlots * s.inter * 2;
       uint8_t* yj = y.as<uint8_t>() + size_t(j) * s.hidden * 2;
       const void* w_gu = vram.ptr();
       const void* w_dn = vram.as<uint8_t>() + s.layer_gu;
@@ -480,14 +480,14 @@ struct Rig {   // one card's buffers for up to P pairs
         w_dn = ltable.as<uint64_t>() + s.E;
       }
       l0::Module& mod = a == Arm::A ? direct : table;
-      l0::Kernel& gu = kernel(mod, "q4_moe_gate_up", qk::moe_gate_up_wg());
+      l0::Kernel& gu = kernel(mod, "experts_step_table_gate_up", kernels::experts::moe_table_gate_up_wg());
       gu.arg_ptr(0, route);
       gu.arg_ptr(1, x.ptr());
       gu.arg_ptr(2, w_gu);
       gu.arg_ptr(3, sh_gu.ptr());
       gu.arg_ptr(4, hj);
-      l.launch(gu, qk::moe_gate_up_groups(), 1);
-      l0::Kernel& dn = kernel(mod, "q4_moe_down", qk::moe_down_wg());
+      l.launch(gu, kernels::experts::moe_table_gate_up_groups(), 1);
+      l0::Kernel& dn = kernel(mod, "experts_step_table_down", kernels::experts::moe_table_down_wg());
       dn.arg_ptr(0, route);
       dn.arg_ptr(1, hj);
       dn.arg_ptr(2, w_dn);
@@ -1291,7 +1291,7 @@ int pin_mode() {
       for (size_t off = 0, i = 0; off < b; off += piece, ++i)
         want.push_back({b > piece ? name + "." + std::to_string(i) : name, std::min(piece, b - off)});
     };
-    const std::vector<uint64_t> primes = loader::q4_ple_primes(md.ple_base, md.ple_heads, 0);
+    const std::vector<uint64_t> primes = model::qwen4::q4_ple_primes(md.ple_base, md.ple_heads, 0);
     for (uint32_t h = 0; h < md.ple_heads; ++h) add("ple_q" + std::to_string(h), size_t(primes[h]) * md.ple_dim);
     for (uint32_t h = 0; h < md.ple_heads; ++h) add("ple_s" + std::to_string(h), size_t(primes[h]) * 2);
     const uint32_t misses = s.E - uint32_t(std::lround(g_opt.resident_f * s.E));
@@ -1345,7 +1345,7 @@ int alias_mode() {
       std::vector<std::unique_ptr<l0::Mem>> hist;
       size_t total = 0;
       for (uint32_t l = 0; l < 18; ++l) {
-        const loader::Q4LayerBytes b = loader::q4_layer_bytes(md, l);
+        const model::qwen4::Q4LayerBytes b = model::qwen4::q4_layer_bytes(md, l);
         for (size_t sz : {b.hc_attn, b.hc_mlp, b.gdn_qkvz, b.gdn_ab, b.gdn_out, b.gdn_small, b.qsa_qkvg, b.qsa_idx, b.qsa_o,
                           b.qsa_small, b.router, b.gate_up, b.down, b.shared_gate_up, b.shared_down, b.ple})
           if (sz) {
@@ -1353,9 +1353,9 @@ int alias_mode() {
             total += sz;
           }
       }
-      hist.push_back(std::make_unique<l0::Mem>(c->ctx, l0::MemKind::Device, loader::q4_lm_head_bytes(md, true), kPage));
+      hist.push_back(std::make_unique<l0::Mem>(c->ctx, l0::MemKind::Device, model::qwen4::q4_lm_head_bytes(md, true), kPage));
       hist.push_back(std::make_unique<l0::Mem>(c->ctx, l0::MemKind::Device, 32 * 8));
-      total += loader::q4_lm_head_bytes(md, true) + 32 * 8;
+      total += model::qwen4::q4_lm_head_bytes(md, true) + 32 * 8;
       std::printf("po alias dev=%s card=%u history allocations=%zu bytes=%zu (freed before the arena)\n", dv.label.c_str(),
                   c->index, hist.size(), total);
     }

@@ -7,6 +7,9 @@ use std::sync::OnceLock;
 
 use tokenizers::Tokenizer;
 
+mod tekken;
+use tekken::Tekken;
+
 thread_local! {
     static LAST: RefCell<CString> = RefCell::new(CString::default());
 }
@@ -20,8 +23,15 @@ fn set_err(e: impl std::fmt::Display) -> i32 {
 // any other rule runs: b70_tok_encode_ends), the longest added token's bytes, the same model, normalizer and
 // pre-tokenizer with no added tokens (b70_tok_encode_plain: text that never becomes an added token), built at its
 // first use - only the Qwen4 prompts read it - and whether a long text is encoded in pieces (encode_ids).
+pub struct Json(Tokenizer, HashSet<u32>, u32, OnceLock<Tokenizer>, bool);
+
+// A tokenizer.json, or Mistral's tekken.json (tekken.rs), told apart by the file's name.
 #[allow(non_camel_case_types)]
-pub struct b70_tok(Tokenizer, HashSet<u32>, u32, OnceLock<Tokenizer>, bool);
+pub enum b70_tok {
+    Json(Json),
+    Tekken(Tekken),
+}
+use b70_tok::{Json as J, Tekken as T};
 
 // A long text is encoded in pieces of about PIECE bytes on the pool's threads (tokenizers' encode_batch), cut before
 // an ASCII letter that follows a '\n' that follows a non-space, or before a ' ' between a non-space and an ASCII
@@ -88,9 +98,12 @@ fn pieces_hold(tokenizer: &Tokenizer) -> bool {
     }) {
         return false;
     }
+    probe_holds(|s| tokenizer.encode(s, false).map(|e| e.get_ids().to_vec()).ok())
+}
+
+fn probe_holds(ids: impl Fn(&str) -> Option<Vec<u32>>) -> bool {
     let probe = "Ab, 'cd' don't.\nEf  gh\n\nIj\t\nKl 12345.\n\n Mn\nOp\u{3000}\nQr \u{e9}\nS\u{301}t:\nUv wX. y's Z 9 \
                  a\u{301}b x\u{3000}y fooBar BAZ qux\n\tquux";
-    let ids = |s: &str| tokenizer.encode(s, false).map(|e| e.get_ids().to_vec()).ok();
     (0..probe.len()).filter(|&i| cut_at(probe, i)).all(|i| match (ids(probe), ids(&probe[..i]), ids(&probe[i..])) {
         (Some(w), Some(h), Some(t)) => w == [h, t].concat(),
         _ => false,
@@ -103,6 +116,15 @@ pub extern "C" fn b70_tok_new(path: *const c_char, out: *mut *mut b70_tok) -> i3
         return set_err("null argument");
     }
     let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    if std::path::Path::new(&path).file_name().is_some_and(|name| name.to_string_lossy().ends_with("tekken.json")) {
+        return match Tekken::from_file(&path) {
+            Ok(tokenizer) => {
+                unsafe { *out = Box::into_raw(Box::new(T(tokenizer))) };
+                0
+            }
+            Err(error) => set_err(format!("{path}: {error}")),
+        };
+    }
     match Tokenizer::from_file(&path) {
         Ok(mut tokenizer) => {
             // The engine tokenises whole prompts: a file's `truncation` / `padding` blocks
@@ -137,7 +159,7 @@ pub extern "C" fn b70_tok_new(path: *const c_char, out: *mut *mut b70_tok) -> i3
             let longest = added.values().map(|t| t.content.len() as u32).max().unwrap_or(0);
             let pieces = pieces_hold(&tokenizer);
             unsafe {
-                *out = Box::into_raw(Box::new(b70_tok(tokenizer, splits, longest, OnceLock::new(), pieces)));
+                *out = Box::into_raw(Box::new(J(Json(tokenizer, splits, longest, OnceLock::new(), pieces))));
             }
             0
         }
@@ -156,7 +178,10 @@ pub extern "C" fn b70_tok_free(tokenizer: *mut b70_tok) {
 
 #[no_mangle]
 pub extern "C" fn b70_tok_vocab_size(tokenizer: *const b70_tok) -> u32 {
-    unsafe { &*tokenizer }.0.get_vocab_size(true) as u32
+    match unsafe { &*tokenizer } {
+        J(t) => t.0.get_vocab_size(true) as u32,
+        T(t) => t.vocab_size() as u32,
+    }
 }
 
 #[no_mangle]
@@ -178,11 +203,13 @@ pub extern "C" fn b70_tok_encode(
             Err(error) => return set_err(error),
         }
     };
-    let t = unsafe { &*tokenizer };
-    let encoded = if add_special != 0 {
-        t.0.encode(text.as_ref(), true).map(|e| e.get_ids().to_vec())
-    } else {
-        encode_ids(&t.0, t.4, text.as_ref()).map(|(ids, _)| ids)
+    let encoded = match unsafe { &*tokenizer } {
+        J(t) if add_special != 0 => t.0.encode(text.as_ref(), true).map(|e| e.get_ids().to_vec()),
+        J(t) => encode_ids(&t.0, t.4, text.as_ref()).map(|(ids, _)| ids),
+        T(t) => {
+            let bos = if add_special != 0 { t.id_of("<s>") } else { None };
+            Ok(bos.into_iter().chain(t.encode(text.as_ref(), |_, _| ())).collect())
+        }
     };
     match encoded {
         Ok(mut ids) => {
@@ -211,15 +238,20 @@ pub extern "C" fn b70_tok_encode_plain(
         Ok(text) => text,
         Err(error) => return set_err(error),
     };
-    let t = unsafe { &*tokenizer };
-    let plain = t.3.get_or_init(|| {
-        let mut plain = Tokenizer::new(t.0.get_model().clone());
-        plain.with_normalizer(t.0.get_normalizer().cloned());
-        plain.with_pre_tokenizer(t.0.get_pre_tokenizer().cloned());
-        plain
-    });
-    match encode_ids(plain, t.4, text) {
-        Ok((mut ids, _)) => {
+    let encoded = match unsafe { &*tokenizer } {
+        J(t) => {
+            let plain = t.3.get_or_init(|| {
+                let mut plain = Tokenizer::new(t.0.get_model().clone());
+                plain.with_normalizer(t.0.get_normalizer().cloned());
+                plain.with_pre_tokenizer(t.0.get_pre_tokenizer().cloned());
+                plain
+            });
+            encode_ids(plain, t.4, text).map(|(ids, _)| ids)
+        }
+        T(t) => Ok(t.encode_plain(text)),
+    };
+    match encoded {
+        Ok(mut ids) => {
             ids.shrink_to_fit();
             unsafe {
                 *out_n = ids.len();
@@ -249,14 +281,22 @@ pub extern "C" fn b70_tok_encode_ends(
     if len > u32::MAX as usize {
         return set_err("text over 4 GiB");
     }
-    let t = unsafe { &*tokenizer };
-    match encode_ids(&t.0, t.4, text) {
-        Ok((mut ids, offsets)) => {
-            let mut ends: Vec<u32> = ids
-                .iter()
-                .zip(&offsets)
-                .map(|(id, &(_, end))| if t.1.contains(id) { end as u32 } else { 0 })
-                .collect();
+    let encoded = match unsafe { &*tokenizer } {
+        J(t) => encode_ids(&t.0, t.4, text).map(|(ids, offsets)| {
+            let end_of = |(id, &(_, end)): (&u32, &(usize, usize))| if t.1.contains(id) { end as u32 } else { 0 };
+            let ends = ids.iter().zip(&offsets).map(end_of).collect();
+            (ids, ends)
+        }),
+        T(t) => {
+            let mut at = Vec::new();
+            let ids = t.encode(text, |i, end| at.push((i, end as u32)));
+            let mut ends = vec![0; ids.len()];
+            at.into_iter().for_each(|(i, end)| ends[i] = end);
+            Ok((ids, ends))
+        }
+    };
+    match encoded {
+        Ok((mut ids, mut ends)) => {
             ids.shrink_to_fit();
             ends.shrink_to_fit();
             unsafe {
@@ -291,7 +331,23 @@ pub extern "C" fn b70_tok_encode_offsets(
     if len > u32::MAX as usize {
         return set_err("text over 4 GiB");
     }
-    let t = unsafe { &*tokenizer };
+    let t = match unsafe { &*tokenizer } {
+        J(t) => t,
+        T(t) => {
+            let mut ids = t.encode(text, |_, _| ());
+            let mut offsets: Vec<u32> = t.char_offsets(text, &ids).into_iter().flat_map(|(a, b)| [a, b]).collect();
+            ids.shrink_to_fit();
+            offsets.shrink_to_fit();
+            unsafe {
+                *out_n = ids.len();
+                *out_ids = ids.as_mut_ptr();
+                *out_offsets = offsets.as_mut_ptr();
+            }
+            std::mem::forget(ids);
+            std::mem::forget(offsets);
+            return 0;
+        }
+    };
     let cuts = if t.4 { cut_points(text) } else { Vec::new() };
     let starts: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).collect();
     let ends = cuts.iter().copied().chain(std::iter::once(text.len()));
@@ -329,17 +385,34 @@ pub extern "C" fn b70_tok_encode_offsets(
 
 #[no_mangle]
 pub extern "C" fn b70_tok_serial(tokenizer: *mut b70_tok) {
-    unsafe { &mut *tokenizer }.4 = false;
+    match unsafe { &mut *tokenizer } {
+        J(t) => t.4 = false,
+        T(t) => t.serial(),
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn b70_tok_byte_level(tokenizer: *const b70_tok) -> i32 {
-    matches!(unsafe { &*tokenizer }.0.get_decoder(), Some(tokenizers::DecoderWrapper::ByteLevel(_))) as i32
+    match unsafe { &*tokenizer } {
+        J(t) => matches!(t.0.get_decoder(), Some(tokenizers::DecoderWrapper::ByteLevel(_))) as i32,
+        T(_) => 1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn b70_tok_leading_specials(tokenizer: *const b70_tok) -> u32 {
+    match unsafe { &*tokenizer } {
+        J(_) => 0,
+        T(t) => t.n_special() as u32,
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn b70_tok_longest_added(tokenizer: *const b70_tok) -> u32 {
-    unsafe { &*tokenizer }.2
+    match unsafe { &*tokenizer } {
+        J(t) => t.2,
+        T(t) => t.longest_special() as u32,
+    }
 }
 
 #[no_mangle]
@@ -352,7 +425,11 @@ pub extern "C" fn b70_tok_decode(
     out_len: *mut usize,
 ) -> i32 {
     let ids = unsafe { slice::from_raw_parts(ids, n) };
-    match unsafe { &*tokenizer }.0.decode(ids, skip_special != 0) {
+    let decoded = match unsafe { &*tokenizer } {
+        J(t) => t.0.decode(ids, skip_special != 0).map_err(|e| e.to_string()),
+        T(t) => t.decode(ids, skip_special != 0),
+    };
+    match decoded {
         Ok(text) => {
             let mut bytes = text.into_bytes();
             bytes.shrink_to_fit();
@@ -374,9 +451,12 @@ pub extern "C" fn b70_tok_id_to_token(
     out: *mut *mut c_char,
     out_len: *mut usize,
 ) -> i32 {
-    match unsafe { &*tokenizer }.0.id_to_token(id) {
-        Some(token) => {
-            let mut bytes = token.into_bytes();
+    let piece = match unsafe { &*tokenizer } {
+        J(t) => t.0.id_to_token(id).map(String::into_bytes),
+        T(t) => t.piece(id).map(<[u8]>::to_vec),
+    };
+    match piece {
+        Some(mut bytes) => {
             bytes.shrink_to_fit();
             unsafe {
                 *out_len = bytes.len();
@@ -398,7 +478,10 @@ pub extern "C" fn b70_tok_token_to_id(
     let bytes = unsafe { slice::from_raw_parts(token as *const u8, len) };
     match std::str::from_utf8(bytes)
         .ok()
-        .and_then(|token| unsafe { &*tokenizer }.0.token_to_id(token))
+        .and_then(|token| match unsafe { &*tokenizer } {
+            J(t) => t.0.token_to_id(token),
+            T(t) => t.id_of(token),
+        })
     {
         Some(id) => id as i64,
         None => -1,

@@ -1,10 +1,10 @@
-// probe_attn: what does `attn_decode`'s 224 µs/launch buy?
+// probe_attn: what does `attention_step`'s 224 µs/launch buy?
 //
 // It transplants the launch out of the engine and removes ONE term at a time, so that what
 // each term costs is a subtraction between two measurements.
 //
 // **The base variant is the control**: `tools/probe/probe_attn.cl` at every switch default is
-// `attn_decode` line for line; if it does not reproduce the in-situ
+// `attention_step` line for line; if it does not reproduce the in-situ
 // 224.046 µs/launch at depth 4096, no
 // ablation below means anything. The report says which happened.
 //
@@ -17,7 +17,7 @@
 //   * **The L2 is not allowed to stay warm.** One FA layer's live KV at depth
 //     4096 is 16.8 MB against 24 MB of L2, so back-to-back launches over ONE
 //     cache would run out of a cache the engine never has: in situ, ~45 other
-//     kernels read ~1.8 GB between two `attn_decode` launches. `--kvsets N`
+//     kernels read ~1.8 GB between two `attention_step` launches. `--kvsets N`
 //     rotates the launch over N independent KV caches; the default 4 puts
 //     50 MB of other traffic between two launches of the same one. `--kvsets 1`
 //     is kept because the difference between the two IS one of the terms.
@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
   l0::Fence fence(q);
   l0::CmdList imm = l0::CmdList::immediate(ctx);
 
-  // The buffers `attn_decode` binds, at the engine's own sizes.
+  // The buffers `attention_step` binds, at the engine's own sizes.
   const size_t kv_elems = size_t(kMaxLen) * kKvHeads * kHeadDim;
   l0::Mem ctrl(ctx, l0::MemKind::Shared, 128);
   std::memset(ctrl.ptr(), 0, 128);
@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
   events.reserve(reps);
   for (uint32_t i = 0; i < reps; ++i) events.emplace_back(pool, i);
 
-  std::printf("# probe_attn - `attn_decode`, one term removed at a time\n"
+  std::printf("# probe_attn - `attention_step`, one term removed at a time\n"
               "pos %u, %u launches/replay x %u timed replays (%u dropped for the clock ramp),\n"
               "%u KV caches rotated, device %s (%u EUs)\n"
               "Per-launch us are kernelStart->kernelEnd from the same timestamp events\n"

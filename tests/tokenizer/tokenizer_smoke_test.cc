@@ -1,10 +1,11 @@
 #include <cstdio>
 #include <string>
 #include "check.h"
+#include "qwen38_snapshot.h"
 #include "tokenizer/tokenizer.h"
 
 int main() {
-  tok::Tokenizer t(tok::default_tokenizer_json());
+  tok::Tokenizer t(qwen38_tokenizer());
   CHECK_EQ(t.vocab_size(), 248077u);  // 248044 + 33 added
   const std::vector<uint32_t> ids = t.encode("Hello, world!");
   CHECK(!ids.empty());

@@ -2,9 +2,9 @@
 """The int8 KV simulation's fixture: rows of K / V values and what tools/oracle/int8_sim.py's kv8_encode /
 kv8_dequant / kv8_fq make of them, so tests/common/kv8_sim_test.cc can hold the simulation (the f32 judges' --kv8:
 tools/oracle/qwen_forced.py) bit for bit to src/common/kv8.h - which kv8_kernels_test holds bitwise to the writer
-kernel (src/kernels/kv8.cl).
+kernel (src/kernels/attention/cache_int8.cl).
 
-    kv8_sim_fixture.py [--out tests/loader/kv8_sim_fixture.safetensors]
+    kv8_sim_fixture.py [--out tests/common/kv8_sim_fixture.safetensors]
 
 Run in the oracle container (tools/oracle/run_in_container.sh). Deterministic (a seeded torch.Generator).
 

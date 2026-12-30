@@ -1,6 +1,6 @@
 // the server's Inkling 2 Mini chat path over a mock engine (no device, no checkpoint), with the REAL chat template
 // (tests/tokenizer/inkling2's vendored chat_template.jinja, chat::Template - template_inkling2_test holds it equal to
-// transformers'). With Options::chat_format = ChatFormat::for_model_type("inkling2_loop"):
+// transformers'). With Options::chat_format = model::inkling2::chat_format:
 //   - thinking off (chat_template_kwargs.enable_thinking false, or reasoning_effort none / 0, top-level or a kwarg):
 //     the prompt is the template's render at effort none ("Thinking effort level: 0") plus an open text block
 //     <|message_model|><|content_text|> - at effort 0 the model still opens a thinking block itself, and reopens one
@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "model/inkling2/chat.h"
 #include "server/engine_slots.h"
 #include "server/mock.h"
 #include "server/openai.h"
@@ -30,7 +31,7 @@ using ojson = nlohmann::ordered_json;
 
 const std::string kAnswerStart = "<|message_model|><|content_text|>";
 
-struct RealTemplate : server::TemplateIface {
+struct RealTemplate : mqb::chat::TemplateIface {
   explicit RealTemplate(const std::string& dir) : t(dir) {}
   std::string render(const ojson& m, const ojson& tools, bool think) override { return t.render(m, tools, think); }
   std::string render_with_kwargs(const ojson& m, const ojson& tools, bool think, const json& kwargs) override {
@@ -40,15 +41,15 @@ struct RealTemplate : server::TemplateIface {
 };
 
 struct Fixture {
-  explicit Fixture(const std::string& dir) : tmpl(dir), server({tok, tmpl, engine}, options(), &slots) { CHECK(server.start()); }
+  explicit Fixture(const std::string& dir) : tmpl(dir), server({tok, tmpl}, options(), slots) { CHECK(server.start()); }
   ~Fixture() { server.stop(); }
-  static server::Options options() {
-    server::Options o;
+  static ::server::Options options() {
+    ::server::Options o;
     o.host = "127.0.0.1";
     o.port = 0;
     o.served_model = "inkling";
     o.eos_ids = {248046};   // the mock's end id (the model's is 200006, <|content_model_end_sampling|>)
-    o.chat_format = server::ChatFormat::for_model_type("inkling2_loop");
+    o.chat_format = &model::inkling2::chat_format();
     return o;
   }
   httplib::Client client() { return httplib::Client("127.0.0.1", server.bound_port()); }
@@ -62,7 +63,7 @@ struct Fixture {
   RealTemplate tmpl;
   MockEngine engine;
   EngineSlots slots{engine};
-  server::Server server;
+  ::server::Server server;
 };
 
 const json kTools = json::parse(R"([{"type":"function","function":{"name":"grep","parameters":{"type":"object",

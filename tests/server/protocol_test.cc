@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
+#include "mqb/chat/dialects/qwen_xml.h"
 #include "server/engine_slots.h"
 #include "server/server.h"
 #include "server/mock.h"
@@ -23,15 +24,16 @@ using Clock = std::chrono::steady_clock;
 
 struct Fixture {
   explicit Fixture(size_t queue_depth = 4, const std::string& log_dir = "", uint32_t mtp = 0)
-      : options(make_options(queue_depth, log_dir)), server({tok, tmpl, engine.with_mtp(mtp)}, options, &slots) {
+      : slots(engine.with_mtp(mtp)), options(make_options(queue_depth, log_dir)), server({tok, tmpl}, options, slots) {
     CHECK(server.start());
     CHECK(server.bound_port() > 0);
   }
 
   ~Fixture() { server.stop(); }
 
-  static server::Options make_options(size_t queue_depth, const std::string& log_dir = "") {
-    server::Options result;
+  static ::server::Options make_options(size_t queue_depth, const std::string& log_dir = "") {
+    ::server::Options result;
+    result.chat_format = &mqb::chat::qwen_xml();
     result.log_requests_dir = log_dir;
     result.host = "127.0.0.1";
     result.port = 0;
@@ -46,9 +48,9 @@ struct Fixture {
   MockTok tok;
   MockTemplate tmpl;
   MockEngine engine;
-  EngineSlots slots{engine};
-  server::Options options;
-  server::Server server;
+  EngineSlots slots;
+  ::server::Options options;
+  ::server::Server server;
 };
 
 json messages() {
@@ -174,7 +176,7 @@ void case_health_and_version() {
     MockTemplate tmpl;
     MockEngine engine;
     EngineSlots ready_slots(engine);
-    server::Server ready({tok, tmpl, engine}, options, &ready_slots);
+    server::Server ready({tok, tmpl}, options, ready_slots);
     CHECK(ready.start());
     health = client.Get("/health");
     CHECK(health);
@@ -304,7 +306,7 @@ void case_stream_usage() {
 void case_unbuffered_first_frame() {
   Fixture fixture;
   fixture.engine.script = ids(fixture, "one two three four five six");
-  fixture.engine.step_ms = 50;
+  fixture.engine.step_us = 50 * 1000;
   json request = chat_body();
   request["stream"] = true;
   request["max_tokens"] = 6;
@@ -327,58 +329,50 @@ void case_unbuffered_first_frame() {
                                content_arrivals.back() - content_arrivals.front())
                                .count();
   CHECK(first_ms < 120);
-  CHECK(last_gap_ms >= 250);
-  CHECK_EQ(fixture.engine.step_times.size(), 6U);
+  CHECK(last_gap_ms >= 200);
+  // the first id comes from the prompt, each other one from a step: it arrives before the next step has ended
+  CHECK_EQ(fixture.engine.step_times.size(), 5U);
   for (size_t i = 0; i + 1 < content_arrivals.size(); ++i) {
-    CHECK(content_arrivals[i] < fixture.engine.step_times[i + 1]);
+    CHECK(content_arrivals[i] < fixture.engine.step_times[i]);
   }
   std::printf("protocol_test case 5: first_frame_latency_ms=%lld last_frame_gap_ms=%lld\n",
               static_cast<long long>(first_ms), static_cast<long long>(last_gap_ms));
 }
 
-// the first id (the prefill's pending one) streams before the first decode call runs; an engine that cannot
-// say it (peek off) streams it after that call, as before.
+// the first id (the prompt's) streams before the first decode step has run
 void case_first_id_before_step() {
-  for (const bool peek : {true, false}) {
-    Fixture fixture;
-    fixture.engine.peek = peek;
-    fixture.engine.script = ids(fixture, "one two three");
-    fixture.engine.step_ms = 50;
-    json request = chat_body();
-    request["stream"] = true;
-    request["max_tokens"] = 3;
-    auto client = fixture.client();
-    const StreamReply reply = stream(client, "/v1/chat/completions", request);
-    CHECK_EQ(reply.status, 200);
-    CHECK_EQ(streamed_text(sse_frames(reply.body)), std::string("one two three "));
-    Clock::time_point first{};
-    for (size_t i = 0; i < reply.chunks.size(); ++i)
-      if (first == Clock::time_point{} && reply.chunks[i].find("\"content\"") != std::string::npos)
-        first = reply.arrivals[i];
-    CHECK_EQ(fixture.engine.step_times.size(), 3U);
-    CHECK(peek ? first < fixture.engine.step_times[0] : first > fixture.engine.step_times[0]);
-  }
+  Fixture fixture;
+  fixture.engine.script = ids(fixture, "one two three");
+  fixture.engine.step_us = 50 * 1000;
+  json request = chat_body();
+  request["stream"] = true;
+  request["max_tokens"] = 3;
+  auto client = fixture.client();
+  const StreamReply reply = stream(client, "/v1/chat/completions", request);
+  CHECK_EQ(reply.status, 200);
+  CHECK_EQ(streamed_text(sse_frames(reply.body)), std::string("one two three "));
+  Clock::time_point first{};
+  for (size_t i = 0; i < reply.chunks.size(); ++i)
+    if (first == Clock::time_point{} && reply.chunks[i].find("\"content\"") != std::string::npos)
+      first = reply.arrivals[i];
+  CHECK(!fixture.engine.step_times.empty());
+  CHECK(first < fixture.engine.step_times[0]);
 }
 
-// a first id that ends the request (EOS, a stop string, max_tokens 1) ends it as before - the same body, and
-// the engine still runs the one call that consumes it (a plain step; without the peek MTP's burst is cut back to it).
+// a first id that ends the request (EOS, a stop string, max_tokens 1) ends it: the same body with drafts and without
 void case_first_id_ends() {
   struct Case {
     const char* script;
     json stop;
-    uint32_t max_tokens;
-    uint32_t mtp;
+    uint32_t max_tokens, ids;   // ids: an EOS counts among none
   };
-  const Case cases[] = {{"<|im_end|> x", json::array(), 8, 0}, {"STOP alpha", json::array({"STOP"}), 8, 0},
-                        {"one two", json::array(), 1, 0},      {"<|im_end|> x y z", json::array(), 8, 3},
-                        {"STOP alpha beta gamma", json::array({"STOP"}), 8, 3}, {"one two three four five", json::array(), 1, 3}};
+  const Case cases[] = {{"<|im_end|> x y z", json::array(), 8, 0},
+                        {"STOP alpha beta gamma", json::array({"STOP"}), 8, 1},
+                        {"one two three four five", json::array(), 1, 1}};
   for (const Case& c : cases) {
     std::string bodies[2];
-    std::vector<uint32_t> truncations[2];
-    size_t at[2] = {};
-    for (const bool peek : {true, false}) {
-      Fixture fixture(4, "", c.mtp);
-      fixture.engine.peek = peek;
+    for (const bool drafts : {true, false}) {
+      Fixture fixture(4, "", drafts ? 3 : 0);
       fixture.engine.script = ids(fixture, c.script);
       json request = chat_body();
       request["stop"] = c.stop;
@@ -388,40 +382,33 @@ void case_first_id_ends() {
       CHECK(response);
       CHECK_EQ(response->status, 200);
       json body = json::parse(response->body);
+      CHECK_EQ(body.at("usage").at("completion_tokens"), c.ids);
       body.erase("id");
       body.erase("created");
       body.erase("timings");   // wall-clock rates
-      bodies[peek] = body.dump();
-      truncations[peek] = fixture.engine.truncations;
-      at[peek] = fixture.engine.at;
+      bodies[drafts] = body.dump();
+      CHECK(fixture.engine.at <= 1U);
     }
     CHECK_EQ(bodies[1], bodies[0]);
-    CHECK(truncations[1].empty());   // a plain step: nothing to hand back
-    CHECK_EQ(at[1], at[0]);
-    CHECK_EQ(at[1], 1U);
   }
 }
 
-// A sampled request's first id comes from sampling, not the prompt's argmax: the server hands the request's sampling to
-// pending_id, so the streamed first id is the one the first decode call returns (the server throws on a mismatch);
-// a greedy request keeps the argmax. With peek off the first call draws it.
+// A sampled request's first id comes from sampling, not the prompt's argmax; a greedy request keeps the argmax.
 void case_first_id_sampled() {
-  for (const bool peek : {true, false})
-    for (const bool sampled : {false, true}) {
-      Fixture fixture;
-      fixture.engine.peek = peek;
-      fixture.engine.script = ids(fixture, "one two three");
-      fixture.engine.sampled_script = ids(fixture, "four five six");
-      json request = chat_body();
-      request["stream"] = true;
-      request["max_tokens"] = 3;
-      request["temperature"] = sampled ? 1.0 : 0.0;
-      request["seed"] = 7;
-      auto client = fixture.client();
-      const StreamReply reply = stream(client, "/v1/chat/completions", request);
-      CHECK_EQ(reply.status, 200);
-      CHECK_EQ(streamed_text(sse_frames(reply.body)), std::string(sampled ? "four five six " : "one two three "));
-    }
+  for (const bool sampled : {false, true}) {
+    Fixture fixture;
+    fixture.engine.script = ids(fixture, "one two three");
+    fixture.engine.sampled_script = ids(fixture, "four five six");
+    json request = chat_body();
+    request["stream"] = true;
+    request["max_tokens"] = 3;
+    request["temperature"] = sampled ? 1.0 : 0.0;
+    request["seed"] = 7;
+    auto client = fixture.client();
+    const StreamReply reply = stream(client, "/v1/chat/completions", request);
+    CHECK_EQ(reply.status, 200);
+    CHECK_EQ(streamed_text(sse_frames(reply.body)), std::string(sampled ? "four five six " : "one two three "));
+  }
 }
 
 void case_stop_strings() {
@@ -553,12 +540,27 @@ void case_errors() {
       client.Post("/v1/chat/completions", content_array.dump(), "application/json");
   CHECK(content_response);
   CHECK_EQ(content_response->status, 400);
+
+  // a prompt the model does not read: its reason, whether the answer streams or not
+  fixture.slots.copy().refuses = "the prompt ends inside an image or right behind it: end it with text";
+  for (const bool stream : {false, true}) {
+    json body = chat_body();
+    body["stream"] = stream;
+    const auto refused = client.Post("/v1/chat/completions", body.dump(), "application/json");
+    CHECK(refused);
+    if (!stream) CHECK_EQ(refused->status, 400);
+    CHECK(refused->body.find("end it with text") != std::string::npos);
+    CHECK(refused->body.find("invalid_request_error") != std::string::npos);
+  }
+  fixture.slots.copy().refuses.clear();
+  const auto well = client.Post("/v1/chat/completions", chat_body().dump(), "application/json");
+  CHECK(well && well->status == 200);
 }
 
 void case_fifo_and_overload() {
   Fixture fixture(2);
   fixture.engine.script = ids(fixture, "a b c d e f g h i j k l m n o p q r s t");
-  fixture.engine.step_ms = 30;
+  fixture.engine.step_us = 30 * 1000;
   const std::string full_text = fixture.tok.decode(fixture.engine.script);
   json request = chat_body();
   request["max_tokens"] = 20;

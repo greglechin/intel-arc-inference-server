@@ -1,5 +1,5 @@
 #pragma once
-// df_select.cl's murmur3_uniform on the host: a uniform in (0, 1) from a request's key, a salted position and an id.
+// drafter/select.cl's murmur3_uniform on the host: a uniform in (0, 1) from a request's key, a salted position and an id.
 #include <cstdint>
 
 namespace common {

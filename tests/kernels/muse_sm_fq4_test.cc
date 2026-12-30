@@ -1,4 +1,4 @@
-// muse_sm_fq4.cl's muse_sm_fq4 (every linear of Muse Glimmer 1.5's decode step, verify lists and drafter) on the card:
+// linear/rows_int4_offset.cl's linear_rows_int4_offset (every linear of Muse Glimmer 1.5's decode step, verify lists and drafter) on the card:
 // each shape the engines launch, one card's and a card of two's, in the binary they pick for it (the K split of 3 or 4,
 // the form for up to 8 rows and the one for more).
 //
@@ -12,7 +12,7 @@
 //
 // --time: each shape's launch at 16, 24 and 32 rows, where the 32-row binary exists.
 //
-// The weights are a random packed fractional_q4 linear repacked by loader::muse_repack_rows.
+// The weights are a random packed fractional_q4 linear packed by the loader.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -36,8 +36,7 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "loader/muse15_layout.h"
-#include "loader/muse15_repack.h"
+#include "kernels/packed_fq4.h"
 
 namespace {
 
@@ -92,7 +91,7 @@ struct Shape {
 
 int main(int argc, char** argv) {
   const bool timing = argc > 1 && std::strcmp(argv[1], "--time") == 0;
-  // runtime::muse::MuseEngine::gemv's choice: the K split of 3 for q|k|v|g on one card and for down on a card of two
+  // the plug-in's choice: the K split of 3 for q|k|v|g on one card and for down on a card of two
   const Shape shapes[] = {{6656, 8704, true, "q|k|v|g"},       {4096, 6656, false, "o_proj"},
                           {6656, 39936, false, "gate|up"},     {19968, 6656, false, "down"},
                           {6656, 202048, false, "lm_head"},    {6656, 4352, false, "q|k|v|g, 2 cards"},
@@ -108,22 +107,20 @@ int main(int argc, char** argv) {
   for (const Shape& sh : shapes) {
     const Src src = random_src(sh.K, sh.N, sh.K * 7919u + sh.N);
     const std::vector<uint16_t> x = act_rows(sh.K);
-    loader::MuseHostLinear lin;
-    loader::muse_linear_init(sh.K, sh.N, lin);
-    loader::muse_repack_rows(src.view(), sh.N, 0, lin);
+    const PackedFq4 lin = packed_fq4(src.view());
     l0::Mem wb(ctx, l0::MemKind::Device, lin.codes.size() * 4), sb(ctx, l0::MemKind::Device, lin.scale.size() * 2),
         ob(ctx, l0::MemKind::Device, lin.offset.size() * 2), xb(ctx, l0::MemKind::Device, x.size() * 2),
         cb(ctx, l0::MemKind::Device, size_t(kRows) * sh.N * 4);
     imm.copy(wb.ptr(), lin.codes.data(), lin.codes.size() * 4);
     imm.copy(sb.ptr(), lin.scale.data(), lin.scale.size() * 2);
     imm.copy(ob.ptr(), lin.offset.data(), lin.offset.size() * 2);
-    l0::Module mod8(ctx, kernels::path(sh.ks3 ? "muse_sm_fq4_KS3_M8" : "muse_sm_fq4_M8"));
-    l0::Module mod16(ctx, kernels::path(sh.ks3 ? "muse_sm_fq4_KS3_M16" : "muse_sm_fq4"));
+    l0::Module mod8(ctx, kernels::path(sh.ks3 ? "linear_rows_int4_offset_KS3_M8" : "linear_rows_int4_offset_M8"));
+    l0::Module mod16(ctx, kernels::path(sh.ks3 ? "linear_rows_int4_offset_KS3_M16" : "linear_rows_int4_offset"));
     std::optional<l0::Module> mod32;
-    const std::string p32 = kernels::path(sh.ks3 ? "muse_sm_fq4_KS3_M32" : "muse_sm_fq4_KS4_M32");
+    const std::string p32 = kernels::path(sh.ks3 ? "linear_rows_int4_offset_KS3_M32" : "linear_rows_int4_offset_KS4_M32");
     if (std::filesystem::exists(p32)) mod32.emplace(ctx, p32);
     // one card's shapes, o_proj's and down's halves: the form of two column tiles a sub-group, grid N / 32
-    const std::string pairs = kernels::path("muse_sm_fq4_KS4_M32_C2");
+    const std::string pairs = kernels::path("linear_rows_int4_offset_KS4_M32_C2");
     const bool paired = !sh.ks3 && sh.N != 4352 && sh.N != 19968 && sh.N != 101024 && std::filesystem::exists(pairs);
     if (paired) mod32.emplace(ctx, pairs);
     double us = 0;   // the last launch
@@ -131,7 +128,7 @@ int main(int argc, char** argv) {
     auto run = [&](uint32_t r0, uint32_t M) {
       imm.copy(xb.ptr(), x.data() + size_t(r0) * sh.K, size_t(M) * sh.K * 2);
       imm.fill(cb.ptr(), 0u, size_t(kRows) * sh.N * 4);
-      l0::Kernel k = (M <= 8 ? mod8 : M <= 16 ? mod16 : *mod32).kernel("muse_sm_fq4");
+      l0::Kernel k = (M <= 8 ? mod8 : M <= 16 ? mod16 : *mod32).kernel("linear_rows_int4_offset");
       k.group_size(sh.ks3 ? 48u : 64u);
       k.arg_ptr(0, xb.ptr());
       k.arg_ptr(1, wb.ptr());

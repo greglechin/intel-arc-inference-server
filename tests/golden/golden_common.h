@@ -1,19 +1,5 @@
 #pragma once
-// The golden gate's reusable half, extracted VERBATIM from
-// `tests/golden/golden_gate_test.cc` so that
-// `prefill_gate_test` grades a prefilled engine on exactly the machinery the
-// decode gate is graded on -- the same tie-aware decision rule, the same
-// masking, the same metrics, the same golden-file validation.
-//
-// **This file is a MOVE, not a rewrite.** Every comment came across word for
-// word, and two of them are load-bearing records rather than explanation:
-// `kBar`'s (the 2026-08-25 ruling that put `gdn_state` back to a diagnostic)
-// and `golden_decision`'s (the controller's 2026-08-26 tie-aware gate
-// semantics). Paraphrasing either would delete the ruling. The acceptance for
-// the move is re-running BOTH golden gates and diffing the output against the
-// run recorded before it: a pure move that changes a number is not a pure move.
-//
-// `golden_gate_test.cc` keeps its `kPrompts`, its `Verdict` and its `main`.
+// The golden tests' shared half: the tie-aware decision rule, the masking, the metrics and the checks of a golden file.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -30,9 +16,9 @@
 
 #include "check.h"
 #include "common/bf16.h"
-#include "loader/safetensors.h"
-#include "loader/snapshot.h"
-#include "model/qwen35.h"
+#include "mqb/loader/safetensors.h"
+#include "mqb/loader/snapshot.h"
+#include "model/qwen38/qwen35.h"
 
 namespace golden {
 using model::Qwen35;
@@ -66,13 +52,13 @@ class Golden {
     std::memcpy(&hlen, file_.data(), 8);
     CHECK(hlen <= file_.size() - 8);
     data_start_ = size_t(8 + hlen);
-    for (auto& e : loader::SafetensorsSet::parse_header(file_.data(), file_.size()))
+    for (auto& e : mqb::loader::SafetensorsSet::parse_header(file_.data(), file_.size()))
       tensors_.emplace(e.first, e.second);
   }
   // Whether the dump carries a tensor (an optional one, like a MoE model's
   // router logits, is probed before it is read).
   bool has(const std::string& n) const { return tensors_.count(n) != 0; }
-  const loader::TensorInfo& info(const std::string& n) const {
+  const mqb::loader::TensorInfo& info(const std::string& n) const {
     auto it = tensors_.find(n);
     if (it == tensors_.end()) {
       std::fprintf(stderr, "golden file has no tensor '%s'\n", n.c_str());
@@ -83,7 +69,7 @@ class Golden {
   // shape[i] with the rank checked first: a 1-D tensor indexed at [1] is
   // undefined behaviour, and a golden file is untrusted input like any other.
   uint64_t dim(const std::string& n, size_t rank, size_t i) const {
-    const loader::TensorInfo& t = info(n);
+    const mqb::loader::TensorInfo& t = info(n);
     if (t.shape.size() != rank) {
       std::fprintf(stderr, "golden '%s' is %zu-D, expected %zu-D\n", n.c_str(), t.shape.size(),
                    rank);
@@ -92,11 +78,11 @@ class Golden {
     return t.shape[i];
   }
   // dtype, element count AND byte extent, the last mirroring what
-  // loader/safetensors.cc does for the checkpoint: `data_offsets` is a claim in
+  // mqb/loader/safetensors.cc does for the checkpoint: `data_offsets` is a claim in
   // a header, and a truncated or mislabelled dump must exit(1) with a message
   // rather than SIGBUS somewhere inside a cosine loop minutes later.
   const void* raw(const std::string& n, const char* dtype, size_t want_elems) const {
-    const loader::TensorInfo& t = info(n);
+    const mqb::loader::TensorInfo& t = info(n);
     if (t.dtype != dtype) {
       std::fprintf(stderr, "golden '%s' is %s, expected %s\n", n.c_str(), t.dtype.c_str(), dtype);
       std::exit(1);
@@ -140,9 +126,9 @@ class Golden {
   }
 
  private:
-  loader::MappedFile file_;
+  mqb::loader::MappedFile file_;
   size_t data_start_ = 0;
-  std::map<std::string, loader::TensorInfo> tensors_;
+  std::map<std::string, mqb::loader::TensorInfo> tensors_;
 };
 
 // --- metrics, fp64 throughout ---------------------------------------------
@@ -286,7 +272,7 @@ bool exists(const std::string& p) { return std::ifstream(p).good(); }
 // code 3 rows), and the engine took exact arithmetic's token at the rows it "failed". So
 // such a model's token gates JUDGE against the f32 teacher-forced reference - the same weights in
 // float32, every generated step forced to the bf16 golden's token (the model's reference script,
-// e.g. tools/oracle/kolibri_ref.py), so its logits rows
+// under tools/oracle/), so its logits rows
 // are the bf16 golden's contexts row for row - with the tie rule applied to ITS logits, widened
 // by the second ruling of the day to a top-2 gap within one bf16 ulp (judge_row
 // below). The bf16 golden stays a printed diagnostic beside it. Qwen3.8's
@@ -418,13 +404,13 @@ inline std::vector<uint32_t>& end_of_turn_ids() {
 inline void load_end_of_turn(const std::string& snapshot) {
   std::string p = snapshot + "/generation_config.json";   // an unresolvable snapshot: the test skips or fails on it
   try {
-    p = loader::resolve_snapshot(snapshot) + "generation_config.json";
+    p = mqb::loader::resolve_snapshot(snapshot) + "generation_config.json";
   } catch (const std::exception&) {
   }
   std::vector<uint32_t>& ids = end_of_turn_ids();
   ids.clear();
   if (exists(p)) {
-    const common::json::Value g = loader::read_json(p);
+    const common::json::Value g = mqb::loader::read_json(p);
     if (const common::json::Value* e = g.find("eos_token_id")) {
       if (e->is_array())
         for (const common::json::Value& v : e->arr()) ids.push_back(uint32_t(v.num()));

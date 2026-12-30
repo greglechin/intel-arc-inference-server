@@ -3,12 +3,11 @@
 // 1024-block Hadamard rotation: the GEMM's rate and the two costs of the path, the int4 -> int8 slab
 // requant and the rotating activation quantiser.
 //
-// Inputs: a capture file from `probe_w4a8 --capture` (gate||up, K 5120,
-// N 34816) or `--capture-down` (down, K 17408, N 5120): the real layer-63
-// weights and the activations one prefill chunk fed them.
+// Input: a file from tools/probe/mk_capture.py, one prompt chunk's activations and one layer's weights
+// (gate||up: K 5120, N 34816; down: K 17408, N 5120).
 //
 // Arms (L0 kernel timestamps, best of 5 after one discarded warm-up):
-//   control     pf_dequant_slab + pf_gemm_T0 per 1024-column slab, the production pair
+//   control     linear_unpack_int4_1024 + linear_prompt_bf16_T0 per 1024-column slab, the production pair
 //   quant       pw8_quant, per-token int8, no rotation
 //   quant_had   pw8_quant_had, the same after the 1024-block Hadamard
 //   gemm_full   pw8_gemm over all N on weights requantised beforehand (GEMM ceiling)
@@ -40,25 +39,25 @@
 
 #include "common/bf16.h"
 #include "kernels/kernels.h"
-#include "kernels/prefill/pf_kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/event.h"
 #include "l0/kernel.h"
 #include "l0/memory.h"
 #include "l0/module.h"
-#include "runtime/prefill/context.h"
+#include "mqb/prefill/context.h"
 
 namespace {
 
-using runtime::prefill::arg_val;
-using runtime::prefill::PtrArg;
+using mqb::prefill::arg_val;
+using mqb::prefill::PtrArg;
 
 constexpr uint32_t kFileM = 2048;          // rows in a capture file (one prefill chunk)
 uint32_t kM = 2048;                         // rows timed: B70_W8A8_M, a multiple of 256 <= 2048
 constexpr uint32_t kGroup = 64;
-constexpr uint32_t kNs = 1024;              // kernels::kPfSlabWidth
-constexpr uint32_t kTile = 256;             // pf_gemm WG_M / WG_N, pw8_gemm WG_M
+constexpr uint32_t kNs = 1024;              // kernels::linear::kPfSlabWidth
+constexpr uint32_t kTile = 256;             // linear_prompt_bf16 WG_M / WG_N, pw8_gemm WG_M
 constexpr uint32_t kW8Tile = 128;           // pw8_gemm WG_N
 constexpr int kReplays = 5;
 constexpr double kStudyMult = 1.53;         // probe_w4a8's bar
@@ -201,7 +200,7 @@ int main(int argc, char** argv) {
       for (float& v : sgn) v = (rng() & 1u) ? 1.0f : -1.0f;
     }
 
-    runtime::prefill::Context cx(ctx);
+    mqb::prefill::Context cx(ctx);
     const size_t c_bytes = size_t(kM) * N * 4;
     const size_t w8_bytes = size_t(K / 4) * N * 4;
     l0::Mem da(ctx, l0::MemKind::Device, act_bytes);
@@ -296,10 +295,10 @@ int main(int argc, char** argv) {
     // control's VALUES then mean nothing; its TIME is the production kernel's.
     const unsigned ctl_layout = std::getenv("B70_W8A8_CTL_LAYOUT")
                                     ? unsigned(std::atoi(std::getenv("B70_W8A8_CTL_LAYOUT"))) : 0u;
-    l0::Module m_dq(ctx, kernels::path(kernels::pf_dequant_slab_variant(K, N, ctl_layout)));
-    l0::Kernel k_dq = m_dq.kernel("pf_dequant_slab");
-    l0::Module m_gemm(ctx, kernels::path(kernels::pf_gemm_variant(false)));
-    l0::Kernel k_gemm = m_gemm.kernel("pf_gemm");
+    l0::Module m_dq(ctx, kernels::path(kernels::linear::pf_dequant_slab_variant(K, N, ctl_layout)));
+    l0::Kernel k_dq = m_dq.kernel("linear_unpack_int4_1024");
+    l0::Module m_gemm(ctx, kernels::path(kernels::linear::pf_gemm_variant(false)));
+    l0::Kernel k_gemm = m_gemm.kernel("linear_prompt_bf16");
     l0::Module m_w8(ctx, kernels::path("pw8a8"));
     l0::Kernel k_rq = m_w8.kernel("pw8_requant");
     l0::Kernel k_g8 = m_w8.kernel("pw8_gemm");
@@ -738,8 +737,8 @@ int main(int argc, char** argv) {
     std::printf("| arm | ms | TOP/s |\n|---|---:|---:|\n");
     std::printf("| **bf16 control**, %u slabs x 2 launches | **%.3f** | %.1f |\n", kSlabs,
                 t_ctl.sum_ms, gflop / t_ctl.sum_ms);
-    std::printf("| &nbsp;&nbsp;of which pf_dequant_slab | %.3f | |\n", t_ctl.even_ms);
-    std::printf("| &nbsp;&nbsp;of which pf_gemm_T0 | %.3f | |\n", t_ctl.odd_ms);
+    std::printf("| &nbsp;&nbsp;of which linear_unpack_int4_1024 | %.3f | |\n", t_ctl.even_ms);
+    std::printf("| &nbsp;&nbsp;of which linear_prompt_bf16_T0 | %.3f | |\n", t_ctl.odd_ms);
     std::printf("| pw8_quant (no rotation) | %.3f | |\n", t_q.sum_ms);
     std::printf("| pw8_quant_had (1024-block Hadamard) | %.3f | |\n", t_qh.sum_ms);
     std::printf("| pw8_requant, all N in one launch | %.3f | |\n", t_rqf.sum_ms);

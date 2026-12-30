@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""the image preprocessing fixtures for tests/vision/image_test.cc, from transformers 5.26.
+"""the image preprocessing fixtures for tests/mqb/media_tower/image/image_test.cc, from transformers 5.26.
 
-    qwen4_image_fixtures.py <Qwen4 snapshot dir> [tests/vision/fixtures]
+    qwen4_image_fixtures.py <Qwen4 snapshot dir> [tests/mqb/media_tower/image/fixtures]
 
 Run once with a venv that has transformers 5.26.x, torch, torchvision and pillow (the Qwen4 reference venv; the
 b70-oracle image carries 5.24, which has no Qwen4); the output is committed. <snapshot dir> holds the checkpoint's
@@ -65,7 +65,7 @@ warnings.filterwarnings("ignore")
 if len(sys.argv) < 2:
     sys.exit(__doc__)
 SNAPSHOT = sys.argv[1]
-OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(_HERE, "../../tests/vision/fixtures")
+OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(_HERE, "../../tests/mqb/media_tower/image/fixtures")
 os.makedirs(OUT, exist_ok=True)
 for name in os.listdir(OUT):
     os.remove(os.path.join(OUT, name))

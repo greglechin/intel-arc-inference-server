@@ -26,7 +26,7 @@ Per row, over ids < vocab_used only (the engine never looks past it): logits
 cosine, argmax equality (a mismatch is a near-tie when the int8 argmax is in the
 bf16-rounded reference's top-1 set: the golden gate's tie rule), top-20 set
 equality, and KL(p_bf16 || p_int8) after the engine's sample() filter
-(src/cli/serve_adapters.h: top-k by logit, softmax at temperature, top-p cut
+(src/mqb/scheduler/row_sampler.h: top-k by logit, softmax at temperature, top-p cut
 after the first prefix whose mass >= top_p), at generation_config.json's values
 and at temperature 0.6. KL is +inf where p keeps an id q does not ("support
 mismatch"); the unfiltered KL over all vocab_used ids at the same temperature is
@@ -47,7 +47,7 @@ import time  # noqa: E402
 
 import torch  # noqa: E402
 
-VOCAB_USED = 248077          # model::Qwen35::kVocabUsed (src/model/qwen35.h)
+VOCAB_USED = 248077          # model::Qwen35::kVocabUsed (src/model/qwen38/qwen35.h)
 LM_HEAD = "lm_head.weight"
 BOUND = 0.5 + 127 * 2.0 ** -23   # |w - q*s| / s: half a step plus fp32's scale and quotient rounding
 TOPN = 20                    # the checkpoint's sampling top_k: the L1 top-20 set
@@ -95,7 +95,7 @@ def logits_int8(h: torch.Tensor, q: torch.Tensor, s: torch.Tensor, chunk: int = 
 # --- the sampling filter and the metrics ---------------------------------------
 
 def filt(x: torch.Tensor, vocab_used: int, temp: float, top_k: int, top_p: float):
-    """[R, V] -> (ids [R, k], probs [R, k] fp64, 0 past the top-p cut): serve_adapters.h sample()."""
+    """[R, V] -> (ids [R, k], probs [R, k] fp64, 0 past the top-p cut): the engine's sample()."""
     k = min(top_k if top_k > 0 else vocab_used, vocab_used)
     v, i = torch.topk(x[:, :vocab_used].float(), k, dim=-1)       # sorted descending
     p = torch.softmax(v.double() / (temp if temp > 0 else 1.0), -1)
@@ -152,7 +152,7 @@ def row_metrics(ref: torch.Tensor, qnt: torch.Tensor, vocab_used: int, samplings
     r, q = ref[:, :vocab_used], qnt[:, :vocab_used]
     rd, qd = r.double(), q.double()
     cos = (rd * qd).sum(1) / (rd.norm(dim=1) * qd.norm(dim=1))
-    am_r, am_q = r.argmax(1), q.argmax(1)                          # lower index on exact ties, like argmax.cl
+    am_r, am_q = r.argmax(1), q.argmax(1)                          # lower index on exact ties, like head/argmax.cl
     rb = r.to(torch.bfloat16).float()                              # the golden tie rule's bf16 values
     near_tie = rb.gather(1, am_q[:, None])[:, 0] == rb.max(1).values
     gap = r.gather(1, am_r[:, None])[:, 0] - r.gather(1, am_q[:, None])[:, 0]

@@ -26,6 +26,8 @@
 #include "gemm_sm_levers.h"
 #include "gemv_harness.h"
 #include "gemv_ref.h"
+#include "kernels/kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/context.h"
 #include "l0/fence.h"
 #include "l0/queue.h"
@@ -40,7 +42,7 @@ const double kMeasured = 590.0; // GB/s, what probe_bw reads through this launch
 // one moves; `msgs` below is that model's number and is printed beside the
 // measurement so a reader can check the arithmetic against the result.
 //
-// `base` is gemv.cl verbatim (every PGL_* knob at 0) and every other row is
+// `base` is linear/step_int4.cl verbatim (every PGL_* knob at 0) and every other row is
 // held BYTE-IDENTICAL to it: all of these variants keep the accumulation order
 // exactly, so a differing bit is a bug in the variant and not a tolerance
 // question.
@@ -52,7 +54,7 @@ struct LoadVariant {
   const char* what;
 };
 const LoadVariant kVariants[] = {
-    {"base",     1, false, "10",     "gemv.cl verbatim - the control"},
+    {"base",     1, false, "10",     "linear/step_int4.cl verbatim - the control"},
     {"xwide",    1, false, "6",      "activations 8x16 B -> 4x32 B"},
     {"deq",      1, false, "10",     "xor+shift dequant (ALU only)"},
     {"pf1",      1, false, "10+1pf", "prefetch() 1 k-group ahead"},
@@ -77,7 +79,7 @@ struct LoadShape {
   bool blk2d16;
   const char* name;
 };
-// The six shapes the engine binds, at the S it binds them at (model/qwen35.cc),
+// The six shapes the engine binds, at the S it binds them at (model/qwen38/qwen35.cc),
 // and the S layout 0 picks for itself.
 const LoadShape kShapes[] = {
     {6144, 5120, 16, 4, true, "out/o_proj"},   {5120, 14336, 1, 2, true, "q‖k‖v"},
@@ -95,7 +97,7 @@ int run_loads(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   std::puts("Same arithmetic, same bytes, different message counts. `msgs` is the LSC");
   std::puts("messages one subgroup issues per k-group (64 K elements, 544 weight bytes):");
   std::puts("weights + scales + activations. Rows at the PRODUCTION S are held byte-identical");
-  std::puts("to `base` (src/kernels/gemv.cl verbatim); rows at any other S fold a different");
+  std::puts("to `base` (src/kernels/linear/step_int4.cl verbatim); rows at any other S fold a different");
   std::puts("number of fp32 partials and so reorder the sum, and are held to the CPU");
   std::puts("reference's tolerance instead - the `bytes vs base` column says which.");
   std::puts("Timing is the house 8-replay/drop-3");
@@ -205,14 +207,14 @@ int run_loads(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   return all_ok ? 0 : 1;
 }
 // --- k-major tiles ---------------------------------------------------
-// `probe_gemv --tiles`: each layout-1 / head gemv against its GEMV_KMAJOR (and GEMV_AHEAD) builds, A B A B. The
+// `probe_gemv --tiles`: each layout-1 / head linear_step_int4 against its GEMV_KMAJOR (and GEMV_AHEAD) builds, A B A B. The
 // control is the production binary over the [n_tile][k] tiles; each variant reads the same tiles reordered
 // [k][n_tile] (common::tiles_k_major) or, for `_A4`, the n-major order. Every variant must match the control byte for
 // byte (same arithmetic, same order). GB/s counts weight bytes; ~604 is probe_bw's grid-stride read. The int8
-// head's control is the explicit n-major build (production follows loader::kInt8HeadKMajor).
+// head's control is the explicit n-major build (production follows mqb::loader::kInt8HeadKMajor).
 struct TileShape {
   const char* name;
-  char kind;  // '4' int4 layout 1, '8' gemv_i8w, 'b' gemv_bf16
+  char kind;  // '4' int4 layout 1, '8' linear_step_int8, 'b' linear_step_bf16
   uint32_t K, N;
   int launches;
   const char* control;
@@ -221,14 +223,14 @@ struct TileShape {
 
 int run_tiles(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   const TileShape shapes[] = {
-      {"qkv‖z int4", '4', 5120, 16384, 40, "gemv_M1_K5120_N16384_S1_L1",
-       {"gemv_M1_K5120_N16384_S1_L1_KM", "gemv_M1_K5120_N16384_S1_L1_KM_A2"}},
-      {"lm_head int4", '4', 5120, 248320, 10, "gemv_M1_K5120_N248320_S1_L1",
-       {"gemv_M1_K5120_N248320_S1_L1_KM", "gemv_M1_K5120_N248320_S1_L1_KM_A2"}},
+      {"qkv‖z int4", '4', 5120, 16384, 40, "linear_step_int4_M1_K5120_N16384_S1_L1",
+       {"linear_step_int4_M1_K5120_N16384_S1_L1_KM", "linear_step_int4_M1_K5120_N16384_S1_L1_KM_A2"}},
+      {"lm_head int4", '4', 5120, 248320, 10, "linear_step_int4_M1_K5120_N248320_S1_L1",
+       {"linear_step_int4_M1_K5120_N248320_S1_L1_KM", "linear_step_int4_M1_K5120_N248320_S1_L1_KM_A2"}},
       {"lm_head int8", '8', 5120, 248320, 10, "pi8h_gemv_i8w_M1_K5120_N248320_NM",
-       {"gemv_i8w_M1_K5120_N248320_KM", "gemv_i8w_M1_K5120_N248320_KM_A4", "gemv_i8w_M1_K5120_N248320_A4"}},
-      {"lm_head bf16", 'b', 5120, 248320, 10, "gemv_bf16_M1_K5120_N248320",
-       {"gemv_bf16_M1_K5120_N248320_KM", "gemv_bf16_M1_K5120_N248320_KM_A4", "gemv_bf16_M1_K5120_N248320_A4"}},
+       {"linear_step_int8_M1_K5120_N248320_KM", "linear_step_int8_M1_K5120_N248320_KM_A4", "linear_step_int8_M1_K5120_N248320_A4"}},
+      {"lm_head bf16", 'b', 5120, 248320, 10, "linear_step_bf16_M1_K5120_N248320",
+       {"linear_step_bf16_M1_K5120_N248320_KM", "linear_step_bf16_M1_K5120_N248320_KM_A4", "linear_step_bf16_M1_K5120_N248320_A4"}},
   };
   bool all_ok = true;
   std::puts("# probe_gemv --tiles - k-major tiles\n");
@@ -280,7 +282,7 @@ int run_tiles(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
     l0::Mem xbuf(ctx, l0::MemKind::Device, x.size() * 2);
     imm.copy(xbuf.ptr(), x.data(), x.size() * 2);
     l0::Mem obuf(ctx, l0::MemKind::Device, size_t(sh.N) * 4);
-    const char* entry = sh.kind == '4' ? "gemv" : sh.kind == '8' ? "gemv_i8w" : "gemv_bf16";
+    const char* entry = sh.kind == '4' ? "linear_step_int4" : sh.kind == '8' ? "linear_step_int8" : "linear_step_bf16";
 
     // One timed run: the correctness launch over copy 0 (read back), then `launches` launches cycling the copies.
     auto run = [&](const char* name, std::vector<float>& out) {
@@ -342,16 +344,16 @@ int run_tiles(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   return all_ok ? 0 : 1;
 }
 // `probe_gemv --tiles i8head` (also the last part of `--tiles`): every int8 output head at the M its model binds -
-// gemv_i8w at decode and where a verify list binds it, gemm_sm_i8w where kSmallMTuning puts the verify rows - in
+// linear_step_int8 at decode and where a verify list binds it, linear_rows_int8 where kSmallMTuning puts the verify rows - in
 // the n-major order (_NM, the control) and k-major (_KM), both built with the order spelled out
 // (tools/probe/CMakeLists.txt PI8H_CELLS, this table's order). One weight a shape, random int8 and scales, the
 // k-major copy by common::tiles_k_major; M random activation rows. Warm-up, then NM KM NM KM; the KM output must be
 // the NM output byte for byte. The gate: no regression at any M a model's verify binds.
 struct I8HeadCell {
   const char* model;
-  bool gemm;  // gemm_sm_i8w (else gemv_i8w)
+  bool gemm;  // linear_rows_int8 (else linear_step_int8)
   uint32_t K, N, M;
-  bool wg;    // gemm_sm's in-work-group split-K (SPLITK 1)
+  bool wg;    // linear_rows's in-work-group split-K (SPLITK 1)
 };
 const I8HeadCell kI8HeadCells[] = {
     {"Qwen3.8", false, 5120, 248320, 1, false},  {"Qwen3.8", false, 5120, 248320, 4, false},
@@ -366,8 +368,6 @@ const I8HeadCell kI8HeadCells[] = {
     {"Flash-Next tp", false, 2560, 124160, 1, false}, {"Flash-Next tp", false, 2560, 124160, 4, false},
     {"Qwen4-35B-A3B", false, 2048, 248320, 1, false}, {"Qwen4-35B-A3B", true, 2048, 248320, 4, false},
     {"Qwen4-35B-A3B", true, 2048, 248320, 32, true}, {"Qwen4-35B-A3B", true, 2048, 248320, 64, true},
-    {"Kolibri", false, 2560, 128000, 1, false},    {"Kolibri", false, 2560, 128000, 4, false},
-    {"Kolibri", false, 2560, 128000, 8, false},
     {"Inkling", false, 2304, 200064, 1, false},    {"Inkling", true, 2304, 200064, 8, false},
     {"Inkling fold", false, 256, 200064, 1, false},
 };
@@ -375,7 +375,7 @@ const I8HeadCell kI8HeadCells[] = {
 int run_i8head(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   // The orders: n-major (the control), k-major, and the K-blocked k-major, B k16 steps of a tile together (_KB<B>).
   struct Order { const char* tag; int block; };   // block 0: n-major, 1: plain k-major
-  // A trailing A: the same order, gemm_sm with I8_AHEAD 1.
+  // A trailing A: the same order, linear_rows with I8_AHEAD 1.
   const Order orders[] = {{"NM", 0},   {"KM", 1},   {"KB4", 4},   {"KB8", 8},     {"KB16", 16},    {"KB32", 32},
                           {"NMA", 0},  {"KMA", 1},  {"KB8A", 8},  {"KB16A", 16},  {"KB32A", 32}};
   constexpr size_t NO = sizeof(orders) / sizeof(orders[0]);
@@ -433,7 +433,7 @@ int run_i8head(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
     // One timed run of one order: the correctness launch over copy 0 (read back), then `launches` cycling the copies.
     auto run = [&](size_t o, std::vector<float>& out) {
       l0::Module mod(ctx, kernels::path(base + "_" + orders[o].tag));
-      l0::Kernel k = mod.kernel(c.gemm ? "gemm_sm_i8w" : "gemv_i8w");
+      l0::Kernel k = mod.kernel(c.gemm ? "linear_rows_int8" : "linear_step_int8");
       k.group_size(wg);
       auto bind = [&](int i) {
         k.arg_ptr(0, wb[o][i].ptr());
@@ -470,7 +470,7 @@ int run_i8head(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
     all_ok = all_ok && same;
     const double nm = (g[0][0] + g[1][0]) / 2;
     std::printf("| %s | %s | %u | %u×%u | %.0f |", c.model,
-                c.gemm ? (c.wg ? "gemm_sm_i8w wg" : "gemm_sm_i8w") : "gemv_i8w", c.M, K, N, nm);
+                c.gemm ? (c.wg ? "linear_rows_int8 wg" : "linear_rows_int8") : "linear_step_int8", c.M, K, N, nm);
     for (size_t o = 1; o < NO; ++o) {
       if (fits(o)) std::printf(" %+.1f%% |", 100.0 * ((g[0][o] + g[1][o]) / 2 / nm - 1.0));
       else std::printf(" n/a |");
@@ -482,8 +482,8 @@ int run_i8head(l0::Context& ctx, l0::Queue& q, l0::Fence& f) {
   return all_ok ? 0 : 1;
 }
 
-// --sm-arms [model substring]: the DFlash drafters' int4 linears at the block's 8 rows (gemm_sm::drafter_rows). Per
-// shape the plain form (main's binary), every arm (gemm_sm::drafter_arms) and the table's row where it is none of them:
+// --sm-arms [model substring]: the DFlash drafters' int4 linears at the block's 8 rows (linear_rows::drafter_rows). Per
+// shape the plain form (main's binary), every arm (linear_rows::drafter_arms) and the table's row where it is none of them:
 // us a launch (40 launches cycling copies of the weights past the L2; a warm-up pass over every form first, then one
 // timed pass) and the output byte for byte against the plain form's. Then per model its linears a round (each shape x
 // its launches) at the plain form, the table's rows and each shape's fastest identical form.
@@ -501,19 +501,19 @@ int run_sm_arms(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const std::string&
   for (const gemm_sm::DrafterRow& r : gemm_sm::drafter_rows()) {
     ++seed;
     if (!only.empty() && std::string(r.model).find(only) == std::string::npos) continue;
-    const kernels::SmallMTuning* row = kernels::small_m_tuning(r.K, r.N, r.S, 1);
+    const kernels::linear::SmallMTuning* row = kernels::linear::small_m_tuning(r.K, r.N, r.S, 1);
     if (!row) {
       std::printf("| %s | %u x %u, %u | no kSmallMTuning row | | | | | |\n", r.model, r.K, r.N, r.S);
       ok = false;
       continue;
     }
-    std::vector<std::pair<std::string, kernels::SmallMTuning>> forms;
+    std::vector<std::pair<std::string, kernels::linear::SmallMTuning>> forms;
     for (const gemm_sm::DrafterArm& a : gemm_sm::drafter_arms())
-      if (r.N % kernels::gemm_sm_cols(M, gemm_sm::drafter_arm(*row, a)) == 0)
+      if (r.N % kernels::linear::gemm_sm_cols(M, gemm_sm::drafter_arm(*row, a)) == 0)
         forms.emplace_back(a.tag, gemm_sm::drafter_arm(*row, a));
     size_t table = forms.size();
     for (size_t i = 0; i < forms.size(); ++i)
-      if (kernels::gemm_sm_variant(M, forms[i].second) == kernels::gemm_sm_variant(M, *row)) table = i;
+      if (kernels::linear::gemm_sm_variant(M, forms[i].second) == kernels::linear::gemm_sm_variant(M, *row)) table = i;
     if (table == forms.size()) forms.emplace_back("table", *row);
 
     const std::vector<uint32_t> tiles = common::Int4Gptq::random(r.K, r.N, seed).tiled();
@@ -528,7 +528,7 @@ int run_sm_arms(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const std::string&
     const std::vector<uint16_t> x = random_bf16(size_t(M) * r.K, seed + 1);
     l0::Mem xb(ctx, l0::MemKind::Device, x.size() * 2);
     imm.copy(xb.ptr(), x.data(), x.size() * 2);
-    const size_t out_n = size_t(kernels::gemm_sm_out_s(*row)) * M * r.N;
+    const size_t out_n = size_t(kernels::linear::gemm_sm_out_s(*row)) * M * r.N;
     l0::Mem ob(ctx, l0::MemKind::Device, out_n * 4);
 
     std::vector<double> us(forms.size(), 0.0);
@@ -536,18 +536,18 @@ int run_sm_arms(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const std::string&
     std::vector<float> plain;
     for (int pass = 0; pass < 2; ++pass)
       for (size_t i = 0; i < forms.size(); ++i) {
-        const kernels::SmallMTuning& t = forms[i].second;
-        const std::string v = kernels::gemm_sm_variant(M, t);
+        const kernels::linear::SmallMTuning& t = forms[i].second;
+        const std::string v = kernels::linear::gemm_sm_variant(M, t);
         if (!std::ifstream(kernels::path(v)).good()) {
           state[i] = 1;
           continue;
         }
         l0::Module mod(ctx, kernels::path(v));
-        l0::Kernel k = mod.kernel(kernels::gemm_sm_entry(M, t));
-        k.group_size(kernels::gemm_sm_wg_size(M, t));
-        const uint32_t gx = r.N / kernels::gemm_sm_cols(M, t), gy = kernels::gemm_sm_grid_y(t);
+        l0::Kernel k = mod.kernel(kernels::linear::gemm_sm_entry(M, t));
+        k.group_size(kernels::linear::gemm_sm_wg_size(M, t));
+        const uint32_t gx = r.N / kernels::linear::gemm_sm_cols(M, t), gy = kernels::linear::gemm_sm_grid_y(t);
         const auto bind = [&](int b) {
-          k.arg_ptr(0, wb[b].ptr());   // layout 1: the scales ride in the tiles (gemv's arguments, as the captures bind)
+          k.arg_ptr(0, wb[b].ptr());   // layout 1: the scales ride in the tiles (linear_step_int4's arguments, as the captures bind)
           k.arg_ptr(1, wb[b].ptr());
           k.arg_ptr(2, xb.ptr());
           k.arg_ptr(3, ob.ptr());
@@ -575,13 +575,13 @@ int run_sm_arms(l0::Context& ctx, l0::Queue& q, l0::Fence& f, const std::string&
       }
     if (state[0]) {
       std::printf("| %s | %u x %u, %u | plain | %s | not built | | | |\n", r.model, r.K, r.N, r.S,
-                  kernels::gemm_sm_variant(M, forms[0].second).c_str());
+                  kernels::linear::gemm_sm_variant(M, forms[0].second).c_str());
       ok = false;
       continue;
     }
     size_t best = 0;
     for (size_t i = 0; i < forms.size(); ++i) {
-      const std::string v = kernels::gemm_sm_variant(M, forms[i].second);
+      const std::string v = kernels::linear::gemm_sm_variant(M, forms[i].second);
       if (state[i] == 1) {
         std::printf("| %s | %u x %u, %u | %s | %s | not built | | | |\n", r.model, r.K, r.N, r.S, forms[i].first.c_str(),
                     v.c_str());
@@ -623,7 +623,7 @@ int main(int argc, char** argv) {
     const int rc = run_tiles(ctx, q, f);
     return run_i8head(ctx, q, f) | rc;
   }
-  // --variants K N S[:L] <kernel>[:<wg>]...: each named gemv.cl binary at one shape (its work-group 64 unless named,
+  // --variants K N S[:L] <kernel>[:<wg>]...: each named linear/step_int4.cl binary at one shape (its work-group 64 unless named,
   // layout 0 unless S carries :1); the first is the control, every other one must be its output byte for byte (the
   // load knobs keep the arithmetic). Run twice in order, the first pass a warm-up.
   if (argc > 5 && std::string(argv[1]) == "--variants") {
@@ -651,7 +651,7 @@ int main(int argc, char** argv) {
       }
     return ok ? 0 : 1;
   }
-  // --sm M K N S <kernel>:<wg>:<cols>:<grid y>...: gemm_sm.cl int4 layout-0 binaries at M rows, grid (N / cols, grid y);
+  // --sm M K N S <kernel>:<wg>:<cols>:<grid y>...: linear/rows.cl int4 layout-0 binaries at M rows, grid (N / cols, grid y);
   // the first is the control, every other one must write its output buffer byte for byte. Two passes, the first a warm-up.
   if (argc > 6 && std::string(argv[1]) == "--sm") {
     const uint32_t M = uint32_t(std::atoi(argv[2])), K = uint32_t(std::atoi(argv[3])), N = uint32_t(std::atoi(argv[4])),
@@ -689,7 +689,7 @@ int main(int argc, char** argv) {
         const uint32_t wg = uint32_t(std::stoul(p.at(1))), cols = uint32_t(std::stoul(p.at(2))),
                        gy = uint32_t(std::stoul(p.at(3)));
         l0::Module mod(ctx, kernels::path(p[0]));
-        l0::Kernel k = mod.kernel("gemm_sm");
+        l0::Kernel k = mod.kernel("linear_rows");
         k.group_size(wg);
         auto bind = [&](int i) {
           k.arg_ptr(0, wb[i].ptr());
@@ -723,8 +723,8 @@ int main(int argc, char** argv) {
       }
     return ok ? 0 : 1;
   }
-  // --pair K N S L <control>: the named control binary (gemv's 64 work-items) against the engine's binary of the shape
-  // (kernels::gemv_variant, its work-group: _KS builds), one warm-up pair, then two interleaved pairs. A
+  // --pair K N S L <control>: the named control binary (linear_step_int4's 64 work-items) against the engine's binary of the shape
+  // (kernels::linear::gemv_variant, its work-group: _KS builds), one warm-up pair, then two interleaved pairs. A
   // reordered sum is held to the double-precision reference (both errors printed), not to bit-identity.
   if (argc == 7 && std::string(argv[1]) == "--pair") {
     const uint32_t K = uint32_t(std::atoi(argv[2])), N = uint32_t(std::atoi(argv[3])), S = uint32_t(std::atoi(argv[4])),
@@ -734,7 +734,7 @@ int main(int argc, char** argv) {
     std::vector<float> ref;
     gemv_ref(w, x, 1, ref);
     const double tol = tol_for(ref);
-    const std::string cand = kernels::gemv_variant(1, K, N, S, L);
+    const std::string cand = kernels::linear::gemv_variant(1, K, N, S, L);
     double us[2] = {0, 0}, err[2] = {0, 0};
     bool same = true;
     for (int pass = 0; pass < 3; ++pass) {

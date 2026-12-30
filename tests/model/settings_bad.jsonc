@@ -1,0 +1,17 @@
+// A settings file with a field's name misspelled: model_settings_refusal_test compiles settings_bad.cc over it and
+// holds the compiler's message.
+{
+  "name": "a model",
+
+  "memory": {
+    "compresion": {
+      "1": { "on": false, "source": { "basis": "estimate" } }
+    }
+  },
+
+  "choices": {
+    "draft_behind_verify": {
+      "1": { "requests": null, "source": { "basis": "estimate" } }
+    }
+  }
+}

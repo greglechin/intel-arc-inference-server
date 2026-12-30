@@ -38,7 +38,7 @@ uint32_t scratch_bytes(const std::string& path) {
 int main(int argc, char** argv) {
   CHECK(argc >= 2);
   const std::string dir = argc > 2 ? argv[2] : kernels::kernel_dir();
-  CHECK_EQ(scratch_bytes(dir + "/scratch_reserve.bin"), l0::Context::kScratchReserve);
+  CHECK_EQ(scratch_bytes(dir + "/support_scratch_reserve.bin"), l0::Context::kScratchReserve);
   std::ifstream names(argv[1]);
   size_t read = 0, with = 0, bad = 0;
   uint32_t most = 0;
@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
   for (std::string name; std::getline(names, name);)
     for (const std::string& v : {name, "extra_" + name}) {
       const std::string path = dir + "/" + v + ".bin";
-      if (name.empty() || name == "scratch_reserve" || !std::filesystem::exists(path)) continue;
+      if (name.empty() || name == "support_scratch_reserve" || !std::filesystem::exists(path)) continue;
       const uint32_t s = scratch_bytes(path);
       ++read;
       with += s != 0;

@@ -1,4 +1,5 @@
 #include "l0/module.h"
+#include <algorithm>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -43,6 +44,7 @@ Module::Module(Context& ctx, const std::string& bin_path) {
   load(ctx, bin_path);
 }
 void Module::load(Context& ctx, const std::string& bin_path) {
+  name_ = std::filesystem::path(bin_path).stem().string();
   // A D270 runs its own build only.
   if (is_d270(ctx.props().deviceId))
     if (const std::string target = build_target(bin_path); !runs_build(ctx.props().deviceId, target))
@@ -79,4 +81,11 @@ Module::~Module() {
   if (m_) zeModuleDestroy(m_);
 }
 Kernel Module::kernel(const char* name) { return Kernel(*this, name); }
+bool Module::has(const char* name) const {
+  uint32_t n = 0;
+  ZE_CHECK(zeModuleGetKernelNames(m_, &n, nullptr));
+  std::vector<const char*> names(n);
+  ZE_CHECK(zeModuleGetKernelNames(m_, &n, names.data()));
+  return std::ranges::contains(names, std::string_view(name), [](const char* s) { return std::string_view(s); });
+}
 }  // namespace l0

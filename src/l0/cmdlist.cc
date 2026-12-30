@@ -5,6 +5,7 @@
 #include "l0/event.h"
 #include "l0/in_flight.h"
 #include "l0/kernel.h"
+#include "l0/launches.h"
 
 namespace l0 {
 CmdList CmdList::immediate(Context& ctx, uint32_t ordinal) {
@@ -18,10 +19,11 @@ CmdList CmdList::immediate(Context& ctx, uint32_t ordinal) {
   return CmdList(l, true);
 }
 
-CmdList CmdList::immediate_async(Context& ctx, uint32_t ordinal) {
+CmdList CmdList::immediate_async(Context& ctx, uint32_t ordinal, uint32_t index) {
   ze_command_queue_desc_t qd{};
   qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
   qd.ordinal = ordinal;
+  qd.index = index;
   qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
   qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
   qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
@@ -30,9 +32,21 @@ CmdList CmdList::immediate_async(Context& ctx, uint32_t ordinal) {
   return CmdList(l, true);
 }
 
-CmdList CmdList::immediate_copy(Context& ctx) {
+CmdList CmdList::immediate_async_grouped(Context& ctx) {
+  ze_command_queue_desc_t qd{};
+  qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+  qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+  qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+  ze_command_list_handle_t l = nullptr;
+  ZE_CHECK(zeCommandListCreateImmediate(ctx.handle(), ctx.device(), &qd, &l));
+  return CmdList(l, true, true);
+}
+
+CmdList CmdList::immediate_copy(Context& ctx, uint32_t nth) {
   const auto engines = ctx.copy_engines();
-  return immediate_async(ctx, engines.empty() ? 0 : engines.front().ordinal);
+  if (engines.empty()) return immediate_async(ctx, 0);
+  const CopyEngine& e = engines[nth % engines.size()];
+  return immediate_async(ctx, e.ordinal, e.index);
 }
 
 CmdList CmdList::regular(Context& ctx, uint32_t ordinal) {
@@ -60,7 +74,8 @@ CmdList::~CmdList() {
   zeCommandListDestroy(l_);
 }
 CmdList::CmdList(CmdList&& o) noexcept
-    : l_(o.l_), immediate_(o.immediate_), grouped_(o.grouped_), in_group_(o.in_group_), pending_(o.pending_) {
+    : l_(o.l_), immediate_(o.immediate_), grouped_(o.grouped_), in_group_(o.in_group_), pending_(o.pending_),
+      launches_(o.launches_) {
   o.l_ = nullptr;
 }
 
@@ -68,26 +83,32 @@ CmdList::CmdList(CmdList&& o) noexcept
 // pieces of at most 256 MiB (common/copy_chunks.h has why: NEO maps a >= 512 MB plain host
 // source directly, and the userptr re-pin can time out under host memory pressure). Every
 // upload - lm_head, the embed from the mmap, the int4 staging - comes through here.
-void CmdList::copy(void* dst, const void* src, size_t bytes) {
+void CmdList::copy(void* dst, const void* src, size_t bytes, ze_event_handle_t signal) {
   order();
   if (bytes <= common::kMaxCopyChunk) {
-    ZE_CHECK(zeCommandListAppendMemoryCopy(l_, dst, src, bytes, nullptr, 0, nullptr));
+    ZE_CHECK(zeCommandListAppendMemoryCopy(l_, dst, src, bytes, signal, 0, nullptr));
     return;
   }
   common::for_each_copy_chunk(bytes, common::kMaxCopyChunk, [&](size_t off, size_t n) {
     ZE_CHECK(zeCommandListAppendMemoryCopy(l_, static_cast<uint8_t*>(dst) + off,
-                                           static_cast<const uint8_t*>(src) + off, n, nullptr, 0, nullptr));
+                                           static_cast<const uint8_t*>(src) + off, n,
+                                           off + n == bytes ? signal : nullptr, 0, nullptr));
   });
 }
-void CmdList::fill(void* dst, uint32_t pattern, size_t bytes) {
+void CmdList::fill(void* dst, uint32_t pattern, size_t bytes, ze_event_handle_t signal) {
   order();
-  ZE_CHECK(zeCommandListAppendMemoryFill(l_, dst, &pattern, sizeof pattern, bytes, nullptr, 0, nullptr));
+  ZE_CHECK(zeCommandListAppendMemoryFill(l_, dst, &pattern, sizeof pattern, bytes, signal, 0, nullptr));
 }
 void CmdList::launch(Kernel& k, uint32_t gx, uint32_t gy, uint32_t gz, Event* signal) {
+  if (!signal) signal = event_of(k);
   order();
   ze_group_count_t gc{gx, gy, gz};
   ZE_CHECK(zeCommandListAppendLaunchKernel(l_, k.handle(), &gc,
                                            signal ? signal->handle() : nullptr, 0, nullptr));
+}
+Event* CmdList::event_of(const Kernel& k) { return launches_ ? &launches_->add(k) : nullptr; }
+void CmdList::layer(uint32_t l) {
+  if (launches_) launches_->layer(l);
 }
 void CmdList::barrier_signal(ze_event_handle_t e) {
   ZE_CHECK(zeCommandListAppendBarrier(l_, e, 0, nullptr));
@@ -110,8 +131,7 @@ void CmdList::close() {
   ZE_CHECK(zeCommandListClose(l_));
 }
 void CmdList::host_synchronize() {
-  const ze_result_t r = wait_in_pieces(UINT64_MAX, [&](uint64_t t) { return zeCommandListHostSynchronize(l_, t); });
-  check(r, "zeCommandListHostSynchronize");
+  wait_to_end("zeCommandListHostSynchronize", [&](uint64_t t) { return zeCommandListHostSynchronize(l_, t); });
 }
 bool CmdList::host_synchronize(uint64_t timeout_ns) {
   const ze_result_t r = wait_in_pieces(timeout_ns, [&](uint64_t t) { return zeCommandListHostSynchronize(l_, t); });

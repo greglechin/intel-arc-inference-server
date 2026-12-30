@@ -24,10 +24,10 @@ for the keys --i8head-re matches (the tests that load LmHeadForm::Int8) - the en
 Qwen3.8): for the keys it matches (PFI8_RE: every mtp_gpu_ key - mtp_gpu_test and its twins run `l0-int8`) the
 positions of the TEST'S OWN prompt (tests/golden/prompts or tests/golden/toolcall <name>.ids, checked to be the key's
 prefix - the dumped context's prompt also holds the ids decoded before the divergence) take int8 prefill
-linears: every int4 linear the h8 walk runs on Qwen3.8 (runtime/prefill/step.cc pf_linear / linear_i8_silu: GDN
+linears: every int4 linear the h8 walk runs on Qwen3.8 (model/qwen38/step.cc pf_linear / linear_i8_silu: GDN
 in_proj_qkv || in_proj_z and out_proj, FA q || k || v and o_proj, the MLP's gate || up and down - every prompt linear) computes those rows as int8_sim.fq_x(x) . fq_w(w) (the rotation, per-token / per-column int8 codes,
 de-quantised; each weight's fq_w once per layer). What the walk keeps bf16 stays exact (in_proj_a / in_proj_b:
-pf_ab_proj; the head). The positions after
+linear_prompt_rows_bf16; the head). The positions after
 the test's prompt are the engine's M = 1 decode rows and stay plain f32. A trie node is a (token, prompt pass) pair, so
 a position is shared only by contexts that computed it the same way.
 
@@ -478,7 +478,7 @@ def gdn(G, h, trie, M, q8=None, initial_state=None, prefix=0, return_state=False
     """Qwen3_5GatedDeltaNet over the trie: the projections token-parallel; the causal conv (kernel K) as the sum of
     K taps up the path (a position's own and its K - 1 ancestors', zero above a root); the gated delta rule per
     segment from its parent segment's final state (modeling_qwen3_5.torch_chunk_gated_delta_rule, fp32). `q8`: the
-    int8 prompt pass's linears (in_proj_qkv, in_proj_z, out_proj; in_proj_b / in_proj_a stay exact: pf_ab_proj).
+    int8 prompt pass's linears (in_proj_qkv, in_proj_z, out_proj; in_proj_b / in_proj_a stay exact: linear_prompt_rows_bf16).
     For a chunk's single chain, `prefix` rows supply only the conv halo; recurrence starts at `initial_state`,
     skips those halo rows, and `return_state` returns its final state beside the output.
     """

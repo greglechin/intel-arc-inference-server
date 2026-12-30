@@ -7,11 +7,13 @@
 #include <meta>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace server {
@@ -123,6 +125,11 @@ class Metrics {
   // A speculative iteration: the drafts verified and the ones kept.
   void spec_step(uint32_t drafted, uint32_t kept, const std::string& key = "");
   void inter_token(double seconds, const std::string& key = "");
+  // A request of one of the model's own routes by the status it was answered with, and what an answered one counts
+  // beside its tokens (b70:<name>_total).
+  void route(const std::string& label, int status);
+  void routes_counted_as(std::string_view name) { routes_name_ = "b70:" + std::string(name) + "_requests_total"; }
+  void counted(const std::string& name, uint64_t n);
 
   // `trace_spans_dropped`: --otlp-traces-endpoint's spans the full export queue dropped (b70:trace_spans_dropped_total).
   std::string text(const State& s, std::optional<uint64_t> trace_spans_dropped = std::nullopt) const;
@@ -176,6 +183,9 @@ class Metrics {
   bool keyed_;
   mutable std::mutex mu_;   // the keyed series' list (a set, once made, is never moved or dropped)
   std::vector<std::pair<std::string, std::unique_ptr<Series>>> series_;
+  std::map<std::pair<std::string, int>, uint64_t> routes_;   // mu_
+  std::map<std::string, uint64_t> counts_;                   // mu_
+  std::string routes_name_ = "b70:route_requests_total";
 };
 
 }  // namespace server

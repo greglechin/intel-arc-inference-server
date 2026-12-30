@@ -1,7 +1,7 @@
 // kv8_sim_test - the f32 judges' int8 KV simulation (tools/oracle/int8_sim.py kv8_encode / kv8_dequant / kv8_fq,
 // read by tools/oracle/qwen_forced.py --kv8) against src/common/kv8.h, bit for bit, on
-// tools/oracle/kv8_sim_fixture.py's rows (tests/loader/kv8_sim_fixture.safetensors). No device: kv8_kernels_test
-// holds kv8.h bitwise to the writer kernel (src/kernels/kv8.cl), so equal here is equal to the cache's bytes.
+// tools/oracle/kv8_sim_fixture.py's rows (tests/common/kv8_sim_fixture.safetensors). No device: kv8_kernels_test
+// holds kv8.h bitwise to the writer kernel (src/kernels/attention/cache_int8.cl), so equal here is equal to the cache's bytes.
 //
 //   per row: the 256 int8 codes and the fp16 scale's bits equal kv8::encode's; deq equal kv8::dequant's bits; xhat
 //   (the row back in the original basis) equal to fp32(unrotate(deq)) computed in fp64 - exact there (one row's deq
@@ -15,17 +15,17 @@
 
 #include "check.h"
 #include "common/kv8.h"
-#include "loader/safetensors.h"
+#include "mqb/loader/safetensors.h"
 
 namespace kv8 = common::kv8;
 
 int main(int argc, char** argv) {
-  const std::string path = argc > 1 ? argv[1] : "tests/loader/kv8_sim_fixture.safetensors";
-  const loader::MappedFile file(path);
+  const std::string path = argc > 1 ? argv[1] : "tests/common/kv8_sim_fixture.safetensors";
+  const mqb::loader::MappedFile file(path);
   uint64_t hlen = 0;
   std::memcpy(&hlen, file.data(), 8);
-  std::map<std::string, loader::TensorInfo> t;
-  for (auto& [n, ti] : loader::SafetensorsSet::parse_header(file.data(), file.size())) t[n] = ti;
+  std::map<std::string, mqb::loader::TensorInfo> t;
+  for (auto& [n, ti] : mqb::loader::SafetensorsSet::parse_header(file.data(), file.size())) t[n] = ti;
   auto raw = [&](const char* n, const char* dtype) {
     CHECK(t.count(n) == 1);
     CHECK_EQ(t.at(n).dtype, std::string(dtype));

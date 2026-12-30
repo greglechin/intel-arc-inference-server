@@ -5,7 +5,7 @@ its tiktoken tokenizer, tokenization_qwen4.py), for qwen4_chat_test.
     dump_qwen4.py <snapshot dir>      (Qwen/Qwen4-35B-A3B; trust_remote_code: the release's tokenizer code runs)
 
 Each case is an OpenAI chat request body (messages, tools, chat_template_kwargs, top-level reasoning_effort) mapped
-the way b70-serve maps it (server/chat_qwen4.h): the effort is chat_template_kwargs.reasoning_effort, else the
+the way b70-serve maps it (model/qwen4/chat_qwen4.h): the effort is chat_template_kwargs.reasoning_effort, else the
 top-level field; enable_thinking and preserve_thinking are the kwargs' (absent: None, the encoder's defaults). The
 encoder's ids are written with each case, or "error" where it raises (a conflict, an unknown effort): the server
 answers those with a 400. Cases: every effort and none, with and without tools; enable_thinking alone; protocol

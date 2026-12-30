@@ -1,5 +1,5 @@
-// one card: Inkling's drafter, its full layer's attention at depth - df_attn_part from the scalar FULL
-// binary against the DPAS one (df_attn_dpas.cl FULL_TARGETS), each merged by the scalar binary's df_attn_reduce, over
+// one card: Inkling's drafter, its full layer's attention at depth - drafter_attn_part from the scalar FULL
+// binary against the DPAS one (drafter/attn_dpas.cl FULL_TARGETS), each merged by the scalar binary's drafter_attn_reduce, over
 // random bf16 keys and values and random f32 queries and block rows (8 rows, K 7). Per depth: each arm's median of
 // kRounds interleaved timings of the part + reduce pair, then the outputs compared (the largest bf16 difference and
 // the cosine over every live row). Each partition count T after the depths adds a DPAS arm of T partitions a kv head
@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-#include "kernels/inkling2_kernels.h"
+#include "kernels/drafter/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -25,13 +25,13 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/control.h"
-#include "runtime/dflash/dflash_control.h"
-#include "runtime/inkling2/inkling2_sizes.h"
+#include "mqb/blocks/control.h"
+#include "mqb/speculation/dflash/dflash_control.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr uint32_t kM = 8, kQ = 24, kKv = 8, kHd = 128, kRounds = 7;
+constexpr uint32_t kPartitions = 128;   // the key blocks of the drafter's own list
 
 void seed(l0::CmdList& imm, l0::Context& ctx, void* dst, size_t bytes, uint32_t salt, uint32_t mask, uint32_t set) {
   l0::Mem host(ctx, l0::MemKind::Host, bytes);
@@ -79,14 +79,13 @@ int main(int argc, char** argv) {
   seed(imm, ctx, q.ptr(), q.size(), 11, 0x807FFFFFu, 0x3E000000u);
   seed(imm, ctx, kb.ptr(), kb.size(), 12, 0x807FFFFFu, 0x3E000000u);
   seed(imm, ctx, vb.ptr(), vb.size(), 13, 0x807FFFFFu, 0x3F000000u);
-  l0::Mem ctrl_mem(ctx, l0::MemKind::Shared, sizeof(runtime::Control)),
-      dctl_mem(ctx, l0::MemKind::Shared, sizeof(runtime::dflash::DFlashCtl));
+  l0::Mem ctrl_mem(ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control)),
+      dctl_mem(ctx, l0::MemKind::Shared, sizeof(mqb::speculation::dflash::DFlashCtl));
   std::memset(ctrl_mem.ptr(), 0, ctrl_mem.size());
   std::memset(dctl_mem.ptr(), 0, dctl_mem.size());
-  auto* ctrl = static_cast<runtime::Control*>(ctrl_mem.ptr());
-  static_cast<runtime::dflash::DFlashCtl*>(dctl_mem.ptr())->k = kM - 1;
+  auto* ctrl = static_cast<mqb::blocks::Control*>(ctrl_mem.ptr());
+  static_cast<mqb::speculation::dflash::DFlashCtl*>(dctl_mem.ptr())->k = kM - 1;
 
-  namespace ik = kernels::inkling2;
   const float scale = 1.f / std::sqrt(float(kHd));
   struct Arm {
     std::string name;
@@ -105,16 +104,16 @@ int main(int argc, char** argv) {
     a.parts = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(kQ) * tgt * kM * (kHd + 2) * 4);
     a.out = std::make_unique<l0::Mem>(ctx, l0::MemKind::Device, size_t(kM) * kQ * kHd * 2);
   };
-  const std::string scalar(ik::kDraftGlobal), dpas(ik::kDraftGlobalDpas);
-  add(scalar, scalar, runtime::inkling2::kDraftPartitions, 128);
-  add(dpas, scalar, runtime::inkling2::kDraftPartitions, 16 * kQ / kKv);
+  const std::string scalar(kernels::drafter::kDraftGlobal), dpas(kernels::drafter::kDraftGlobalDpas);
+  add(scalar, scalar, kPartitions, 128);
+  add(dpas, scalar, kPartitions, 16 * kQ / kKv);
   for (int i = 2; i < argc; ++i) {
     const auto t = std::string(argv[i]);
     add(dpas + "_T" + t, scalar + "_T" + t, uint32_t(std::stoul(t)), 16 * kQ / kKv);
   }
   const auto run = [&](Arm& arm) {
     auto list = l0::CmdList::regular(ctx);
-    auto p = arm.part->kernel("df_attn_part");
+    auto p = arm.part->kernel("drafter_attn_part");
     p.group_size(arm.group);
     uint32_t i = 0;
     p.arg_ptr(i++, ctrl_mem.ptr());
@@ -125,7 +124,7 @@ int main(int argc, char** argv) {
     p.arg(i++, scale);
     p.arg_ptr(i++, arm.parts->ptr());
     list.launch(p, kKv, arm.tgt, 1);
-    auto r = arm.reduce->kernel("df_attn_reduce");
+    auto r = arm.reduce->kernel("drafter_attn_reduce");
     r.group_size(128);
     i = 0;
     for (const void* x : {ctrl_mem.ptr(), dctl_mem.ptr(), arm.parts->ptr(), q.ptr(), kb.ptr(), vb.ptr()}) r.arg_ptr(i++, x);

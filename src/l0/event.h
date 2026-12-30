@@ -53,8 +53,12 @@ class Event {
   // Returns microseconds. Query AFTER the fence that covers the launch:
   // an unsignalled event makes the driver return NOT_READY, which throws.
   double duration_us() const;
-  // First kernel's start through this kernel's end, on the same device after the covering fence.
-  double elapsed_us(const Event& first) const;
+  // The same timestamps as {start, end} in microseconds of the device's timer: the time between two launches of one run
+  // on one card. The timer is each card's own.
+  struct Span {
+    double start = 0.0, end = 0.0;
+  };
+  Span span_us() const;
   void reset();  // zeEventHostReset
   ze_event_handle_t handle() const { return e_; }
 

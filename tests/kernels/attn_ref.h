@@ -1,12 +1,12 @@
 #pragma once
-// CPU reference for src/kernels/attn.cl - the three kernels that make up one
-// full-attention layer's decode step: `attn_prep`, `attn_decode`, `attn_reduce`.
+// CPU reference for src/kernels/attention/step.cl - the three kernels that make up one
+// full-attention layer's decode step: `attention_step_prep`, `attention_step`, `attention_step_reduce`.
 // 16 of the model's 64 layers run this trio.
 //
 // As with gdn_ref.h, this is not "the same maths": it is **the same op chain in
 // the same order**, every bf16 rounding and every reduction/merge order
 // included, so the device can be held to a few ulp rather than to a hand-waved
-// tolerance. Every block below has a twin in attn.cl and the two must be edited
+// tolerance. Every block below has a twin in attention/step.cl and the two must be edited
 // together. The maths itself is docs/03-models.md, "Layer math"
 // (the full-attention block), which wins over any other text.
 //
@@ -19,20 +19,20 @@
 // k-head `j` is at `12288 + j·256`, v-head `j` at `13312 + j·256`.
 //
 // ---------------------------------------------------------------------------
-// The orders, stated identically in attn.cl
+// The orders, stated identically in attention/step.cl
 // ---------------------------------------------------------------------------
-//  1. **The RMSNorm sum of squares** (`attn_prep`): the work-group is 256 lanes
+//  1. **The RMSNorm sum of squares** (`attention_step_prep`): the work-group is 256 lanes
 //     and the head is 256 wide, so lane `i` contributes exactly one term,
 //     `f32(x_b[i])²` - a plain multiply, no `fma` - and the 256-wide array
 //     collapses with a fixed pairwise tree: for `stride = 128, 64, …, 1`,
 //     `red[i] += red[i + stride]`.
-//  2. **The score dot** (`attn_decode`): subgroup `s` of the 16 owns one
+//  2. **The score dot** (`attention_step`): subgroup `s` of the 16 owns one
 //     position; its lane `l` accumulates the 16 elements `d = l + 16·t`,
 //     `t = 0..15` **ascending**, with an explicit `fma`, into `dot_red[16s + l]`.
 //     The 16 lane partials then collapse with a fixed pairwise tree: for
 //     `stride = 8, 4, 2, 1`, `dot_red[16s + l] += dot_red[16s + l + stride]`.
 //     `dot_red[16s]` × 1/16 is the score.
-//  3. **The online softmax wave** (`attn_decode`): a block of `kBlock` = 64
+//  3. **The online softmax wave** (`attention_step`): a block of `kBlock` = 64
 //     positions is walked in 4 waves of 16. The wave is 16 because the
 //     work-group has 16 subgroups; the wave *count* is `kBlock / 16`, which is
 //     the one thing the block size sets. Given the wave's scores
@@ -48,7 +48,7 @@
 //     A wave whose every position is masked **and** with no earlier valid
 //     position leaves `nmx = −INF`; that case is skipped whole (`resc = 1`,
 //     `w = 0`), because `exp(−INF − (−INF))` is a NaN and nothing else here is.
-//  4. **The block merge** (`attn_reduce`): blocks are merged in **ascending
+//  4. **The block merge** (`attention_step_reduce`): blocks are merged in **ascending
 //     block order**, `b = 0 … nb−1` with `nb = (pos + m)/kBlock + 1`:
 //         nmx = max(mx, bmx) ; a = exp(mx − nmx) ; bs = exp(bmx − nmx)
 //         sm  = fma(sm, a, bsm·bs)
@@ -56,7 +56,7 @@
 //         mx  = nmx
 //     Every one of those `nb` blocks has at least its own first position inside
 //     the causal bound (`kBlock·b ≤ pos + m`), so `bmx` is finite and `nmx` is never
-//     −INF. Blocks `≥ nb` are never read - which is what lets `attn_decode`'s
+//     −INF. Blocks `≥ nb` are never read - which is what lets `attention_step`'s
 //     per-block early-out leave them untouched.
 //
 // ---------------------------------------------------------------------------
@@ -66,7 +66,7 @@
 //     summed in ascending slice order and rounded once;
 //   * the norm widens to fp32, sums squares in fp32, uses `1.0f / sqrt(mean +
 //     1e-6f)` - **never `rsqrt`** - multiplies by the fp32 `(1 + w)` weight the
-//     loader baked (loader/small_layout.h) and rounds back to bf16, then widens
+//     loader baked (mqb/blocks/delta_block.h) and rounds back to bf16, then widens
 //     again: `nrm[i] = f32(rne_bf16(f32(x_b[i]) · rstd · w[i]))`;
 //   * **RoPE runs on that fp32 widened normalised value.** `attn_q` keeps the
 //     fp32 result; the k written to the cache is `rne_bf16` of it. torch reaches
@@ -98,7 +98,7 @@
 
 namespace attn_ref {
 
-// The device dimensions this trio is compiled for (mirrors attn.cl).
+// The device dimensions this trio is compiled for (mirrors attention/step.cl).
 constexpr uint32_t kQHeads = 24;        // full-attention q-heads
 constexpr uint32_t kKvHeads = 4;        // k/v heads; GQA 6:1
 constexpr uint32_t kGqa = 6;            // q-heads per kv-head
@@ -109,7 +109,7 @@ constexpr uint32_t kKOff = 12288, kVOff = 13312;
 constexpr uint32_t kRotHalf = 32, kRotDim = 64;   // partial RoPE: dims 0..63
 constexpr uint32_t kQNormOff = 0;       // FA small block, in floats: 0 / 4
 constexpr uint32_t kKNormOff = 256;     //                         1024 / 4
-// KV positions per attn_decode work-group - attn.cl's ATTN_BLOCK. Everything block-shaped in this file is
+// KV positions per attention_step work-group - attention/step.cl's ATTN_BLOCK. Everything block-shaped in this file is
 // DERIVED from it (`kWaves` below, `nblocks = max_len / kBlock` in both
 // kernels, `nb = (pos + m)/kBlock + 1` in the merge), so the reference follows
 // the kernel's blocking by construction. Only the *wave* is fixed at 16 positions: it is the work-group's
@@ -124,12 +124,12 @@ constexpr uint32_t kOutN = 6144;        // 24 x 256
 
 inline float f32(uint16_t h) { return common::bf16_to_f32(h); }
 inline uint16_t rne(float f) { return common::f32_to_bf16(f); }
-// sigmoid(x) = 1 / (1 + exp(-x)) - plain `exp`, matching attn.cl's plain `exp`.
+// sigmoid(x) = 1 / (1 + exp(-x)) - plain `exp`, matching attention/step.cl's plain `exp`.
 inline float sigmoid_f32(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 inline float ninf() { return -std::numeric_limits<float>::infinity(); }
 
 // --------------------------------------------------------------------------
-// attn_prep - grid (28, M), work-group 256. Work-groups 0..23 are q-heads,
+// attention_step_prep - grid (28, M), work-group 256. Work-groups 0..23 are q-heads,
 // 24..27 are kv-heads; the loop below walks them in that order because the
 // kernel's work-groups are independent and the order is immaterial.
 //
@@ -174,7 +174,7 @@ inline void prep(uint32_t pos, uint32_t n_act, uint32_t M, const float* partials
       // normalised value. rotate_half over the 64-slice:
       //   out_i      = x_i·cos_i     − x_{i+32}·sin_i
       //   out_{i+32} = x_{i+32}·cos_i + x_i·sin_i
-      // One rounded product plus one fma, spelled identically in attn.cl.
+      // One rounded product plus one fma, spelled identically in attention/step.cl.
       // Dims 64..255 pass through untouched.
       const float* cs = rope + size_t(pos + m) * 2 * kRotHalf;
       for (uint32_t i = 0; i < kHeadDim; ++i) {
@@ -212,7 +212,7 @@ inline void prep(uint32_t pos, uint32_t n_act, uint32_t M, const float* partials
 }
 
 // --------------------------------------------------------------------------
-// attn_decode - grid (4 kv-heads, max_len/kBlock blocks), work-group 256.
+// attention_step - grid (4 kv-heads, max_len/kBlock blocks), work-group 256.
 // The per-block early-out and the wave scheme are order 2 and 3 of the header.
 // --------------------------------------------------------------------------
 inline void decode(uint32_t pos, uint32_t n_act, uint32_t M, uint32_t max_len,
@@ -254,7 +254,7 @@ inline void decode(uint32_t pos, uint32_t n_act, uint32_t M, uint32_t max_len,
             }
 
             // The online update, ascending s. `sc` becomes the weights in place,
-            // exactly as attn.cl does it (one 16-float array, not two).
+            // exactly as attention/step.cl does it (one 16-float array, not two).
             float nmx = mx;
             for (uint32_t s = 0; s < kWaveP; ++s) nmx = std::fmax(nmx, sc[s]);
             float resc;
@@ -297,7 +297,7 @@ inline void decode(uint32_t pos, uint32_t n_act, uint32_t M, uint32_t max_len,
 }
 
 // --------------------------------------------------------------------------
-// attn_reduce - grid (24 q-heads, M), work-group 256. Order 4 of the header,
+// attention_step_reduce - grid (24 q-heads, M), work-group 256. Order 4 of the header,
 // then the final gated chain.
 // --------------------------------------------------------------------------
 inline void reduce(uint32_t pos, uint32_t n_act, uint32_t M, uint32_t max_len,

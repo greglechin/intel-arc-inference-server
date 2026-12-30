@@ -68,8 +68,10 @@ def snapshot_tensors(path: str) -> dict[str, torch.Tensor]:
 
 
 def target_rows(target_dir: str, suffix: str) -> torch.Tensor:
-    """The target's one tensor whose name ends with `suffix` (lm_head.weight, embed_tokens.weight), bf16 as stored."""
-    with open(os.path.join(target_dir, "model.safetensors.index.json")) as f:
+    """The target's one tensor whose name ends with `suffix` (lm_head.weight, embed_tokens.weight; in a release of Mistral's own layout
+    output.weight, tok_embeddings.weight), bf16 as stored."""
+    index = "consolidated.safetensors.index.json" if os.path.exists(os.path.join(target_dir, "tekken.json")) else "model.safetensors.index.json"
+    with open(os.path.join(target_dir, index)) as f:
         wm = json.load(f)["weight_map"]
     names = [n for n in wm if n.endswith(suffix) and not n.startswith(("mtp.", "model.visual", "visual"))]
     if len(names) != 1:

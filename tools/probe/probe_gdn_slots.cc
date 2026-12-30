@@ -1,14 +1,14 @@
 // where the GDN step's excess at 8 rows goes - the row chain or the per-row snapshots.
 // probe_gdn_slots [--calls 16] [--rounds 5] [--ref-dir DIR] [--variant NAME]...
-// One list of 48 gdn_step launches (Qwen3.8's GDN layers, each at its own slice of a 48-layer state, ring and
+// One list of 48 delta_step launches (Qwen3.8's GDN layers, each at its own slice of a 48-layer state, ring and
 // slots, from live slot 0) per arm, interleaved by round after a warm-up:
-//   slots_M1   gdn_step_slots_M1_N8: the DFlash 1-row list's step (one state read, one write)
+//   slots_M1   delta_step_slots_M1_N8: the DFlash 1-row list's step (one state read, one write)
 //   plain_M8   probe_gdn_plain_M8: the production source without SPEC_SLOTS at M = 8 - the same chain over 8 rows,
 //              the state written once at the end (the compute's share)
-//   slots_M8   gdn_step_slots_M8_N8: the verify list's step (8 snapshot writes)
+//   slots_M8   delta_step_slots_M8_N8: the verify list's step (8 snapshot writes)
 // chain = plain_M8 - slots_M1, snapshots = slots_M8 - plain_M8. Inputs are random: the step's cost does not depend
-// on the values. --ref-dir adds ref_M8: DIR's gdn_step_slots_M8_N8.bin (another build's kernel directory), the A/B
-// of a gdn_step change in the same rounds. --variant adds an M = 8 slots arm from another binary of this build,
+// on the values. --ref-dir adds ref_M8: DIR's delta_step_slots_M8_N8.bin (another build's kernel directory), the A/B
+// of a delta_step change in the same rounds. --variant adds an M = 8 slots arm from another binary of this build,
 // compared with slots_M8.
 // The same pair is added at 16 rows (probe builds over a 32-deep conv ring; every arm's ring slice is 32 deep):
 //   plain_M16  probe_gdn_plain_M16      the chain over 16 rows, the state written once
@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "kernels/delta/kernels.h"
 #include "kernels/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
@@ -33,7 +34,7 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/control.h"
+#include "mqb/blocks/control.h"
 
 namespace {
 constexpr uint32_t kLayers = 48, kHeads = 48, kDim = 128, kChunks = 4, kQkvzN = 16384, kAbStride = 128;
@@ -72,7 +73,7 @@ int main(int argc, char** argv) {
       for (auto& x : v) x = nd(rng) * scale;
       imm.copy(m.ptr(), v.data(), floats * 4);
     };
-    l0::Mem ctrl(ctx, l0::MemKind::Shared, sizeof(runtime::Control));
+    l0::Mem ctrl(ctx, l0::MemKind::Shared, sizeof(mqb::blocks::Control));
     l0::Mem qkvz(ctx, l0::MemKind::Device, size_t(kM) * kQkvzN * 4), ab(ctx, l0::MemKind::Device, size_t(kM) * kAbStride * 4);
     l0::Mem small(ctx, l0::MemKind::Device, kSmallFloats * 4);
     l0::Mem ring(ctx, l0::MemKind::Device, size_t(kLayers) * kRing * kConvRows * 2);
@@ -87,8 +88,8 @@ int main(int argc, char** argv) {
     imm.fill(ring.ptr(), 0, ring.size());
     upload(state, kSlot, 0.5f);
     imm.fill(spec.ptr(), 0, spec.size());
-    runtime::Control* c = ctrl.as<runtime::Control>();
-    *c = runtime::Control{};
+    mqb::blocks::Control* c = ctrl.as<mqb::blocks::Control>();
+    *c = mqb::blocks::Control{};
     c->pos = 4096;
     c->gdn_live = 0;
 
@@ -97,13 +98,13 @@ int main(int argc, char** argv) {
       uint32_t rows;
       bool slots;
     };
-    std::vector<Arm> arms = {{"slots_M1", kernels::gdn_step_slots_variant(1, 48, 16, 48, 8), 1, true},
+    std::vector<Arm> arms = {{"slots_M1", kernels::delta::gdn_step_slots_variant(1, 48, 16, 48, 8), 1, true},
                                    {"plain_M8", "probe_gdn_plain_M8", 8, false},
-                                   {"slots_M8", kernels::gdn_step_slots_variant(8, 48, 16, 48, 8), 8, true},
+                                   {"slots_M8", kernels::delta::gdn_step_slots_variant(8, 48, 16, 48, 8), 8, true},
                                    {"plain_M16", "probe_gdn_plain_M16", 16, false},
                                    {"slots_M16", "probe_gdn_slots_M16_N16", 16, true},
                                    {"plain_M16_n1", "probe_gdn_plain_M16", 1, false}};
-    if (!ref_dir.empty()) arms.push_back({"ref_M8", ref_dir + "/gdn_step_slots_M8_N8.bin", 8, true});
+    if (!ref_dir.empty()) arms.push_back({"ref_M8", ref_dir + "/delta_step_slots_M8_N8.bin", 8, true});
     for (const auto& v : variants) arms.push_back({v, v, 8, true});
     std::vector<std::unique_ptr<l0::Module>> mods;
     std::vector<std::unique_ptr<l0::Kernel>> ks;
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
       mods.push_back(std::make_unique<l0::Module>(ctx, a.name == "ref_M8" ? a.variant : kernels::path(a.variant)));
       l0::CmdList list = l0::CmdList::regular(ctx);
       for (uint32_t g = 0; g < kLayers; ++g) {
-        ks.push_back(std::make_unique<l0::Kernel>(*mods.back(), "gdn_step"));
+        ks.push_back(std::make_unique<l0::Kernel>(*mods.back(), "delta_step"));
         l0::Kernel& k = *ks.back();
         k.group_size(256);
         k.arg_ptr(0, ctrl.ptr());

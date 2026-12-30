@@ -20,7 +20,7 @@ head (int8_sim.int8_head_weight), like the key's judge.
 
 The tests that prefill with l0-int8 (every mtp_gpu_ key - mtp_gpu_test and its
 128k twins run `l0-int8`): the reference's PROMPT pass applies the same int8 rounding - every int4 linear the h8 walk
-takes on Qwen3.8 (runtime/prefill/step.cc's pf_linear / linear_i8_silu: GDN in_proj_qkv || in_proj_z and out_proj, FA
+takes on Qwen3.8 (model/qwen38/step.cc's pf_linear / linear_i8_silu: GDN in_proj_qkv || in_proj_z and out_proj, FA
 q || k || v and o_proj, the MLP's gate || up and down) computes its prompt rows as int8_sim.fq_x(x) . fq_w(w) (the
 rotation, per-token / per-column int8 codes, de-quantised), rounded
 once to bf16. The prompt is the test's own (tests/golden/prompts or tests/golden/toolcall <name>.ids, checked to be

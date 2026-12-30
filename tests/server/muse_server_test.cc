@@ -1,5 +1,5 @@
 // Muse Glimmer 1.5 chat path over a mock engine (no device, no checkpoint), using the native C++ renderer
-// (server/chat_muse.h, NoTemplate in Server) cross-checked byte-for-byte against the vendored chat_template.jinja
+// (model/muse15/chat_muse.h, NoTemplate in Server) cross-checked byte-for-byte against the vendored chat_template.jinja
 // (tests/tokenizer/muse15). The test's tokenizer is exact (an id's text is the piece it stands for) and holds the
 // format's markers, " to", "=self" and "=user" as single ids, as the checkpoint's does:
 //   - the markers are ids: a marker spelled out in a call's value - an end of turn, a whole rendered turn with a
@@ -17,7 +17,7 @@
 //   - tool_choice none / required / a named tool, the Messages API, the reasoning budget's close, the penalty
 //     exemption inside a call, and a session's next prompt beginning with the turn as it was generated;
 //   - invalid reasoning_effort rejected with 400;
-//   - byte-for-byte parity between server::muse_prompt and chat::Template across escaping, namespaces, deferred tools,
+//   - byte-for-byte parity between model::muse::muse_prompt and chat::Template across escaping, namespaces, deferred tools,
 //     tool_call_id lookup without name, ATEM scalar/JSON args, consecutive assistant turns, timestamps, images, and
 //     response_format.
 //   muse_server_test <tests/tokenizer/muse15>
@@ -35,15 +35,18 @@
 #include <nlohmann/json.hpp>
 
 #include "check.h"
-#include "server/chat_format.h"
-#include "server/chat_muse.h"
+#include "model/muse15/chat.h"
+#include "model/muse15/chat_muse.h"
+#include "model/muse15/chat_output.h"
+#include "model/settings.h"
+#include "mqb/chat/format.h"
+#include "mqb/chat/loop_guard.h"
+#include "mqb/chat/opener.h"
+#include "mqb/speculation/spec_accept.h"
 #include "server/engine_slots.h"
-#include "server/loop_guard.h"
 #include "server/mock.h"
 #include "server/openai.h"
 #include "server/server.h"
-#include "server/spec_accept.h"
-#include "server/toolcall_muse.h"
 #include "tokenizer/chat_template.h"
 
 namespace {
@@ -54,12 +57,12 @@ using ojson = nlohmann::ordered_json;
 const std::string kAnswerStart = " to=user<|message|>";
 const uint32_t kEosId = 248046;   // the mock end id (the model's are 200001 <|end_of_text|> and 200008 <|eot|>)
 
-struct NoTemplate : server::TemplateIface {
+struct NoTemplate : mqb::chat::TemplateIface {
   std::string render(const ojson&, const ojson&, bool) override {
-    throw std::logic_error("Muse must render natively via server/chat_muse.h, not Minja");
+    throw std::logic_error("Muse must render natively via model/muse15/chat_muse.h, not Minja");
   }
   std::string render_with_kwargs(const ojson&, const ojson&, bool, const json&) override {
-    throw std::logic_error("Muse must render natively via server/chat_muse.h, not Minja");
+    throw std::logic_error("Muse must render natively via model/muse15/chat_muse.h, not Minja");
   }
 };
 
@@ -67,7 +70,7 @@ struct NoTemplate : server::TemplateIface {
 // "=self" and "=user" are pieces of their own (the checkpoint's tokenizer writes " to=self" as " to" and "=self"), a
 // run of letters, digits and underscores is one, any other character is one. plain() spells a text without the
 // marker pieces: a marker a model writes as ordinary text.
-struct MuseTok : server::TokIface {
+struct MuseTok : mqb::chat::TokIface {
   std::vector<std::string> vocab;
   std::map<std::string, uint32_t> index;
   std::recursive_mutex mu;   // the scheduler path encodes on HTTP threads while the tick thread streams pieces
@@ -117,97 +120,34 @@ struct MuseTok : server::TokIface {
     for (uint32_t id : ids) text += text_of(id);
     return text;
   }
-  struct Streamer : server::StreamerIface {
+  struct Streamer : mqb::chat::StreamerIface {
     explicit Streamer(MuseTok& tokenizer) : tokenizer(tokenizer) {}
     std::string push(uint32_t id) override { return tokenizer.text_of(id); }
     std::string flush() override { return ""; }
     MuseTok& tokenizer;
   };
-  std::unique_ptr<server::StreamerIface> streamer() override { return std::make_unique<Streamer>(*this); }
+  std::unique_ptr<mqb::chat::StreamerIface> streamer() override { return std::make_unique<Streamer>(*this); }
   uint32_t vocab_used() override { return 248077; }
 };
 
-// The mock engine with room for a prompt with tools, noting what each engine call's sampling refuses: for the row
-// after the id a step returns (`after` that id), and for the row a prompt or the server's own ids leave pending.
-struct NotingEngine : MockEngine {
-  struct Note {
-    bool ruled = false;             // the request's sampling carries header rules
-    uint32_t after = 0;             // the id the row follows (0: the prompt, or ids the server wrote)
-    bool header = false;            // the request's ids stand inside a header there (before `after`)
-    bool strict = false;            // the row may write only the ids of `only`
-    std::vector<uint32_t> banned;   // what the row may not write
-    std::vector<uint32_t> only;
-    bool refuses(uint32_t id) const {
-      return std::ranges::find(banned, id) != banned.end() || (strict && std::ranges::find(only, id) == only.end());
-    }
-    bool free() const { return !strict && banned.empty(); }
-  };
-  std::vector<Note> notes;
-  // the model's second choice: where the rules refuse the script's next id, the script goes on with these
-  std::vector<uint32_t> instead;
+// The mock engine with room for a prompt with tools.
+struct RoomyEngine : MockEngine {
   uint32_t max_len() override { return 16384; }
-  void note(const server::Sampling& s, uint32_t after, size_t next) {
-    Note n;
-    n.after = after;
-    n.ruled = s.header_rules != nullptr;
-    if (s.banned) n.banned = *s.banned;
-    if (s.seen) n.header = s.seen->call_state().header;
-    if (n.ruled) {
-      if (after != 0) n.strict = s.header_rules->row(*s.seen, std::span<const uint32_t>(&after, 1), n.banned, n.only);
-      else n.strict = s.header_rules->row(*s.seen, {}, n.banned, n.only);
-    }
-    if (!instead.empty() && next < script.size() && n.refuses(script[next])) {
-      script.resize(next);
-      script.insert(script.end(), instead.begin(), instead.end());
-      instead.clear();
-    }
-    notes.push_back(std::move(n));
-  }
-  bool fresh = false;   // the pending id is still to be drawn: a prompt's or the server's own ids' last row
-  void prefill(const std::vector<uint32_t>& ids) override {
-    MockEngine::prefill(ids);
-    fresh = true;
-  }
-  void ingest(const std::vector<uint32_t>& ids) override {
-    MockEngine::ingest(ids);
-    fresh = true;
-  }
-  uint32_t step(const server::Sampling& s) override {
-    note(s, at < script.size() ? script[at] : kEosId, at + 1);
-    fresh = false;
-    return MockEngine::step(s);
-  }
-  std::optional<uint32_t> pending_id(const server::Sampling& s) override {
-    if (std::exchange(fresh, false)) note(s, 0, at);
-    return MockEngine::pending_id(s);
-  }
-  // the first note of a row after `id`, and the last
-  const Note& first(uint32_t id) const {
-    for (const Note& n : notes)
-      if (n.after == id) return n;
-    CHECK(false);
-    return notes.front();
-  }
-  const Note& after(uint32_t id) const {
-    for (size_t i = notes.size(); i-- > 0;)
-      if (notes[i].after == id) return notes[i];
-    CHECK(false);
-    return notes.front();
-  }
 };
 
 bool has(const std::vector<uint32_t>& ids, uint32_t id) { return std::ranges::find(ids, id) != ids.end(); }
 
 struct Fixture {
-  Fixture() : server({tok, tmpl, engine}, options(), &slots) { CHECK(server.start()); }
+  Fixture() : server({tok, tmpl}, options(), slots) { CHECK(server.start()); }
   ~Fixture() { server.stop(); }
-  static server::Options options() {
-    server::Options o;
+  static ::server::Options options() {
+    ::server::Options o;
+    o.presence = *model::kMuse15.sampling.presence;
     o.host = "127.0.0.1";
     o.port = 0;
     o.served_model = "muse15";
     o.eos_ids = {kEosId};
-    o.chat_format = server::ChatFormat::for_model_type("muse_glimmer");
+    o.chat_format = &model::muse::chat_format();
     return o;
   }
   httplib::Client client() { return httplib::Client("127.0.0.1", server.bound_port()); }
@@ -220,16 +160,33 @@ struct Fixture {
   void reset() {
     engine.ingested.clear();
     engine.after_ingest.clear();
-    engine.notes.clear();
+    engine.probe = {};
+    engine.offers = 0;
     engine.instead.clear();
   }
   uint32_t id(const std::string& piece) { return tok.id_of(piece); }
+  // Whether the rules of a request keep the row behind `after` (0: the prompt) from writing `id`: what it answers with
+  // that id above the row's own next one. `nth`: which such row of the answer.
+  struct Row {
+    uint32_t after, nth = 0;
+  };
+  bool refuses(const std::function<void()>& script, const json& body, Row row, uint32_t id, float logit = 90.f) {
+    reset();
+    script();
+    engine.probe = {.after = row.after, .id = id, .nth = row.nth, .logit = logit};
+    const auto response = client().Post("/v1/chat/completions", body.dump(), "application/json");
+    CHECK(response);
+    CHECK(engine.probe.offered);
+    const bool refused = engine.probe.refused;
+    engine.probe = {};
+    return refused;
+  }
 
   MuseTok tok;
   NoTemplate tmpl;
-  NotingEngine engine;
+  RoomyEngine engine;
   EngineSlots slots{engine};
-  server::Server server;
+  ::server::Server server;
 };
 
 const json kTools = json::parse(R"([
@@ -305,10 +262,10 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: muse_server_test <tests/tokenizer/muse15>\n");
     return 2;
   }
-  const auto fmt = server::ChatFormat::for_model_type("muse_glimmer");
-  CHECK(fmt.kind == server::ChatFormat::Kind::Muse && !fmt.template_kwargs() && !fmt.string_content());
-  using server::muse_marked;
-  const std::string kM(server::muse_mark::kMessage), kE(server::muse_mark::kEom), kT(server::muse_mark::kEot);
+  const mqb::chat::Format& fmt = model::muse::chat_format();
+  CHECK(fmt.facts.renders);
+  using model::muse::muse_marked;
+  const std::string kM(model::muse::muse_mark::kMessage), kE(model::muse::muse_mark::kEom), kT(model::muse::muse_mark::kEot);
 
   // The call parser. A text's markers are given as their codes (muse_marked), which no piece splits; every case is
   // read whole and in pieces of 1, 2, 3 and 7 bytes: the same reasoning, content and calls either way.
@@ -331,28 +288,28 @@ int main(int argc, char** argv) {
     // the text with its markers as codes already (a marker spelled out in it stays text)
     const auto read_coded = [&](const std::string& text, bool eos = true, bool parse = true) {
       const auto fold = [&](size_t piece) {
-        server::MuseOutputStream stream(tools);
+        model::muse::MuseOutputStream stream(tools);
         stream.set_parse_calls(parse);
-        server::ParsedOutput out;
-        const auto apply = [&](const std::vector<server::Delta>& ds) {
-          for (const server::Delta& d : ds) {
-            if (d.kind == server::Delta::Reasoning) out.reasoning += d.text;
-            else if (d.kind == server::Delta::Content) out.content += d.text;
+        mqb::chat::ParsedOutput out;
+        const auto apply = [&](const std::vector<mqb::chat::Delta>& ds) {
+          for (const mqb::chat::Delta& d : ds) {
+            if (d.kind == mqb::chat::Delta::Reasoning) out.reasoning += d.text;
+            else if (d.kind == mqb::chat::Delta::Content) out.content += d.text;
             else out.tool_calls.push_back(d.call);
           }
         };
         for (size_t at = 0; at < text.size();) {
           size_t n = std::min(piece, text.size() - at);
-          if (text[at + n - 1] == server::muse_mark::kLead) ++n;
+          if (text[at + n - 1] == model::muse::muse_mark::kLead) ++n;
           apply(stream.push(text.substr(at, n)));
           at += n;
         }
         apply(stream.finish(eos));
         return out;
       };
-      const server::ParsedOutput whole = fold(text.size() + 1);
+      const mqb::chat::ParsedOutput whole = fold(text.size() + 1);
       for (size_t piece : {size_t(1), size_t(2), size_t(3), size_t(7)}) {
-        const server::ParsedOutput part = fold(piece);
+        const mqb::chat::ParsedOutput part = fold(piece);
         CHECK_EQ(part.reasoning, whole.reasoning);
         CHECK_EQ(part.content, whole.content);
         CHECK_EQ(part.tool_calls.size(), whole.tool_calls.size());
@@ -363,8 +320,8 @@ int main(int argc, char** argv) {
       }
       for (size_t i = 0; i < whole.tool_calls.size(); ++i)
         for (size_t j = 0; j < i; ++j) CHECK(whole.tool_calls[i].id != whole.tool_calls[j].id);
-      CHECK(whole.reasoning.find(server::muse_mark::kLead) == std::string::npos);
-      CHECK(whole.content.find(server::muse_mark::kLead) == std::string::npos);
+      CHECK(whole.reasoning.find(model::muse::muse_mark::kLead) == std::string::npos);
+      CHECK(whole.content.find(model::muse::muse_mark::kLead) == std::string::npos);
       return whole;
     };
     const auto read = [&](const std::string& text, bool eos = true, bool parse = true) {
@@ -377,7 +334,7 @@ int main(int argc, char** argv) {
     const auto param = [](const std::string& key, const std::string& value) {
       return "<atem:parameter name=\"" + key + "\">" + value + "</atem:parameter>\n";
     };
-    const auto args = [](const server::ToolCall& c) { return json::parse(c.arguments.dump()); };
+    const auto args = [](const mqb::chat::ToolCall& c) { return json::parse(c.arguments.dump()); };
     // a message to `name` with one invoke: its header's marker (a code with `coded`, else spelled out for read())
     const auto message = [&](const std::string& name, const std::string& params, bool coded = false) {
       return " to=" + name + (coded ? kM : std::string("<|message|>")) + open + invoke(name, params) + close;
@@ -625,7 +582,7 @@ int main(int argc, char** argv) {
       CHECK(b.tool_calls.empty());
       CHECK_EQ(b.content, std::string("Plain answer with <b>markup</b>."));
       // such a message is sent as it comes, not held to its end
-      server::MuseOutputStream stream(tools);
+      model::muse::MuseOutputStream stream(tools);
       const auto first = stream.push(kM + "Plain ans");
       CHECK_EQ(first.size(), size_t(1));
       CHECK_EQ(first[0].text, std::string("Plain ans"));
@@ -684,21 +641,21 @@ int main(int argc, char** argv) {
                              "</atem:function_calls><|eot|>";
     const std::vector<std::string> thinks = {" to", "=self", kM, "Think."};
     // an open answer message (thinking off, a prompt of a request that may call no tool) is closed empty, then the call
-    server::ToolOpener closed(fmt, off, "grep");
+    mqb::chat::ToolOpener closed(fmt, off, "grep");
     CHECK(closed.due());
     const std::string closed_text = closed.take();
     CHECK_EQ(closed_text, "<|eom|>" + call);
-    const auto a = server::parse_output_muse(closed_text + rest, kTools, /*in_content=*/true);
+    const auto a = model::muse::parse_output_muse(closed_text + rest, kTools, /*in_content=*/true);
     CHECK_EQ(a.tool_calls.size(), size_t(1));
     CHECK_EQ(a.tool_calls[0].name, std::string("grep"));
     CHECK(a.content.empty());
     // thinking off with the header open: the call goes on in it
-    server::ToolOpener direct(fmt, on, "grep", /*thinking=*/false);
+    mqb::chat::ToolOpener direct(fmt, on, "grep", /*thinking=*/false);
     CHECK(direct.due());
     CHECK_EQ(direct.take(), header);
-    CHECK_EQ(server::parse_output_muse(header + rest, kTools).tool_calls.size(), size_t(1));
+    CHECK_EQ(model::muse::parse_output_muse(header + rest, kTools).tool_calls.size(), size_t(1));
     // thinking on: after the reasoning's <|eom|>
-    server::ToolOpener after(fmt, on, "grep");
+    mqb::chat::ToolOpener after(fmt, on, "grep");
     CHECK(!after.due());
     for (const std::string& piece : thinks) after.push(piece);
     CHECK(!after.due());
@@ -707,60 +664,60 @@ int main(int argc, char** argv) {
     after.push(kE);
     CHECK(after.due());
     CHECK_EQ(after.take(), call);
-    const auto b = server::parse_output_muse(" to=self<|message|>Think.<|eom|>" + call + rest, kTools);
+    const auto b = model::muse::parse_output_muse(" to=self<|message|>Think.<|eom|>" + call + rest, kTools);
     CHECK_EQ(b.reasoning, std::string("Think."));
     CHECK_EQ(b.tool_calls.size(), size_t(1));
     // the server closed the reasoning and left the next header open: the call goes on in it
-    server::ToolOpener forced(fmt, on, "grep");
+    mqb::chat::ToolOpener forced(fmt, on, "grep");
     for (const std::string& piece : thinks) forced.push(piece);
-    forced.push(muse_marked(server::guard_tags(fmt, on, /*calls=*/true).close_text));
+    forced.push(muse_marked(fmt.guard_tags(on, /*calls=*/true).close_text));
     CHECK(forced.due());
     CHECK_EQ(forced.take(), header);
     // ... or opened the answer's message (a second close): closed empty first
-    server::ToolOpener again(fmt, on, "grep");
+    mqb::chat::ToolOpener again(fmt, on, "grep");
     for (const std::string& piece : thinks) again.push(piece);
-    again.push(muse_marked(server::guard_tags(fmt, on, /*calls=*/true).close_again));
+    again.push(muse_marked(fmt.guard_tags(on, /*calls=*/true).close_again));
     CHECK_EQ(again.take(), "<|eom|>" + call);
     // the model opened another message: its header is closed as an empty message first
-    server::ToolOpener other(fmt, on, "grep");
+    mqb::chat::ToolOpener other(fmt, on, "grep");
     for (const char* piece : {" to", "=user"}) other.push(piece);
     CHECK(other.due());
     const std::string other_text = other.take();
     CHECK_EQ(other_text, "<|message|><|eom|>" + call);
-    const auto c = server::parse_output_muse(" to=user" + other_text + rest, kTools);
+    const auto c = model::muse::parse_output_muse(" to=user" + other_text + rest, kTools);
     CHECK_EQ(c.tool_calls.size(), size_t(1));
     CHECK(c.content.empty());
     // ... and a header it closed itself, without a recipient, needs only the message's end
-    server::ToolOpener bare(fmt, on, "grep");
+    mqb::chat::ToolOpener bare(fmt, on, "grep");
     bare.push(kM);
     CHECK(bare.due());
     CHECK_EQ(bare.take(), "<|eom|>" + call);
-    CHECK(server::tool_call_markers(fmt).empty());
-    CHECK(!server::SystemEnd::opens(fmt, "<|begin_of_text|><|start|>system<|message|>"));
+    CHECK(fmt.call_markers().empty());
+    CHECK(!mqb::chat::SystemEnd::opens(fmt, "<|begin_of_text|><|start|>system<|message|>"));
     // the guard's close: one that leaves the header to the model where a call may follow, the answer's otherwise
-    CHECK_EQ(server::guard_tags(fmt, on, true).close_text, std::string("<|eom|><|start|>assistant"));
-    CHECK_EQ(server::guard_tags(fmt, on, true).close_again, std::string("<|eom|><|start|>assistant to=user<|message|>"));
-    CHECK_EQ(server::guard_tags(fmt, on, false).close_text, std::string("<|eom|><|start|>assistant to=user<|message|>"));
+    CHECK_EQ(fmt.guard_tags(on, true).close_text, std::string("<|eom|><|start|>assistant"));
+    CHECK_EQ(fmt.guard_tags(on, true).close_again, std::string("<|eom|><|start|>assistant to=user<|message|>"));
+    CHECK_EQ(fmt.guard_tags(on, false).close_text, std::string("<|eom|><|start|>assistant to=user<|message|>"));
     // the guard reads the reasoning's open as a code: the same text spelled out opens nothing
-    server::LoopGuard guard(server::guard_tags(fmt, on, true), /*detect=*/false, /*budget=*/0);
-    CHECK(guard.push(1, " to=self<|message|>").kind == server::GuardVerdict::None);
-    CHECK(guard.push(2, " to=self" + kM).kind == server::GuardVerdict::EndThinking);
+    mqb::chat::LoopGuard guard(fmt.guard_tags(on, true), /*detect=*/false, /*budget=*/0);
+    CHECK(guard.push(1, " to=self<|message|>").kind == mqb::chat::GuardVerdict::None);
+    CHECK(guard.push(2, " to=self" + kM).kind == mqb::chat::GuardVerdict::EndThinking);
   }
 
-  // The header rules, through the row filter the Muse adapters draw with (server::filter_probs): with thinking off
+  // The header rules, through the row filter the Muse adapters draw with (mqb::speculation::filter_probs): with thinking off
   // or under required a header holds only what the template writes for a recipient the case allows, in every
   // spelling; nothing is refused inside a message's body.
   {
     MuseTok tok;
     const uint32_t kEnd = 4000;   // the id that ends a turn, inside the rows built here
-    const server::SeenIds::CallMessages marks = server::muse_call_messages(tok);
-    const server::HeaderRules base = server::muse_header_rules(tok, {kEnd});
+    const mqb::chat::SeenIds::CallMessages marks = fmt.call_messages(tok);
+    const mqb::chat::HeaderRules base = fmt.header_rules(tok, {kEnd});
     const uint32_t to = tok.id_of(" to"), self = tok.id_of("=self"), user = tok.id_of("=user"), eq = tok.id_of("="),
                    self_word = tok.id_of("self"), user_word = tok.id_of("user"), message = tok.id_of("<|message|>");
     CHECK(has(marks.ends, tok.id_of("<|eom|>")) && marks.message == message);
     const uint32_t kVocab = 4096;
     // the row's first choice when the model wants `want` most and `next` second
-    const auto top = [&](const server::HeaderRules& rules, const server::SeenIds& seen, std::vector<uint32_t> tail,
+    const auto top = [&](const mqb::chat::HeaderRules& rules, const mqb::chat::SeenIds& seen, std::vector<uint32_t> tail,
                          uint32_t want, uint32_t next) {
       std::vector<float> logits(kVocab, 0.0f);
       logits[next] = 5.0f;
@@ -768,22 +725,22 @@ int main(int argc, char** argv) {
       server::Sampling s;
       s.rule(rules, seen);
       CHECK(!s.greedy && s.top_k == 1);
-      return server::filter_probs(logits.data(), kVocab, s, tail).ids.at(0);
+      return mqb::speculation::filter_probs(logits.data(), kVocab, s, tail).ids.at(0);
     };
     const auto rules_for = [&](const char* tools, bool no_self, bool call_first) {
-      server::HeaderRules rules = base;
-      server::muse_request_rules(tok, rules, ojson::parse(tools), no_self, call_first);
+      mqb::chat::HeaderRules rules = base;
+      fmt.request_rules(tok, rules, ojson::parse(tools), no_self, call_first);
       return rules;
     };
     const auto seen_after = [&](const std::string& text) {
-      server::SeenIds seen;
+      mqb::chat::SeenIds seen;
       seen.exempt_call_messages(&marks, /*header_open=*/true);
       for (uint32_t id : tok.encode(text)) seen.add_output(id);
       return seen;
     };
     const char* plain_tools = R"([{"type":"function","function":{"name":"edit"}}])";
-    const server::HeaderRules off = rules_for(plain_tools, /*no_self=*/true, false);
-    const server::HeaderRules on = rules_for(plain_tools, /*no_self=*/false, false);
+    const mqb::chat::HeaderRules off = rules_for(plain_tools, /*no_self=*/true, false);
+    const mqb::chat::HeaderRules on = rules_for(plain_tools, /*no_self=*/false, false);
     // in the open header after " to": "=self" is refused with thinking off, taken with it on
     CHECK_EQ(top(off, seen_after(" to"), {}, self, user), user);
     CHECK_EQ(top(on, seen_after(" to"), {}, self, user), self);
@@ -805,11 +762,11 @@ int main(int argc, char** argv) {
     CHECK_EQ(top(off, seen_after(call + "=self)\nkey"), {}, self, eq), self);
     CHECK_EQ(top(off, seen_after(call), {tok.id_of("x")}, self, eq), self);
     CHECK_EQ(top(off, seen_after(" to=user<|message|>Set x"), {}, self, eq), self);
-    const server::HeaderRules required = rules_for(plain_tools, false, /*call_first=*/true);
+    const mqb::chat::HeaderRules required = rules_for(plain_tools, false, /*call_first=*/true);
     CHECK_EQ(top(required, seen_after(call + "=self)\nusername"), {}, user, eq), user);
     // a tool whose name begins with the recipient stays reachable: "=self" is its header too, and only the header's
     // close after the bare recipient is refused
-    const server::HeaderRules named =
+    const mqb::chat::HeaderRules named =
         rules_for(R"([{"type":"function","function":{"name":"self_check"}},{"name":"user_search"}])", true, true);
     CHECK_EQ(top(named, seen_after(" to"), {}, self, user), self);
     CHECK_EQ(top(named, seen_after(" to"), {}, user, self), user);
@@ -860,7 +817,7 @@ int main(int argc, char** argv) {
       size_t closed[2] = {0, 0};
       for (int i = 0; i < 20000; ++i) {
         const int which = i & 1;
-        const server::HeaderRules& rules = which ? required : off;
+        const mqb::chat::HeaderRules& rules = which ? required : off;
         // a header of the template, as written or with one id changed, added or dropped; or any ids
         std::vector<uint32_t> header = tok.encode(written[rng() % written.size()]);
         switch (rng() % 5) {
@@ -872,7 +829,7 @@ int main(int argc, char** argv) {
             header.resize(1 + rng() % 5);
             for (uint32_t& id : header) id = pool[rng() % pool.size()];
         }
-        const server::SeenIds seen = seen_after("");
+        const mqb::chat::SeenIds seen = seen_after("");
         std::vector<uint32_t> banned, only;
         const bool strict = rules.row(seen, header, banned, only);
         const bool closes = strict ? has(only, message) : !has(banned, message);
@@ -888,17 +845,17 @@ int main(int argc, char** argv) {
   // that ends it, so the markers and names a second call writes again cost nothing; reasoning and answers are counted.
   {
     enum : uint32_t { kStart = 1, kMessage, kEom, kEot, kAssistant, kTo, kSelf, kUser, kEq, kGrep, kLt, kAtem, kWord };
-    server::SeenIds::CallMessages marks;
+    mqb::chat::SeenIds::CallMessages marks;
     marks.start = kStart;
     marks.message = kMessage;
     marks.ends = {kEom, kEot};
     marks.plain = {{}, {kAssistant}, {kTo, kSelf}, {kAssistant, kTo, kSelf}, {kTo, kUser}, {kAssistant, kTo, kUser}};
-    const auto row = [&](const server::SeenIds& seen, std::span<const uint32_t> tail = {}) {
+    const auto row = [&](const mqb::chat::SeenIds& seen, std::span<const uint32_t> tail = {}) {
       std::vector<float> logits(16, 0.0f);
-      server::apply_additive_penalties(logits.data(), 16, &seen, tail, 0.5f, 0.0f, /*presence_exempt=*/true, false);
+      mqb::speculation::apply_additive_penalties(logits.data(), 16, &seen, tail, 0.5f, 0.0f, /*presence_exempt=*/true, false);
       return logits;
     };
-    server::SeenIds seen;
+    mqb::chat::SeenIds seen;
     seen.exempt_call_messages(&marks, /*header_open=*/true);
     // " to=self<|message|> word <|eom|>": the word is counted, the header is not
     for (uint32_t id : {kTo, kSelf, kMessage, kWord}) seen.add_output(id);
@@ -932,10 +889,10 @@ int main(int argc, char** argv) {
     CHECK_EQ(answer[kTo], 0.0f);
     // a client's own penalty counts every generated id
     std::vector<float> all(16, 0.0f);
-    server::apply_additive_penalties(all.data(), 16, &seen, {}, 0.5f, 0.0f, false, false);
+    mqb::speculation::apply_additive_penalties(all.data(), 16, &seen, {}, 0.5f, 0.0f, false, false);
     CHECK_EQ(all[kAtem], -0.5f);
     // a prompt that opened the answer's message: the output starts in counted text
-    server::SeenIds open_answer;
+    mqb::chat::SeenIds open_answer;
     open_answer.exempt_call_messages(&marks, /*header_open=*/false);
     open_answer.add_output(kWord);
     CHECK_EQ(row(open_answer)[kWord], -0.5f);
@@ -944,7 +901,7 @@ int main(int argc, char** argv) {
   // Reference Jinja oracle (used only for byte-for-byte parity assertions; Server runs with NoTemplate).
   chat::Template ref(argv[1]);
   Fixture f;
-  const json kOffLow = {{"enable_thinking", false}, {"reasoning_effort", server::kMuseThinkingOffEffort}};
+  const json kOffLow = {{"enable_thinking", false}, {"reasoning_effort", model::muse::kMuseThinkingOffEffort}};
 
   // the template's text for a request with thinking off and no tools: the reasoning's recipient is not offered
   const auto no_self = [](std::string prompt) {
@@ -1147,91 +1104,86 @@ int main(int argc, char** argv) {
 
   // 3b. ... and what keeps the reasoning off there. The request's sampling carries the header rules, which the
   // engine's rows read as the Muse adapters' do: "=self" is refused in a header, in either spelling, and nowhere
-  // else - a call's arguments are the model's own. A reasoning message the model still opens is closed at once, the
-  // next header left to the model; a second one opens the answer.
+  // else - a call's arguments are the model's own.
   {
     const uint32_t to = f.id(" to"), self = f.id("=self"), user = f.id("=user"), eq = f.id("=");
+    const json off = {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools}, {"chat_template_kwargs", kOff},
+                      {"temperature", 0.0}};
+    const auto widget = [&] {
+      f.script(" to=grep<|message|><atem:function_calls>\n<atem:invoke name=\"grep\">\n"
+               "<atem:parameter name=\"pattern\">Widget(parent=self) key=self.key name=user</atem:parameter>\n"
+               "</atem:invoke>\n</atem:function_calls>");
+    };
     f.reset();
-    f.script(" to=grep<|message|><atem:function_calls>\n<atem:invoke name=\"grep\">\n"
-             "<atem:parameter name=\"pattern\">Widget(parent=self) key=self.key name=user</atem:parameter>\n"
-             "</atem:invoke>\n</atem:function_calls>");
-    const Reply r = post(f, {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools},
-                             {"chat_template_kwargs", kOff}, {"temperature", 0.0}});
+    widget();
+    const Reply r = post(f, off);
     CHECK_EQ(r.calls.size(), size_t(1));
     CHECK_EQ(args_of(r.calls.at(0)).at("pattern").get<std::string>(), std::string("Widget(parent=self) key=self.key name=user"));
-    const auto first_to = std::ranges::find_if(f.engine.notes, [&](const NotingEngine::Note& n) { return n.after == to; });
-    CHECK(first_to != f.engine.notes.end() && first_to->ruled);
-    CHECK(first_to->refuses(self));                   // the header's recipient
-    CHECK(!first_to->refuses(user) && !first_to->refuses(eq));
+    CHECK(f.refuses(widget, off, {to}, self));   // the header's recipient
+    CHECK(!f.refuses(widget, off, {to}, user) && !f.refuses(widget, off, {to}, eq));
     for (const char* inside : {"parent", "key", "Widget", "pattern"})   // rows inside the call's body
-      CHECK(f.engine.after(f.id(inside)).free());
-    CHECK(f.engine.notes.front().strict && !f.engine.notes.front().refuses(to));   // the row after the prompt
-    CHECK(f.engine.notes.front().refuses(self) && f.engine.notes.front().refuses(f.id("<|message|>")));
+      for (const uint32_t id : {self, kEosId}) CHECK(!f.refuses(widget, off, {f.id(inside)}, id));
+    CHECK(f.refuses(widget, off, {0}, self) && f.refuses(widget, off, {0}, f.id("<|message|>")));   // after the prompt
+    f.reset();
+    f.script("unused");
+    f.engine.script[0] = self;   // ... where the header's " to" is the one id let through
+    f.engine.instead = f.ended(f.tok.encode(" to=grep<|message|>" + kGrepCall));
+    CHECK_EQ(post(f, off).calls.size(), size_t(1));
+    CHECK(f.engine.instead.empty());
 
     // the other spelling: after " to" and "=" the word "self" is refused
-    f.reset();
-    f.engine.script = {to, eq, f.id("grep")};
-    for (uint32_t id : f.ended(f.tok.encode("<|message|>" + kGrepCall))) f.engine.script.push_back(id);
-    (void)post(f, {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools}, {"chat_template_kwargs", kOff},
-                   {"temperature", 0.0}});
-    CHECK(f.engine.first(eq).refuses(f.id("self")));
-    CHECK(!f.engine.first(eq).refuses(f.id("grep")));
+    const auto apart = [&] {
+      f.engine.script = {to, eq, f.id("grep")};
+      for (uint32_t id : f.ended(f.tok.encode("<|message|>" + kGrepCall))) f.engine.script.push_back(id);
+    };
+    CHECK(f.refuses(apart, off, {eq}, f.id("self")));
+    CHECK(!f.refuses(apart, off, {eq}, f.id("read")));
 
     // a sampled request carries the rules too, with nothing refused while its reasoning is allowed; a greedy one
     // with thinking on and no budget carries none and keeps the engine's own choice
+    const auto thinks = [&] {
+      f.script(" to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Answer.");
+    };
+    const json sampled = {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools}, {"temperature", 1.0}, {"seed", 1}};
+    for (const uint32_t nth : {0u, 1u}) CHECK(!f.refuses(thinks, sampled, {to, nth}, nth == 0 ? user : self));
     f.reset();
-    f.script(" to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Answer.");
-    (void)post(f, {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools}, {"temperature", 1.0}, {"seed", 1}});
-    CHECK(f.engine.after(to).ruled && f.engine.after(to).free());
-    f.reset();
-    f.script(" to=self<|message|>Think.<|eom|><|start|>assistant to=user<|message|>Answer.");
+    thinks();
     const Reply on = post(f, {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools}, {"temperature", 0.0}});
-    CHECK(!f.engine.after(to).ruled);
+    CHECK_EQ(f.engine.offers, size_t(0));   // no row is read for it
     CHECK_EQ(on.reasoning, std::string("Think."));
     // ... and none without tools
-    f.reset();
-    f.script("Direct answer.");
-    (void)post(f, {{"model", "muse15"}, {"messages", kMessages}, {"chat_template_kwargs", kOff}, {"temperature", 1.0}});
-    for (const NotingEngine::Note& n : f.engine.notes) CHECK(!n.ruled && n.free());
+    const json plain = {{"model", "muse15"}, {"messages", kMessages}, {"chat_template_kwargs", kOff}, {"temperature", 1.0}};
+    for (const uint32_t id : {self, f.id("<|message|>"), kEosId})
+      CHECK(!f.refuses([&] { f.script("Direct answer."); }, plain, {0}, id));
 
     // a tool whose name begins with the recipient: "=self" stays, the header's close after it is refused
     f.reset();
     const json self_tools = json::parse(R"([{"type":"function","function":{"name":"self_check","parameters":
       {"type":"object","properties":{}}}}])");
-    f.script(" to=self_check<|message|><atem:function_calls>\n<atem:invoke name=\"self_check\">\n</atem:invoke>\n"
-             "</atem:function_calls>");
-    const Reply named = post(f, {{"model", "muse15"}, {"messages", kMessages}, {"tools", self_tools},
-                                 {"chat_template_kwargs", kOff}, {"temperature", 0.0}});
+    const auto check = [&] {
+      f.script(" to=self_check<|message|><atem:function_calls>\n<atem:invoke name=\"self_check\">\n</atem:invoke>\n"
+               "</atem:function_calls>");
+    };
+    const json self_off = {{"model", "muse15"}, {"messages", kMessages}, {"tools", self_tools},
+                           {"chat_template_kwargs", kOff}, {"temperature", 0.0}};
+    check();
+    const Reply named = post(f, self_off);
     CHECK_EQ(named.calls.size(), size_t(1));
-    const auto named_to = std::ranges::find_if(f.engine.notes, [&](const NotingEngine::Note& n) { return n.after == to; });
-    CHECK(named_to != f.engine.notes.end() && !named_to->refuses(self));
-    const auto named_self = std::ranges::find_if(f.engine.notes, [&](const NotingEngine::Note& n) { return n.after == self; });
-    CHECK(named_self != f.engine.notes.end() && named_self->refuses(f.id("<|message|>")));
+    CHECK(!f.refuses(check, self_off, {to}, self));
+    CHECK(f.refuses(check, self_off, {self}, f.id("<|message|>")));
 
-    // the model opens its reasoning all the same (the engine here is scripted): closed at once, a call follows
+    // a model that wants its reasoning in every header gets another recipient
+    const auto wants_self = [&] {
+      f.script(" to=self<|message|>Let me");
+      f.engine.instead = f.tok.encode("=grep<|message|>" + kGrepCall);
+      f.engine.instead.push_back(kEosId);
+    };
     f.reset();
-    f.script(" to=self<|message|>Let me");
-    f.engine.after_ingest = f.ended(f.tok.encode(" to=grep<|message|>" + kGrepCall));
-    const Reply c = post(f, {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools},
-                             {"chat_template_kwargs", kOff}, {"temperature", 0.0}});
-    CHECK_EQ(f.engine.ingested.size(), size_t(1));
-    CHECK(f.engine.ingested[0] == f.tok.encode(kFree));
-    CHECK(c.reasoning.empty());
+    wants_self();
+    const Reply c = post(f, off);
+    CHECK(f.engine.ingested.empty() && c.reasoning.empty());
     CHECK_EQ(c.finish, std::string("tool_calls"));
     CHECK_EQ(c.calls.size(), size_t(1));
-
-    f.reset();
-    f.script(" to=self<|message|>");
-    f.engine.after_ingest = f.tok.encode(" to=self<|message|>");   // the model opens its reasoning after every close
-    auto client = f.client();
-    const json body = {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools}, {"chat_template_kwargs", kOff},
-                       {"temperature", 0.0}, {"max_tokens", 48}};
-    const auto response = client.Post("/v1/chat/completions", body.dump(), "application/json");
-    CHECK(response);
-    CHECK_EQ(response->status, 200);
-    CHECK(f.engine.ingested.size() >= 2);
-    CHECK(f.engine.ingested[0] == f.tok.encode(kFree));
-    CHECK(f.engine.ingested[1] == f.tok.encode(kAnswer));
   }
 
   // 3c. A reasoning budget (thinking on): with tools the close leaves the next header to the model, a call follows
@@ -1239,29 +1191,35 @@ int main(int argc, char** argv) {
   // The row the close leaves pending stands after the close: inside the header, where no penalty acts.
   for (const double temperature : {0.0, 1.0}) {
     const uint32_t to = f.id(" to"), self = f.id("=self");
+    const auto long_thought = [&] {
+      f.script(" to=self<|message|>a b c d e f g h");
+      f.engine.after_ingest = f.ended(f.tok.encode(" to=grep<|message|>" + kGrepCall));
+    };
+    const json body = {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools}, {"reasoning_budget_tokens", 3},
+                       {"temperature", temperature}, {"seed", 1}};
     f.reset();
-    f.script(" to=self<|message|>a b c d e f g h");
-    f.engine.after_ingest = f.ended(f.tok.encode(" to=grep<|message|>" + kGrepCall));
-    const Reply r = post(f, {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools},
-                             {"reasoning_budget_tokens", 3}, {"temperature", temperature}, {"seed", 1}});
+    long_thought();
+    const Reply r = post(f, body);
     CHECK_EQ(f.engine.ingested.size(), size_t(1));
     CHECK(f.engine.ingested[0] == f.tok.encode(kFree));
     CHECK_EQ(r.reasoning, std::string("a b"));
     CHECK_EQ(r.finish, std::string("tool_calls"));
     CHECK_EQ(r.calls.size(), size_t(1));
     // the first " to" (before the close) and the last (after it)
-    const auto first = std::ranges::find_if(f.engine.notes, [&](const NotingEngine::Note& n) { return n.after == to; });
-    CHECK(first != f.engine.notes.end() && first->ruled && !first->refuses(self));
-    CHECK(f.engine.after(to).refuses(self));
-    // the pending row right after the server's ids
-    bool seen_pending = false;
-    for (size_t i = 1; i < f.engine.notes.size(); ++i) {
-      const NotingEngine::Note& n = f.engine.notes[i];
-      if (n.after != 0 || f.engine.notes[i - 1].after == 0) continue;
-      CHECK(n.header);
-      seen_pending = true;
+    CHECK(!f.refuses(long_thought, body, {to, 0}, f.id("=user")));
+    CHECK(f.refuses(long_thought, body, {to, 1}, self));
+    // the server's own loop penalty (0.5, sampled requests) takes the lead of an id already written: "a" in the
+    // reasoning, but not the "=" of the header the close leaves open
+    if (temperature > 0) {
+      const auto equals = [&] {
+        long_thought();
+        f.script(" to=self<|message|>a=b c d e f g h");
+      };
+      json best = body;
+      best["top_k"] = 1;
+      CHECK(f.refuses(equals, best, {f.id("=")}, f.id("a"), 80.2f));
+      CHECK(f.refuses(equals, best, {to, 1}, f.id("=user"), 79.8f));
     }
-    CHECK(seen_pending);
   }
   {
     f.reset();
@@ -1317,22 +1275,25 @@ int main(int argc, char** argv) {
 
     // required with several tools: the rules, row by row
     const uint32_t to = f.id(" to"), user = f.id("=user"), self = f.id("=self");
+    const auto four = [&] {
+      f.script(" to=self<|message|>Think.<|eom|><|start|>assistant to=commentary<|message|>On it.<|eom|>"
+               "<|start|>assistant to=grep<|message|>" + kGrepCall + "<|eom|><|start|>assistant to=user<|message|>Done.");
+    };
+    const json forced = {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools}, {"tool_choice", "required"},
+                         {"temperature", 0.0}};
     f.reset();
-    f.script(" to=self<|message|>Think.<|eom|><|start|>assistant to=commentary<|message|>On it.<|eom|>"
-             "<|start|>assistant to=grep<|message|>" + kGrepCall + "<|eom|><|start|>assistant to=user<|message|>Done.");
-    const Reply required = post(f, {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools},
-                                    {"tool_choice", "required"}, {"temperature", 0.0}});
+    four();
+    const Reply required = post(f, forced);
     CHECK(f.engine.ingested.empty());
     CHECK_EQ(required.reasoning, std::string("Think."));
     CHECK_EQ(required.calls.size(), size_t(1));
     CHECK_EQ(required.content, std::string("On it.\n\nDone."));
-    const auto first = std::ranges::find_if(f.engine.notes, [&](const NotingEngine::Note& n) { return n.after == to; });
-    CHECK(first != f.engine.notes.end() && first->refuses(user) && !first->refuses(self));
-    CHECK(f.engine.after(f.id("Think")).refuses(kEosId));     // no end of the turn in the reasoning
-    CHECK(f.engine.after(f.id("On")).refuses(kEosId));        // ... nor in a commentary
-    CHECK(!f.engine.after(f.id("foo")).refuses(kEosId));      // the call's message may end it
-    CHECK(f.engine.after(f.id("Done")).free());                   // after the call: the answer, and its end
-    CHECK(!f.engine.after(to).refuses(user));
+    CHECK(f.refuses(four, forced, {to, 0}, user) && !f.refuses(four, forced, {to, 0}, self));
+    CHECK(f.refuses(four, forced, {f.id("Think")}, kEosId));   // no end of the turn in the reasoning
+    CHECK(f.refuses(four, forced, {f.id("On")}, kEosId));      // ... nor in a commentary
+    CHECK(!f.refuses(four, forced, {f.id("foo")}, kEosId));    // the call's message may end it
+    CHECK(!f.refuses(four, forced, {f.id("Done")}, kEosId));   // after the call: the answer, and its end
+    CHECK(f.refuses(four, forced, {to, 1}, user) && !f.refuses(four, forced, {to, 3}, self));
 
     // required, three tools, a model that wants to answer and writes the user's header with another separator
     // (" to" ":user" <|message|> and a joke): the id after " to" is refused, the model's next choice is a tool's
@@ -1364,7 +1325,6 @@ int main(int argc, char** argv) {
           if (!thinks) body["chat_template_kwargs"] = kOff;
           const Reply r = post(f, body);
           CHECK(f.engine.instead.empty());   // the rule refused ":user"
-          CHECK(f.engine.after(to).refuses(colon_user) && f.engine.after(to).strict);
           CHECK_EQ(r.finish, std::string("tool_calls"));
           CHECK_EQ(r.calls.size(), size_t(1));
           CHECK_EQ(r.calls.at(0).at("function").at("name").get<std::string>(), std::string("send_mail"));
@@ -1387,20 +1347,21 @@ int main(int argc, char** argv) {
       f.reset();
     }
 
-    // required, the reasoning closed twice: neither close opens the answer
+    // required, the reasoning closed by its budget: the close leaves the header to the model, and no second reasoning
+    // or answer opens there
     f.reset();
     f.script(" to=self<|message|>a b c d e f g h");
-    f.engine.after_ingest = f.tok.encode(" to=self<|message|>a b c d e f g h");
-    {
-      auto client = f.client();
-      const json body = {{"model", "muse15"}, {"messages", kMessages}, {"tools", kTools}, {"tool_choice", "required"},
-                         {"reasoning_budget_tokens", 3}, {"temperature", 0.0}, {"max_tokens", 64}};
-      const auto response = client.Post("/v1/chat/completions", body.dump(), "application/json");
-      CHECK(response);
-      CHECK_EQ(response->status, 200);
-      CHECK(f.engine.ingested.size() >= 2);
-      for (const std::vector<uint32_t>& written : f.engine.ingested) CHECK(written == f.tok.encode(kFree));
-    }
+    f.engine.after_ingest = f.ended(f.tok.encode(" to=grep<|message|>" + kGrepCall));
+    json closed = forced;
+    closed["reasoning_budget_tokens"] = 3;
+    CHECK_EQ(post(f, closed).calls.size(), size_t(1));
+    CHECK_EQ(f.engine.ingested.size(), size_t(1));
+    CHECK(f.engine.ingested[0] == f.tok.encode(kFree));
+    const auto thought = [&] {
+      f.script(" to=self<|message|>a b c d e f g h");
+      f.engine.after_ingest = f.ended(f.tok.encode(" to=grep<|message|>" + kGrepCall));
+    };
+    CHECK(f.refuses(thought, closed, {to, 1}, self) && f.refuses(thought, closed, {to, 1}, user));
 
     f.reset();
     f.script(" to=grep<|message|>" + kGrepCall);
@@ -1421,34 +1382,13 @@ int main(int argc, char** argv) {
     CHECK_EQ(response->status, 400);
   }
 
-  // 5. Image pad expansion with Muse <|image_start|> / <|image_end|> wrap tokens.
-  {
-    const uint32_t kPad = 200092, kStart = 200080, kEnd = 200081;
-    const std::vector<uint32_t> prompt = {10, 20, kPad, 30};
-    const auto padded = server::expand_pads(prompt, {4}, kPad, {kStart, kEnd});
-    const std::vector<uint32_t> want_ids = {10, 20, kStart, kPad, kPad, kPad, kPad, kEnd, 30};
-    CHECK(padded == want_ids);
-
-    server::VisionIface::Image im;
-    im.grid_t = 1;
-    im.grid_h = 4;
-    im.grid_w = 4;
-    im.digest.fill(0x5a);
-    im.features = std::make_shared<const std::vector<uint16_t>>(4 * 8, uint16_t(0x3f80));
-    const server::ImagePrompt ip = server::expand_inkling_images(prompt, {im}, kPad, 2, {kStart, kEnd});
-    CHECK(ip.ids == want_ids);
-    CHECK(ip.media && ip.media->pos.empty() && ip.media->shift == 0);
-    CHECK_EQ(ip.media->rows.size(), size_t(1));
-    CHECK_EQ(ip.media->rows[0].at, 3u);  // index 3 = first <|patch|> right after <|image_start|>
-  }
-
-  // 6. Byte-for-byte parity between native server::muse_prompt and chat_template.jinja across rich edge cases.
+  // 5. Byte-for-byte parity between native model::muse::muse_prompt and chat_template.jinja across rich edge cases.
   {
     auto check_parity = [&](const char* label, const ojson& msgs, const ojson& tools, const json& kwargs,
                             const json& top_effort = nullptr, bool think = true,
                             std::vector<std::string>* imgs = nullptr) {
-      const server::MuseControls ctrl = server::muse_controls(kwargs, top_effort, think);
-      const std::string got = server::muse_prompt(msgs, tools, ctrl, imgs);
+      const model::muse::MuseControls ctrl = model::muse::muse_controls(kwargs, top_effort, think);
+      const std::string got = model::muse::muse_prompt(msgs, tools, ctrl, imgs);
       json jkw = kwargs.is_object() ? kwargs : json::object();
       jkw["reasoning_effort"] = ctrl.effort;   // the request's, or the one thinking off names
       // thinking off opens the answer's message only where no tool can be called
@@ -1532,19 +1472,19 @@ int main(int argc, char** argv) {
     bool threw = false;
     try {
       const ojson bad_tool = ojson::parse(R"([{"role":"tool","content":"orphan"}])");
-      (void)server::muse_prompt(bad_tool, ojson(), server::muse_controls(json::object(), nullptr, true));
+      (void)model::muse::muse_prompt(bad_tool, ojson(), model::muse::muse_controls(json::object(), nullptr, true));
     } catch (const std::invalid_argument&) {
       threw = true;
     }
     CHECK(threw);
   }
 
-  // 7. A session's history. The prompt of turn n + 1 begins with the prompt of turn n followed by the turn as the
+  // 6. A session's history. The prompt of turn n + 1 begins with the prompt of turn n followed by the turn as the
   // model wrote it - what a prefix cache hit needs - where the client sends the turn back whole: its reasoning, the
   // text before its calls, each call in a message of its own, a tool result of several parts, images of earlier turns.
   {
-    const server::MuseControls ctrl = server::muse_controls({{"current_date", "2026-12-24"}}, nullptr, true);
-    const auto render = [&](const ojson& msgs) { return server::muse_prompt(msgs, kOrderedTools, ctrl); };
+    const model::muse::MuseControls ctrl = model::muse::muse_controls({{"current_date", "2026-12-24"}}, nullptr, true);
+    const auto render = [&](const ojson& msgs) { return model::muse::muse_prompt(msgs, kOrderedTools, ctrl); };
     const auto call = [](const std::string& name, const std::string& params) {
       return "<atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n" + params + "</atem:invoke>\n</atem:function_calls>";
     };
@@ -1559,11 +1499,11 @@ int main(int argc, char** argv) {
                      "<atem:parameter name=\"limit\">5</atem:parameter>\n") +
         "<|eom|><|start|>assistant to=read<|message|>" +
         call("read", "<atem:parameter name=\"path\">main.cc</atem:parameter>\n") + "<|eot|>";
-    const server::ParsedOutput o1 = server::parse_output_muse(t1, kTools);
+    const mqb::chat::ParsedOutput o1 = model::muse::parse_output_muse(t1, kTools);
     CHECK_EQ(o1.tool_calls.size(), size_t(2));
     ojson turn = {{"role", "assistant"}, {"reasoning_content", o1.reasoning}, {"content", o1.content},
                   {"tool_calls", ojson::array()}};
-    for (const server::ToolCall& c : o1.tool_calls)
+    for (const mqb::chat::ToolCall& c : o1.tool_calls)
       turn["tool_calls"].push_back({{"id", c.id}, {"type", "function"}, {"function", {{"name", c.name}, {"arguments", c.arguments}}}});
     msgs.push_back(turn);
     msgs.push_back({{"role", "tool"}, {"tool_call_id", o1.tool_calls[0].id},
@@ -1576,7 +1516,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(p2, ref.render(msgs, kOrderedTools, true, {{"current_date", "2026-12-24"}}));
     // turn 2: the answer
     const std::string t2 = " to=user<|message|>It is declared in main.cc.<|eot|>";
-    msgs.push_back({{"role", "assistant"}, {"content", server::parse_output_muse(t2, kTools).content}});
+    msgs.push_back({{"role", "assistant"}, {"content", model::muse::parse_output_muse(t2, kTools).content}});
     msgs.push_back({{"role", "user"}, {"content", "Thanks."}});
     const std::string p3 = render(msgs);
     CHECK(p3.starts_with(p2 + t2));
@@ -1591,13 +1531,13 @@ int main(int argc, char** argv) {
     const ojson first = ojson::parse(R"([{"role":"user","content":"Find foo."}])");
     const std::string q1 = render(first);
     const auto next = [&](const std::string& text) {
-      const server::ParsedOutput o = server::parse_output_muse(text, kTools);
+      const mqb::chat::ParsedOutput o = model::muse::parse_output_muse(text, kTools);
       ojson m = first;
       ojson a = {{"role", "assistant"}, {"reasoning_content", o.reasoning}, {"content", o.content}};
-      for (const server::ToolCall& c : o.tool_calls)
+      for (const mqb::chat::ToolCall& c : o.tool_calls)
         a["tool_calls"].push_back({{"id", c.id}, {"type", "function"}, {"function", {{"name", c.name}, {"arguments", c.arguments}}}});
       m.push_back(a);
-      for (const server::ToolCall& c : o.tool_calls)
+      for (const mqb::chat::ToolCall& c : o.tool_calls)
         m.push_back({{"role", "tool"}, {"tool_call_id", c.id}, {"content", "ok"}});
       if (o.tool_calls.empty()) m.push_back({{"role", "user"}, {"content", "And?"}});
       return m;

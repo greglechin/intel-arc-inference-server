@@ -1,7 +1,7 @@
-// on Qwen3.8 tp: the folded crossing with tp_send as the row-parallel linear's tail (gemm_sm _tf at M 1 and the
-// verify rows M 2..8, the rows the capture binds, kernels::pool_plain_tuning at M 1: TP_FOLD_SEND,
-// src/kernels/tp_fold_send.h) is BITWISE the unfolded path (the plain linear,
-// tp_send, tp_res_fold) on one card: two "cards" A (rank 0) and B (rank 1) on the same device, each its own random int4
+// on Qwen3.8 tp: the folded crossing with cards_step_send as the row-parallel linear's tail (linear_rows _tf at M 1 and the
+// verify rows M 2..8, the rows the capture binds, kernels::linear::pool_plain_tuning at M 1: TP_FOLD_SEND,
+// src/kernels/cards/fold_send.h) is BITWISE the unfolded path (the plain linear,
+// cards_step_send, cards_step_fold) on one card: two "cards" A (rank 0) and B (rank 1) on the same device, each its own random int4
 // weights and rows at a TP card's out_proj / o_proj (3072 x 5120) and down (8704 x 5120), S 4, each sending into the
 // other's landing buffer (the fake peer), both folding into the same starting residual. After each of three replays
 // (slots 1, 0, 1), per side: the residual, the sums of squares, the folded row (`own`) and the call's landing data words
@@ -21,8 +21,9 @@
 
 #include "common/bf16.h"
 #include "common/int4.h"
+#include "kernels/cards/kernels.h"
 #include "kernels/kernels.h"
-#include "kernels/tp_kernels.h"
+#include "kernels/linear/kernels.h"
 #include "l0/cmdlist.h"
 #include "l0/context.h"
 #include "l0/fence.h"
@@ -30,12 +31,12 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 #include "l0/queue.h"
-#include "runtime/tp_protocol.h"
+#include "mqb/fiber/tp_protocol.h"
 
 namespace {
-namespace tp = runtime::tp;
+namespace tp = mqb::fiber::tp;
 constexpr uint32_t kN = 5120, kS = 4, kSpin = 1u << 22, kCalls = 3;
-constexpr uint32_t kWgsPerChunk = kN / tp::kFoldG / 64 * kS;   // tp_fold_send.h TPF_WGS
+constexpr uint32_t kWgsPerChunk = kN / tp::kFoldG / 64 * kS;   // cards/fold_send.h TPF_WGS
 
 int failures = 0;
 void report(const std::string& what, bool ok) {
@@ -107,21 +108,22 @@ void run_shape(Dev& d, uint32_t M, uint32_t K) {
     f.push_back(std::make_unique<Side>(d, M, L, r0));
   }
 
-  // The linear the capture binds at M (gemm_sm where the shape is built at M 1, else gemv; gemm_sm at the verify
+  // The linear the capture binds at M (linear_rows where the shape is built at M 1, else linear_step_int4; linear_rows at the verify
   // rows), plain and with the send as its tail.
-  const kernels::SmallMTuning* t =
-      M > 1 ? kernels::small_m_tuning(K, kN, kS, 0) : kernels::pool_plain_tuning(K, kN, kS, 0);
+  const kernels::linear::SmallMTuning* t =
+      M > 1 ? kernels::linear::small_m_tuning(K, kN, kS, 0) : kernels::linear::pool_plain_tuning(K, kN, kS, 0);
   if (M > 1 && !t) {
-    report("no gemm_sm row for " + std::to_string(K) + " x " + std::to_string(kN), false);
+    report("no linear_rows row for " + std::to_string(K) + " x " + std::to_string(kN), false);
     return;
   }
-  const std::string lin = t ? kernels::gemm_sm_variant(M, *t) : kernels::gemv_variant(M, K, kN, kS, 0);
-  const char* entry = t ? "gemm_sm" : "gemv";
+  const std::string lin = t ? kernels::linear::gemm_sm_variant(M, *t) : kernels::linear::gemv_variant(M, K, kN, kS, 0);
+  const char* entry = t ? "linear_rows" : "linear_step_int4";
   l0::Module lm(d.ctx, kernels::path(lin));
-  l0::Module lfm(d.ctx, kernels::path(kernels::tp_fold_send_variant(lin, t != nullptr)));
+  l0::Module lfm(d.ctx, kernels::path(kernels::linear::tp_fold_send_variant(lin, t != nullptr)));
   std::vector<std::unique_ptr<l0::Module>> xm;
   for (uint32_t r = 0; r < 2; ++r)
-    xm.push_back(std::make_unique<l0::Module>(d.ctx, kernels::path(kernels::tp_cross_variant(M, kN, tp::kFoldG, kS, true, r))));
+    xm.push_back(std::make_unique<l0::Module>(d.ctx, kernels::path(kernels::cards::tp_cross_variant(M, kN, tp::kFoldG,
+        kS, r))));
   std::vector<std::unique_ptr<l0::Kernel>> ks;
   const auto mk = [&](l0::Module& m, const char* e, uint32_t wg) -> l0::Kernel& {
     ks.push_back(std::make_unique<l0::Kernel>(m, e));
@@ -137,7 +139,7 @@ void run_shape(Dev& d, uint32_t M, uint32_t K) {
     return k;
   };
   const auto fold = [&](uint32_t r, const Side& me) -> l0::Kernel& {
-    l0::Kernel& k = mk(*xm[r], "tp_res_fold", 256);
+    l0::Kernel& k = mk(*xm[r], "cards_step_fold", 256);
     k.arg_ptr(0, me.own.ptr());
     k.arg_ptr(1, me.land.ptr());
     k.arg_ptr(2, me.resid.ptr());
@@ -148,9 +150,9 @@ void run_shape(Dev& d, uint32_t M, uint32_t K) {
     return k;
   };
   l0::CmdList list = l0::CmdList::regular(d.ctx);
-  for (uint32_t r = 0; r < 2; ++r) {   // unfused: the linear, tp_send into the peer's landing
+  for (uint32_t r = 0; r < 2; ++r) {   // unfused: the linear, cards_step_send into the peer's landing
     list.launch(linear(lm, r, *c[r]), kN / 64, kS);
-    l0::Kernel& s = mk(*xm[r], "tp_send", 256);
+    l0::Kernel& s = mk(*xm[r], "cards_step_send", 256);
     s.arg_ptr(0, c[r]->part.ptr());
     s.arg_ptr(1, c[1 - r]->land.ptr());
     s.arg_ptr(2, c[r]->sctr.ptr());

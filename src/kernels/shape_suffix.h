@@ -2,13 +2,13 @@
 #include <string>
 
 // the variant-name suffixes of kernels that bake a MODEL shape their
-// name does not otherwise carry - the hidden size (embed_gather, the bf16 a||b
-// GEMV at its K), the GDN head counts (gdn_step, prep_gated_head, the prefill
+// name does not otherwise carry - the hidden size (embedding_step, the bf16 a||b
+// GEMV at its K), the GDN head counts (delta_step, residual_step_gated_head, the prefill
 // GDN chain) and the FA head counts (the attention kernels). Code-free and
-// define-free, so model/model_desc.cc (ModelDesc::*_suffix) and kernels.h share
+// define-free, so model/qwen38/desc.cc (ModelDesc::*_suffix) and kernels.h share
 // this ONE home of the rule.
 //
-// The reference shape is Qwen3.8's - the shape src/kernels/*.cl bake by default
+// The reference shape is Qwen3.8's - the shape the sources in src/kernels bake by default
 // - and it carries NO suffix. Another model's shapes name a binary that
 // exists only once a CMake block builds it with the matching defines (a model's
 // decode build); until then capture throws on the missing file, the same guard
@@ -33,9 +33,9 @@ inline std::string fa_suffix(unsigned q_heads, unsigned kv_heads) {
              : "_Q" + std::to_string(q_heads) + "KV" + std::to_string(kv_heads);
 }
 
-// the sequence slots' KV in pages of kKvPage positions (runtime::kKvPage, CMake's KV_PAGE). The
+// the sequence slots' KV in pages of kKvPage positions (mqb::mnemosyne::kKvPage, CMake's KV_PAGE). The
 // paged twin of a binary that reads or writes the full-attention KV - the decode attention variants (kernels.h), their
-// row builds (batch_kernels.h) and the prefill writers and flash forms (prefill/pf_kernels.h) - is its name with
+// row builds (the _ROWS binaries) and the prefill writers and flash forms (attention/kernels.h) - is its name with
 // `_PG<page>` (-DKV_PAGED=<page>): it takes the layer's whole cache and the page table as a last argument.
 inline constexpr unsigned kKvPage = 2048;
 inline std::string kv_paged(const std::string& variant) { return variant + "_PG" + std::to_string(kKvPage); }

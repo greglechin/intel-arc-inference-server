@@ -6,7 +6,7 @@
 //
 // No checkpoint: random bf16 rings (5 layers x 2048 positions x 8 kv heads x 128 a slot, 4 slots, each its own
 // allocation as DFlashSession's), random fp32 q / block K / V. Arms, each the drafter's 5 layers of (part, reduce):
-//   ks4        the part before (df_attn_..._dpas_k4, 128 GRF) + the _H1_B4 reduce: 8 rows K 7, one ring
+//   ks4        the part before (drafter_attn_..._dpas_k4, 128 GRF) + the _H1_B4 reduce: 8 rows K 7, one ring
 //   ks4 g256   the same source at 256 GRF a thread (_dpas_k4_g256) - production
 //   ks1 g256   the part at KS 1, 256 GRF (_dpas_g256), one ring - the SEQS form's one-block twin
 //   SEQS b x r the row-table pair (_dpas_g256_SEQS + _H1_B4_SEQS): b blocks of r rows (K r - 1), b rings
@@ -14,7 +14,7 @@
 // median ms a pass per arm and the median paired difference to ks4, also in plain steps (--plain-ms: the int8-head
 // plain step at depth 4096).
 // Checks: ks4 g256 bitwise ks4; each SEQS block bitwise the ks1 g256 pair on that block alone (rows moved to 0.., its
-// ring, its position, its K) - df_attn_dpas.cl's property R; and each SEQS block against the production pair alone
+// ring, its position, its K) - drafter/attn_dpas.cl's property R; and each SEQS block against the production pair alone
 // (KS 4: another summation order) - the worst cosine and largest bf16 difference printed.
 #include <algorithm>
 #include <cmath>
@@ -43,7 +43,7 @@ constexpr uint32_t kM = 8, kNH = 32, kNKV = 8, kHD = 128, kRing = 2048, kPB = 64
 constexpr uint32_t kSeqs = 4, kPart = kHD + 2;
 constexpr size_t kRingLayer = size_t(kRing) * kNKV * kHD * 2;   // bytes, K or V, one layer
 constexpr uint32_t kNone = 0xFFFFFFFFu;
-const std::string kBase = "df_attn_M8_Q32KV8_D128_R2048_W2048_P64";
+const std::string kBase = "drafter_attn_M8_Q32KV8_D128_R2048_W2048_P64";
 
 double median(std::vector<double> v) {
   std::sort(v.begin(), v.end());
@@ -60,7 +60,7 @@ float bf(uint16_t h) {
   std::memcpy(&f, &u, 4);
   return f;
 }
-// q's split as df_qkv_prep writes it after the fp32 rows (the DPAS part reads it): bf16 hi, mid, lo
+// q's split as drafter_prep_qkv writes it after the fp32 rows (the DPAS part reads it): bf16 hi, mid, lo
 // [M / 8][NH][HD / 16][3][8][16].
 std::vector<uint16_t> q_split(const std::vector<float>& q) {
   std::vector<uint16_t> s(q.size() * 3);
@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
   // a one-ring pair: part `mp` at key split `kss`, ctrl / dctl given (each block alone in its own control buffers)
   auto one_layer = [&](l0::CmdList& list, uint32_t l, const void* c, const void* dc, uint32_t slot, l0::Module& mp,
                        uint32_t kss) {
-    l0::Kernel& p = make(mp, "df_attn_part", 16 * G * kss);
+    l0::Kernel& p = make(mp, "drafter_attn_part", 16 * G * kss);
     p.arg_ptr(0, c);
     p.arg_ptr(1, dc);
     p.arg_ptr(2, q.ptr());
@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
     p.arg(5, scale);
     p.arg_ptr(6, part.ptr());
     list.launch(p, kNKV, kTGT, 1);
-    l0::Kernel& r = make(m_red, "df_attn_reduce", kHD);
+    l0::Kernel& r = make(m_red, "drafter_attn_reduce", kHD);
     r.arg_ptr(0, c);
     r.arg_ptr(1, dc);
     r.arg_ptr(2, part.ptr());
@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
     list.launch(r, kNH, kM);
   };
   auto seqs_layer = [&](l0::CmdList& list, uint32_t l, const void* tab, uint32_t blocks) {
-    l0::Kernel& p = make(m_spart, "df_attn_part", 16 * G);
+    l0::Kernel& p = make(m_spart, "drafter_attn_part", 16 * G);
     p.arg_ptr(0, tab);
     p.arg_ptr(1, q.ptr());
     for (uint32_t s = 0; s < kSeqs; ++s) {
@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
     p.arg(10, scale);
     p.arg_ptr(11, part.ptr());
     list.launch(p, kNKV, kTGT, blocks);
-    l0::Kernel& r = make(m_sred, "df_attn_reduce", kHD);
+    l0::Kernel& r = make(m_sred, "drafter_attn_reduce", kHD);
     r.arg_ptr(0, tab);
     r.arg_ptr(1, part.ptr());
     r.arg_ptr(2, q.ptr());
