@@ -114,7 +114,8 @@ int main() {
     };
     const std::string g = std::to_string(uint64_t(1) << 30);
     const auto gb = [](uint64_t n) { return std::to_string(n << 30); };
-    put("proc/meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");
+    put("proc/meminfo", "MemTotal: 134217728 kB\nMemFree: 4096 kB\nMemAvailable: 104857600 kB\n");
+    CHECK_EQ(common::host_free((root / "proc").string()), uint64_t(4) << 20);
     put("proc/self/cgroup", "0::/app/one\n");
     CHECK_EQ(read().available, uint64_t(100) << 30);
     put("cg/app/one/memory.max", "max\n");

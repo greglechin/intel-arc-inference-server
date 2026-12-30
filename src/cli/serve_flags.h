@@ -80,6 +80,10 @@ struct Flags {
   [[=Help("auto|N", "the most DIR may hold, GiB, counting every model's files in it (the oldest used go first).\n"
                     "auto: half of what the filesystem can give it, at most 64 GiB; refused below 1 GiB.")]]
   std::string prefix_cache_disk_gb = "auto";
+  [[=Help("", "lock the big buffers in host memory against swap - the prefix cache, the weights and the n-gram\n"
+              "table kept there - as far as the memlock limit (ulimit -l) has room; the start says how much is\n"
+              "locked. Without it the machine may swap them out, and a card waits until they are back.")]]
+  bool lock_host_memory = false;
   [[=Help("F", "/v1/messages: sign thinking blocks with the key in F (32 bytes or more, e.g. head -c 32 /dev/urandom),\n"
                "shared by every server behind one load balancer, so a block one signed verifies on another.\n"
                "Refused at start when F cannot be read. Without it each server makes and keeps its own key.")]]

@@ -69,6 +69,9 @@ struct CardParts {
 mqb::serve::VramCard card_chart(const CardParts& parts);
 // Weights the plan leaves in host memory, and what the machine had free before the load.
 std::string host_line(size_t weights, uint64_t available);
+// --lock-host-memory: the bytes of the big host buffers that are locked against swap, those that are not, and why
+// (`limit`: the memlock limit, SIZE_MAX: none).
+std::string host_lock_line(size_t locked, size_t plain, size_t limit);
 // The struct as GET /v1/status shows it (server::Options::started).
 std::string started_json(const Started& st);
 

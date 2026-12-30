@@ -123,6 +123,11 @@ std::string sums(const std::string& dir, uint32_t cards, const std::string& cach
   for (ld::Table& t : tables) all.push_back(&t);
   ld::load(all, ctx, {.name = "small", .cache = cache});
   CHECK_EQ(ctx[0]->held_bytes(), planned);
+  // what lies in host memory is of the kind a start may lock against swap
+  size_t in_host = 0;
+  for (const ld::Table& t : tables) in_host += t.bytes(ld::Place::Host);
+  CHECK(in_host != 0);
+  CHECK_EQ(l0::host_lock().plain, in_host);
   // every weight's memory is asked for as the setting says, and nothing but weights
   { const l0::Mem rows(*ctx[0], l0::MemKind::Device, 4096); }
   l0::compress_weights(true);

@@ -26,6 +26,12 @@ add_executable(ze_null_cards_test l0/ze_null_cards_test.cc)
 target_include_directories(ze_null_cards_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(ze_null_cards_test PRIVATE ze_null b70_l0)
 add_test(NAME ze_null_cards_test COMMAND ze_null_cards_test)
+# host memory locked against swap (l0::MemKind::HostLocked): asked for and not, past the memlock limit, refused by the
+# driver
+add_executable(host_lock_test l0/host_lock_test.cc)
+target_include_directories(host_lock_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(host_lock_test PRIVATE ze_null b70_l0)
+add_test(NAME host_lock_test COMMAND host_lock_test)
 # card memory that is written once, compared with what was written (l0/written_once.h)
 add_executable(written_once_test l0/written_once_test.cc)
 target_include_directories(written_once_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
@@ -222,8 +228,8 @@ b70_target_kernel_dir(event_test)
 add_dependencies(event_test kernel_support_noop)
 add_test(NAME event_test COMMAND event_test)
 
-# l0::MemKind::Host (the prefix cache's and the n-gram table's memory): written and read by copies and read by a kernel
-# through a pointer table, on every card. Two cards when visible.
+# l0::MemKind::Host and HostLocked (the prefix cache's and the n-gram table's memory): written and read by copies and
+# read by a kernel through a pointer table, on every card. Two cards when visible.
 add_executable(host_memory_test l0/host_memory_test.cc)
 target_include_directories(host_memory_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(host_memory_test PRIVATE b70_l0)
@@ -2392,7 +2398,8 @@ shift
 out=$("$bin" --help 2>&1) || { echo "cli_serve_help: --help did not exit 0" >&2; exit 1; }
 for f in "$@"; do printf '%s\n' "$out" | grep -qF -- "$f" || { echo "cli_serve_help: --help does not name $f" >&2; exit 1; }; done
 ]==] cli_serve_help $<TARGET_FILE:b70-serve> --spec --spec-max --draft-model --max-num-seqs --max-len --parallel
-    --host --port --log-requests --metrics --otlp-traces-endpoint --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb --prefix-split-last
+    --host --port --log-requests --metrics --otlp-traces-endpoint --prefix-cache-gb --prefix-cache-disk --prefix-cache-disk-gb
+    --lock-host-memory --prefix-split-last
     --kv-cache
     --prefill-backend --vision --vision-max-pixels --vision-min-pixels --vision-sidecar --vision-device --limit-mm-per-prompt)
   # The flag tables (README.md: b70-serve, docs/18-development.md: b70-decode) against both binaries' generated --help:
@@ -4938,12 +4945,19 @@ if(B70_TOKENIZER_ENABLED)
   target_link_libraries(tok_adapter_test PRIVATE b70_server b70_tokenizer)
   add_test(NAME tok_adapter_test COMMAND tok_adapter_test ${CMAKE_SOURCE_DIR}/tests/tokenizer)
   set_tests_properties(tok_adapter_test PROPERTIES SKIP_RETURN_CODE 77)
+  # the prefix cache's memory (cli/host_adapters.h), locked against swap: a piece given back is unlocked, one taken again
+  # is locked. On the driver that is not there.
+  add_executable(pinned_alloc_test cli/pinned_alloc_test.cc)
+  target_include_directories(pinned_alloc_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+  target_link_libraries(pinned_alloc_test PRIVATE ze_null b70_server b70_tokenizer b70_l0)
+  add_test(NAME pinned_alloc_test COMMAND pinned_alloc_test)
+  list(APPEND B70_HOST_TESTS pinned_alloc_test)
 endif()
 if(TARGET gdn_intra_names_test)
   list(APPEND B70_HOST_TESTS gdn_intra_names_test)
 endif()
 list(APPEND B70_HOST_TESTS mtp_kind_test dspark_kind_test dflash_forms_test ring_aside_test)
-list(APPEND B70_HOST_TESTS checkpoint_test mistral5_test row_lists_test mistral5_tensors_test expert_layer_test sparse_attention_test token_attention_test state_images_test loader_forms_test loader_table_test audio_decode_test hostile_audio_test log_mel_test ze_null_test ze_null_cards_test speculation_engine_test dflash_kind_test ubers_meer_mailbox_test ubers_meer_sums_test small_family_test small_family_conductor_test memory_check_test small_family_drafter_test small_family_prompt_test small_family_served_test small_family_pages_test small_family_full_pool_test small_reader_test media_engine_test media_start_test prices_test qwen4_lists_test)
+list(APPEND B70_HOST_TESTS checkpoint_test mistral5_test row_lists_test mistral5_tensors_test expert_layer_test sparse_attention_test token_attention_test state_images_test loader_forms_test loader_table_test audio_decode_test hostile_audio_test log_mel_test ze_null_test ze_null_cards_test host_lock_test speculation_engine_test dflash_kind_test ubers_meer_mailbox_test ubers_meer_sums_test small_family_test small_family_conductor_test memory_check_test small_family_drafter_test small_family_prompt_test small_family_served_test small_family_pages_test small_family_full_pool_test small_reader_test media_engine_test media_start_test prices_test qwen4_lists_test)
 list(APPEND B70_HOST_TESTS inkling2_family_test kernel_set_test)
 # no card and no checkpoint: every weight a model or a tower computes while it loads reads only what its line names
 add_executable(computed_weights_test model/computed_weights_test.cc)

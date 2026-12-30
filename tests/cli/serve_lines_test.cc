@@ -44,6 +44,16 @@ void check_start_choices() {
         chart.contains("free 9.9") && chart.contains("reserve 1.2") && !chart.contains("tower"));
   CHECK_EQ(host_line(12'581'273'600, 121'000'000'000),
            std::string("weights in host memory: 12.6 GB (121.0 GB of it were available before the load)"));
+  CHECK_EQ(host_lock_line(35'000'000'000, 0, SIZE_MAX), std::string("host memory: 35.0 GB locked against swap"));
+  CHECK_EQ(host_lock_line(21'500'000'000, 12'900'000'000, size_t(20) << 30),
+           std::string("host memory: 21.5 GB locked against swap, 12.9 GB not and may be swapped out: the memlock "
+                       "limit (ulimit -l) is 20971520 KiB. Raise it to unlimited: --ulimit memlock=-1 in Docker, "
+                       "LimitMEMLOCK=infinity in a systemd unit, memlock in /etc/security/limits.conf for a login"));
+  CHECK_EQ(host_lock_line(0, 34'400'000'000, SIZE_MAX),
+           std::string("host memory: 0.0 GB locked against swap, 34.4 GB not and may be swapped out: the system or the "
+                       "graphics driver refused to lock it"));
+  CHECK_EQ(host_lock_line(0, 0, SIZE_MAX),
+           std::string("host memory: nothing to lock (no weights are kept there and the prefix cache is off)"));
 }
 }  // namespace
 
@@ -120,7 +130,7 @@ int main(int argc, char** argv) {
   text << source.rdbuf();
   for (const char* call : {"cli::serve::drafter_lines(", "cli::drafter_origin::read(", "cli::serve::max_len_line(",
                            "cli::serve::chunk_line(", "cli::serve::card_chart(", "mqb::serve::vram_block(",
-                           "cli::serve::host_line("})
+                           "cli::serve::host_line(", "cli::serve::host_lock_line("})
     if (!text.str().contains(call)) {
       std::fprintf(stderr, "mqb_serve.cc does not call %s\n", call);
       CHECK(false);

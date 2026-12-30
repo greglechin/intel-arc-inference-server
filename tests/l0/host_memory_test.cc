@@ -1,6 +1,7 @@
-// l0::MemKind::Host, the memory of the prefix cache and of the n-gram table: one allocation of the first card's context
-// is read and written by copies on every card, and read by a kernel through a pointer table (indirect access, the PLE
-// gather's way). Both cards when two are visible (nothing else on them), else card 0.
+// l0::MemKind::Host and HostLocked, the memory of the prefix cache and of the n-gram table: one allocation of the first
+// card's context is read and written by copies on every card, and read by a kernel through a pointer table (indirect
+// access, the PLE gather's way). Both cards when two are visible (nothing else on them), else card 0. The locked half
+// needs a memlock limit of 8 MiB, the usual default.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,14 +15,13 @@
 #include "l0/memory.h"
 #include "l0/module.h"
 
-int main() {
-  constexpr size_t kBytes = size_t(4) << 20;
-  const uint32_t cards = l0::Context::gpu_count() >= 2 ? 2 : 1;
-  l0::Context c0(0);
-  std::unique_ptr<l0::Context> c1;
-  if (cards == 2) c1 = std::make_unique<l0::Context>(c0, 1);
+namespace {
+constexpr size_t kBytes = size_t(4) << 20;
 
-  l0::Mem host(c0, l0::MemKind::Host, kBytes), saved(c0, l0::MemKind::Host, kBytes);
+void check(l0::Context& c0, l0::Context* c1, l0::MemKind kind, const char* what) {
+  const uint32_t cards = c1 ? 2 : 1;
+  l0::Mem host(c0, kind, kBytes), saved(c0, kind, kBytes);
+  CHECK_EQ(l0::host_lock().locked, kind == l0::MemKind::HostLocked ? 2 * kBytes : 0);
   auto* w = host.as<uint32_t>();
   for (size_t i = 0; i < kBytes / 4; ++i) w[i] = uint32_t(i * 2654435761u);
 
@@ -45,8 +45,18 @@ int main() {
     k.group_size(16);
     imm.launch(k, 1);
     for (uint32_t i = 0; i < 16; ++i) CHECK_EQ(out.as<uint32_t>()[i], w[i * 1024]);
-    std::printf("card %u: copies and an indirect kernel read of host memory OK\n", card);
+    std::printf("card %u: copies and an indirect kernel read of %s OK\n", card, what);
   }
+}
+}  // namespace
+
+int main() {
+  l0::Context c0(0);
+  std::unique_ptr<l0::Context> c1;
+  if (l0::Context::gpu_count() >= 2) c1 = std::make_unique<l0::Context>(c0, 1);
+  check(c0, c1.get(), l0::MemKind::Host, "host memory");
+  l0::lock_host_memory();
+  check(c0, c1.get(), l0::MemKind::HostLocked, "locked host memory");
   std::puts("host_memory_test OK");
   return 0;
 }
