@@ -10,7 +10,7 @@
 //   - a request that samples: the same ids alone and beside others, with drafts and without; over many of them each id
 //     comes as often as its whole row gives it
 //   - a failed call: the requests it took are computed again, and what they sent stands
-//   - a pool too small for every answer: the newest pauses and goes on
+//   - a pool too small for every answer: the newest pauses and goes on, or its prompt goes back to the queue
 //   - the start's calls (MqbServed::warm) before all of it: the copy behind them is a fresh one
 //   - of three prompts read in one call beside four answers, one makes the call fail, before it touches a request or
 //     half way: it alone ends with an error
@@ -652,6 +652,67 @@ void grown_or_paused(std::span<l0::Context* const> all, uint32_t cards, bool len
   s.right(*b, q, n);
 }
 
+// The store of a server that says where each grant's prompt starts and how far the last one was read.
+struct Starts final : mqb::mnemosyne::PrefixSlots {
+  using PrefixSlots::PrefixSlots;
+  std::vector<uint32_t> at;
+  uint32_t read = 0;
+  uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt, bool whole, bool beside) override {
+    read = 0;
+    return at.emplace_back(PrefixSlots::begin(slot, prompt, whole, beside));
+  }
+  void prefilled(uint32_t slot, uint32_t end, bool last, uint32_t pass_end) override {
+    read = end;
+    PrefixSlots::prefilled(slot, end, last, pass_end);
+  }
+};
+
+// An answer needs a page of a full pool while the newest request still reads its prompt: that one goes back to the
+// queue and reads on from its last snapshot once pages are free. No answer ends or pauses for it, and every request
+// writes the ids it writes alone. `tight`: the store has little more room than that snapshot takes, and a chat that
+// ends while the prompt waits stores its own.
+void newest_reads(std::span<l0::Context* const> all, uint32_t cards, uint32_t answers, bool tight) {
+  constexpr uint32_t kPage = mqb::mnemosyne::kKvPage;
+  small::lends_pages(false);
+  uint32_t back = 0;
+  for (const uint32_t left : {24u, 44u, 60u, 80u}) {   // the ids the first answer has to its page's end when it arrives
+    Server s(all, cards, answers + 1 + tight, {.drafts = left % 8 == 0, .cache = false, .pages = 2 * answers + 3});
+    s.sched.reset();
+    auto store = std::make_unique<Starts>(*s.places, size_t(tight ? 100'000 : 64 << 20), s.heap);
+    const Starts& seen = *store;
+    s.store = std::move(store);
+    using mqb::scheduler::MQBScheduler;
+    s.sched = std::make_unique<MQBScheduler>(*s.places, mqb::scheduler::SchedulerOptions{}, s.store.get());
+    const uint32_t n = kPage + 200;
+    std::vector<std::vector<uint32_t>> p;
+    std::vector<std::shared_ptr<Asked>> a;
+    for (uint32_t r = 0; r < answers; ++r) {
+      p.push_back(prompt_of(kPage - 40 - 300 * r, 50 + r));
+      a.push_back(s.ask(p.back(), n));
+    }
+    s.run([&] { return p[0].size() + a[0]->out.size() + left >= 2 * kPage; });
+    const std::vector<uint32_t> q = prompt_of(2 * kPage - 100, 70), other = prompt_of(kPage / 2, 80);
+    const auto b = s.ask(q, 30);
+    std::shared_ptr<Asked> c;
+    s.run([&] { return s.sched->active() == answers && s.sched->waiting() == 1 && seen.at.size() == answers + 1; });
+    if (b->done == 0 && b->out.empty()) {
+      ++back;
+      const uint32_t stored = seen.read / kPage * kPage;
+      for (const auto& w : a) CHECK_EQ(w->done, 0u);
+      if (tight) c = s.ask(other, 5);
+      s.run();
+      CHECK_EQ(seen.at.back(), stored);
+    }
+    s.run();
+    for (uint32_t r = 0; r < answers; ++r) s.right(*a[r], p[r], n);
+    s.right(*b, q, 30);
+    if (c) s.right(*c, other, 5);
+  }
+  std::printf("a full pool, %u card%s, %u answers and a newer prompt%s: it went back to the queue in %u of 4 runs\n",
+              cards, cards == 1 ? "" : "s", answers, tight ? ", a store with little room" : "", back);
+  CHECK(back != 0);
+}
+
 // A pool of two pages that the family's six bring to eight, and a request may reach all of it. One request goes on past
 // the start's pages to its cap and ends there by its length; of two that both grow past half the pool one waits for the
 // other, and both write their whole answers. With a longer cap than the pool comes to, a request may reach the pool.
@@ -778,6 +839,8 @@ int main() {
   grown_or_paused(all, 2, true, true);
   grown_or_paused(all, 2, false, true);
   grown_or_paused(all, 1, false, false);
+  for (const uint32_t cards : {1u, 2u})
+    for (const bool tight : {false, true}) newest_reads(all, cards, tight ? 1 : 2, tight);
   for (const uint32_t cards : {1u, 2u}) grown_to_the_cap(all, cards);
   std::printf("small_family_served_test: OK\n");
   return 0;

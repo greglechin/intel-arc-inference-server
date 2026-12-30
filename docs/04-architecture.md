@@ -312,8 +312,9 @@ pages of its context. Each request has its own recurrent state and drafter memor
 - **A full pool.** A running request that needs a page takes it from an idle conversation first, then from memory the
   model can lend. With none left, the newest running request pauses: its state and KV rows are copied to the prefix
   cache's host memory as they are, and put back when pages free. Its next id goes through the decode step, so the pause
-  does not change its answer. Without the prefix cache, or when it is the only request, it ends with `finish_reason`
-  `length`
+  does not change its answer. Where the newest one's prompt is still being read, it goes back to the queue and reads on
+  from its last snapshot, which the prefix cache holds until then. Without the prefix cache, or when it is the only
+  request, a request that needs a page ends with `finish_reason` `length`
 - **Shared starts.** Requests that begin with the same text share those pages, read-only, on every model. A request
   that writes into a shared page gets its own first.
 - **Turns of prompts.** Beside a writing request, prompts that do not fit one call together are read in turn, the
