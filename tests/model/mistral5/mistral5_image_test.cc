@@ -6,9 +6,12 @@
 //    3 16-bit gray PNGs from their samples' high bytes to the patches: the engine's rule, the library clips at 255
 //   27 computed pictures from their pixels to the patches: ramps, and noise for each way INTER_AREA takes a side
 //   the grid of 3,039 sizes under two limits
-// Then params.json's refusals and the limit in pixels. Host only.
+// Then params.json's refusals, the limit in pixels and the host memory a picture is charged. Host only.
 //   mistral5_image_test <tests/model/mistral5> <tests/mqb/media_tower/image/fixtures>
+#include <malloc.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +21,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <map>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +31,22 @@
 #include "common/json.h"
 #include "model/mistral5/picture.h"
 #include "server/sha256.h"
+
+namespace {
+std::atomic<int64_t> g_live{0}, g_peak{0};   // the heap held through operator new, as every vector is
+}  // namespace
+void* operator new(size_t n) {
+  void* const p = std::malloc(n);
+  if (p == nullptr) throw std::bad_alloc();
+  const int64_t now = g_live += int64_t(malloc_usable_size(p));
+  for (int64_t peak = g_peak; now > peak && !g_peak.compare_exchange_weak(peak, now);) {}
+  return p;
+}
+void operator delete(void* p) noexcept {
+  g_live -= int64_t(malloc_usable_size(p));
+  std::free(p);
+}
+void operator delete(void* p, size_t) noexcept { operator delete(p); }
 
 namespace {
 namespace m5 = model::mistral5;
@@ -201,6 +221,22 @@ void layout_case() {
                  common::f32_to_bf16((float(im.rgb[((14 + y) * 56 + 28 + x) * 3 + c]) / 255.0f - mean[c]) / dev[c]));
 }
 
+// preprocess_bytes() covers the heap preprocess() holds at its peak, the picture's among it, by less than 2 MiB: on a
+// picture whose long side alone has 6 MB of weights, and on a page.
+void memory_case() {
+  const m5::ProcessorConfig cfg;
+  for (const auto& [width, height] :
+       std::initializer_list<std::pair<uint32_t, uint32_t>>{{1'500'000, 28}, {1920, 1080}}) {
+    const uint64_t charged = m5::preprocess_bytes(height, width, m5::patch_grid(height, width, cfg, 1540), cfg);
+    const int64_t before = g_live;
+    g_peak = before;
+    (void)m5::preprocess({width, height, std::vector<uint8_t>(size_t(width) * height * 3)}, cfg, 1540);
+    const uint64_t held = uint64_t(g_peak - before);
+    std::printf("%u x %u: %.1f MB held at the peak, %.1f MB charged\n", width, height, held / 1e6, charged / 1e6);
+    CHECK(held <= charged && charged < held + (2 << 20));
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -212,6 +248,7 @@ int main(int argc, char** argv) {
   config_cases(dir);
   grid_cases(fixtures);
   layout_case();
+  memory_case();
   if (!image::webp_available()) {
     std::printf("SKIP: no libwebp.so.7\n");
     return 77;

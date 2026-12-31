@@ -20,7 +20,8 @@ struct Taps {
   std::vector<float> weight;
 };
 
-// OpenCV's computeResizeAreaTab: the part of each input an output covers. An overlap under a thousandth is none.
+// computeResizeAreaTab of OpenCV (modules/imgproc/src/resize.cpp, Apache-2.0), step for step: the part of each input an
+// output covers. An overlap under a thousandth is none.
 std::vector<Taps> covered(uint32_t in, uint32_t out) {
   const double scale = 1.0 / (double(out) / in);
   std::vector<Taps> taps(out);
@@ -29,6 +30,7 @@ std::vector<Taps> covered(uint32_t in, uint32_t out) {
     const int last = std::min(int(std::floor(to)), int(in) - 1), whole = std::min(int(std::ceil(from)), last);
     Taps& t = taps[i];
     t.first = uint32_t(whole);
+    t.weight.reserve(size_t(last - whole) + 2);
     if (whole - from > 1e-3) {
       t.first = uint32_t(whole - 1);
       t.weight.push_back(float((whole - from) / width));
@@ -39,7 +41,8 @@ std::vector<Taps> covered(uint32_t in, uint32_t out) {
   return taps;
 }
 
-// OpenCV's linear weights of an INTER_AREA that enlarges.
+// The linear weights of the area mode of OpenCV's resize() where a side grows (modules/imgproc/src/resize.cpp,
+// Apache-2.0), step for step.
 std::vector<Taps> blended(uint32_t in, uint32_t out) {
   const double grow = double(out) / in, scale = 1.0 / grow;
   std::vector<Taps> taps(out);
@@ -151,8 +154,11 @@ img::Patches preprocess(const img::Image& image, const ProcessorConfig& cfg, uin
 
 uint64_t preprocess_bytes(uint32_t height, uint32_t width, const img::PatchGrid& grid, const ProcessorConfig& cfg) {
   const uint64_t values = uint64_t(grid.h) * grid.w * cfg.patch * cfg.patch * 3;
-  // the picture, the resized one in fp32 and the patches in bf16; the axes' weights and each thread's row, under 4 MiB
-  return 3 * uint64_t(height) * width + 6 * values + (4 << 20);
+  // The picture, the resized one in fp32 and the patches in bf16. Where both sides shrink, an axis has an fp32 weight
+  // an input and up to two more an output: 14.3 MB on the longest side there is, the 3,571,428 pixels of a picture one
+  // tile high at the decoder's limit (max_decoded_pixels). The rest, the outputs' vectors and each thread's row, is
+  // under 1 MiB on resized sides of up to 1,540 pixels.
+  return 3 * uint64_t(height) * width + 6 * values + 4 * (uint64_t(height) + width) + (1 << 20);
 }
 
 }  // namespace model::mistral5
