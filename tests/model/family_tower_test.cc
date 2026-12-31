@@ -1,10 +1,11 @@
 // family_tower_test - a model's side of pictures (ModelFamily::media) and its tower as the flow uses them, on the
 // stand-in driver: any model of the registry whose checkpoint holds a tower.
 //
-//   family_tower_test <snapshot dir | repo id> <tests/mqb/media_tower/image/fixtures>
+//   family_tower_test <snapshot dir | repo id> <tests/mqb/media_tower/image/fixtures> [white]
 //
 //   1. the header's word is the preparation's: probe() of each picture gives the rows prepare() lays out, and prepare()
-//      gives the same values and digest twice
+//      gives the same values and digest twice; a gray picture's transparent pixels are the gray under them, or with
+//      `white`, for a processor that lays every picture on white (Transparency::White), blended with white
 //   2. the tower holds what Units::memory() plans, byte for byte
 //   3. record() records: on a recorded list nothing reaches the card and nothing is waited for before the list is
 //      closed, and a second picture of the same size is the same launches
@@ -19,19 +20,49 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "check.h"
+#include "kernels/kernels.h"
 #include "l0/cmdlist.h"
+#include "l0/context.h"
 #include "l0/memory.h"
 #include "l0/ze_null.h"
 #include "mqb/loader/snapshot.h"
 #include "model/registry.h"
+#include "mqb/media_tower/image/decode.h"
 #include "mqb/media_tower/units.h"
 #include "mqb/serve/family_copy.h"
 
+namespace {
+namespace img = mqb::media_tower::image;
+
+std::vector<uint8_t> read(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
+  CHECK(!bytes.empty());
+  return bytes;
+}
+// The picture as a 24-bit BMP: rows bottom-up, blue first, each padded to 4 bytes.
+std::vector<uint8_t> bmp(const img::Image& p) {
+  const uint32_t stride = (3 * p.width + 3) & ~3u, size = 54 + stride * p.height;
+  std::vector<uint8_t> b(size);
+  const auto put = [&](size_t at, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b[at + i] = uint8_t(v >> (8 * i));
+  };
+  b[0] = 'B', b[1] = 'M';
+  put(2, size), put(10, 54), put(14, 40), put(18, p.width), put(22, p.height), put(26, 1 | 24 << 16);
+  for (uint32_t y = 0; y < p.height; ++y)
+    for (uint32_t i = 0; i < 3 * p.width; ++i)
+      b[54 + (p.height - 1 - y) * stride + i] = p.rgb[size_t(y) * 3 * p.width + i / 3 * 3 + 2 - i % 3];
+  return b;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
-  CHECK(argc == 3);
+  const bool white = argc == 4 && std::string_view(argv[3]) == "white";
+  CHECK(argc == 3 || white);
   std::string dir;
   try {
     dir = mqb::loader::resolve_snapshot(argv[1]);
@@ -54,15 +85,23 @@ int main(int argc, char** argv) {
 
   std::vector<mqb::media_tower::Input> pictures;
   for (const char* name : {"rgb_noise.png", "rgb_77x45.png", "jpeg_420.jpg", "gif.gif", "bmp24.bmp"}) {
-    std::ifstream in(std::filesystem::path(argv[2]) / name, std::ios::binary);
-    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
-    CHECK(!bytes.empty());
+    const std::vector<uint8_t> bytes = read(std::filesystem::path(argv[2]) / name);
     const mqb::media_tower::File file{.bytes = bytes};
     const mqb::media_tower::Probed probed = units->probe(file);
     mqb::media_tower::Input a = units->prepare(file), b = units->prepare(file);
     CHECK(probed.grid.rows() == a.out.rows() && probed.grid.h == a.out.h && probed.host_bytes > a.values.size() * 2);
     CHECK(a.values.size() == size_t(a.grid.rows()) * a.dim && a.values == b.values && a.digest == b.digest);
     pictures.push_back(std::move(a));
+  }
+  {   // the same patches as of an opaque picture of the colours it is to have, and not as of the other's
+    const std::vector<uint8_t> gray = read(std::filesystem::path(argv[2]) / "gray_alpha8.png");
+    const auto opaque = [&](img::Transparency t) {
+      const std::vector<uint8_t> bytes = bmp(img::decode_picture(gray, t).image);
+      return units->prepare({.bytes = bytes}).values;
+    };
+    const std::vector<uint16_t> own = units->prepare({.bytes = gray}).values;
+    CHECK(own == opaque(white ? img::Transparency::White : img::Transparency::Key));
+    CHECK(own != opaque(white ? img::Transparency::Key : img::Transparency::White));
   }
 
   unsetenv("B70_REQUIRE_GPU_LOCK");   // no card opens
@@ -71,8 +110,8 @@ int main(int argc, char** argv) {
   const mqb::media_tower::Tower::Memory plan = units->memory();
   const auto tower = units->tower(card);
   CHECK(tower->memory().weights == plan.weights && tower->memory().scratch == plan.scratch);
-  for (const auto size : {plan.weights, plan.scratch})
-    CHECK(ze_null::record().find(std::to_string(size)) != std::string::npos);
+  CHECK_EQ(card.held_bytes(), plan.weights + plan.scratch);
+  card.reserve_scratch(kernels::kernel_dir());   // launched at a context's first kernel, whatever list that is for
 
   // the lines of a recorded list, written down when it is closed
   size_t launches = 0;

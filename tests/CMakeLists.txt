@@ -4641,11 +4641,14 @@ add_test(NAME media_remote_test COMMAND media_remote_test ${_s}/small)
 # checkpoints' weights are read: SKIP 77 without them.
 add_executable(family_tower_test model/family_tower_test.cc)
 target_include_directories(family_tower_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(family_tower_test PRIVATE ze_null b70_mqb_engine_sides b70_model_registry b70_mqb_loader b70_l0)
-foreach(_m MUSE15 INKLING QWEN4_MOE)
+target_link_libraries(family_tower_test PRIVATE ze_null b70_mqb_engine_sides b70_model_registry b70_mqb_loader
+                      b70_mqb_media_image b70_l0)
+set(B70_MISTRAL5_SNAPSHOT urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound)
+set(_transparent_MISTRAL5 white)   # its processor lays every picture on white
+foreach(_m MUSE15 INKLING QWEN4_MOE MISTRAL5)
   string(TOLOWER ${_m} _n)
   add_test(NAME family_tower_${_n}_test COMMAND family_tower_test "${B70_${_m}_SNAPSHOT}"
-           ${CMAKE_SOURCE_DIR}/tests/mqb/media_tower/image/fixtures)
+           ${CMAKE_SOURCE_DIR}/tests/mqb/media_tower/image/fixtures ${_transparent_${_m}})
   set_tests_properties(family_tower_${_n}_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 600)
 endforeach()
 
