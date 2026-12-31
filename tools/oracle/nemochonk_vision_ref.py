@@ -78,27 +78,28 @@ class Weights:
 
 @torch.inference_mode()
 def tower(patches, h, w, weights, config, dtype, keep):
-    """`patches`: [h * w][588] in raster order, fp32. The image tokens; keep(name, rows) for the stages."""
+    """`patches`: [h * w][588] in raster order. The image tokens; keep(name, rows) for the stages. A step is computed in
+    fp32 (in fp64 for a `dtype` of fp64) and its result kept in `dtype`."""
     width, heads = config["hidden_size"], config["num_attention_heads"]
     head = width // heads
+    full = torch.promote_types(dtype, torch.float32)
 
     def linear(x, *names):
-        return (x.float() @ torch.cat([weights(n) for n in names]).T).to(dtype)
+        return (x.to(full) @ torch.cat([weights(n).flatten(1) for n in names]).T.to(full)).to(dtype)
 
     def norm(x, name):
-        x = x.float()
+        x = x.to(full)
         return (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5) * weights(name)).to(dtype)
 
-    x = (patches.to(dtype).float() @ weights("vision_encoder.patch_conv").flatten(1).T).to(dtype)
-    x = norm(x, "vision_encoder.ln_pre")
+    x = norm(linear(patches.to(dtype), "vision_encoder.patch_conv"), "vision_encoder.ln_pre")
     keep("embed", x)
-    inverse = 1.0 / config["rope_theta"] ** (torch.arange(0, head, 2).float() / head)
+    inverse = 1.0 / config["rope_theta"] ** (torch.arange(0, head, 2).to(full) / head)
     rows, cols = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
     angle = torch.cat((torch.outer(rows.flatten(), inverse[::2]), torch.outer(cols.flatten(), inverse[1::2])), -1)
     turn = torch.polar(torch.ones_like(angle), angle)
 
     def rotated(q):
-        return torch.view_as_real(torch.view_as_complex(q.float().unflatten(-1, (-1, 2))) * turn).flatten(-2).to(dtype)
+        return torch.view_as_real(torch.view_as_complex(q.to(full).unflatten(-1, (-1, 2))) * turn).flatten(-2).to(dtype)
 
     for layer in range(config["num_hidden_layers"]):
         at = f"vision_encoder.transformer.layers.{layer}."
@@ -113,7 +114,7 @@ def tower(patches, h, w, weights, config, dtype, keep):
     keep("last", x)
     x = norm(x, "pre_mm_projector_norm")
     m = config["spatial_merge_size"]
-    x = F.unfold(x.T.reshape(1, width, h, w).float(), kernel_size=m, stride=m)[0].T.to(dtype)
+    x = F.unfold(x.T.reshape(1, width, h, w).to(full), kernel_size=m, stride=m)[0].T.to(dtype)
     x = linear(x, "patch_merger.merging_layer")
     x = F.gelu(linear(x, "vision_language_adapter.w_in"), approximate="tanh")
     return linear(x, "vision_language_adapter.w_out")
@@ -135,6 +136,19 @@ def load(path):
     return reference._convert_to_rgb(ImageOps.exif_transpose(Image.open(path)))
 
 
+def prepare(picture, config):
+    """What mistral-common's encoder makes of a picture: the prompt's ids, the pixels in bf16 [3][height][width], the
+    same as patches [h * w][588] in raster order, h and w."""
+    p = config["patch_size"]
+    encoder = reference.ImageEncoder(reference.ImageConfig(p, config["max_image_size"], config["spatial_merge_size"]),
+                                     reference.SpecialImageIDs(**IDS))
+    encoded = encoder(ImageChunk(image=picture))
+    pixels = torch.from_numpy(encoded.image).to(torch.bfloat16)
+    h, w = pixels.shape[1] // p, pixels.shape[2] // p
+    patches = pixels.unfold(1, p, p).unfold(2, p, p).permute(1, 2, 0, 3, 4).reshape(h * w, -1)
+    return encoded.tokens, pixels, patches, h, w
+
+
 def distance(a, ref):
     """1 - cosine of a row: the mean, the median and the worst row."""
     d = 1 - F.cosine_similarity(a.double(), ref.double(), dim=-1)
@@ -150,18 +164,14 @@ def main():
     args = parser.parse_args()
     config = json.loads((Path(args.weights) / "params.json").read_text())["vision_encoder"]
     weights = Weights(args.weights)
-    p, m = config["patch_size"], config["spatial_merge_size"]
-    encoder = reference.ImageEncoder(reference.ImageConfig(p, config["max_image_size"], m), reference.SpecialImageIDs(**IDS))
+    m = config["spatial_merge_size"]
     pictures = {name: load(CASES[name]) if isinstance(CASES[name], str) else synthetic(*CASES[name])
                 for name in args.cases.split(",") if name}
     pictures.update({Path(path).stem: load(path) for path in args.image})
     for name, picture in pictures.items():
-        encoded = encoder(ImageChunk(image=picture))
-        pixels = torch.from_numpy(encoded.image)
-        h, w = pixels.shape[1] // p, pixels.shape[2] // p
-        rows, cols = h // m, w // m
-        patches = pixels.unfold(1, p, p).unfold(2, p, p).permute(1, 2, 0, 3, 4).reshape(h * w, -1).to(torch.bfloat16)
-        order = torch.arange(h * w).view(rows, m, cols, m).transpose(1, 2).flatten()   # the engine's patches among the raster's
+        ids, _, patches, h, w = prepare(picture, config)
+        # the engine's patches among the raster's
+        order = torch.arange(h * w).view(h // m, m, w // m, m).transpose(1, 2).flatten()
         out = Path(args.out) / name
         out.mkdir(parents=True, exist_ok=True)
 
@@ -173,12 +183,12 @@ def main():
                 x.numpy().tofile(out / f"{stage}.f32")
 
         np.asarray(picture).tofile(out / "rgb.u8")
-        np.array(encoded.tokens, "<u4").tofile(out / "ids.u32")
+        np.array(ids, "<u4").tofile(out / "ids.u32")
         save("patches", patches[order])
         runs = []
         for dtype in (torch.float32, torch.bfloat16):
             stages = {}
-            stages["out"] = tower(patches.float(), h, w, weights, config, dtype, lambda n, x: stages.__setitem__(n, x[order]))
+            stages["out"] = tower(patches, h, w, weights, config, dtype, lambda n, x: stages.__setitem__(n, x[order]))
             for stage, x in stages.items():
                 save(stage, x)
             runs.append(stages)

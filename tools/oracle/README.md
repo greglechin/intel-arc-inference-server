@@ -134,6 +134,7 @@ Each tool's docstring holds its full usage.
 | File | What it does |
 |---|---|
 | `qwen4_vision_ref.py`, `inkling2_vision_ref.py`, `nemochonk_vision_ref.py` | the vision towers in bf16 and fp32, on synthetic or given images |
+| `nemochonk_vision_fork_probe.py` | Mistral 5 Nano's vision reference against the makers' own classes in fp64 |
 | `qwen4_image_fixtures.py`, `inkling2_image_fixtures.py`, `nemochonk_image_fixtures.py` | the image preprocessing fixtures in `tests/mqb/media_tower/image/` and `tests/model/` |
 | `hostile_image_corpus.py` | malformed and oversized images for `hostile_image_test` |
 | `audio_fixtures.py` | the audio decoding fixtures of `tests/mqb/media_tower/audio/` |
@@ -298,3 +299,21 @@ process's own; the weights' file, 3.3 GB of it, is mapped beside that. The files
 On `rgb_77x45` rounding stays small to the last stage. `largest` has the most image tokens a picture can have, which the
 card's projector takes in two chunks, 2,048 and 977. torch's attention goes through the queries a few hundred at a time,
 so no table of patches by patches (9.4 GB for `largest`) is held.
+
+`nemochonk_vision_fork_probe.py` holds the reference to the makers' own encoder classes: `pixtral.py` of their vLLM
+fork at a fixed commit, fetched when the probe runs, with plain stand-ins for the parts of vLLM it uses. Both sides run
+in fp64.
+
+```sh
+python tools/oracle/nemochonk_vision_fork_probe.py --weights $S
+```
+
+Its default pictures are seven codes of 152 image tokens and a page of 1,705. The largest figure of the codes, and the
+page's; from the second row on it is 1 - cosine of an image token, the mean:
+
+| | Codes | Page |
+|---|---:|---:|
+| Largest difference between the two, of values up to 1.4 | 1.1e-13 | 1.5e-12 |
+| The fork's exact GELU against the tanh one `params.json` asks for | 5.2e-9 | 2.1e-9 |
+| The reference in fp32 against fp64 | 1.6e-10 | 7.2e-9 |
+| The reference in bf16 against fp64 | 0.018 | 0.054 |
