@@ -13,14 +13,14 @@ namespace mqb::media_tower::image {
 constexpr uint64_t kRequestPixels = 400'000'000;
 
 media_tower::Probed PictureUnits::probe(const media_tower::File& file) const {
-  const ImageInfo picture = probe_image(file.bytes);
+  const ImageInfo picture = probe_image(file.bytes, transparency_);
   const Size s = size(picture.height, picture.width);
   return {.kind = media_tower::Kind::Image, .grid = s.rows, .host_bytes = std::max(picture.peak_bytes, s.host_bytes),
           .size = uint64_t(picture.width) * picture.height};
 }
 
 media_tower::Input PictureUnits::prepare(const media_tower::File& file) const {
-  return patches(decode_picture(file.bytes));
+  return patches(decode_picture(file.bytes, transparency_));
 }
 
 void PictureUnits::describe(std::string_view dir, uint32_t width, const media_tower::Layout& layout,

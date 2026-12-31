@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
   std::ifstream in(g_dir + "/cases.json");
   CHECK(in.good());
   const common::json::Value doc = common::json::parse(std::string(std::istreambuf_iterator<char>(in), {}));
+  constexpr auto kWhite = mqb::media_tower::image::Transparency::White;
   int decoded = 0, refused = 0;
   for (const common::json::Value& c : doc.at("cases").arr()) {
     const std::string file = c.at("file").str();
@@ -127,6 +128,8 @@ int main(int argc, char** argv) {
       CHECK(im.rgb.size() == size_t(im.width) * im.height * 3);
       const mqb::media_tower::image::Picture p = mqb::media_tower::image::decode_picture(bytes);
       CHECK(p.image.width == im.width && p.image.height == im.height);
+      const mqb::media_tower::image::Picture white = mqb::media_tower::image::decode_picture(bytes, kWhite);
+      CHECK(white.image.width == im.width && white.image.height == im.height && !white.key);
     });
     if (expect == "ok") {
       if (!why.empty()) {
@@ -157,6 +160,9 @@ int main(int argc, char** argv) {
     const uint64_t both = peak_heap([&] { (void)model::qwen_vision::preprocess(mqb::media_tower::image::decode_image(bytes), cfg); });
     const uint64_t pre = model::qwen_vision::preprocess_peak_bytes(info.height, info.width, cfg);
     all_right = charged_right(file + " decode", info.peak_bytes, decode, pixels) && all_right;
+    const uint64_t white = peak_heap([&] { (void)mqb::media_tower::image::decode_picture(bytes, kWhite); });
+    const uint64_t charge = mqb::media_tower::image::probe_image(bytes, kWhite).peak_bytes;
+    all_right = charged_right(file + " decode onto white", charge, white, pixels) && all_right;
     all_right = charged_right(file + " + preprocess", std::max(info.peak_bytes, pre), both, pixels) && all_right;
     ++peaks;
   }

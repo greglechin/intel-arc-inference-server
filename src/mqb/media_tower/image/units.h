@@ -32,6 +32,7 @@ class PictureUnits : public media_tower::Units {
   // rows of the largest picture. `usual`: of one of 1,920 x 1,080 without the bounds.
   void describe(std::string_view dir, uint32_t width, const media_tower::Layout& layout, const media_tower::Bounds& bounds,
                 bool scales, uint32_t most_rows, uint32_t usual);
+  Transparency transparency_ = Transparency::Key;   // how patches() takes a picture's transparent pixels
 
  private:
   media_tower::Info info_;

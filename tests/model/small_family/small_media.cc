@@ -108,7 +108,7 @@ SmallUnits::SmallUnits(FileOptions options, const mqb::media_tower::Bounds& boun
   info_ = {.name = options_.kind == mqb::media_tower::Kind::Image ? "small image tower" : "small audio encoder",
            .kind = options_.kind,
            .width = options_.width,
-           .layout = {.pad = kFilePad},
+           .layout = {.pad = kFilePad, .line = options_.line},
            .bounds = {.least = bounds.least, .most = most},
            .most_rows = rows_of(most),
            .run_files = options_.run_files,
@@ -118,13 +118,18 @@ SmallUnits::SmallUnits(FileOptions options, const mqb::media_tower::Bounds& boun
   ze_null::kernel("small_tower", tower_rows);
 }
 
+mqb::media_tower::Grid SmallUnits::grid_of(size_t bytes) const {
+  const uint32_t rows = rows_of(bytes), w = options_.columns ? options_.columns : rows;
+  if (rows % w != 0) throw std::logic_error("small tower: a file of no whole lines");
+  return {.h = rows / w, .w = w};
+}
 mqb::media_tower::Probed SmallUnits::probe(const mqb::media_tower::File& file) const {
   const std::string_view text = text_of(file);
   if (text.empty()) throw std::invalid_argument("an empty file");
   if (text.size() > info_.bounds.most)
     throw std::invalid_argument("the file has " + std::to_string(text.size()) + " bytes, over the largest of " +
                                 std::to_string(info_.bounds.most));
-  return {.grid = {.w = rows_of(text.size())}, .host_bytes = options_.host_bytes, .size = text.size()};
+  return {.grid = grid_of(text.size()), .host_bytes = options_.host_bytes, .size = text.size()};
 }
 mqb::media_tower::Input SmallUnits::prepare(const mqb::media_tower::File& file) const {
   const std::string_view text = text_of(file);
@@ -133,8 +138,8 @@ mqb::media_tower::Input SmallUnits::prepare(const mqb::media_tower::File& file) 
   if (text.starts_with("fake:no memory")) throw std::bad_alloc();
   if (text.starts_with("fake:fault")) throw std::runtime_error("the card is gone");
   if (text.starts_with("fake:slow")) std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  const mqb::media_tower::Grid grid{.w = rows_of(text.size())};
-  mqb::media_tower::Input in{.grid = grid, .out = grid, .dim = kIn, .values = std::vector<uint16_t>(size_t(grid.w) * kIn)};
+  const mqb::media_tower::Grid grid = grid_of(text.size());
+  mqb::media_tower::Input in{.grid = grid, .out = grid, .dim = kIn, .values = std::vector<uint16_t>(size_t(grid.rows()) * kIn)};
   std::ranges::transform(file.bytes, in.values.begin(), [](uint8_t b) { return uint16_t(b); });
   in.digest = server::sha256(in.values.data(), in.values.size() * sizeof(uint16_t));
   return in;

@@ -2,7 +2,7 @@
 # Included by src/kernels/CMakeLists.txt, whose builders and shared settings it uses.
 
 # The vision towers' kernels (docs/12-kernels.md, "Vision tower kernels" and "Inkling's vision tower"): one binary each,
-# the GEMM epilogue in six forms of one source (the sixth, bias then SiLU, is d1-Omni-2B's audio downsampler's). The
+# the GEMM epilogue in seven forms of one source (the sixth, bias then SiLU, is d1-Omni-2B's audio downsampler's). The
 # Qwen tower's are built for its fixed shapes (1152 wide, 16 heads of 72), so no shape is in their names; Inkling's
 # (1024 wide, 16 heads of 64) are the same sources with defines and carry the width or the head size.
 # tools/probe/vision_pocl.py and tools/probe/inkling_vision_pocl.py read the DEFINES of these lines to build each source
@@ -25,6 +25,10 @@ add_ocloc_kernel(media_epilogue_resid_scaled SOURCE ${B70_KERNEL_SRC_DIR}/media/
 add_ocloc_kernel(media_epilogue_bias_silu SOURCE ${B70_KERNEL_SRC_DIR}/media/epilogue.cl DEFINES EPI=5)
 add_ocloc_kernel(media_layer_norm_1536 SOURCE ${B70_KERNEL_SRC_DIR}/media/layer_norm.cl DEFINES HIDDEN=1536 EPS=1e-5f)
 add_ocloc_kernel(media_flash_attn_hd96 SOURCE ${B70_KERNEL_SRC_DIR}/media/flash_attn.cl DEFINES HD=96 RB=1 KT=64 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(media_rms_norm_2048 SOURCE ${B70_KERNEL_SRC_DIR}/media/layer_norm.cl DEFINES HIDDEN=2048 EPS=1e-5f RMS=1)
+add_ocloc_kernel(media_qkv_rows_first SOURCE ${B70_KERNEL_SRC_DIR}/media/qkv.cl DEFINES HIDDEN=2048 HD=128 PAIRWISE=1 ROWS_FIRST=1)
+add_ocloc_kernel(media_flash_attn_hd128 SOURCE ${B70_KERNEL_SRC_DIR}/media/flash_attn.cl DEFINES HD=128 RB=1 KT=64 OPTIONS -cl-intel-256-GRF-per-thread)
+add_ocloc_kernel(media_epilogue_gated_silu SOURCE ${B70_KERNEL_SRC_DIR}/media/epilogue.cl DEFINES EPI=6)
 add_ocloc_kernel(media_tower_int4_int8 SOURCE ${B70_KERNEL_SRC_DIR}/media/tower_int4_int8.cl)
 set_property(GLOBAL APPEND PROPERTY B70_VISION_KERNELS kernel_media_layer_norm kernel_media_embed kernel_media_qkv
                                                        kernel_media_attn kernel_media_flash_attn
@@ -34,7 +38,9 @@ set_property(GLOBAL APPEND PROPERTY B70_VISION_KERNELS kernel_media_layer_norm k
                                                        kernel_media_qkv_pairs kernel_media_attn_hd64
                                                        kernel_media_flash_attn_hd64 kernel_media_epilogue_resid_scaled
                                                        kernel_media_epilogue_bias_silu kernel_media_layer_norm_1536
-                                                       kernel_media_flash_attn_hd96 kernel_media_tower_int4_int8)
+                                                       kernel_media_flash_attn_hd96 kernel_media_tower_int4_int8
+                                                       kernel_media_rms_norm_2048 kernel_media_qkv_rows_first
+                                                       kernel_media_flash_attn_hd128 kernel_media_epilogue_gated_silu)
 b70_variant(media SET lfm3 ROLE audio_conv 0 NAME media_audio_conv_in_C256 BUILD_IF B70_LFM3
             SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/media/audio_conv.cl DEFINES CH=256 IN_CH=1 SILU=1)
 b70_variant(media SET lfm3 ROLE audio_conv 1 NAME media_audio_conv_dw_C256 BUILD_IF B70_LFM3

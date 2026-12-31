@@ -13,7 +13,7 @@ loader::Table table_over(std::shared_ptr<const loader::Checkpoint> checkpoint, s
   loader::Table t(std::move(checkpoint), {});
   t.rename([&](std::string_view name) {
     const bool own = std::ranges::any_of(prefixes, [&](std::string_view p) { return name.starts_with(p); });
-    return own ? std::string(name.substr(kModel.size())) : std::string(kOther) + std::string(name);
+    return own ? std::string(name.substr(name.starts_with(kModel) ? kModel.size() : 0)) : std::string(kOther) + std::string(name);
   });
   t.skip(std::string(kOther) + "*", "not this tower's");
   return t;

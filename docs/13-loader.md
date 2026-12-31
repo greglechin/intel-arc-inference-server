@@ -325,6 +325,22 @@ patches of an image are 4 a token: 1,920 x 1,080 (1,296 tokens, 5,184 patches) 1
 757,925,952 B (722.8 MiB) on card 0; the largest image `--vision-max-pixels 4194304` takes (2,621 tokens, 10,484
 patches) 173,803,520 B, 810,354,752 B in all (772.8 MiB); 65,536 patches 738,459,648 B.
 
+### Mistral 5's vision tower
+
+Mistral 5 Nano's 276 tensors (bf16, 3.34 GB, the same in the release and in our export) are loaded with `--vision on` by
+`src/model/mistral5/tower.cc`: `vision_encoder.patch_conv` and `ln_pre`, 30 layers of `attention.{wq,wk,wv,wo}`,
+`feed_forward.{w1,w2,w3}` and two norms, `pre_mm_projector_norm`, `patch_merger.merging_layer` and
+`vision_language_adapter.{w_in,w_out}`. `tower_desc` first holds params.json's `vision_encoder` to what the kernels are built for
+and throws naming the field that differs. No tensor has a bias. The linears are turned as the other towers' are, with two of them
+joined and one reordered:
+
+| tensor | checkpoint | on the device |
+|---|---|---|
+| `attention.wq`, `wk`, `wv` | `[2048][2048]` each | one product, `[2048][6144]` |
+| `feed_forward.w1`, `w3` | `[6144][2048]` each | one product, `[2048][12288]`: the gate, then what it multiplies |
+| `patch_merger.merging_layer` | `[2048][8192]`, input `4 h + p` the value `h` of patch `p` | `[8192][2048]`, input `2048 p + h`: four rows of the tower behind one another |
+| RoPE frequencies | not in the checkpoint | 64 floats, `10000^(-2i / 128)`: `i` even for a patch's row, then odd for its column |
+
 ### d1-Omni-2B's audio encoder
 
 d1-Omni-2B's `model.audio_encoder.*` and `model.audio_projector.*` (115,278,144 parameters, bf16, in the checkpoint's

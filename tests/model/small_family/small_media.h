@@ -29,6 +29,7 @@ class SmallUnits final : public mqb::media_tower::Units {
   std::unique_ptr<mqb::media_tower::Tower> tower(l0::Context& card) const override;
 
  private:
+  mqb::media_tower::Grid grid_of(size_t bytes) const;
   FileOptions options_;
   mqb::media_tower::Info info_;
 };

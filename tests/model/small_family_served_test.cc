@@ -497,10 +497,12 @@ void warmed(std::span<l0::Context* const> all) {
 
 // Files of several requests at once, through mqb::media_tower::Engine and mqb::media_tower::place to the model's prompt pass: each request
 // writes what the model writes behind the ids its files' rows stand for, wherever the prompt is cut. The next turn finds
-// its files' rows in the prefix cache; with another file in the same place it computes them again.
-void files(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests) {
+// its files' rows in the prefix cache; with another file in the same place it computes them again. `line`: an id between
+// every five rows of a file, which the model reads as text. The first prompt's length, 185 or 204 ids, puts the store's point in
+// front of its end on a cut of the small model's (every 16 rows), so its next turn has one to start from.
+void files(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests, uint32_t line) {
   Server s(all, cards, requests, {});
-  const small::SmallUnits units;
+  const small::SmallUnits units{{.columns = line ? 5u : 0u, .line = line}};
   const mqb::media_tower::Engine::Seat seat{.units = &units, .card = all[cards - 1], .number = cards - 1};
   mqb::media_tower::Engine engine({&seat, 1});
   struct Prompt {
@@ -514,7 +516,12 @@ void files(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests)
     for (const std::string& text : texts) {
       const mqb::media_tower::File file = small::file_of(text);
       rows.push_back(engine.encode(file, engine.probe(file), [] { return false; }));
-      const std::vector<uint32_t> stands = small::tower_ids(text), behind = prompt_of(40, seed + 100);
+      const std::vector<uint32_t> rows_ids = small::tower_ids(text), behind = prompt_of(40, seed + 100);
+      std::vector<uint32_t> stands;
+      for (size_t i = 0; i < rows_ids.size(); ++i) {
+        if (line && i != 0 && i % 5 == 0) stands.push_back(line);
+        stands.push_back(rows_ids[i]);
+      }
       ids.push_back(small::kFilePad), ids.insert(ids.end(), behind.begin(), behind.end());
       reads.insert(reads.end(), stands.begin(), stands.end()), reads.insert(reads.end(), behind.begin(), behind.end());
     }
@@ -535,7 +542,7 @@ void files(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests)
   std::vector<Prompt> prompts;
   std::vector<std::shared_ptr<Asked>> asked;
   for (uint32_t r = 0; r < requests + 1; ++r) {
-    prompts.push_back(prompt(r, {text(r, 40), text(r + 50, 5 + r)}));
+    prompts.push_back(prompt(r, {text(r, 40), text(r + 50, line ? 5 * (3 + r % 4) : 5 + r)}));
     asked.push_back(ask(prompts.back(), 24));
   }
   const std::vector<uint32_t> plain = prompt_of(150, 77);   // text alone on a place that held files
@@ -547,14 +554,17 @@ void files(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests)
   const auto again = ask(prompts[0], 24);
   s.run();
   s.right(*again, prompts[0].reads, 24);
-  CHECK(again->fin.cached_tokens > prompts[0].placed.files[1].at);
-  const Prompt other = prompt(0, {text(0, 40), text(51, 5)});   // the second file is another one
+  const auto second = [](const Prompt& p) {   // where the second file starts
+    return std::ranges::find_if(p.placed.files, [&](const auto& f) { return f.rows.digest != p.placed.files[0].rows.digest; })->at;
+  };
+  CHECK(again->fin.cached_tokens > second(prompts[0]));
+  const Prompt other = prompt(0, {text(0, 40), text(51, line ? 15 : 5)});   // the second file is another one
   const auto apart = ask(other, 24);
   s.run();
   s.right(*apart, other.reads, 24);
-  CHECK(apart->fin.cached_tokens < other.placed.files[1].at);
-  std::printf("files: %u cards, %u requests, the next turn starts at %u, with another second file at %u\n", cards, requests,
-              again->fin.cached_tokens, apart->fin.cached_tokens);
+  CHECK(apart->fin.cached_tokens < second(other));
+  std::printf("files%s: %u cards, %u requests, the next turn starts at %u, with another second file at %u\n",
+              line ? " in lines" : "", cards, requests, again->fin.cached_tokens, apart->fin.cached_tokens);
 }
 
 // The store of a server whose restores end at the `asks`-th time somebody asks.
@@ -838,7 +848,8 @@ int main() {
       small::drafts_wrong_from(UINT32_MAX);
       std::printf("small_family_served_test: %u card%s, %u requests OK\n", cards, cards == 1 ? "" : "s", requests);
     }
-    for (const uint32_t requests : {1u, 4u, 16u}) files(all, cards, requests);
+    for (const uint32_t requests : {1u, 4u, 16u})
+      for (const uint32_t line : {0u, 3u}) files(all, cards, requests, line);
     {   // drafts that miss at their second id, so that a second choice is worth a row; the same without branches
       Server on(all, cards, 1, {}), off(all, cards, 1, {.trees = false}), bare(all, cards, 1, {.tree_kernels = false});
       small::drafts_wrong_from(1);

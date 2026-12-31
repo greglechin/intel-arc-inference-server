@@ -51,9 +51,9 @@ variables in [environment-variables.md](environment-variables.md).
 | `--session-lookup` | off | draft repeats from earlier recordings (`--session-record`) and from tracked files, unless `--spec` is `off`. The server builds and refreshes the store while idle. `b70-lookup <model> add-tree DIR` names a directory of files and `drop-tree DIR` drops it, `status` (the default) shows the store, `rebuild` builds it at once and `forget` deletes the recordings, the named directories and the store (with the server stopped); the tool is built from source with the engine |
 | `--host-experts auto\|gpu\|cpu` | `auto` | Qwen3.8-Flash-Next, Mistral 5 Nano and Qwen4-35B-A3B: how experts held in host RAM are served. `auto` picks per step from a startup measurement, `gpu` reads them over PCIe into the card, `cpu` computes them on the CPU. Same output either way. Qwen4-35B-A3B takes `gpu` only: the CPU computes no experts of its form |
 | `--weights-cache DIR` | off | every chat model: keep the repacked weights in `DIR`, so a later load of the same checkpoint on as many cards reads them instead of repacking every layer. Qwen3.8-Flash-Next takes 52.5 GB there, and its load on a PCIe 3.0 NVMe 42 s instead of 70 s. The first load writes the entry and takes longer (about 5 minutes on a drive that writes 400 MB/s). Each checkpoint and number of cards has its own entry, and an engine version with another layout replaces it ([13-loader.md](13-loader.md#how-a-load-runs)) |
-| `--vision off\|on\|P` | `off` | image input: the model's vision tower, on the card with the most memory left (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B share one design; Inkling 2 Mini and Muse Glimmer 1.5 have their own). `off` refuses image parts and holds no VRAM for them; `on` loads the checkpoint's own tower (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`). The tower's VRAM comes out of the context. See [images](#images) |
-| `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). Muse Glimmer 1.5 scales to at most 4,096 tokens of 28 x 28 pixels, fewer under a smaller value (N / 784). The tower's scratch on its card grows with it |
-| `--vision-min-pixels N` | checkpoint's own | the smallest image; a smaller one is scaled up to it as the image processor does (the checkpoint's own is 65,536 pixels; vLLM's `min_pixels`; a 512 x 208 picture is 96 image tokens at 65,536 and 540 at 524,288). At most `--vision-max-pixels`. Inkling 2 Mini's and Muse Glimmer 1.5's processors scale no small image up, so they refuse the flag |
+| `--vision off\|on\|P` | `off` | image input: the model's vision tower, on the card with the most memory left (Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B share one design; Inkling 2 Mini, Muse Glimmer 1.5 and Mistral 5 Nano have their own). `off` refuses image parts and holds no VRAM for them; `on` loads the checkpoint's own tower (`model.visual.*`); `P` names another checkpoint whose tower and image processor run (a directory or HF repo id, e.g. `Qwen/Qwen3.8-27B`). The tower's VRAM comes out of the context. See [images](#images) |
+| `--vision-max-pixels N` | `4194304` | the largest image; a larger one is scaled down to it as the image processor does (2048 x 2048: 4,096 image tokens). Inkling 2 Mini's processor cuts 40 x 40 pixel tiles at the image's own size and never rescales, so there a larger image is refused (4,194,304: 2,621 tiles). Muse Glimmer 1.5 scales to at most 4,096 tokens of 28 x 28 pixels, fewer under a smaller value (N / 784). Mistral 5 Nano's processor limits the longer side, to 1,540 pixels, or to the side of a square of N pixels where that is less. The tower's scratch on its card grows with it |
+| `--vision-min-pixels N` | checkpoint's own | the smallest image; a smaller one is scaled up to it as the image processor does (the checkpoint's own is 65,536 pixels; vLLM's `min_pixels`; a 512 x 208 picture is 96 image tokens at 65,536 and 540 at 524,288). At most `--vision-max-pixels`. Inkling 2 Mini's, Muse Glimmer 1.5's and Mistral 5 Nano's processors scale no small image up, so they refuse the flag |
 | `--limit-mm-per-prompt JSON` | `{"image": 64}` | vLLM's flag: the most images one request may hold, `'{"image": N}'` (images are the only kind this server reads; another kind is taken at 0, e.g. `'{"image": 4, "video": 0}'`, and refused above it). A request of more is refused (400) before any of its images is read. A request's images are also limited to 400 MP together and 30 s of decoding. See [images](#images) |
 | `--n-gram-location ssd\|ram\|auto` | `auto` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: where the n-gram table is kept (Flash-Next's is 51.8 GB). `ssd` leaves it in the model's `ple-int8/` folder and pins only its scales and a row cache; each step reads the rows it needs from the drive, so it wants a fast NVMe (on a PCIe 3.0 x4 NVMe that nothing else uses, a new 32k prompt reads as fast as from `ram` on one card and 13 % slower on two, and decode past 32k is about 5 % slower). `ram` pins it in host memory. `auto` takes `ram` on more than one card (`tp`, `replica`, `replica-tp`) where host memory holds the table, the experts there and a 16 GiB margin (`B70_HOST_MARGIN_GB`), and the prefix cache still gets three quarters of the size it would have without the table, or the size given with `--prefix-cache-gb`; else `ssd`. The start says in one line which it took and why. Same output either way. A rotational disk is refused under `ssd`, and `auto` then takes `ram` where the table fits |
 | `--deterministic` | off | a request gives a cold run's ids on every prefix cache hit, a follow-up turn over an earlier answer included, and on the few paths that trade this for speed by default. See [Reproducible output](#reproducible-output) |
@@ -534,8 +534,8 @@ sessions and leave it off for benchmarks.
 
 ### Images
 
-Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, [Inkling 2 Mini](#images-inkling-2-mini) and
-[Muse Glimmer 1.5](#muse-glimmer-15) read images in chat requests with their own vision tower. Image input is off by default, so a plain start keeps its whole context. `--vision on` loads
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, [Inkling 2 Mini](#images-inkling-2-mini),
+[Muse Glimmer 1.5](#muse-glimmer-15) and [Mistral 5 Nano](#mistral-5-nano) read images in chat requests with their own vision tower. Image input is off by default, so a plain start keeps its whole context. `--vision on` loads
 the checkpoint's tower on the card with the most memory left; `--vision P` loads the tower of another checkpoint, for one that ships without its own:
 `--vision Qwen/Qwen3.8-27B`
 
@@ -558,6 +558,7 @@ decode. Animated WebP, TIFF, AVIF, video and audio are refused by name. WebP nee
   which helps with small text. Muse Glimmer 1.5's processor has its own rule: a token is 28 x 28 pixels, the picture
   is scaled to the grid of tokens nearest its shape with no smallest size and at most 4,096 tokens, and a
   1,920 x 1,080 page is 2,691 tokens. A picture too long and thin for any such grid (200,000 x 1) is refused with a 400.
+  Mistral 5 Nano's is [below](#mistral-5-nano).
 - **Limits.** A request is refused with a 400, before any of its images is decoded, when it holds more than
   `--limit-mm-per-prompt` images (64 by default), more than 400 megapixels together, an image of more than 100 megapixels,
   a JPEG of more than 100 scans, or more image tokens than the context has room for. A request may spend 30 s decoding
@@ -694,7 +695,7 @@ or after a prefix cache hit on an earlier prompt. Greedy requests repeat as they
 | `--spec dflash` | DFlash 2 | DFlash 2 | DFlash 2, DSpine | DFlash 2 | DFlash 2 | DFlash 2 | none |
 | `--kv-cache int8` | yes | yes | yes | yes | no: its own 4-bit cache | no: its own FP8 cache | no KV cache |
 | `--prefill-backend l0-int8` | yes | yes | yes | yes | yes | no | d1-Omni-2B |
-| images | yes | yes | yes | yes | yes | no | no |
+| images | yes | yes | yes | yes | yes | yes | no |
 | structured output | yes | yes | yes | yes | yes | yes | own answer types |
 | trained context | 1,048,576 | 262,144 | 262,144 | 1,048,576 | 1,048,576 | 1,048,576 | 65,536 |
 | KV cache per position, bf16 | 20.18 KiB | 24.21 KiB | 64 KiB | 32 KiB | 4.06 KiB (4-bit) | 5.04 KiB (FP8) | - |
@@ -1204,6 +1205,8 @@ hf download urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound
 b70-serve urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound
 # 16 requests
 b70-serve urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound --max-num-seqs 16
+# with pictures
+b70-serve urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound --vision on
 ```
 
 What it does not do:
@@ -1214,7 +1217,6 @@ What it does not do:
   `Mistral 5 Nano does not run with --prefill-backend l0-int8; use l0, the default`
 - It keeps its K/V cache in FP8, the form it was trained with. `--kv-cache int8` is refused:
   `Mistral 5 Nano has no int8 K/V cache; drop --kv-cache int8`
-- It reads no images, though the checkpoint has an image tower: image parts are refused, and so is `--vision on`
 
 What to know:
 
@@ -1225,6 +1227,12 @@ What to know:
 - **Speculative decoding.** `--spec auto` and `--spec mtp` draft up to three ids with the model's own MTP layer, which is in the
   checkpoint. `--spec dflash` takes the DFlash 2 drafter `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`, up to 15 ids; the MTP layer
   is the faster one. The answers carry the same ids with drafts and without.
+- **Images.** `--vision on` loads the release's vision tower and takes image parts in user messages and tool results, as
+  [Images](#images) describes. The picture is prepared as mistral-common 2.0 does it: one whose longer side is over 1,540 pixels
+  is scaled down to that, none is scaled up, and transparent areas become white. A token is 28 x 28 pixels; each row of them ends
+  in a token of its own, so a 1,920 x 1,080 page is 55 x 31 = 1,705 tokens and 31 more, and no picture takes more than 3,080. The
+  tower takes 3.3 GB of one card and up to 0.4 GB for the largest picture, which the plan sets aside before it places the
+  experts. A B70 encodes the 1,920 x 1,080 page in 0.45 s.
 - **Tool calls** come back in OpenAI's and Anthropic's form, several in one answer too, and
   [structured output](#structured-output) holds an answer to a schema.
 - **Reasoning.** The model opens its reasoning itself, which comes back as `reasoning_content`. `reasoning_effort` is `low`

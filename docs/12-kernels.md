@@ -19,7 +19,8 @@ and a prompt pass.
 - [`delta_step`](#delta_step), the delta-net layer
 - [Decode attention](#decode-attention), including M-RoPE and the int8 KV cache
 - [Prefill kernels](#prefill-kernels), including [the MoE prompt pass](#the-moe-prompt-pass)
-- [Vision tower kernels](#vision-tower-kernels) and [Inkling's vision tower](#inklings-vision-tower)
+- [Vision tower kernels](#vision-tower-kernels), [Inkling's vision tower](#inklings-vision-tower) and
+  [Mistral 5's vision tower](#mistral-5s-vision-tower)
 - [Kernels of the other models](#kernels-of-the-other-models), including
   [d1-Omni-2B's audio encoder](#d1-omni-2bs-audio-encoder)
 
@@ -378,8 +379,8 @@ layout).
   grid, to the patch embedding.
 - `media_layer_norm` is LayerNorm with weight and bias, eps 1e-6, computed in fp32 and rounded once.
 - `media_qkv` adds the bias, applies the two-axis RoPE to q and k, and stores `[q, k, v][head][patch][72]`.
-- `media_epilogue` is the end of a linear in six builds: bias only, residual, tanh GELU, exact GELU, layer-scaled residual, and
-  bias with SiLU.
+- `media_epilogue` is the end of a linear in seven builds: bias only, residual, tanh GELU, exact GELU, layer-scaled residual,
+  bias with SiLU, and the product of one half of the sums with the SiLU of the other.
 
 ### `media_attn`
 
@@ -423,6 +424,26 @@ kernels are the sources above built with other defines (`src/kernels/media/CMake
 
 `tests/model/inkling2/inkling_vision_test.cc` compares the tower with `tools/oracle/inkling2_vision_ref.py`. The features' mean
 cosine to the fp32 run is 0.9998 on an 8-token image and 0.9994 or higher on 78-token pages.
+
+## Mistral 5's vision tower
+
+`src/model/mistral5/tower.cc` runs Mistral 5 Nano's encoder: 30 blocks of width 2,048 with 16 heads of 128 and no bias, each over
+the whole picture, then an RMSNorm, a linear that merges 2 x 2 patches into one row of 2,048, and two linears to the text model's
+3,072 with a tanh GELU between them. The patches lie in tiles of 2 x 2, so the merger reads four rows behind one another; the
+release's merger weights are put in that order when they are loaded. The kernels are the sources above built with other defines
+(`src/kernels/media/CMakeLists.txt`):
+
+| | Qwen towers | Mistral 5 Nano | kernel |
+|---|---|---|---|
+| norm | LayerNorm, eps 1e-6 | RMSNorm, eps 1e-5 | `media_rms_norm_2048` |
+| positions | a learned table and RoPE | RoPE alone | |
+| RoPE | half rotation, both axes at the same frequencies | interleaved pairs, rows at the even frequencies of the head and columns at the odd ones | `media_qkv_rows_first` |
+| attention | heads of 72, a frame a launch | heads of 128, the picture in one launch | `media_flash_attn_hd128` |
+| MLP | a tanh GELU between two linears | a SiLU gate of 6,144, both halves from one product | `media_epilogue_gated_silu` |
+
+`tests/model/mistral5/mistral5_vision_test.cc` compares the tower with `tools/oracle/nemochonk_vision_ref.py`, and
+`tools/probe/nemochonk_vision_pocl.py` walks it on the CPU. On a B70 the image tokens of a 1,920 x 1,080 page lie 0.034 from
+the reference in fp32 (1 - cosine of a row, the mean); the reference's own bf16 run lies 0.036 from it.
 
 ## Kernels of the other models
 

@@ -42,8 +42,8 @@ struct Cut {
   }
 };
 
-// An empty table over the tensors that start with one of `prefixes`, all of them below "model.", which their names in the
-// table are without; every other tensor is the text model's or another tower's. `checkpoint` null: sizes alone.
+// An empty table over the tensors that start with one of `prefixes`; a "model." in front of them their names in the table
+// are without; every other tensor is the text model's or another tower's. `checkpoint` null: sizes alone.
 loader::Table table_over(std::shared_ptr<const loader::Checkpoint> checkpoint, std::initializer_list<std::string_view> prefixes);
 // The table's slots filled on `card`; `name`: as the load's report names it.
 void fill(loader::Table& table, l0::Context& card, std::string_view name);

@@ -70,9 +70,15 @@ bool webp_available();
 // requests send images at once.
 inline constexpr unsigned image_helper_threads = 8;
 common::ThreadBudget& image_threads();
-// The same bytes decoded as decode_image does, but the transparency key is returned instead of painted white: for a
-// processor that fills the key's pixels with something else (a checkerboard). The same refusals.
-Picture decode_picture(std::span<const uint8_t> bytes);
+// What becomes of a picture's transparent pixels.
+//   Key     as decode_image has it, but the transparency key is returned instead of painted white: for a processor that fills
+//           the key's pixels with something else (a checkerboard)
+//   White   every one is composited onto white, and no key is left: PIL's convert("RGBA") pasted onto a white picture. A gray
+//           picture's alpha and a palette's count too, each index its own; a key of a 16-bit colour is one only where its
+//           values are a byte's
+enum class Transparency { Key, White };
+// The same bytes decoded so, with the same refusals.
+Picture decode_picture(std::span<const uint8_t> bytes, Transparency transparency = Transparency::Key);
 
 // What an image's header says, read without decoding a pixel: the format and the size decode_image returns (after the
 // EXIF orientation, whose values 5 to 8 swap width and height). With its processor's grid it counts an image's
@@ -89,7 +95,7 @@ struct ImageInfo {
 // Throws decode_image's refusals that need no decode: the format, a truncated or corrupt header, max_decoded_pixels,
 // more pixels than the file's bytes can code, an animated WebP, and a JPEG of more than max_jpeg_scans scans or cut
 // before its end-of-image marker (one pass over the bytes). decode_image runs it first.
-ImageInfo probe_image(std::span<const uint8_t> bytes);
+ImageInfo probe_image(std::span<const uint8_t> bytes, Transparency transparency = Transparency::Key);
 
 // A picture's grid in patches, one frame.
 struct PatchGrid {

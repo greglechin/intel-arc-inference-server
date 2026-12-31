@@ -312,7 +312,8 @@ inline uint32_t media_value(const mqb::media_tower::Placed* m, uint32_t p, uint3
   if (!m) return id;
   uint32_t v = id;
   for (const mqb::media_tower::Placed::At& r : m->files)
-    if (p >= r.at && p < r.at + r.rows.bf16->size() / kMockHidden) v = 0x40000000u | (*r.rows.bf16)[size_t(p - r.at) * kMockHidden];
+    if (const auto rows = r.values(kMockHidden); p >= r.at && p < r.at + rows.size() / kMockHidden)
+      v = 0x40000000u | rows[size_t(p - r.at) * kMockHidden];
   const uint32_t q = uint32_t(int64_t(p) + m->shift);
   const std::array<uint32_t, 3> at = p < m->pos.size() ? m->pos[p] : std::array<uint32_t, 3>{q, q, q};
   if (at != std::array<uint32_t, 3>{p, p, p}) v ^= (at[0] * 0x9E3779B1u) ^ (at[1] * 0x85EBCA77u) ^ (at[2] * 0xC2B2AE3Du);

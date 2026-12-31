@@ -12,6 +12,7 @@
 #include "mqb/blocks/linear.h"
 #include "mqb/blocks/slot_matrix.h"
 #include "mqb/prefill/cut.h"
+#include "mqb/prefill/inputs.h"
 
 namespace model::mistral5 {
 
@@ -60,7 +61,8 @@ struct MixerRoom {
     in = c(R * d.hidden * kBf16);
     fp8 = c(sparse ? R * d.hidden * kBf16 : 0);
     turned = c(s.hadamard != 0 ? R * d.hidden * kBf16 : 0);
-    y = c(R * std::max(g.outputs(), sparse ? TokenAttention::kProducts : 0) * kF32);
+    // the first block's holds the rows too (Walk::start)
+    y = c(R * std::max({g.outputs() * kF32, sparse ? TokenAttention::kProducts * kF32 : 0, d.hidden * kBf16}));
     gates = c(R * std::max(g.gates(), sparse ? TokenAttention::kKeyProducts : 0) * kF32);
     slab = c(slab_bytes(s));
     out = c(R * std::max(g.out(), sparse ? d.q_n() : 0) * kBf16);
@@ -442,6 +444,15 @@ struct Prompt::Walk {
   }
 
   // --- the units ---
+  // What the rows start from: the embedding by their ids; where files' rows stand among them, the chunk's rows laid out in
+  // `to`, bf16 [rows][hidden], theirs over their ids' own.
+  Streams::Start start(void* to) const {
+    const Streams::Start ids{c.embed, at(lane.b.ids)};
+    if (chunk.files.empty()) return ids;
+    streams.plain(c.kernels, launch, rows, {.start = ids, .sum = to});
+    mqb::prefill::files_over(list, chunk, to, size_t(d.hidden) * kBf16);
+    return {to, nullptr};
+  }
   void open() {
     list.copy(at(lane.b.ids), chunk.ids, size_t(rows) * kU32);
     list.copy(at(lane.b.words), p.words_.as<std::byte>() + staged.words, size_t(rows) * sizeof(RowWords));
@@ -461,7 +472,7 @@ struct Prompt::Walk {
     const NormsAt n = NormsAt::of(d);
     const Block& b = block();
     const bool moe = b.feed == Feed::Experts, here = s.sparse_here(b);
-    streams.step(c.kernels, launch, rows, at(lane.b.streams), u == 0 ? Streams::Start{c.embed, at(lane.b.ids)} : Streams::Start{},
+    streams.step(c.kernels, launch, rows, at(lane.b.streams), u == 0 ? start(r.y) : Streams::Start{},
                  u == 0 ? Streams::Write{} : write(u - 1), read(Mix::ReadMixer, n.mixer, r.in, here ? r.fp8 : nullptr),
                  moe ? read(Mix::ReadExperts, n.experts, at(lane.b.experts_in), nullptr) : Streams::Read{});
     tap(unit().block, r.in);
@@ -580,7 +591,7 @@ struct Prompt::Walk {
     const NormsAt n = NormsAt::of(d);
     const uint32_t pitch = 2 * d.hidden;
     streams.copy(c.kernels, launch, staged.start_n, at(c.state.hidden), r.hidden, table(staged.start));
-    streams.plain(c.kernels, launch, rows, {.start = {c.embed, at(lane.b.ids)}, .a = {.norm = norms, .fp8 = r.pair}, .pitch = pitch});
+    streams.plain(c.kernels, launch, rows, {.start = start(r.part), .a = {.norm = norms, .fp8 = r.pair}, .pitch = pitch});
     streams.plain(c.kernels, launch, rows,
                   {.start = {r.hidden, table(staged.hidden)}, .a = {.norm = norms + d.hidden, .fp8 = offset(r.pair, row)}, .pitch = pitch});
     linear(w.fuse, r.pair, r.part, r.slab);

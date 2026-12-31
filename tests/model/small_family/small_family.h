@@ -61,6 +61,7 @@ struct FileOptions {
   uint32_t run_files = 1;
   uint32_t width = kTapHidden;   // that Info names: of a row, as the small model reads it
   uint32_t usual_rows = 4;
+  uint32_t columns = 0, line = 0;   // the rows of a line of a file's grid and the id between two of them; 0: its rows follow each other
   uint64_t most = 512;           // bytes of a file, unless the start asks for fewer
   uint64_t host_bytes = 1000;    // a file's, as its header says
   size_t weights = 4 * kVocab;   // of the tower: at least its table's

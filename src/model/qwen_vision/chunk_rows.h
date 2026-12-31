@@ -68,7 +68,7 @@ inline bool media_decodable(const mqb::media_tower::Placed* m, uint32_t from, ui
     if (m->pos[t] != std::array<uint32_t, 3>{p, p, p}) return false;
   }
   for (const mqb::media_tower::Placed::At& r : m->files)
-    if (from < r.at + r.rows.bf16->size() / hidden && r.at < to) return false;
+    if (from < r.at + r.values(hidden).size() / hidden && r.at < to) return false;
   return true;
 }
 

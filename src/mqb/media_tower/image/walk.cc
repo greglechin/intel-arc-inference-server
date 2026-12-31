@@ -37,7 +37,7 @@ void Walk::product(const uint16_t* in, uint32_t rows, uint32_t K, const uint16_t
 
 void Walk::finish(Epi e, uint32_t rows, uint32_t N, const uint16_t* bias, uint16_t* to, const uint16_t* scale) {
   l0::Kernel& k = kernel(kernels::media::epi_variant(e), "media_epilogue");
-  const uint32_t Np = pad_n(N);
+  const uint32_t Np = pad_n(kernels::media::epi_sums(e, N));
   if (e == Epi::ResidScaled)
     cx.launch(k, rows, 1, 1,
               {PtrArg(sums()), arg_val(Np), PtrArg(bias), PtrArg(to), arg_val(N), arg_val(N), PtrArg(scale)});

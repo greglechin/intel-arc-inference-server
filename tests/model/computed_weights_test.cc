@@ -11,6 +11,7 @@
 #include "model/inkling2/tensors.h"
 #include "model/inkling2/tower.h"
 #include "model/mistral5/tensors.h"
+#include "model/mistral5/tower.h"
 #include "model/muse15/tensors.h"
 #include "model/muse15/tower.h"
 #include "model/qwen38/tensors.h"
@@ -98,6 +99,7 @@ int main(int argc, char** argv) {
     }
   held("Qwen's image tower", [] { (void)model::qwen_vision::tower_memory({.tower = *model::kQwen38.media.image, .out = 5120}, 4); });
   held("Inkling's image tower", [] { (void)model::inkling2::tower_memory({.tower = *model::kInkling2.media.image, .out = 2304}, 4); });
+  held("Mistral 5's image tower", [] { (void)model::mistral5::tower_memory({.tower = *model::kMistral5.media.image, .out = 3072}, 4); });
   held("Muse's image tower", [] {
     model::muse::TowerDesc d;
     d.tower = *model::kMuse15.media.image;

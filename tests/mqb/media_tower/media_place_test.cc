@@ -7,8 +7,8 @@
 // XORed with 31 bits each of the sha256 of its digest), the rows (each file's at its first token, shared), the same file
 // in the same place keyed alike and another apart from 8 positions before it, two one-row files whose digests differ only
 // in the last byte keyed apart at each of those 8 positions, a prompt whose pads are not one a file refused; positions
-// that are the index, without wrapper ids and with them; the ids alone from the headers; and a prompt with a picture and
-// a clip of sound, each at the pad of its kind.
+// that are the index, without wrapper ids, with them and with an id between a grid's lines; the ids alone from the headers;
+// and a prompt with a picture and a clip of sound, each at the pad of its kind.
 //
 // usage: media_place_test <repo root>
 #include <algorithm>
@@ -254,6 +254,46 @@ int main(int argc, char** argv) {
     CHECK(a.keys[0] == b.keys[0] && a.keys[1] == b.keys[1]);
     for (size_t i = 2; i < 16; ++i) CHECK(a.keys[i] != b.keys[i]);   // the window (2 to 9) and the image's 6 tokens
     CHECK(a.keys[16] == b.keys[16]);                                  // <|image_end|>
+    ++checked;
+  }
+  // Mistral 5: one [IMG] an image part; the pad becomes the rows of the grid's lines, an [IMG_BREAK] between two lines and an
+  // [IMG_END] behind the last (mistral-common's ImageEncoder) - the ids between them text ids and keys, each line's rows at
+  // its first token, the rows' keys counted through the image, the key window in front of the image alone
+  {
+    constexpr uint32_t kImg = 10, kBreak = 12, kImgEnd = 13;
+    const mqb::media_tower::Layout lines{.pad = kImg, .wrap = {0, kImgEnd}, .line = kBreak};
+    const std::vector<uint32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, kImg, kImg, 11};
+    Files images = {image(1, 4, 6, 3), image(1, 2, 2, 5)};   // 2 lines of 3 tokens; one token
+    std::vector<uint16_t> values(6 * 4);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = uint16_t(i);
+    images[0].bf16 = std::make_shared<const std::vector<uint16_t>>(values);
+    for (uint8_t i = 0; i < 32; ++i) images[0].digest[i] = i;
+    const mqb::media_tower::Placed p = mqb::media_tower::place(ids, images, {lines});
+    const std::vector<uint32_t> want = {1, 2, 3, 4, 5, 6, 7, 8, 9, kImg, kImg, kImg, kBreak, kImg, kImg, kImg, kImgEnd, kImg, kImgEnd, 11};
+    CHECK(p.ids == want);
+    const std::vector<mqb::media_tower::Probed> headers = {{.grid = {1, 2, 3}}, {.grid = {1, 1, 1}}};
+    CHECK(p.ids == mqb::media_tower::place_ids(ids, headers, {lines}));
+    CHECK_EQ(p.ids.size(), ids.size() - 2 + 6 + 1 + lines.beside({1, 2, 3}) + lines.beside({1, 1, 1}));
+    CHECK(p.pos.empty() && p.shift == 0);
+    CHECK_EQ(p.files.size(), size_t(3));
+    CHECK(p.files[0].at == 9 && p.files[1].at == 13 && p.files[2].at == 17);
+    CHECK(p.files[0].rows.bf16 == images[0].bf16 && p.files[1].rows.bf16 == images[0].bf16);   // shared, not copied
+    CHECK(std::ranges::equal(p.files[0].values(4), std::span(values).first(12)));
+    CHECK(std::ranges::equal(p.files[1].values(4), std::span(values).subspan(12)));
+    CHECK_EQ(mqb::media_tower::check_rows(p, 4, ""), uint64_t(18));
+    std::vector<uint32_t> keys = want;
+    for (uint32_t j = 0; j < 6; ++j) {
+      const uint32_t b = 4 * j;
+      keys[9 + j + j / 3] = 0x80000000u | (b << 24 | (b + 1) << 16 | (b + 2) << 8 | (b + 3));
+    }
+    keys[17] = 0x85050505u;
+    CHECK(p.keys == windowed(keys, {{9, images[0].digest}, {17, images[1].digest}}));
+    // a chunk that starts in the first line and ends in the second takes both lines' rows in it, and no more
+    std::vector<std::array<uint32_t, 3>> runs;   // from the chunk's first token, the rows, their first value
+    mqb::media_tower::rows_in(&p, 10, 5, 4, [&](uint32_t first, uint32_t rows, std::span<const uint16_t> v) {
+      runs.push_back({first, rows, v[0]});
+    });
+    CHECK((runs == std::vector<std::array<uint32_t, 3>>{{0, 2, 4}, {3, 2, 12}}));
     ++checked;
   }
   // a picture and a clip in one prompt: the picture's rows in its grid, the clip's behind it one after another between its

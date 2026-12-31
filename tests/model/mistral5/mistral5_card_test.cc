@@ -50,7 +50,7 @@
 
 namespace {
 using namespace model;
-constexpr uint32_t kCards = 2, kLen = 32768;
+constexpr uint32_t kCards = 2, kLen = 32768, kHidden = 3072;
 constexpr uint32_t kBlocks = 40, kFeeds = 32, kDelta = 32, kSparse = 4, kExperts = 28;   // of a card: its half of the sparse ones
 std::string out_dir;
 
@@ -102,7 +102,9 @@ struct Copy {
     const std::vector<l0::Context*> at{ctx[0].get(), ctx[1].get()};
     std::vector<size_t> spare;
     for (uint32_t r = 0; r < kCards; ++r) spare.push_back(room - total(family.plan({}, ask, r, kCards)));
-    copy = std::make_unique<mqb::engine::Copy>(at, family, CheckpointFacts{}, ask, mqb::engine::Copy::prompt_of(kMistral5, kCards, ask),
+    CheckpointFacts facts{};
+    facts.hidden = kHidden;
+    copy = std::make_unique<mqb::engine::Copy>(at, family, facts, ask, mqb::engine::Copy::prompt_of(kMistral5, kCards, ask),
                                                mqb::engine::BatchCards::Prices{}, spare);
     for (uint32_t r = 0; r < kCards; ++r) {
       const FamilyCard::Memory held = copy->share(r).memory(), plan = family.plan({}, ask, r, kCards);
@@ -278,6 +280,70 @@ void prompts(Copy& c) {
   if (c.ask.requests > 1) read("prompts", {600, 1500, 90}, {});
 }
 
+// Two pictures in a prompt, the second one's second line across the chunks' border: a chunk with rows of theirs lays its rows out
+// first, on every card and for the drafting layer again, and copies each line's rows over them; every other launch stands as it
+// does for the same ids without pictures.
+void pictures(Copy& c, bool drafts) {
+  const mqb::media_tower::Layouts layouts{mqb::media_tower::Layout{.pad = 10, .wrap = {0, 13}, .line = 12}};
+  const auto picture = [](uint8_t n) {
+    mqb::media_tower::Rows r{.grid = {1, 3, 40}};
+    r.digest.fill(n);
+    r.bf16 = std::make_shared<const std::vector<uint16_t>>(size_t(r.grid.rows()) * kHidden, uint16_t(0x3F80 + n));
+    return r;
+  };
+  std::vector<uint32_t> ids(100, 5);
+  ids.push_back(10), ids.insert(ids.end(), 1780, 5), ids.push_back(10), ids.insert(ids.end(), 2500, 5);
+  const std::vector<mqb::media_tower::Rows> files{picture(1), picture(2)};
+  const auto placed = std::make_shared<const mqb::media_tower::Placed>(mqb::media_tower::place(ids, files, layouts));
+  mqb::engine::Conductor& m = c.conductor();
+  struct Pass {
+    std::vector<std::vector<std::string>> launches;
+    std::vector<size_t> copies;
+  };
+  const auto read = [&](std::shared_ptr<const mqb::media_tower::Placed> media) {
+    m.reset(0);
+    for (uint32_t r = 0; r < kCards; ++r) m.card(r).media(0, media);
+    ze_null::clear();
+    const mqb::prefill::Run run{.request = 0, .ids = placed->ids, .last = true};
+    CHECK(!c.copy->read({.runs = {&run, 1}}).lost);
+    Pass p;
+    for (uint32_t r = 0; r < kCards; ++r) {
+      std::istringstream in(ze_null::stream(r));
+      p.copies.push_back(0);
+      for (std::string line; std::getline(in, line);) p.copies.back() += line.find("copy ") != std::string::npos;
+    }
+    p.launches = c.asked(media ? "prompt-pictures" : "prompt-no-pictures");
+    return p;
+  };
+  const Pass with = read(placed), without = read(nullptr);
+  size_t chunks = 0, runs = 0;
+  for (const mqb::prefill::Chunk& chunk : c.copy->prompt().last_plan().chunks) {
+    const size_t before = runs;
+    for (const mqb::prefill::Part& p : chunk.parts)
+      mqb::media_tower::rows_in(placed.get(), p.pos, p.rows, kHidden,
+                                [&](uint32_t, uint32_t, std::span<const uint16_t>) { ++runs; });
+    chunks += runs != before;
+  }
+  CHECK(chunks == 2 && runs == 7);   // six lines, one of them in two chunks
+  for (uint32_t r = 0; r < kCards; ++r) {
+    const size_t times = drafts && r + 1 == kCards ? 2 : 1;
+    CHECK_EQ(count(with.launches[r], "residual_streams_plain"),
+             count(without.launches[r], "residual_streams_plain") + times * chunks);
+    CHECK_EQ(with.launches[r].size(), without.launches[r].size() + times * chunks);
+    CHECK_EQ(with.copies[r], without.copies[r] + times * runs);
+  }
+  mqb::media_tower::Placed bad = *placed;   // rows of another width
+  bad.files[0].rows.bf16 = std::make_shared<const std::vector<uint16_t>>(5);
+  bool refused = false;
+  try {
+    m.card(0).media(0, std::make_shared<const mqb::media_tower::Placed>(bad));
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHECK(refused);
+  m.reset(0);
+}
+
 void rounds(Copy& c) {
   using namespace mqb::speculation;
   mqb::engine::Conductor& m = c.conductor();
@@ -388,6 +454,7 @@ int main(int argc, char** argv) {
     steps(c);
     chat(c);
     prompts(c);
+    pictures(c, true);
     rounds(c);
   }
   for (const uint32_t requests : {1u, 8u}) {
@@ -401,6 +468,7 @@ int main(int argc, char** argv) {
     steps(c);
     chat(c);
     prompts(c);
+    pictures(c, false);
   }
   {
     Copy c({.max_len = 65536, .requests = 1, .pool_pages = 64}, kRoom);
@@ -446,6 +514,6 @@ int main(int argc, char** argv) {
     // half the pages of one request at its longest at the start: beside the drafting layer the others are the experts'
     lent({.max_len = 1048576, .requests = 16, .pool_pages = 256, .drafter = mqb::speculation::kMtp}, size_t(30) << 30, true);
   }
-  std::printf("mistral5_card_test: steps, keeps, a chat, prompts, drafts and loans on two cards\n");
+  std::printf("mistral5_card_test: steps, keeps, a chat, prompts, pictures, drafts and loans on two cards\n");
   return 0;
 }

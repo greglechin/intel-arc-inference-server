@@ -90,7 +90,7 @@ class Walk {
   // Both: one linear layer.
   void linear(const uint16_t* in, uint32_t rows, uint32_t K, const uint16_t* weight, uint32_t N, const uint16_t* bias,
               Epi e, uint16_t* to, const uint16_t* scale = nullptr) {
-    product(in, rows, K, weight, N);
+    product(in, rows, K, weight, kernels::media::epi_sums(e, N));
     finish(e, rows, N, bias, to, scale);
   }
   void norm(const char* build, const uint16_t* from, uint16_t* to, const uint16_t* weight, const uint16_t* bias,

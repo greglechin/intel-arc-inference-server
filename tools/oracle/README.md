@@ -133,8 +133,8 @@ Each tool's docstring holds its full usage.
 
 | File | What it does |
 |---|---|
-| `qwen4_vision_ref.py`, `inkling2_vision_ref.py` | the vision towers in bf16 and fp32, on synthetic or given images |
-| `qwen4_image_fixtures.py`, `inkling2_image_fixtures.py` | the image preprocessing fixtures in `tests/mqb/media_tower/image/` and `tests/model/` |
+| `qwen4_vision_ref.py`, `inkling2_vision_ref.py`, `nemochonk_vision_ref.py` | the vision towers in bf16 and fp32, on synthetic or given images |
+| `qwen4_image_fixtures.py`, `inkling2_image_fixtures.py`, `nemochonk_image_fixtures.py` | the image preprocessing fixtures in `tests/mqb/media_tower/image/` and `tests/model/` |
 | `hostile_image_corpus.py` | malformed and oversized images for `hostile_image_test` |
 | `audio_fixtures.py` | the audio decoding fixtures of `tests/mqb/media_tower/audio/` |
 

@@ -19,7 +19,8 @@ namespace mqb::media_tower {
 
 std::string folder(std::string_view dir);   // with a '/' at its end
 
-// An object of a config.json. A key that is not there has transformers' default, the value the kernels are built for;
+// An object of a config.json, or of the params.json of a release that has that one. A key that is not there has transformers'
+// default, the value the kernels are built for;
 // one that names another value is refused (std::runtime_error naming the file, the key, its value and the built one).
 class Config {
  public:
@@ -50,8 +51,8 @@ class Config {
   common::json::Value at_;
 };
 
-// config.json has an object `key`, whose model_type is `type` (empty: any), and the index (or the one file) names a tensor
-// that starts with `prefix`.
+// The checkpoint's config has an object `key`, whose model_type is `type` (empty: any), and the index (or the one file)
+// names a tensor that starts with `prefix`.
 bool holds_tower(const std::string& dir, const char* key, std::string_view prefix, std::string_view type = {});
 
 // The ids a prompt holds a file with, from the served model's files.

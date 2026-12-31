@@ -187,6 +187,35 @@ int exif_orientation(Format f, std::span<const uint8_t> b) {
   return 0;
 }
 
+// Whether a PNG has a chunk of this type in front of its pixels.
+bool png_chunk(std::span<const uint8_t> b, std::string_view wanted) {
+  bool found = false;
+  each_png_chunk(b, [&](std::string_view type, const uint8_t*, size_t) {
+    found = found || type == wanted;
+    return type != "IDAT";
+  });
+  return found;
+}
+
+// The colour whose pixels PIL's convert("RGBA") makes transparent in a PNG without an alpha: its gray or RGB tRNS, held against
+// the 8-bit pixels as it is written - of 1 bit it is black or white, of 2 and 4 bits it is not scaled as the pixels are. 16-bit
+// gray keeps its high byte here and has none, a 16-bit colour one of values up to 255.
+std::optional<std::array<uint8_t, 3>> colour_key(Format f, std::span<const uint8_t> b) {
+  if (f != Format::Png) return std::nullopt;
+  const int depth = b[24], color = b[25];
+  std::optional<std::array<uint8_t, 3>> key;
+  each_png_chunk(b, [&](std::string_view type, const uint8_t* body, size_t len) {
+    if (type != "tRNS") return type != "IDAT";
+    if (color == 0 && len == 2 && depth != 16) {
+      const uint8_t v = depth == 1 ? (body[1] ? 255 : 0) : body[1];
+      key = {v, v, v};
+    }
+    if (color == 2 && len == 6 && (body[0] | body[2] | body[4]) == 0) key = {body[1], body[3], body[5]};
+    return true;
+  });
+  return key;
+}
+
 // The colour PIL treats as transparent in the picture load_image returns. load_image's convert("RGB") drops an alpha channel,
 // but keeps a transparency key (PNG gray and RGB tRNS, a PNG palette whose tRNS is one 0 among 255s, a GIF's transparent
 // index) as an RGB colour, and the processor's own convert_to_rgb then paints the pixels of exactly that colour white.
@@ -285,7 +314,8 @@ struct Header {
   Format format;
   uint32_t width, height;
   int orientation;
-  bool rgba;       // PIL opens it as RGBA: a PNG of colour and alpha, or 16-bit gray and alpha; a WebP with alpha
+  bool rgba;       // it is composited: PIL opens it as RGBA (a PNG of colour and alpha, or 16-bit gray and alpha; a WebP
+                   // with alpha), or Transparency::White and it has an alpha of its own
   uint64_t peak;   // ImageInfo::peak_bytes
 };
 
@@ -327,8 +357,8 @@ uint64_t decode_peak(Format format, std::span<const uint8_t> b, uint32_t w, uint
       const uint64_t out_n = color == 3 ? 1 : n + (trns ? 1 : 0);
       const uint64_t out = out_n * sample * px;
       step(raw + out + (b[28] ? out / 2 : 0));
-      if (color == 3) {   // the indices expanded straight to 3 channels, the inflated stream still held
-        step(raw + out + 3 * px);
+      if (color == 3) {   // the indices expanded straight to 3 (4) channels, the inflated stream still held
+        step(raw + out + req * px);
         break;
       }
       if (out_n != req) step(out + req * sample * px);   // the conversion to 3 (4) channels, at its sample size
@@ -378,7 +408,7 @@ uint64_t decode_peak(Format format, std::span<const uint8_t> b, uint32_t w, uint
   return peak + b.size() + (64 << 10);
 }
 
-Header read_header(std::span<const uint8_t> bytes) {
+Header read_header(std::span<const uint8_t> bytes, Transparency transparency) {
   const Format format = sniff(bytes);
   const std::string name = format_names[int(format)];
   if (bytes.size() > size_t(std::numeric_limits<int>::max()))
@@ -426,8 +456,10 @@ Header read_header(std::span<const uint8_t> bytes) {
     if (!eoi) refuse("JPEG image is truncated: its data ends before the end-of-image marker");
   }
   const int orientation = exif_orientation(format, bytes);
-  const bool rgba = format == Format::Png ? bytes[25] == 6 || (bytes[25] == 4 && bytes[24] == 16)
-                    : format == Format::Webp && features.has_alpha;
+  const bool white = transparency == Transparency::White;
+  const bool rgba = format == Format::Png ? bytes[25] == 6 || (bytes[25] == 4 && (white || bytes[24] == 16)) ||
+                                                (white && bytes[25] == 3 && png_chunk(bytes, "tRNS"))
+                    : format == Format::Gif ? white : format == Format::Webp && features.has_alpha;
   return {format, uint32_t(w), uint32_t(h), orientation, rgba,
           decode_peak(format, bytes, uint32_t(w), uint32_t(h), orientation, rgba, features)};
 }
@@ -489,13 +521,14 @@ std::vector<uint8_t> decode_data_url(std::string_view url) {
   return out;
 }
 
-Picture decode_picture(std::span<const uint8_t> bytes) {
-  const Header header = read_header(bytes);
+Picture decode_picture(std::span<const uint8_t> bytes, Transparency transparency) {
+  const Header header = read_header(bytes, transparency);
   const Format format = header.format;
   const std::string name = format_names[int(format)];
   const uint64_t pixels = uint64_t(header.width) * header.height;
   int w = 0, h = 0, comp = 0;
-  const auto key = transparency_key(format, bytes);
+  const bool white = transparency == Transparency::White;
+  const auto key = white ? colour_key(format, bytes) : transparency_key(format, bytes);
 
   Image im;
   im.width = header.width;
@@ -546,6 +579,7 @@ Picture decode_picture(std::span<const uint8_t> bytes) {
     }
   }
   apply_orientation(im, header.orientation);
+  if (white) return {on_white({std::move(im), key}), std::nullopt};
   return {std::move(im), key};
 }
 
@@ -556,8 +590,8 @@ common::ThreadBudget& image_threads() {
   return budget;
 }
 
-ImageInfo probe_image(std::span<const uint8_t> bytes) {
-  const Header header = read_header(bytes);
+ImageInfo probe_image(std::span<const uint8_t> bytes, Transparency transparency) {
+  const Header header = read_header(bytes, transparency);
   const bool swap = header.orientation >= 5 && header.orientation <= 8;   // apply_orientation's transposes
   return {format_names[int(header.format)], swap ? header.height : header.width, swap ? header.width : header.height,
           header.peak};

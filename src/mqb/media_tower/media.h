@@ -91,7 +91,12 @@ enum class Positions : uint8_t {
 struct Layout {
   uint32_t pad = 0;   // the id the chat format writes once a file; each row stands at one (0: no file of the kind)
   std::pair<uint32_t, uint32_t> wrap{0, 0}; // ids before and behind a file's rows; 0, 0: none
+  uint32_t line = 0;  // the id between two lines of a file's grid; 0: its rows follow each other
   Positions positions = Positions::Index;
+  // The ids a file of `grid` has beside its rows.
+  constexpr uint64_t beside(const Grid& grid) const {
+    return (wrap.first != 0) + (wrap.second != 0) + (line != 0 ? uint64_t(grid.t) * grid.h - 1 : 0);
+  }
 };
 using Layouts = std::array<Layout, kKinds>;   // by Kind
 
@@ -119,6 +124,12 @@ struct Placed {
   struct At {
     uint32_t at = 0;
     Rows rows;
+    uint32_t first = 0, count = UINT32_MAX;   // which of them: a line of a file whose lines ids part (Layout::line), or all
+    std::span<const uint16_t> values(uint32_t width) const {
+      const std::span<const uint16_t> all = *rows.bf16;
+      const size_t from = std::min(all.size(), size_t(first) * width);
+      return all.subspan(from, std::min(all.size() - from, size_t(count) * width));
+    }
   };
   std::vector<At> files;   // their rows replace the embedding's at tokens [at, at + rows): shared, not copied
   // Positions::Grid: every token's (t, h, w), and what a token behind them adds to its index. Empty and 0: a token's
@@ -137,7 +148,7 @@ std::vector<uint32_t> place_ids(std::span<const uint32_t> ids, std::span<const P
 inline uint64_t check_rows(const Placed& placed, uint32_t width, const std::string& who) {
   uint64_t end = 0;
   for (const Placed::At& file : placed.files) {
-    const size_t values = file.rows.bf16->size();
+    const size_t values = file.values(width).size();
     if (values == 0 || values % width != 0)
       throw std::invalid_argument(who + "a row block of " + std::to_string(values) + " values is not whole rows of " + std::to_string(width));
     if (file.at < end) throw std::invalid_argument(who + "the row blocks overlap or are not ascending");
@@ -159,7 +170,7 @@ template <class F>
 void rows_in(const Placed* placed, uint32_t pos, uint32_t rows, uint32_t width, F&& f) {
   if (!placed) return;
   for (const Placed::At& file : placed->files) {
-    const std::span<const uint16_t> bf16 = *file.rows.bf16;
+    const std::span<const uint16_t> bf16 = file.values(width);
     const uint32_t first = std::max(file.at, pos);
     const uint32_t end = std::min(file.at + uint32_t(bf16.size() / width), pos + rows);
     if (first < end) f(first - pos, end - first, bf16.subspan(size_t(first - file.at) * width, size_t(end - first) * width));

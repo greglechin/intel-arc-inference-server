@@ -9,6 +9,9 @@
 // chunks, which moves a result by one fp32 ulp at most, below bf16's resolution except at a rounding tie
 // (docs/12-kernels.md, "Vision tower kernels").
 //
+// RMS=1 (Mistral 5's tower, HIDDEN=2048 EPS=1e-5f) is the norm without a mean and a bias, y = x / sqrt(mean(x^2) + eps) * w,
+// in fp32 and rounded once; `b` is not read.
+//
 // Grid: (rows, 1, 1) work-groups; `x` and `y` are [rows][HIDDEN] bf16 and different buffers (both are restrict: it
 // never runs in place).
 #pragma OPENCL FP_CONTRACT OFF
@@ -20,6 +23,9 @@
 #ifndef EPS
 #define EPS 1e-6f
 #endif
+#ifndef RMS
+#define RMS 0
+#endif
 #define WG 128
 #define PER (HIDDEN / WG)   // 9 at 1152, 8 at 1024
 
@@ -30,6 +36,11 @@ __kernel void media_layer_norm(__global const ushort* restrict x, __global const
   const uint lid = get_local_id(0);
   const size_t row = (size_t)get_group_id(0) * HIDDEN;
   float v[PER];
+#if RMS
+  const float mean = 0.0f;
+#pragma unroll
+  for (uint i = 0; i < PER; ++i) v[i] = bf16f(x[row + lid + i * WG]);
+#else
   float s = 0.0f;
   for (uint i = 0; i < PER; ++i) {
     v[i] = bf16f(x[row + lid + i * WG]);
@@ -43,6 +54,7 @@ __kernel void media_layer_norm(__global const ushort* restrict x, __global const
   }
   const float mean = red[0] / (float)HIDDEN;
   barrier(CLK_LOCAL_MEM_FENCE);
+#endif
   float q = 0.0f;
   for (uint i = 0; i < PER; ++i) {
     const float d = v[i] - mean;
@@ -57,6 +69,10 @@ __kernel void media_layer_norm(__global const ushort* restrict x, __global const
   const float rstd = 1.0f / sqrt(red[0] / (float)HIDDEN + EPS);
   for (uint i = 0; i < PER; ++i) {
     const uint c = lid + i * WG;
+#if RMS
+    y[row + c] = rne_bf16(v[i] * rstd * bf16f(w[c]));
+#else
     y[row + c] = rne_bf16((v[i] - mean) * rstd * bf16f(w[c]) + bf16f(b[c]));
+#endif
   }
 }

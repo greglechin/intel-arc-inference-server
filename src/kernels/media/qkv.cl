@@ -10,6 +10,8 @@
 //     for j < HD/4, then the column's * inv_freq[j - HD/4]; the same HD/2 angles again for the second half
 //   PAIRWISE (Inkling, HD 64): rotated(q) = (-q[1], q[0], -q[3], q[2], ...) on interleaved pairs (2j, 2j + 1), whose
 //     angle j is the column's * inv_freq[j] for j < HD/4, then the row's * inv_freq[j - HD/4]
+//   PAIRWISE ROWS_FIRST (Mistral 5, HD 128): the same pairs; pair j's angle is the row's * inv_freq[j] for j < HD/4, then the
+//     column's * inv_freq[j], a table of HD / 2 frequencies: each axis has its own
 // v is u. A patch's (row, column) is decoded from its index as in media/embed.cl (the merge-block order, the frame
 // repeated t times). With CLS = 1 the rows are a sequence with one extra row in front of the patches (Inkling's class
 // token): row 0 is at position (0, 0) and patch p, at row p + 1, at (row + 1, column + 1).
@@ -17,7 +19,7 @@
 // Output `qkv` is bf16 [3][HEADS][rows_total][HD] (which, head, row, d); row `first + r` of the image for chunk row r.
 //
 // Defines (Qwen's values are the defaults): HIDDEN, HEADS, HD (HIDDEN = HEADS * HD, HEADS a multiple of 4), PAIRWISE,
-// CLS.
+// CLS, ROWS_FIRST.
 //
 // Grid: (rows in the chunk, 1, 1) work-groups of 2 HD: item = HD / 2 rotation pairs j x 4 head phases, each phase
 // taking heads phase, phase + 4, phase + 8, ...: a work-item computes cos / sin of its pair once and rotates its heads'
@@ -40,6 +42,9 @@
 #ifndef CLS
 #define CLS 0
 #endif
+#ifndef ROWS_FIRST
+#define ROWS_FIRST 0
+#endif
 #define HALF (HD / 2)
 #define WG (HALF * 4)
 
@@ -61,7 +66,9 @@ __kernel void media_qkv(__global const float* restrict C, uint ldc, __global con
   prow = p == 0 ? 0 : prow + 1;
   pcol = p == 0 ? 0 : pcol + 1;
 #endif
-#if PAIRWISE
+#if ROWS_FIRST
+  const float angle = (float)(j < HALF / 2 ? prow : pcol) * inv_freq[j];
+#elif PAIRWISE
   const float angle = (j < HALF / 2 ? (float)pcol * inv_freq[j] : (float)prow * inv_freq[j - HALF / 2]);
 #else
   const float angle = (j < HALF / 2 ? (float)prow * inv_freq[j] : (float)pcol * inv_freq[j - HALF / 2]);

@@ -22,7 +22,7 @@ struct ImageTower {
   [[=model::Rule{}]] uint32_t width;                       // of the residual stream
   [[=model::Rule{}]] uint32_t heads;
   [[=model::Rule{}]] uint32_t mlp;
-  [[=model::Rule{}, =Range{1, 256}]] uint32_t positions;   // along the learned position table
+  [[=model::Rule{}, =Range{0, 256}]] uint32_t positions;   // along the learned position table; 0: it has none
   [[=model::Rule{}]] uint32_t projector = 0;               // the width inside the projector; 0: the merged patches' own
   [[=model::Rule{}]] double norm;                          // the layer norms' epsilon
   [[=model::Rule{}]] double theta;                         // of the rotary positions

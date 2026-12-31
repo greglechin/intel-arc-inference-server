@@ -13,6 +13,9 @@
 //   EPI 5  y = bf16(silu(h))                       the 1x1 convolutions of d1-Omni-2B's audio downsampler (lin_mid,
 //                                                  lin_end): bias, then SiLU, h / (1 + exp(-h)) in fp32 from the
 //                                                  bf16 h
+//   EPI 6  y = bf16(bf16(silu(g)) h)               Mistral 5's gated feed-forward: g, the gate, is columns [0, ncols)
+//                                                  of C and h columns [ncols, 2 ncols), each rounded to bf16; no bias
+//                                                  is read
 //
 // A Linear without a bias (Inkling's patch embed and projector) is run with a zero bias vector: adding +0 leaves the
 // fp32 sum as it is.
@@ -28,7 +31,7 @@
 #include "bf16.h"
 
 #ifndef EPI
-#error "media_epilogue: EPI must be defined (0 bias, 1 residual, 2 gelu tanh, 3 gelu erf, 4 scaled residual, 5 silu)"
+#error "media_epilogue: EPI must be defined (0 bias, 1 residual, 2 gelu tanh, 3 gelu erf, 4 scaled residual, 5 silu, 6 gate)"
 #endif
 #define WG 256
 #if EPI == 4
@@ -43,6 +46,10 @@ __kernel void media_epilogue(__global const float* restrict C, uint ldc, __globa
   const uint lid = get_local_id(0);
   const size_t r = get_group_id(0);
   for (uint c = lid; c < ncols; c += WG) {
+#if EPI == 6
+    const float g = bf16f(rne_bf16(C[r * ldc + c])), u = bf16f(rne_bf16(C[r * ldc + ncols + c]));
+    y[r * ldy + c] = rne_bf16(bf16f(rne_bf16(g / (1.0f + exp(-g)))) * u);
+#else
     const float h = bf16f(rne_bf16(C[r * ldc + c] + bf16f(bias[c])));
 #if EPI == 0
     y[r * ldy + c] = rne_bf16(h);
@@ -57,6 +64,7 @@ __kernel void media_epilogue(__global const float* restrict C, uint ldc, __globa
     y[r * ldy + c] = rne_bf16(bf16f(y[r * ldy + c]) + bf16f(rne_bf16(bf16f(gamma[c]) * h)));
 #else
     y[r * ldy + c] = rne_bf16(h / (1.0f + exp(-h)));
+#endif
 #endif
   }
 }

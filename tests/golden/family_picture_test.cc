@@ -78,10 +78,11 @@ std::shared_ptr<const mqb::media_tower::Placed> prompt_of(const Reference& ref, 
   CHECK((std::array{grid.t, grid.h, grid.w} == ref.grid));
   const mqb::media_tower::Rows rows = engine.encode(file, engine.probe(file), [] { return false; });
   const auto [open, close] = units.info().layout.wrap;
+  const uint32_t line = units.info().layout.line;
   const uint32_t pad = units.info().layout.pad;
   Ids one;   // the prompt as the chat format writes it: one pad, no wrapper ids
   for (const uint32_t id : ref.ids) {
-    const bool wrapper = (open != 0 || close != 0) && (id == open || id == close);
+    const bool wrapper = id != 0 && (id == open || id == close || id == line);
     if (!wrapper && !(id == pad && !one.empty() && one.back() == id)) one.push_back(id);
   }
   auto p = std::make_shared<const mqb::media_tower::Placed>(mqb::media_tower::place(one, {&rows, 1}, engine.layouts()));

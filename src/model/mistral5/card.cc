@@ -233,6 +233,10 @@ void Card::take_back(uint32_t pages) {
   pool_->take_back(pages, [&](uint32_t segment) { experts_->lend_segment(segment); });
 }
 
+void Card::media(uint32_t, std::shared_ptr<const mqb::media_tower::Placed> rows) {
+  if (rows) mqb::media_tower::check_indexed(*rows, c_.s.d.hidden, "Mistral 5 Nano: the image rows: ");
+}
+
 // --- the prompt pass and the drafters ----------------------------------------------------------------------------------
 
 mqb::prefill::PromptUnits& Card::prompt_units(const PromptLists& prompt) {
