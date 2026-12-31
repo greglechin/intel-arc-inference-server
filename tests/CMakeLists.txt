@@ -5388,6 +5388,13 @@ foreach(_f qwen38 muse15 inkling2 qwen4 flash_next mistral5)
       endif()
       add_test(NAME family_media_${_f}_${_c}_${_pass}_test COMMAND family_media_test "${_snapshot}" "${_long}"
                --cards ${_c} ${_x} ${_rows_${_f}})
+      if(_f STREQUAL mistral5)
+        # beside the drafting layer, which lays the image rows out again for its own K/V; its drafts are not read
+        add_test(NAME family_media_head_${_f}_${_c}_${_pass}_test COMMAND family_media_test "${_snapshot}" "${_long}"
+                 --cards ${_c} ${_x} ${_rows_${_f}} --draft own)
+        set_tests_properties(family_media_head_${_f}_${_c}_${_pass}_test PROPERTIES LABELS "${_labels}"
+                             SKIP_RETURN_CODE 77 TIMEOUT 900)
+      endif()
       set_tests_properties(family_copy_${_f}_${_c}_${_pass}_test family_copy_free_${_f}_${_c}_${_pass}_test
         family_judge_${_f}_${_c}_${_pass}_test family_media_${_f}_${_c}_${_pass}_test PROPERTIES LABELS "${_labels}" SKIP_RETURN_CODE 77 TIMEOUT 900)
       if(DEFINED _picture_${_f} AND TARGET family_picture_test)
