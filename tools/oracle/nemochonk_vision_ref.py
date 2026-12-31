@@ -6,9 +6,10 @@ the card's vision tower (src/model/mistral5/tower.cc, tests/model/mistral5/mistr
     nemochonk_vision_ref.py --weights <snapshot dir> [--out DIR] [--cases rgb_77x45,small,wide,tall,screen,largest]
                             [--image FILE ...]
 
-Needs torch, numpy, safetensors, pillow, opencv-python-headless and mistral-common 2.0; no card. `--weights` is a folder with
-the release's params.json and the consolidated*.safetensors that hold vision_encoder.*, pre_mm_projector_norm, patch_merger.*
-and vision_language_adapter.*, all bf16; only those tensors are read.
+Needs torch, numpy, safetensors, pillow, opencv-python-headless and mistral-common at the commit
+nemochonk_image_fixtures.py names; no card. `--weights` is a folder with the release's params.json and the
+consolidated*.safetensors that hold vision_encoder.*, pre_mm_projector_norm, patch_merger.* and
+vision_language_adapter.*, all bf16; only those tensors are read.
 
 The pixels and the prompt's ids are mistral-common's own (ImageEncoder). The encoder follows the makers' vLLM fork
 (github.com/mistral/Mistral5-NemoChonk-Preview at 16916ca8d880553d3fa46e40715654c1b6d2f2c3, vllm/model_executor/models/pixtral.py):

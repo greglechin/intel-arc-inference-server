@@ -330,9 +330,9 @@ patches) 173,803,520 B, 810,354,752 B in all (772.8 MiB); 65,536 patches 738,459
 Mistral 5 Nano's 276 tensors (bf16, 3.34 GB, the same in the release and in our export) are loaded with `--vision on` by
 `src/model/mistral5/tower.cc`: `vision_encoder.patch_conv` and `ln_pre`, 30 layers of `attention.{wq,wk,wv,wo}`,
 `feed_forward.{w1,w2,w3}` and two norms, `pre_mm_projector_norm`, `patch_merger.merging_layer` and
-`vision_language_adapter.{w_in,w_out}`. `tower_desc` first holds params.json's `vision_encoder` to what the kernels are built for
-and throws naming the field that differs. No tensor has a bias. The linears are turned as the other towers' are, with two of them
-joined and one reordered:
+`vision_language_adapter.{w_in,w_out}`. `tower_desc` first holds params.json's `vision_encoder` and `dim` to what the
+kernels are built for and throws naming the field that differs. No tensor has a bias. The linears are turned as the
+other towers' are, with two of them joined and one reordered:
 
 | tensor | checkpoint | on the device |
 |---|---|---|
@@ -392,3 +392,5 @@ the 230.6 MB of the checkpoint's bf16 tensors, the fp32 taps and norms, and the 
 - `*.qzeros` and `*.g_idx`, which are checked and hold constants
 - the vision tower and the audio decoder of d1-Omni-2B and d1-2B
 - Muse Glimmer 1.5's `model.vision_*` without `--vision on`
+- Mistral 5 Nano's `vision_encoder.*`, `pre_mm_projector_norm`, `patch_merger.*` and `vision_language_adapter.*` without
+  `--vision on`

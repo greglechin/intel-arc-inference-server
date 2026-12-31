@@ -442,8 +442,14 @@ release's merger weights are put in that order when they are loaded. The kernels
 | MLP | a tanh GELU between two linears | a SiLU gate of 6,144, both halves from one product | `media_epilogue_gated_silu` |
 
 `tests/model/mistral5/mistral5_vision_test.cc` compares the tower with `tools/oracle/nemochonk_vision_ref.py`, and
-`tools/probe/nemochonk_vision_pocl.py` walks it on the CPU. On a B70 the image tokens of a 1,920 x 1,080 page lie 0.034 from
-the reference in fp32 (1 - cosine of a row, the mean); the reference's own bf16 run lies 0.036 from it.
+`tools/probe/nemochonk_vision_pocl.py` walks it on the CPU. `tools/oracle/nemochonk_vision_fork_probe.py` holds that
+reference to the makers' own encoder classes in fp64: at most 1.5e-12 apart on eight pictures. On a B70 the image
+tokens of a 1,920 x 1,080 page lie 0.034 from the reference in fp32 (1 - cosine of a row, the mean); the reference's
+own bf16 run lies 0.036 from it.
+
+Two tests hold the kernels to a host reference on a card, without a checkpoint:
+`tests/kernels/mistral5_vis_exact_test.cc` the norm, the rotation and the gate, `tests/kernels/vis_flash_attn_test.cc`
+the attention at heads of 128.
 
 ## Kernels of the other models
 
