@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Image input against a running b70-serve (any model with its vision tower): read, count and compare (stdlib only).
 
-    python3 tools/bench/vision_check.py [--url http://localhost:8000] [--model NAME] [--repeat 3] [--keep-png DIR]
+    python3 tools/bench/vision_check.py [--url http://localhost:8000] [--model NAME] [--repeat 3] [--plain-zero]
+                                        [--keep-png DIR]
 
 It draws its own PNGs (big black digits on white, a 2x2 colour grid, a 1920x1080 page with a code), sends them as
 base64 data-URL image_url parts to /v1/chat/completions (greedy, thinking off unless --thinking), streams the answer
@@ -9,7 +10,8 @@ and checks it:
 
   models      /v1/models answers (the model name is taken from there if --model is not served)
   text        a text-only request works (also the baseline for the image-token count)
-  digits      reads a random 4-digit code from an image, --repeat times (pass: at least 2 of 3 exact)
+  digits      reads a random 4-digit code from an image, --repeat times (pass: at least 2 of 3 exact); in every
+              image the 0 has a slash, and with --plain-zero none
   grid        names the colours of the four quadrants of a 2x2 grid (pass: all four right)
   big         a 1920x1080 image with a code (2,040 image tokens, 1,296 on Inkling 2 Mini, 2,691 on Muse Glimmer 1.5,
               1,736 on Mistral 5 Nano; skip: --no-big)
@@ -29,7 +31,7 @@ down to 1,540 pixels, with the [IMG_BREAK] or [IMG_END] that ends each row count
 Inkling's, Muse's or Mistral's when the served model's name holds "inkling", "muse", or "mistral" or "nemochonk").
 A check reads the answer's text only, never the reasoning; every request's completion is capped at --max-tokens (64,
 or 4,096 with --thinking, where the reasoning is spent from the same cap).
-Exit status: 0 every check passed, 1 a check failed, 2 the server is not reachable.
+Exit status: 0 every check passed, 1 a check failed, 2 the server is not reachable or a flag's value is refused.
 """
 import argparse
 import base64
@@ -455,6 +457,7 @@ def main(argv=None):
                     help="every request's completion cap (default 64; 4096 with --thinking, which spends it on "
                          "reasoning)")
     ap.add_argument("--thinking", action="store_true", help="leave thinking on (default: enable_thinking=false)")
+    ap.add_argument("--plain-zero", action="store_true", help="draw the digit 0 without its slash")
     ap.add_argument("--no-big", action="store_true")
     ap.add_argument("--no-multi", action="store_true")
     ap.add_argument("--seed", type=int, default=None)
@@ -463,6 +466,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.max_tokens is None:
         args.max_tokens = 4096 if args.thinking else 64
+    if args.plain_zero:
+        FONT["0"] = ("01110",) + ("10001",) * 5 + ("01110",)
     random.seed(args.seed if args.seed is not None else time.time_ns())
 
     server = Server(args.url, args.api_key, args.timeout)
@@ -487,6 +492,8 @@ def main(argv=None):
     print("  [PASS] models: %s" % ", ".join(served))
 
     run = Run(server, model, args)
+    if run.mistral and args.max_pixels < 28 * 28:
+        ap.error("--max-pixels %d is below one image token's 28 x 28 pixels; give at least that" % args.max_pixels)
     run.check_text()
     if run.results[-1][1] != "PASS":
         print("text-only request failed; the image checks would only repeat the error")
