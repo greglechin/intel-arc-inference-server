@@ -57,7 +57,11 @@
 //      400 naming it and the next request is served; 8 image requests at once answer as each does alone;
 //  24. on servers of one and of three requests, the cache on and off: an image request, one held to a JSON schema and
 //      one whose client hangs up arrive together; the first two answer as each does alone, the third stops, and
-//      POST /v1/control/reconfigure switches once they have ended.
+//      POST /v1/control/reconfigure switches once they have ended;
+//  25. Mistral 5's format (one `[IMG]` an image part, which the server expands to the image's tokens, an `[IMG_BREAK]`
+//      between two lines of its grid and an `[IMG_END]` behind the last): /tokenize gives every one of them, a prompt
+//      read has the same ids, and images that fit the context by their tokens alone and not with the ids between
+//      their lines are refused (400) as in 6, the whole prompt counted.
 //
 // usage: images_server_test
 #include <algorithm>
@@ -90,6 +94,7 @@
 #include "base64.h"
 #include "check.h"
 #include "model/inkling2/chat.h"
+#include "model/mistral5/chat.h"
 #include "model/muse15/chat.h"
 #include "model/qwen4/chat.h"
 #include "mqb/chat/dialects/qwen_xml.h"
@@ -113,6 +118,8 @@ constexpr uint32_t kPad = 248056, kStart = 248053, kEnd = 248054;
 constexpr uint32_t kInkPad = 200054, kInkImage = 200005, kInkEnd = 200010;
 // <|patch|>, <|image_start|>, <|image_end|>
 constexpr uint32_t kMusePad = 200092, kMuseStart = 200080, kMuseEnd = 200081;
+// [IMG], [IMG_BREAK], [IMG_END]
+constexpr uint32_t kMistralPad = 10, kMistralBreak = 12, kMistralEnd = 13;
 
 struct MallocAlloc : mqb::mnemosyne::HostAlloc {
   void* alloc(size_t n) override { return std::malloc(n); }
@@ -164,13 +171,14 @@ struct PiecesTok : MockTok {
   }
 };
 
-// A picture's file is its name: 4 tokens, 6 for names starting "wide", 256 for "huge", one for names "dot<c>" (the digest
-// sha256("dot") with its last byte c); otherwise the digest from the name, and every value of its rows from the whole
-// digest. A name starting "bad" is refused by its header, quoted as it is; one starting "late bad" is refused by its
-// decode, "oom" by a decode that cannot allocate, and "fault" fails in the tower. A name holding "big" is a 100 MP picture
-// that holds 2 GB while it is decoded, any other one of 1,024 bytes and pixels a token; the decode of a name starting
-// "sleep" takes 250 ms. Each step is counted; while `hold` is set a tower run of a name starting "hold" waits (`holding`
-// counts the runs waiting), and so does the decode of a name starting "slow" (`slowed`).
+// A picture's file is its name: 4 tokens, 6 for names starting "wide", 256 for "huge", as many for "tall" in 128
+// lines of two (any other is one line), one for names "dot<c>" (the digest sha256("dot") with its last byte c);
+// otherwise the digest from the name, and every value of its rows from the whole digest. A name starting "bad" is
+// refused by its header, quoted as it is; one starting "late bad" is refused by its decode, "oom" by a decode that
+// cannot allocate, and "fault" fails in the tower. A name holding "big" is a 100 MP picture that holds 2 GB while it
+// is decoded, any other one of 1,024 bytes and pixels a token; the decode of a name starting "sleep" takes 250 ms.
+// Each step is counted; while `hold` is set a tower run of a name starting "hold" waits (`holding` counts the runs
+// waiting), and so does the decode of a name starting "slow" (`slowed`).
 class FakeVision final : public mqb::media_tower::Units {
  public:
   explicit FakeVision(const mqb::media_tower::Layout& layout) {
@@ -211,7 +219,8 @@ class FakeVision final : public mqb::media_tower::Units {
     if (name.starts_with("bad")) throw std::invalid_argument("cannot decode '" + name + "'");
     const bool big = name.find("big") != std::string::npos;
     const uint32_t n = tokens(name);
-    return {.grid = {.w = n}, .host_bytes = big ? 2'000'000'000ull : n * 1024ull, .size = big ? 100'000'000ull : n * 1024ull};
+    return {.grid = grid(name), .host_bytes = big ? 2'000'000'000ull : n * 1024ull,
+            .size = big ? 100'000'000ull : n * 1024ull};
   }
   mqb::media_tower::Input prepare(const mqb::media_tower::File& file) const override {
     const std::string name = name_of(file);
@@ -230,7 +239,7 @@ class FakeVision final : public mqb::media_tower::Units {
     if (name.starts_with("late bad")) throw std::invalid_argument("cannot decode '" + name + "'");
     if (name.starts_with("oom")) throw std::bad_alloc();
     // the run reads the name back
-    return {.grid = {.w = 1}, .out = {.w = tokens(name)}, .dim = uint32_t(name.size()),
+    return {.grid = {.w = 1}, .out = grid(name), .dim = uint32_t(name.size()),
             .values = std::vector<uint16_t>(name.begin(), name.end()), .digest = digest(name)};
   }
   mqb::media_tower::Tower::Memory memory() const override { return {}; }
@@ -258,9 +267,11 @@ class FakeVision final : public mqb::media_tower::Units {
   };
   static std::string name_of(const mqb::media_tower::File& f) { return {f.bytes.begin(), f.bytes.end()}; }
   static bool dot(const std::string& name) { return name.size() == 4 && name.starts_with("dot"); }
-  static uint32_t tokens(const std::string& name) {
-    return name.starts_with("huge") ? 256 : name.starts_with("wide") ? 6 : dot(name) ? 1 : 4;
+  static mqb::media_tower::Grid grid(const std::string& name) {
+    if (name.starts_with("tall")) return {.h = 128, .w = 2};
+    return {.w = name.starts_with("huge") ? 256u : name.starts_with("wide") ? 6u : dot(name) ? 1u : 4u};
   }
+  static uint32_t tokens(const std::string& name) { return grid(name).rows(); }
   static mqb::media_tower::Digest digest(const std::string& name) {
     mqb::media_tower::Digest d = dot(name) ? server::sha256("dot", 3) : server::sha256(name.data(), name.size());
     if (dot(name)) d[31] = uint8_t(name[3]);
@@ -327,8 +338,8 @@ struct Reply {
 
 struct Fixture {
   // cache_bytes 0: the cache off. `places`: the requests it runs at once.
-  // `format`: Qwen4's, Inkling's over its template and image token, Muse's own renderer and image tokens, or the Qwen
-  // family's over its template.
+  // `format`: Qwen4's, Inkling's over its template and image token, Muse's or Mistral 5's own renderer and image
+  // tokens, or the Qwen family's over its template.
   // `tweak`: what a test sets on the options besides.
   explicit Fixture(size_t cache_bytes, bool vision = true, uint32_t places = 1,
                    const mqb::chat::Format& format = model::qwen4::chat_format(),
@@ -342,6 +353,7 @@ struct Fixture {
     tok.index["<|unused_200054|>"] = kInkPad;
     tok.index["<|content_image|>"] = kInkImage;
     tok.index["<|end_message|>"] = kInkEnd;
+    tok.index["[IMG]"] = kMistralPad;
     // the markers a server with the cache on looks up: the mock numbers words as they come, so every server knows them
     for (const char* w : {"system", "<|im_start|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
                           "<|message_tool|>"})
@@ -360,9 +372,10 @@ struct Fixture {
     options.reconfigure = [](const nlohmann::json&, ::server::Options&) { return ::server::Reconfigured{}; };
     if (vision) {
       using mqb::media_tower::Positions;
-      const bool muse = &format == &model::muse::chat_format();
+      const bool muse = &format == &model::muse::chat_format(), mistral = &format == &model::mistral5::chat_format();
       fake = std::make_unique<FakeVision>(
           muse      ? mqb::media_tower::Layout{.pad = kMusePad, .wrap = {kMuseStart, kMuseEnd}, .positions = Positions::Index}
+          : mistral ? mqb::media_tower::Layout{.pad = kMistralPad, .wrap = {0, kMistralEnd}, .line = kMistralBreak}
           : inkling ? mqb::media_tower::Layout{.pad = kInkPad, .positions = Positions::Index}
                     : mqb::media_tower::Layout{.pad = kPad, .positions = Positions::Grid});
       const mqb::media_tower::Engine::Seat seat{.units = fake.get(), .card = &card()};
@@ -1123,6 +1136,41 @@ int main() {
     CHECK_EQ(value("b70.images.encoded").at("intValue").get<std::string>(), std::string("2"));
     CHECK(value("b70.images.decode_ms").at("doubleValue").get<double>() >= 250);
     std::printf("trace: the images span %s\n", images.at("attributes").dump().c_str());
+  }
+  {   // 25: Mistral 5's format, serial and two requests: ids between the lines of an image's tokens
+    const mqb::chat::Format& mistral = model::mistral5::chat_format();
+    Fixture serial(0, true, 1, mistral), batched(0, true, 2, mistral);
+    const auto conv = [](std::initializer_list<const char*> names) {
+      json parts = json::array({text("see")});
+      for (const char* name : names) parts.push_back(image(name));
+      return json::array({turn("user", parts)});
+    };
+    std::vector<uint32_t> tall;   // what stands for an image of 128 lines
+    for (uint32_t h = 0; h < 128; ++h)
+      tall.insert(tall.end(), {kMistralPad, kMistralPad, h + 1 < 128 ? kMistralBreak : kMistralEnd});
+    for (Fixture* f : {&serial, &batched}) {
+      const Reply none = f->tokenize(conv({})), one = f->tokenize(conv({"tall a"}));
+      CHECK(none.status == 200 && one.status == 200);
+      CHECK_EQ(one.prompt_ids.size(), none.prompt_ids.size() + tall.size());
+      CHECK(!std::ranges::search(one.prompt_ids, tall).empty());
+      const Reply read = f->chat(conv({"tall a"}));
+      CHECK_EQ(read.status, 200);
+      CHECK(read.prompt_ids == one.prompt_ids);
+
+      // three of them: 768 tokens and three ends fit the 1,024 positions, with the ids between their lines they do not
+      const std::string over = "prompt is " + std::to_string(none.prompt_ids.size() + 3 * tall.size()) +
+                               " tokens with its 3 images; max_model_len is 1024";
+      const int headers = f->fake->headers, decodes = f->fake->decodes;
+      const json three = conv({"tall b", "tall c", "tall d"});
+      for (const Reply& r : {f->chat(three), f->tokenize(three)}) {
+        CHECK_EQ(r.status, 400);
+        CHECK(r.error.find(over) != std::string::npos);
+      }
+      CHECK_EQ(f->fake->headers - headers, 6);
+      CHECK_EQ(f->fake->decodes.load(), decodes);
+      std::printf("mistral: an image of 128 lines is %zu ids; three are refused by their headers: %s\n", tall.size(),
+                  over.c_str());
+    }
   }
   return 0;
 }
