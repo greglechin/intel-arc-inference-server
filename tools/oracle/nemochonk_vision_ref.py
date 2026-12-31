@@ -3,7 +3,8 @@
 """Mistral 5 Nano's image path on the CPU: the reference the engine's image preprocessing (src/model/mistral5/picture.cc) and
 the card's vision tower (src/model/mistral5/tower.cc, tests/model/mistral5/mistral5_vision_test.cc) are held to.
 
-    nemochonk_vision_ref.py --weights <snapshot dir> [--out DIR] [--cases small,wide,tall,screen] [--image FILE ...]
+    nemochonk_vision_ref.py --weights <snapshot dir> [--out DIR] [--cases rgb_77x45,small,wide,tall,screen,largest]
+                            [--image FILE ...]
 
 Needs torch, numpy, safetensors, pillow, opencv-python-headless and mistral-common 2.0; no card. `--weights` is a folder with
 the release's params.json and the consolidated*.safetensors that hold vision_encoder.*, pre_mm_projector_norm, patch_merger.*
@@ -18,6 +19,10 @@ exact one, which differs by less than a bf16 step of the largest value.
 
 Two runs: fp32 (the bf16 weights widened), the reference; and bf16 as the served model runs it (every linear an fp32 sum rounded
 once), whose distance to fp32 is what a correct bf16 tower may differ by.
+
+The cases are a file of the tree (rgb_77x45, 6 image tokens: rounding stays small to the last stage) and synthetic
+pages, up to the most image tokens a picture has (largest, 3,025: the card's projector takes 2,048 at a time). --image
+adds files.
 
 Per case, under <OUT>/<case>/ ($B70_DATA/oracle-out/mistral5-vision by default), raw little-endian, bf16 as uint16:
 
@@ -42,15 +47,18 @@ import mistral_common  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
+from mistral_common.protocol.instruct.chunk import ImageChunk  # noqa: E402
 from mistral_common.tokens.tokenizers import image as reference  # noqa: E402
 from PIL import Image, ImageDraw, ImageOps  # noqa: E402
 from safetensors import safe_open  # noqa: E402
 
-CASES = {   # width and height of the synthetic picture
+CASES = {   # a file, or the width and height of a synthetic picture
+    "rgb_77x45": os.path.join(_HERE, "../../tests/mqb/media_tower/image/fixtures/rgb_77x45.png"),
     "small": (300, 200),
     "wide": (1500, 90),
     "tall": (120, 900),
     "screen": (1920, 1080),
+    "largest": (1540, 1540),
 }
 IDS = {"img": 10, "img_break": 12, "img_end": 13}
 
@@ -123,6 +131,10 @@ def synthetic(width, height):
     return im
 
 
+def load(path):
+    return reference._convert_to_rgb(ImageOps.exif_transpose(Image.open(path)))
+
+
 def distance(a, ref):
     c = F.cosine_similarity(a.float(), ref.float(), dim=-1)
     return f"{1 - c.mean().item():.2e} / {1 - c.min().item():.2e}"
@@ -139,15 +151,14 @@ def main():
     weights = Weights(args.weights)
     p, m = config["patch_size"], config["spatial_merge_size"]
     encoder = reference.ImageEncoder(reference.ImageConfig(p, config["max_image_size"], m), reference.SpecialImageIDs(**IDS))
-    pictures = {name: synthetic(*CASES[name]) for name in args.cases.split(",") if name}
-    for path in args.image:
-        pictures[Path(path).stem] = reference._convert_to_rgb(ImageOps.exif_transpose(Image.open(path)))
+    pictures = {name: load(CASES[name]) if isinstance(CASES[name], str) else synthetic(*CASES[name])
+                for name in args.cases.split(",") if name}
+    pictures.update({Path(path).stem: load(path) for path in args.image})
     for name, picture in pictures.items():
-        cols, rows = encoder._image_to_num_tokens(picture)
-        pixels = torch.from_numpy(reference.transform_image(picture, (cols * p * m, rows * p * m)).astype(np.float32))
-        ids = ([IDS["img"]] * cols + [IDS["img_break"]]) * rows
-        ids[-1] = IDS["img_end"]
-        h, w = rows * m, cols * m
+        encoded = encoder(ImageChunk(image=picture))
+        pixels = torch.from_numpy(encoded.image)
+        h, w = pixels.shape[1] // p, pixels.shape[2] // p
+        rows, cols = h // m, w // m
         patches = pixels.unfold(1, p, p).unfold(2, p, p).permute(1, 2, 0, 3, 4).reshape(h * w, -1).to(torch.bfloat16)
         order = torch.arange(h * w).view(rows, m, cols, m).transpose(1, 2).flatten()   # the engine's patches among the raster's
         out = Path(args.out) / name
@@ -161,7 +172,7 @@ def main():
                 x.numpy().tofile(out / f"{stage}.f32")
 
         np.asarray(picture).tofile(out / "rgb.u8")
-        np.array(ids, "<u4").tofile(out / "ids.u32")
+        np.array(encoded.tokens, "<u4").tofile(out / "ids.u32")
         save("patches", patches[order])
         runs = []
         for dtype in (torch.float32, torch.bfloat16):

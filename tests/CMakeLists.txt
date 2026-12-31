@@ -4589,7 +4589,7 @@ set_tests_properties(muse_vision_plan_test PROPERTIES LABELS vision)
 # without a card, the snapshot or the cases.
 add_executable(mistral5_vision_test model/mistral5/mistral5_vision_test.cc)
 target_include_directories(mistral5_vision_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
-target_link_libraries(mistral5_vision_test PRIVATE b70_mistral5_media b70_mqb_media_image b70_l0)
+target_link_libraries(mistral5_vision_test PRIVATE b70_mistral5_media b70_mqb_media_tower b70_mqb_media_image b70_l0)
 b70_target_kernel_dir(mistral5_vision_test)
 add_dependencies(mistral5_vision_test ${B70_VISION_KERNELS} kernel_linear_prompt_bf16_T0 kernel_linear_prompt_bf16_short_A2_B2_S4
   kernel_linear_prompt_bf16_short_A4_B2_S4)

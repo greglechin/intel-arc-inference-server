@@ -5,12 +5,13 @@
 //   mistral5_vision_test <snapshot dir | repo id> <oracle dir> [--write] [case ...]
 //
 // --write also writes the card's image tokens beside the reference's (<case>/out.card, bf16), for a text model's judge.
-// <oracle dir> holds one directory a case (case.json, rgb.u8, patches.bf16, out.f32 and out.bf16, the stages the same). Every
-// case is encoded twice on one tower built for the largest.
+// <oracle dir> holds one directory a case (case.json, rgb.u8, ids.u32, patches.bf16, out.f32 and out.bf16, the stages
+// the same). Every case is encoded twice on one tower built for the largest.
 //
 //   1. bytes: the tower's two allocations are the planned ones (tower_memory)
 //   2. refusals: a picture over the patches it was made for, a grid of more than one frame and an odd grid throw
-//   3. the pixels: preprocess() of the case's picture gives the encoder's grid and its patches, every bf16 word
+//   3. the pixels: preprocess() of the case's picture gives the encoder's grid and its patches, every bf16 word; and
+//      the ids: place() makes the encoder's [IMG], [IMG_BREAK] and [IMG_END] of a prompt of one [IMG] and this picture
 //   4. the features: the image tokens [tokens][3072] against the fp32 run, a row's cosine and the largest difference; and the
 //      stages, so that a difference can be placed: the embedded patches behind ln_pre, block 0's and the last block's output.
 //      The bars, in 1 - cosine of a row to the fp32 run's, the mean and the worst row: 3 times the distance of the reference's
@@ -34,7 +35,9 @@
 #include "common/bf16.h"
 #include "l0/context.h"
 #include "mqb/loader/snapshot.h"
+#include "mqb/media_tower/media.h"
 #include "model/settings.h"
+#include "model/mistral5/media.h"
 #include "model/mistral5/picture.h"
 #include "model/mistral5/tower.h"
 #include "tower_run.h"
@@ -179,6 +182,8 @@ int main(int argc, char** argv) {
 
   const m5::TowerDesc d = m5::tower_desc(snap, *model::kMistral5.media.image);
   const m5::ProcessorConfig cfg = m5::processor_config(snap);
+  const auto units = m5::media_units({.dir = snap, .served = snap}, *model::kMistral5.media.image);
+  const mqb::media_tower::Layouts layouts{units->info().layout};
   uint32_t most = 0;
   for (const Case& c : cases) most = std::max(most, c.patches());
   l0::Context ctx(0);
@@ -204,6 +209,11 @@ int main(int argc, char** argv) {
     const bool pixels_ok = mine.grid_t == c.t && mine.grid_h == c.h && mine.grid_w == c.w && mine.bf16 == patches;
     std::printf("  pixels: %s\n", pixels_ok ? "the encoder's" : "**DIFFERENT**");
     ok &= pixels_ok;
+    const mqb::media_tower::Rows rows{.grid = {c.t, c.h / 2, c.w / 2}};
+    const mqb::media_tower::Placed placed = mqb::media_tower::place({&layouts[0].pad, 1}, {&rows, 1}, layouts);
+    const bool ids_ok = placed.ids == read_raw<uint32_t>(c.dir / "ids.u32");
+    std::printf("  ids: %s\n", ids_ok ? "the encoder's" : "**DIFFERENT**");
+    ok &= ids_ok;
 
     TowerRun::Stages stages;
     const std::vector<uint16_t> out = encode(patches, c.t, c.h, c.w, &stages);

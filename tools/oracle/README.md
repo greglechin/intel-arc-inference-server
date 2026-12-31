@@ -270,3 +270,31 @@ python -m tools.oracle.nemochonk_ref run $S --dtype fp32 --prompt prompts/code.i
 
 A pass reads the experts from all over the files, so the files belong on a fast disk. `nemochonk_mtp.py` is the MTP layer (a fixture for the engine's test, and its candidates on recorded texts),
 `dflash_ref.py` the DFlash 2 drafter; `drafter_replay.py walk` turns the recorded candidates of either into ids a round.
+
+## Mistral 5 Nano vision reference
+
+`nemochonk_vision_ref.py` runs the release's vision encoder on the CPU, in fp32 and in bf16, and writes what
+`mistral5_vision_test` compares a card with. The release and the int4 export hold the same tower, in bf16.
+
+```sh
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install safetensors 'opencv-python-headless>=4.13' 'git+https://github.com/mistralai/mistral-common@d4343493d6'
+S=<snapshot of urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound>
+python tools/oracle/nemochonk_vision_ref.py --weights $S
+```
+
+Its default cases, with the time and the memory each takes on 16 threads of a Threadripper 3970X. The memory is the
+process's own; the weights' file, 3.3 GB of it, is mapped beside that. The files take 0.9 GB.
+
+| Case | Pixels | Patches | Image tokens | Time | Memory |
+|---|---|---:|---:|---:|---:|
+| `rgb_77x45` | 77 x 45, from `tests/mqb/media_tower/image/fixtures/` | 24 | 6 | 6 s | 0.3 GB |
+| `small` | 300 x 200 | 352 | 88 | 10 s | 0.4 GB |
+| `wide` | 1,500 x 90 | 864 | 216 | 14 s | 0.5 GB |
+| `tall` | 120 x 900 | 660 | 165 | 12 s | 0.5 GB |
+| `screen` | 1,920 x 1,080 | 6,820 | 1,705 | 98 s | 1.2 GB |
+| `largest` | 1,540 x 1,540 | 12,100 | 3,025 | 201 s | 2.1 GB |
+
+On `rgb_77x45` rounding stays small to the last stage. `largest` has the most image tokens a picture can have, which the
+card's projector takes in two chunks, 2,048 and 977. torch's attention goes through the queries a few hundred at a time,
+so no table of patches by patches (9.4 GB for `largest`) is held.
