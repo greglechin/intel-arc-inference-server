@@ -158,6 +158,15 @@ def tensors(directory):
     return out
 
 
+def held(stage, mine, theirs):
+    """The bars of mistral5_vision_test.cc on (mean, median, worst row): whether `mine` is inside, and their text."""
+    mean, median, worst = {"last": (2e-2, 3e-4, 3e-2), "out": (2e-2, 1e-3, 1e-2)}.get(stage, (1e-4, 1e-4, 1e-3))
+    mean, median = max(mean, 3 * theirs[0]), max(median, 3 * theirs[1])
+    row = 3 * theirs[2] <= worst
+    return (mine[0] <= mean and mine[1] <= median and (not row or mine[2] <= worst),
+            f"{mean:.2e} / {median:.2e} / " + (f"{worst:.2e}" if row else "not held"))
+
+
 def tower(card, args):
     w = tensors(args.weights)
     layers = json.load(open(os.path.join(args.weights, "params.json")))["vision_encoder"]["num_hidden_layers"]
@@ -181,13 +190,13 @@ def tower(card, args):
 
             def gap(a):
                 a, b = a.astype(np.float64), ref.astype(np.float64)
-                c = 1 - (a * b).sum(1) / np.sqrt((a * a).sum(1) * (b * b).sum(1))
-                return c.mean(), c.max()
+                c = np.sort(1 - (a * b).sum(1) / np.sqrt((a * a).sum(1) * (b * b).sum(1)))
+                return c.mean(), c[(len(c) - 1) // 2], c[-1]
             mine, theirs = gap(fp(got)), gap(twin)
-            least = 1e-4 if stage in ("embed", "block0") else 1e-3
-            good = mine[0] <= max(least, 3 * theirs[0]) and mine[1] <= max(10 * least, 3 * theirs[1])
-            print(f"{case} {stage}: 1 - cosine to fp32, mean / worst row: {mine[0]:.2e} / {mine[1]:.2e}, the bf16 reference's "
-                  f"{theirs[0]:.2e} / {theirs[1]:.2e} {'ok' if good else '**OUTSIDE THE BARS**'}", flush=True)
+            good, bars = held(stage, mine, theirs)
+            print(f"{case} {stage}: 1 - cosine to fp32, mean / median / worst row: {'%.2e / %.2e / %.2e' % mine}, the "
+                  f"bf16 reference's {'%.2e / %.2e / %.2e' % theirs}, the bars {bars} "
+                  + ("ok" if good else "**OUTSIDE THE BARS**"), flush=True)
             return good
 
         patches = np.fromfile(os.path.join(at, "patches.bf16"), np.uint16).reshape(n, 588)

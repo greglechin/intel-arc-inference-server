@@ -136,8 +136,9 @@ def load(path):
 
 
 def distance(a, ref):
-    c = F.cosine_similarity(a.float(), ref.float(), dim=-1)
-    return f"{1 - c.mean().item():.2e} / {1 - c.min().item():.2e}"
+    """1 - cosine of a row: the mean, the median and the worst row."""
+    d = 1 - F.cosine_similarity(a.double(), ref.double(), dim=-1)
+    return f"{d.mean():.2e} / {d.median():.2e} / {d.max():.2e}"
 
 
 def main():
@@ -183,7 +184,8 @@ def main():
             runs.append(stages)
         (out / "case.json").write_text(json.dumps({"name": name, "image": list(picture.size), "grid": [1, h, w],
                                                    "mistral_common": mistral_common.__version__, "torch": torch.__version__}) + "\n")
-        print(f"{name}: {picture.width} x {picture.height}, {h} x {w} patches; bf16 to fp32, 1 - cosine of a row, mean / worst: " +
+        print(f"{name}: {picture.width} x {picture.height}, {h} x {w} patches; bf16 to fp32, 1 - cosine of a row, "
+              "mean / median / worst: " +
               ", ".join(f"{s} {distance(runs[1][s], runs[0][s])}" for s in runs[0]), flush=True)
 
 

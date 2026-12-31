@@ -12,12 +12,26 @@
 //   2. refusals: a picture over the patches it was made for, a grid of more than one frame and an odd grid throw
 //   3. the pixels: preprocess() of the case's picture gives the encoder's grid and its patches, every bf16 word; and
 //      the ids: place() makes the encoder's [IMG], [IMG_BREAK] and [IMG_END] of a prompt of one [IMG] and this picture
-//   4. the features: the image tokens [tokens][3072] against the fp32 run, a row's cosine and the largest difference; and the
-//      stages, so that a difference can be placed: the embedded patches behind ln_pre, block 0's and the last block's output.
-//      The bars, in 1 - cosine of a row to the fp32 run's, the mean and the worst row: 3 times the distance of the reference's
-//      own bf16 run at that stage, at least 1e-4 / 1e-3 up to block 0 and 1e-3 / 1e-2 behind the last, where thirty layers
-//      have spread a rounding: on a picture of 24 patches the reference in bf16 lies 1.6e-4 / 1.1e-3 from fp32, and
-//      4.8e-4 / 4.5e-3 with the softmax's weights in bf16 too, as the card's attention has them
+//   4. the features: the image tokens [tokens][3072] against the fp32 run; and the stages, so that a difference can
+//      be placed: the embedded patches behind ln_pre, block 0's and the last block's output. The measure is 1 -
+//      cosine of a row to the fp32 run's. Its mean and its median are held to 3 times those of the reference's own
+//      bf16 run, at least to these, its worst row to these alone:
+//
+//                         mean   median   worst row
+//        embed, block0    1e-4   1e-4     1e-3
+//        last             2e-2   3e-4     3e-2
+//        out              2e-2   1e-3     1e-2
+//
+//      Behind thirty layers a rounding turns a few rows by up to 1, as far as unrelated rows lie apart, and leaves the
+//      others where they are. Which rows is chance: correct bf16 towers computed on the CPU with their sums in other
+//      orders lie up to 7 times apart in a picture's mean and up to 3 times in its median. The median finds what moves
+//      every row: the merger's four patches in another order put that of `out` at over 20 times the bf16 run's (on
+//      rgb_77x45, small, wide, tall and largest), a doubled theta at over 15 times on small, tall and wide (6 times on
+//      rgb_77x45, inside the bars). The mean finds rows that are lost: the projector's second chunk, the tokens from
+//      2,048 on, taken from elsewhere puts it at 0.19 or more on largest, where the bar is 0.09. The worst row is held
+//      where the bf16 run's own is under a third of its bar: up to block 0, and behind that on a picture as small as
+//      rgb_77x45. On the others a row of the bf16 run has turned too, 3 times its distance is a bar no row can miss,
+//      and the line says "not held"
 //   5. determinism: the second encode is bitwise the first
 //
 // Prints each case's numbers and encode times (the first call includes the kernels' first launch). Exit 77 (SKIP)
@@ -82,9 +96,10 @@ Case load_case(const fs::path& dir) {
   return c;
 }
 
+// How far rows lie from the reference's: 1 - cosine of a row.
 struct Gap {
-  double mean_cos = 0, min_cos = 1, max_abs = 0, max_ref = 0;
-  uint32_t worst = 0;
+  double mean = 0, median = 0, worst = 0, max_abs = 0, max_ref = 0;
+  uint32_t at = 0;   // the worst row
   bool finite = true;
 };
 // `a` against the reference `ref`, both [rows][cols]
@@ -92,6 +107,7 @@ Gap gap(const std::vector<float>& a, const std::vector<float>& ref, size_t rows,
   CHECK_EQ(a.size(), rows * cols);
   CHECK_EQ(ref.size(), rows * cols);
   Gap g;
+  std::vector<double> apart(rows);
   for (size_t r = 0; r < rows; ++r) {
     double dot = 0, na = 0, nb = 0;
     for (size_t c = 0; c < cols; ++c) {
@@ -103,14 +119,16 @@ Gap gap(const std::vector<float>& a, const std::vector<float>& ref, size_t rows,
       g.max_abs = std::max(g.max_abs, std::fabs(x - y));
       g.max_ref = std::max(g.max_ref, std::fabs(y));
     }
-    const double cos = na > 0 && nb > 0 ? dot / std::sqrt(na * nb) : 0.0;
-    g.mean_cos += cos;
-    if (cos < g.min_cos) {
-      g.min_cos = cos;
-      g.worst = uint32_t(r);
+    apart[r] = 1.0 - (std::isfinite(na) && na > 0 && nb > 0 ? dot / std::sqrt(na * nb) : 0.0);
+    g.mean += apart[r] / double(rows);
+    if (apart[r] > g.worst) {
+      g.worst = apart[r];
+      g.at = uint32_t(r);
     }
   }
-  g.mean_cos /= double(rows);
+  const auto middle = apart.begin() + ptrdiff_t(rows - 1) / 2;
+  std::nth_element(apart.begin(), middle, apart.end());
+  g.median = *middle;
   return g;
 }
 std::vector<float> widen(const std::vector<uint16_t>& v) {
@@ -119,17 +137,28 @@ std::vector<float> widen(const std::vector<uint16_t>& v) {
   return f;
 }
 
-// One stage of a case, ours (bf16 words) against <stage>.f32, beside the reference's bf16 run (<stage>.bf16). False when outside
-// the bars.
+struct Bars {
+  double mean, median, worst;
+};
+// One stage of a case, ours (bf16 words) against <stage>.f32, beside the reference's bf16 run (<stage>.bf16). False
+// when outside the bars.
 bool judge(const fs::path& dir, const std::string& stage, const std::vector<uint16_t>& ours, size_t rows, size_t cols) {
   const std::vector<float> ref = read_raw<float>(dir / (stage + ".f32"));
-  const Gap g = gap(widen(ours), ref, rows, cols), b = gap(widen(read_raw<uint16_t>(dir / (stage + ".bf16"))), ref, rows, cols);
-  const double mean = 1.0 - g.mean_cos, worst = 1.0 - g.min_cos;
-  const double least = stage == "embed" || stage == "block0" ? 1e-4 : 1e-3;
-  const double mean_bar = std::max(least, 3 * (1.0 - b.mean_cos)), worst_bar = std::max(10 * least, 3 * (1.0 - b.min_cos));
-  const bool ok = g.finite && mean <= mean_bar && worst <= worst_bar;
-  std::printf("  %-7s 1 - cos to fp32: mean %.2e, worst row %.2e (row %u), max|d| %.4g of %.4g | bf16 run %.2e / %.2e / %.4g  %s\n",
-              stage.c_str(), mean, worst, g.worst, g.max_abs, g.max_ref, 1.0 - b.mean_cos, 1.0 - b.min_cos, b.max_abs, ok ? "ok" : "**OUTSIDE THE BARS**");
+  const Gap g = gap(widen(ours), ref, rows, cols);
+  const Gap b = gap(widen(read_raw<uint16_t>(dir / (stage + ".bf16"))), ref, rows, cols);
+  Bars bar{1e-4, 1e-4, 1e-3};
+  if (stage == "last") bar = {2e-2, 3e-4, 3e-2};
+  if (stage == "out") bar = {2e-2, 1e-3, 1e-2};
+  bar.mean = std::max(bar.mean, 3 * b.mean);
+  bar.median = std::max(bar.median, 3 * b.median);
+  const bool held = 3 * b.worst <= bar.worst;
+  const bool ok = g.finite && g.mean <= bar.mean && g.median <= bar.median && (!held || g.worst <= bar.worst);
+  char worst[16] = "not held";
+  if (held) std::snprintf(worst, sizeof worst, "%.2e", bar.worst);
+  std::printf("  %-7s 1 - cos to fp32: mean %.2e, median %.2e, worst %.2e (row %u), max|d| %.3g of %.3g | bf16 run "
+              "%.2e / %.2e / %.2e | bars %.2e / %.2e / %s  %s\n",
+              stage.c_str(), g.mean, g.median, g.worst, g.at, g.max_abs, g.max_ref, b.mean, b.median, b.worst, bar.mean,
+              bar.median, worst, ok ? "ok" : "**OUTSIDE THE BARS**");
   return ok;
 }
 
