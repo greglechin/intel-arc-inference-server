@@ -457,8 +457,10 @@ Header read_header(std::span<const uint8_t> bytes, Transparency transparency) {
   }
   const int orientation = exif_orientation(format, bytes);
   const bool white = transparency == Transparency::White;
+  // stb counts a BMP's alpha mask as a fourth channel; PIL reads one of 16 bits without it
   const bool rgba = format == Format::Png ? bytes[25] == 6 || (bytes[25] == 4 && (white || bytes[24] == 16)) ||
                                                 (white && bytes[25] == 3 && png_chunk(bytes, "tRNS"))
+                    : format == Format::Bmp ? white && comp == 4 && bytes[28] == 32
                     : format == Format::Gif ? white : format == Format::Webp && features.has_alpha;
   return {format, uint32_t(w), uint32_t(h), orientation, rgba,
           decode_peak(format, bytes, uint32_t(w), uint32_t(h), orientation, rgba, features)};

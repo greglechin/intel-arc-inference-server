@@ -1662,6 +1662,57 @@
    ],
    "bf16_sha256": "ae88477e036cc045985c311c6cc8456c2a01d4a5226b8a5d52ada4ecf64af56d",
    "digest": "d895de6af1a03ec386e0191dcea7215bfdc9cac9de1a92ded1ec52585f3cfda0"
+  },
+  {
+   "name": "bmp32_alpha",
+   "format": "bmp",
+   "side": 1540,
+   "width": 8,
+   "height": 2,
+   "rgb_sha256": "9c972353d8b568cd2650645923513ff5014b852164acf1ab91957f66066c5275",
+   "file": "bmp32_alpha.bmp",
+   "own": true,
+   "held_from": "bytes",
+   "tokens": [
+    1,
+    1
+   ],
+   "bf16_sha256": "3517716b5f07eb531d705b79f77cc53edfe13614bead02e962126c3e72400063",
+   "digest": "ba2af303882082808803d9f8183f4996c6c33e236cd1d9e1c51629dfa04a5e05"
+  },
+  {
+   "name": "bmp32_clear",
+   "format": "bmp",
+   "side": 1540,
+   "width": 8,
+   "height": 2,
+   "rgb_sha256": "80a76a18acf8cb64fec3a659ffc4bab4a87cd9a6fde4dab2161a8751d136c9d2",
+   "file": "bmp32_clear.bmp",
+   "own": true,
+   "held_from": "bytes",
+   "tokens": [
+    1,
+    1
+   ],
+   "bf16_sha256": "b9c070945832f56f45bdaabca9f0a2ba7116a019e0651331be800eecc907e874",
+   "digest": "2f814b2228390d89ab99c47f3ef558edfa9832063ec8ba3b03ced4ccb548ea98"
+  },
+  {
+   "name": "bmp16_alpha",
+   "format": "bmp",
+   "side": 1540,
+   "width": 8,
+   "height": 2,
+   "rgb_sha256": "991cb8e0dc18722b8c5e5c137e4bfb6d2215832c53efa5771222350a6d165417",
+   "file": "bmp16_alpha.bmp",
+   "own": true,
+   "held_from": "bytes",
+   "tokens": [
+    1,
+    1
+   ],
+   "bf16_sha256": "926cf6742cdc642bb1481af8a9125e43f21c819798b4602aa52007f62b20af1e",
+   "digest": "560da22a1dccf7e2f27792310f9ab761aafb8b6670a5b81d9365bc4bdbad008f"
   }
  ]
 }

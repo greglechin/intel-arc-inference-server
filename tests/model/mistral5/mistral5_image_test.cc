@@ -1,7 +1,7 @@
 // Host-side image input for Mistral 5's vision tower (src/model/mistral5/picture.h) against mistral-common's
 // ImageEncoder at commit d4343493d620df7d4e873652bc089232b44e2bee, from the fixtures
 // tools/oracle/nemochonk_image_fixtures.py wrote. Held to the library bit for bit:
-//   59 pictures from the file's bytes to the bf16 patches
+//   62 pictures from the file's bytes to the bf16 patches
 //   15 JPEGs from the pixels PIL decodes to the patches; the engine's own decode is within 3 levels of those pixels
 //    3 16-bit gray PNGs from their samples' high bytes to the patches: the engine's rule, the library clips at 255
 //   27 computed pictures from their pixels to the patches: ramps, and noise for each way INTER_AREA takes a side
@@ -205,7 +205,7 @@ void fixture_cases(const std::string& fixtures, const std::string& files) {
   CHECK(jpeg_most <= 3);
   for (const auto& [from, images] : held) std::printf("%u images held from %s\n", images, from.c_str());
   CHECK_EQ(bad, 0u);
-  CHECK(held == (decltype(held){{"bytes", 59}, {"formula", 27}, {"high_bytes", 3}, {"pil_pixels", 15}}));
+  CHECK(held == (decltype(held){{"bytes", 62}, {"formula", 27}, {"high_bytes", 3}, {"pil_pixels", 15}}));
 }
 
 // Patch 6 of a picture of 56 x 28 that needs no resize is the third of its second tile: the patch at row 1, column 2.

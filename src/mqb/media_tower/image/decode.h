@@ -74,8 +74,8 @@ common::ThreadBudget& image_threads();
 //   Key     as decode_image has it, but the transparency key is returned instead of painted white: for a processor that fills
 //           the key's pixels with something else (a checkerboard)
 //   White   every one is composited onto white, and no key is left: PIL's convert("RGBA") pasted onto a white picture. A gray
-//           picture's alpha and a palette's count too, each index its own; a key of a 16-bit colour is one only where its
-//           values are a byte's
+//           picture's alpha, a palette's (each index its own) and a 32-bit BMP's under an alpha mask count too; a key
+//           of a 16-bit colour is one only where its values are a byte's
 enum class Transparency { Key, White };
 // The same bytes decoded so, with the same refusals.
 Picture decode_picture(std::span<const uint8_t> bytes, Transparency transparency = Transparency::Key);

@@ -36,6 +36,7 @@ given, and so what the engine is held to:
                [rows, columns], the sha256 of the bf16 patches ([patches][588]: 3 channels x 14 x 14; tiles in raster
                order, the 2 x 2 patches of each too) and the digest the engine keys its prefix cache with
   <name>.png   the transparent forms the other fixtures lack: a key of 1-, 2- and 4-bit gray, and of a 16-bit colour
+  <name>.bmp   and an alpha mask: of 32 bits, with alphas of every kind and with zeros alone, and of 16 bits
   grid.u16     the rows and columns of image tokens for SIZES at each limit of SIDES, in that order, little-endian
                uint16
 """
@@ -167,20 +168,36 @@ def png(depth, colour, rows, key):
             chunk(b"IDAT", zlib.compress(b"".join(b"\0" + r for r in rows))) + chunk(b"IEND", b""))
 
 
+def bmp(word, pixels, *masks):
+    """A BMP of 8 x 2 pixels, bottom row first, with a BITMAPV4HEADER, which PIL cannot write: `masks` are those of red,
+    green, blue and alpha in a pixel's `word`."""
+    data = struct.pack(f"<16{word}", *pixels)
+    head = struct.pack("<I2i2H6I4I52x", 108, 8, 2, 1, 8 * struct.calcsize(word), 3, len(data), 0, 0, 0, 0, *masks)
+    return b"BM" + struct.pack("<I4xI", 14 + len(head) + len(data), 14 + len(head)) + head + data
+
+
 dark, far = struct.pack(">3H", 5, 6, 7), struct.pack(">3H", 0x1205, 0x1206, 0x1207)   # a key that fits a byte, one that does not
 high = struct.pack(">3H", 0x0505, 0x0606, 0x0707)
+hues = [0xC81E5A, 0x1EC85A, 0x5A1EC8, 0x000000]
+veiled = [a << 24 | hues[i % 4] for i, a in enumerate((255, 0, 128, 0, 1, 254, 64, 200, 0, 255, 0, 77, 129, 3, 252, 0))]
 OWN = {
-    "gray1_trns": png(1, 0, [b"\x35", b"\xf0"], struct.pack(">H", 1)),
-    "gray1_trns_black": png(1, 0, [b"\x35", b"\xf0"], struct.pack(">H", 0)),
-    "gray2_trns": png(2, 0, [b"\x1b\xe4"], struct.pack(">H", 3)),
-    "gray4_trns": png(4, 0, [b"\x01\x23\x4f\x0f"], struct.pack(">H", 0)),
-    "rgb16_trns_byte": png(16, 2, [(dark + high) * 4], dark),
-    "rgb16_trns_wide": png(16, 2, [(far + dark) * 4], far),
+    "gray1_trns.png": png(1, 0, [b"\x35", b"\xf0"], struct.pack(">H", 1)),
+    "gray1_trns_black.png": png(1, 0, [b"\x35", b"\xf0"], struct.pack(">H", 0)),
+    "gray2_trns.png": png(2, 0, [b"\x1b\xe4"], struct.pack(">H", 3)),
+    "gray4_trns.png": png(4, 0, [b"\x01\x23\x4f\x0f"], struct.pack(">H", 0)),
+    "rgb16_trns_byte.png": png(16, 2, [(dark + high) * 4], dark),
+    "rgb16_trns_wide.png": png(16, 2, [(far + dark) * 4], far),
+    "bmp32_alpha.bmp": bmp("I", veiled, 0xFF0000, 0xFF00, 0xFF, 0xFF000000),
+    # colours under an alpha of zeros alone, which lies in the low byte
+    "bmp32_clear.bmp": bmp("I", [hue << 8 for hue in hues * 4], 0xFF000000, 0xFF0000, 0xFF00, 0xFF),
+    # red, green, blue and white, their alpha bit clear and set: PIL reads 16 bits without it
+    "bmp16_alpha.bmp": bmp("H", [a | c for a in (0, 0x8000) for c in (0x7C00, 0x3E0, 0x1F, 0x7FFF)] * 2,
+                           0x7C00, 0x3E0, 0x1F, 0x8000),
 }
-for name, data in OWN.items():
-    with open(os.path.join(OUT, name + ".png"), "wb") as f:
+for fname, data in OWN.items():
+    with open(os.path.join(OUT, fname), "wb") as f:
         f.write(data)
-inputs += [(name, "png", name + ".png", None, SIDE, None) for name in OWN]
+inputs += [(fname[:-4], fname[-3:], fname, None, SIDE, None) for fname in OWN]
 
 
 def sha(b):
@@ -208,7 +225,7 @@ def patches(pixels):
 
 out = []
 for name, fmt, fname, size, side, entry_of in inputs:
-    own = name in OWN
+    own = fname in OWN
     if size:
         held, sent = "formula", ImageChunk(image=FORMULAS[fmt][0](*size))
     else:
