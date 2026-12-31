@@ -1228,11 +1228,16 @@ What to know:
   checkpoint. `--spec dflash` takes the DFlash 2 drafter `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`, up to 15 ids; the MTP layer
   is the faster one. The answers carry the same ids with drafts and without.
 - **Images.** `--vision on` loads the release's vision tower and takes image parts in user messages and tool results, as
-  [Images](#images) describes. The picture is prepared as mistral-common 2.0 does it: one whose longer side is over 1,540 pixels
-  is scaled down to that, none is scaled up, and transparent areas become white. A token is 28 x 28 pixels; each row of them ends
-  in a token of its own, so a 1,920 x 1,080 page is 55 x 31 = 1,705 tokens and 31 more, and no picture takes more than 3,080. The
-  tower takes 3.3 GB of one card and up to 0.4 GB for the largest picture, which the plan sets aside before it places the
-  experts. A B70 encodes the 1,920 x 1,080 page in 0.45 s.
+  [Images](#images) describes. The picture is prepared as mistral-common does it at commit `d4343493d620`: one whose
+  longer side is over 1,540 pixels is scaled down to that, none is scaled up, and transparent areas become white. A
+  token is 28 x 28 pixels; each row of them ends in a token of its own, so a 1,920 x 1,080 page is 55 x 31 = 1,705
+  tokens and 31 more. No picture takes more than 3,080: the 3,025 of the tower, which the start prints, and 55 more.
+  A B70 encodes the 1,920 x 1,080 page in 0.45 s.
+- **The tower's memory** comes out of the shared pool. The tower holds 3.3 GB of one card and, from the start, 0.4 GB
+  of scratch for the largest picture. With 8 requests the pool then holds up to 1,048,576 tokens, against 1,966,080
+  without the tower, and starts with 655,360 against 983,040. What it needs beyond its start it takes from the routed
+  experts, so with the tower a long context moves experts to host memory sooner. One request may grow to 1,048,576
+  tokens either way.
 - **Tool calls** come back in OpenAI's and Anthropic's form, several in one answer too, and
   [structured output](#structured-output) holds an answer to a schema.
 - **Reasoning.** The model opens its reasoning itself, which comes back as `reasoning_content`. `reasoning_effort` is `low`
