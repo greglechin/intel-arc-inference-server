@@ -19,8 +19,8 @@ namespace mqb::media_tower {
 
 std::string folder(std::string_view dir);   // with a '/' at its end
 
-// An object of a config.json, or of the params.json of a release that has that one. A key that is not there has transformers'
-// default, the value the kernels are built for;
+// An object of a config.json, or of the params.json of a release that has that one. A key that is not there counts as
+// the value the kernels are built for, which in a config.json is transformers' default;
 // one that names another value is refused (std::runtime_error naming the file, the key, its value and the built one).
 class Config {
  public:

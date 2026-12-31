@@ -91,7 +91,7 @@ enum class Positions : uint8_t {
 struct Layout {
   uint32_t pad = 0;   // the id the chat format writes once a file; each row stands at one (0: no file of the kind)
   std::pair<uint32_t, uint32_t> wrap{0, 0}; // ids before and behind a file's rows; 0, 0: none
-  uint32_t line = 0;  // the id between two lines of a file's grid; 0: its rows follow each other
+  uint32_t line = 0;  // the id between two lines of a file's grid (Positions::Index); 0: its rows follow each other
   Positions positions = Positions::Index;
   // The ids a file of `grid` has beside its rows.
   constexpr uint64_t beside(const Grid& grid) const {

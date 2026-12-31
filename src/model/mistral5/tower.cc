@@ -165,14 +165,14 @@ TowerDesc tower_desc(const std::string& dir, const mqb::media_tower::ImageTower&
   v.number("spatial_merge_size", t.merge);
   v.number("num_channels", TowerDesc::kChannels);
   v.number("rope_theta", t.theta);
+  // A key the release leaves out counts as built for. Where the makers' default is another (no merge, an adapter bias),
+  // the tensors differ too, and the table refuses the checkpoint by their names.
   v.text("mm_projector_id", "patch_merge");
   v.flag("add_pre_mm_projector_layer_norm", true);
   v.flag("adapter_bias", false);
   v.flag("projector_gelu_tanh_approximate", true);
-  const uint32_t text = Config::root(dir).width("dim", t.projector);
-  if (text != t.projector) v.refuse("mm_projector_id", "projects to " + std::to_string(text) + " values, the tower's adapter is " +
-                                                        std::to_string(t.projector) + " wide");
-  return {.tower = t, .out = text};
+  Config::root(dir).number("dim", t.projector);   // the adapter is as wide as the text model, inside and out
+  return {.tower = t, .out = t.projector};
 }
 
 bool has_tower(const std::string& dir) { return mqb::media_tower::holds_tower(dir, kConfig, kTensors); }

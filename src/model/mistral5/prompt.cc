@@ -61,8 +61,8 @@ struct MixerRoom {
     in = c(R * d.hidden * kBf16);
     fp8 = c(sparse ? R * d.hidden * kBf16 : 0);
     turned = c(s.hadamard != 0 ? R * d.hidden * kBf16 : 0);
-    // the first block's holds the rows too (Walk::start)
-    y = c(R * std::max({g.outputs() * kF32, sparse ? TokenAttention::kProducts * kF32 : 0, d.hidden * kBf16}));
+    // the first block's holds the rows too (Walk::start): bf16, less than its outputs in fp32 on every split
+    y = c(R * std::max(g.outputs(), sparse ? TokenAttention::kProducts : 0) * kF32);
     gates = c(R * std::max(g.gates(), sparse ? TokenAttention::kKeyProducts : 0) * kF32);
     slab = c(slab_bytes(s));
     out = c(R * std::max(g.out(), sparse ? d.q_n() : 0) * kBf16);

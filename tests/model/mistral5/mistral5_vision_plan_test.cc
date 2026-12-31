@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
     std::printf("  %-32s -> %s\n", key, what.c_str());
     CHECK(what.find(key) != std::string::npos);
   }
-  CHECK(refusal("dim", "4096").find("projects to 4096") != std::string::npos);
+  CHECK(refusal("dim", "4096").find(": dim is 4096") != std::string::npos);
 
   const size_t H = 2048, F = 6144, D = 3072;
   const size_t layer = 2 * H + 4 * H * H + 2 * F * H + F * H;
