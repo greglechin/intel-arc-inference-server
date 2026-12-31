@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <print>
@@ -48,6 +49,8 @@ struct PrefixCache::Entry {
   bool anywhere = false;                 // a restore point off the grid (reserve's `anywhere`)
   bool on_disk = false;                  // its file is complete
   bool writing = false;                  // queued for the writer: its memory must stay as it is
+  bool reading = false;                  // queued for the reader, which fills its memory: resident, and no hit yet
+  double read_ms = 0;                    // what its last read took
   bool dead = false;                     // its file is gone (or its parent's is): never a hit again
   bool in_plan = false;                  // plan() holds a pointer to it: it may become a stub, never leave the tree
   int res_kids = 0;                      // children that are resident
@@ -80,10 +83,6 @@ bool same_ids(const std::vector<uint32_t>& a, const uint32_t* b) {
 // Children are in the order of their ids, so those that go on from a snapshot's ids follow it (mark_old).
 void add_child(PrefixCache::Entry* parent, PrefixCache::Entry* e) {
   parent->children.insert(std::ranges::upper_bound(parent->children, e->ids, {}, &PrefixCache::Entry::ids), e);
-}
-
-double ms_since(std::chrono::steady_clock::time_point t0) {
-  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 }  // namespace
 
@@ -224,7 +223,7 @@ void PrefixCache::but_a_rooms_too_small_cant_fit_that_mass(Entry* e) {
 }
 
 bool PrefixCache::evictable(const Entry& e) const {
-  return e.pins == 0 && e.ready && !e.writing &&
+  return e.pins == 0 && e.ready && !e.writing && !e.reading &&
          ((!e.in_plan && e.held == 0) || (e.on_disk && !e.dead));   // else it would leave the tree under plan(), keep()
 }
 
@@ -668,12 +667,12 @@ PrefixCache::Restores PrefixCache::restores(const std::vector<uint32_t>& prompt,
       if (c->anywhere ? prompt_pass_only_ : e < len && e % grid_ != 0) continue;
       if (c->hash != hash(node->hash, prompt.data() + node->end, e - node->end)) continue;
       if (!same_ids(c->ids, prompt.data() + node->end)) continue;
-      out = {e, disk || !c->resident};
+      out = {e, disk || !c->resident || c->reading};
     }
     if (node->end + block_ > top) break;
     const Entry* b = find_block(const_cast<Entry*>(node), prompt.data() + node->end);
     if (b == nullptr) break;
-    disk = disk || (!b->resident && !b->hollow);
+    disk = disk || (!b->resident && !b->hollow) || b->reading;
     node = b;
   }
   return out;
@@ -750,13 +749,32 @@ bool PrefixCache::used(const std::vector<uint32_t>& ids, uint32_t end) {
 PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
                                     const std::vector<uint32_t>& resident, bool resident_valid,
                                     bool whole, bool continues) {
+  Reads reads;
+  for (;;) {
+    Plan out = plan(prompt, resident, resident_valid, whole, continues, reads);
+    if (!out.reading) return out;
+    while (!read_in(reads, /*wait=*/true)) {
+    }
+  }
+}
+
+PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
+                                    const std::vector<uint32_t>& resident, bool resident_valid,
+                                    bool whole, bool continues, Reads& reads) {
   Plan out;
   const uint32_t len = uint32_t(prompt.size());
   if (len == 0) return out;
   reap();
-  promoted_ = 0;
-  promoted_bytes_ = 0;
-  promoted_ms_ = 0;
+  // what this plan asked for and is still read: counted with the plan's reads where it goes on waiting for it
+  std::vector<Entry*> waited;
+  std::ranges::copy_if(reads.asked, std::back_inserter(waited), &Entry::reading);
+  let_go(reads);                         // nothing is evicted before the entries this plan needs are held again
+  reap_dead();                           // what was read behind a bad file leaves before the next point asks for room
+  const auto told = [&] {
+    out.disk_entries = reads.n;
+    out.disk_bytes = reads.bytes;
+    out.disk_ms = reads.ms;
+  };
   uint32_t lcp = 0;
   if (resident_valid) {
     const size_t n = std::min(prompt.size(), resident.size());
@@ -815,9 +833,17 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
     for (size_t i = 0; i < cand.blocks; ++i)
       if (chain[i]->end > d) need.push_back(chain[i]);
     need.push_back(best);
-    if (!gimme_dat(need)) continue;
-    out.kind = Plan::Restore;
+    if (!gimme_dat(need, reads)) continue;
     out.restart = best->end;
+    if (reads.behind || !reads.entries.empty()) {
+      for (Entry* e : waited)
+        if (std::ranges::contains(reads.entries, e)) reads.asked.push_back(e);
+      hold(false);
+      reap_dead();
+      out.reading = true;
+      return out;
+    }
+    out.kind = Plan::Restore;
     out.state = best->state;
     if (best->end == len) out.head = best->head;
     out.kv_from = best->end;
@@ -842,9 +868,7 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
     touch(best);
     hold(false);
     reap_dead();                         // best and its blocks are pinned now
-    out.disk_entries = promoted_;
-    out.disk_bytes = promoted_bytes_;
-    out.disk_ms = promoted_ms_;
+    told();
     return out;
   }
   hold(false);
@@ -854,10 +878,29 @@ PrefixCache::Plan PrefixCache::plan(const std::vector<uint32_t>& prompt,
     out.restart = uint32_t(resident.size());
     out.kv_from = out.restart;
   }
-  out.disk_entries = promoted_;
-  out.disk_bytes = promoted_bytes_;
-  out.disk_ms = promoted_ms_;
+  told();
   return out;
+}
+
+bool PrefixCache::read_in(const Reads& reads, bool wait) {
+  if (wait && disk_) disk_->await_read(kReadWait);
+  reap();
+  if (reads.behind) return reading_ == 0 && holders_ == 0;
+  return std::ranges::none_of(reads.entries, &Entry::reading);
+}
+
+void PrefixCache::let_go(Reads& reads) {
+  for (const Entry* e : reads.asked) {
+    if (e->reading || e->dead) continue;
+    ++reads.n;
+    reads.bytes += e->bytes;
+    reads.ms += e->read_ms;
+  }
+  if (!reads.entries.empty()) --holders_;
+  for (Entry* e : reads.entries) --e->pins;
+  reads.entries.clear();
+  reads.asked.clear();
+  reads.behind = false;
 }
 
 // ---- the disk tier -----------------------------------------------------------------
@@ -972,6 +1015,23 @@ void PrefixCache::reap() {
       e->file.clear();
     }
   }
+  for (const PrefixDisk::ReadDone& d : disk_->ended_reads()) {
+    Entry* e = static_cast<Entry*>(d.token);
+    e->reading = false;
+    --reading_;
+    e->read_ms = d.ms;
+    if (e->dead) continue;               // its parent went meanwhile: reap_dead() takes it once nobody holds it
+    if (d.read == PrefixDisk::Read::Ok) {
+      e->lru = ++clock_;
+      continue;
+    }
+    std::print(stderr, "prefix cache disk: the file of the {} ending at {:d} ids is {}; restoring from an earlier "
+                       "point\n", e->is_block ? "block" : "snapshot", e->end,
+               d.read == PrefixDisk::Read::Missing ? "gone (pruned?)" : "damaged and was deleted");
+    to_stub(e);
+    e->on_disk = false;                  // nothing to delete; mark_dead() takes its name out of by_file_
+    mark_dead(e);
+  }
   for (const std::string& name : pruned) {
     const auto f = by_file_.find(name);
     if (f == by_file_.end()) continue;
@@ -985,7 +1045,7 @@ void PrefixCache::reap() {
 }
 
 void PrefixCache::maybe_write(Entry* e, bool past_queue) {
-  if (!disk_ || !e->ready || !e->resident || e->on_disk || e->writing || e->dead) return;
+  if (!disk_ || !e->ready || !e->resident || e->on_disk || e->writing || e->reading || e->dead) return;
   const DiskMeta m = meta_of(*e);
   const std::string name = disk_file_name(m);
   if (!disk_->write(name, m, e->state, e->head, e->kv, e, past_queue)) return;
@@ -1025,37 +1085,47 @@ bool PrefixCache::map_in(Entry* e) {
   return true;
 }
 
-bool PrefixCache::promote(Entry* e) {
-  const auto t0 = std::chrono::steady_clock::now();
-  if (!map_in(e)) return false;
-  const PrefixDisk::Read r = disk_->read(e->file, meta_of(*e), e->state, e->head, e->kv);
-  if (r == PrefixDisk::Read::Ok) {
-    e->lru = ++clock_;
-    ++promoted_;
-    promoted_bytes_ += e->bytes;
-    promoted_ms_ += ms_since(t0);
-    return true;
-  }
-  std::print(stderr, "prefix cache disk: the file of the {} ending at {:d} ids is {}; restoring from an earlier point\n",
-             e->is_block ? "block" : "snapshot", e->end,
-             r == PrefixDisk::Read::Missing ? "gone (pruned?)" : "damaged and was deleted");
-  to_stub(e);
-  e->on_disk = false;                    // nothing to delete; mark_dead() takes its name out of by_file_
-  mark_dead(e);
-  return false;
-}
-
-bool PrefixCache::gimme_dat(const std::vector<Entry*>& need) {
+bool PrefixCache::gimme_dat(const std::vector<Entry*>& need, Reads& reads) {
   size_t total = 0;
   for (const Entry* e : need) total += e->bytes;
   if (total > budget_) return false;     // more than the RAM tier can hold at once
-  for (Entry* e : need) ++e->pins;       // nothing read in for this restore is evicted by the next read
+  if (std::ranges::any_of(need, [](const Entry* e) { return !e->resident && e->hollow; })) return false;
+  // One plan's files at a time, as the reader takes them: a second restore's memory would be held beside the first
+  // one's for as long as its files wait their turn, and a third would find no room in a tier that holds each of them.
+  if ((reading_ != 0 || holders_ != 0) && !std::ranges::all_of(need, &Entry::resident)) {
+    reads.behind = true;
+    return true;
+  }
+  for (Entry* e : need) ++e->pins;       // no entry of this restore is evicted for the next one's room
+  std::vector<Entry*> stubs;
   bool ok = true;
-  for (Entry* e : need)
-    if (!e->resident && (e->hollow || !promote(e))) {
-      ok = false;
-      break;
+  for (Entry* e : need) {
+    if (e->resident) continue;
+    ok = map_in(e);
+    if (!ok) break;
+    stubs.push_back(e);
+  }
+  // making room takes in what the pruner and the reader did meanwhile: a file may be gone
+  ok = ok && std::ranges::all_of(need, [](const Entry* e) { return e->resident && !e->dead; }) &&
+       std::ranges::all_of(stubs, &Entry::on_disk);
+  if (!ok) {
+    for (Entry* e : stubs) {
+      to_stub(e);
+      if (!e->on_disk) mark_dead(e);
     }
+  } else {
+    for (Entry* e : stubs) {
+      e->reading = true;
+      ++reading_;
+      disk_->read_beside(e->file, meta_of(*e), e->state, e->head, e->kv, e);
+    }
+    if (std::ranges::any_of(need, &Entry::reading)) {   // this plan's reads, or another's of the same entries
+      reads.entries = need;
+      reads.asked = std::move(stubs);
+      ++holders_;
+      return true;
+    }
+  }
   for (Entry* e : need) --e->pins;
   return ok;
 }
@@ -1078,7 +1148,7 @@ void PrefixCache::reap_dead() {
     again = false;
     for (auto& u : all_) {
       Entry* e = u.get();
-      if (e->dead && e->children.empty() && e->pins == 0 && e->held == 0 && !e->writing && !e->in_plan) {
+      if (e->dead && e->children.empty() && e->pins == 0 && e->held == 0 && !e->writing && !e->reading && !e->in_plan) {
         but_a_rooms_too_small_cant_fit_that_mass(e);
         again = true;
         break;

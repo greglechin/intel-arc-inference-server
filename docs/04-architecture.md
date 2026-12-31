@@ -417,11 +417,16 @@ When the machine runs short of memory the RAM tier gives its memory back in piec
 and grows again later ([host memory](17-running-models.md#host-memory)).
 `usage.prompt_tokens_details.cached_tokens` reports how much of a prompt was restored. Under `replica` both cards share one store.
 
-The disk tier writes in the background and reads back through RAM. Each entry is one file with a header (format version,
-token ids, sizes) and checksums over header and payload; it is written under a temporary name, synced and renamed. Files
-live in a subdirectory named by a hash of everything their bytes depend on: the model files, the KV cache form, the
-drafter, the prompt pass, the card layout and the engine build. A file that fails a check is deleted and the prompt is
-read normally. Sizing and operation are in [17-running-models.md](17-running-models.md#the-disk-tier).
+The disk tier writes in the background and reads back through RAM, in the background too: a request whose chat lies in
+files alone has its place on the cards and its pages while a thread reads them into host memory, the other requests step
+and start meanwhile, and its restore from host memory begins behind the last file. A cancelled request leaves its place
+at once. Where a file is missing or damaged the request goes to the next best restore point, which may be read from disk
+in the same way. One request's files are read at a time: the next one's get their memory once that one has its rows on
+the cards. Each entry is one file with a header (format version, token ids, sizes) and checksums over header and
+payload; it is written under a temporary name, synced and renamed. Files live in a subdirectory named by a hash of
+everything their bytes depend on: the model files, the KV cache form, the drafter, the prompt pass, the card layout and
+the engine build. A file that fails a check is deleted and the prompt is read normally. Sizing and operation are in
+[17-running-models.md](17-running-models.md#the-disk-tier).
 
 ## Server
 

@@ -314,6 +314,187 @@ void test_held_leave_ram() {
   std::printf("held sessions: they leave RAM for a new one and restore from disk OK\n");
 }
 
+// A plan that does not wait for its files (Reads). The reader is held on a named pipe in place of one chat's block, so
+// what follows lies between the start of the reads and their end:
+//   - that chat's plan says that its files are read, and holds nothing but the entries it waits for
+//   - a second plan of the same chat waits for the same reads and queues none of its own
+//   - the plans of two other chats hold nothing and have no file read: their turn comes behind that one
+//   - a fourth chat is stored and restores meanwhile, and evicts none of the entries that are read, though the chat
+//     they are read for has been given up
+// Then the pipe gives the reader no file, and the next chat's files are read, with a pipe among them too: its plan
+// falls back to the point before that file, the last one restores whole.
+void test_read_beside() {
+  TempDir dir;
+  const Ids a = seq(10, 100), b = seq(10, 5000), gone = seq(10, 7000), x = seq(10, 9000);
+  const auto next = [](const Ids& ids) { return cat(ids, seq(3, 700)); };
+  {
+    MallocAlloc m;
+    PrefixCache c(1 << 20, kState, kKv, kB, m);
+    c.enable_disk(dir.config());
+    for (const Ids& ids : {a, b, gone}) prefill(c, ids);
+    wait_for("the writes", [&] { return c.disk_entries() == 3 * kEntries10; });
+  }
+  // A pipe in place of a chat's first or second block: its open waits until somebody opens the other end.
+  const fs::path files = dir.files()[0].parent_path();
+  const auto pipe_for = [&](const Ids& ids, uint32_t block) {
+    mqb::mnemosyne::DiskMeta meta;
+    for (; meta.end < block * kB; meta.end += kB)
+      meta.id = mqb::mnemosyne::disk_chain(meta.id, ids.data() + meta.end, kB);
+    const fs::path pipe = files / mqb::mnemosyne::disk_file_name(meta);
+    fs::remove(pipe);
+    CHECK(::mkfifo(pipe.c_str(), 0644) == 0);
+    return pipe;
+  };
+  const auto open_end = [](const fs::path& pipe) {
+    const int fd = ::open(pipe.c_str(), O_WRONLY);
+    CHECK(fd >= 0);
+    ::close(fd);
+  };
+  constexpr size_t kRestore = 10 * kKv + kState;   // two blocks and the snapshot at 10
+  MallocAlloc m;
+  {
+    PrefixCache c(kRestore + 10 * kKv + 3 * kState, kState, kKv, kB, m);   // one restore and one session of ten ids
+    c.enable_disk(dir.config());
+    const fs::path pipe_gone = pipe_for(gone, 1), pipe_a = pipe_for(a, 2);
+    const auto plan = [&](const Ids& ids, PrefixCache::Reads& r) {
+      return c.plan(next(ids), {}, false, false, true, r);
+    };
+    PrefixCache::Reads ra, rb, rg, rg2;
+    CHECK(plan(gone, rg).reading);
+    CHECK_EQ(rg.asked.size(), size_t(3));   // the snapshot at 10 and the two blocks under it
+    CHECK(c.restores(next(gone)).from_disk);
+    CHECK(plan(gone, rg2).reading);
+    CHECK(rg2.asked.empty() && rg2.entries == rg.entries);
+    CHECK(plan(gone, rg).reading);
+    CHECK_EQ(rg.asked.size(), size_t(3));   // asked again while they are read: its reads still
+    CHECK(plan(a, ra).reading && plan(b, rb).reading);
+    CHECK(ra.behind && ra.entries.empty() && rb.behind && rb.entries.empty());
+    CHECK_EQ(c.bytes_used(), kRestore);     // of the one whose files are read
+    c.let_go(rg);
+    c.let_go(rg2);
+    for (uint32_t i = 0; i < 4; ++i) {
+      Ids other = x;
+      other[0] += i;
+      prefill(c, other);
+      wait_for("the writes", [&] { return c.disk_entries() == (4 + i) * kEntries10; });
+      const PrefixCache::Plan p = c.plan(next(other), {}, false);
+      CHECK_EQ(p.restart, 10u);
+      check_plan(p, next(other));
+      c.release();
+      CHECK_EQ(c.bytes_used(), c.budget());   // the entries that are read, and this session: the one before went
+    }
+    CHECK(plan(gone, rg).reading && !rg.behind);   // every entry of it is in RAM still
+    c.let_go(rg);
+    CHECK(!c.read_in(ra) && !c.read_in(rb));
+    open_end(pipe_gone);
+    while (!c.read_in(ra, true)) {
+    }
+    CHECK(plan(a, ra).reading && !ra.behind);
+    CHECK(plan(b, rb).reading && rb.behind);
+    open_end(pipe_a);
+    for (const auto& [ids, r] : {std::pair{&a, &ra}, {&b, &rb}}) {
+      PrefixCache::Plan p;
+      do {
+        while (!c.read_in(*r, true)) {
+        }
+        p = plan(*ids, *r);
+      } while (p.reading);
+      CHECK(p.kind == PrefixCache::Plan::Restore);
+      CHECK_EQ(p.restart, ids == &a ? 4u : 10u);
+      CHECK_EQ(p.disk_entries, ids == &a ? 2u : 3u);   // a: its first block and the snapshot there
+      check_plan(p, next(*ids));
+      c.release();
+    }
+    CHECK(!fs::exists(pipe_gone) && !fs::exists(pipe_a));
+    CHECK(c.bytes_used() <= c.budget());
+  }
+  {   // the cache goes while its reader still has files to read
+    PrefixCache c(1 << 20, kState, kKv, kB, m);
+    c.enable_disk(dir.config());
+    PrefixCache::Reads r;
+    CHECK(c.plan(next(b), {}, false, false, true, r).reading);
+  }
+  CHECK(m.live.empty());
+  std::printf("read beside: files are read while others store and restore, a bad one falls back OK\n");
+}
+
+// Two chats come back together in a RAM tier that holds one restore at a time: the second plan holds nothing while the
+// first one's files are read and until that plan has its entries, then takes its turn. Both restore whole.
+void test_restores_in_turn() {
+  TempDir dir;
+  const Ids a = seq(10, 100), b = seq(10, 5000);
+  const auto next = [](const Ids& ids) { return cat(ids, seq(3, 700)); };
+  {
+    MallocAlloc m;
+    PrefixCache c(1 << 20, kState, kKv, kB, m);
+    c.enable_disk(dir.config());
+    for (const Ids& ids : {a, b}) prefill(c, ids);
+    wait_for("the writes", [&] { return c.disk_entries() == 2 * kEntries10; });
+  }
+  constexpr size_t kRestore = 10 * kKv + kState;   // two blocks and the snapshot at 10
+  MallocAlloc m;
+  {
+    PrefixCache c(kRestore + kRestore / 2, kState, kKv, kB, m);
+    c.enable_disk(dir.config());
+    const auto plan = [&](const Ids& ids, PrefixCache::Reads& r) {
+      return c.plan(next(ids), {}, false, false, true, r);
+    };
+    PrefixCache::Reads ra, rb;
+    CHECK(plan(a, ra).reading && plan(b, rb).reading);
+    CHECK(!ra.behind && rb.behind && rb.entries.empty());
+    while (!c.read_in(ra, true)) {
+    }
+    CHECK(!c.read_in(rb));                  // a's plan has not taken its entries yet
+    CHECK(plan(b, rb).reading && rb.behind);
+    CHECK_EQ(c.bytes_used(), kRestore);
+    for (const auto& [ids, r] : {std::pair{&a, &ra}, {&b, &rb}}) {
+      PrefixCache::Plan p;
+      do {
+        while (!c.read_in(*r, true)) {
+        }
+        p = plan(*ids, *r);
+      } while (p.reading);
+      CHECK(p.kind == PrefixCache::Plan::Restore);
+      CHECK_EQ(p.restart, 10u);
+      CHECK_EQ(p.disk_entries, 3u);
+      check_plan(p, next(*ids));
+      c.release();
+      CHECK(c.bytes_used() <= c.budget());
+    }
+  }
+  CHECK(m.live.empty());
+  std::printf("restores in turn: two chats from disk in a RAM tier that holds one at a time, both whole OK\n");
+}
+
+// A file is gone in a RAM tier that holds the restore and no more: what was read behind it leaves before the earlier
+// point's entries get their memory, so the plan falls back to that point and no further.
+void test_gone_in_a_full_tier() {
+  TempDir dir;
+  const Ids a = seq(10, 100), prompt = cat(a, seq(3, 900));
+  {
+    MallocAlloc m;
+    PrefixCache c(1 << 20, kState, kKv, kB, m);
+    c.enable_disk(dir.config());
+    prefill(c, a);
+    wait_for("the writes", [&] { return c.disk_entries() == kEntries10; });
+  }
+  MallocAlloc m;
+  {
+    PrefixCache c(10 * kKv + kState, kState, kKv, kB, m);   // two blocks and the snapshot at 10
+    c.enable_disk(dir.config());
+    for (const auto& f : dir.files())
+      if (f.filename().string().rfind("b-00000008-", 0) == 0) fs::remove(f);
+    const PrefixCache::Plan p = c.plan(prompt, {}, false);
+    CHECK(p.kind == PrefixCache::Plan::Restore && p.restart == 4);
+    CHECK_EQ(p.disk_entries, 2u);           // the first block and the snapshot there
+    check_plan(p, prompt);
+    c.release();
+    CHECK(c.bytes_used() <= c.budget());
+  }
+  CHECK(m.live.empty());
+  std::printf("gone in a full tier: the plan falls back to the point before the file, no further OK\n");
+}
+
 // A promotion larger than the RAM tier: the plan restores from an earlier point that fits, or runs cold - and returns.
 void test_too_big_for_ram() {
   TempDir dir;
@@ -878,6 +1059,9 @@ int main() {
   test_evict_and_promote();
   test_old_snapshots();
   test_held_leave_ram();
+  test_read_beside();
+  test_restores_in_turn();
+  test_gone_in_a_full_tier();
   test_too_big_for_ram();
   test_damaged_files();
   test_namespaces();

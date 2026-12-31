@@ -37,6 +37,7 @@
 // Below the pool: the chats' side, which knows where a chat lies and gives a chat's place away.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -432,8 +433,16 @@ struct SlotCacheIface {
   // where the prompt's end is in the store - its head image is then handed over (PlaceEngine::load_head) and no pass
   // runs. `beside`: what is restored may still be on its way from host memory when begin returns
   // (PlaceEngine::restore_beside); the slot gets no call before filling(slot) says false.
+  // kFromDisk: what it is to restore lies in files alone, which are read into host memory first, whatever `beside`
+  // says. The slot is as it was, and begin is called again once reading(slot) says false. It may return kFromDisk
+  // again: its files are read behind those of a request that asked before it, and a file that is gone or damaged
+  // sends it to an earlier point. Until then the slot gets no call but that one and fail().
+  static constexpr uint32_t kFromDisk = UINT32_MAX;
   virtual uint32_t begin(uint32_t slot, const std::vector<uint32_t>& prompt, bool whole = false,
                          bool beside = false) = 0;
+  // True while the files begin() returned kFromDisk for are read or wait their turn; `wait`: waits a few ms at most
+  // for one of them.
+  virtual bool reading(uint32_t /*slot*/, bool /*wait*/ = false) { return false; }
   // True while the restore begin() started for the slot still runs; `wait`: waits for it. Throws where it failed: the
   // slot's session is then unknown.
   virtual bool filling(uint32_t /*slot*/, bool /*wait*/ = false) { return false; }
@@ -539,6 +548,7 @@ class PrefixSlots : public SlotCacheIface {
   uint32_t evict(uint32_t slot, uint32_t upto) override;
   void leaving(uint32_t slot, uint32_t upto) override;
   bool vacating(uint32_t slot, uint32_t upto) override;
+  bool reading(uint32_t slot, bool wait = false) override;
   bool filling(uint32_t slot, bool wait = false) override;
   uint64_t park(uint32_t slot) override;
   void unpark(uint32_t slot, uint64_t handle) override;
@@ -558,6 +568,9 @@ class PrefixSlots : public SlotCacheIface {
     bool decoded = false;             // decode wrote the resident session's last rows
     bool left = false;                // leaving() has copied what the store needs: begin() copies nothing more
     bool filling = false;             // begin()'s restore is still on its way: no page of it is shared, nothing stored
+    bool reading = false;             // begin() waits for files: as filling, and the pages it holds are nobody's rows
+    PrefixCache::Reads reads;         // ... their entries, held
+    std::chrono::steady_clock::time_point asked;   // when begin() first looked for the prompt
     uint64_t session = 0;             // counts the sessions the place has held (evict, a begin that does not continue)
     uint32_t pass_end = 0;            // resident[0:pass_end) the prompt pass wrote
     uint32_t system_at = 0;           // system_point's

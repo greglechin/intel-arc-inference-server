@@ -17,6 +17,7 @@
 #include <fstream>
 #include <print>
 #include <stdexcept>
+#include <utility>
 
 namespace mqb::mnemosyne {
 
@@ -266,6 +267,7 @@ PrefixDisk::PrefixDisk(const DiskConfig& cfg, const DiskIdentity& id) : cfg_(cfg
   prune_wanted_ = true;   // the first look at the directory, from its own thread
   writer_ = std::thread([this] { run_writer(); });
   pruner_ = std::thread([this] { run_pruner(); });
+  reader_ = std::thread([this] { run_reader(); });
 }
 
 PrefixDisk::~PrefixDisk() {
@@ -275,8 +277,10 @@ PrefixDisk::~PrefixDisk() {
   }
   writer_cv_.notify_all();
   pruner_cv_.notify_all();
+  reader_cv_.notify_all();
   writer_.join();
   pruner_.join();
+  reader_.join();
 }
 
 void PrefixDisk::note_once(std::atomic<bool>& said, const std::string& what) {
@@ -574,6 +578,42 @@ PrefixDisk::Read PrefixDisk::read(const std::string& name, const DiskMeta& want,
   if (ok) return Read::Ok;
   ::unlink(file.c_str());
   return Read::Bad;
+}
+
+void PrefixDisk::read_beside(const std::string& name, const DiskMeta& want, void* state, void* head, void* kv,
+                             void* token) {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    to_read_.push_back({name, want, state, head, kv, token});
+  }
+  reader_cv_.notify_one();
+}
+
+void PrefixDisk::run_reader() {
+  std::unique_lock<std::mutex> lock(mu_);
+  for (;;) {
+    reader_cv_.wait(lock, [this] { return stop_ || !to_read_.empty(); });
+    if (stop_) return;
+    const ReadTask t = std::move(to_read_.front());
+    to_read_.pop_front();
+    lock.unlock();
+    const auto t0 = std::chrono::steady_clock::now();
+    const Read r = read(t.name, t.want, t.state, t.head, t.kv);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    lock.lock();
+    read_.push_back({t.token, r, ms});
+    read_cv_.notify_all();
+  }
+}
+
+std::vector<PrefixDisk::ReadDone> PrefixDisk::ended_reads() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return std::exchange(read_, {});
+}
+
+void PrefixDisk::await_read(std::chrono::milliseconds most) {
+  std::unique_lock<std::mutex> lock(mu_);
+  read_cv_.wait_for(lock, most, [this] { return !read_.empty(); });
 }
 
 void PrefixDisk::forget() {
