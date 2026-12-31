@@ -1,7 +1,7 @@
 // vis_flash_attn_test - the vision towers' matrix-engine attention (media_flash_attn) against its plain reference
 // (media_attn) on the card, on seeded random q, k, v; no model data. Both kernels run over the same qkv in the layout
-// media_qkv writes ([3][16][rows_total][HD] bf16, rows_total a multiple of 256), one launch a frame. Two arms: the Qwen
-// tower's (HD = 72, media_flash_attn against media_attn) on frames of
+// media_qkv writes ([3][16][rows_total][HD] bf16, rows_total a multiple of 256), one launch a frame. Three arms: the
+// Qwen tower's (HD = 72, media_flash_attn against media_attn) on frames of
 //
 //   56 x 90 = 5,040 patches     a 1,440 x 900 screenshot
 //   68 x 120 = 8,160 patches    1,920 x 1,080
@@ -11,10 +11,18 @@
 //   1,004 + 108 + 4             three frames in one buffer: lengths that are no multiple of a tile or a row block,
 //                               and frames that do not start at row 0
 //
-// and Inkling's (HD = 64, media_flash_attn_hd64 against media_attn_hd64): one frame of the class token and the patches,
+// Inkling's (HD = 64, media_flash_attn_hd64 against media_attn_hd64): one frame of the class token and the patches,
 //
 //   33, 73, 321                 8, 18 and 80 tokens (the oracle's small, tall and mid cases): 4k + 1 rows
 //   5,185                       1,920 x 1,080, 1,296 tokens
+//
+// and Mistral 5's (HD = 128, media_flash_attn_hd128, 32 queries a work-group; no plain build has that head size, so
+// what is compared with media_attn below is left out): the whole picture is one frame,
+//
+//   2 x 2 = 4                   one token: less than a row block and a tile
+//   16 x 22 = 352               300 x 200 pixels
+//   62 x 110 = 6,820            1,920 x 1,080
+//   110 x 110 = 12,100          the largest picture, 1,540 pixels a side
 //
 // Every row of qkv past the last frame holds NaN or infinity (in the tower the rows past the image are uninitialised
 // memory), so a kernel that reads one fails; in the three-frame case the rows around a frame are the other frames' real
@@ -24,8 +32,11 @@
 //   1. media_flash_attn against its own algorithm computed here in double (the walk): keys 64 at a time (the kernel's
 //      KT), the running maximum per tile, the softmax weights rounded to bf16 (rne) for P V while the row sums add
 //      them unrounded, the output rounded to bf16. In bf16 ulps over the elements at least 1% of the largest
-//      |reference|: at most kWalkUlp (4) at the worst element and kWalkMean (0.02) on average. An fp32 simulation of
-//      the kernel is 99.75-100 % bit-equal to the walk on these inputs, at most 3 ulps apart, 0.001 on average.
+//      |reference|: at most the build's walk_ulp (4; 32 at HD = 128) at the worst element and kWalkMean (0.02) on
+//      average. An fp32 simulation of the kernel is 99.75-100 % bit-equal to the walk on these inputs, at most 3 ulps
+//      apart, 0.001 on average. At HD = 128 it is 99.5-100 % bit-equal and as close on average, but the worst element
+//      depends on the draw: where fp32 rounds a large weight to the other bf16 neighbour than double does, the small
+//      elements of that row move by several ulps. Of 400 draws of 352 rows 48 were over 4 ulps, 2 over 8, none over 11.
 //   2. Printed, not judged: media_flash_attn and the walk against an fp32 attention computed here in double, and
 //      against media_attn (which keeps the weights fp32, 1 ulp from fp32). Rounding the weights to bf16, as torch's bf16
 //      attention does, is itself 5-11 ulps from fp32 at the worst element and 0.22-0.27 on average on these peaked
@@ -33,8 +44,8 @@
 //      heads 3 and 12 of the big ones.
 //   3. determinism: a second run is bitwise the first.
 //
-// Prints the device time of one layer's attention for each of the two kernels on the 5,040, 8,160 and 16,384 frames
-// (the tower runs it 27 times an image). Exit 77 (SKIP) without a card.
+// Prints the device time of one layer's attention for each kernel on the frames of 5,040 rows and more (the towers run
+// it 23 to 30 times an image). Exit 77 (SKIP) without a card.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -58,14 +69,26 @@ using mqb::prefill::arg_val;
 using mqb::prefill::PtrArg;
 
 constexpr uint32_t kHeads = kernels::media::kHeads;
-constexpr int kWalkUlp = 4;
 constexpr double kWalkMean = 0.02;
 constexpr uint32_t kFlashKeys = 64;   // media/flash_attn.cl's KT: the keys a tile of its walk
 constexpr uint16_t kSentinel = 0xA5A5;
 
+// The kernels of a head size.
+struct Build {
+  uint32_t head_dim;
+  const char* flash;
+  unsigned queries;                  // a work-group of `flash` takes
+  int walk_ulp;                      // the bar of check 1 at the worst element
+  const char *plain, *plain_entry;   // the plain reference; null: none is built
+};
+constexpr Build kBuilds[] = {
+    {72, "media_flash_attn", kernels::media::kFlashQueries, 4, "media_attn", "media_attn"},
+    {64, "media_flash_attn_hd64", kernels::media::kFlashQueries, 4, "media_attn_hd64", "media_attn_hd"},
+    {128, "media_flash_attn_hd128", 32, 32, nullptr, nullptr}};
+
 struct Case {
   const char* name;
-  uint32_t head_dim;   // 72: the Qwen tower's kernels, 64: Inkling's
+  uint32_t head_dim;   // 72: the Qwen tower's kernels, 64: Inkling's, 128: Mistral 5's
   std::vector<uint32_t> frames;
   bool timed;
 };
@@ -180,15 +203,16 @@ int main() {
                                    {"Inkling 8 tokens", 64, {33}, false},
                                    {"Inkling 18 tokens", 64, {73}, false},
                                    {"Inkling 80 tokens", 64, {321}, false},
-                                   {"Inkling 1,296 tokens", 64, {5185}, true}};
+                                   {"Inkling 1,296 tokens", 64, {5185}, true},
+                                   {"Mistral 5 2 x 2", 128, {4}, false},
+                                   {"Mistral 5 16 x 22", 128, {352}, false},
+                                   {"Mistral 5 62 x 110", 128, {6820}, true},
+                                   {"Mistral 5 110 x 110", 128, {12100}, true}};
   const uint16_t nan_words[4] = {0x7FC0, 0xFFC1, 0x7F80, 0xFF80};   // quiet NaN, NaN, +inf, -inf
   bool ok = true;
   for (const Case& c : cases) {
     const uint32_t hd = c.head_dim, hidden = kHeads * hd;
-    const bool inkling = hd == 64;
-    const char* plain_name = inkling ? "media_attn_hd64" : "media_attn";
-    const char* plain_entry = inkling ? "media_attn_hd" : "media_attn";
-    const char* flash_name = inkling ? "media_flash_attn_hd64" : "media_flash_attn";
+    const Build& b = *std::ranges::find(kBuilds, hd, &Build::head_dim);
     const float scale_log2 = float(1.0 / std::sqrt(double(hd)) * 1.4426950408889634);
     uint32_t n = 0;
     for (uint32_t f : c.frames) n += f;
@@ -223,10 +247,10 @@ int main() {
         seg0 += f;
       }
     };
-    auto run_plain = [&] { run(plain_name, plain_entry, kernels::media::kAttnQueries, plain); };
-    auto run_flash = [&] { run(flash_name, "media_flash_attn", kernels::media::kFlashQueries, flash); };
+    auto run_plain = [&] { run(b.plain, b.plain_entry, kernels::media::kAttnQueries, plain); };
+    auto run_flash = [&] { run(b.flash, "media_flash_attn", b.queries, flash); };
     reset();
-    run_plain();
+    if (b.plain) run_plain();
     run_flash();
     cx.wait();
     std::vector<uint16_t> ref(sentinels.size()), got(sentinels.size()), again(sentinels.size());
@@ -247,17 +271,19 @@ int main() {
     for (uint32_t f : c.frames) {
       const std::vector<uint32_t>& heads = f <= 1100 ? all : some;
       for (uint32_t h : heads) exact_head(qkv, rows_total, seg0, f, h, hd, exact, walk);
-      const Stats vs_walk = compare(got, walk, seg0, f, heads, hd), vs_ref = compare(got, ref, seg0, f, all, hd),
-                  vs_exact = compare(got, exact, seg0, f, heads, hd),
-                  walk_exact = compare(walk, exact, seg0, f, heads, hd),
-                  plain_exact = compare(ref, exact, seg0, f, heads, hd);
-      const bool good = vs_walk.max_ulp <= kWalkUlp && vs_walk.mean_ulp <= kWalkMean;
+      const Stats vs_walk = compare(got, walk, seg0, f, heads, hd), vs_exact = compare(got, exact, seg0, f, heads, hd),
+                  walk_exact = compare(walk, exact, seg0, f, heads, hd);
+      const bool good = vs_walk.max_ulp <= b.walk_ulp && vs_walk.mean_ulp <= kWalkMean;
       std::printf("  frame %u at %u over %zu head(s): vs the walk max %d mean %.3f ulp (%.2f%% bit-equal)  %s\n"
-                  "    vs fp32 max %d mean %.3f (the walk: max %d mean %.3f; %s: max %d) | vs %s max %d mean %.3f\n",
+                  "    vs fp32 max %d mean %.3f (the walk: max %d mean %.3f)\n",
                   f, seg0, heads.size(), vs_walk.max_ulp, vs_walk.mean_ulp,
                   100.0 * double(vs_walk.exact) / double(vs_walk.n), good ? "ok" : "**OUTSIDE THE BARS**",
-                  vs_exact.max_ulp, vs_exact.mean_ulp, walk_exact.max_ulp, walk_exact.mean_ulp, plain_name,
-                  plain_exact.max_ulp, plain_name, vs_ref.max_ulp, vs_ref.mean_ulp);
+                  vs_exact.max_ulp, vs_exact.mean_ulp, walk_exact.max_ulp, walk_exact.mean_ulp);
+      if (b.plain) {
+        const Stats vs_ref = compare(got, ref, seg0, f, all, hd), plain_exact = compare(ref, exact, seg0, f, heads, hd);
+        std::printf("    vs %s max %d mean %.3f (%s vs fp32: max %d)\n", b.plain, vs_ref.max_ulp, vs_ref.mean_ulp,
+                    b.plain, plain_exact.max_ulp);
+      }
       ok &= good;
       seg0 += f;
     }
@@ -285,10 +311,13 @@ int main() {
         }
         return std::make_pair(best, sum / 5);
       };
-      const auto tp = time_ms(run_plain), tf = time_ms(run_flash);
-      std::printf("  one layer's attention, host-timed launch to wait, best / mean of 5: %s %.2f / %.2f ms, "
-                  "%s %.2f / %.2f ms, %.1fx\n",
-                  plain_name, tp.first, tp.second, flash_name, tf.first, tf.second, tp.first / tf.first);
+      const auto tf = time_ms(run_flash);
+      std::printf("  one layer's attention, host-timed launch to wait, best / mean of 5: %s %.2f / %.2f ms\n", b.flash,
+                  tf.first, tf.second);
+      if (b.plain) {
+        const auto tp = time_ms(run_plain);
+        std::printf("    %s %.2f / %.2f ms, %.1fx\n", b.plain, tp.first, tp.second, tp.first / tf.first);
+      }
     }
   }
   std::printf("%s\n", ok ? "PASS" : "FAIL");

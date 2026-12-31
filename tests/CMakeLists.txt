@@ -4537,13 +4537,14 @@ add_dependencies(qwen4_vision_test ${B70_VISION_KERNELS} kernel_linear_prompt_bf
 add_test(NAME qwen4_vision_test COMMAND qwen4_vision_test "${B70_QWEN4_MOE_SNAPSHOT}" ${B70_ORACLE}/qwen4-vision)
 set_tests_properties(qwen4_vision_test PROPERTIES LABELS "vision;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # media_flash_attn against media_attn on seeded random q, k, v at several frame sizes, and the device time of both; the same
-# for Inkling's head size (media_flash_attn_hd64 against media_attn_hd64). No model data: it needs a card (SKIP 77 without).
+# for Inkling's head size (media_flash_attn_hd64 against media_attn_hd64); Mistral 5's media_flash_attn_hd128 against
+# the host's walk alone. No model data: it needs a card (SKIP 77 without).
 add_executable(vis_flash_attn_test kernels/vis_flash_attn_test.cc)
 target_include_directories(vis_flash_attn_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(vis_flash_attn_test PRIVATE b70_mqb_media_image_tower b70_l0)
 b70_target_kernel_dir(vis_flash_attn_test)
 add_dependencies(vis_flash_attn_test kernel_media_attn kernel_media_flash_attn kernel_media_attn_hd64
-  kernel_media_flash_attn_hd64)
+  kernel_media_flash_attn_hd64 kernel_media_flash_attn_hd128)
 add_test(NAME vis_flash_attn_test COMMAND vis_flash_attn_test)
 set_tests_properties(vis_flash_attn_test PROPERTIES LABELS vision SKIP_RETURN_CODE 77 TIMEOUT 600)
 # the sizes and the description, host only
