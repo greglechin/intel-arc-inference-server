@@ -7,6 +7,7 @@
 //   3. a prompt runs every unit of every chunk: one chunk and several, one request and several side by side, snapshot
 //      points, and each request's head; two chunks stand further apart than the experts' buffers reach where every expert is
 //      on its card, and as far where one card copies a few ahead;
+//      pictures' rows lie over their ids' own, each line's where it stands, before anything reads the chunk's rows;
 //      deep in a prompt a sparse attention's positions are chosen the shorter way where that is built;
 //   4. rounds with the drafting layer;
 //   5. the K/V pool grows and gives the memory back: beside experts that all have a place of their own, which it leaves there,
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -65,6 +67,7 @@ std::vector<std::string> launches(uint32_t card) {
   }
   return out;
 }
+const std::string kNull(16, '0');   // a launch's argument that is no memory
 size_t count(const std::vector<std::string>& of, const std::string& entry) { return size_t(std::ranges::count(of, entry)); }
 
 // The model's plug-in with no checkpoint, or over one's headers: its weights are never filled.
@@ -280,15 +283,67 @@ void prompts(Copy& c) {
   if (c.ask.requests > 1) read("prompts", {600, 1500, 90}, {});
 }
 
-// Two pictures in a prompt, the second one's second line across the chunks' border: a chunk with rows of theirs lays its rows out
-// first, on every card and for the drafting layer again, and copies each line's rows over them; every other launch stands as it
-// does for the same ids without pictures.
+// A chunk's rows laid out for files' rows to go over some of them, as a card was asked for it: the launch that lays
+// them out, the copies behind it, and the next launch, which reads them.
+struct LaidOut {
+  struct Over {
+    std::string to, bytes, digest;   // digest: of what the copy reads as it runs
+  };
+  std::string rows;                  // where the first launch lays them out
+  std::vector<Over> over;
+  std::string reader, table, ids;    // the second one's entry, the table its rows come from, their numbers in it
+};
+std::vector<LaidOut> laid_out(uint32_t card) {
+  std::vector<LaidOut> out;
+  bool open = false;   // the last one's reader is still to come
+  std::istringstream in(ze_null::stream(card));
+  for (std::string line; std::getline(in, line);) {
+    if (const size_t at = line.find("launch "); at != std::string::npos) {
+      const size_t from = line.find(':', at) + 1, first = line.find('[', from) + 1;
+      const std::string entry = line.substr(from, line.find(' ', from) - from);
+      std::vector<std::string> args;
+      std::istringstream all(line.substr(first, line.find(']', first) - first));
+      for (std::string a; all >> a;) args.push_back(a.substr(a.find('=') + 1));
+      if (open) {
+        const size_t table = entry == "residual_streams_step" ? 1 : 0;   // behind the streams it writes
+        out.back().reader = entry, out.back().table = args.at(table), out.back().ids = args.at(table + 1);
+      }
+      open = entry == "residual_streams_plain" && args.at(4) != kNull;
+      if (open) out.emplace_back().rows = args[4];
+    } else if (const size_t copy = line.find("copy "); open && copy != std::string::npos) {
+      std::istringstream words(line.substr(copy));
+      std::string word, from;
+      LaidOut::Over o;
+      words >> word >> o.to >> word >> from >> o.bytes >> o.digest;
+      out.back().over.push_back(o);
+    }
+  }
+  return out;
+}
+// The place `bytes` behind `at`, an allocation's name and an offset.
+std::string behind(const std::string& at, size_t bytes) {
+  const size_t offset = at.find('+') + 1;
+  return at.substr(0, offset) + std::to_string(std::stoull(at.substr(offset)) + bytes);
+}
+// What ze_null writes behind a copy of these from host memory, up to 1 MiB: their bytes' 64-bit FNV-1a.
+std::string digest(std::span<const uint16_t> values) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (const std::byte b : std::as_bytes(values)) h = (h ^ std::to_integer<uint64_t>(b)) * 0x100000001b3ull;
+  return std::format("#{:016x}", h);
+}
+
+// Two pictures in a prompt, the second one's second line across the chunks' border: a chunk with rows of theirs lays
+// its rows out first, on every card and for the drafting layer again, and copies each line's rows over them, to their
+// place and with their bytes; the first block and the drafting layer read them there, in order. Every other launch
+// stands as it does for the same ids without pictures.
 void pictures(Copy& c, bool drafts) {
   const mqb::media_tower::Layouts layouts{mqb::media_tower::Layout{.pad = 10, .wrap = {0, 13}, .line = 12}};
-  const auto picture = [](uint8_t n) {
+  const auto picture = [](uint8_t n) {   // no two rows alike
     mqb::media_tower::Rows r{.grid = {1, 3, 40}};
     r.digest.fill(n);
-    r.bf16 = std::make_shared<const std::vector<uint16_t>>(size_t(r.grid.rows()) * kHidden, uint16_t(0x3F80 + n));
+    std::vector<uint16_t> values(size_t(r.grid.rows()) * kHidden);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = uint16_t(0x3F80 + 0x80 * n + i / kHidden);
+    r.bf16 = std::make_shared<const std::vector<uint16_t>>(std::move(values));
     return r;
   };
   std::vector<uint32_t> ids(100, 5);
@@ -299,6 +354,7 @@ void pictures(Copy& c, bool drafts) {
   struct Pass {
     std::vector<std::vector<std::string>> launches;
     std::vector<size_t> copies;
+    std::vector<std::vector<LaidOut>> laid;
   };
   const auto read = [&](std::shared_ptr<const mqb::media_tower::Placed> media) {
     m.reset(0);
@@ -311,26 +367,52 @@ void pictures(Copy& c, bool drafts) {
       std::istringstream in(ze_null::stream(r));
       p.copies.push_back(0);
       for (std::string line; std::getline(in, line);) p.copies.back() += line.find("copy ") != std::string::npos;
+      p.laid.push_back(laid_out(r));
     }
     p.launches = c.asked(media ? "prompt-pictures" : "prompt-no-pictures");
     return p;
   };
   const Pass with = read(placed), without = read(nullptr);
-  size_t chunks = 0, runs = 0;
+  struct Line {   // rows of a picture that follow each other in a chunk
+    uint32_t row = 0;
+    std::span<const uint16_t> values;
+  };
+  std::vector<std::vector<Line>> chunks;   // those with any
+  size_t runs = 0;
   for (const mqb::prefill::Chunk& chunk : c.copy->prompt().last_plan().chunks) {
-    const size_t before = runs;
+    std::vector<Line> lines;
     for (const mqb::prefill::Part& p : chunk.parts)
       mqb::media_tower::rows_in(placed.get(), p.pos, p.rows, kHidden,
-                                [&](uint32_t, uint32_t, std::span<const uint16_t>) { ++runs; });
-    chunks += runs != before;
+                                [&](uint32_t first, uint32_t, std::span<const uint16_t> values) {
+                                  lines.push_back({p.row0 + first, values});
+                                });
+    runs += lines.size();
+    if (!lines.empty()) chunks.push_back(std::move(lines));
   }
-  CHECK(chunks == 2 && runs == 7);   // six lines, one of them in two chunks
+  CHECK(chunks.size() == 2 && runs == 7);   // six lines, one of them in two chunks
   for (uint32_t r = 0; r < kCards; ++r) {
     const size_t times = drafts && r + 1 == kCards ? 2 : 1;
     CHECK_EQ(count(with.launches[r], "residual_streams_plain"),
-             count(without.launches[r], "residual_streams_plain") + times * chunks);
-    CHECK_EQ(with.launches[r].size(), without.launches[r].size() + times * chunks);
+             count(without.launches[r], "residual_streams_plain") + times * chunks.size());
+    CHECK_EQ(with.launches[r].size(), without.launches[r].size() + times * chunks.size());
     CHECK_EQ(with.copies[r], without.copies[r] + times * runs);
+    CHECK(without.laid[r].empty());
+    CHECK_EQ(with.laid[r].size(), times * chunks.size());
+    size_t first = 0, drafted = 0;   // the chunks the first block has read, and the drafting layer
+    for (const LaidOut& laid : with.laid[r]) {
+      const bool draft = laid.reader == "residual_streams_plain";
+      CHECK(draft || laid.reader == "residual_streams_step");
+      const std::vector<Line>& lines = chunks.at(draft ? drafted++ : first++);
+      CHECK_EQ(laid.over.size(), lines.size());   // behind the launch that writes every row
+      for (size_t i = 0; i < lines.size(); ++i) {
+        CHECK_EQ(laid.over[i].to, behind(laid.rows, size_t(lines[i].row) * kHidden * 2));
+        CHECK_EQ(laid.over[i].bytes, std::to_string(lines[i].values.size_bytes()));
+        CHECK_EQ(laid.over[i].digest, digest(lines[i].values));
+      }
+      CHECK_EQ(laid.table, laid.rows);
+      CHECK_EQ(laid.ids, kNull);
+    }
+    CHECK(first == chunks.size() && drafted == (times - 1) * chunks.size());
   }
   mqb::media_tower::Placed bad = *placed;   // rows of another width
   bad.files[0].rows.bf16 = std::make_shared<const std::vector<uint16_t>>(5);
