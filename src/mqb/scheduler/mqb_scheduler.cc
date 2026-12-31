@@ -36,7 +36,8 @@ constexpr uint32_t kTurnRows = 192;
 // A request of the scheduler: a Job with everything about it.
 struct Req final : Job, berghain::Text {
   // Restoring: it has its place, and what the prefix cache restores of its prompt is still on its way from host memory,
-  // beside the other requests' steps; its place gets no call until that has ended (SlotCacheIface::filling).
+  // beside the other requests' steps; its place gets no call until that has ended (SlotCacheIface::filling). Where only
+  // the disk holds it, its files are read first (from_disk), and its start goes on behind them (Impl::start).
   enum class State { Waiting, Restoring, Reading, Writing };
   SchedRequest req;
   std::atomic<bool> cancelled{false};
@@ -64,6 +65,7 @@ struct Req final : Job, berghain::Text {
   std::shared_ptr<void> expected;
   bool awaited = false;
   uint32_t read_from = 0;
+  bool from_disk = false;         // Restoring: its files are read into host memory (SlotCacheIface::reading)
   bool fresh = false;             // granted with its whole prompt restored: nothing has been drawn from its end
   uint64_t read = 0, passed = 0;  // the rows of its prompt read since its grant, and those read for others meanwhile
 
@@ -307,6 +309,8 @@ struct MQBScheduler::Impl {
   bool cancels();
   bool grants();
   void grant(const ReqP& j, uint32_t slot);
+  void start(const ReqP& j);
+  void short_again(const ReqP& j, uint32_t slot);
   void begun(const ReqP& j);
   void whole(const ReqP& j);
   bool restored();
@@ -639,8 +643,9 @@ bool MQBScheduler::Impl::cancels() {
   for (uint32_t s = 0; s < n_slots; ++s) {
     const ReqP j = slots[s];
     if (!j || !j->cancelled || busy(lane_of(s))) continue;   // its copy finishes the step first
-    // its restore runs on beside the others' steps: restored() takes it when that has ended, and it ends here then
-    if (j->state == Req::State::Restoring) continue;
+    // its restore runs on beside the others' steps: restored() takes it when that has ended, and it ends here then.
+    // Files that are read for it fill host memory alone: it ends at once
+    if (j->state == Req::State::Restoring && !j->from_disk) continue;
     finish(j, Finish::Cancelled);
     did = true;
   }
@@ -1167,10 +1172,7 @@ bool MQBScheduler::Impl::grants() {
       grant(j, uint32_t(slot));
       did = true;
       if (j->slot < 0 && !j->finished()) {   // the pool did not hold its start: it waits again
-        if (j->short_grants == 2) {          // ... for a change, as one refused before its grant does
-          if (Refused* r = refusal(j)) *r = {j, uint32_t(slot), r->passed, changes, now()};
-          else refused.push_back({j, uint32_t(slot), 0, changes, now()});
-        }
+        short_again(j, uint32_t(slot));
         back.push_back(j);
         continue;
       }
@@ -1187,6 +1189,15 @@ bool MQBScheduler::Impl::grants() {
     granting.clear();
   }
   return did;
+}
+
+// The second grant in a row that the pool did not hold: the request waits for a change, as one refused before its grant
+// does.
+void MQBScheduler::Impl::short_again(const ReqP& j, uint32_t slot) {
+  if (j->short_grants != 2) return;
+  if (const auto r = std::ranges::find(refused, j, &Refused::job); r != refused.end())
+    *r = {j, slot, r->passed, changes, now()};
+  else refused.push_back({j, slot, 0, changes, now()});
 }
 
 // The requests that stay in the queue: what the first prompt call of each reads from the drive is read while it waits,
@@ -1213,8 +1224,6 @@ void MQBScheduler::Impl::expects() {
 
 void MQBScheduler::Impl::grant(const ReqP& j, uint32_t slot) {
   contract_assert(slot < n_slots && !slots[slot]);   // a free place
-  serve::ServedCopy& c = copy(slot);
-  const uint32_t r = local(slot);
   {
     const std::lock_guard<std::mutex> lock(mu);
     ++active;
@@ -1224,12 +1233,21 @@ void MQBScheduler::Impl::grant(const ReqP& j, uint32_t slot) {
   j->slot = int(slot);
   j->put_off = -1;   // a request that waits again later gets the whole time again
   j->fin.slot = j->slot;
-  const bool first = j->fin.granted == 0;
-  if (first) j->fin.granted = now();   // a paused request's grant again: its first one stands
-  j->state = Req::State::Reading;
+  if (j->fin.granted == 0) j->fin.granted = now();   // a paused request's grant again: its first one stands
   j->read = j->passed = 0;
-  j->max_tokens = std::min(j->max_tokens, c.max_len() - j->asked);
+  j->max_tokens = std::min(j->max_tokens, copy(slot).max_len() - j->asked);
   if (!j->resumed) j->pass_end = j->asked - (j->req.split_last && chats ? 1 : 0);
+  start(j);
+}
+
+// The start of a request on the place it holds: the chat before it leaves, what the store has of its prompt comes, its
+// pages, its points. Where files are read for it the others step meanwhile, and restored() calls this again behind
+// them.
+void MQBScheduler::Impl::start(const ReqP& j) {
+  const uint32_t slot = uint32_t(j->slot), r = local(slot);
+  serve::ServedCopy& c = copy(slot);
+  const bool again = std::exchange(j->from_disk, false);
+  j->state = Req::State::Reading;
   std::vector<uint32_t>& prompt = j->req.prompt;
   bool taken = true;       // the request's pages
   bool unparked = false;   // a paused request's rows are on the card again
@@ -1239,7 +1257,7 @@ void MQBScheduler::Impl::grant(const ReqP& j, uint32_t slot) {
     // A place whose idle chat this request leaves after m ids keeps those ids' pages: begin() loads the state at a point
     // of them and reads from the prefix cache only what the card does not hold. A paused request brings its own rows;
     // without one id in common the chat is given up as an eviction does.
-    if (pages_held(slot) != 0) {
+    if (!again && pages_held(slot) != 0) {
       const uint32_t m = match(*j, slot);
       const uint32_t pages = pages_held(slot), ids = held(slot);
       const mnemosyne::GivenAway g = give(slot, m, /*grant=*/true, /*rows_stay=*/j->parked == 0);
@@ -1264,6 +1282,14 @@ void MQBScheduler::Impl::grant(const ReqP& j, uint32_t slot) {
       // a request computed again restores of its own prompt alone; the whole of it only where no id goes in behind it
       restart = j->resumed ? cache()->begin(slot, {ids.begin(), ids.begin() + j->asked}, false, beside)
                            : cache()->begin(slot, ids, !j->req.split_last, beside);
+      if (restart == mnemosyne::SlotCacheIface::kFromDisk) {
+        // The pages the admission made room for are its own from here on. Where it counted on another chat's the pool
+        // may have too few of them now: none are kept then, and its start behind the files asks as any does
+        (void)take_pages(slot, reserve_upto(*j, slot));
+        j->state = Req::State::Restoring;
+        j->from_disk = true;
+        return;
+      }
       system_at = cache()->system_point(slot, j->req.system, j->pass_end);
     } else if (!was_empty) {
       c.reset(r);
@@ -1348,7 +1374,7 @@ void MQBScheduler::Impl::grant(const ReqP& j, uint32_t slot) {
     slots[slot] = nullptr;
     j->slot = -1;
     j->fin.slot = -1;
-    if (first) j->fin.granted = 0;
+    if (!j->resumed) j->fin.granted = 0;
     j->state = Req::State::Waiting;
     const std::lock_guard<std::mutex> lock(mu);
     --active;
@@ -1375,7 +1401,9 @@ void MQBScheduler::Impl::whole(const ReqP& j) {
   else ready_later(j);
 }
 
-// The requests whose restore has ended go on. With nothing else to run the tick waits for a restore. True when one went on.
+// The requests whose restore has ended go on, and so do those whose files are in host memory. With nothing else to run
+// the tick waits for a restore, and for files a few ms at a time: who arrives meanwhile starts beside them. True when
+// one went on, or files were waited for.
 bool MQBScheduler::Impl::restored() {
   bool runs = false, any = false;
   for (const auto& j : slots) {
@@ -1386,7 +1414,7 @@ bool MQBScheduler::Impl::restored() {
   bool went = false;
   for (uint32_t s = 0; s < n_slots; ++s) {
     const ReqP j = slots[s];
-    if (!j || j->state != Req::State::Restoring || busy(lane_of(s))) continue;
+    if (!j || j->state != Req::State::Restoring || j->from_disk || busy(lane_of(s))) continue;
     try {
       if (cache()->filling(s, /*wait=*/!runs && !went)) continue;
     } catch (const std::exception& e) {   // a copy failed: the place is given back clean, the prompt read once more
@@ -1409,7 +1437,29 @@ bool MQBScheduler::Impl::restored() {
     j->state = Req::State::Reading;
     if (j->prefilled >= j->pass_end) whole(j);
   }
-  return went;
+  // Behind the restores that have ended, whose entries the store holds no longer: the files of the next one find room
+  int files = -1;   // a place whose files are still read
+  for (uint32_t s = 0; s < n_slots; ++s) {
+    const ReqP j = slots[s];
+    if (!j || !j->from_disk || j->cancelled || busy(lane_of(s))) continue;   // cancels() ends a cancelled one
+    if (cache()->reading(s)) {
+      files = int(s);
+      continue;
+    }
+    went = true;
+    granting = {j};
+    start(j);
+    granting.clear();
+    if (j->slot < 0 && !j->finished()) {   // the pool did not hold its start: it waits again, where its arrival puts it
+      short_again(j, s);
+      const std::lock_guard<std::mutex> lock(mu);
+      auto& q = queues[lane_of(s)];
+      q.insert(std::ranges::find_if(q, [&](const auto& w) { return w->order > j->order; }), j);
+    }
+  }
+  if (files < 0 || runs || went) return went;
+  (void)cache()->reading(uint32_t(files), /*wait=*/true);
+  return true;
 }
 
 // Behind the grants: the requests whose restore ends within kRestoreWaitS are read in the step that comes now.
@@ -1417,7 +1467,7 @@ void MQBScheduler::Impl::short_restores() {
   const auto from = std::chrono::steady_clock::now();
   const auto waits = [&] {
     return std::ranges::any_of(slots, [&](const ReqP& j) {
-      return j && j->state == Req::State::Restoring && !busy(lane_of(uint32_t(j->slot)));
+      return j && j->state == Req::State::Restoring && !j->from_disk && !busy(lane_of(uint32_t(j->slot)));
     });
   };
   const auto stepped = [](const auto& l) { return l->on && l->ended.load(); };   // another copy's: taken in first
@@ -1446,8 +1496,12 @@ void MQBScheduler::Impl::finish(const ReqP& j, Finish::Reason reason, std::strin
     if (chats) {
       // the place's last state goes to the host store now, before the place can be granted again
       try {
-        if (reason == Finish::Error || j->req.reads) cache()->fail(slot);
+        if (reason == Finish::Error || j->req.reads || j->from_disk) cache()->fail(slot);
         else cache()->end(slot);
+        if (j->from_disk) {   // nothing of it is on the card: its pages go back
+          copy(slot).reset(local(slot));
+          empty[slot] = true;
+        }
       } catch (const std::exception& e) {
         std::print(stderr, "scheduler: request-end snapshot on slot {:d} failed: {}\n", slot, e.what());
         cache()->fail(slot);
@@ -1507,7 +1561,8 @@ void MQBScheduler::Impl::requeue(const ReqP& j) {
   j->expected.reset();
   j->prefilled = 0;
   j->first = false;
-  j->resumed = true;
+  // one whose files were still read has begun nothing: it is granted as a new request is
+  if (!std::exchange(j->from_disk, false)) j->resumed = true;
   const std::lock_guard<std::mutex> lock(mu);
   --active;
   auto& q = queues[lane_of(s)];

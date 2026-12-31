@@ -56,7 +56,7 @@ SlotCacheIface::Known PrefixSlots::known(uint32_t slot, const std::vector<uint32
   k.here = match(slot, prompt);
   for (uint32_t q = 0; q < slots_.size(); ++q) {   // donor_of's sessions
     const Slot& o = slots_[q];
-    if (q == slot || !o.valid || o.filling) continue;
+    if (q == slot || !o.valid || o.filling || o.reading) continue;
     if (engine_.copy_of(q) != engine_.copy_of(slot)) continue;   // pages never cross copies
     const size_t n = std::min({prompt.size(), o.resident.size(), recompute_ ? size_t(o.pass_end) : SIZE_MAX});
     uint32_t lcp = 0;
@@ -93,6 +93,14 @@ void PrefixSlots::filled(uint32_t slot) {
   release_plan();
 }
 
+bool PrefixSlots::reading(uint32_t slot, bool wait) {
+  const Slot& s = slots_.at(slot);
+  if (!s.reading || !cache_.read_in(s.reads, wait)) return s.reading;
+  // one whose files waited for another's also waits for the restores that still run: the store holds their entries
+  // until they have ended, and its own would find no room beside them
+  return s.reads.behind && filling_ != 0;
+}
+
 bool PrefixSlots::filling(uint32_t slot, bool wait) {
   Slot& s = slots_.at(slot);
   if (!s.filling) return false;
@@ -113,13 +121,17 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, 
   // the store's entries stay reserved. A prompt waits for them only where it would restore from them (below).
   settle_ended();
   Slot& s = slots_.at(slot);
-  s.report = {};
+  const bool again = s.reading;   // behind the reads the last call began
+  if (!again) s.report = {};
   // another chat takes the place: this one's may come back (after leaving() its last pages may be gone from the card)
   if (!std::exchange(s.left, false) && s.valid && match(slot, prompt) < turn_from(slot)) {
     to_store(slot);
     settle();
   }
-  const auto t_plan = std::chrono::steady_clock::now();
+  if (!again) {
+    s.asked = std::chrono::steady_clock::now();
+    s.reads = {};
+  }
   const auto make_plan = [&] {
     // a resident prompt alone (no id fed) off the grid is not continued: the prompt restores its grid snapshot instead;
     // recompute_answers: neither is a session decode wrote into, and only its prompt-pass rows count as on the card
@@ -127,15 +139,15 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, 
     PrefixCache::Plan plan =
         recompute_ && s.decoded
             ? cache_.plan(prompt, std::vector<uint32_t>(s.resident.begin(), s.resident.begin() + s.pass_end), s.valid,
-                          whole, false)
-            : cache_.plan(prompt, s.resident, s.valid, whole, recompute_ ? on_grid : s.decoded || on_grid);
+                          whole, false, s.reads)
+            : cache_.plan(prompt, s.resident, s.valid, whole, recompute_ ? on_grid : s.decoded || on_grid, s.reads);
     // A drafter's row at a position may pair it with the id behind it: where the two texts part at the end of the rows
     // kept, the last of them is the old text's, and the prompt pass from a point further on does not write it again
     if (const uint32_t common = match(slot, prompt);
         plan.kind == PrefixCache::Plan::Restore && plan.restart > common && common != 0 && plan.kv_from == common) {
       release_plan();
       plan = cache_.plan(prompt, std::vector<uint32_t>(s.resident.begin(), s.resident.begin() + common - 1), true,
-                         whole, false);
+                         whole, false, s.reads);
     }
     return plan;
   };
@@ -157,6 +169,11 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, 
       plan = make_plan();
     }
   }
+  s.reading = plan.reading;
+  if (plan.reading) {
+    s.left = true;   // the store has what it needs of the chat before
+    return kFromDisk;
+  }
   const size_t ids = std::hash<std::string_view>{}(
       {reinterpret_cast<const char*>(prompt.data()), prompt.size() * sizeof(uint32_t)});
   const auto known = std::ranges::find(seen_, ids);
@@ -171,7 +188,7 @@ uint32_t PrefixSlots::begin(uint32_t slot, const std::vector<uint32_t>& prompt, 
   s.report.disk_entries = plan.disk_entries;
   s.report.disk_bytes = plan.disk_bytes;
   s.report.disk_ms = plan.disk_ms;
-  s.report.plan_ms = ms_since(t_plan);
+  s.report.plan_ms = ms_since(s.asked);
   const auto t_restore = std::chrono::steady_clock::now();
   if (plan.disk_entries != 0)
     std::print(stderr, "prefix: slot {:d} read {:d} entries ({:.1f} MB) back from disk in {:.1f} ms\n", slot,
@@ -275,7 +292,7 @@ int PrefixSlots::donor_of(uint32_t slot, const std::vector<uint32_t>& prompt, ui
   for (uint32_t q = 0; q < slots_.size(); ++q) {
     const Slot& k = slots_[q];
     // recompute_answers: a page the prompt pass wrote, not decode
-    if (q == slot || !k.valid || k.filling || k.resident.size() < upto || prompt.size() < upto ||
+    if (q == slot || !k.valid || k.filling || k.reading || k.resident.size() < upto || prompt.size() < upto ||
         (recompute_ && k.pass_end < upto))
       continue;
     if (engine_.copy_of(q) != engine_.copy_of(slot)) continue;   // pages never cross copies
@@ -392,7 +409,9 @@ void PrefixSlots::fail(uint32_t slot) {
     filled(slot);
   } catch (const std::exception&) {   // the session is unknown either way
   }
-  slots_.at(slot).valid = false;
+  Slot& s = slots_.at(slot);
+  if (std::exchange(s.reading, false)) cache_.let_go(s.reads);
+  s.valid = false;
   cache_.on_card(slot, {}, 0);
 }
 
@@ -400,6 +419,7 @@ uint32_t PrefixSlots::evict(uint32_t slot, uint32_t upto) {
   filled(slot);
   settle_ended();   // the entries of copies that have ended may make room; the others run on
   Slot& s = slots_.at(slot);
+  if (std::exchange(s.reading, false)) cache_.let_go(s.reads);   // a start that failed while its files were read
   uint32_t restore_at = 0;
   to_store(slot);   // it may come back
   // Given up for a request that continues only resident[0:upto): that request restores at once (begin pins what it

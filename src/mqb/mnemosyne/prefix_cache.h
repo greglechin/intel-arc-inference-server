@@ -37,8 +37,9 @@
 //
 // The disk tier (prefix_disk.h; PrefixCache::enable_disk, off by default) keeps every committed entry in a directory as
 // well: a writer thread copies it out after commit(), an entry evicted from RAM stays in the tree as a stub that only
-// the disk holds, and plan() reads the stubs its restore needs back into pinned RAM (allocating as a store does) before
-// it hands out the pointers. The tree is rebuilt from the files' headers at start, so a restarted server restores a
+// the disk holds, and plan() has the stubs its restore needs read back into pinned RAM (allocating as a store does)
+// before it hands out the pointers: a reader thread fills them while the caller goes on (Reads), and plan() is asked
+// again behind it. The tree is rebuilt from the files' headers at start, so a restarted server restores a
 // session from disk. RAM stays the gateway: nothing is restored from disk without passing through it.
 //
 // without the split the prompt-end snapshot also keeps the engine's head image
@@ -165,6 +166,7 @@ class PrefixCache {
       const void* host;
     };
     std::vector<Run> kv;                 // Restore: load_kv runs covering [kv_from, restart)
+    bool reading = false;                // what it would restore up to `restart` is on its way from disk (Reads)
     uint32_t disk_entries = 0;           // the entries read back from disk for this plan, their bytes and the time
     size_t disk_bytes = 0;
     double disk_ms = 0;
@@ -175,8 +177,35 @@ class PrefixCache {
   // (restart == len); otherwise restart <= len - 1. Below len a snapshot is a restore point at a multiple of the grid,
   // or anywhere when it was stored so (reserve's `anywhere`). `continues`: the resident session may be continued where
   // it ends; without it only its KV counts (the rows below a restore point it shares are not copied in again).
+  // Entries of it that only the disk holds are read here, and the call waits for them: for a caller that has no plan
+  // with Reads under way, behind whose files it would wait for good.
   Plan plan(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& resident,
             bool resident_valid, bool whole = false, bool continues = true);
+  // The entries a plan waits for while the reader fills them, held until the next plan() with them or let_go(), and
+  // what has been read for the plan so far.
+  struct Reads {
+    std::vector<Entry*> entries;
+    std::vector<Entry*> asked;           // of them, those whose reads this plan queued
+    bool behind = false;                 // it holds none yet: another plan's files are read first
+    uint32_t n = 0;
+    size_t bytes = 0;
+    double ms = 0;
+  };
+  // plan() that waits for no file: where its restore needs some it queues their reads and returns with `reading` set
+  // and nothing pinned. It is asked again, with the same `reads`, once read_in() says they have ended. A file that was
+  // gone or failed its checks is out of the tree then, and the plan goes to the next best point, which may be on disk
+  // too.
+  // The files of one plan are read at a time. One that needs files while another holds or reads its own returns with
+  // `reading` set as well and holds nothing (Reads::behind): its entries get their memory when it is asked again behind
+  // that one. So restores that come together hold the room of one of them while their files wait for the reader.
+  Plan plan(const std::vector<uint32_t>& prompt, const std::vector<uint32_t>& resident, bool resident_valid, bool whole,
+            bool continues, Reads& reads);
+  // Whether every read of `reads` has ended - for one that is behind, whether no plan holds or reads files any more.
+  // `wait`: waits for the next read to end first, kReadWait at the longest.
+  bool read_in(const Reads& reads, bool wait = false);
+  static constexpr std::chrono::milliseconds kReadWait{5};
+  // Holds them no longer. Reads that still run go on: their entries are in RAM then, as any other.
+  void let_go(Reads& reads);
   // Only snapshots the prompt pass wrote are restore points: one stored `anywhere` (decode wrote its last rows, or
   // --prefix-split-last's replay) never is (PrefixSlots' `recompute_answers`).
   void prompt_pass_only(bool on) { prompt_pass_only_ = on; }
@@ -271,13 +300,13 @@ class PrefixCache {
   void but_a_rooms_too_small_cant_fit_that_mass(Entry* e);   // unlinks an entry and frees it
   void pin(Entry* e);
   // the disk tier
-  void reap();                           // the writer's finished writes and the pruner's deletions, into the tree
+  void reap();                           // the finished writes and reads and the pruner's deletions, into the tree
   void maybe_write(Entry* e, bool past_queue = false);   // queues a committed entry that has no file
   void touch(Entry* e);
   DiskMeta meta_of(const Entry& e) const;
   bool map_in(Entry* e);                 // gives a stub its memory
-  bool promote(Entry* e);                // a stub's memory filled from its file
-  bool gimme_dat(const std::vector<Entry*>& need);   // every stub of `need` promoted, `need` held meanwhile
+  // every stub of `need` gets its memory and its read is queued, `need` held in `reads` while one of them is read
+  bool gimme_dat(const std::vector<Entry*>& need, Reads& reads);
   void to_stub(Entry* e);                // frees an entry that has a file and keeps it in the tree
   void mark_dead(Entry* e);              // an entry whose file is gone, and what hangs off it: never a hit again
   void reap_dead();
@@ -310,9 +339,8 @@ class PrefixCache {
   size_t n_resident_ = 0, n_dead_ = 0;
   std::unique_ptr<PrefixDisk> disk_;
   std::map<std::string, Entry*> by_file_;   // file name -> the entry it belongs to
-  uint32_t promoted_ = 0;                // the current plan()'s reads from disk
-  size_t promoted_bytes_ = 0;
-  double promoted_ms_ = 0;
+  size_t reading_ = 0;                   // the entries queued for the reader
+  size_t holders_ = 0;                   // the Reads that hold entries
 };
 
 // What a request's prefix cache did: the plan's kind and the times.

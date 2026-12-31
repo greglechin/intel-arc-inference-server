@@ -8,6 +8,9 @@
 //   - a next turn from the prefix cache, the same prompt again, a prompt that shares another's start, one that goes on behind
 //     a page stored by a chat that ended there, --prefix-split-last
 //   - a turn restored from host memory beside answers: a short restore is waited for, a long one is not
+//   - a turn whose chat only the disk holds: the others write, start and end while its files are read, it ends at once
+//     when its client hangs up, and a damaged file sends it to an earlier point; two such turns together in host memory
+//     that holds one chat's entries at a time; one that leaves a full pool meanwhile and comes back
 //   - a request that samples: the same ids alone and beside others, with drafts and without; over many of them each id
 //     comes as often as its whole row gives it
 //   - a failed call: the requests it took are computed again, and what they sent stands
@@ -27,6 +30,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -625,6 +630,231 @@ void restored_beside(std::span<l0::Context* const> all, uint32_t cards, uint32_t
   s.run();
 }
 
+// The store of a server whose files are read by the `polls`-th time somebody asks, at the earliest, and whose restores
+// from host memory beside others end at the `copies`-th time.
+struct SlowDrive final : mqb::mnemosyne::PrefixSlots {
+  using PrefixSlots::PrefixSlots;
+  uint32_t polls = 0, asked = 0, copies = 0, copied = 0;
+  bool reading(uint32_t slot, bool wait) override { return ++asked < polls || PrefixSlots::reading(slot, wait); }
+  bool filling(uint32_t slot, bool wait) override {
+    return (!wait && ++copied < copies) || PrefixSlots::filling(slot, wait);
+  }
+};
+
+// A chat that only the disk holds comes back, on a server that has just started: alone, and while the other places
+// write. Whoever else is there goes on while its files are read.
+void from_disk(std::span<l0::Context* const> all, uint32_t cards, uint32_t requests) {
+  const char* const tmp = std::getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/small_family_served_disk.XXXXXX";
+  CHECK(::mkdtemp(dir.data()) != nullptr);
+  mqb::mnemosyne::DiskConfig disk;
+  disk.dir = dir, disk.cap_bytes = size_t(1) << 30, disk.model = "small";
+  {
+    Server s(all, cards, requests, {.drafts = false, .copies = false, .cache = false});
+    SlowDrive* drive = nullptr;
+    // nothing of any chat is on the cards or in host memory, which holds `tier` bytes of them
+    const auto restart = [&](size_t tier = size_t(64) << 20) {
+      s.sched.reset(), s.store.reset();   // the store writes what is queued
+      s.served[0]->reset_to_load();
+      auto store = std::make_unique<SlowDrive>(*s.places, tier, s.heap, &disk);
+      drive = store.get();
+      s.store = std::move(store);
+      mqb::scheduler::SchedulerOptions o;
+      o.queue_depth = s.form.queue;
+      s.sched = std::make_unique<mqb::scheduler::MQBScheduler>(*s.places, o, s.store.get());
+    };
+    const auto poll = [&](uint32_t polls) { drive->asked = 0, drive->polls = polls; };
+    restart();
+    const std::vector<uint32_t> p = prompt_of(mqb::mnemosyne::kKvPage + 90, 70);
+    const auto first = s.ask(p, 20);
+    s.run();
+    std::vector<uint32_t> turn = p;
+    turn.insert(turn.end(), first->out.begin(), first->out.end());
+    turn.insert(turn.end(), {1, 2, 3, 4, 5});
+
+    restart();
+    poll(400);
+    const auto alone = s.ask(turn, 5);
+    s.run([&] { return drive->asked > 3; });
+    if (requests > 1) {   // one that comes meanwhile does not wait for the drive
+      const std::vector<uint32_t> q = prompt_of(50, 71);
+      poll(UINT32_MAX);
+      const auto beside = s.ask(q, 12);
+      s.run([&] { return beside->done != 0; });
+      s.right(*beside, q, 12);
+      CHECK(alone->done == 0 && alone->out.empty());
+      poll(0);
+    }
+    s.run();
+    s.right(*alone, turn, 5);
+    CHECK(alone->fin.cached_tokens > p.size());   // behind the end of its first answer
+
+    restart();
+    poll(UINT32_MAX);
+    const auto gone = s.ask(turn, 5);   // its client hangs up while the files are read
+    s.run([&] { return drive->asked > 3; });
+    const size_t restore = drive->cache().bytes_used();   // the entries the turn restores from, and nothing else
+    CHECK(restore != 0);
+    s.sched->cancel(gone->job);
+    s.run();
+    CHECK(gone->done == 1 && gone->out.empty() && gone->fin.reason == Finish::Cancelled);
+    CHECK_EQ(s.served[0]->pages().free, s.served[0]->pages().now);
+    poll(0);
+    const auto after = s.ask(turn, 5);
+    s.run();
+    s.right(*after, turn, 5);
+    CHECK(after->fin.cached_tokens >= alone->fin.cached_tokens);
+
+    if (requests == 2) {
+      // It takes the place of a chat it shares 100 ids with, whose other rows leave the card. The next turn of that
+      // chat starts on the other place meanwhile: the pages that wait for the prompt's rows hold none of its own
+      restart();
+      const auto holds = s.ask(prompt_of(30, 73), 1500);   // the first place
+      s.run([&] { return holds->out.size() > 2; });
+      std::vector<uint32_t> other(turn.begin(), turn.begin() + 100);
+      for (const uint32_t id : prompt_of(2 * mqb::mnemosyne::kKvPage, 74)) other.push_back(id);
+      const auto chat = s.ask(other, 5);
+      s.run([&] { return chat->done != 0; });
+      poll(UINT32_MAX);
+      const auto back = s.ask(turn, 5);
+      s.run([&] { return drive->asked > 3; });
+      s.sched->cancel(holds->job);
+      other.insert(other.end(), chat->out.begin(), chat->out.end());
+      other.insert(other.end(), {1, 2, 3});
+      const auto goes_on = s.ask(other, 5);
+      s.run([&] { return goes_on->done != 0; });
+      s.right(*goes_on, other, 5);
+      CHECK(goes_on->fin.cached_tokens > 2 * mqb::mnemosyne::kKvPage && back->out.empty());
+      poll(0);
+      s.run();
+      s.right(*back, turn, 5);
+    }
+
+    if (requests > 1) {
+      restart();
+      std::vector<std::shared_ptr<Asked>> answers;
+      for (uint32_t r = 0; r + 1 < requests; ++r) answers.push_back(s.ask(prompt_of(30 + r, 40 + r), 1500));
+      s.run([&] { return std::ranges::all_of(answers, [](const auto& a) { return a->out.size() > 2; }); });
+      poll(300);
+      const size_t before = answers[0]->out.size();
+      size_t begun = 0;
+      const auto again = s.ask(turn, 5, [&](SchedRequest& r, Asked& a) {
+        r.on_token = [&](uint32_t id) {
+          if (a.out.empty()) begun = answers[0]->out.size();
+          a.out.push_back(id);
+          return true;
+        };
+      });
+      s.run([&] { return again->done != 0; });
+      s.right(*again, turn, 5);
+      CHECK(again->fin.cached_tokens >= alone->fin.cached_tokens);
+      std::printf("a chat back from disk beside %u answers on %u cards: %zu ids of the first one before its own\n",
+                  requests - 1, cards, begun - before);
+      CHECK(begun - before > 200);
+      s.run();
+      for (uint32_t r = 0; r + 1 < requests; ++r) s.right(*answers[r], prompt_of(30 + r, 40 + r), 1500);
+    }
+
+    if (requests > 1) {
+      // Two chats come back together, and host memory holds the entries of one of them at a time: the second one's
+      // files are read once the first has its rows on the cards, which takes a while where another request writes
+      // beside it. Both start behind their first answers.
+      restart();
+      const std::vector<uint32_t> q = prompt_of(mqb::mnemosyne::kKvPage + 90, 76), w = prompt_of(30, 77);
+      const auto first_q = s.ask(q, 20);
+      s.run();
+      std::vector<uint32_t> turn_q = q;
+      turn_q.insert(turn_q.end(), first_q->out.begin(), first_q->out.end());
+      turn_q.insert(turn_q.end(), {1, 2, 3, 4, 5});
+      restart(restore + restore / 2);
+      const auto writes = requests > 2 ? s.ask(w, 1500) : nullptr;
+      if (writes) s.run([&] { return writes->out.size() > 2; });
+      poll(UINT32_MAX);
+      const auto one = s.ask(turn, 5), two = s.ask(turn_q, 5);
+      s.run([&] { return drive->asked > 6; });
+      CHECK(one->out.empty() && two->out.empty());
+      drive->copied = 0, drive->copies = writes ? 200 : 0;
+      poll(0);
+      s.run([&] { return one->done != 0 && two->done != 0; });
+      s.right(*one, turn, 5);
+      s.right(*two, turn_q, 5);
+      CHECK(one->fin.cached_tokens > p.size() && two->fin.cached_tokens > q.size());
+      drive->copies = 0;
+      s.run();
+      if (writes) s.right(*writes, w, 1500);
+    }
+
+    // every snapshot behind the first page is damaged: the turn starts at that page's end
+    restart();
+    uint32_t damaged = 0;
+    for (const auto& f : std::filesystem::recursive_directory_iterator(dir)) {
+      const std::string name = f.path().filename().string();
+      if (!name.starts_with("s-") || std::stoul(name.substr(2, 8), nullptr, 16) <= mqb::mnemosyne::kKvPage) continue;
+      std::fstream at(f.path(), std::ios::in | std::ios::out | std::ios::binary);
+      at.seekg(-1, std::ios::end);
+      const char last = char(at.get());
+      at.seekp(-1, std::ios::end);
+      at.put(char(last ^ 0x40));
+      ++damaged;
+    }
+    CHECK(damaged > 1);
+    const auto fell = s.ask(turn, 5);
+    s.run();
+    s.right(*fell, turn, 5);
+    CHECK_EQ(fell->fin.cached_tokens, mqb::mnemosyne::kKvPage);
+    s.sched.reset(), s.store.reset();   // its threads end before the directory goes
+  }
+  std::filesystem::remove_all(dir);
+}
+
+// The newest request leaves a full pool while its files are read, for the page an answer needs. It comes back behind
+// that answer as a new request does: its start is from the store, and its usage says so.
+void paused_from_disk(std::span<l0::Context* const> all, uint32_t cards) {
+  const char* const tmp = std::getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/small_family_served_disk.XXXXXX";
+  CHECK(::mkdtemp(dir.data()) != nullptr);
+  mqb::mnemosyne::DiskConfig disk;
+  disk.dir = dir, disk.cap_bytes = size_t(1) << 30, disk.model = "small";
+  small::lends_pages(false);
+  {
+    Server s(all, cards, 2, {.drafts = false, .copies = false, .cache = false, .pages = 5});
+    SlowDrive* drive = nullptr;
+    const auto restart = [&] {   // nothing of any chat is on the cards or in host memory
+      s.sched.reset(), s.store.reset();
+      s.served[0]->reset_to_load();
+      auto store = std::make_unique<SlowDrive>(*s.places, size_t(64) << 20, s.heap, &disk);
+      drive = store.get();
+      s.store = std::move(store);
+      s.sched = std::make_unique<mqb::scheduler::MQBScheduler>(*s.places, mqb::scheduler::SchedulerOptions{},
+                                                               s.store.get());
+    };
+    restart();
+    const uint32_t n = mqb::mnemosyne::kKvPage + 80;   // an answer that reaches into its third page
+    const std::vector<uint32_t> p = prompt_of(mqb::mnemosyne::kKvPage + 90, 79),
+                                w = prompt_of(mqb::mnemosyne::kKvPage - 40, 80);
+    const auto first = s.ask(p, 20);
+    s.run();
+    std::vector<uint32_t> turn = p;
+    turn.insert(turn.end(), first->out.begin(), first->out.end());
+    turn.insert(turn.end(), {1, 2, 3, 4, 5});
+    restart();
+    const auto writes = s.ask(w, n);
+    s.run([&] { return writes->out.size() > 2; });
+    drive->polls = UINT32_MAX;
+    const auto back = s.ask(turn, 5);   // the pool's last three pages
+    s.run([&] { return drive->asked > 3 && s.sched->waiting() != 0; });
+    CHECK(writes->done == 0 && back->done == 0 && back->out.empty());
+    drive->polls = 0;
+    s.run();
+    s.right(*writes, w, n);
+    s.right(*back, turn, 5);
+    CHECK(back->fin.cached_tokens > p.size());
+    s.sched.reset(), s.store.reset();   // its threads end before the directory goes
+  }
+  small::lends_pages(true);
+  std::filesystem::remove_all(dir);
+}
+
 // --deterministic: the next turn finds the prompt's end, never the rows its answer's steps wrote.
 void recomputed(std::span<l0::Context* const> all) {
   Server s(all, 1, 2, {.recompute = true});
@@ -857,6 +1087,8 @@ int main() {
       CHECK(trees > 0);
     }
     for (const uint32_t requests : {2u, 16u}) restored_beside(all, cards, requests);
+    for (const uint32_t requests : {1u, 2u, 16u}) from_disk(all, cards, requests);
+    paused_from_disk(all, cards);
     Server plain(all, cards, 2, {.drafts = false, .copies = false, .cache = false});
     together(plain, 2);
     ends(plain);

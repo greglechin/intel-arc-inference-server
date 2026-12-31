@@ -15,9 +15,11 @@
 // A writer thread takes the entries to write from a bounded queue and writes each to a temporary name, syncs it and
 // renames it into place, so a crash leaves a whole file or none. A second thread keeps the whole DIR (every
 // namespace: the files of older models age out too) under the cap by deleting the oldest files first, down to 90 % of
-// it; a file's modification time is the last use of its entry (touch()).
+// it; a file's modification time is the last use of its entry (touch()). A third thread reads the files a restore needs
+// (read_beside), one after the other, beside whatever the caller does meanwhile.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -132,6 +134,18 @@ class PrefixDisk {
   // Reads `name` into `state` and `kv` (sized by `want`) after checking that the file is what `want` describes - the
   // header, the exact ids, the size and the payload's checksum. Bad: the file is deleted.
   Read read(const std::string& name, const DiskMeta& want, void* state, void* head, void* kv);
+  // The same on the reader's thread, behind the reads queued before it: the memory is the reader's until ended_reads()
+  // gives `token` back. The destructor drops the reads that have not begun.
+  void read_beside(const std::string& name, const DiskMeta& want, void* state, void* head, void* kv, void* token);
+  struct ReadDone {
+    void* token;
+    Read read;
+    double ms;                   // the read itself, without its wait for others
+  };
+  // The reads that have ended since the last call.
+  std::vector<ReadDone> ended_reads();
+  // Waits until ended_reads() has one to give, `most` at the longest.
+  void await_read(std::chrono::milliseconds most);
 
   struct Done {
     void* token;
@@ -162,10 +176,19 @@ class PrefixDisk {
   };
   // The bytes of meta.state_bytes that are the head image (0 without one).
   size_t head_part(const DiskMeta& m) const { return m.head ? std::min<size_t>(id_.head_bytes, m.state_bytes) : 0; }
+  struct ReadTask {
+    std::string name;
+    DiskMeta want;
+    void* state;
+    void* head;
+    void* kv;
+    void* token;
+  };
   bool read_header(int fd, uint64_t file_bytes, DiskMeta& meta, uint64_t& payload_sum, uint64_t& payload_at) const;
   bool write_file(const Task& t);
   void run_writer();
   void run_pruner();
+  void run_reader();
   void prune();
   void note_once(std::atomic<bool>& said, const std::string& what);
   std::string path(const std::string& name) const { return ns_dir_ + "/" + name; }
@@ -177,7 +200,7 @@ class PrefixDisk {
   size_t cap_ = 0;
 
   std::mutex mu_;
-  std::condition_variable writer_cv_, pruner_cv_, idle_cv_;
+  std::condition_variable writer_cv_, pruner_cv_, idle_cv_, reader_cv_, read_cv_;
   std::deque<Task> tasks_;
   size_t queued_bytes_ = 0, queued_writes_ = 0;   // the writes queued or in the writer
   bool busy_ = false;            // the writer holds a task
@@ -186,9 +209,11 @@ class PrefixDisk {
   std::unordered_set<std::string> touching_;
   std::vector<Done> done_;
   std::vector<std::string> pruned_;
+  std::deque<ReadTask> to_read_;
+  std::vector<ReadDone> read_;
   std::atomic<uint64_t> held_{0};   // what the directory held at the pruner's last look, plus what was written since
   std::atomic<bool> said_queue_{false}, said_big_{false}, said_write_{false};
-  std::thread writer_, pruner_;
+  std::thread writer_, pruner_, reader_;
 };
 
 }  // namespace mqb::mnemosyne

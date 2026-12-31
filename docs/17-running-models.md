@@ -621,8 +621,11 @@ A request that read entries from disk logs `prefix: read N entries (X MB) back f
   entries in another subdirectory of `DIR`, so neither an upgrade nor a settings change needs a cleanup: files no server
   reads any more age out under the cap. A damaged or incomplete file is deleted. Stop the server with `SIGTERM` to let it
   finish the writes it has queued.
-- **Several requests.** A restore from disk is read as the request is admitted, and the running requests pause for it: a
-  70,000-token session reads 1.5 GB, about 0.6 s from an NVMe drive. A restore from RAM pauses nothing.
+- **Several requests.** A restore pauses nothing, from RAM or from disk. The request takes its place, its files are read
+  in the background (a 70,000-token session reads 1.5 GB, about 0.6 s from an NVMe drive) while the running requests
+  write on and new ones start, and it goes on once they are in RAM. Sessions that come back together are read one after
+  the other, each once the one before it is on the cards: the RAM tier holds what one of them reads at a time, and the
+  running requests have that much less of it for their own entries meanwhile.
 - **A slow or full disk.** A store never waits for the disk: the entry stays in RAM only and the log says so once. The
   tier keeps 64 MB of the filesystem free.
 - **Reset.** `POST /v1/control/reset` deletes this model's files too.
