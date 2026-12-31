@@ -4602,6 +4602,16 @@ target_include_directories(mistral5_vision_plan_test PRIVATE ${CMAKE_SOURCE_DIR}
 target_link_libraries(mistral5_vision_plan_test PRIVATE ze_null b70_mistral5_media b70_mistral5_tensors b70_mqb_media_image)
 add_test(NAME mistral5_vision_plan_test COMMAND mistral5_vision_plan_test ${CMAKE_SOURCE_DIR}/tests/model/mistral5/params.json)
 set_tests_properties(mistral5_vision_plan_test PROPERTIES LABELS vision)
+# the norm, the rotation and the gate against the encoder's math on the host. No checkpoint: it needs a card (SKIP 77
+# without).
+add_executable(mistral5_vis_exact_test kernels/mistral5_vis_exact_test.cc)
+target_include_directories(mistral5_vis_exact_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests)
+target_link_libraries(mistral5_vis_exact_test PRIVATE b70_mqb_media_image_tower b70_l0)
+b70_target_kernel_dir(mistral5_vis_exact_test)
+add_dependencies(mistral5_vis_exact_test kernel_media_rms_norm_2048 kernel_media_qkv_rows_first
+  kernel_media_epilogue_gated_silu)
+add_test(NAME mistral5_vis_exact_test COMMAND mistral5_vis_exact_test)
+set_tests_properties(mistral5_vis_exact_test PROPERTIES LABELS vision SKIP_RETURN_CODE 77 TIMEOUT 600)
 # ==== Mistral 5's vision tower ==== (end) ====
 
 # The towers in a process of their own (docs/20-vision-sidecar.md): the framing on a socketpair, the daemon's round trips and
