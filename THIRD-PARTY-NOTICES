@@ -69,6 +69,13 @@ the packages in the image are those their own copyright files state. It is not l
      Not in third_party/: the function exp_torch, in the programs and the device kernels, follows SLEEF's single
      precision exp (xexpf). The license text is LICENSES/BSL-1.0.txt in the repository.
 
+   OpenCV        Apache-2.0   https://github.com/opencv/opencv
+     Copyright (C) 2000-2008, 2017, Intel Corporation. Copyright (C) 2009, Willow Garage Inc.
+     Copyright (C) 2014-2015, Itseez Inc.
+     Not in third_party/: the functions covered and blended, in the programs, follow the area resize of OpenCV's
+     modules/imgproc/src/resize.cpp (computeResizeAreaTab and the area mode of resize). The license text is
+     LICENSES/Apache-2.0.txt in the repository.
+
 5. The project's own code
 
    The programs and the compiled files built from this project's public sources carry the project's license, not a
