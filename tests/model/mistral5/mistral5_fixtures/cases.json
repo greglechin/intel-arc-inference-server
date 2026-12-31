@@ -1,5 +1,6 @@
 {
  "mistral_common": "2.0.0rc1",
+ "mistral_common_commit": "d4343493d620df7d4e873652bc089232b44e2bee",
  "opencv": "5.1.0",
  "numpy": "2.6.0",
  "pillow": "13.0.0",
@@ -12,6 +13,7 @@
    "height": 60,
    "rgb_sha256": "979cf8e2a06bbed99fb99796490a034b69c8c8dd0c8ae6e4443dbe11c7afb2f9",
    "file": "rgb_up_default_limits.png",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -27,6 +29,7 @@
    "height": 30,
    "rgb_sha256": "290b87e785056d42882303a3e8b735ce7441114fa5ea9ddd613e7749a64c1e65",
    "file": "rgb_up_to_min.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     1
@@ -42,6 +45,7 @@
    "height": 120,
    "rgb_sha256": "15f9b90c9ef2cfc07bf788e2d016ae54cc861f56cc8bb05a998b18cf3572384c",
    "file": "rgb_down_past_max.png",
+   "held_from": "bytes",
    "tokens": [
     5,
     8
@@ -57,6 +61,7 @@
    "height": 45,
    "rgb_sha256": "18d1ee03d5ec0305889083bca7bae955289cc2b5900f4fd45ef882914b96fb05",
    "file": "rgb_77x45.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -72,6 +77,7 @@
    "height": 64,
    "rgb_sha256": "1063d2e1d8822ccd26c76ff20d7266167d128c001128d78de089416801c31013",
    "file": "rgb_64x64_no_resize.png",
+   "held_from": "bytes",
    "tokens": [
     3,
     3
@@ -87,6 +93,7 @@
    "height": 100,
    "rgb_sha256": "5f4691a03260531629559399cd828a157df853ba29f5c08d8bb41b04bfce8620",
    "file": "rgb_64x100_height_only.png",
+   "held_from": "bytes",
    "tokens": [
     4,
     3
@@ -102,6 +109,7 @@
    "height": 208,
    "rgb_sha256": "0199ca9e8d003f040d99ac52a6f14c530201ea99d81daa375bf382baad2544a8",
    "file": "rgb_512x208_min_524288.png",
+   "held_from": "bytes",
    "tokens": [
     8,
     19
@@ -117,6 +125,7 @@
    "height": 64,
    "rgb_sha256": "0acfe23f8cbd233d27e43ca0471d821565c9604519f7074da3416c6dfe33a05e",
    "file": "rgb_100x64_width_only.png",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -132,6 +141,7 @@
    "height": 3,
    "rgb_sha256": "3918b112fdc30b99ea44e4c1d39df50e14cdca121e89efd52d3180b127546444",
    "file": "rgb_400x3_extreme_aspect.png",
+   "held_from": "bytes",
    "tokens": [
     1,
     15
@@ -147,6 +157,7 @@
    "height": 600,
    "rgb_sha256": "cc627e46b42a89a6ffa6c66a3fffa169a16ca87b3ee6d88822eec85f0b4fb850",
    "file": "rgb_3x600_extreme_aspect.png",
+   "held_from": "bytes",
    "tokens": [
     22,
     1
@@ -162,6 +173,7 @@
    "height": 601,
    "rgb_sha256": "21ae5bf46ff22eb2b83f481c52565e2e3847afc5f68a6bc85e823b1e07949143",
    "file": "rgb_3x601_over_200.png",
+   "held_from": "bytes",
    "tokens": [
     22,
     1
@@ -177,6 +189,7 @@
    "height": 50,
    "rgb_sha256": "bd9fa24614cf3631e32aa0ff2a1bfc568e0c0f313ce496c0e0ca163231ff43e3",
    "file": "rgb_noise.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -192,6 +205,7 @@
    "height": 48,
    "rgb_sha256": "6e43e29b3e308db89f67937229fcef4084e49661286d01ffb01ca51193470769",
    "file": "rgba_alpha_ramp.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -207,6 +221,7 @@
    "height": 48,
    "rgb_sha256": "c3050f7f0b2f53ca6f424282d10fa352652fde14078cbb5ef5ee8c55e9e7b3c7",
    "file": "rgba_transparent_band.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -222,6 +237,7 @@
    "height": 50,
    "rgb_sha256": "c1c8f9956cb3e79b6a806b80c27ae3f5aab6295c25a12533ae13a584aff37d08",
    "file": "gray8.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -237,6 +253,7 @@
    "height": 50,
    "rgb_sha256": "7ec176cbc406f16edf1668f56153f9c237282f7afaf8d31775205b00f94daef7",
    "file": "gray_alpha8.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -252,6 +269,7 @@
    "height": 50,
    "rgb_sha256": "cfcfc8392df60616c8088f630fff4c7e8bf37e2b19f7f21c0b0e20eed2b71a98",
    "file": "palette8.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -267,6 +285,7 @@
    "height": 50,
    "rgb_sha256": "1551aa2ef312cfc464970d3d772663f000fe09c1c72ede073eed8b5df1d59b0e",
    "file": "palette8_trns.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -282,6 +301,7 @@
    "height": 50,
    "rgb_sha256": "e429f7df25da10bd0b1d81d9ac8cfe2dd5b8e32a5d97e75eb5bed4c71c596f5d",
    "file": "gray_trns.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -297,6 +317,7 @@
    "height": 50,
    "rgb_sha256": "12caea6c1be42a5685ab5793985e3c0e7b216507ae159e7e6dfb441a6c0d778f",
    "file": "rgb_trns.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -312,6 +333,7 @@
    "height": 50,
    "rgb_sha256": "a66fcd1fbbc8f4dd6802f465a9bcb923f74e3bf9bd6f20e3b394ee6a6a01e909",
    "file": "rgb16_trns_low_byte_key.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -327,6 +349,7 @@
    "height": 50,
    "rgb_sha256": "d11fd9b2393e35f8518cad461c8ce631529d0f3c9fd742f18effa2061992b168",
    "file": "rgb16_trns_no_match.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -342,6 +365,7 @@
    "height": 50,
    "rgb_sha256": "aec0f567e6e208e5700182ea3ea5931ed2499a25cfc40a654aadd28fe5027d3f",
    "file": "gray16_trns.png",
+   "held_from": "high_bytes",
    "tokens": [
     2,
     3
@@ -357,6 +381,7 @@
    "height": 50,
    "rgb_sha256": "85fe021fefc75f6646498eddd5994451b09db15ec7ad0d94cdcabb4be17bc8a0",
    "file": "gray2_trns_zero.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -372,6 +397,7 @@
    "height": 50,
    "rgb_sha256": "d863a06ef798787583a1b8f8b7899a504ee5092b754f47d9421e710903f21881",
    "file": "gray4_trns_zero.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -387,6 +413,7 @@
    "height": 50,
    "rgb_sha256": "1be734aea039631da132065817a67f305a2a5035ef3fd47ff8357cbcddd33765",
    "file": "palette_one_transparent_index.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -402,6 +429,7 @@
    "height": 50,
    "rgb_sha256": "854a80cf9e482f83bfa8f00907e5f200d851cf757c3dcde005a5038f2c491816",
    "file": "palette_one_transparent_index_twin_colour.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -417,6 +445,7 @@
    "height": 50,
    "rgb_sha256": "3fa8e6b148e92a8a48fd9f76ebb2a74a7e32fa776e86d0b2c23546fa8ed3cf4e",
    "file": "gray16.png",
+   "held_from": "high_bytes",
    "tokens": [
     2,
     3
@@ -432,6 +461,7 @@
    "height": 50,
    "rgb_sha256": "120774b7a9824087a749b589728f3491eea22818906d1a8d69e5100d3e9339f2",
    "file": "gray16_small_values.png",
+   "held_from": "high_bytes",
    "tokens": [
     2,
     3
@@ -447,6 +477,7 @@
    "height": 50,
    "rgb_sha256": "fb55cab1a18b828664eaaca90e02925c5cd2e684738eb7d79964fcb104a418ae",
    "file": "gray_alpha16.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -462,6 +493,7 @@
    "height": 50,
    "rgb_sha256": "10887d3045eb8e72e813e89e86e724403847cbcc1ca12d27f08e360d9a4edf21",
    "file": "rgb16.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -477,6 +509,7 @@
    "height": 50,
    "rgb_sha256": "ea0337fdf7f384390d8324c594fdae81fe3fe4381d2d90b2530a90d9004060bb",
    "file": "rgba16.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -492,6 +525,7 @@
    "height": 50,
    "rgb_sha256": "7e5eb4daa440368f5a1a39bac903a872d4b8a04027bdde9eba3e12923d894e35",
    "file": "gray1.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -507,6 +541,7 @@
    "height": 50,
    "rgb_sha256": "f27a3bb3a15e9dd0905b084b7a8db868f63ea227c02eafb602d171ea52962c64",
    "file": "gray2.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -522,6 +557,7 @@
    "height": 50,
    "rgb_sha256": "9da1c1e484287c081d28c40723e3b16b410b974e60b0607f2b38f9fa3a5edfa4",
    "file": "gray4.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -537,6 +573,7 @@
    "height": 50,
    "rgb_sha256": "28ca8cee6f1a19e0d6751dd60590084ece6433fd2a53b89a1cc0495927e1a999",
    "file": "palette1.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -552,6 +589,7 @@
    "height": 50,
    "rgb_sha256": "cfcfc8392df60616c8088f630fff4c7e8bf37e2b19f7f21c0b0e20eed2b71a98",
    "file": "palette4.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -567,6 +605,7 @@
    "height": 50,
    "rgb_sha256": "b84baeca14c606ddaecb3cc258bb944d1dafcf064c6cb73d51a975f8af4b2f47",
    "file": "rgb_interlaced.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -582,6 +621,7 @@
    "height": 21,
    "rgb_sha256": "2eb158eac677972bf4f93f8d03e14160f7f17d746ecd982d908a0d06292abde9",
    "file": "rgb16_interlaced.png",
+   "held_from": "bytes",
    "tokens": [
     1,
     2
@@ -597,6 +637,7 @@
    "height": 29,
    "rgb_sha256": "145dcd641a3973a8cc82e7908c508e1059944bde83622a920d11374f6c27a908",
    "file": "rgba_interlaced.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     2
@@ -612,6 +653,7 @@
    "height": 32,
    "rgb_sha256": "2bc5ed51829a6a05e5350f473a88f94dd5e947476299c54dbe12e2ce42a495e7",
    "file": "png_exif_orientation_3.png",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -627,6 +669,7 @@
    "height": 64,
    "rgb_sha256": "da99efc63bd1c547a5cf98d71809a02eff1a9cee8a39f030310629e91919d4b3",
    "file": "png_exif_orientation_6.png",
+   "held_from": "bytes",
    "tokens": [
     3,
     2
@@ -642,6 +685,7 @@
    "height": 64,
    "rgb_sha256": "cd04846e3a982510c414697df4b254cf2f31849d5c66671e6d850dc23e33e968",
    "file": "png_exif_orientation_8.png",
+   "held_from": "bytes",
    "tokens": [
     3,
     2
@@ -658,6 +702,7 @@
    "rgb_sha256": "566bb940bbded49661ce45a16e73a9dd4266d8ed6d18aa8d7e17246513c41097",
    "file": "jpeg_420.jpg",
    "rgb_file": "jpeg_420.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     4
@@ -674,6 +719,7 @@
    "rgb_sha256": "ee41f294bedaacb316a4bfea92c379be05491d65f01e299d11011416806f0488",
    "file": "jpeg_444.jpg",
    "rgb_file": "jpeg_444.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     4
@@ -690,6 +736,7 @@
    "rgb_sha256": "1f76c32d6be2a522eca992f37851468e1571997cebd94098bdc3d0b6a47fc6d7",
    "file": "jpeg_422.jpg",
    "rgb_file": "jpeg_422.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     4
@@ -706,6 +753,7 @@
    "rgb_sha256": "09ca00c76d0ba975d4e81ad9ef5448d05d8760a3a599ed0ee05067590c1146c5",
    "file": "jpeg_progressive_420.jpg",
    "rgb_file": "jpeg_progressive_420.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     4
@@ -722,6 +770,7 @@
    "rgb_sha256": "32fbf8a7fc57337f59e55585523f9ed505a29a6b853fff68cb58d861438ebe40",
    "file": "jpeg_gray.jpg",
    "rgb_file": "jpeg_gray.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     4
@@ -738,6 +787,7 @@
    "rgb_sha256": "1f55684c7e732296c79f81c900e2914dd7ec4ba3adc685ac0778b60fffe2c3c3",
    "file": "jpeg_cmyk.jpg",
    "rgb_file": "jpeg_cmyk.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     4
@@ -754,6 +804,7 @@
    "rgb_sha256": "b7db98339a1d305dabf3b2f43e577b3dc48d695eb77dd5e44f6f3605a44fb84a",
    "file": "jpeg_optimized_q30.jpg",
    "rgb_file": "jpeg_optimized_q30.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     4
@@ -770,6 +821,7 @@
    "rgb_sha256": "6be4e897865eb79e576594eb03929b9d7b6bcf7e52463a1e071e67b4c0f0c3ac",
    "file": "jpeg_exif_orientation_1.jpg",
    "rgb_file": "jpeg_exif_orientation_1.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     2,
     3
@@ -786,6 +838,7 @@
    "rgb_sha256": "995a102e3f808c45af284acae9754a3a48a3e8da69b353906dbb21a1c0f1200b",
    "file": "jpeg_exif_orientation_2.jpg",
    "rgb_file": "jpeg_exif_orientation_2.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     2,
     3
@@ -802,6 +855,7 @@
    "rgb_sha256": "7526faa17cccd516b8cb5dcd94704fe335ffc493e47785988a5bef05fb8c91ad",
    "file": "jpeg_exif_orientation_3.jpg",
    "rgb_file": "jpeg_exif_orientation_3.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     2,
     3
@@ -818,6 +872,7 @@
    "rgb_sha256": "f7fc1ecc7e32ac9fbafbadc4c26a5e0fe656f74ededd18a1ff1f1cabf8095042",
    "file": "jpeg_exif_orientation_4.jpg",
    "rgb_file": "jpeg_exif_orientation_4.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     2,
     3
@@ -834,6 +889,7 @@
    "rgb_sha256": "8d7759e2777b8fba598c96848709cdbbcf76f329c7b282567944bc9ee0e23306",
    "file": "jpeg_exif_orientation_5.jpg",
    "rgb_file": "jpeg_exif_orientation_5.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     2
@@ -850,6 +906,7 @@
    "rgb_sha256": "afa711d0c57eca731ed367f0dabcfd6f410b0fe260926c4b5270ff418be993fc",
    "file": "jpeg_exif_orientation_6.jpg",
    "rgb_file": "jpeg_exif_orientation_6.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     2
@@ -866,6 +923,7 @@
    "rgb_sha256": "c705d0ec7ffa3e17180846292e03e9e34f9a0c2a297016084669c0f8297c53c2",
    "file": "jpeg_exif_orientation_7.jpg",
    "rgb_file": "jpeg_exif_orientation_7.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     2
@@ -882,6 +940,7 @@
    "rgb_sha256": "cb348a61f4dab7fa544bfabc73ec848e426fdffdf4d2191afc21afb7e99531a0",
    "file": "jpeg_exif_orientation_8.jpg",
    "rgb_file": "jpeg_exif_orientation_8.rgb",
+   "held_from": "pil_pixels",
    "tokens": [
     3,
     2
@@ -897,6 +956,7 @@
    "height": 64,
    "rgb_sha256": "df6fefbb9bdd9bf5422993ae87ca3f6c57b9edb288980061ca32fbec104c783d",
    "file": "webp_lossy.webp",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -912,6 +972,7 @@
    "height": 45,
    "rgb_sha256": "35deec938ca3cfcac52423edac23ac0cc79f0539a7728d3f005ebfe4363a90e8",
    "file": "webp_lossy_77x45.webp",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -927,6 +988,7 @@
    "height": 48,
    "rgb_sha256": "6dcd523485cdb2a2fcdb43485900f4b83ddc4f1ab6cda6ecdd16b4044efe7191",
    "file": "webp_lossy_alpha.webp",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -942,6 +1004,7 @@
    "height": 64,
    "rgb_sha256": "d68b15f8b7ea093c334f6ed6fad541221bcaafe5d8814af48b55482115cbd45f",
    "file": "webp_lossless.webp",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -957,6 +1020,7 @@
    "height": 48,
    "rgb_sha256": "c3050f7f0b2f53ca6f424282d10fa352652fde14078cbb5ef5ee8c55e9e7b3c7",
    "file": "webp_lossless_alpha.webp",
+   "held_from": "bytes",
    "tokens": [
     2,
     3
@@ -972,6 +1036,7 @@
    "height": 64,
    "rgb_sha256": "6f617bc21bc1f37284444e3a065aabfffe62dc48e90ab3c83dd0b92a64ecb7be",
    "file": "webp_exif_orientation_6.webp",
+   "held_from": "bytes",
    "tokens": [
     3,
     2
@@ -987,6 +1052,7 @@
    "height": 64,
    "rgb_sha256": "e1b00c231c5b7b84b55afe7e4c350e58fd4d2949c5069241d941db5689a1a1ab",
    "file": "webp_exif_prefixed_orientation_8.webp",
+   "held_from": "bytes",
    "tokens": [
     3,
     2
@@ -1002,6 +1068,7 @@
    "height": 64,
    "rgb_sha256": "6d17df862773b1d9212906694cd4c33a073ba2ee961c0214e031f9e4417ad097",
    "file": "gif.gif",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -1017,6 +1084,7 @@
    "height": 64,
    "rgb_sha256": "30c956f061dd74f5d79b249213d0345e55917898e12fbb7e3426022367abad26",
    "file": "gif_transparent_index.gif",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -1032,6 +1100,7 @@
    "height": 64,
    "rgb_sha256": "4555bd7a42d812b3c3b83ca513b728b222fe02f7e72cc147ee54a12116763e4b",
    "file": "gif_transparent_index_twin_colour.gif",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -1047,6 +1116,7 @@
    "height": 64,
    "rgb_sha256": "d68b15f8b7ea093c334f6ed6fad541221bcaafe5d8814af48b55482115cbd45f",
    "file": "bmp24.bmp",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -1062,6 +1132,7 @@
    "height": 64,
    "rgb_sha256": "d68b15f8b7ea093c334f6ed6fad541221bcaafe5d8814af48b55482115cbd45f",
    "file": "bmp32.bmp",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -1077,6 +1148,7 @@
    "height": 64,
    "rgb_sha256": "c041f37d5a5f0ddda8ee482b999eda2be040f6caab2c8253f459eeb97bb84d26",
    "file": "bmp_palette8.bmp",
+   "held_from": "bytes",
    "tokens": [
     3,
     4
@@ -1091,6 +1163,7 @@
    "width": 1,
    "height": 1,
    "rgb_sha256": "3b2125cc14ebed262533a307512a75f3dd9fff48389ed9a513966e2341fe3620",
+   "held_from": "formula",
    "tokens": [
     1,
     1
@@ -1105,6 +1178,7 @@
    "width": 10,
    "height": 10,
    "rgb_sha256": "5445b188eb36a75130f4c4fd326b4c8e01799acd9d40096a4e47380f4357825f",
+   "held_from": "formula",
    "tokens": [
     1,
     1
@@ -1119,6 +1193,7 @@
    "width": 27,
    "height": 29,
    "rgb_sha256": "e1125ba23af8895845a9161eef103b225fd099a9946d2b44f73638b1dc7b77e5",
+   "held_from": "formula",
    "tokens": [
     2,
     1
@@ -1133,6 +1208,7 @@
    "width": 28,
    "height": 28,
    "rgb_sha256": "1c1d4435718669e5d8d8d42769696b058d720923291ad6817b4634d8d76c49f8",
+   "held_from": "formula",
    "tokens": [
     1,
     1
@@ -1147,6 +1223,7 @@
    "width": 56,
    "height": 28,
    "rgb_sha256": "02bb521f091ae8edd0fafd99b899cc54816587f353871f613649c71de9d77143",
+   "held_from": "formula",
    "tokens": [
     1,
     2
@@ -1161,6 +1238,7 @@
    "width": 130,
    "height": 70,
    "rgb_sha256": "fdab89cb438c9470f9e5d9261068e3bcda1b341739fd1ab03f7a7d6f7cd91290",
+   "held_from": "formula",
    "tokens": [
     3,
     5
@@ -1175,6 +1253,7 @@
    "width": 500,
    "height": 500,
    "rgb_sha256": "143751658cd4b0bed9af27065e1b4815997ade365b2bc4595e3cef5fb2726a4a",
+   "held_from": "formula",
    "tokens": [
     18,
     18
@@ -1189,6 +1268,7 @@
    "width": 2000,
    "height": 20,
    "rgb_sha256": "7e830347a2f994fdb811641703601d2fd526cf84505b8e19894af4b7989e534e",
+   "held_from": "formula",
    "tokens": [
     1,
     55
@@ -1203,6 +1283,7 @@
    "width": 20,
    "height": 2000,
    "rgb_sha256": "491e68035f7bd26ed9e3aab252e619ce6f0890a0b74ede75e43df76f8f97a823",
+   "held_from": "formula",
    "tokens": [
     55,
     1
@@ -1217,6 +1298,7 @@
    "width": 600,
    "height": 3,
    "rgb_sha256": "c88f35126cd222e01f4998c77771140fb5b78bc4a906b8c24eaeb04a68a91e34",
+   "held_from": "formula",
    "tokens": [
     1,
     22
@@ -1231,6 +1313,7 @@
    "width": 1920,
    "height": 1080,
    "rgb_sha256": "9e9d58994306150742b08b7e47bd87ddaf98882b445003fddebe61c7cedf07ee",
+   "held_from": "formula",
    "tokens": [
     31,
     55
@@ -1245,6 +1328,7 @@
    "width": 1540,
    "height": 1540,
    "rgb_sha256": "dacbe9b484f1dd84cca76f006ea35f1a4e371b8c012651fecd92a44507f91d63",
+   "held_from": "formula",
    "tokens": [
     55,
     55
@@ -1259,6 +1343,7 @@
    "width": 1541,
    "height": 1540,
    "rgb_sha256": "1ecddbe1f98c9cf8111d72926c3da97572c25988bdbf7f3576b0e22b228850d0",
+   "held_from": "formula",
    "tokens": [
     55,
     55
@@ -1273,6 +1358,7 @@
    "width": 3080,
    "height": 1568,
    "rgb_sha256": "8676c3fddbb46df953b8e62151fab56c51fa807f3c7e308c1b1ebd2496142c8e",
+   "held_from": "formula",
    "tokens": [
     28,
     55
@@ -1287,6 +1373,7 @@
    "width": 4620,
    "height": 4620,
    "rgb_sha256": "bacc2f05b6e214fb3a4cb29603102bb61f48256cce61c28dc52ee6639cbae825",
+   "held_from": "formula",
    "tokens": [
     55,
     55
@@ -1301,6 +1388,7 @@
    "width": 4000,
    "height": 3000,
    "rgb_sha256": "5e2a560411949e39b76ddf4811639acda303de97690a3814a8dc0feeb4d0927b",
+   "held_from": "formula",
    "tokens": [
     42,
     55
@@ -1315,6 +1403,7 @@
    "width": 640,
    "height": 480,
    "rgb_sha256": "66a1bf3c909da2d1321f51bee10d4e8363ea227587ef12c147f70c05913482fd",
+   "held_from": "formula",
    "tokens": [
     8,
     10
@@ -1329,6 +1418,7 @@
    "width": 560,
    "height": 560,
    "rgb_sha256": "35f6d8c5d030a0b3daa20461e25783cbf0b011d07555e84b0e19779dcf25fe1b",
+   "held_from": "formula",
    "tokens": [
     10,
     10
@@ -1343,12 +1433,133 @@
    "width": 1000,
    "height": 90,
    "rgb_sha256": "fe302ac2cbb09ee0c5e945f857b03e48d67223c51caf2edda0b6008e45107f38",
+   "held_from": "formula",
    "tokens": [
     1,
     10
    ],
    "bf16_sha256": "dac48a407befa7075be659667c02286f8a7a7702c3bba3e1d1958deab3a83fe6",
    "digest": "81d78aac07aeea58a3fa4d3592cff1cc4414538f5a668329d4ce2c2853ebf336"
+  },
+  {
+   "name": "noise_840x840_side280",
+   "format": "noise",
+   "side": 280,
+   "width": 840,
+   "height": 840,
+   "rgb_sha256": "a14ecf5f8693ee8483ec14030863eca377acf4b89b679d8a863b15711552826c",
+   "held_from": "formula",
+   "tokens": [
+    10,
+    10
+   ],
+   "bf16_sha256": "75de2813114e3104ce782d99b627d8462a70d91ca25ef9042d28a49710bf15f4",
+   "digest": "72bf676dae278f5658d35e534e94bfb21d9fac083e0407520782ce87067d58e4"
+  },
+  {
+   "name": "noise_1400x140_side280",
+   "format": "noise",
+   "side": 280,
+   "width": 1400,
+   "height": 140,
+   "rgb_sha256": "b7c214ce50aacc5e6ee86d9ed9cfe78ebeacdf3345b6ea5348780cefd147518d",
+   "held_from": "formula",
+   "tokens": [
+    1,
+    10
+   ],
+   "bf16_sha256": "7a1b09442db7d8e27dd8f167393c6337706da8e78733c353a7aca496c179e75d",
+   "digest": "4a7667c80d764c313e595e5f649fd31badb71a84132232249710cfea830cb894"
+  },
+  {
+   "name": "noise_28x3080_side280",
+   "format": "noise",
+   "side": 280,
+   "width": 28,
+   "height": 3080,
+   "rgb_sha256": "47346fbbef82f6e2f48b32e7777e786b5985aa2438c8994e58752f9d868591a7",
+   "held_from": "formula",
+   "tokens": [
+    10,
+    1
+   ],
+   "bf16_sha256": "8397a6cba50ec240e198bb31025992e203e468b8c3aa18d786958d9c89baa6c1",
+   "digest": "2d085b05cba7d91e89ddbc5d19357e0e1dfb577753b4145a85fa253382d9f664"
+  },
+  {
+   "name": "noise_130x1400_side280",
+   "format": "noise",
+   "side": 280,
+   "width": 130,
+   "height": 1400,
+   "rgb_sha256": "577281c2c2b9fa1634050feef76c7414c2e4f7e59c275d06fd0353dbd9ee8e5a",
+   "held_from": "formula",
+   "tokens": [
+    10,
+    1
+   ],
+   "bf16_sha256": "f67ec7d9c3e278265b79e4d827bf83a666880fe8d8c397b15a74d09c7cae8c3c",
+   "digest": "518d3f03fff72cadcb2689908816e5b0004aba38c1badabbc2943ddeb79d0bb6"
+  },
+  {
+   "name": "noise_28x20",
+   "format": "noise",
+   "side": 1540,
+   "width": 28,
+   "height": 20,
+   "rgb_sha256": "4747a5da7a7b95056437b552e180a78e0921fc5dfb89028a08aed25810c3f937",
+   "held_from": "formula",
+   "tokens": [
+    1,
+    1
+   ],
+   "bf16_sha256": "bda4b6fbad56853adf10b2aeb809fa875d2dde1d11dbb8ae71f74e7ade3381a8",
+   "digest": "80922a003a3e61ea4b7732e2b584221630b42ddb95dc0d59c3550be52d314173"
+  },
+  {
+   "name": "noise_840x10_side280",
+   "format": "noise",
+   "side": 280,
+   "width": 840,
+   "height": 10,
+   "rgb_sha256": "42fc0c78ab96f7f6a672cf0a58151c3438de88fb65dad8a8f27322c72549c1e6",
+   "held_from": "formula",
+   "tokens": [
+    1,
+    10
+   ],
+   "bf16_sha256": "7f6343013e20074a0a263a99a8a532ee5fdb31f152c40dfd88506b5fd82e7b7e",
+   "digest": "8c4195b964ca634482ce08d4d5daf960eb7d407ed2247da8cc37835029b21905"
+  },
+  {
+   "name": "noise_2744x56_side56",
+   "format": "noise",
+   "side": 56,
+   "width": 2744,
+   "height": 56,
+   "rgb_sha256": "a3be0f0499ef0ca39ecbd985f3ddd94e8c528c164822e44fde91b04679a67c7c",
+   "held_from": "formula",
+   "tokens": [
+    1,
+    2
+   ],
+   "bf16_sha256": "51b7ac54f5f39b8432776c47656b7f189b3869b60585aebbce38365e93631956",
+   "digest": "564d363c9308714011dcc8022a3e53ed5d9b0a932039f9cce8e3e4d08da12463"
+  },
+  {
+   "name": "noise_56240x30_side56",
+   "format": "noise",
+   "side": 56,
+   "width": 56240,
+   "height": 30,
+   "rgb_sha256": "38998abe1dce3173e828c7a275b9ef2ee2482638313d5d9ecebf2fcf736f29f8",
+   "held_from": "formula",
+   "tokens": [
+    1,
+    2
+   ],
+   "bf16_sha256": "33ebaf0b23232bcf2450d4a73da82ac1ffd66b5c0dd541c247f595b78e2616e9",
+   "digest": "95dc911448b4788ec7ea1c52b18882e4b3b096dbdfdc0f952541dc33445034b1"
   },
   {
    "name": "gray1_trns",
@@ -1359,6 +1570,7 @@
    "rgb_sha256": "fdc338c26195c51f270774e1cb9fd31b082bd5485af126a16daf2bdab5e9d25f",
    "file": "gray1_trns.png",
    "own": true,
+   "held_from": "bytes",
    "tokens": [
     1,
     1
@@ -1375,6 +1587,7 @@
    "rgb_sha256": "80a76a18acf8cb64fec3a659ffc4bab4a87cd9a6fde4dab2161a8751d136c9d2",
    "file": "gray1_trns_black.png",
    "own": true,
+   "held_from": "bytes",
    "tokens": [
     1,
     1
@@ -1391,6 +1604,7 @@
    "rgb_sha256": "036e3db3683aa21fdc61de4c65bcd4cab1892931a31d6b399f234695775fca20",
    "file": "gray2_trns.png",
    "own": true,
+   "held_from": "bytes",
    "tokens": [
     1,
     1
@@ -1407,6 +1621,7 @@
    "rgb_sha256": "985b6b45a2676f8fdb8f459b5c9f7fbd4ea152f23e62e3a19a3120a4a2d28687",
    "file": "gray4_trns.png",
    "own": true,
+   "held_from": "bytes",
    "tokens": [
     1,
     1
@@ -1423,6 +1638,7 @@
    "rgb_sha256": "7e5950ac70bd2a05fde5dd7bfe1338cec3cd841ff65ac3c5bcd9b971b06cd5e9",
    "file": "rgb16_trns_byte.png",
    "own": true,
+   "held_from": "bytes",
    "tokens": [
     1,
     1
@@ -1439,6 +1655,7 @@
    "rgb_sha256": "a6b508cba767261494be72a5449c969ddbfc424740830f3215fa992c201acfb1",
    "file": "rgb16_trns_wide.png",
    "own": true,
+   "held_from": "bytes",
    "tokens": [
     1,
     1

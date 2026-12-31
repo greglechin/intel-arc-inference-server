@@ -1,7 +1,12 @@
-// Host-side image input for Mistral 5's vision tower (src/model/mistral5/picture.h) against mistral-common 2.0's ImageEncoder,
-// from the fixtures tools/oracle/nemochonk_image_fixtures.py wrote: the grid of every size of its sweep, every fixture
-// decoded and preprocessed bit-exact (JPEG pixels, which stb_image decodes within a few levels of libjpeg-turbo, are checked
-// from PIL's pixels), params.json's refusals and the limit in pixels. Host only.
+// Host-side image input for Mistral 5's vision tower (src/model/mistral5/picture.h) against mistral-common's
+// ImageEncoder at commit d4343493d620df7d4e873652bc089232b44e2bee, from the fixtures
+// tools/oracle/nemochonk_image_fixtures.py wrote. Held to the library bit for bit:
+//   59 pictures from the file's bytes to the bf16 patches
+//   15 JPEGs from the pixels PIL decodes to the patches; the engine's own decode is within 3 levels of those pixels
+//    3 16-bit gray PNGs from their samples' high bytes to the patches: the engine's rule, the library clips at 255
+//   27 computed pictures from their pixels to the patches: ramps, and noise for each way INTER_AREA takes a side
+//   the grid of 3,039 sizes under two limits
+// Then params.json's refusals and the limit in pixels. Host only.
 //   mistral5_image_test <tests/model/mistral5> <tests/mqb/media_tower/image/fixtures>
 #include <algorithm>
 #include <cstdint>
@@ -12,6 +17,7 @@
 #include <functional>
 #include <initializer_list>
 #include <iterator>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,6 +71,18 @@ image::Image pattern(uint32_t w, uint32_t h) {
       p[1] = uint8_t(y * 5 + 17);
       p[2] = uint8_t(x * 7 + y * 2);
     }
+  return im;
+}
+
+// The script's `noise`: 255 x the channel's mean in the normalisation, up or down to a whole level by a hash of the
+// value's place.
+image::Image noise(uint32_t w, uint32_t h) {
+  constexpr uint32_t mean[3] = {31429, 29887, 26648};   // in 256ths of a level
+  image::Image im{w, h, std::vector<uint8_t>(size_t(w) * h * 3)};
+  for (uint32_t i = 0; i < im.rgb.size(); ++i) {
+    const uint32_t v = (i + 1) * 0x9E3779B9u;
+    im.rgb[i] = uint8_t((((v ^ (v >> 16)) * 0x9E3779B9u >> 24) + mean[i % 3]) >> 8);
+  }
   return im;
 }
 
@@ -125,20 +143,21 @@ void grid_cases(const std::string& fixtures) {
 
 void fixture_cases(const std::string& fixtures, const std::string& files) {
   const m5::ProcessorConfig cfg;
-  uint32_t images = 0, bad = 0;
+  uint32_t bad = 0;
+  std::map<std::string, uint32_t> held;   // pictures by what the library made their patches from
   int jpeg_most = 0;
   for (const auto& entry : common::json::parse(read_text(fixtures + "/cases.json")).at("cases").arr()) {
-    const std::string name = entry.at("name").str(), format = entry.at("format").str();
+    const std::string name = entry.at("name").str(), from = entry.at("held_from").str();
     const auto width = uint32_t(entry.at("width").num()), height = uint32_t(entry.at("height").num()), side = uint32_t(entry.at("side").num());
-    ++images;
+    ++held[from];
     image::Image im;
-    if (format == "pattern") im = pattern(width, height);
+    if (from == "formula") im = (entry.at("format").str() == "noise" ? noise : pattern)(width, height);
     else {
       const std::vector<uint8_t> bytes = read_file((entry.find("own") ? fixtures : files) + "/" + entry.at("file").str());
       im = image::decode_picture(bytes, image::Transparency::White).image;
       const image::ImageInfo info = image::probe_image(bytes, image::Transparency::White);   // the header alone gives the grid
       CHECK(info.width == width && info.height == height && im.width == width && im.height == height);
-      if (format == "jpeg") {
+      if (from == "pil_pixels") {
         std::vector<uint8_t> pil = read_file(files + "/" + entry.at("rgb_file").str());
         CHECK_EQ(pil.size(), im.rgb.size());
         for (size_t i = 0; i < pil.size(); ++i) jpeg_most = std::max(jpeg_most, std::abs(int(pil[i]) - int(im.rgb[i])));
@@ -164,8 +183,9 @@ void fixture_cases(const std::string& fixtures, const std::string& files) {
     CHECK(hex(got.digest) == entry.at("digest").str());
   }
   CHECK(jpeg_most <= 3);
-  std::printf("%u images, %u of them wrong\n", images, bad);
+  for (const auto& [from, images] : held) std::printf("%u images held from %s\n", images, from.c_str());
   CHECK_EQ(bad, 0u);
+  CHECK(held == (decltype(held){{"bytes", 59}, {"formula", 27}, {"high_bytes", 3}, {"pil_pixels", 15}}));
 }
 
 // Patch 6 of a picture of 56 x 28 that needs no resize is the third of its second tile: the patch at row 1, column 2.

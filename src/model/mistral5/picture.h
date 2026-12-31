@@ -1,8 +1,10 @@
 #pragma once
-// Host-side image preprocessing for Mistral 5's vision tower, as mistral-common's ImageEncoder does it (2.0): a picture
-// whose longer side is over the limit is scaled to it, each side is then taken up to whole tiles of patch x merge pixels
-// (28), the pixels resized to that by OpenCV's INTER_AREA on fp32 values, x / 255 normalised with CLIP's mean and
-// deviation, and cut into bf16 patches [3][14][14]. A tile is an image token; an id parts the rows of tiles.
+// Host-side image preprocessing for Mistral 5's vision tower, as mistral-common's ImageEncoder does it (commit
+// d4343493d620df7d4e873652bc089232b44e2bee): a picture whose longer side is over the limit is scaled to it, each side
+// is then taken up to whole tiles of patch x merge pixels (28), the pixels resized to that by OpenCV's INTER_AREA on
+// fp32 values, x / 255 normalised with CLIP's mean and deviation, and cut into bf16 patches [3][14][14]. A tile is an
+// image token; an id parts the rows of tiles. The decoder (mqb/media_tower/image/decode.h) departs from the library
+// twice: a JPEG's pixels are within 3 levels of PIL's, and a 16-bit gray PNG keeps its high byte (PIL clips at 255).
 //
 // The patches lie in blocks of 2 x 2, a tile each, blocks and patches in raster order: the tower attends over the whole
 // picture, so their order is free, and its merger reads four rows behind one another.
